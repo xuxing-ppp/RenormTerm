@@ -6,14 +6,21 @@ function M.action(args)
   return vim.system(vim.list_extend({ vim.env.RENORM_ENTRY, "_zellij", "action" }, args), { text = true }):wait()
 end
 
+local function panes()
+  local result = M.action({ "list-panes", "--json" })
+  if not result or result.code ~= 0 then return {} end
+  local ok, list = pcall(vim.json.decode, result.stdout)
+  return ok and type(list) == "table" and list or {}
+end
+
+local function terminal_id(pane)
+  if not pane.is_plugin then return pane.pane_id or ("terminal_" .. tostring(pane.id)) end
+end
+
 function M.pane(id)
   if not id then return false end
-  local result = M.action({ "list-panes", "--json" })
-  if not result or result.code ~= 0 then return false end
-  local ok, panes = pcall(vim.json.decode, result.stdout)
-  if not ok or type(panes) ~= "table" then return false end
-  for _, pane in ipairs(panes) do
-    if pane.pane_id == id or (not pane.is_plugin and "terminal_" .. tostring(pane.id) == id) then return true end
+  for _, pane in ipairs(panes()) do
+    if terminal_id(pane) == id then return true end
   end
   return false
 end
@@ -41,9 +48,22 @@ function M.shell()
   local path = env and env.venv()
   local args = { "_workspace-shell" }
   if path then args[2] = path end
-  local pane, err = M.open("Project shell", args, {
-    cwd = require("renorm.project").root(), direction = "down",
-  })
+  local cwd = require("renorm.project").root()
+  if vim.o.columns < 105 and vim.env.RENORM_ENTRY then
+    local command = { "new-tab", "--name", "Project shell", "--cwd", cwd, "--close-on-exit", "--", vim.env.RENORM_ENTRY }
+    local result = M.action(vim.list_extend(command, args))
+    if result and result.code == 0 then
+      local tab = tonumber(vim.trim(result.stdout))
+      for _, pane in ipairs(panes()) do
+        if pane.tab_id == tab and terminal_id(pane) then
+          shell_pane = terminal_id(pane)
+          return
+        end
+      end
+      return
+    end
+  end
+  local pane, err = M.open("Project shell", args, { cwd = cwd, direction = "down" })
   shell_pane = pane
   if not pane then vim.notify(err, vim.log.levels.ERROR) end
 end
