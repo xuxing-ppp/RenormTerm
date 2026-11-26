@@ -13,7 +13,7 @@ function M.pane(id)
   local ok, panes = pcall(vim.json.decode, result.stdout)
   if not ok or type(panes) ~= "table" then return false end
   for _, pane in ipairs(panes) do
-    if pane.id == id or pane.pane_id == id then return true end
+    if pane.pane_id == id or (not pane.is_plugin and "terminal_" .. tostring(pane.id) == id) then return true end
   end
   return false
 end

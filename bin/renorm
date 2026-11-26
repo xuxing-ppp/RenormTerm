@@ -70,7 +70,10 @@ def editor_env(runtime=RUNTIME_DATA):
     env = os.environ.copy()
     env.update(NVIM_APPNAME=APP + "/nvim", RENORM_ROOT=str(ROOT), RENORM_ENTRY=str(ROOT / "bin/renorm"),
                RENORM_DATA=str(runtime), RENORM_STATE=str(STATE), RENORM_CACHE=str(CACHE))
-    env["PATH"] = os.pathsep.join(map(str, (runtime / "bin", runtime / "mason/bin", ROOT / "bin", ENTRY.parent, env["PATH"])))
+    env["PATH"] = os.pathsep.join(map(str, dict.fromkeys((
+        runtime / "bin", runtime / "mason/bin", ROOT / "bin", ENTRY.parent,
+        *map(Path, env["PATH"].split(os.pathsep)),
+    ))))
     return env
 
 
@@ -227,7 +230,14 @@ def get_external(destination):
 def missing_apt():
     packages = (ROOT / "deps/apt.txt").read_text().split()
     missing = []
+    probes = {
+        "nodejs": ("node",), "npm": ("npm",), "lazygit": ("lazygit",),
+        "build-essential": ("cc", "c++", "make"),
+    }
     for package in packages:
+        if package in probes and all(shutil.which(
+            name, path=editor_env()["PATH"]) for name in probes[package]):
+            continue
         result = sp.run(["dpkg-query", "-W", "-f=${db:Status-Status}", package],
                         text=True, capture_output=True)
         if result.stdout != "installed":
@@ -278,6 +288,15 @@ def lock_hash():
     return digest.hexdigest()
 
 
+def relocate_links(stage):
+    for path in stage.rglob("*"):
+        if path.is_symlink():
+            target = path.readlink()
+            if target.is_absolute() and target.is_relative_to(stage):
+                path.unlink()
+                path.symlink_to(os.path.relpath(target, path.parent))
+
+
 def setup_runtime(local):
     if local:
         editor_check(RUNTIME_DATA)
@@ -297,10 +316,13 @@ def setup_runtime(local):
         if RUNTIME_DATA.is_dir():
             run("cp", "-a", "--reflink=auto", str(RUNTIME_DATA) + "/.", stage)
         get_external(stage / "bin")
-        if not (stage / "bin/fd").exists():
-            (stage / "bin/fd").symlink_to(shutil.which("fdfind"))
+        for name, system_path in (("fd", "/usr/bin/fdfind"), ("rg", "/usr/bin/rg")):
+            link = stage / "bin" / name
+            if Path(system_path).is_file() and not (link.exists() or link.is_symlink()):
+                link.symlink_to(system_path)
         install_lazy(stage)
         editor_check(stage, sync=True)
+        relocate_links(stage)
         (stage / ".locks").write_text(digest)
         previous = Path(temp) / "previous"
         if RUNTIME_DATA.exists():
@@ -322,11 +344,20 @@ def bash_hook(enable):
         updated = data + prefix + HOOK
     if not enable:
         updated = data.replace(HOOK, b"", 1)
-    if updated != data:
-        path.write_bytes(updated)
+    if updated == data:
+        return
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    if path.is_symlink():
+        path = path.resolve(strict=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".renorm-bash-", delete=False) as staged:
+        staged.write(updated)
+        os.fchmod(staged.fileno(), mode)
+    os.replace(staged.name, path)
 
 
 def install(options):
+    if any(path.is_symlink() for path in (CONFIG, DATA, CACHE, STATE, RUNTIME_DATA)):
+        raise RuntimeError("An XDG RenormTerm directory is itself a symlink")
     known = manifest().get("links", {})
     for path, target in paths().items():
         if (path.exists() or path.is_symlink()) and not owned_link(path, known):
@@ -334,17 +365,21 @@ def install(options):
         print(f"{path} -> {target}")
     if options.dry_run:
         return
+    commit = run("git", "-C", ROOT, "rev-parse", "--verify", "HEAD", capture_output=True, text=True)
     setup_runtime(options.local)
     for path, target in paths().items():
         if owned_link(path, known) and path.readlink() == target:
             continue
-        if path.is_symlink():
-            path.unlink()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.symlink_to(target)
+        if path.is_symlink():
+            with tempfile.TemporaryDirectory(prefix=".renorm-link-", dir=path.parent) as tmp:
+                replacement = Path(tmp) / path.name
+                replacement.symlink_to(target)
+                os.replace(replacement, path)
+        else:
+            path.symlink_to(target)
     if not options.pilot:
         bash_hook(True)
-    commit = run("git", "-C", ROOT, "rev-parse", "--verify", "HEAD", capture_output=True, text=True)
     info = {"root": str(ROOT), "revision": commit.stdout.strip(), "links": {
         str(path): str(target) for path, target in paths().items()
     }}
@@ -376,11 +411,34 @@ def doctor():
 
 
 def clean(dry_run):
-    for path in DATA.glob(".candidate-*"):
+    if manifest().get("root") != str(ROOT):
+        raise RuntimeError("No deployment for this checkout is registered")
+    plugins = json.loads((ROOT / "config/nvim/lazy-lock.json").read_text())
+    packages = {line.split("@", 1)[0] for line in (ROOT / "deps/mason.txt").read_text().splitlines()}
+    preview = CACHE / "preview"
+    stale = [
+        path for path in preview.iterdir()
+        if path.name.isdecimal() and not (Path("/proc") / path.name).exists()
+    ] if preview.is_dir() else []
+    unused_plugins = [
+        path for path in (RUNTIME_DATA / "lazy").glob("*")
+        if path.name not in plugins and (path / ".git").exists()
+    ]
+    for path in [*DATA.glob(".candidate-*"), *stale, *unused_plugins]:
         if path.is_dir() and not path.is_symlink() and path.stat().st_uid == os.getuid():
             print(f"Remove {path}")
             if not dry_run:
                 shutil.rmtree(path)
+    inactive = [
+        path.name for path in (RUNTIME_DATA / "mason/packages").glob("*")
+        if path.name not in packages and (path / "mason-receipt.json").is_file()
+    ]
+    for name in inactive:
+        print(f"Uninstall project Mason package {name}")
+    if inactive and not dry_run:
+        command = "lua require('renorm.bootstrap').prune(" + json.dumps(inactive).replace("[", "{").replace("]", "}") + ")"
+        run("nvim", "-i", "NONE", "--headless", "-u", ROOT / "config/nvim/init.lua",
+            "-c", command, "-c", "qa", env=editor_env())
 
 
 def uninstall(dry_run):
@@ -403,7 +461,8 @@ def uninstall(dry_run):
             print(f"Remove {path}")
             if not dry_run:
                 path.unlink()
-    for path in (DATA, CACHE, STATE / "nvim", STATE / "zellij", STATE / "lazygit",
+    sockets = Path(env["ZELLIJ_SOCKET_DIR"])
+    for path in (sockets, DATA, CACHE, STATE / "nvim", STATE / "zellij", STATE / "lazygit",
                  STATE / "termpdf", STATE / "multiplexer"):
         if path.is_dir() and not path.is_symlink() and path.stat().st_uid == os.getuid():
             print(f"Remove {path}")
@@ -435,6 +494,11 @@ def main():
         if settings.dry_run and action in ("install", "update"):
             install(settings)
             return 0
+        if settings.dry_run:
+            (clean if action == "clean" else uninstall)(True)
+            return 0
+        if STATE.is_symlink():
+            raise RuntimeError(f"Unexpected symlink: {STATE}")
         STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
         lock = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY)
         try:

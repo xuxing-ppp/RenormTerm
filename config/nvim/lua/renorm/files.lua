@@ -84,7 +84,7 @@ local function options(cwd, shell)
     hidden = false,
     ignored = false,
     layout = shell and fullscreen or nil,
-    win = { list = { keys = keys }, input = { keys = { ["<CR>"] = "renorm_open" } } },
+    win = { list = { keys = keys }, input = { keys = { ["<CR>"] = "renorm_open", ["<Esc>"] = "renorm_cancel" } } },
     actions = {
       renorm_open = function(picker, item)
         local preview = require("renorm.preview")

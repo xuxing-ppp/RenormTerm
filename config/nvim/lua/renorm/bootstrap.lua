@@ -42,6 +42,22 @@ function M.sync()
   require("nvim-treesitter").install(parsers):wait(300000)
 end
 
+function M.prune(names)
+  require("mason").setup({ install_root_dir = vim.env.RENORM_DATA .. "/mason", PATH = "skip" })
+  local registry = require("mason-registry")
+  local pending, errors = #names, {}
+  for _, name in ipairs(names) do
+    registry.get_package(name):uninstall({}, function(success, failure)
+      if not success then errors[#errors + 1] = tostring(failure) end
+      pending = pending - 1
+    end)
+  end
+  if not vim.wait(30000, function() return pending == 0 end, 100) or #errors > 0 then
+    io.stderr:write(table.concat(errors, "\n"))
+    vim.cmd.cquit()
+  end
+end
+
 function M.check()
   local lock = vim.json.decode(table.concat(vim.fn.readfile(vim.env.RENORM_CONFIG .. "/lazy-lock.json"), "\n"))
   for name, spec in pairs(lock) do
