@@ -20,13 +20,17 @@ The links in `$XDG_CONFIG_HOME/renormterm` point straight to `config/` in the ch
 
 ## Keys
 
+In normal mode, press Space to show named groups, or Space ? to open the in-editor reference. `:IdeHelp` opens the same reference.
+
 | Key | Action |
 | --- | --- |
 | Space e, F in tree, P in tree | Open file tree, toggle fullscreen, preview item |
 | Space f f, Space s g | Find files or search contents in the current project |
 | Space p p, Space g g | Preview or source control |
+| Space p m | Toggle the live text preview alongside a Markdown file |
 | Space c v, Space c f, Space x x | Python interpreter, format, diagnostics |
-| Space w t, Space w s, Space w r | Project shell, save editor layout, restore layout |
+| Space t (also Space w t) | Open or return to the project shell |
+| Space w s, Space w r | Save or restore the editor layout |
 | gd, grr, grn | Definition, references, rename |
 | Ctrl-g then h/j/k/l | Move between outer panes |
 | Ctrl-g then s/v, z, t | Split right/down, fullscreen, open a shell |
@@ -34,7 +38,11 @@ The links in `$XDG_CONFIG_HOME/renormterm` point straight to `config/` in the ch
 | Ctrl-g twice | Pass Ctrl-g to the foreground program |
 | q in preview | Close the preview; r redraws an image |
 
-Typst previews debounce typing and keep the last good rendering after errors. Markdown side previews refresh on save. Add a user-local `$XDG_CONFIG_HOME/renormterm/local.lua` to set `vim.g.renorm_typst_save_only = true` or `vim.g.renorm_markdown_font`. XDG defaults apply if the variables are unset. Layout selection uses terminal width.
+The project shell opens at the project root and can activate the interpreter selected in Neovim. It uses a dedicated tab on narrow displays. Ctrl-g then v opens another ordinary shell directly below the current Zellij pane.
+
+Use Ctrl-g then d to leave a running workspace and reattach later. Ctrl-g then x closes the focused pane. If the workspace has ended and Zellij shows `Waiting to run` on a restored editor pane, press Enter to start that editor.
+
+Typst PDF previews debounce typing and keep the last good rendering after errors. Markdown PDF previews refresh on save. Space p m opens a live text preview of the unsaved Markdown buffer in Neovim. Add a user-local `$XDG_CONFIG_HOME/renormterm/local.lua` to set `vim.g.renorm_typst_save_only = true` or `vim.g.renorm_markdown_font`. XDG defaults apply if the variables are unset. Layout selection uses terminal width.
 
 ## Maintain and move
 

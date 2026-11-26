@@ -63,7 +63,18 @@ local plugins = {
   { "akinsho/bufferline.nvim", event = "VimEnter", opts = {
     options = { show_buffer_icons = false, show_buffer_close_icons = false },
   } },
-  { "folke/which-key.nvim", event = "VeryLazy", opts = {} },
+  { "folke/which-key.nvim", event = "VeryLazy", opts = {
+    icons = { group = "", mappings = false },
+    spec = {
+      { "<leader>c", group = "代码与环境" },
+      { "<leader>f", group = "文件" },
+      { "<leader>g", group = "Git" },
+      { "<leader>p", group = "预览" },
+      { "<leader>s", group = "搜索" },
+      { "<leader>w", group = "工作区" },
+      { "<leader>x", group = "诊断" },
+    },
+  } },
 }
 for _, spec in ipairs(plugins) do
   local name = spec[1]:match("[^/]+$")
