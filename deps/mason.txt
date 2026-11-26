@@ -1,0 +1,12 @@
+bash-language-server@5.8.1
+clangd@23.1.0
+json-lsp@4.10.0
+lua-language-server@3.19.2
+markdownlint-cli2@0.24.2
+marksman@2026-02-08
+pyright@1.1.414
+ruff@0.17.6
+shfmt@3.14.1
+stylua@2.6.0
+taplo@0.10.0
+tinymist@0.15.12

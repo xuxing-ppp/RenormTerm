@@ -1,0 +1,60 @@
+local M = {}
+
+local parsers = { "bash", "c", "cpp", "diff", "json", "lua", "markdown", "markdown_inline", "python", "toml", "typst" }
+
+local function receipt(name)
+  local path = vim.env.RENORM_DATA .. "/mason/packages/" .. name .. "/mason-receipt.json"
+  if vim.fn.filereadable(path) == 1 then
+    return vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
+  end
+end
+
+function M.sync()
+  require("lazy").restore({ wait = true, show = false })
+  require("lazy").install({ wait = true, show = false, lockfile = true })
+  local manager = require("mason")
+  manager.setup({ install_root_dir = vim.env.RENORM_DATA .. "/mason", PATH = "skip" })
+  local registry = require("mason-registry")
+  local wanted, pending, errors = {}, 0, {}
+  for _, item in ipairs(vim.fn.readfile(vim.env.RENORM_ROOT .. "/deps/mason.txt")) do
+    local name, version = item:match("^(.+)@([^@]+)$")
+    local existing = receipt(name)
+    if not existing or not vim.endswith(existing.primary_source.id, "@" .. version) then
+      wanted[name] = version
+    end
+  end
+  if next(wanted) then
+    local ready
+    registry.refresh(function() ready = true end)
+    assert(vim.wait(120000, function() return ready end, 100), "Mason registry refresh timed out")
+    for name, version in pairs(wanted) do
+      pending = pending + 1
+      registry.get_package(name):install({ version = version }, function(success, failure)
+        if not success then
+          errors[#errors + 1] = name .. ": " .. tostring(failure)
+        end
+        pending = pending - 1
+      end)
+    end
+    assert(vim.wait(300000, function() return pending == 0 end, 100), "Mason installation timed out")
+    assert(#errors == 0, table.concat(errors, "\n"))
+  end
+  require("nvim-treesitter").install(parsers):wait(300000)
+end
+
+function M.check()
+  local lock = vim.json.decode(table.concat(vim.fn.readfile(vim.env.RENORM_CONFIG .. "/lazy-lock.json"), "\n"))
+  for name, spec in pairs(lock) do
+    local result = vim.system({ "git", "-C", vim.env.RENORM_DATA .. "/lazy/" .. name, "rev-parse", "HEAD" },
+      { text = true }):wait()
+    assert(result.code == 0 and vim.trim(result.stdout) == spec.commit, "Locked plugin not available: " .. name)
+  end
+  for _, parser in ipairs(parsers) do
+    assert(vim.treesitter.language.add(parser), "Missing parser: " .. parser)
+  end
+  for _, tool in ipairs({ "pyright-langserver", "ruff", "clangd", "tinymist", "marksman", "markdownlint-cli2" }) do
+    assert(vim.fn.executable(tool) == 1, "Missing language tool: " .. tool)
+  end
+end
+
+return M

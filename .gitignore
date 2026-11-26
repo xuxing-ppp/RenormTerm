@@ -1,0 +1,13 @@
+.env
+.env.*
+*.key
+*.pem
+*.log
+*.swp
+*.tmp
+*.tar.gz
+*.deb
+__pycache__/
+.cache/
+.local/
+device/

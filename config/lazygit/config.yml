@@ -1,0 +1,6 @@
+gui:
+  nerdFontsVersion: ""
+  showIcons: false
+git:
+  autoFetch: false
+  autoRefresh: true

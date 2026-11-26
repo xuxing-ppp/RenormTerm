@@ -1,0 +1,31 @@
+simplified_ui true
+pane_frames false
+on_force_close "detach"
+session_serialization true
+serialize_pane_viewport false
+scroll_buffer_size 10000
+show_startup_tips false
+keybinds clear-defaults=true {
+    normal {
+        bind "Ctrl g" { SwitchToMode "Pane"; }
+    }
+    pane {
+        bind "Esc" { SwitchToMode "Normal"; }
+        bind "Ctrl g" { Write 7; SwitchToMode "Normal"; }
+        bind "h" "Left" { MoveFocus "Left"; SwitchToMode "Normal"; }
+        bind "j" "Down" { MoveFocus "Down"; SwitchToMode "Normal"; }
+        bind "k" "Up" { MoveFocus "Up"; SwitchToMode "Normal"; }
+        bind "l" "Right" { MoveFocus "Right"; SwitchToMode "Normal"; }
+        bind "z" { ToggleFocusFullscreen; SwitchToMode "Normal"; }
+        bind "a" { NextSwapLayout; SwitchToMode "Normal"; }
+        bind "s" { NewPane "Right"; SwitchToMode "Normal"; }
+        bind "v" { NewPane "Down"; SwitchToMode "Normal"; }
+        bind "t" { Run "renorm" "_workspace-shell" { close_on_exit true; }; SwitchToMode "Normal"; }
+        bind "c" { NewTab; SwitchToMode "Normal"; }
+        bind "n" { GoToNextTab; SwitchToMode "Normal"; }
+        bind "p" { GoToPreviousTab; SwitchToMode "Normal"; }
+        bind "x" { CloseFocus; SwitchToMode "Normal"; }
+        bind "d" { Detach; SwitchToMode "Normal"; }
+        bind "?" { SwitchToMode "Normal"; LaunchOrFocusPlugin "zellij:configuration" { floating true; }; }
+    }
+}

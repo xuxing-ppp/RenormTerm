@@ -1,0 +1,49 @@
+local source = debug.getinfo(1, "S").source:sub(2)
+local config = vim.fn.fnamemodify(source, ":p:h")
+vim.opt.rtp:prepend(config)
+vim.g.mapleader = " "
+vim.g.maplocalleader = "\\"
+vim.opt.termguicolors = true
+vim.opt.number = true
+vim.opt.cursorline = true
+vim.opt.signcolumn = "yes"
+vim.opt.splitright = true
+vim.opt.splitbelow = true
+vim.opt.mouse = "a"
+vim.opt.timeoutlen = 350
+
+if vim.env.SSH_CONNECTION then
+  vim.g.clipboard = "osc52"
+end
+
+local data = vim.env.RENORM_DATA or (vim.fn.stdpath("data") .. "/runtime")
+vim.env.RENORM_DATA = data
+vim.env.RENORM_CONFIG = config
+vim.opt.rtp:prepend(data .. "/site")
+
+if vim.env.RENORM_BROWSE_RESULT then
+  vim.opt.rtp:prepend(data .. "/lazy/snacks.nvim")
+  require("snacks").setup({ explorer = { enabled = true, replace_netrw = false } })
+  vim.api.nvim_create_autocmd("VimEnter", {
+    once = true,
+    callback = function() require("renorm.files").browse(vim.env.RENORM_BROWSE_START) end,
+  })
+  return
+end
+
+vim.opt.rtp:prepend(data .. "/lazy/lazy.nvim")
+require("lazy").setup({
+  spec = require("renorm.plugins"),
+  root = data .. "/lazy",
+  lockfile = vim.env.RENORM_PLUGIN_LOCK or (config .. "/lazy-lock.json"),
+  install = { missing = false },
+  checker = { enabled = false },
+  change_detection = { enabled = false },
+  rocks = { enabled = false },
+  performance = { rtp = { reset = false } },
+})
+if vim.env.RENORM_BOOTSTRAP ~= "1" then
+  local overrides = vim.fn.fnamemodify(vim.fn.stdpath("config"), ":h") .. "/local.lua"
+  if vim.fn.filereadable(overrides) == 1 then dofile(overrides) end
+  require("renorm.editor").setup()
+end

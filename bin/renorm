@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+"""Launch RenormTerm and maintain its user-owned Ubuntu deployment."""
+
+import argparse
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess as sp
+import sys
+import tarfile
+import tempfile
+import termios
+import tty
+
+
+ROOT = Path(__file__).resolve().parents[1]
+HOME = Path.home()
+ENTRY = HOME / ".local/bin/renorm"
+APP = "renormterm"
+HOOK = (
+    b'# RenormTerm\n'
+    b'if [ -r "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.bash" ]; then\n'
+    b'    . "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.bash"\n'
+    b'fi\n'
+)
+
+
+def xdg(name, default):
+    value = Path(os.environ.get("RENORM_ORIGINAL_" + name, os.environ.get(name)) or default)
+    return value if value.is_absolute() else Path(default)
+
+
+CONFIG = xdg("XDG_CONFIG_HOME", HOME / ".config") / APP
+DATA = xdg("XDG_DATA_HOME", HOME / ".local/share") / APP
+STATE = xdg("XDG_STATE_HOME", HOME / ".local/state") / APP
+CACHE = xdg("XDG_CACHE_HOME", HOME / ".cache") / APP
+RUNTIME = xdg("XDG_RUNTIME_DIR", Path("/run/user") / str(os.getuid()))
+MANIFEST = STATE / "deployment.json"
+RUNTIME_DATA = DATA / "runtime"
+
+
+def run(*args, **kwargs):
+    return sp.run(args, check=True, **kwargs)
+
+
+def execute(*args, env=None):
+    os.execvpe(str(args[0]), [str(arg) for arg in args], env or os.environ)
+
+
+def manifest():
+    return json.loads(MANIFEST.read_text()) if MANIFEST.is_file() else {}
+
+
+def paths():
+    return {ENTRY: ROOT / "bin/renorm", **{
+        CONFIG / name: ROOT / "config" / name for name in ("nvim", "zellij", "lazygit", "shell")
+    }}
+
+
+def owned_link(path, recorded):
+    return path.is_symlink() and str(path.readlink()) == recorded.get(str(path))
+
+
+def editor_env(runtime=RUNTIME_DATA):
+    env = os.environ.copy()
+    env.update(NVIM_APPNAME=APP + "/nvim", RENORM_ROOT=str(ROOT), RENORM_ENTRY=str(ROOT / "bin/renorm"),
+               RENORM_DATA=str(runtime), RENORM_STATE=str(STATE), RENORM_CACHE=str(CACHE))
+    env["PATH"] = os.pathsep.join(map(str, (runtime / "bin", runtime / "mason/bin", ROOT / "bin", ENTRY.parent, env["PATH"])))
+    return env
+
+
+def zellij_env(make_runtime=True):
+    env = editor_env()
+    runtime = RUNTIME if RUNTIME.is_dir() else xdg("XDG_CACHE_HOME", HOME / ".cache")
+    sockets = runtime / APP
+    if make_runtime:
+        sockets.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if sockets.is_symlink() or (sockets.exists() and (sockets.stat().st_uid != os.getuid() or sockets.stat().st_mode & 0o077)):
+        raise RuntimeError(f"Unsafe runtime directory: {sockets}")
+    env["ZELLIJ_SOCKET_DIR"] = str(sockets)
+    env["XDG_CACHE_HOME"] = str(CACHE / "multiplexer")
+    env["XDG_DATA_HOME"] = str(DATA / "multiplexer")
+    env["XDG_STATE_HOME"] = str(STATE / "multiplexer")
+    return env
+
+
+def undo_zellij_env():
+    for key in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+        original = os.environ.pop("RENORM_ORIGINAL_" + key, None)
+        if original:
+            os.environ[key] = original
+        elif original == "":
+            os.environ.pop(key, None)
+
+
+def zellij(*args, layout=None, make_runtime=True):
+    env = zellij_env(make_runtime)
+    for key in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+        env["RENORM_ORIGINAL_" + key] = os.environ.get("RENORM_ORIGINAL_" + key, os.environ.get(key, ""))
+    config = ROOT / "config/zellij"
+    command = ["zellij", "--config-dir", config, "--data-dir", DATA / "zellij"]
+    if layout:
+        command += ["--layout", config / "layouts" / (layout + ".kdl")]
+    return command + list(args), env
+
+
+def launch(directory, graphics=False):
+    if not os.isatty(0):
+        raise RuntimeError("A terminal is required. Use ssh -t from a remote client.")
+    os.chdir(Path(directory).expanduser())
+    if os.environ.get("ZELLIJ"):
+        if graphics:
+            raise RuntimeError("Run the graphics check from the SSH shell, outside Zellij.")
+        execute("nvim", env=editor_env())
+    layout = "graphics" if graphics else "workspace"
+    project = Path.cwd()
+    top = sp.run(["git", "rev-parse", "--show-toplevel"], text=True, capture_output=True)
+    if top.returncode == 0:
+        project = Path(top.stdout.strip())
+    token = hashlib.sha256(os.fsencode(project)).hexdigest()[:12]
+    session = f"{APP}-graphics" if graphics else f"{APP}-{token}"
+    args, env = zellij("attach", "--create", session, layout=layout)
+    execute(*args, env=env)
+
+
+def graphics():
+    print("RenormTerm graphics check\n")
+    print("Ctrl-g s / v: split sideways / below | Ctrl-g z: fullscreen | Ctrl-g d: detach")
+    print("renorm _view pdf /usr/share/doc/shared-mime-info/shared-mime-info-spec.pdf")
+    print("renorm _view image /usr/share/pixmaps/nvidia-settings.png")
+    print("Use any local scanned PDF and large image to repeat the check. q closes the viewer.")
+    sys.stdout.flush()
+    execute("bash", "--rcfile", ROOT / "config/shell/rc.bash", "-i", env=editor_env())
+
+
+def image_view(path):
+    input_fd = sys.stdin.fileno()
+    if not os.isatty(input_fd):
+        raise RuntimeError("Image preview requires a terminal")
+    previous = termios.tcgetattr(input_fd)
+    redraw = True
+
+    def resized(_signal, _frame):
+        nonlocal redraw
+        redraw = True
+
+    def stop(_signal, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGWINCH, resized)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    tty.setcbreak(input_fd)
+    sys.stdout.write("\033[?1049h")
+    try:
+        import select
+
+        while True:
+            if redraw:
+                redraw = False
+                cols, rows = shutil.get_terminal_size()
+                sys.stdout.write("\033_Ga=d,d=A;\033\\\033[2J\033[H")
+                sys.stdout.flush()
+                run("timg", "-pk", "-I", "--frames=1", "--threads=2", "-C",
+                    f"-g{max(1, cols-2)}x{max(1, rows-2)}", path)
+            if select.select([input_fd], [], [], 0.2)[0]:
+                key = os.read(input_fd, 1)
+                if key in (b"q", b"\x1b", b""):
+                    return
+                if key == b"r":
+                    redraw = True
+    except KeyboardInterrupt:
+        pass
+    finally:
+        termios.tcsetattr(input_fd, termios.TCSANOW, previous)
+        sys.stdout.write("\033_Ga=d,d=A;\033\\\033[?1049l\033[?25h")
+        sys.stdout.flush()
+
+
+def view(kind, path):
+    path = Path(path).absolute()
+    if kind == "image":
+        image_view(path)
+        return
+    binary = shutil.which("termpdf")
+    if not binary:
+        raise RuntimeError("TermPDF is missing")
+    if kind == "watch":
+        marks = CACHE / "preview/reader"
+        os.environ["XDG_STATE_HOME"] = str(marks)
+    else:
+        os.environ["XDG_STATE_HOME"] = str(STATE)
+    execute(binary, "--force-kitty", *(["--watch"] if kind == "watch" else []), path)
+
+
+def get_external(destination):
+    destination.mkdir(parents=True, exist_ok=True)
+    import platform
+    import urllib.request
+
+    for item in json.loads((ROOT / "deps/tools.json").read_text())[platform.machine()]:
+        name = item["name"]
+        with urllib.request.urlopen(item["url"], timeout=60) as response:
+            payload = response.read()
+        if hashlib.sha256(payload).hexdigest() != item["sha256"]:
+            raise RuntimeError(f"Checksum mismatch: {name}")
+        with tempfile.TemporaryDirectory(dir=destination) as tmp:
+            bundle = Path(tmp) / "archive"
+            bundle.write_bytes(payload)
+            if item.get("gzip"):
+                (destination / name).write_bytes(gzip.decompress(payload))
+            else:
+                with tarfile.open(bundle) as archive:
+                    for member in item["members"]:
+                        content = archive.extractfile(member)
+                        if content is None:
+                            raise RuntimeError(f"Missing archive member: {member}")
+                        (destination / Path(member).name).write_bytes(content.read())
+            (destination / name).chmod(0o755)
+
+
+def missing_apt():
+    packages = (ROOT / "deps/apt.txt").read_text().split()
+    missing = []
+    for package in packages:
+        result = sp.run(["dpkg-query", "-W", "-f=${db:Status-Status}", package],
+                        text=True, capture_output=True)
+        if result.stdout != "installed":
+            missing.append(package)
+    return missing
+
+
+def editor_check(runtime, sync=False):
+    env = editor_env(runtime)
+    if sync:
+        env["RENORM_BOOTSTRAP"] = "1"
+        lock = runtime / ".plugin-lock.json"
+        shutil.copyfile(ROOT / "config/nvim/lazy-lock.json", lock)
+        env["RENORM_PLUGIN_LOCK"] = str(lock)
+    config = ROOT / "config/nvim/init.lua"
+    tasks = "require('renorm.bootstrap').sync(); " if sync else ""
+    cmd = (
+        "lua local ok, err = xpcall(function() assert(vim.v.errmsg == '', vim.v.errmsg); "
+        + tasks + "require('renorm.bootstrap').check() end, debug.traceback); "
+        + "if not ok then io.stderr:write(err .. '\\n'); vim.cmd('cquit') end"
+    )
+    run("nvim", "-i", "NONE", "--headless", "-u", config, "-c", cmd, "-c", "qa", env=env)
+    if sync:
+        lock.unlink()
+        editor_check(runtime)
+
+
+def install_lazy(runtime):
+    directory = runtime / "lazy/lazy.nvim"
+    lock = json.loads((ROOT / "config/nvim/lazy-lock.json").read_text())
+    commit = lock["lazy.nvim"]["commit"]
+    if not (directory / ".git").exists():
+        directory.mkdir(parents=True)
+        run("git", "init", "-q", directory)
+        run("git", "-C", directory, "remote", "add", "origin", "https://github.com/folke/lazy.nvim.git")
+    found = sp.run(["git", "-C", directory, "cat-file", "-e", f"{commit}^{{commit}}"],
+                   stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    if found.returncode:
+        run("git", "-C", directory, "fetch", "--depth=1", "origin", commit)
+    run("git", "-C", directory, "checkout", "--detach", commit, "-q")
+
+
+def lock_hash():
+    files = ("deps/apt.txt", "deps/tools.json", "deps/mason.txt", "config/nvim/lazy-lock.json")
+    digest = hashlib.sha256()
+    for file in files:
+        digest.update((ROOT / file).read_bytes())
+    return digest.hexdigest()
+
+
+def setup_runtime(local):
+    if local:
+        editor_check(RUNTIME_DATA)
+        return
+    missing = missing_apt()
+    if missing:
+        run("sudo", "apt-get", "install", "--", *missing)
+    stamp = RUNTIME_DATA / ".locks"
+    digest = lock_hash()
+    if stamp.is_file() and stamp.read_text() == digest:
+        editor_check(RUNTIME_DATA)
+        return
+    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".candidate-", dir=DATA) as temp:
+        stage = Path(temp) / "runtime"
+        stage.mkdir()
+        if RUNTIME_DATA.is_dir():
+            run("cp", "-a", "--reflink=auto", str(RUNTIME_DATA) + "/.", stage)
+        get_external(stage / "bin")
+        if not (stage / "bin/fd").exists():
+            (stage / "bin/fd").symlink_to(shutil.which("fdfind"))
+        install_lazy(stage)
+        editor_check(stage, sync=True)
+        (stage / ".locks").write_text(digest)
+        previous = Path(temp) / "previous"
+        if RUNTIME_DATA.exists():
+            RUNTIME_DATA.rename(previous)
+        try:
+            stage.rename(RUNTIME_DATA)
+        except OSError:
+            if previous.exists():
+                previous.rename(RUNTIME_DATA)
+            raise
+
+
+def bash_hook(enable):
+    path = HOME / ".bashrc"
+    data = path.read_bytes() if path.exists() else b""
+    updated = data
+    if enable and HOOK not in data:
+        prefix = b"" if not data or data.endswith(b"\n") else b"\n"
+        updated = data + prefix + HOOK
+    if not enable:
+        updated = data.replace(HOOK, b"", 1)
+    if updated != data:
+        path.write_bytes(updated)
+
+
+def install(options):
+    known = manifest().get("links", {})
+    for path, target in paths().items():
+        if (path.exists() or path.is_symlink()) and not owned_link(path, known):
+            raise RuntimeError(f"Conflicting unowned path: {path}")
+        print(f"{path} -> {target}")
+    if options.dry_run:
+        return
+    setup_runtime(options.local)
+    for path, target in paths().items():
+        if owned_link(path, known) and path.readlink() == target:
+            continue
+        if path.is_symlink():
+            path.unlink()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(target)
+    if not options.pilot:
+        bash_hook(True)
+    commit = run("git", "-C", ROOT, "rev-parse", "--verify", "HEAD", capture_output=True, text=True)
+    info = {"root": str(ROOT), "revision": commit.stdout.strip(), "links": {
+        str(path): str(target) for path, target in paths().items()
+    }}
+    with tempfile.NamedTemporaryFile(mode="w", dir=STATE, delete=False) as record:
+        json.dump(info, record, indent=2)
+    os.replace(record.name, MANIFEST)
+
+
+def doctor():
+    env = editor_env()
+    missing = []
+    for name in ("nvim", "zellij", "termpdf", "timg", "lazygit", "pandoc", "typst", "rg", "fd", "fzf", "zoxide"):
+        found = shutil.which(name, path=env["PATH"]) or (shutil.which("fdfind") if name == "fd" else None)
+        print(f"{name}: {found or 'missing'}")
+        if not found:
+            missing.append(name)
+    for path, target in paths().items():
+        print(f"{path}: {'ok' if path.is_symlink() and path.readlink() == target and path.exists() else 'not linked'}")
+    print(f"TERM: {os.environ.get('TERM', 'unset')}")
+    print("Last verified commit:", manifest().get("revision", "unrecorded"))
+    if shutil.which("zellij", path=env["PATH"]):
+        args, zenv = zellij("setup", "--check", make_runtime=False)
+        run(*args, env=zenv)
+    try:
+        editor_check(RUNTIME_DATA, sync=False)
+    except sp.CalledProcessError:
+        return 1
+    return int(bool(missing))
+
+
+def clean(dry_run):
+    for path in DATA.glob(".candidate-*"):
+        if path.is_dir() and not path.is_symlink() and path.stat().st_uid == os.getuid():
+            print(f"Remove {path}")
+            if not dry_run:
+                shutil.rmtree(path)
+
+
+def uninstall(dry_run):
+    current = manifest()
+    if not current:
+        print("No RenormTerm deployment is registered.")
+        return
+    if current["root"] != str(ROOT):
+        raise RuntimeError("Deployment points to a different checkout")
+    args, env = zellij("list-sessions", "--short", "--no-formatting", make_runtime=False)
+    result = sp.run(args, env=env, text=True, capture_output=True)
+    sessions = result.stdout.splitlines()
+    active = [name for name in sessions if name.startswith(APP + "-")]
+    if active:
+        if not dry_run:
+            raise RuntimeError("Close RenormTerm sessions and save your work before uninstalling: " + ", ".join(active))
+        print("Active sessions: " + ", ".join(active))
+    for path in paths():
+        if owned_link(path, current["links"]):
+            print(f"Remove {path}")
+            if not dry_run:
+                path.unlink()
+    for path in (DATA, CACHE, STATE / "nvim", STATE / "zellij", STATE / "lazygit",
+                 STATE / "termpdf", STATE / "multiplexer"):
+        if path.is_dir() and not path.is_symlink() and path.stat().st_uid == os.getuid():
+            print(f"Remove {path}")
+            if not dry_run:
+                shutil.rmtree(path)
+    if not dry_run:
+        bash_hook(False)
+        MANIFEST.unlink()
+        for path in (CONFIG, STATE):
+            try:
+                path.rmdir()
+            except OSError:
+                pass
+
+
+def main():
+    action = sys.argv[1] if len(sys.argv) > 1 else "."
+    args = sys.argv[2:]
+    if action in ("-h", "--help"):
+        print("renorm [directory] | install | update | doctor | clean | uninstall | graphics-check")
+        return 0
+    if action in ("install", "update", "clean", "uninstall"):
+        parser = argparse.ArgumentParser(prog=f"renorm {action}")
+        parser.add_argument("--dry-run", action="store_true")
+        if action in ("install", "update"):
+            parser.add_argument("--local", action="store_true", help="Use already prepared dependencies")
+            parser.add_argument("--pilot", action="store_true", help="Leave the Bash startup file alone")
+        settings = parser.parse_args(args)
+        if settings.dry_run and action in ("install", "update"):
+            install(settings)
+            return 0
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if action in ("install", "update"):
+                if action == "update":
+                    if run("git", "-C", ROOT, "status", "--porcelain", capture_output=True).stdout:
+                        raise RuntimeError("Commit local changes before applying a locked update.")
+                    settings.pilot = not (HOME / ".bashrc").is_file() or HOOK not in (HOME / ".bashrc").read_bytes()
+                install(settings)
+            elif action == "clean":
+                clean(settings.dry_run)
+            else:
+                uninstall(settings.dry_run)
+        finally:
+            os.close(lock)
+        return 0
+    if action == "_zellij":
+        command, env = zellij(*args)
+        execute(*command, env=env)
+    undo_zellij_env()
+    if action == "doctor":
+        return doctor()
+    if action == "graphics-check":
+        launch(".", graphics=True)
+    if action == "_graphics":
+        graphics()
+    if action == "_view":
+        os.environ.update(editor_env())
+        view(*args)
+    if action == "_workspace-shell":
+        env = editor_env()
+        if args:
+            env["RENORM_PYTHON_ENV"] = args[0]
+        execute("bash", "--rcfile", ROOT / "config/shell/rc.bash", "-i", env=env)
+    if action in ("_edit", "_browse"):
+        env = editor_env()
+        if action == "_browse":
+            env["RENORM_BROWSE_RESULT"], env["RENORM_BROWSE_START"] = args
+        execute("nvim", "-u", ROOT / "config/nvim/init.lua", env=env)
+    launch(action)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, RuntimeError, sp.CalledProcessError) as error:
+        print(f"renorm: {error}", file=sys.stderr)
+        raise SystemExit(1)

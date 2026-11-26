@@ -1,0 +1,14 @@
+git
+neovim
+ripgrep
+fd-find
+fzf
+zoxide
+timg
+lazygit
+nodejs
+npm
+build-essential
+curl
+unzip
+fonts-dejavu-core
