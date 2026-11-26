@@ -12,3 +12,4 @@ build-essential
 curl
 unzip
 fonts-dejavu-core
+libglib2.0-bin

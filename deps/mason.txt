@@ -9,4 +9,4 @@ ruff@0.17.6
 shfmt@3.14.1
 stylua@2.6.0
 taplo@0.10.0
-tinymist@0.15.12
+tinymist@v0.15.12

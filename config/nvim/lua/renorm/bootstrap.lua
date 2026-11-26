@@ -19,7 +19,8 @@ function M.sync()
   for _, item in ipairs(vim.fn.readfile(vim.env.RENORM_ROOT .. "/deps/mason.txt")) do
     local name, version = item:match("^(.+)@([^@]+)$")
     local existing = receipt(name)
-    if not existing or not vim.endswith(existing.primary_source.id, "@" .. version) then
+    local source = existing and (existing.source or existing.primary_source)
+    if not source or not vim.endswith(source.id, "@" .. version) then
       wanted[name] = version
     end
   end
