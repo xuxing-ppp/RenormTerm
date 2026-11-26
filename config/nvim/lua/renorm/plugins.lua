@@ -37,9 +37,26 @@ local plugins = {
       callback = function() lint.try_lint() end,
     })
   end },
-  { "linux-cultist/venv-selector.nvim", ft = "python", opts = {
-    options = { picker = "snacks", enable_cached_venvs = true, cached_venv_automatic_activation = true },
-  } },
+  { "linux-cultist/venv-selector.nvim", ft = "python", opts = function()
+    local opts = {
+      options = { picker = "snacks", enable_cached_venvs = true, cached_venv_automatic_activation = true },
+      search = {},
+    }
+    local conda = vim.env.CONDA_EXE or vim.fn.exepath("conda")
+    if conda ~= "" then
+      local base = vim.fs.dirname(vim.fs.dirname(vim.fn.resolve(conda)))
+      for name, location in pairs({ base = base .. "/bin", envs = base .. "/envs" }) do
+        if vim.fn.isdirectory(location) == 1 then
+          opts.search["conda_install_" .. name] = {
+            command = "$FD '(^|/)python$' " .. vim.fn.shellescape(location)
+              .. " --full-path --max-depth 3 --color never",
+            type = "anaconda",
+          }
+        end
+      end
+    end
+    return opts
+  end },
   { "MeanderingProgrammer/render-markdown.nvim", ft = "markdown", opts = {} },
   { "nvim-mini/mini.pairs", event = "InsertEnter", opts = {} },
   { "lewis6991/gitsigns.nvim", event = { "BufReadPre", "BufNewFile" }, opts = {} },

@@ -6,7 +6,7 @@ markdownlint-cli2@0.24.2
 marksman@2026-02-08
 pyright@1.1.414
 ruff@0.17.6
-shfmt@3.14.1
-stylua@2.6.0
+shfmt@v3.14.1
+stylua@v2.6.0
 taplo@0.10.0
 tinymist@v0.15.12
