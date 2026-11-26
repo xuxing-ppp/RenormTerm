@@ -52,8 +52,10 @@ function M.shell()
   local cwd = require("renorm.project").root()
   if vim.o.columns < 105 and vim.env.RENORM_ENTRY then
     shell_tab = "Project shell"
-    local command = { "new-tab", "--name", "Project shell", "--cwd", cwd, "--close-on-exit", "--", vim.env.RENORM_ENTRY }
-    local result = M.action(vim.list_extend(command, args))
+    local quoted = vim.tbl_map(vim.json.encode, args)
+    local layout = "layout { pane command=" .. vim.json.encode(vim.env.RENORM_ENTRY)
+      .. " { args " .. table.concat(quoted, " ") .. "; close_on_exit true; } }"
+    local result = M.action({ "new-tab", "--name", shell_tab, "--cwd", cwd, "--layout-string", layout })
     if result and result.code == 0 then
       local tab = tonumber(vim.trim(result.stdout))
       for _, pane in ipairs(panes()) do
