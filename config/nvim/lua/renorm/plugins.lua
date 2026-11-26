@@ -67,7 +67,8 @@ local plugins = {
 }
 for _, spec in ipairs(plugins) do
   local name = spec[1]:match("[^/]+$")
-  spec.commit = assert(lock[name], name).commit
+  local pinned = assert(lock[name], name)
+  spec.branch, spec.commit = pinned.branch, pinned.commit
   if vim.env.RENORM_BOOTSTRAP == "1" then spec.lazy = true end
 end
 return plugins

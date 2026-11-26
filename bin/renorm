@@ -194,7 +194,7 @@ def view(kind, path):
     if not binary:
         raise RuntimeError("TermPDF is missing")
     if kind == "watch":
-        marks = CACHE / "preview/reader"
+        marks = path.parent / "reader"
         os.environ["XDG_STATE_HOME"] = str(marks)
     else:
         os.environ["XDG_STATE_HOME"] = str(STATE)
@@ -248,6 +248,7 @@ def missing_apt():
 def editor_check(runtime, sync=False):
     env = editor_env(runtime)
     if sync:
+        env["npm_config_cache"] = str(CACHE / "npm")
         env["RENORM_BOOTSTRAP"] = "1"
         lock = runtime / ".plugin-lock.json"
         shutil.copyfile(ROOT / "config/nvim/lazy-lock.json", lock)

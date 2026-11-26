@@ -1,5 +1,5 @@
 local M = {}
-local shell_pane
+local shell_pane, shell_tab
 
 function M.action(args)
   if not vim.env.ZELLIJ or not vim.env.RENORM_ENTRY then return nil end
@@ -41,6 +41,7 @@ end
 
 function M.shell()
   if M.pane(shell_pane) then
+    if shell_tab then M.action({ "go-to-tab-name", shell_tab }) end
     M.action({ "focus-pane-id", shell_pane })
     return
   end
@@ -50,6 +51,7 @@ function M.shell()
   if path then args[2] = path end
   local cwd = require("renorm.project").root()
   if vim.o.columns < 105 and vim.env.RENORM_ENTRY then
+    shell_tab = "Project shell"
     local command = { "new-tab", "--name", "Project shell", "--cwd", cwd, "--close-on-exit", "--", vim.env.RENORM_ENTRY }
     local result = M.action(vim.list_extend(command, args))
     if result and result.code == 0 then
@@ -57,12 +59,14 @@ function M.shell()
       for _, pane in ipairs(panes()) do
         if pane.tab_id == tab and terminal_id(pane) then
           shell_pane = terminal_id(pane)
-          return
+          break
         end
       end
+      vim.defer_fn(function() M.action({ "go-to-tab-name", shell_tab }) end, 100)
       return
     end
   end
+  shell_tab = nil
   local pane, err = M.open("Project shell", args, { cwd = cwd, direction = "down" })
   shell_pane = pane
   if not pane then vim.notify(err, vim.log.levels.ERROR) end

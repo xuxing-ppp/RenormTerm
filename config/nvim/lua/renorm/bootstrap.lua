@@ -10,8 +10,8 @@ local function receipt(name)
 end
 
 function M.sync()
-  require("lazy").restore({ wait = true, show = false })
   require("lazy").install({ wait = true, show = false, lockfile = true })
+  require("lazy").restore({ wait = true, show = false })
   local manager = require("mason")
   manager.setup({ install_root_dir = vim.env.RENORM_DATA .. "/mason", PATH = "skip" })
   local registry = require("mason-registry")
