@@ -53,8 +53,14 @@ function M.shell()
   if vim.o.columns < 105 and vim.env.RENORM_ENTRY then
     shell_tab = "Project shell"
     local quoted = vim.tbl_map(vim.json.encode, args)
-    local layout = "layout { pane command=" .. vim.json.encode(vim.env.RENORM_ENTRY)
-      .. " { args " .. table.concat(quoted, " ") .. "; close_on_exit true; } }"
+    local layout = table.concat({
+      "layout {",
+      "  pane command=" .. vim.json.encode(vim.env.RENORM_ENTRY) .. " {",
+      "    args " .. table.concat(quoted, " "),
+      "    close_on_exit true",
+      "  }",
+      "}",
+    }, "\n")
     local result = M.action({ "new-tab", "--name", shell_tab, "--cwd", cwd, "--layout-string", layout })
     if result and result.code == 0 then
       local tab = tonumber(vim.trim(result.stdout))
