@@ -32,7 +32,7 @@ def hints(data, graphics=False):
     return {mode: "\n".join(lines) for mode, lines in result.items()}
 
 
-def bindings(data, entry, session="", token=None, f8=False):
+def bindings(data, entry, session="", token=None, f8=False, quit_graphics=False):
     quote = json.dumps
     graphics = token is None
     reset = 'SwitchToMode "Normal";'
@@ -57,7 +57,7 @@ def bindings(data, entry, session="", token=None, f8=False):
             call = "ToggleFocusFullscreen;"
         elif graphics:
             call = (f'MoveFocus "{DIRECTIONS[action]}";' if action in DIRECTIONS
-                    else run(entry, "_manage", "graphics-exit"))
+                    else "Quit;" if quit_graphics else "")
         elif action in PROJECT:
             call = popup(action)
         else:

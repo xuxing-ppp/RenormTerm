@@ -14,7 +14,19 @@ RenormTerm opens project folders over SSH. Zellij provides the project interface
 renorm
 ```
 
-This release targets Ubuntu 26.04 on x86-64 and Neovim 0.11.6 or newer. Managed sessions use a user systemd manager with cgroup v2. The user manager must survive the last SSH logout for disconnected jobs to remain live. Run `renorm doctor` to check the host setup. Installation uses APT for missing system tools and the checked release and plugin locks for RenormTerm's user-space tools. Mason handles the language tools in `deps/mason.txt`. Installation may prompt for sudo to install missing Ubuntu packages. Existing Conda environments, project repositories, GPU drivers and CUDA Toolkit are managed separately.
+RenormTerm targets Ubuntu 26.04 on x86-64. Managed sessions require a user systemd manager and cgroup v2. The user manager must survive the last SSH logout for disconnected jobs to remain live.
+
+The installer shows the tools it found, their versions and compatibility, and the proposed changes. It reuses compatible public tools and any suitable existing private copies.
+
+| Command | How it handles missing dependencies |
+| --- | --- |
+| `./bin/renorm install --shared` | Preferred interactive mode. Uses APT or publishes an official release through `~/.local/bin`. |
+| `./bin/renorm install --private` | Puts supported portable tools in RenormTerm’s private runtime. System tools such as tmux and timg still use APT. |
+| `./bin/renorm install --manual` | Prints installation instructions and continues on a successful rerun. |
+
+Use `--dry-run` to preview the plan and repeat `--dep NAME=shared|private|manual` to choose a strategy for individual tools. For example, `--dep lazygit=shared` switches from a private Lazygit to a shared one. Unattended installs that need to add dependencies require an explicit mode or a previously saved strategy. APT requires sudo authorization.
+
+`deps/compatibility.json` lists the interface and minimum version requirements. `deps/tools.json` records the recommended downloads and SHA256 digests. A compatible user-installed version can be used with any mode. Neovim plugins, parsers, Mason language tools, and the bundled Zellij popup stay private. Existing project environments, repositories, and GPU tools are managed separately.
 
 The links in `$XDG_CONFIG_HOME/renormterm` point into the checkout. Run the installer again if the checkout moves. `renorm` opens the current directory. `renorm <path>` opens the specified folder. Symlink aliases open the same project, and a Git subdirectory can be its own project. Use `renorm -- <path>` for folders named like CLI commands.
 
@@ -41,7 +53,6 @@ Use Space in Neovim Normal mode or Ctrl-r anywhere in the RenormTerm workspace, 
 | `f f` | Find files |  |
 | `s g` | Search file contents |  |
 | `p p` | Toggle document preview | Saved file or open preview |
-| `p m` | Live Markdown preview | Markdown buffer |
 | `g g` | Open Git panel | Git repository |
 | `c f` | Format file | File buffer |
 | `c v` | Select Python interpreter | Python buffer |
@@ -102,6 +113,12 @@ New terminals open at the project root and can activate the interpreter selected
 
 Click a terminal to focus it for input. Use `Ctrl-\ Ctrl-n` to browse the terminal buffer in Normal mode. A drag selects text, and Esc leaves Visual mode. Press `i` from Normal mode to resume input. When the running program leaves the mouse wheel to RenormTerm, scroll up to open the persistent tmux history. The **Terminal history** shortcut `t u` opens the same output and supports search and copy. Close the history with `q` or Esc. Programs that enable mouse reporting receive their own events.
 
+## Apply ignore rules in Lazygit
+
+Press **I** or choose **Apply Ignore Rules** from Lazygit's **?** menu. **View** opens a popup that lists tracked and untracked ignored files separately. **Untrack (N)** removes the matching tracked files from the index and keeps their local copies. Press Esc or choose **Cancel** to close the menu.
+
+In the Files panel, press lowercase **i** on a file to add an ignore rule or untrack the file if it already matches one. **Move** appears when the matching rule is a literal path specific to that file and can be moved between `.gitignore` and `.git/info/exclude`. An unanchored basename such as `.nvimlog` can also match files in subdirectories, so the menu only offers **Untrack** and **Cancel** for that rule.
+
 ## GitHub in Lazygit
 
 Open Lazygit with Space g g or Ctrl-r g g. Press **G** for the GitHub menu or find it in **?**. For a repository with no remote, choose **Publish to GitHub**. The editable name starts with the current Git repository's directory name, including when Lazygit is open in a nested repository. Visibility defaults to **Private**. Review the active GitHub.com account, repository, visibility and branch before choosing Publish.
@@ -152,24 +169,26 @@ For these interaction changes, run `python3 tests/project-host.py` on Ubuntu wit
 
 ## Previews
 
-Typst PDF previews debounce typing and keep the last good rendering after errors. Markdown PDF previews refresh on save. Space p m opens a live text preview of the unsaved Markdown buffer in Neovim. Add a user-local `$XDG_CONFIG_HOME/renormterm/local.lua` to set `vim.g.renorm_typst_save_only = true` or `vim.g.renorm_markdown_font`. XDG defaults apply if the variables are unset. Layout selection uses terminal width.
+Typst PDF previews debounce typing and keep the last good rendering after errors. Markdown renders live in the Neovim buffer. Space p p toggles Typst, PDF and image previews. Add a user-local `$XDG_CONFIG_HOME/renormterm/local.lua` to set `vim.g.renorm_typst_save_only = true`. XDG defaults apply if the variables are unset. Layout selection uses terminal width.
 
 ## Maintain and move
 
-- `renorm doctor` checks component availability, configuration, parser installation, links and the last verified Git commit.
-- Review and commit lock or configuration changes before `renorm update`. The command does not pull, reset or stash the checkout. It verifies candidate runtime dependencies before swapping them in. Configuration itself follows the checked-out Git files. To roll back configuration, save any local edits, switch to the intended Git revision and run the installer there.
+- `renorm doctor` shows the selected tools, paths, versions, compatibility and ownership. Use `--full` to run isolated functional checks and verify the editor runtime.
+- Review and commit lock or configuration changes before `renorm update`. The command does not pull, reset or stash the checkout. It rechecks dependencies, keeps compatible selections and their saved installation strategies, and verifies the private runtime before swapping it in. Use `renorm install` to repair shared dependencies or change a strategy. Configuration itself follows the checked-out Git files. To roll back configuration, save any local edits, switch to the intended Git revision and run the installer there.
 - `renorm clean --dry-run` lists disposable RenormTerm runtime items. Run without the flag to remove them.
-- Save work and stop projects before `renorm uninstall`. Preview its scope with `--dry-run`. Uninstall asks before deleting saved recovery records. For scripts, `--confirm-remove-recovery` approves that deletion while retaining the checks for live sessions and tasks. Uninstall removes the recorded deployment and its data, leaving the checkout, user overrides, and shared system packages. Check a migration package for instructions to recover an older terminal environment.
+- Save work and stop projects before `renorm uninstall`. Preview its scope with `--dry-run`. Uninstall asks before deleting saved recovery records. For scripts, `--confirm-remove-recovery` approves that deletion while retaining the checks for live sessions and tasks. Uninstall keeps the checkout, user overrides and shared software by default. Run `renorm uninstall --dry-run --remove-shared NAME` to preview optional removal of recorded shared additions. Repeat `--remove-shared` as needed. APT removals are simulated and checked for reverse dependencies. Scripts use `--confirm-remove-shared` to approve the optional removal. Shared releases remain directly runnable after default uninstall.
 - Existing managed terminals and their task scopes are reused during migration. Legacy outer shell panes remain live. Save work and exit those shells when safe before closing the last project client. Old editor recovery files remain available for manual recovery if their contents could not be imported as static layout data.
 - `./bin/renorm install --pilot` deploys without editing Bash startup; inside RenormTerm, its shell still provides `y`. The `--local` flag uses a pre-provisioned RenormTerm runtime for offline migration checks.
 
 ## SSH graphics and known limits
 
+Graphics checks use disposable Zellij and XDG directories. Exit with Ctrl-r w q or close the client to release the test resources. Run `renorm test-reap --dry-run` to inspect abandoned runs, then `renorm test-reap` to remove them. Active tests are skipped.
+
 Use `renorm graphics-check` from the SSH shell to try PDF and Kitty image previews. Ghostty and VVTerm can use the same keyboard prefixes. Stay inside one connection tab in VVTerm Free. Color and image support depend on the actual terminal and multiplexer connection; check both fullscreen and split panes, orientation changes, and reconnecting. A host reboot can restore saved editor state and layout but cannot revive a running computation. CUDA completion depends on the project's compile database and headers, and GPU tests require a working driver and device.
 
 ### Rebuild the native popup
 
-The bundled `config/zellij/popup/renorm-popup.wasm` uses the same Zellij API version pinned in `deps/tools.json`. When changing the popup source, rebuild the artifact from the Cargo lockfile on a development machine with the `wasm32-wasip1` target installed.
+The bundled `config/zellij/popup/renorm-popup.wasm` is built against the Zellij API recorded in its Cargo lockfile. When changing the popup source, rebuild the artifact from the Cargo lockfile on a development machine with the `wasm32-wasip1` target installed.
 
 ```bash
 cargo build --locked --release --target wasm32-wasip1 --manifest-path config/zellij/popup/Cargo.toml

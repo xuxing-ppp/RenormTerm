@@ -341,6 +341,17 @@ local function test()
   assert(terminals.modified() ~= "[]")
   vim.cmd.bwipeout({ bang = true })
   wait("welcome after draft closed", welcome)
+
+  local markdown = root .. "/sample.md"
+  vim.fn.writefile({ "# Heading", "", "Paragraph" }, markdown)
+  vim.cmd.edit(vim.fn.fnameescape(markdown))
+  api.nvim_win_set_cursor(0, { 3, 0 })
+  wait("Markdown renders in the current buffer", function()
+    local namespace = api.nvim_get_namespaces()["render-markdown.nvim"]
+    return namespace and #api.nvim_buf_get_extmarks(0, namespace, 0, -1, {}) > 0
+  end)
+  assert(require("render-markdown.api").preview == nil)
+  assert(vim.fn.maparg("<Space>pm", "n") == "")
 end
 
 api.nvim_create_autocmd("VimEnter", { once = true, callback = function()

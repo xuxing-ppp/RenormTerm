@@ -15,14 +15,12 @@ local actions = {
   find = function() Snacks.picker.files({ cwd = project.root() }) end,
   grep = function() Snacks.picker.grep({ cwd = project.root() }) end,
   preview = function() require("renorm.preview").toggle("") end,
-  markdown = function() vim.cmd("RenderMarkdown preview") end,
   git = function() require("renorm.git").open() end,
   format = function() require("conform").format() end,
   python = function() vim.cmd.VenvSelect() end,
   diagnostics = vim.diagnostic.setloclist,
 }
 local conditions = {
-  markdown = function() return vim.bo.filetype == "markdown" end,
   format = main_file,
   python = function() return vim.bo.filetype == "python" end,
   diagnostics = main_file,

@@ -1,0 +1,24 @@
+{
+  "nvim": {"minimum": "0.11.6"},
+  "zellij": {
+    "minimum": "0.46.1",
+    "interfaces": [
+      [["attach", "--help"], ["--create-background"]],
+      [["options", "--help"], ["--keybinds-preset"]],
+      [["action", "list-panes", "--help"], ["--json", "--all"]],
+      [["prompt", "--help"], ["notify"]]
+    ]
+  },
+  "tree-sitter": {"minimum": "0.26.1", "interfaces": [[["generate", "--help"], ["--abi"]]]},
+  "typst": {"interfaces": [[["compile", "--help"], ["--root"]]]},
+  "termpdf": {"interfaces": [[["--help"], ["--watch", "--force-kitty"]]]},
+  "tmux": {"version": "-V"},
+  "timg": {"interfaces": [[["--help"], ["--frames", "--threads"]]]},
+  "lazygit": {"interfaces": [[["--help"], ["--use-config-file"]]]},
+  "gh": {"interfaces": [[["auth", "switch", "--help"], []], [["pr", "create", "--help"], []]]},
+  "fzf": {"interfaces": [[["--help"], ["--bash"]]]},
+  "rg": {"interfaces": [[["--help"], ["--files", "--json"]]]},
+  "fd": {"aliases": ["fdfind"], "interfaces": [[["--help"], ["--hidden"]]]},
+  "zoxide": {"interfaces": [[["init", "--help"], ["shell"]]]},
+  "unzip": {"version": "-v"}
+}

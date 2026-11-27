@@ -24,6 +24,7 @@ from renorm_client import Client
 import renorm_display as display
 import renorm_prompt
 import renorm_reclaim as reclaim
+import renorm_test
 
 
 SSH_KEYS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "SSH_AUTH_SOCK")
@@ -142,9 +143,9 @@ class Manager:
     def unit(self, kind, key=""):
         return f"renorm-{self.tag}-{kind}{'-' + key if key else ''}.scope"
 
-    @staticmethod
-    def systemctl(*args, timeout=15):
-        return sp.run(["systemctl", "--user", *args], text=True, capture_output=True, timeout=timeout)
+    def systemctl(self, *args, timeout=15):
+        return sp.run([self.app.tool_command("systemctl"), "--user", *args], text=True,
+                      capture_output=True, timeout=timeout)
 
     def scope_info(self, kind, key=""):
         result = self.systemctl("show", self.unit(kind, key), "-p", "LoadState",
@@ -197,8 +198,10 @@ class Manager:
         raise error
 
     def scoped(self, kind, key="", stop_timeout="2s"):
-        return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
-                "-p", f"TimeoutStopSec={stop_timeout}", "--unit", self.unit(kind, key), "--"]
+        argv = [self.app.tool_command("systemd-run"), "--user", "--scope", "--quiet", "--collect"]
+        if path := renorm_test.current():
+            argv += ["--slice", renorm_test.slice_name(path)]
+        return argv + ["-p", f"TimeoutStopSec={stop_timeout}", "--unit", self.unit(kind, key), "--"]
 
     def stop_scope(self, kind, key="", expected=None):
         group, instance, members = self.scope_snapshot(kind, key, expected)
@@ -220,8 +223,8 @@ class Manager:
         argv, env = self.app.zellij(*args, **options)
         return command(argv, env=env)
 
-    def zellij_sessions(self):
-        result = self.zellij("list-sessions", "--no-formatting")
+    def zellij_sessions(self, **options):
+        result = self.zellij("list-sessions", "--no-formatting", **options)
         output = result.stdout.strip()
         empty = "no active zellij sessions found"
         if output.lower().rstrip(".") == empty or (not output and empty in result.stderr.lower()):
@@ -1162,8 +1165,12 @@ class Manager:
             raise RuntimeError(result.stderr.strip() or "Could not complete the management operation")
 
     def worker_args(self, *options):
-        argv = ["systemd-run", "--user", "--quiet", "--collect", *options]
-        for key in ("PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
+        argv = [self.app.tool_command("systemd-run"), "--user", "--quiet", "--collect", *options]
+        if path := renorm_test.current():
+            argv += ["--slice", renorm_test.slice_name(path)]
+            if any(option.startswith("--on-") for option in options):
+                argv += [f"--timer-property=Description={renorm_test.description(path)}"]
+        for key in ("RENORM_TEST_RUN", "TMPDIR", "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
                     "RENORM_ORIGINAL_XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
             if key in os.environ:
                 argv += ["--setenv", f"{key}={os.environ[key]}"]
@@ -1409,10 +1416,6 @@ class Manager:
     def menu(self, action, token=None, origin=None):
         origin = origin or self.origin()
         if origin is None:
-            if os.environ.get("ZELLIJ_SESSION_NAME") == "renormterm-graphics" and action == "graphics-exit":
-                self.zellij("kill-session", "renormterm-graphics")
-            return
-        if action == "graphics-exit":
             return
         if action.startswith("shortcut:"):
             token = self.identify_client(origin, token)

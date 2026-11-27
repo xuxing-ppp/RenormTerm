@@ -32,11 +32,60 @@
       "gzip": true
     },
     {
-      "name": "pandoc",
-      "url": "https://github.com/jgm/pandoc/releases/download/3.7.0.2/pandoc-3.7.0.2-linux-amd64.tar.gz",
-      "sha256": "8f8f67fdd540b6519326b0ac49d5c55c5d5d15e43920e80a086e02c8aff83268",
+      "name": "nvim",
+      "url": "https://github.com/neovim/neovim/releases/download/v0.12.6/nvim-linux-x86_64.tar.gz",
+      "sha256": "474430d53e6264f6d6dd18db42d6dc9df3a1b56ca9e88a325bbf860e1a811d87",
       "members": [
-        "pandoc-3.7.0.2/bin/pandoc"
+        "nvim-linux-x86_64/bin/nvim"
+      ],
+      "tree": "nvim-linux-x86_64"
+    },
+    {
+      "name": "lazygit",
+      "url": "https://github.com/jesseduffield/lazygit/releases/download/v0.66.3/lazygit_0.66.3_linux_x86_64.tar.gz",
+      "sha256": "0a23f429a95f0d09db298b3c291536d818de066aa5a85c255806f0490ff6656b",
+      "members": [
+        "lazygit"
+      ]
+    },
+    {
+      "name": "gh",
+      "url": "https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_linux_amd64.tar.gz",
+      "sha256": "a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033",
+      "members": [
+        "gh_2.106.0_linux_amd64/bin/gh"
+      ]
+    },
+    {
+      "name": "fzf",
+      "url": "https://github.com/junegunn/fzf/releases/download/v0.75.0/fzf-0.75.0-linux_amd64.tar.gz",
+      "sha256": "0d6640f83582d991cf429754baad64b07e3a4e439a6019670f4b91da1314141c",
+      "members": [
+        "fzf"
+      ]
+    },
+    {
+      "name": "rg",
+      "url": "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz",
+      "sha256": "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0",
+      "members": [
+        "ripgrep-16.0.0-x86_64-unknown-linux-musl/rg"
+      ]
+    },
+    {
+      "name": "fd",
+      "url": "https://github.com/sharkdp/fd/releases/download/v10.5.2/fd-v10.5.2-x86_64-unknown-linux-musl.tar.gz",
+      "sha256": "7e2d07fa2b8807642aaec67b7e2972a9fbe4db26fcb340a7372392db42b26694",
+      "members": [
+        "fd-v10.5.2-x86_64-unknown-linux-musl/fd"
+      ]
+    },
+    {
+      "name": "zoxide",
+      "url": "https://github.com/ajeetdsouza/zoxide/releases/download/v0.10.0/zoxide-0.10.0-x86_64-unknown-linux-musl.tar.gz",
+      "sha256": "2d93385b99f3e82cf2701609a1bffcad863fbeb75aa3fe7eb6be4d29be68b1ae",
+      "members": [
+        "zoxide"
       ]
     }
   ]

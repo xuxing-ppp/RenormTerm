@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Regression tests for tool selection and shared/non-owned cleanup."""
+
+from contextlib import redirect_stdout
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "bin"))
+spec = spec_from_loader("renorm", SourceFileLoader("renorm", str(ROOT / "bin/renorm")))
+app = module_from_spec(spec)
+sys.modules["renorm"] = app
+spec.loader.exec_module(app)
+from renorm_deps import Dependencies, shared_cleanup, write_selection
+
+
+class DependencyTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.runtime = self.home / "runtime"
+        self.runtime.mkdir()
+        self.public = self.home / ".local/bin"
+        self.public.mkdir(parents=True)
+        self.deps = Dependencies(SimpleNamespace(ROOT=ROOT, HOME=self.home,
+                                 ENTRY=self.public / "renorm", STATE=self.home,
+                                 RUNTIME_DATA=self.runtime, Manager=app.Manager))
+
+    def tool(self, path, version):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{version}'\n")
+        path.chmod(0o755)
+        return path
+
+    def test_reuse_compatible_candidate_and_preserve_update_selection(self):
+        old = self.tool(self.public / "nvim", "NVIM v0.10.0")
+        shared = self.tool(self.home / "other/nvim", "NVIM v0.12.0")
+        private = self.tool(self.runtime / "bin/nvim", "NVIM v0.11.6")
+        self.deps.base_path = [old.parent, shared.parent]
+        self.deps.names = ["nvim"]
+        self.deps.libraries = {}
+        with redirect_stdout(io.StringIO()):
+            selected, _ = self.deps.scan()
+            self.assertEqual(selected["nvim"], shared)
+            selected, _ = self.deps.scan({"nvim": self.deps.encode(private)})
+            self.assertEqual(selected["nvim"], private)
+
+    def test_selection_is_relocatable_and_does_not_fall_through(self):
+        path = self.tool(self.runtime / "bin/typst", "selected")
+        write_selection(self.runtime, {"typst": "bin/typst"}, {"policy": {"default": "private"}})
+        new_runtime = self.runtime.rename(self.home / "relocated")
+        self.tool(self.public / "typst", "other")
+        env = dict(os.environ, PATH=f"{new_runtime}/commands:{self.public}:/usr/bin")
+        self.assertEqual(subprocess.check_output(["typst"], env=env, text=True).strip(), "selected")
+        (new_runtime / path.relative_to(self.runtime)).unlink()
+        self.assertNotEqual(subprocess.run(["typst"], env=env, capture_output=True).returncode, 0)
+
+    def test_default_retains_shared_tool_and_replaced_tool_is_ineligible(self):
+        with patch.object(self.deps, "unpack", side_effect=lambda n, p: self.tool(p / n, "original")):
+            path = self.deps.publish("typst")
+        with patch("renorm_deps.os.isatty", return_value=False), redirect_stdout(io.StringIO()):
+            shared_cleanup(self.deps, [], False, False, None)
+            self.assertEqual(subprocess.check_output([path], text=True).strip(), "original")
+            self.tool(path.resolve(), "replacement")
+            with self.assertRaisesRegex(RuntimeError, "Shared removal is unavailable"):
+                shared_cleanup(self.deps, ["typst"], True, True, None)
+        self.assertTrue(path.is_symlink())
+
+    def test_explicit_shared_cleanup_removes_unchanged_bundle(self):
+        with patch.object(self.deps, "unpack", side_effect=lambda n, p: self.tool(p / n, "original")):
+            path = self.deps.publish("typst")
+        entry = path.resolve()
+        with redirect_stdout(io.StringIO()):
+            shared_cleanup(self.deps, ["typst"], True, False, None)
+            self.assertTrue(path.is_symlink())
+            shared_cleanup(self.deps, ["typst"], False, True, None)
+        self.assertFalse(path.is_symlink())
+        self.assertFalse(entry.exists())
+
+    def test_apt_collateral_removal_is_rejected(self):
+        self.deps.records["apt"]["tool"] = ["installed", "2", False]
+        result = SimpleNamespace(returncode=0, stdout="Reverse Depends:\n  user-package")
+        with patch.object(self.deps, "apt_owned", return_value={"tool"}), patch(
+                "renorm_deps.probe", return_value=result), patch(
+                "renorm_deps.apt_plan", return_value=[["Remv", "tool"], ["Remv", "user-package"]]), patch(
+                "renorm_deps.apt_apply") as apply, redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "outside the selected removal"):
+                shared_cleanup(self.deps, ["tool"], False, True, None)
+            apply.assert_not_called()
+
+    def test_apt_partial_changes_are_recorded(self):
+        before = {"user-tool": ["installed", "1", False]}
+        after = dict(before, tool=["installed", "2", False], indirect=["installed", "3", True])
+        with patch("renorm_deps.package_state", side_effect=[before, after]), patch(
+                "renorm_deps.apt_apply", return_value=1):
+            with self.assertRaisesRegex(RuntimeError, "APT failed"):
+                self.deps.install_apt(["tool"], [["Inst", "tool", "(2"], ["Inst", "indirect", "(3"]])
+        self.assertEqual(self.deps.records["apt"], {key: after[key] for key in ("tool", "indirect")})
+        self.assertTrue(self.deps.receipt.is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

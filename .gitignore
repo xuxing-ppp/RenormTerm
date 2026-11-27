@@ -3,6 +3,7 @@
 *.key
 *.pem
 *.log
+.nvimlog
 *.swp
 *.tmp
 *.tar.gz

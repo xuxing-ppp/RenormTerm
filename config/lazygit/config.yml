@@ -5,6 +5,32 @@ git:
   autoFetch: false
   autoRefresh: true
 customCommands:
+  - key: 'i'
+    context: files
+    description: Ignore, untrack, or move the selected file's ignore rule
+    prompts:
+      - type: menuFromCommand
+        title: Ignore or exclude file
+        key: Selection
+        command: 'renorm _apply-ignore-rules file-menu {{ .SelectedFile.Name | quote }}'
+        filter: '^(\S+)\t(.+)$'
+        valueFormat: '{{ .group_1 }}'
+        labelFormat: '{{ .group_2 }}'
+    command: 'renorm _apply-ignore-rules {{ .Form.Selection | quote }} {{ .SelectedFile.Name | quote }}'
+  - key: 'I'
+    context: global
+    description: Apply Ignore Rules (view or untrack ignored files)
+    prompts:
+      - type: menuFromCommand
+        title: Apply Ignore Rules — Untrack keeps local files
+        key: Selection
+        command: renorm _apply-ignore-rules preview
+        filter: '^(\S+)\t(.+)$'
+        valueFormat: '{{ .group_1 }}'
+        labelFormat: '{{ .group_2 }}'
+    command: 'renorm _apply-ignore-rules {{ if eq .Form.Selection "view" }}view{{ else }}apply {{ .Form.Selection | quote }}{{ end }}'
+    output: popup
+    outputTitle: Ignored files
   - key: 'G'
     description: 'GitHub'
     commandMenu:

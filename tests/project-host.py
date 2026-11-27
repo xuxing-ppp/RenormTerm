@@ -18,7 +18,6 @@ import signal
 import struct
 import subprocess
 import sys
-import tempfile
 import termios
 import time
 
@@ -29,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / "bin/renorm"
 sys.path.insert(0, str(ENTRY.parent))
 import renorm_reclaim as reclaim
+import renorm_test
 from renorm_display import ANSI, display_width
 
 
@@ -170,20 +170,10 @@ def isolated_environment(base, runtime):
     try:
         if not previous.get("DBUS_SESSION_BUS_ADDRESS"):
             os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={session_runtime}/bus"
-        for name in tuple(os.environ):
-            if name.startswith(("ZELLIJ", "TMUX", "RENORM_", "NVIM")):
-                os.environ.pop(name, None)
-        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
-            folder = base / key[4:8].lower()
-            folder.mkdir(mode=0o700, exist_ok=True)
-            os.environ[key] = str(folder)
-        (base / "runtime").mkdir(mode=0o700)
-        os.environ["RENORM_ORIGINAL_XDG_RUNTIME_DIR"] = str(base / "runtime")
-        os.environ.setdefault("XDG_RUNTIME_DIR", session_runtime)
-        # STATE and DATA intentionally differ even though both are private.
-        data = Path(os.environ["XDG_DATA_HOME"]) / "renormterm"
-        data.mkdir()
-        (data / "runtime").symlink_to(runtime, target_is_directory=True)
+        isolated = renorm_test.environment(base, runtime)
+        isolated.setdefault("XDG_RUNTIME_DIR", session_runtime)
+        os.environ.clear()
+        os.environ.update(isolated)
         yield
     finally:
         os.environ.clear()
@@ -382,12 +372,25 @@ def lifecycle(manager, source, destination):
     assert manager.editor(project, "mode()") == "n"
     third.keys(b"i")
     eventually("i restores terminal input", lambda: manager.editor(project, "mode()") == "t")
-    third.keys(b"\x1b[<0;30;3M")
+    # Screen rows from Neovim start after Zellij's one-row project bar.
+    find_output = """(function()
+        for i, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+          if vim.trim(line) == 'click-input' then
+            local pos = vim.fn.screenpos(0, i, 1)
+            if pos.row > 0 then return pos.col .. ',' .. (pos.row + 1) end
+          end
+        end
+        return ''
+      end)()"""
+    drag_position = "luaeval(" + json.dumps(find_output) + ")"
+    cell = eventually("terminal output is visible for dragging", lambda: manager.editor(project, drag_position))
+    x, y = map(int, cell.split(","))
+    third.keys(f"\x1b[<0;{x};{y}M".encode())
     eventually("terminal drag press was processed", lambda: manager.editor(project, "mode()") == "n")
-    third.keys(b"\x1b[<32;49;5M")
+    third.keys(f"\x1b[<32;{x + 6};{y}M".encode())
     eventually("drag selects terminal text",
                lambda: manager.editor(project, "mode()") == "v")
-    third.keys(b"\x1b[<0;49;5m")
+    third.keys(f"\x1b[<0;{x + 6};{y}m".encode())
     third.keys(b"\x1b")
     eventually("left Visual mode", lambda: manager.editor(project, "mode()") == "n")
     third.keys(b"i")
@@ -563,11 +566,7 @@ def thaw_guard(manager, identifier):
             post = f"--property=ExecStopPost=:{ENTRY} _thaw_terminal"
             options = ("--unit", service, "--property=Type=exec",
                        "--property=RuntimeMaxSec=3s", "--property=TimeoutStopSec=2s", post)
-            environment = ["--setenv=" + key + "=" + os.environ[key] for key in (
-                "PATH", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
-                "RENORM_ORIGINAL_XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")]
-            subprocess.run(["systemd-run", "--user", "--quiet", "--collect", *options,
-                            *environment, "--", "sleep", "30"], check=True)
+            subprocess.run(manager.worker_args(*options) + ["--", "sleep", "30"], check=True)
             supervisor = manager.systemctl("show", "-P", "InvocationID", service + ".service").stdout.strip()
             assert supervisor
             with manager.locked():
@@ -621,8 +620,12 @@ def main():
     subprocess.run(["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL, check=True)
     if not deployment.RUNTIME_DATA.is_dir():
         raise SystemExit("Install the RenormTerm dependencies before running this test")
-    with tempfile.TemporaryDirectory(prefix="rt-", dir="/tmp") as tmp:
-        base = Path(tmp)
+    if renorm_test.current() is None:
+        status = renorm_test.supervise(sys.executable, __file__)
+        if status:
+            raise SystemExit(status)
+    else:
+        base = renorm_test.worker()
         with isolated_environment(base, deployment.RUNTIME_DATA):
             app = load_app("renorm_isolated")
             manager = app.manager()
@@ -649,6 +652,7 @@ def main():
                         manager.zellij("kill-session", project)
                         manager.stop_scope("workspace", project)
                 manager.stop_scope("backend")
+        return
     if args.record:
         manager = deployment.manager()
         with manager.locked():

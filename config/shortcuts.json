@@ -6,7 +6,6 @@
     ["f f","find","Find files"],
     ["s g","grep","Search file contents"],
     ["p p","preview","Toggle document preview","Saved file or open preview"],
-    ["p m","markdown","Live Markdown preview","Markdown buffer"],
     ["g g","git","Open Git panel","Git repository"],
     ["c f","format","Format file","File buffer"],
     ["c v","python","Select Python interpreter","Python buffer"],

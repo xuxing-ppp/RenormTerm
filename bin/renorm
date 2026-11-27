@@ -4,7 +4,6 @@
 import argparse
 from contextlib import suppress
 import fcntl
-import gzip
 import hashlib
 import json
 import os
@@ -14,7 +13,6 @@ import signal
 import stat
 import subprocess as sp
 import sys
-import tarfile
 import tempfile
 import termios
 import tty
@@ -22,7 +20,9 @@ import tty
 # The installed entry point runs from the checkout.
 sys.dont_write_bytecode = True
 
+import renorm_deps
 import renorm_keys
+import renorm_test
 from renorm_manage import Manager
 from renorm_reclaim import status as reclaim_status
 
@@ -86,10 +86,16 @@ def editor_env(runtime=RUNTIME_DATA):
     env.update(NVIM_APPNAME=APP + "/nvim", RENORM_ROOT=str(ROOT), RENORM_ENTRY=str(ROOT / "bin/renorm"),
                RENORM_DATA=str(runtime), RENORM_STATE=str(STATE), RENORM_CACHE=str(CACHE))
     env["PATH"] = os.pathsep.join(map(str, dict.fromkeys((
-        runtime / "bin", runtime / "mason/bin", ROOT / "bin", ENTRY.parent,
+        runtime / "commands", runtime / "mason/bin", ROOT / "bin", ENTRY.parent,
+        *((runtime / "bin",) if not (runtime / "commands").is_dir() else ()),
         *map(Path, env["PATH"].split(os.pathsep)),
     ))))
     return env
+
+
+def tool_command(name):
+    entry = RUNTIME_DATA / "commands" / name
+    return str(entry) if entry.is_file() else name
 
 
 def prepare_nvim_log(directory, names):
@@ -201,7 +207,8 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
         Manager.private(config)
         target = config / "config.kdl"
         contents = (source / "config.kdl").read_text()
-        contents += "\n" + renorm_keys.bindings(shortcuts, str(ROOT / "bin/renorm"))
+        contents += "\n" + renorm_keys.bindings(shortcuts, str(ROOT / "bin/renorm"),
+                                                quit_graphics=layout == "graphics")
         plugin = source / "popup/renorm-popup.wasm"
         url = json.dumps(plugin.as_uri(), ensure_ascii=False)
         entry = json.dumps(str(ROOT / "bin/renorm"), ensure_ascii=False)
@@ -243,16 +250,16 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
     return command + list(args), env
 
 
-def launch(directory, graphics=False):
+def launch(directory):
     if not os.isatty(0):
         raise RuntimeError("A terminal is required. Use ssh -t from a remote client.")
-    if not graphics:
-        control = manager()
-        return control.open(directory)
-    if os.environ.get("ZELLIJ"):
+    return manager().open(directory)
+
+
+def graphics_check():
+    if not os.isatty(0) or os.environ.get("ZELLIJ"):
         raise RuntimeError("Run the graphics check from the SSH shell, outside Zellij.")
-    args, env = zellij("attach", "--create", f"{APP}-graphics", layout="graphics")
-    execute(*args, env=env)
+    return renorm_test.supervise(str(ROOT / "bin/renorm"), "_graphics-start", str(RUNTIME_DATA))
 
 
 def graphics():
@@ -262,7 +269,10 @@ def graphics():
     print("renorm _view image /usr/share/pixmaps/nvidia-settings.png")
     print("Use any local scanned PDF and large image to repeat the check. q closes the viewer.")
     sys.stdout.flush()
-    execute("bash", "--rcfile", ROOT / "config/shell/rc.bash", "-i", env=editor_env())
+    path = renorm_test.worker()
+    env = editor_env()
+    env.update(HISTFILE=str(path / "history"), XDG_RUNTIME_DIR=str(path / "run"))
+    execute("bash", "--rcfile", ROOT / "config/shell/rc.bash", "-i", env=env)
 
 
 def image_view(path):
@@ -325,51 +335,6 @@ def view(kind, path):
     execute(binary, "--force-kitty", *(["--watch"] if kind == "watch" else []), path)
 
 
-def get_external(destination):
-    destination.mkdir(parents=True, exist_ok=True)
-    import platform
-    import urllib.request
-
-    for item in json.loads((ROOT / "deps/tools.json").read_text())[platform.machine()]:
-        name = item["name"]
-        with urllib.request.urlopen(item["url"], timeout=60) as response:
-            payload = response.read()
-        if hashlib.sha256(payload).hexdigest() != item["sha256"]:
-            raise RuntimeError(f"Checksum mismatch: {name}")
-        with tempfile.TemporaryDirectory(dir=destination) as tmp:
-            bundle = Path(tmp) / "archive"
-            bundle.write_bytes(payload)
-            if item.get("gzip"):
-                (destination / name).write_bytes(gzip.decompress(payload))
-            else:
-                with tarfile.open(bundle) as archive:
-                    for member in item["members"]:
-                        content = archive.extractfile(member)
-                        if content is None:
-                            raise RuntimeError(f"Missing archive member: {member}")
-                        (destination / Path(member).name).write_bytes(content.read())
-            (destination / name).chmod(0o755)
-
-
-def missing_apt():
-    packages = (ROOT / "deps/apt.txt").read_text().split()
-    missing = []
-    probes = {
-        "nodejs": ("node",), "npm": ("npm",), "lazygit": ("lazygit",),
-        "gh": ("gh",),
-        "build-essential": ("cc", "c++", "make"),
-    }
-    for package in packages:
-        if package in probes and all(shutil.which(
-            name, path=editor_env()["PATH"]) for name in probes[package]):
-            continue
-        result = sp.run(["dpkg-query", "-W", "-f=${db:Status-Status}", package],
-                        text=True, capture_output=True)
-        if result.stdout != "installed":
-            missing.append(package)
-    return missing
-
-
 def editor_check(runtime, sync=False):
     env = nvim_env(runtime)
     if sync:
@@ -392,22 +357,23 @@ def editor_check(runtime, sync=False):
 
 
 def install_lazy(runtime):
+    env = editor_env(runtime)
     directory = runtime / "lazy/lazy.nvim"
     lock = json.loads((ROOT / "config/nvim/lazy-lock.json").read_text())
     commit = lock["lazy.nvim"]["commit"]
     if not (directory / ".git").exists():
         directory.mkdir(parents=True)
-        run("git", "init", "-q", directory)
-        run("git", "-C", directory, "remote", "add", "origin", "https://github.com/folke/lazy.nvim.git")
+        run("git", "init", "-q", directory, env=env)
+        run("git", "-C", directory, "remote", "add", "origin", "https://github.com/folke/lazy.nvim.git", env=env)
     found = sp.run(["git", "-C", directory, "cat-file", "-e", f"{commit}^{{commit}}"],
-                   stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+                   stdout=sp.DEVNULL, stderr=sp.DEVNULL, env=env)
     if found.returncode:
-        run("git", "-C", directory, "fetch", "--depth=1", "origin", commit)
-    run("git", "-C", directory, "checkout", "--detach", commit, "-q")
+        run("git", "-C", directory, "fetch", "--depth=1", "origin", commit, env=env)
+    run("git", "-C", directory, "checkout", "--detach", commit, "-q", env=env)
 
 
 def lock_hash():
-    files = ("deps/apt.txt", "deps/tools.json", "deps/mason.txt", "config/nvim/lazy-lock.json")
+    files = ("deps/mason.txt", "config/nvim/lazy-lock.json")
     digest = hashlib.sha256()
     for file in files:
         digest.update((ROOT / file).read_bytes())
@@ -423,19 +389,128 @@ def relocate_links(stage):
                 path.symlink_to(os.path.relpath(target, path.parent))
 
 
-def setup_runtime(local):
-    if local:
-        if not shutil.which("tmux", path=editor_env()["PATH"]):
-            raise RuntimeError("tmux is required. Install it before using --local.")
-        editor_check(RUNTIME_DATA)
+def dependency_plan(options):
+    deps = renorm_deps.Dependencies(sys.modules[__name__])
+    saved = deps.saved()
+    policy = saved.get("policy", {})
+    default = options.mode or policy.get("default", "shared")
+    overrides = dict(policy.get("overrides", {}))
+    overrides.update(options.dep)
+    unknown = overrides.keys() - set(deps.names)
+    if unknown:
+        raise RuntimeError("Unknown dependencies: " + ", ".join(sorted(unknown)))
+    promote = {name for name, mode in options.dep if mode == "shared"}
+    maintain = options.update or options.local or os.environ.get("ZELLIJ_SESSION_NAME")
+    previous = dict(saved.get("selected", {}))
+    if not maintain:
+        previous = {name: path for name, path in previous.items() if Path(path).is_absolute() or
+                    overrides.get(name, default) == "private"}
+    selected, conflicts = deps.scan(previous, promote, full=not options.dry_run,
+                                     signatures=saved.get("verified"))
+
+    actions = {}
+    for name in sorted(set(deps.names) - selected.keys() | {n for n, path in selected.items() if path is None}):
+        package = deps.packages.get(name, name if name in deps.libraries else None)
+        release = deps.releases.get(name)
+        mode = overrides.get(name, default)
+        if (name in conflicts and release and mode == "shared" and name not in overrides
+                and not (options.update or options.local or options.dry_run) and sys.stdin.isatty()):
+            choice = input(f"{name} is incompatible. Use [p]rivate or [m]anual (m): ").strip().lower()
+            mode = "private" if choice == "p" else "manual"
+            overrides[name] = mode
+        method = "manual"
+        if not (options.update or options.local or mode == "manual"):
+            if mode == "private" and release:
+                method = "private"
+            elif name not in conflicts:
+                if package and not installed_package(package) and deps.apt_available(name, package):
+                    method = "apt"
+                elif release and not os.path.lexists(ENTRY.parent / name):
+                    method = "shared"
+        if method == "apt":
+            print(f"Plan {name}: shared APT package {package}")
+        elif method in ("private", "shared"):
+            destination = (RUNTIME_DATA / "tools" if method == "private" else HOME / ".local/opt/renormterm") / name
+            print(f"Plan {name}: {method} release {release['url']} -> {destination}")
+        else:
+            print(f"Plan {name}: install a compatible version and rerun"
+                  + (f"; Ubuntu package: sudo apt-get install {package}" if package else "")
+                  + (f"; verified release: {release['url']}" if release else ""))
+        actions[name] = (method, package)
+    apt = sorted({package for method, package in actions.values() if method == "apt"})
+    operations = renorm_deps.apt_plan("install", apt) if apt else []
+    if options.dry_run:
         return
-    missing = missing_apt()
-    if missing:
-        run("sudo", "apt-get", "install", "--", *missing)
+    if any(method == "manual" for method, _ in actions.values()):
+        raise RuntimeError("Dependencies need attention. Use renorm install with the appropriate mode or --dep override")
+    if actions and not sys.stdin.isatty() and not (options.mode or policy or options.dep):
+        raise RuntimeError("Specify --shared, --private or --manual for unattended dependency installation")
+    if not options.local and not options.update and sys.stdin.isatty():
+        if input(f"Apply the {default} installation plan? [y/N] ").strip().lower() not in ("y", "yes"):
+            raise RuntimeError("Installation cancelled")
+    check_multiplexer_switch(saved, selected, actions)
+    if apt:
+        deps.install_apt(apt, operations)
+    for name, (method, _) in actions.items():
+        if method == "shared":
+            selected[name] = deps.publish(name)
+        elif method == "apt" and name in deps.names:
+            for path in deps.candidates(name, None):
+                if not path.is_relative_to(RUNTIME_DATA) and path.is_file() and not deps.check(name, path)[1]:
+                    deps.verify(name, path)
+                    selected[name] = path
+                    break
+            else:
+                raise RuntimeError(f"APT installed a package but no compatible {name} was found")
+    for package, library in deps.libraries.items():
+        if package in actions:
+            import ctypes
+            ctypes.CDLL(library)
+            selected.pop(package, None)
+    return deps, selected, actions, {"default": default, "overrides": overrides}
+
+
+def check_multiplexer_switch(saved, selected, actions):
+    if not MANIFEST.is_file():
+        return
+    env = editor_env()
+    control = manager()
+    for name in ("zellij", "tmux"):
+        current = saved.get("selected", {}).get(name) or shutil.which(name, path=env["PATH"])
+        target = selected.get(name)
+        if current and target and (RUNTIME_DATA / current).resolve() == target.resolve():
+            continue
+        if target is None and name not in actions:
+            continue
+        if name == "zellij":
+            socket_dir = control.socket.parent
+            if not socket_dir.exists():
+                continue
+            sessions = control.zellij_sessions(make_runtime=False)
+            busy = sessions is None or any(sessions.values())
+        else:
+            busy = control.socket.exists() and control.live() != {}
+        if busy:
+            raise RuntimeError(f"Close active RenormTerm sessions before switching {name}")
+
+
+def installed_package(package):
+    result = renorm_deps.probe(["dpkg-query", "-W", "-f=${db:Status-Status}", package])
+    return result.stdout == "installed"
+
+
+def setup_runtime(deps, selected, actions, policy, local):
     stamp = RUNTIME_DATA / ".locks"
     digest = lock_hash()
-    if stamp.is_file() and stamp.read_text() == digest:
+    sync = not local and (not stamp.is_file() or stamp.read_text() != digest)
+    choices = {name: deps.encode(path) for name, path in selected.items()}
+    private = [name for name, (method, _) in actions.items() if method == "private"]
+    saved = deps.saved()
+    verified = {name: renorm_deps.signature(path) for name, path in selected.items()}
+    if not sync and not private and saved == {"policy": policy, "selected": choices, "verified": verified}:
         editor_check(RUNTIME_DATA)
+        if not stamp.is_file() or stamp.read_text() != digest:
+            Manager.write_file(stamp, digest)
         return
     DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".candidate-", dir=DATA) as temp:
@@ -443,13 +518,20 @@ def setup_runtime(local):
         stage.mkdir()
         if RUNTIME_DATA.is_dir():
             run("cp", "-a", "--reflink=auto", str(RUNTIME_DATA) + "/.", stage)
-        get_external(stage / "bin")
-        for name, system_path in (("fd", "/usr/bin/fdfind"), ("rg", "/usr/bin/rg")):
-            link = stage / "bin" / name
-            if Path(system_path).is_file() and not (link.exists() or link.is_symlink()):
-                link.symlink_to(system_path)
-        install_lazy(stage)
-        editor_check(stage, sync=True)
+        for name in private:
+            path = stage / "tools" / name
+            path.parent.mkdir(exist_ok=True)
+            if path.exists():
+                shutil.rmtree(path)
+            entry = deps.unpack(name, path)
+            choices[name] = str(entry.relative_to(stage))
+        for name, target in choices.items():
+            if not Path(target).is_absolute():
+                verified[name] = renorm_deps.signature(stage / target)
+        renorm_deps.write_selection(stage, choices, {"policy": policy, "selected": choices, "verified": verified})
+        if sync:
+            install_lazy(stage)
+        editor_check(stage, sync=sync)
         relocate_links(stage)
         (stage / ".locks").write_text(digest)
         previous = Path(temp) / "previous"
@@ -491,10 +573,11 @@ def install(options):
         if (path.exists() or path.is_symlink()) and not owned_link(path, known):
             raise RuntimeError(f"Conflicting unowned path: {path}")
         print(f"{path} -> {target}")
+    plan = dependency_plan(options)
     if options.dry_run:
         return
     commit = run("git", "-C", ROOT, "rev-parse", "--verify", "HEAD", capture_output=True, text=True)
-    setup_runtime(options.local)
+    setup_runtime(*plan, options.local)
     for path, target in paths().items():
         if owned_link(path, known) and path.readlink() == target:
             continue
@@ -519,41 +602,51 @@ def install(options):
         control.migrate()
 
 
-def doctor():
+def doctor(full=False):
     env = editor_env()
-    missing = []
-    for name in ("nvim", "zellij", "tmux", "systemctl", "systemd-run", "termpdf", "timg", "lazygit", "gh", "pandoc", "typst", "rg", "fd", "fzf", "zoxide"):
-        found = shutil.which(name, path=env["PATH"]) or (shutil.which("fdfind") if name == "fd" else None)
-        print(f"{name}: {found or 'missing'}")
-        if not found:
-            missing.append(name)
-        elif name == "gh":
-            version = sp.run([found, "--version"], env=env, text=True, capture_output=True)
-            switch = sp.run([found, "auth", "switch", "--help"], env=env, capture_output=True)
-            print("GitHub CLI:", version.stdout.splitlines()[0] if version.stdout else "version unavailable")
-            if version.returncode or switch.returncode:
-                print("GitHub CLI account switching is unavailable")
-                missing.append("gh auth switch")
+    deps = renorm_deps.Dependencies(sys.modules[__name__])
+    saved = deps.saved()
+    configured = saved.get("selected", {})
+    if not configured and manifest():
+        configured = {name: deps.encode(Path(path)) for name in deps.names
+                      if (path := shutil.which(name, path=env["PATH"]))}
+    selected, _ = deps.scan(configured, full=full)
+    missing = set(deps.names) - selected.keys() | {name for name, path in selected.items() if path is None}
+    for name, path in configured.items():
+        if name in selected and selected[name] is not None and deps.encode(selected[name]) != path:
+            print(f"{name}: configured entry is invalid ({path}); reinstall to use the alternative")
+            missing.add(name)
+    print("Dependency installation policy:", saved.get("policy", "unrecorded"))
+    for transaction in deps.records["transactions"]:
+        if transaction["result"] == "pending":
+            print("APT transaction interrupted; ownership is unverified for: " + ", ".join(transaction["packages"]))
     for path, target in paths().items():
         print(f"{path}: {'ok' if path.is_symlink() and path.readlink() == target and path.exists() else 'not linked'}")
-    user_manager = sp.run(["systemctl", "--user", "show-environment"], capture_output=True) if shutil.which("systemctl") else None
+    user_manager = sp.run(["systemctl", "--user", "show-environment"], capture_output=True, env=env) if shutil.which("systemctl", path=env["PATH"]) else None
     print("User systemd and cgroup v2:", "ok" if user_manager and user_manager.returncode == 0 and Path("/sys/fs/cgroup/cgroup.controllers").exists() else "unavailable")
     if not user_manager or user_manager.returncode or not Path("/sys/fs/cgroup/cgroup.controllers").exists():
-        missing.append("user systemd/cgroup v2")
+        missing.add("user systemd/cgroup v2")
     enabled, reason = reclaim_status(manager())
     print("Automatic terminal reclamation:", "enabled" if enabled else "disabled", f"({reason})")
     if shutil.which("loginctl"):
         linger = sp.run(["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"], text=True, capture_output=True)
         print("User manager after logout:", "linger enabled" if linger.stdout.strip() == "yes" else "verify survival after the last SSH connection closes")
     print(f"TERM: {os.environ.get('TERM', 'unset')}")
+    stamp = RUNTIME_DATA / ".locks"
+    print("Runtime lock:", "matches checkout" if stamp.is_file() and stamp.read_text() == lock_hash()
+          else "differs from checkout")
     print("Last verified commit:", manifest().get("revision", "unrecorded"))
-    if shutil.which("zellij", path=env["PATH"]):
-        args, zenv = zellij("setup", "--check", make_runtime=False)
-        run(*args, env=zenv)
-    try:
-        editor_check(RUNTIME_DATA, sync=False)
-    except sp.CalledProcessError:
-        return 1
+    for name in ("lazy", "mason", "site"):
+        path = RUNTIME_DATA / name
+        print(f"{name}: {path} | private | {'present' if path.is_dir() else 'missing'}")
+        if not path.is_dir():
+            missing.add(name)
+    popup = ROOT / "config/zellij/popup/renorm-popup.wasm"
+    print(f"Zellij popup: {popup} | bundled | {'present' if popup.is_file() else 'missing'}")
+    if not popup.is_file():
+        missing.add("popup")
+    if full:
+        editor_check(RUNTIME_DATA)
     return int(bool(missing))
 
 
@@ -577,6 +670,9 @@ def clean(dry_run):
         if path.name not in plugins and (path / ".git").exists()
     ]
     for path in [*DATA.glob(".candidate-*"), *stale, *unused_plugins]:
+        if path.parent == DATA and not RUNTIME_DATA.exists() and (path / "previous").is_dir():
+            print(f"Keep {path}: contains the previous runtime")
+            continue
         if path.is_dir() and not path.is_symlink() and path.stat().st_uid == os.getuid():
             print(f"Remove {path}")
             if not dry_run:
@@ -593,22 +689,31 @@ def clean(dry_run):
             "-c", command, "-c", "qa", env=nvim_env())
 
 
-def uninstall(dry_run, confirm_remove_recovery=False):
+def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_remove_shared=False):
+    deps = renorm_deps.Dependencies(sys.modules[__name__])
     current = manifest()
     if not current:
         print("No RenormTerm deployment is registered.")
+        if deps.receipt.exists():
+            renorm_deps.shared_cleanup(deps, remove_shared, dry_run, confirm_remove_shared, manager().pick)
+            if not dry_run:
+                deps.receipt.unlink()
         return
     if current["root"] != str(ROOT):
         raise RuntimeError("Deployment points to a different checkout")
-    args, env = zellij("list-sessions", "--short", "--no-formatting", make_runtime=False)
+    env = zellij_env(False)
     control = manager()
+
     def verify():
-        result = sp.run(args, env=env, text=True, capture_output=True, timeout=15)
-        empty = "no active zellij sessions found"
-        if result.returncode and empty not in (result.stdout + result.stderr).lower():
-            raise RuntimeError("Could not verify active RenormTerm sessions")
-        active = [name for name in result.stdout.splitlines()
-                  if name.startswith(APP + "-") and control.panes(name) != []]
+        try:
+            sessions = control.zellij_sessions(make_runtime=False)
+        except (OSError, sp.SubprocessError):
+            sessions = None
+        if sessions is None:
+            if not dry_run:
+                raise RuntimeError("Could not verify active RenormTerm sessions")
+            print("Could not verify active RenormTerm sessions; uninstall would be blocked.")
+        active = [name for name, live in (sessions or {}).items() if live]
         if control.store.exists():
             terminals = [row for row in control.terminals() if row["task"] != "Saved"]
             if (terminals or control.scope("backend") != set()
@@ -640,6 +745,11 @@ def uninstall(dry_run, confirm_remove_recovery=False):
                 with control.locked() as state:
                     if (projects, terminal_count) != (len(state["workspaces"]), len(state["terminals"])):
                         raise RuntimeError("Saved recovery data changed. Review it and retry uninstall.")
+    if dry_run:
+        renorm_deps.shared_cleanup(deps, remove_shared, True, confirm_remove_shared, control.pick)
+    else:
+        verify()
+        renorm_deps.shared_cleanup(deps, remove_shared, False, confirm_remove_shared, control.pick, verify)
     if not dry_run and control.store.exists():
         for suffix in (".timer", ".service"):
             unit = control.reaper + suffix
@@ -662,11 +772,19 @@ def uninstall(dry_run, confirm_remove_recovery=False):
     if not dry_run:
         bash_hook(False)
         MANIFEST.unlink()
+        deps.receipt.unlink(missing_ok=True)
         for path in (CONFIG, STATE):
             try:
                 path.rmdir()
             except OSError:
                 pass
+
+
+def dependency_override(value):
+    name, separator, mode = value.partition("=")
+    if not name or not separator or mode not in ("shared", "private", "manual"):
+        raise argparse.ArgumentTypeError("expected NAME=shared|private|manual")
+    return name, mode
 
 
 def main():
@@ -678,7 +796,9 @@ def main():
        renorm close [path]
        renorm stop [path]
        renorm forget [path]
-       renorm install | update | doctor | clean | uninstall | graphics-check
+       renorm install [--shared | --private | --manual] [--dep NAME=MODE]
+       renorm update | doctor [--full] | clean | uninstall | graphics-check
+       renorm test-reap [--dry-run]
 
 Close can release confirmed idle shells. Unsubmitted input may be lost.
 Use :IdeTerminalPin in a terminal tab to keep that shell.""")
@@ -687,17 +807,29 @@ Use :IdeTerminalPin in a terminal tab to keep that shell.""")
         parser = argparse.ArgumentParser(prog=f"renorm {action}")
         parser.add_argument("--dry-run", action="store_true")
         if action == "uninstall":
+            parser.add_argument("--remove-shared", action="append", default=[], metavar="NAME")
+            parser.add_argument("--confirm-remove-shared", action="store_true")
             parser.add_argument("--confirm-remove-recovery", action="store_true",
                                 help="approve removing saved RenormTerm recovery data")
         if action in ("install", "update"):
+            modes = parser.add_mutually_exclusive_group()
+            for mode in ("shared", "private", "manual"):
+                modes.add_argument("--" + mode, dest="mode", action="store_const", const=mode)
+            parser.add_argument("--dep", action="append", default=[], type=dependency_override, metavar="NAME=MODE")
             parser.add_argument("--local", action="store_true", help="Use already prepared dependencies")
             parser.add_argument("--pilot", action="store_true", help="Leave the Bash startup file alone")
         settings = parser.parse_args(args)
+        settings.update = action == "update"
+        if settings.update and (settings.mode or settings.dep):
+            parser.error("Use renorm install to change dependency strategies")
         if settings.dry_run and action in ("install", "update"):
             install(settings)
             return 0
         if settings.dry_run:
-            (clean if action == "clean" else uninstall)(True)
+            if action == "clean":
+                clean(True)
+            else:
+                uninstall(True, remove_shared=settings.remove_shared)
             return 0
         if STATE.is_symlink():
             raise RuntimeError(f"Unexpected symlink: {STATE}")
@@ -714,7 +846,7 @@ Use :IdeTerminalPin in a terminal tab to keep that shell.""")
             elif action == "clean":
                 clean(settings.dry_run)
             else:
-                uninstall(settings.dry_run, settings.confirm_remove_recovery)
+                uninstall(False, settings.confirm_remove_recovery, settings.remove_shared, settings.confirm_remove_shared)
         finally:
             os.close(lock)
         return 0
@@ -724,6 +856,9 @@ Use :IdeTerminalPin in a terminal tab to keep that shell.""")
     undo_zellij_env()
     if action == "_github":
         execute(sys.executable, ROOT / "bin/renorm_github.py", *args, env=editor_env())
+    if action == "_apply-ignore-rules":
+        from renorm_ignore import main as apply_ignore_rules
+        return apply_ignore_rules(*args)
     management = action in ("ls", "la", "close", "stop", "forget")
     internal = action.startswith("_terminal_") or action in (
         "_schedule_reap", "_reap_terminals", "_thaw_terminal", "_thaw_explicit", "_commit", "_manage")
@@ -735,14 +870,28 @@ Use :IdeTerminalPin in a terminal tab to keep that shell.""")
         if internal:
             return manager().internal(action, args)
     if action == "doctor":
-        return doctor()
+        parser = argparse.ArgumentParser(prog="renorm doctor")
+        parser.add_argument("--full", action="store_true", help="run isolated functional checks")
+        return doctor(parser.parse_args(args).full)
     if action == "graphics-check":
-        launch(".", graphics=True)
+        return graphics_check()
+    if action == "test-reap":
+        parser = argparse.ArgumentParser(prog="renorm test-reap")
+        parser.add_argument("--dry-run", action="store_true")
+        return renorm_test.reap(parser.parse_args(args).dry_run)
+    if action == "_graphics-start":
+        path = renorm_test.worker()
+        execute(str(ROOT / "bin/renorm"), "_graphics-isolated",
+                env=renorm_test.environment(path, Path(args[0])))
+    if action == "_graphics-isolated":
+        renorm_test.worker()
+        argv, env = zellij("attach", "--create", f"{APP}-graphics", layout="graphics")
+        execute(*argv, env=env)
     if action == "_graphics":
         graphics()
     if action == "_view":
         os.environ.update(editor_env())
-        view(*args)
+        return view(*args)
     if action in ("_edit", "_browse"):
         env = nvim_env()
         if action == "_browse":

@@ -1,18 +1,19 @@
-git
-neovim
-ripgrep
-fd-find
-fzf
-zoxide
-timg
-lazygit
-gh
-nodejs
-npm
-build-essential
-curl
-unzip
-fonts-dejavu-core
-libglib2.0-bin
-libutf8proc3
-tmux
+# Ubuntu package and its executable(s). A soname= entry denotes a runtime library.
+git git
+neovim nvim
+ripgrep rg
+fd-find fd
+fzf fzf
+zoxide zoxide
+timg timg
+lazygit lazygit
+gh gh
+nodejs node
+npm npm
+build-essential cc c++ make
+curl curl
+unzip unzip
+libglib2.0-bin gio
+libutf8proc3 soname=libutf8proc.so.3
+tmux tmux
+systemd systemctl systemd-run

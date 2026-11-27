@@ -13,7 +13,16 @@ fi
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 runtime=${RENORM_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/renormterm/runtime}
-temp=$(mktemp -d /tmp/rt-ui.XXXXXX)
+if [[ -z ${RENORM_TEST_RUN:-} ]]; then
+    export RENORM_DATA="$runtime"
+    exec env PYTHONPATH="$repo/bin" python3 -B -c '
+import sys
+import renorm_test
+sys.exit(renorm_test.supervise("bash", sys.argv[1]))
+' "$repo/tests/workspace-ui.sh"
+fi
+env PYTHONPATH="$repo/bin" python3 -B -c 'import renorm_test; renorm_test.worker()'
+temp=$(mktemp -d "$RENORM_TEST_RUN/ui.XXXXXX")
 trap 'rm -rf -- "$temp"' EXIT
 mkdir -m 700 "$temp/project" "$temp/state" "$temp/runtime" "$temp/log"
 git init -q "$temp/project"
@@ -25,6 +34,15 @@ export XDG_STATE_HOME="$temp/state" XDG_CACHE_HOME="$temp/cache" XDG_RUNTIME_DIR
 export TMPDIR="$temp"
 export RENORM_TEST_LUA="$repo/tests/workspace-ui.lua"
 export NVIM_APPNAME=renormterm/nvim NVIM_LOG_FILE="$temp/log/nvim.log"
+export PATH="$runtime/commands:$runtime/mason/bin:$PATH"
+nvim() {
+    local output=$temp/log/test-output
+    local status=0
+    command nvim "$@" >"$output" 2>&1 || status=$?
+    cat "$output"
+    if (( status )); then return "$status"; fi
+    if rg -q 'Error executing (lua|callback)|E[0-9]+:' "$output"; then return 1; fi
+}
 cd "$temp/project"
 printf '[]\n' >"$temp/state/terminals.json"
 nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_LUA)'

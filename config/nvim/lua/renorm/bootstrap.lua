@@ -69,6 +69,12 @@ function M.check()
   for _, parser in ipairs(parsers) do
     assert(vim.treesitter.language.add(parser), "Missing parser: " .. parser)
   end
+  for _, item in ipairs(vim.fn.readfile(vim.env.RENORM_ROOT .. "/deps/mason.txt")) do
+    local name, version = item:match("^(.+)@([^@]+)$")
+    local installed = receipt(name)
+    local source = installed and (installed.source or installed.primary_source)
+    assert(source and vim.endswith(source.id, "@" .. version), "Locked Mason tool not available: " .. item)
+  end
   for _, tool in ipairs({ "pyright-langserver", "ruff", "clangd", "tinymist", "marksman", "markdownlint-cli2" }) do
     assert(vim.fn.executable(tool) == 1, "Missing language tool: " .. tool)
   end

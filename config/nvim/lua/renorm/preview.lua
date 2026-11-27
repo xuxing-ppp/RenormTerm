@@ -33,7 +33,6 @@ local function close()
     for _, timer in pairs({ current.timer, current.watch }) do
       if timer and not timer:is_closing() then timer:stop(); timer:close() end
     end
-    if current.job then pcall(current.job.kill, current.job, 15) end
     if current.request then current.request[1]:cancel_request(current.request[2]) end
     if current.pane then workspace.action({ "close-pane", "--pane-id", current.pane }) end
   end
@@ -72,7 +71,6 @@ local function refresh(current)
     return
   end
   current.busy, current.pending = true, false
-  local stage = preview_dir() .. "/next.pdf"
   local target = preview_dir() .. "/view.pdf"
   local function ready(path)
     if active ~= current then return end
@@ -86,17 +84,6 @@ local function refresh(current)
       if first_failure then vim.notify("Preview waiting for a valid document", vim.log.levels.INFO) end
     end
     if current.pending then vim.schedule(function() refresh(current) end) end
-  end
-  if current.ext == "md" or current.ext == "markdown" then
-    current.job = vim.system({
-      "pandoc", "-f", "markdown+tex_math_dollars", "--pdf-engine=typst",
-      "-V", "mainfont=" .. (vim.g.renorm_markdown_font or "DejaVu Serif"),
-      "--resource-path", vim.fs.dirname(current.path) .. ":" .. current.root, "-o", stage, current.path,
-    }, { cwd = current.root, text = true }, vim.schedule_wrap(function(result)
-      current.job = nil
-      ready(result.code == 0 and stage or nil)
-    end))
-    return
   end
   local source_buf = vim.fn.bufadd(current.path)
   vim.fn.bufload(source_buf)
@@ -132,19 +119,19 @@ function M.open(path)
   end
   close()
   local ext = extension(path)
-  local current = { path = path, ext = ext, root = vim.fs.root(path, ".git") or vim.fs.dirname(path) }
+  local current = { path = path, root = vim.fs.root(path, ".git") or vim.fs.dirname(path) }
   active = current
   vim.api.nvim_create_autocmd("VimLeavePre", { group = group, callback = close })
   if M.is_media(path) then
     display(current, images[ext] and "image" or "pdf", path)
     return
   end
-  if ext ~= "typ" and ext ~= "md" and ext ~= "markdown" then
+  if ext ~= "typ" then
     close()
-    vim.notify("Preview is available for PDF, images, Typst and Markdown", vim.log.levels.INFO)
+    vim.notify("Preview is available for PDF, images and Typst", vim.log.levels.INFO)
     return
   end
-  if ext == "typ" and vim.env.RENORM_BROWSE_RESULT then
+  if vim.env.RENORM_BROWSE_RESULT then
     vim.fn.mkdir(preview_dir(), "p", 448)
     local pdf = preview_dir() .. "/view.pdf"
     local status = vim.system({ "typst", "compile", "--root", current.root, path, pdf }, { cwd = current.root }):wait()
@@ -156,8 +143,8 @@ function M.open(path)
   local function schedule()
     current.timer:start(300, 0, vim.schedule_wrap(function() refresh(current) end))
   end
-  vim.api.nvim_create_autocmd("BufWritePost", { group = group, pattern = ext == "typ" and "*.typ" or path, callback = schedule })
-  if ext == "typ" and not vim.g.renorm_typst_save_only then
+  vim.api.nvim_create_autocmd("BufWritePost", { group = group, pattern = "*.typ", callback = schedule })
+  if not vim.g.renorm_typst_save_only then
     vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, { group = group, pattern = "*.typ", callback = schedule })
   end
   schedule()
