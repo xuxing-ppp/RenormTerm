@@ -1,8 +1,9 @@
 layout {
     pane size=1 borderless=true {
-        plugin location="zellij:compact-bar"
+        plugin location="renorm-project-bar"
     }
     pane command="renorm" focus=true {
         args "_edit"
+        close_on_exit true
     }
 }

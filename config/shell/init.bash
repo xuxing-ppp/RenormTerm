@@ -5,19 +5,22 @@ case ":$PATH:" in
 esac
 
 y() {
-    local workspace_result workspace_dir workspace_status
-    workspace_result=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/renorm-y.XXXXXX") || return
-    renorm _browse "$workspace_result/selection" "${1:-.}"
-    workspace_status=$?
-    if [[ $workspace_status -eq 0 && -f "$workspace_result/selection" ]] &&
-       IFS= read -r -d '' workspace_dir < "$workspace_result/selection" &&
-       [[ -d "$workspace_dir" ]]; then
-        builtin cd -- "$workspace_dir"
-        workspace_status=$?
+    local result selection action="" directory="" status=0
+    result=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/renorm-y.XXXXXX") || return
+    selection=$result/selection
+    renorm _browse "$selection" "${1:-.}" || status=$?
+    if [[ $status -eq 0 && -f $selection ]]; then
+        { IFS= read -r -d '' action && IFS= read -r -d '' directory; } < "$selection" || status=1
     fi
-    rm -f -- "$workspace_result/selection"
-    rmdir -- "$workspace_result"
-    return "$workspace_status"
+    rm -f -- "$selection"
+    rmdir -- "$result"
+    if [[ $status -eq 0 ]]; then
+        case $action in
+            cd) builtin cd -- "$directory"; return ;;
+            open) renorm -- "$directory"; return ;;
+        esac
+    fi
+    return "$status"
 }
 
 if command -v zoxide >/dev/null && ! declare -F __zoxide_z >/dev/null; then

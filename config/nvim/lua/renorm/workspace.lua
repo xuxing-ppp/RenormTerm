@@ -1,9 +1,15 @@
 local M = {}
-local shell_pane, shell_tab
+
+function M.available()
+  return vim.env.RENORM_ENTRY and (vim.env.ZELLIJ or vim.env.RENORM_WORKSPACE)
+end
 
 function M.action(args)
-  if not vim.env.ZELLIJ or not vim.env.RENORM_ENTRY then return nil end
-  return vim.system(vim.list_extend({ vim.env.RENORM_ENTRY, "_zellij", "action" }, args), { text = true }):wait()
+  if not M.available() then return nil end
+  local command = { vim.env.RENORM_ENTRY, "_zellij" }
+  if not vim.env.ZELLIJ then vim.list_extend(command, { "--session", vim.env.RENORM_WORKSPACE }) end
+  command[#command + 1] = "action"
+  return vim.system(vim.list_extend(command, args), { text = true }):wait()
 end
 
 local function panes()
@@ -37,47 +43,6 @@ function M.open(name, args, opts)
     return nil, (result and vim.trim(result.stderr) or "Start RenormTerm from a terminal")
   end
   return result.stdout:match("terminal_%d+"), result.stdout
-end
-
-function M.shell()
-  if M.pane(shell_pane) then
-    if shell_tab then M.action({ "go-to-tab-name", shell_tab }) end
-    M.action({ "focus-pane-id", shell_pane })
-    return
-  end
-  local env = package.loaded["venv-selector"]
-  local path = env and env.venv()
-  local args = { "_workspace-shell" }
-  if path then args[2] = path end
-  local cwd = require("renorm.project").root()
-  if vim.o.columns < 105 and vim.env.RENORM_ENTRY then
-    shell_tab = "Project shell"
-    local quoted = vim.tbl_map(vim.json.encode, args)
-    local layout = table.concat({
-      "layout {",
-      "  pane command=" .. vim.json.encode(vim.env.RENORM_ENTRY) .. " {",
-      "    args " .. table.concat(quoted, " "),
-      "    close_on_exit true",
-      "  }",
-      "}",
-    }, "\n")
-    local result = M.action({ "new-tab", "--name", shell_tab, "--cwd", cwd, "--layout-string", layout })
-    if result and result.code == 0 then
-      local tab = tonumber(vim.trim(result.stdout))
-      for _, pane in ipairs(panes()) do
-        if pane.tab_id == tab and terminal_id(pane) then
-          shell_pane = terminal_id(pane)
-          break
-        end
-      end
-      vim.defer_fn(function() M.action({ "go-to-tab-name", shell_tab }) end, 100)
-      return
-    end
-  end
-  shell_tab = nil
-  local pane, err = M.open("Project shell", args, { cwd = cwd, direction = "down" })
-  shell_pane = pane
-  if not pane then vim.notify(err, vim.log.levels.ERROR) end
 end
 
 return M

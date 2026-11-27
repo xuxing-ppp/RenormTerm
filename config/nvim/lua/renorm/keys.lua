@@ -1,0 +1,105 @@
+local M = {}
+local api = vim.api
+local terminals = require("renorm.terminals")
+local files = require("renorm.files")
+local registry = vim.json.decode(table.concat(vim.fn.readfile(vim.env.RENORM_CONFIG .. "/../shortcuts.json"), "\n"))
+local by_id = {}
+local project = require("renorm.project")
+local function main_file()
+  return terminals.editor_window() == api.nvim_get_current_win() and vim.bo.buftype == ""
+    and api.nvim_buf_get_name(0) ~= ""
+end
+
+local actions = {
+  tree = function() files.toggle("") end,
+  find = function() Snacks.picker.files({ cwd = project.root() }) end,
+  grep = function() Snacks.picker.grep({ cwd = project.root() }) end,
+  preview = function() require("renorm.preview").toggle("") end,
+  markdown = function() vim.cmd("RenderMarkdown preview") end,
+  git = function() require("renorm.git").open() end,
+  format = function() require("conform").format() end,
+  python = function() vim.cmd.VenvSelect() end,
+  diagnostics = vim.diagnostic.setloclist,
+}
+local conditions = {
+  markdown = function() return vim.bo.filetype == "markdown" end,
+  format = main_file,
+  python = function() return vim.bo.filetype == "python" end,
+  diagnostics = main_file,
+}
+
+function M.run(id, token)
+  local entry = by_id[id]
+  if not entry then return end
+  require("renorm.menu").close()
+  local check = conditions[id]
+  if check and not check() then
+    vim.notify(entry[3] .. " requires " .. entry[4], vim.log.levels.INFO)
+  elseif actions[id] then
+    actions[id]()
+  else
+    terminals.action(id, token)
+  end
+end
+
+function M.remote(input)
+  local message = vim.json.decode(input)
+  if not by_id[message.id] then return 0 end
+  vim.schedule(function() M.run(message.id, message.token) end)
+  return 1
+end
+
+local function description(entry)
+  return entry[3] .. (type(entry[4]) == "string" and (" · " .. entry[4]) or "")
+end
+
+local function help()
+  local lines = { "Space in Normal mode  ·  Ctrl-r in Zellij", "" }
+  for _, entry in ipairs(registry.actions) do
+    lines[#lines + 1] = ("%-9s %s"):format(entry[1], description(entry))
+  end
+  vim.list_extend(lines, { "", "Ctrl-r twice sends a single Ctrl-r.", "", "File tree" })
+  vim.list_extend(lines, files.shortcut_lines())
+  vim.list_extend(lines, { "F in tree    Temporarily widen the sidebar", "",
+    ":IdeTerminalPin keeps the current terminal. :IdeTerminalRename names it.",
+    "q or Esc closes this help." })
+  Snacks.win({
+    title = " RenormTerm Keys ", enter = true, width = 0.92, height = 0.88,
+    bo = { modifiable = false, bufhidden = "wipe", filetype = "renorm_help" },
+    wo = { wrap = true, linebreak = true },
+    keys = { q = "close", ["<Esc>"] = "close" }, text = lines,
+  })
+end
+
+actions.help = help
+
+function M.setup()
+  local which = require("which-key")
+  local groups = {}
+  for key, label in pairs(registry.groups) do groups[#groups + 1] = { "<Space>" .. key, group = label } end
+  which.add(groups)
+  local featured = {}
+  for _, entry in ipairs(registry.actions) do
+    local id = entry[2]
+    by_id[id] = entry
+    if actions[id] or vim.env.RENORM_WORKSPACE then
+      local run = function() M.run(id) end
+      local sequences = vim.list_extend({ entry[1] }, type(entry[5]) == "table" and entry[5] or {})
+      for _, seq in ipairs(sequences) do
+        local lhs = "<Space>"
+        for _, key in ipairs(vim.split(seq, " ", { plain = true })) do
+          lhs = lhs .. (#key > 1 and "<" .. key .. ">" or key)
+        end
+        vim.keymap.set("n", lhs, run, { desc = description(entry), silent = true })
+      end
+      if vim.tbl_contains({ "find", "grep", "terminal", "help" }, id) then
+        featured[#featured + 1] = { label = function() return "Space / Ctrl-r  " .. entry[1] end,
+          desc = entry[3], run = run }
+      end
+    end
+  end
+  api.nvim_create_user_command("IdeHelp", help, {})
+  return featured
+end
+
+return M

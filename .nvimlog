@@ -1,0 +1,3 @@
+WRN 2026-11-27T03:18:03.297 ?.2        server_start:199: Failed to start server: operation not permitted: /run/user/1000/nvim.2.0
+WRN 2026-11-27T11:34:55.364 ?.5        server_start:199: Failed to start server: operation not permitted: /run/user/1000/nvim.5.0
+WRN 2026-11-27T16:10:19.703 ?.8        server_start:199: Failed to start server: operation not permitted: /run/user/1000/renormterm-nvim.8.0

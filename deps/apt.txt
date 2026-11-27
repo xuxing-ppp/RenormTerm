@@ -13,3 +13,5 @@ curl
 unzip
 fonts-dejavu-core
 libglib2.0-bin
+libutf8proc3
+tmux

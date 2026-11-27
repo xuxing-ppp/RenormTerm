@@ -1,0 +1,90 @@
+"""Bind project actions to the foreground client that received the key."""
+
+import errno
+import fcntl
+import os
+import pty
+import select
+import signal
+import socket
+import termios
+import time
+import tty
+
+
+def write_all(fd, value):
+    while value:
+        value = value[os.write(fd, value):]
+
+
+class Client:
+    def __init__(self, argv, env, cwd):
+        self.input = 0
+        self.output = 1
+        self.settings = termios.tcgetattr(self.input)
+        self.winsize = fcntl.ioctl(self.input, termios.TIOCGWINSZ, b"\0" * 8)
+        self.pid, self.master = pty.fork()
+        if not self.pid:
+            try:
+                fcntl.ioctl(0, termios.TIOCSWINSZ, self.winsize)
+                os.chdir(cwd)
+                os.execvpe(str(argv[0]), list(map(str, argv)), env)
+            except OSError as error:
+                print(f"renorm: {error}", flush=True)
+                os._exit(1)
+        self.status = None
+
+    def wait(self, control):
+        previous = signal.signal(signal.SIGWINCH, self.resize)
+        try:
+            tty.setraw(self.input)
+            while self.status is None:
+                ready, _, _ = select.select([self.master, self.input, control], [], [])
+                if self.master in ready:
+                    try:
+                        output = os.read(self.master, 65536)
+                    except OSError as error:
+                        if error.errno != errno.EIO:
+                            raise
+                        output = b""
+                    if not output:
+                        break
+                    write_all(self.output, output)
+                if control in ready:
+                    request = control.recv(8)
+                    key = {
+                        b"popup": b"\x1b[20~", b"left": b"\x1b[15~",
+                        b"down": b"\x1b[17~", b"up": b"\x1b[18~",
+                        b"right": b"\x1b[21~", b"zoom": b"\x1b[23~",
+                        b"folder": b"wo", b"recent": b"wp", b"close": b"wq", b"stop": b"ws",
+                    }.get(request)
+                    if key is not None:
+                        write_all(self.master, b"\x12" + key)
+                if self.input in ready:
+                    payload = os.read(self.input, 65536)
+                    if not payload:
+                        raise RuntimeError("The project client terminal disconnected")
+                    write_all(self.master, payload)
+            _, self.status = os.waitpid(self.pid, 0)
+            return os.waitstatus_to_exitcode(self.status)
+        finally:
+            signal.signal(signal.SIGWINCH, previous)
+            termios.tcsetattr(self.input, termios.TCSADRAIN, self.settings)
+
+    def resize(self, *_):
+        size = fcntl.ioctl(self.input, termios.TIOCGWINSZ, b"\0" * 8)
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, size)
+
+    def close(self):
+        os.close(self.master)
+        if self.status is None:
+            # Closing the only master delivers SIGHUP to our foreground child.
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                pid, status = os.waitpid(self.pid, os.WNOHANG)
+                if pid:
+                    self.status = status
+                    return
+                time.sleep(.02)
+            os.kill(self.pid, signal.SIGKILL)
+            _, self.status = os.waitpid(self.pid, 0)

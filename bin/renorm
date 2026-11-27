@@ -17,11 +17,20 @@ import tempfile
 import termios
 import tty
 
+import renorm_keys
+from renorm_manage import Manager
+from renorm_reclaim import status as reclaim_status
+
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path.home()
 ENTRY = HOME / ".local/bin/renorm"
 APP = "renormterm"
+
+def manager():
+    return Manager(sys.modules[__name__])
+
+
 HOOK = (
     b'# RenormTerm\n'
     b'if [ -r "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.bash" ]; then\n'
@@ -86,7 +95,7 @@ def zellij_env(make_runtime=True):
     if sockets.is_symlink() or (sockets.exists() and (sockets.stat().st_uid != os.getuid() or sockets.stat().st_mode & 0o077)):
         raise RuntimeError(f"Unsafe runtime directory: {sockets}")
     env["ZELLIJ_SOCKET_DIR"] = str(sockets)
-    env["XDG_CACHE_HOME"] = str(CACHE / "multiplexer")
+    env["XDG_CACHE_HOME"] = str(CACHE / "zellij-runtime")
     env["XDG_DATA_HOME"] = str(DATA / "multiplexer")
     env["XDG_STATE_HOME"] = str(STATE / "multiplexer")
     return env
@@ -101,39 +110,72 @@ def undo_zellij_env():
             os.environ.pop(key, None)
 
 
-def zellij(*args, layout=None, make_runtime=True):
+def zellij(*args, layout=None, make_runtime=True, client_token=None):
     env = zellij_env(make_runtime)
     for key in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
         env["RENORM_ORIGINAL_" + key] = os.environ.get("RENORM_ORIGINAL_" + key, os.environ.get(key, ""))
-    config = ROOT / "config/zellij"
+    source = ROOT / "config/zellij"
+    shortcuts = renorm_keys.registry(ROOT)
+    config = source
+    if make_runtime:
+        # Zellij may save local preferences. Give it a private runtime copy.
+        config = Path(env["ZELLIJ_SOCKET_DIR"]) / "config"
+        Manager.private(config)
+        target = config / "config.kdl"
+        contents = (source / "config.kdl").read_text()
+        contents += "\n" + renorm_keys.bindings(shortcuts, str(ROOT / "bin/renorm"))
+        plugin = source / "popup/renorm-popup.wasm"
+        url = json.dumps(plugin.as_uri(), ensure_ascii=False)
+        entry = json.dumps(str(ROOT / "bin/renorm"), ensure_ascii=False)
+        home = json.dumps(str(HOME.resolve()), ensure_ascii=False)
+        contents += f"\nplugins {{ renorm-project-bar location={url} {{ project_bar \"1\"; home {home}; }}; }}\n"
+        hint_config = " ".join(
+            f"hint_{mode.lower()} {json.dumps(label, ensure_ascii=False)};"
+            for mode, label in renorm_keys.hints(shortcuts).items()
+        )
+        contents += f"\nload_plugins {{ {url} {{ url {url}; entry {entry}; hint_delay {json.dumps(str(shortcuts['delay']))}; {hint_config} }}; }}\n"
+        # The plugin is bundled with RenormTerm. Pre-authorize only this exact
+        # artifact in RenormTerm's isolated Zellij cache.
+        permission_dir = Path(env["XDG_CACHE_HOME"]) / "zellij"
+        permission_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if (permission_dir.is_symlink() or permission_dir.stat().st_uid != os.getuid()
+                or permission_dir.stat().st_mode & 0o022):
+            raise RuntimeError(f"Unsafe plugin permission directory: {permission_dir}")
+        permissions = permission_dir / "permissions.kdl"
+        grant = ("ChangeApplicationState; InterceptInput; RunCommands; OpenTerminalsOrPlugins; "
+                 "ReadApplicationState; WriteToStdin; ReadPaneContents;")
+        if not permissions.exists():
+            Manager.write_file(permissions,
+                               f'{json.dumps(str(plugin), ensure_ascii=False)} {{ {grant} }}\n')
+        if target.is_symlink() or not target.is_file() or target.read_text() != contents:
+            Manager.write_file(target, contents)
     command = ["zellij", "--config-dir", config, "--data-dir", DATA / "zellij"]
     if layout:
-        command += ["--layout", config / "layouts" / (layout + ".kdl")]
+        command += ["--layout", source / "layouts" / (layout + ".kdl")]
+    if client_token:
+        preset = config.parent / "clients" / client_token / "keys.kdl"
+        keys = renorm_keys.bindings(shortcuts, str(ROOT / "bin/renorm"), args[1], client_token,
+                                   f8=os.environ.get("RENORM_WORKSPACE_PREFIX") == "F8")
+        Manager.write_file(preset, keys.replace("keybinds clear-defaults=true {", "keybinds {", 1))
+        args += ("options", "--keybinds-preset", preset)
     return command + list(args), env
 
 
 def launch(directory, graphics=False):
     if not os.isatty(0):
         raise RuntimeError("A terminal is required. Use ssh -t from a remote client.")
-    os.chdir(Path(directory).expanduser())
+    if not graphics:
+        control = manager()
+        return control.open(directory)
     if os.environ.get("ZELLIJ"):
-        if graphics:
-            raise RuntimeError("Run the graphics check from the SSH shell, outside Zellij.")
-        execute("nvim", env=editor_env())
-    layout = "graphics" if graphics else "workspace"
-    project = Path.cwd()
-    top = sp.run(["git", "rev-parse", "--show-toplevel"], text=True, capture_output=True)
-    if top.returncode == 0:
-        project = Path(top.stdout.strip())
-    token = hashlib.sha256(os.fsencode(project)).hexdigest()[:12]
-    session = f"{APP}-graphics" if graphics else f"{APP}-{token}"
-    args, env = zellij("attach", "--create", session, layout=layout)
+        raise RuntimeError("Run the graphics check from the SSH shell, outside Zellij.")
+    args, env = zellij("attach", "--create", f"{APP}-graphics", layout="graphics")
     execute(*args, env=env)
 
 
 def graphics():
     print("RenormTerm graphics check\n")
-    print("Ctrl-g s / v: split sideways / below | Ctrl-g z: fullscreen | Ctrl-g d: detach")
+    print("Ctrl-r r + arrows: focus | Ctrl-r r Z: fullscreen | Ctrl-r w q: exit")
     print("renorm _view pdf /usr/share/doc/shared-mime-info/shared-mime-info-spec.pdf")
     print("renorm _view image /usr/share/pixmaps/nvidia-settings.png")
     print("Use any local scanned PDF and large image to repeat the check. q closes the viewer.")
@@ -300,6 +342,8 @@ def relocate_links(stage):
 
 def setup_runtime(local):
     if local:
+        if not shutil.which("tmux", path=editor_env()["PATH"]):
+            raise RuntimeError("tmux is required. Install it before using --local.")
         editor_check(RUNTIME_DATA)
         return
     missing = missing_apt()
@@ -387,18 +431,30 @@ def install(options):
     with tempfile.NamedTemporaryFile(mode="w", dir=STATE, delete=False) as record:
         json.dump(info, record, indent=2)
     os.replace(record.name, MANIFEST)
+    control = manager()
+    if control.store.exists():
+        control.migrate()
 
 
 def doctor():
     env = editor_env()
     missing = []
-    for name in ("nvim", "zellij", "termpdf", "timg", "lazygit", "pandoc", "typst", "rg", "fd", "fzf", "zoxide"):
+    for name in ("nvim", "zellij", "tmux", "systemctl", "systemd-run", "termpdf", "timg", "lazygit", "pandoc", "typst", "rg", "fd", "fzf", "zoxide"):
         found = shutil.which(name, path=env["PATH"]) or (shutil.which("fdfind") if name == "fd" else None)
         print(f"{name}: {found or 'missing'}")
         if not found:
             missing.append(name)
     for path, target in paths().items():
         print(f"{path}: {'ok' if path.is_symlink() and path.readlink() == target and path.exists() else 'not linked'}")
+    user_manager = sp.run(["systemctl", "--user", "show-environment"], capture_output=True) if shutil.which("systemctl") else None
+    print("User systemd and cgroup v2:", "ok" if user_manager and user_manager.returncode == 0 and Path("/sys/fs/cgroup/cgroup.controllers").exists() else "unavailable")
+    if not user_manager or user_manager.returncode or not Path("/sys/fs/cgroup/cgroup.controllers").exists():
+        missing.append("user systemd/cgroup v2")
+    enabled, reason = reclaim_status(manager())
+    print("Automatic terminal reclamation:", "enabled" if enabled else "disabled", f"({reason})")
+    if shutil.which("loginctl"):
+        linger = sp.run(["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"], text=True, capture_output=True)
+        print("User manager after logout:", "linger enabled" if linger.stdout.strip() == "yes" else "verify survival after the last SSH connection closes")
     print(f"TERM: {os.environ.get('TERM', 'unset')}")
     print("Last verified commit:", manifest().get("revision", "unrecorded"))
     if shutil.which("zellij", path=env["PATH"]):
@@ -414,13 +470,18 @@ def doctor():
 def clean(dry_run):
     if manifest().get("root") != str(ROOT):
         raise RuntimeError("No deployment for this checkout is registered")
+    if manager().store.exists():
+        manager().reap(dry=dry_run)
     plugins = json.loads((ROOT / "config/nvim/lazy-lock.json").read_text())
     packages = {line.split("@", 1)[0] for line in (ROOT / "deps/mason.txt").read_text().splitlines()}
-    preview = CACHE / "preview"
-    stale = [
-        path for path in preview.iterdir()
-        if path.name.isdecimal() and not (Path("/proc") / path.name).exists()
-    ] if preview.is_dir() else []
+    previews = [CACHE / "preview"]
+    workspace_cache = CACHE / "workspaces"
+    if workspace_cache.is_dir() and not workspace_cache.is_symlink():
+        previews.extend(path / "preview" for path in workspace_cache.iterdir()
+                        if path.name.startswith(APP + "-") and not path.is_symlink())
+    stale = [path for preview in previews if preview.is_dir() and not preview.is_symlink()
+             for path in preview.iterdir()
+             if path.name.isdecimal() and not (Path("/proc") / path.name).exists()]
     unused_plugins = [
         path for path in (RUNTIME_DATA / "lazy").glob("*")
         if path.name not in plugins and (path / ".git").exists()
@@ -442,7 +503,7 @@ def clean(dry_run):
             "-c", command, "-c", "qa", env=editor_env())
 
 
-def uninstall(dry_run):
+def uninstall(dry_run, confirm_remove_recovery=False):
     current = manifest()
     if not current:
         print("No RenormTerm deployment is registered.")
@@ -450,13 +511,52 @@ def uninstall(dry_run):
     if current["root"] != str(ROOT):
         raise RuntimeError("Deployment points to a different checkout")
     args, env = zellij("list-sessions", "--short", "--no-formatting", make_runtime=False)
-    result = sp.run(args, env=env, text=True, capture_output=True)
-    sessions = result.stdout.splitlines()
-    active = [name for name in sessions if name.startswith(APP + "-")]
-    if active:
-        if not dry_run:
-            raise RuntimeError("Close RenormTerm sessions and save your work before uninstalling: " + ", ".join(active))
-        print("Active sessions: " + ", ".join(active))
+    control = manager()
+    def verify():
+        result = sp.run(args, env=env, text=True, capture_output=True, timeout=15)
+        empty = "no active zellij sessions found"
+        if result.returncode and empty not in (result.stdout + result.stderr).lower():
+            raise RuntimeError("Could not verify active RenormTerm sessions")
+        active = [name for name in result.stdout.splitlines()
+                  if name.startswith(APP + "-") and control.panes(name) != []]
+        if control.store.exists():
+            terminals = [row for row in control.terminals() if row["task"] != "Saved"]
+            if (terminals or control.scope("backend") != set()
+                    or any((control.store / file).exists()
+                           for file in ("frozen-terminal.json", "explicit-terminal-guard.json"))):
+                if not dry_run:
+                    raise RuntimeError("Stop persistent terminals before uninstalling. Use renorm la.")
+                print("Persistent terminals or private backend are active or could not be verified.")
+        if active:
+            if not dry_run:
+                raise RuntimeError("Close RenormTerm sessions and save your work before uninstalling: " + ", ".join(active))
+            print("Active sessions: " + ", ".join(active))
+
+    verify()
+    if control.store.exists():
+        with control.locked() as state:
+            projects = len(state["workspaces"])
+            terminal_count = len(state["terminals"])
+        if projects or terminal_count:
+            detail = f"Remove saved RenormTerm data for {projects} projects and {terminal_count} terminals"
+            if dry_run:
+                print(detail)
+            elif not confirm_remove_recovery:
+                if not sys.stdin.isatty():
+                    raise RuntimeError(detail + ". Use --confirm-remove-recovery to approve from a script.")
+                if control.pick(detail, [("confirm", "Yes"), ("cancel", "No")], "cancel") != "confirm":
+                    return
+                verify()
+                with control.locked() as state:
+                    if (projects, terminal_count) != (len(state["workspaces"]), len(state["terminals"])):
+                        raise RuntimeError("Saved recovery data changed. Review it and retry uninstall.")
+    if not dry_run and control.store.exists():
+        for suffix in (".timer", ".service"):
+            unit = control.reaper + suffix
+            if control.systemctl("is-active", unit).returncode == 0:
+                result = control.systemctl("stop", unit)
+                if result.returncode:
+                    raise RuntimeError(result.stderr.strip() or f"Could not stop {unit}")
     for path in paths():
         if owned_link(path, current["links"]):
             print(f"Remove {path}")
@@ -464,7 +564,7 @@ def uninstall(dry_run):
                 path.unlink()
     sockets = Path(env["ZELLIJ_SOCKET_DIR"])
     for path in (sockets, DATA, CACHE, STATE / "nvim", STATE / "zellij", STATE / "lazygit",
-                 STATE / "termpdf", STATE / "multiplexer"):
+                 STATE / "termpdf", STATE / "multiplexer", control.store):
         if path.is_dir() and not path.is_symlink() and path.stat().st_uid == os.getuid():
             print(f"Remove {path}")
             if not dry_run:
@@ -482,12 +582,23 @@ def uninstall(dry_run):
 def main():
     action = sys.argv[1] if len(sys.argv) > 1 else "."
     args = sys.argv[2:]
-    if action in ("-h", "--help"):
-        print("renorm [directory] | install | update | doctor | clean | uninstall | graphics-check")
+    if action in ("-h", "--help", "help"):
+        print("""Usage: renorm [path]
+       renorm ls [-a] | la
+       renorm close [path]
+       renorm stop [path]
+       renorm forget [path]
+       renorm install | update | doctor | clean | uninstall | graphics-check
+
+Close can release confirmed idle shells. Unsubmitted input may be lost.
+Use :IdeTerminalPin in a terminal tab to keep that shell.""")
         return 0
     if action in ("install", "update", "clean", "uninstall"):
         parser = argparse.ArgumentParser(prog=f"renorm {action}")
         parser.add_argument("--dry-run", action="store_true")
+        if action == "uninstall":
+            parser.add_argument("--confirm-remove-recovery", action="store_true",
+                                help="approve removing saved RenormTerm recovery data")
         if action in ("install", "update"):
             parser.add_argument("--local", action="store_true", help="Use already prepared dependencies")
             parser.add_argument("--pilot", action="store_true", help="Leave the Bash startup file alone")
@@ -513,7 +624,7 @@ def main():
             elif action == "clean":
                 clean(settings.dry_run)
             else:
-                uninstall(settings.dry_run)
+                uninstall(settings.dry_run, settings.confirm_remove_recovery)
         finally:
             os.close(lock)
         return 0
@@ -521,6 +632,10 @@ def main():
         command, env = zellij(*args)
         execute(*command, env=env)
     undo_zellij_env()
+    if action in ("ls", "la", "close", "stop", "forget"):
+        return manager().cli(action, args)
+    if action.startswith("_terminal_") or action in ("_schedule_reap", "_reap_terminals", "_thaw_terminal", "_thaw_explicit", "_commit", "_manage"):
+        return manager().internal(action, args)
     if action == "doctor":
         return doctor()
     if action == "graphics-check":
@@ -530,22 +645,42 @@ def main():
     if action == "_view":
         os.environ.update(editor_env())
         view(*args)
-    if action == "_workspace-shell":
-        env = editor_env()
-        if args:
-            env["RENORM_PYTHON_ENV"] = args[0]
-        execute("bash", "--rcfile", ROOT / "config/shell/rc.bash", "-i", env=env)
     if action in ("_edit", "_browse"):
         env = editor_env()
         if action == "_browse":
-            env["RENORM_BROWSE_RESULT"], env["RENORM_BROWSE_START"] = args
-        execute("nvim", "-u", ROOT / "config/nvim/init.lua", env=env)
-    launch(action)
+            env["RENORM_BROWSE_RESULT"], env["RENORM_BROWSE_START"] = args[:2]
+            env["RENORM_BROWSE_MODE"] = args[2] if len(args) > 2 else "shell"
+        command = ["nvim", "-u", ROOT / "config/nvim/init.lua"]
+        workspace = os.environ.get("ZELLIJ_SESSION_NAME")
+        if action == "_browse" and not workspace:
+            workspace = os.environ.get("RENORM_WORKSPACE")
+        control = manager() if workspace else None
+        record = None
+        if control:
+            with control.locked() as index:
+                record = index["workspaces"].get(workspace)
+        if record:
+            env["RENORM_PROJECT_ROOT"] = record["path"]
+        if action == "_edit" and record:
+            control.private(control.path(workspace))
+            env.update(RENORM_WORKSPACE=workspace, RENORM_WORKSPACE_STATE=str(control.path(workspace)))
+            socket = control.editor_socket(workspace)
+            if not control.editor(workspace, "1") and socket.is_socket():
+                socket.unlink()
+            if socket.exists():
+                raise RuntimeError("A workspace editor is already running")
+            command += ["--listen", socket]
+        execute(*command, env=env)
+    if action == "--" and len(args) == 1:
+        return launch(args[0])
+    if action.startswith("-") or args:
+        raise RuntimeError("Expected one project folder. See renorm --help.")
+    return launch(action)
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, RuntimeError, sp.CalledProcessError) as error:
+    except (OSError, RuntimeError, sp.SubprocessError) as error:
         print(f"renorm: {error}", file=sys.stderr)
         raise SystemExit(1)

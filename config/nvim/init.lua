@@ -3,7 +3,6 @@ local config = vim.fn.fnamemodify(source, ":p:h")
 vim.opt.rtp:prepend(config)
 vim.g.mapleader = " "
 vim.g.maplocalleader = "\\"
-vim.opt.termguicolors = true
 vim.opt.number = true
 vim.opt.cursorline = true
 vim.opt.signcolumn = "yes"
@@ -20,6 +19,7 @@ local data = vim.env.RENORM_DATA or (vim.fn.stdpath("data") .. "/runtime")
 vim.env.RENORM_DATA = data
 vim.env.RENORM_CONFIG = config
 vim.opt.rtp:prepend(data .. "/site")
+require("renorm.palette").setup()
 
 if vim.env.RENORM_BROWSE_RESULT then
   vim.opt.rtp:prepend(data .. "/lazy/snacks.nvim")

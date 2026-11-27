@@ -1,31 +1,55 @@
 simplified_ui true
 pane_frames false
 on_force_close "detach"
-session_serialization true
+on_quit "detach"
+session_serialization false
 serialize_pane_viewport false
 scroll_buffer_size 10000
 show_startup_tips false
-keybinds clear-defaults=true {
-    normal {
-        bind "Ctrl g" { SwitchToMode "Pane"; }
+show_release_notes false
+show_setup_screen false
+attention {
+    startup_card "never"
+}
+context_menu_enabled false
+
+// Match the RenormTerm management panels without changing the client palette.
+// Menu surfaces are painted by RenormTerm itself.
+theme_dark "renorm-dark"
+theme_light "renorm-light"
+themes {
+    renorm-dark {
+        text_unselected { base 255; background 234; emphasis_0 153; emphasis_1 153; emphasis_2 153; emphasis_3 250; }
+        text_selected { base 255; background 238; emphasis_0 153; emphasis_1 153; emphasis_2 153; emphasis_3 250; }
+        list_unselected { base 255; background 234; emphasis_0 153; emphasis_1 153; emphasis_2 153; emphasis_3 250; }
+        list_selected { base 255; background 238; emphasis_0 153; emphasis_1 153; emphasis_2 153; emphasis_3 250; }
+        frame_unselected { base 249; background 234; emphasis_0 153; emphasis_1 153; emphasis_2 153; emphasis_3 239; }
+        frame_selected { base 153; background 234; emphasis_0 153; emphasis_1 153; emphasis_2 153; emphasis_3 239; }
+        frame_highlight { base 153; background 234; emphasis_0 153; emphasis_1 153; emphasis_2 153; emphasis_3 239; }
+        ribbon_unselected { base 233; background 255; emphasis_0 23; emphasis_1 24; emphasis_2 23; emphasis_3 239; }
+        ribbon_selected { base 233; background 153; emphasis_0 23; emphasis_1 24; emphasis_2 23; emphasis_3 239; }
+        table_title { base 159; background 234; emphasis_0 153; emphasis_1 153; emphasis_2 153; emphasis_3 250; }
+        table_cell_unselected { base 255; background 234; emphasis_0 153; emphasis_1 153; emphasis_2 153; emphasis_3 250; }
+        table_cell_selected { base 255; background 238; emphasis_0 153; emphasis_1 153; emphasis_2 153; emphasis_3 250; }
+        exit_code_success { base 159; background 234; emphasis_0 153; emphasis_1 153; emphasis_2 153; emphasis_3 250; }
+        exit_code_error { base 223; background 234; emphasis_0 153; emphasis_1 153; emphasis_2 153; emphasis_3 250; }
     }
-    pane {
-        bind "Esc" { SwitchToMode "Normal"; }
-        bind "Ctrl g" { Write 7; SwitchToMode "Normal"; }
-        bind "h" "Left" { MoveFocus "Left"; SwitchToMode "Normal"; }
-        bind "j" "Down" { MoveFocus "Down"; SwitchToMode "Normal"; }
-        bind "k" "Up" { MoveFocus "Up"; SwitchToMode "Normal"; }
-        bind "l" "Right" { MoveFocus "Right"; SwitchToMode "Normal"; }
-        bind "z" { ToggleFocusFullscreen; SwitchToMode "Normal"; }
-        bind "a" { NextSwapLayout; SwitchToMode "Normal"; }
-        bind "s" { NewPane "Right"; SwitchToMode "Normal"; }
-        bind "v" { NewPane "Down"; SwitchToMode "Normal"; }
-        bind "t" { Run "renorm" "_workspace-shell" { close_on_exit true; }; SwitchToMode "Normal"; }
-        bind "c" { NewTab; SwitchToMode "Normal"; }
-        bind "n" { GoToNextTab; SwitchToMode "Normal"; }
-        bind "p" { GoToPreviousTab; SwitchToMode "Normal"; }
-        bind "x" { CloseFocus; SwitchToMode "Normal"; }
-        bind "d" { Detach; SwitchToMode "Normal"; }
-        bind "?" { SwitchToMode "Normal"; LaunchOrFocusPlugin "zellij:configuration" { floating true; }; }
+    renorm-light {
+        text_unselected { base 233; background 255; emphasis_0 23; emphasis_1 24; emphasis_2 23; emphasis_3 239; }
+        text_selected { base 233; background 153; emphasis_0 23; emphasis_1 24; emphasis_2 23; emphasis_3 239; }
+        list_unselected { base 233; background 255; emphasis_0 23; emphasis_1 24; emphasis_2 23; emphasis_3 239; }
+        list_selected { base 233; background 153; emphasis_0 23; emphasis_1 24; emphasis_2 23; emphasis_3 239; }
+        frame_unselected { base 241; background 255; emphasis_0 23; emphasis_1 24; emphasis_2 23; emphasis_3 239; }
+        frame_selected { base 24; background 255; emphasis_0 23; emphasis_1 24; emphasis_2 23; emphasis_3 239; }
+        frame_highlight { base 23; background 255; emphasis_0 23; emphasis_1 24; emphasis_2 23; emphasis_3 239; }
+        ribbon_unselected { base 233; background 255; emphasis_0 23; emphasis_1 24; emphasis_2 23; emphasis_3 239; }
+        ribbon_selected { base 233; background 153; emphasis_0 23; emphasis_1 24; emphasis_2 23; emphasis_3 239; }
+        table_title { base 23; background 255; emphasis_0 23; emphasis_1 24; emphasis_2 23; emphasis_3 239; }
+        table_cell_unselected { base 233; background 255; emphasis_0 23; emphasis_1 24; emphasis_2 23; emphasis_3 239; }
+        table_cell_selected { base 233; background 153; emphasis_0 23; emphasis_1 24; emphasis_2 23; emphasis_3 239; }
+        exit_code_success { base 23; background 255; emphasis_0 23; emphasis_1 24; emphasis_2 23; emphasis_3 239; }
+        exit_code_error { base 88; background 255; emphasis_0 23; emphasis_1 24; emphasis_2 23; emphasis_3 239; }
     }
 }
+
+scroll_mode_sync false

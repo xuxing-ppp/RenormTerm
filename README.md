@@ -4,7 +4,7 @@ A minimal, unified terminal workspace for scientific computing and development.
 
 > Integrate out redundancy. Retain the essential degrees of freedom.
 
-RenormTerm runs on Ubuntu over one SSH connection. Zellij owns the workspace; Neovim owns editing, the file tree and search. Lazygit handles repository operations. TermPDF reads PDF and typeset previews, and timg displays images in the same preview pane.
+RenormTerm opens project folders over SSH. Zellij provides the project interface and reconnects after a drop. Neovim provides editing, the file tree, and a shared tab bar for files and terminals. A private tmux server keeps project terminals and jobs running independently of the interface. Lazygit handles repository operations. TermPDF reads PDF and typeset previews, and timg displays images in the same preview pane.
 
 ## Install and start
 
@@ -14,33 +14,131 @@ RenormTerm runs on Ubuntu over one SSH connection. Zellij owns the workspace; Ne
 renorm
 ```
 
-This release targets Ubuntu 26.04 on x86-64 and Neovim 0.11.6 or newer. Installation uses APT for missing system tools and the checked release and plugin locks for RenormTerm's user-space tools. Mason handles the language tools in `deps/mason.txt`. Installation may prompt for sudo to install missing Ubuntu packages. Existing Conda environments, project repositories, GPU drivers and CUDA Toolkit are managed separately.
+This release targets Ubuntu 26.04 on x86-64 and Neovim 0.11.6 or newer. Managed sessions use a user systemd manager with cgroup v2. The user manager must survive the last SSH logout for disconnected jobs to remain live. Run `renorm doctor` to check the host setup. Installation uses APT for missing system tools and the checked release and plugin locks for RenormTerm's user-space tools. Mason handles the language tools in `deps/mason.txt`. Installation may prompt for sudo to install missing Ubuntu packages. Existing Conda environments, project repositories, GPU drivers and CUDA Toolkit are managed separately.
 
-The links in `$XDG_CONFIG_HOME/renormterm` point straight to `config/` in the checkout. Use `./bin/renorm install` again if the checkout moves. `renorm [directory]` starts or reattaches to the workspace for that directory. From a shell pane, `y [directory]` opens the same file tree. Press `.` on a directory to enter it, `q` to adopt the current directory, or Escape to cancel.
+The links in `$XDG_CONFIG_HOME/renormterm` point into the checkout. Run the installer again if the checkout moves. `renorm` opens the current directory. `renorm <path>` opens the specified folder. Symlink aliases open the same project, and a Git subdirectory can be its own project. Use `renorm -- <path>` for folders named like CLI commands.
+
+From Bash, `y [directory]` opens the file browser. In the list, press `.` on a directory to make it the current browsing directory, `q` to change the parent shell to that directory, or `r` to open it as a project. `Q` and Escape cancel. Enter opens or expands the selected item using the usual browser behavior.
 
 ## Keys
 
+### Editing
+
 In normal mode, press Space to show named groups, or Space ? to open the in-editor reference. `:IdeHelp` opens the same reference.
 
-| Key | Action |
+An empty workspace opens a welcome page beside the file tree. Its actions work with Enter or a click. Opening a file or terminal replaces the page, and closing the last tab brings it back. The top Zellij row shows the project root, using `~` for paths under your home directory and shortening long paths from the left. Existing layouts restore the main splits and the file tree’s browsing directory, visibility, width, expanded directories, selection, and scroll position. A file tree you close stays closed until you reopen it with Space e or Ctrl-r e.
+
+Neovim also provides `gd` for definition, `grr` for references, and `grn` for rename.
+
+### Workspace shortcuts
+
+Use Space in Neovim Normal mode or Ctrl-r anywhere in the RenormTerm workspace, followed by the same sequence. Pause to see the available keys and their context. Esc cancels the prefix. Ctrl-r twice passes one Ctrl-r through. Set `RENORM_WORKSPACE_PREFIX=F8` before connecting to enable F8, including double-F8 passthrough. Shared Neovim sessions ask which connection to use when a Space action needs a target client.
+
+<!-- shortcuts:start -->
+| Keys after prefix | Action | Context |
+| --- | --- | --- |
+| `e` | Toggle file tree |  |
+| `f f` | Find files |  |
+| `s g` | Search file contents |  |
+| `p p` | Toggle document preview | Saved file or open preview |
+| `p m` | Live Markdown preview | Markdown buffer |
+| `g g` | Open Git panel | Git repository |
+| `c f` | Format file | File buffer |
+| `c v` | Select Python interpreter | Python buffer |
+| `x x` | Show diagnostics | Main split |
+| `?` | Keyboard shortcuts |  |
+| `t t` | New terminal tab | Neovim workspace |
+| `t r` | New terminal to the right | Neovim workspace |
+| `t b` | New terminal below | Neovim workspace |
+| `t u` | Terminal history | Focused terminal |
+| `r s` | Split side by side | Neovim workspace |
+| `r v` | Split top to bottom | Neovim workspace |
+| `r h` | Focus left |  |
+| `r j` | Focus down |  |
+| `r k` | Focus up |  |
+| `r l` | Focus right |  |
+| `r n` | Next tab | Neovim workspace |
+| `r p` | Previous tab | Neovim workspace |
+| `r z` | Neovim zoom | Focused main split |
+| `r Z` | Zellij fullscreen | Zellij pane |
+| `r x` | Close focused file, terminal, or preview |  |
+| `r c` | Close split and move its tabs | Focused main split |
+| `r o` | Keep only this split and merge tabs | Focused main split |
+| `w o` | Open Folder | RenormTerm project |
+| `w p` | Recent Projects | RenormTerm project |
+| `w q` | Close Project | RenormTerm project |
+| `w s` | Stop Project | RenormTerm project |
+<!-- shortcuts:end -->
+
+After `r`, the arrow keys also move focus. From a Neovim split, focus moves inside the editor first. In a preview, q closes the viewer and r redraws an image.
+
+`r c` moves a split's tabs to a surviving split, and `r o` merges them into the focused split. `r z` temporarily zooms the editor split and `r Z` toggles outer fullscreen. The sidebar remains independently available during zoom.
+
+Right-click a file or terminal tab for its actions. Bulk file-tab closing leaves terminal tabs available. A terminal hidden to the background can be selected again from the tab bar.
+
+### File tree
+
+In the workspace tree and `y` browser, use a or A, or the header buttons, to add a file or folder. Creation uses the selected directory or file's parent, with the tree's starting root as a fallback. The workspace opens a new file. The `y` browser reveals it and stays open.
+
+| Key in tree | Action |
 | --- | --- |
-| Space e, F in tree, P in tree | Open file tree, toggle fullscreen, preview item |
-| Space f f, Space s g | Find files or search contents in the current project |
-| Space p p, Space g g | Preview or source control |
-| Space p m | Toggle the live text preview alongside a Markdown file |
-| Space c v, Space c f, Space x x | Python interpreter, format, diagnostics |
-| Space t (also Space w t) | Open or return to the project shell |
-| Space w s, Space w r | Save or restore the editor layout |
-| gd, grr, grn | Definition, references, rename |
-| Ctrl-g then h/j/k/l | Move between outer panes |
-| Ctrl-g then s/v, z, t | Split right/down, fullscreen, open a shell |
-| Ctrl-g then n/p, c, x, d | Next/previous tab, new tab, close pane, detach |
-| Ctrl-g twice | Pass Ctrl-g to the foreground program |
-| q in preview | Close the preview; r redraws an image |
+| Enter / l | Open or expand the selected item |
+| `.` / Backspace | Browse the selected directory / the browsing directory’s parent within the project |
+| `R` | Reset the tree to the project root |
+| F / P | Temporarily widen the tree / preview |
+| q / Esc | Return focus to the editor from the workspace tree |
+| Y / gY | Copy absolute / relative path |
+| r / m | Rename / move |
+| d | Confirm and move the highlighted item to system Trash |
+| u | Undo the most recent deletion in this session |
 
-The project shell opens at the project root and can activate the interpreter selected in Neovim. It uses a dedicated tab on narrow displays. Ctrl-g then v opens another ordinary shell directly below the current Zellij pane.
+Right-click a node for **Move to Trash** and **Undo Delete**. The deletion dialog shows the target path and starts on **Cancel**. Click a choice, use the arrow keys and Enter, or press Esc to cancel. The project root and its ancestors are protected. If system Trash fails, RenormTerm reports the error.
 
-Use Ctrl-g then d to leave a running workspace and reattach later. Ctrl-g then x closes the focused pane. If the workspace has ended and Zellij shows `Waiting to run` on a restored editor pane, press Enter to start that editor.
+Press `u` repeatedly to restore items in reverse deletion order. Undo refreshes the file tree after restoring an item and keeps any file or directory already at the original path. **Undo Delete** is disabled when the session has no deletions to undo. Neovim's editor undo still uses `u`. Replacing an existing destination during a move or rename asks for confirmation. Outside a workspace, relative paths in `y` use the browser's starting directory.
+
+The tree title shows the browsing directory relative to the project root. The tree restores a saved browsing directory if it still resolves inside the project. Use **Browse Here** and **Reset to Project Root** in a folder’s context menu to change the tree view. **Open as Project** uses the same project-switch checks and confirmations as Open Folder. The current tree's browsing directory, Neovim's working directory, and each terminal's working directory can differ. Project file and content search, Git, and new terminals start from the project root.
+
+New terminals open at the project root and can activate the interpreter selected in Neovim. Use `:IdeTerminalPin` in the current terminal tab to toggle whether it survives automatic reclamation. Use `:IdeTerminalRename` to name the tab. Closing a file with unsaved changes or a terminal with running or unknown tasks or Pin requires a decision. An idle, unpinned terminal closes directly.
+
+## Manage projects
+
+| Command | Behavior |
+| --- | --- |
+| `renorm [path]` | Open, restore, or connect to the folder's project |
+| `renorm ls` | List projects with BUSY or UNKNOWN tasks |
+| `renorm ls -a`, `renorm la` | List all project records |
+| `renorm close [path]` | Close the current client or close a project with no clients |
+| `renorm stop [path]` | Confirm and stop the project for all clients. Keep only its file layout |
+| `renorm forget [path]` | Confirm, stop the project, and remove its recovery records |
+
+Omitting the path uses the current directory. The lists show project paths and task states. They support `--format table` and `--format tsv`.
+
+**Close** leaves other clients in the project. The last explicit Close saves file and terminal tabs, splits, and focus. When automatic reclamation is enabled, only terminals proved idle and unpinned are released. Reopening reconnects to live terminals and recreates released shells in their saved positions. **Stop** closes all the project's terminals and restores only files and their layout next time. **Forget** also removes the project's recovery data and caches. All three operations preserve the project directory and user files. Modified buffers offer Save, Discard, and Cancel when the editor needs to close. Stop and Forget always ask for explicit confirmation. RenormTerm confirmations start on No or Cancel. Move between choices with arrows, Tab, Shift-Tab, or a click. Enter executes the selected choice, the displayed letter executes its choice, and Esc cancels.
+
+**Open Folder** browses from the current project. Press `.` to enter the highlighted directory, then `q` or `r` to open the current browsing directory. **Recent Projects** searches the ten most recent projects and any additional projects with BUSY or UNKNOWN tasks. Arrow keys and clicks change the selection. Enter switches projects, and Escape cancels. A switch closes the originating client and reuses the same SSH connection. When a shared shell cannot identify the originating client, use Ctrl-r w o or Ctrl-r w p from the client that should switch.
+
+An unexpected SSH disconnect retains the running editor, unsaved buffers, shells, and tasks for reconnection. A forwarded agent socket can expire with the originating SSH connection. Recreated shells use the current connection, or the most recent live connection for a shared editor, and restore the saved directory and an available Conda or virtualenv. The terminal history view keeps up to 10,000 lines. An explicit Close can release an idle shell with text still in the Readline buffer. Unsubmitted input is not guaranteed to return. Use Pin for drafts, special temporary shell state, or workloads tracked by an external scheduler or host. Scope ownership covers local processes that remain in the managed scope, including disowned children. External processes with no detectable association are outside task detection and project Stop.
+
+Curses dialogs default to a dark palette. Set `RENORM_MENU_THEME=light` or put `light` in `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/menu-theme` for a light palette.
+
+### Verify automatic terminal reclamation
+
+Run these checks on the target Ubuntu host with the installed runtime, a working user systemd manager, and cgroup v2.
+
+```bash
+python3 tests/project-unit.py
+bash tests/workspace-ui.sh
+python3 tests/project-host.py --record
+renorm doctor
+```
+
+The host test creates isolated projects, sockets, PTYs, and systemd scopes. It checks client isolation, disconnect and recovery, process classification, final terminal output, and thaw after worker death or timeout. It writes the current host's verification record only when every check passes. Omit `--record` to run the tests without enabling reclamation for the deployment. If a check fails or the runtime no longer matches the verification, Close retains the shells, and `doctor` reports why.
+
+The automatic collector freezes and verifies each idle shell before ending that shell by PID handle. The systemd worker has a runtime limit and an independent cleanup command that thaws on exit. Explicit Stop and terminal close recheck risk at commit time. A verified idle shell has its input blocked and is frozen while its process identity is rechecked before signalling. The systemd worker releases input and thaws any remaining scopes on exit, including on releases that refuse to stop frozen scopes.
+
+For client acceptance, use two real SSH clients on one project. Check that opening via a symlink reuses the editor, switch one client with Ctrl-r w o, and cancel Ctrl-r w p after using the arrows and search. Verify that popup opening, resize, cancellation, and disconnect leave the other client in its original view. Reconnect with an unsaved buffer and exercise Ctrl-r w s with an idle project and with two clients. On Mac and iPad, check mouse, external keyboard keys, F8, resize or rotation, and graphics previews.
+
+## Previews
 
 Typst PDF previews debounce typing and keep the last good rendering after errors. Markdown PDF previews refresh on save. Space p m opens a live text preview of the unsaved Markdown buffer in Neovim. Add a user-local `$XDG_CONFIG_HOME/renormterm/local.lua` to set `vim.g.renorm_typst_save_only = true` or `vim.g.renorm_markdown_font`. XDG defaults apply if the variables are unset. Layout selection uses terminal width.
 
@@ -49,9 +147,19 @@ Typst PDF previews debounce typing and keep the last good rendering after errors
 - `renorm doctor` checks component availability, configuration, parser installation, links and the last verified Git commit.
 - Review and commit lock or configuration changes before `renorm update`. The command does not pull, reset or stash the checkout. It verifies candidate runtime dependencies before swapping them in. Configuration itself follows the checked-out Git files. To roll back configuration, save any local edits, switch to the intended Git revision and run the installer there.
 - `renorm clean --dry-run` lists disposable RenormTerm runtime items. Run without the flag to remove them.
-- Save work and end RenormTerm sessions before `renorm uninstall`. Preview its scope with `--dry-run`. It removes the recorded deployment and its data, leaving the checkout, user overrides, and shared system packages. Check a migration package for instructions to recover an older terminal environment.
+- Save work and stop projects before `renorm uninstall`. Preview its scope with `--dry-run`. Uninstall asks before deleting saved recovery records. For scripts, `--confirm-remove-recovery` approves that deletion while retaining the checks for live sessions and tasks. Uninstall removes the recorded deployment and its data, leaving the checkout, user overrides, and shared system packages. Check a migration package for instructions to recover an older terminal environment.
+- Existing managed terminals and their task scopes are reused during migration. Legacy outer shell panes remain live. Save work and exit those shells when safe before closing the last project client. Old editor recovery files remain available for manual recovery if their contents could not be imported as static layout data.
 - `./bin/renorm install --pilot` deploys without editing Bash startup; inside RenormTerm, its shell still provides `y`. The `--local` flag uses a pre-provisioned RenormTerm runtime for offline migration checks.
 
 ## SSH graphics and known limits
 
-Use `renorm graphics-check` from the SSH shell to try PDF and Kitty image previews. Ghostty and VVTerm can use the same keyboard prefixes. Stay inside one connection tab in VVTerm Free. Color and image support depend on the actual terminal and multiplexer connection; check both fullscreen and split panes, orientation changes, and detach/reattach. A host reboot can restore saved editor state and layout but cannot revive a running computation. CUDA completion depends on the project's compile database and headers, and GPU tests require a working driver and device.
+Use `renorm graphics-check` from the SSH shell to try PDF and Kitty image previews. Ghostty and VVTerm can use the same keyboard prefixes. Stay inside one connection tab in VVTerm Free. Color and image support depend on the actual terminal and multiplexer connection; check both fullscreen and split panes, orientation changes, and reconnecting. A host reboot can restore saved editor state and layout but cannot revive a running computation. CUDA completion depends on the project's compile database and headers, and GPU tests require a working driver and device.
+
+### Rebuild the native popup
+
+The bundled `config/zellij/popup/renorm-popup.wasm` uses the same Zellij API version pinned in `deps/tools.json`. When changing the popup source, rebuild the artifact from the Cargo lockfile on a development machine with the `wasm32-wasip1` target installed.
+
+```bash
+cargo build --locked --release --target wasm32-wasip1 --manifest-path config/zellij/popup/Cargo.toml
+cp config/zellij/popup/target/wasm32-wasip1/release/renorm-popup.wasm config/zellij/popup/renorm-popup.wasm
+```

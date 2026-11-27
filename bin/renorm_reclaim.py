@@ -1,0 +1,345 @@
+"""Process evidence and bounded reclamation for idle project terminals."""
+
+from array import array
+from contextlib import contextmanager
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import inspect
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import termios
+import time
+
+
+def process(pid):
+    fields = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+    state, parent, group, session, tty, foreground = fields[:6]
+    return Process(state, int(parent), int(group), int(session), int(tty), int(foreground), fields[19])
+
+
+@dataclass(frozen=True)
+class Process:
+    state: str
+    parent: int
+    group: int
+    session: int
+    tty: int
+    foreground: int
+    start: str
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    pid: int
+    phase: str
+    generation: str
+    cwd: str
+    environment: str
+    jobs: tuple[int, ...]
+
+
+def checkpoint(path):
+    version, pid, phase, generation, cwd, environment, jobs = path.read_bytes().split(b"\0")
+    if version != b"2":
+        raise ValueError("Unsupported shell checkpoint")
+    return Checkpoint(int(pid), phase.decode("ascii"), generation.decode("ascii"),
+                      os.fsdecode(cwd), os.fsdecode(environment), tuple(map(int, jobs.split())))
+
+
+def evidence(manager, identifier, row, frozen=False):
+    """Return task state and the exact identity of a positively idle shell."""
+    try:
+        members = manager.scope("terminal", identifier)
+        if members is None:
+            return "UNKNOWN", None
+        if not row or row[1]:
+            return ("BUSY" if members else "UNKNOWN"), None
+        mark = checkpoint(manager.terminal_marker(identifier))
+        if mark.pid not in members:
+            return "UNKNOWN", None
+        shell = process(mark.pid)
+        wrappers = set()
+        if shell.parent == row[2] and mark.pid != row[2]:
+            wrapper = Path("/proc") / str(row[2]) / "exe"
+            if wrapper.resolve(strict=True).name == "systemd-run":
+                wrappers.add(row[2])
+        if members - {mark.pid} - wrappers or mark.phase == "busy":
+            return "BUSY", None
+        # At a quiet prompt the checkpoint can still list a completed job.
+        # A recorded PID that still exists outside the scope is ambiguous.
+        if any((Path("/proc") / str(pid)).exists() for pid in mark.jobs):
+            return "UNKNOWN", None
+        if shell.state in ("T", "t") and not frozen:
+            return "BUSY", None
+        if shell.foreground != shell.group:
+            return ("BUSY" if shell.foreground > 0 else "UNKNOWN"), None
+        if (mark.phase != "idle" or (row[2] != mark.pid and not wrappers)
+                or not shell.tty or os.stat(row[3]).st_rdev != shell.tty
+                or (Path("/proc") / str(mark.pid) / "exe").resolve(strict=True).name != "bash"
+                or (not frozen and shell.state != "S")):
+            return "UNKNOWN", None
+        return "IDLE", (mark, shell.start, frozenset(members))
+    except (OSError, ValueError, IndexError, RuntimeError, subprocess.SubprocessError):
+        return "UNKNOWN", None
+
+
+def escaped_processes(identity, wrapper):
+    mark, _, members = identity
+    tty = process(mark.pid).tty
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        pid = int(entry.name)
+        if pid in members or pid == wrapper:
+            continue
+        try:
+            if entry.stat().st_uid != os.getuid():
+                continue
+            other = process(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if other.parent in members or other.tty == tty:
+            return True
+    return False
+
+
+def fingerprint(manager):
+    """A receipt is invalidated by changes to the safety path or its runtime."""
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        raise RuntimeError("pidfd signaling is unavailable")
+    digest = hashlib.sha256(Path(__file__).read_bytes())
+    for filename in ("config/shell/terminal.bash", "config/shell/rc.bash"):
+        digest.update((manager.app.ROOT / filename).read_bytes())
+    for line in (manager.app.ROOT / "config/tmux.conf").read_text().splitlines():
+        if any(key in line for key in ("history-limit", "remain-on-exit", "exit-empty", "exit-unattached")):
+            digest.update(line.encode())
+    for name in ("locked", "scope", "scope_info", "live", "reap", "capture", "remove_pane",
+                 "worker", "reap_service", "client", "new_terminal", "write_file", "save_history"):
+        digest.update(inspect.getsource(getattr(type(manager), name)).encode())
+    digest.update(Path("/etc/machine-id").read_bytes())
+    digest.update(os.uname().release.encode())
+    digest.update(str(sys.version_info[:2]).encode())
+    for argv in (("systemctl", "--version"), ("tmux", "-V"), ("bash", "--version")):
+        result = subprocess.run(argv, capture_output=True, timeout=2, check=True,
+                                env=manager.app.editor_env())
+        digest.update(result.stdout)
+    return digest.hexdigest()
+
+
+def status(manager):
+    try:
+        if not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
+            return False, "cgroup v2 unavailable"
+        result = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, timeout=2)
+        if result.returncode:
+            return False, "user systemd unavailable"
+        receipt = manager.store / "reclaim-verified"
+        if receipt.is_symlink() or not receipt.is_file():
+            return False, "target host safety tests have not been recorded"
+        if receipt.read_text().strip() != fingerprint(manager):
+            return False, "safety implementation or runtime has changed"
+        return True, "target host safety tests verified"
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        return False, str(error)
+
+
+def supervised(manager):
+    try:
+        properties = ("MainPID", "InvocationID", "Type", "RuntimeMaxUSec", "TimeoutStopUSec", "ExecStopPost")
+        result = manager.systemctl("show", manager.reaper + ".service",
+                                   *("--property=" + key for key in properties), timeout=2)
+        fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        return (result.returncode == 0 and fields.get("MainPID") == str(os.getpid())
+                and bool(fields.get("InvocationID")) and fields["InvocationID"] == os.environ.get("INVOCATION_ID")
+                and fields.get("Type") == "exec" and fields.get("RuntimeMaxUSec") == "8s"
+                and fields.get("TimeoutStopUSec") == "2s"
+                and "_thaw_terminal" in fields.get("ExecStopPost", ""))
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def frozen(group):
+    return dict(line.split() for line in (group / "cgroup.events").read_text().splitlines())["frozen"] == "1"
+
+
+def pending_input(device):
+    fd = os.open(device, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        queued = array("i", [0])
+        fcntl.ioctl(fd, termios.FIONREAD, queued, True)
+        return bool(queued[0])
+    finally:
+        os.close(fd)
+
+
+def thaw(manager, invocation=None):
+    """Release only the recorded scope, even when called outside the project lock."""
+    intent = manager.store / "frozen-terminal.json"
+    record = manager.read_json(intent)
+    if record is None or invocation is not None and record.get("worker") != invocation:
+        return
+    identifier = record["id"]
+    if not manager.valid_identifier(identifier):
+        raise RuntimeError("Invalid freeze record")
+    group, instance = manager.scope_info("terminal", identifier)
+    if group is not None and instance != record["instance"]:
+        intent.unlink(missing_ok=True)
+        return
+    for _ in range(3):
+        if group is not None:
+            try:
+                if frozen(group) or (group / "cgroup.freeze").read_text().strip() != "0":
+                    manager.systemctl("thaw", manager.unit("terminal", identifier), timeout=1)
+                    if frozen(group) or (group / "cgroup.freeze").read_text().strip() != "0":
+                        time.sleep(.05)
+                        continue
+            except FileNotFoundError:
+                current, _ = manager.scope_info("terminal", identifier)
+                if current is not None:
+                    raise
+        if record.get("pane"):
+            panes = manager.live()
+            if panes is None:
+                raise RuntimeError("Could not verify the terminal input gate")
+            pane = panes.get(identifier)
+            if pane and not pane[1] and list(pane[2:4]) == record["pane"]:
+                result = manager.tmux("select-pane", "-e", "-t", "=" + identifier + ":")
+                if result.returncode:
+                    raise RuntimeError("Could not reopen terminal input")
+        intent.unlink(missing_ok=True)
+        return
+    raise RuntimeError("Could not verify terminal thaw")
+
+
+def collect(manager, identifier, record, row, deadline):
+    """Terminate only the shell that was rechecked inside the frozen cgroup."""
+    if not row or row[0] or row[1] or row[4] or (manager.store / "frozen-terminal.json").exists():
+        return False
+    state, identity = evidence(manager, identifier, row)
+    if state != "IDLE" or pending_input(row[3]) or escaped_processes(identity, row[2]):
+        return False
+    mark, _, _ = identity
+    group, instance = manager.scope_info("terminal", identifier)
+    if group is None or not instance or frozen(group):
+        return False
+    pidfd = os.pidfd_open(mark.pid)
+    try:
+        manager.write_json(manager.store / "frozen-terminal.json",
+                           {"id": identifier, "instance": instance, "pane": list(row[2:4]),
+                            "worker": os.environ["INVOCATION_ID"]})
+        result = manager.tmux("select-pane", "-d", "-t", "=" + identifier + ":")
+        if result.returncode:
+            return False
+        result = manager.systemctl("freeze", manager.unit("terminal", identifier), timeout=2)
+        if result.returncode or not frozen(group):
+            return False
+        live = manager.live()
+        if (live is None or live.get(identifier) != (*row[:4], True) or pending_input(row[3])
+                or escaped_processes(identity, row[2])
+                or evidence(manager, identifier, row, frozen=True) != ("IDLE", identity)
+                or manager.scope_info("terminal", identifier) != (group, instance)):
+            return False
+        manager.save_history(identifier)
+        if (not frozen(group) or time.monotonic() >= deadline or pending_input(row[3])
+                or escaped_processes(identity, row[2])
+                or evidence(manager, identifier, row, frozen=True) != ("IDLE", identity)):
+            return False
+        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+    finally:
+        os.close(pidfd)
+        thaw(manager)
+    record.update(cwd=mark.cwd, environment=mark.environment, saved=True)
+    return True
+
+
+def thaw_explicit(manager, invocation=None):
+    path = manager.store / "explicit-terminal-guard.json"
+    state = manager.read_json(path)
+    if state is None or invocation is not None and state["worker"] != invocation:
+        return
+    for identifier, record in state["terminals"].items():
+        group, instance = manager.scope_info("terminal", identifier)
+        if group is not None and instance == record["instance"]:
+            if (group / "cgroup.freeze").read_text().strip() != "0":
+                if manager.systemctl("thaw", manager.unit("terminal", identifier)).returncode or frozen(group):
+                    raise RuntimeError(f"Could not release terminal {identifier}")
+        live = manager.live()
+        if live is None:
+            if group is None or manager.scope("backend") == set():
+                continue
+            raise RuntimeError("Could not verify the terminal input gate")
+        row = live.get(identifier)
+        if row and not row[1] and list(row[2:4]) == record["pane"] and row[4]:
+            result = manager.tmux("select-pane", "-e", "-t", "=" + identifier + ":")
+            if result.returncode:
+                raise RuntimeError(f"Could not release input for terminal {identifier}")
+    path.unlink()
+
+
+def idle_shell(manager, identifier, row, *, is_frozen=False):
+    task, identity = evidence(manager, identifier, row, frozen=is_frozen)
+    if task != "IDLE":
+        return task, None
+    try:
+        if pending_input(row[3]) or escaped_processes(identity, row[2]):
+            return "UNKNOWN", None
+    except OSError:
+        return "UNKNOWN", None
+    return task, identity
+
+
+class TerminalRiskChanged(RuntimeError):
+    """The stop cannot continue using the previous idle evidence."""
+
+
+@contextmanager
+def guard_idle(manager, live, identifiers):
+    """Keep positively idle shells frozen from validation until they are signalled."""
+    guarded = {}
+    saved = {}
+    path = manager.store / "explicit-terminal-guard.json"
+    invocation = os.environ.get("INVOCATION_ID")
+    if identifiers and not invocation:
+        raise RuntimeError("Idle terminal stop requires a supervised worker")
+    thaw_explicit(manager)
+
+    def verify():
+        current = manager.live()
+        for identifier, (row, identity, group, instance, _) in guarded.items():
+            latest = current.get(identifier) if current is not None else None
+            if (not latest or latest[1:] != (*row[1:4], True)
+                    or manager.scope_info("terminal", identifier) != (group, instance)
+                    or not frozen(group)
+                    or idle_shell(manager, identifier, row, is_frozen=True) != ("IDLE", identity)):
+                raise TerminalRiskChanged(f"Terminal risk changed: {identifier}")
+
+    def terminate():
+        verify()
+        for _, _, _, _, fd in guarded.values():
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+
+    try:
+        for identifier in identifiers:
+            row = live.get(identifier)
+            task, identity = idle_shell(manager, identifier, row)
+            group, instance = manager.scope_info("terminal", identifier)
+            if task != "IDLE" or not row or row[4] or group is None or frozen(group):
+                raise TerminalRiskChanged(f"Terminal risk changed: {identifier}")
+            fd = os.pidfd_open(identity[0].pid)
+            guarded[identifier] = (row, identity, group, instance, fd)
+            saved[identifier] = {"instance": instance, "pane": list(row[2:4])}
+            manager.write_json(path, {"worker": invocation, "terminals": saved})
+            if (manager.tmux("select-pane", "-d", "-t", "=" + identifier + ":").returncode
+                    or manager.systemctl("freeze", manager.unit("terminal", identifier), timeout=2).returncode):
+                raise TerminalRiskChanged(f"Could not guard idle terminal: {identifier}")
+        verify()
+        yield terminate
+    finally:
+        for _, _, _, _, fd in guarded.values():
+            os.close(fd)
+        if saved:
+            thaw_explicit(manager, invocation)

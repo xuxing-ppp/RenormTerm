@@ -1,5 +1,144 @@
 local M = {}
-local tree, full
+local tree, full, root, open_sidebar, suspend_pending
+local state = { visible = true }
+local deleted = {}
+local pending_browse = setmetatable({}, { __mode = "k" })
+local api = vim.api
+local project = require("renorm.project")
+local creation = {
+  { key = "a", action = "renorm_new_file", label = "New File" },
+  { key = "A", action = "renorm_new_folder", label = "New Folder", directory = true },
+}
+
+local function parent(item)
+  return item and (item.dir and item.file or vim.fs.dirname(item.file))
+    or root or require("renorm.project").root()
+end
+
+local function create(picker, base, entry, shell)
+  Snacks.input({ prompt = entry.label .. " in " .. vim.fn.fnamemodify(base, ":~") }, function(name)
+    if not name then return end
+    if name:match("^%s*$") or name == "." or name == ".." or name:find("[/\\%c]") then
+      vim.notify("Enter a single file or folder name.", vim.log.levels.ERROR)
+      return
+    end
+    local path = vim.fs.joinpath(base, name)
+    local ok, err, code
+    if entry.directory then
+      ok, err, code = vim.uv.fs_mkdir(path, 493)
+    else
+      local fd
+      fd, err, code = vim.uv.fs_open(path, "wx", 438)
+      if fd then ok, err, code = vim.uv.fs_close(fd) end
+    end
+    if not ok then
+      vim.notify(code == "EEXIST" and ("Already exists: " .. path) or (err or "Could not create " .. path),
+        vim.log.levels.ERROR)
+      return
+    end
+    local function reveal(ignored)
+      if picker.closed then return end
+      if name:sub(1, 1) == "." then picker.opts.hidden = true end
+      if ignored then picker.opts.ignored = true end
+      local explorer = require("snacks.explorer.tree")
+      if shell and not explorer:in_cwd(picker:cwd(), path) then picker:set_cwd(base) end
+      explorer:refresh(base)
+      explorer:open(entry.directory and path or base)
+      require("snacks.explorer.actions").update(picker, { target = path, refresh = true })
+    end
+    if not picker.opts.ignored and Snacks.git.get_root(base) then
+      vim.system({ "git", "check-ignore", "-q", "--", name }, { cwd = base }, function(result)
+        vim.schedule(function() reveal(result.code == 0) end)
+      end)
+    else
+      reveal(false)
+    end
+    if not shell and not entry.directory then
+      local win = require("renorm.terminals").editor_window()
+      if win and vim.api.nvim_win_is_valid(win) then
+        vim.api.nvim_set_current_win(win)
+        local ok_open, err_open = pcall(vim.cmd.edit, { args = { path } })
+        if not ok_open then vim.notify(err_open, vim.log.levels.ERROR) end
+      end
+    end
+  end)
+end
+
+function M.toolbar(index, _, button)
+  if not creation[index] or button ~= "l" or not tree or tree.closed
+    or vim.fn.getmousepos().winid ~= tree.list.win.win then return end
+  local picker = tree
+  local base = parent(picker:current())
+  vim.schedule(function()
+    if not picker.closed then create(picker, base, creation[index], vim.env.RENORM_BROWSE_RESULT ~= nil) end
+  end)
+end
+
+local function request_save()
+  if package.loaded["renorm.terminals"] then require("renorm.terminals").schedule_save() end
+end
+
+local function sidebar_width()
+  local columns = vim.o.columns
+  local normal = state.width or math.min(40, math.max(24, math.floor(columns * 0.36)))
+  local reserve = 1
+  for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+    if api.nvim_win_get_config(win).relative == "" and not vim.w[win].snacks_layout then
+      reserve = reserve + math.max(2, vim.o.winminwidth + 1)
+    end
+  end
+  return math.max(1, math.min(full and math.floor(columns * 0.7) or normal, columns - reserve))
+end
+
+local function sidebar()
+  local width = sidebar_width()
+  return { preset = "sidebar", preview = false, layout = { width = width, min_width = 1 } }
+end
+
+local function capture(picker)
+  if not picker or picker.closed or not picker.list.win:valid() or picker.list:count() == 0 then return end
+  state.cwd = picker:cwd()
+  if not full and picker.layout:valid() then
+    local actual = api.nvim_win_get_width(picker.layout.root.win)
+    if actual ~= sidebar_width() and actual < vim.o.columns - 4 then state.width = actual end
+  end
+  if pending_browse[picker] or picker.input.filter.meta.searching then return end
+  local current, top = picker:current(), picker.list:get(picker.list.top)
+  state.selected = current and current.file
+  state.top = top and top.file
+  state.top_index = picker.list.top
+  state.expanded = {}
+  for path, node in pairs(require("snacks.explorer.tree").nodes) do
+    if node.dir and node.open and (path == state.cwd or vim.startswith(path, state.cwd:gsub("/$", "") .. "/")) then
+      table.insert(state.expanded, path)
+    end
+  end
+  table.sort(state.expanded)
+end
+
+function M.snapshot()
+  if not suspend_pending then capture(tree) end
+  return vim.deepcopy(state)
+end
+
+function M.suspend()
+  if tree and not tree.closed then
+    capture(tree)
+    suspend_pending = true
+    tree:close()
+    suspend_pending = false
+  end
+end
+
+local update_title
+
+local function resize()
+  if not tree or tree.closed or not tree.layout:valid() then return end
+  local win = tree.layout.root.win
+  local width = sidebar_width()
+  if api.nvim_win_get_width(win) ~= width then api.nvim_win_set_width(win, width) end
+  if update_title then update_title(tree) end
+end
 
 local fullscreen = {
   preview = false,
@@ -9,13 +148,44 @@ local fullscreen = {
   },
 }
 
-local function browse_exit(directory)
-  if directory then
-    local file = assert(io.open(vim.env.RENORM_BROWSE_RESULT, "wb"))
-    file:write(directory, "\0")
-    file:close()
+local function browse_exit(action, directory)
+  local function quit(discard)
+    local publish
+    if directory then
+      publish = vim.api.nvim_create_autocmd("VimLeavePre", {
+        once = true,
+        callback = function()
+          local file = assert(io.open(vim.env.RENORM_BROWSE_RESULT, "wb"))
+          assert(file:write(action, "\0", directory, "\0"))
+          assert(file:close())
+        end,
+      })
+    end
+    local ok, err = pcall(vim.cmd, discard and "qall!" or "qall")
+    if publish then pcall(vim.api.nvim_del_autocmd, publish) end
+    if not ok then vim.notify(err, vim.log.levels.ERROR) end
   end
-  vim.schedule(function() vim.cmd("confirm qall") end)
+  vim.schedule(function()
+    local changed = {}
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.bo[buf].modified then changed[buf] = vim.api.nvim_buf_get_changedtick(buf) end
+    end
+    if not next(changed) then return quit(false) end
+    require("renorm.dialog").choose("Unsaved files in the browser",
+      { { "Save", "s" }, { "Discard", "d" }, { "Cancel", "c" } }, function(choice)
+        if choice ~= "Save" and choice ~= "Discard" then return end
+        for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+          if vim.bo[buf].modified and changed[buf] ~= vim.api.nvim_buf_get_changedtick(buf) then
+            return vim.notify("Files changed. Review them before exiting.", vim.log.levels.WARN)
+          end
+        end
+        if choice == "Save" then
+          local ok, err = pcall(vim.cmd.wall)
+          if not ok then return vim.notify(err, vim.log.levels.ERROR) end
+        end
+        quit(choice == "Discard")
+      end)
+  end)
 end
 
 local function modified_under(paths)
@@ -29,8 +199,8 @@ local function modified_under(paths)
   end
 end
 
-local function can_change(picker)
-  local paths = vim.tbl_map(Snacks.picker.util.path, picker:selected({ fallback = true }))
+local function can_change(picker, paths)
+  paths = paths or vim.tbl_map(Snacks.picker.util.path, picker:selected({ fallback = true }))
   local modified = modified_under(paths)
   if modified then
     vim.notify("Save this buffer first: " .. modified, vim.log.levels.WARN)
@@ -39,60 +209,408 @@ local function can_change(picker)
   return paths
 end
 
-local function trash(picker)
-  local paths = can_change(picker)
-  if not paths or #paths == 0 then return end
-  local function remove()
-    for _, path in ipairs(paths) do
-      local result = vim.system({ "gio", "trash", "--", path }, { text = true }):wait()
-      if result.code ~= 0 then
-        vim.notify(vim.trim(result.stderr or "Trash unavailable"), vim.log.levels.ERROR)
-      else
-        Snacks.bufdelete({ file = path, force = false })
+local function trash_target(item)
+  if type(item and item.file) ~= "string" or item.file == "" then return end
+  local path = Snacks.picker.util.path(item)
+  if not path or path:sub(1, 1) ~= "/" or path:find("%z") then return end
+  local base = vim.fs.basename(path)
+  if base == "" or base == "." or base == ".." then return end
+  local directory = vim.uv.fs_realpath(vim.fs.dirname(path))
+  if not directory then return end
+  local target = vim.fs.joinpath(directory, base)
+  local stat = vim.uv.fs_lstat(target)
+  if not stat then return end
+  local function protects(candidate, protected)
+    return candidate == protected or vim.startswith(protected, candidate:gsub("/$", "") .. "/")
+  end
+  for _, protected in ipairs({ project.root(), root or project.root() }) do
+    local real = vim.uv.fs_realpath(protected)
+    if not real or protects(path, protected) or protects(target, real) then return end
+  end
+  return target, stat
+end
+
+local function trash(picker, item)
+  local path, stat = trash_target(item)
+  if not path or not can_change(picker, { path }) then return end
+  require("renorm.dialog").choose("Move to system Trash?\n" .. vim.fn.strtrans(path),
+    { { "Move to Trash", "y" }, { "Cancel", "c" } }, function(choice)
+      if choice ~= "Move to Trash" or picker.closed then return end
+      local target, current = trash_target(item)
+      if target ~= path or current.dev ~= stat.dev or current.ino ~= stat.ino then
+        return vim.notify("The deletion target changed: " .. path, vim.log.levels.ERROR)
       end
-    end
+      if not can_change(picker, { path }) then return end
+      local entry, err = require("renorm.trash").put(path, stat)
+      if entry then deleted[#deleted + 1] = entry end
+      if not entry then vim.notify(err, vim.log.levels.ERROR) end
+      if entry ~= nil then
+        Snacks.bufdelete({ file = path, force = false })
+        picker:action("explorer_update")
+      end
+    end, { click_to_choose = true })
+end
+
+local function undo_delete(picker)
+  local entry = deleted[#deleted]
+  if not entry then return end
+  local ok, err = require("renorm.trash").restore(entry)
+  if err then vim.notify(err, vim.log.levels.ERROR) end
+  if ok then
+    deleted[#deleted] = nil
     picker:action("explorer_update")
   end
-  if vim.fn.executable("gio") == 1 and vim.fn.confirm("Move " .. #paths .. " item(s) to trash?", "&Yes\n&No", 2) == 1 then
-    remove()
-  elseif vim.fn.executable("gio") == 0 then
-    vim.notify("System trash is unavailable. Use D to request permanent deletion.", vim.log.levels.WARN)
+end
+
+local function relative_path(base, path)
+  local from = vim.split(vim.fs.normalize(base), "/", { trimempty = true })
+  local to = vim.split(vim.fs.normalize(path), "/", { trimempty = true })
+  local shared = 0
+  while from[shared + 1] and from[shared + 1] == to[shared + 1] do shared = shared + 1 end
+  local parts = {}
+  for _ = shared + 1, #from do parts[#parts + 1] = ".." end
+  for index = shared + 1, #to do parts[#parts + 1] = to[index] end
+  return #parts > 0 and table.concat(parts, "/") or "."
+end
+
+local function tree_title(cwd, columns)
+  local path = relative_path(project.root(), cwd)
+  local title = "Tree · " .. vim.fn.strtrans(path)
+  local width = math.max(1, columns - 4)
+  if vim.fn.strdisplaywidth(title) <= width then return title end
+  path = vim.fn.strtrans(path)
+  while vim.fn.strdisplaywidth(path) >= width do
+    path = vim.fn.strcharpart(path, 1)
   end
+  return "…" .. path
+end
+
+update_title = function(picker)
+  local width = picker.layout:valid() and api.nvim_win_get_width(picker.layout.root.win) or sidebar_width()
+  picker.title = tree_title(picker:cwd(), width)
+  picker:update_titles()
+end
+
+local function browse_here(picker, path, target)
+  local directory = project.browse_directory(path)
+  if not directory then
+    vim.notify("Browse to a directory inside the project", vim.log.levels.WARN)
+    return
+  end
+  local changed = picker:cwd() ~= directory
+  if changed then
+    picker:set_cwd(directory)
+    state.cwd, state.selected, state.top, state.top_index, state.expanded = directory, nil, nil, nil, nil
+    update_title(picker)
+  end
+  if changed or target then
+    local pending = pending_browse[picker]
+    pending_browse[picker] = { target = target }
+    if not pending then
+      vim.schedule(function()
+        local request = pending_browse[picker]
+        pending_browse[picker] = nil
+        if picker.closed then return end
+        if request.target then
+          require("snacks.explorer.tree"):show(request.target)
+          require("snacks.explorer.actions").update(picker, { target = request.target, refresh = true })
+        else
+          picker.list:set_target(1, 1, { force = true })
+          if picker.input.filter.meta.searching then picker.input:set("", "") else picker:find() end
+        end
+      end)
+    end
+  end
+  request_save()
+  return directory
+end
+
+local function copy_path(item, relative)
+  if not item then return end
+  local path = relative and relative_path(vim.env.RENORM_PROJECT_ROOT or root or require("renorm.project").root(), item.file) or item.file
+  vim.fn.setreg('"', path)
+  vim.fn.setreg("+", path)
+  vim.notify("Copied " .. path)
+end
+
+local function change_paths(picker, moves)
+  local paths, conflicts = {}, {}
+  for _, move in ipairs(moves) do
+    paths[#paths + 1] = move.from
+    paths[#paths + 1] = move.to
+    local target = vim.uv.fs_lstat(move.to)
+    move.target = target
+    if target then conflicts[#conflicts + 1] = move.to end
+  end
+  if not can_change(picker, paths) then return end
+  local function apply()
+    if picker.closed or not can_change(picker, paths) then return end
+    for _, move in ipairs(moves) do
+      local target = vim.uv.fs_lstat(move.to)
+      if (target == nil) ~= (move.target == nil) or target and (
+          target.ino ~= move.target.ino or target.dev ~= move.target.dev or not vim.deep_equal(target.mtime, move.target.mtime)) then
+        return vim.notify("The destination changed. Review it and try again.", vim.log.levels.WARN)
+      end
+    end
+    for _, move in ipairs(moves) do
+      Snacks.rename.rename_file({ from = move.from, to = move.to })
+    end
+    picker.list:set_selected()
+    picker:action("explorer_update")
+  end
+  if #conflicts == 0 then apply()
+  else require("renorm.dialog").confirm("Replace " .. #conflicts .. " existing path(s):\n" .. table.concat(conflicts, "\n"), apply) end
+end
+
+local function rename(picker, item)
+  if not item or not can_change(picker, { item.file }) then return end
+  local from = Snacks.picker.util.path(item)
+  Snacks.input({ prompt = "New path", default = from, completion = "file" }, function(value)
+    if not value or value == "" then return end
+    local to = vim.fs.normalize(vim.fn.fnamemodify(value, ":p"))
+    if to ~= from then change_paths(picker, { { from = from, to = to } }) end
+  end)
+end
+
+local function move(picker, item)
+  local selected = picker:selected()
+  if #selected == 0 then return rename(picker, item) end
+  local moves, destinations = {}, {}
+  local target = picker:dir()
+  for _, entry in ipairs(selected) do
+    local from = Snacks.picker.util.path(entry)
+    local to = vim.fs.joinpath(target, vim.fs.basename(from))
+    if to ~= from then
+      if destinations[to] then
+        return vim.notify("Multiple paths have the same destination: " .. to, vim.log.levels.WARN)
+      end
+      destinations[to] = true
+      moves[#moves + 1] = { from = from, to = to }
+    end
+  end
+  change_paths(picker, moves)
+end
+
+local node_actions = {
+  { key = "Y", id = "renorm_copy_path", label = "Copy Path", run = function(_, item) copy_path(item, false) end },
+  { key = "gY", id = "renorm_copy_relative", label = "Copy Relative Path", run = function(_, item) copy_path(item, true) end },
+  { key = "r", label = "Rename", run = rename },
+  { key = "d", id = "renorm_trash", label = "Move to Trash", run = trash, enabled = trash_target },
+  { key = "u", id = "renorm_undo_delete", label = "Undo Delete", run = undo_delete,
+    enabled = function() return #deleted > 0 end },
+}
+
+local function file_path(item)
+  return item and not item.dir and Snacks.picker.util.path(item) or nil
+end
+
+local function default_preview(path)
+  return path and require("renorm.preview").is_media(path)
+end
+
+local function edit_file(path, as_text)
+  local win = require("renorm.terminals").editor_window()
+  if not win then return end
+  api.nvim_set_current_win(win)
+  local ok, err
+  if as_text then
+    ok, err = pcall(vim.cmd.view, { args = { path }, magic = { file = false } })
+    if ok then
+      vim.bo.readonly = true
+      vim.bo.modifiable = false
+    end
+  else
+    ok, err = pcall(vim.cmd.edit, { args = { path }, magic = { file = false } })
+  end
+  if not ok then vim.notify(err, vim.log.levels.ERROR) end
+end
+
+local function open_file(path, edit, before_preview)
+  if default_preview(path) then
+    if before_preview then before_preview() end
+    require("renorm.preview").open(path)
+  else
+    edit()
+  end
+end
+
+function M.search_confirm(picker, item, action)
+  local selected = picker:selected({ fallback = true })
+  local path = file_path(selected[1])
+  open_file(path, function()
+    Snacks.picker.actions.jump(picker, item, action)
+  end, function() picker:close() end)
+end
+
+local function context_actions(picker, item, mouse)
+  if picker.closed then return end
+  local entries = {}
+  local function add(key, label, run, disabled)
+    entries[#entries + 1] = { key = key, label = label, disabled = disabled, run = function()
+      if not picker.closed then run() end
+    end }
+  end
+  local path = file_path(item)
+  if path then
+    add("o", "Open", function() open_file(path, function() edit_file(path) end) end)
+    if default_preview(path) then
+      add("t", "Open as Text", function() edit_file(path, true) end)
+    end
+  end
+  for _, entry in ipairs(node_actions) do
+    add(entry.key, entry.label, function() entry.run(picker, item) end, entry.enabled and not entry.enabled(item))
+  end
+  if item.dir and vim.env.RENORM_WORKSPACE and not vim.env.RENORM_BROWSE_RESULT then
+    local function browse(path)
+      if browse_here(picker, path) then picker:focus("list") end
+    end
+    if project.browse_directory(item.file) then add(".", "Browse Here", function() browse(item.file) end) end
+    add("R", "Reset to Project Root", function() browse(project.root()) end)
+    add("o", "Open as Project", function() require("renorm.terminals").open_project(item.file) end)
+  end
+  require("renorm.menu").open(entries, mouse)
+end
+
+function M.copy(path, relative)
+  copy_path({ file = path }, relative)
+end
+
+function M.shortcut_lines()
+  if not vim.env.RENORM_WORKSPACE then return {} end
+  local lines = { ". in tree    Browse selected directory", "<BS> in tree    Browse parent directory",
+    "R in tree    Reset to project root" }
+  for _, entries in ipairs({ creation, node_actions }) do
+    for _, entry in ipairs(entries) do lines[#lines + 1] = entry.key .. " in tree    " .. entry.label end
+  end
+  return lines
+end
+
+function M.setup(directory)
+  root = directory or require("renorm.project").root()
+  -- A right-click can hit the tree while the editor still has focus.
+  for _, key in ipairs({ "<RightMouse>", "<2-RightMouse>", "<3-RightMouse>", "<4-RightMouse>" }) do
+    vim.keymap.set({ "n", "i", "t" }, key, function()
+      local mouse = vim.fn.getmousepos()
+      local picker = tree
+      if vim.env.RENORM_BROWSE_MODE == "folder" or not picker or picker.closed
+        or mouse.winid ~= picker.list.win.win then return key end
+      local index = mouse.line > 0 and picker.list:row2idx(mouse.line)
+      local item = index and picker.list:get(index)
+      if item then
+        vim.schedule(function()
+          if not picker.closed then
+            picker.list:view(index)
+            context_actions(picker, item, mouse)
+          end
+        end)
+      end
+      return "<Ignore>"
+    end, { expr = true, desc = "File tree context menu" })
+  end
+  if not vim.env.RENORM_WORKSPACE then return end
+  local group = api.nvim_create_augroup("RenormSidebar", { clear = true })
+  api.nvim_create_autocmd("TabLeave", { group = group, callback = M.suspend })
+  api.nvim_create_autocmd("TabEnter", { group = group, callback = function()
+    vim.schedule(function() if state.visible and open_sidebar then open_sidebar(false) end end)
+  end })
+  api.nvim_create_autocmd("VimResized", { group = group, callback = function() vim.schedule(resize) end })
+  api.nvim_create_autocmd("WinResized", { group = group, callback = function()
+    if full or not tree or tree.closed or not tree.layout:valid() then return end
+    local win = tree.layout.root.win
+    if not vim.tbl_contains(vim.v.event.windows or {}, win) then return end
+    local width = api.nvim_win_get_width(win)
+    update_title(tree)
+    if width ~= sidebar_width() and width < vim.o.columns - 4 then
+      state.width = width
+      request_save()
+    end
+  end })
 end
 
 local function options(cwd, shell)
   local keys = {
     ["<CR>"] = "renorm_open",
+    ["<2-LeftMouse>"] = "renorm_open",
     l = "renorm_open",
     P = "renorm_preview",
     F = "renorm_fullscreen",
     q = "renorm_close",
     ["<Esc>"] = "renorm_cancel",
-    d = "renorm_trash",
-    D = "renorm_delete",
+    D = false,
     r = "renorm_rename",
     m = "renorm_move",
     o = false,
     ["<c-t>"] = false,
   }
+  local folder = shell and vim.env.RENORM_BROWSE_MODE == "folder"
+  local function focus_main()
+    local win = require("renorm.terminals").editor_window()
+    if win then api.nvim_set_current_win(win) end
+  end
+  local actions = {}
+  local toolbar = {}
+  if shell or vim.env.RENORM_WORKSPACE then
+    for i, entry in ipairs(creation) do
+      keys[entry.key] = { entry.action, desc = entry.label }
+      actions[entry.action] = function(picker, item) create(picker, parent(item), entry, shell) end
+      toolbar[i] = "%" .. i .. "@v:lua.require'renorm.files'.toolbar@" .. entry.label .. "%T"
+    end
+  end
+  for _, entry in ipairs(node_actions) do
+    if entry.id then
+      keys[entry.key] = { entry.id, desc = entry.label }
+      actions[entry.id] = entry.run
+    end
+  end
+  if shell then
+    keys.q = folder and "renorm_browse_project" or "renorm_browse_cd"
+    keys.Q = "renorm_cancel"
+    keys.r = "renorm_browse_project"
+    keys["."] = "renorm_browse_enter"
+  else
+    keys["."] = "renorm_browse_here"
+    keys["<BS>"] = "renorm_browse_parent"
+    keys.R = "renorm_browse_root"
+    keys["<leader>/"] = "renorm_project_grep"
+  end
+  if folder then
+    for _, key in ipairs({ "a", "A", "P", "d", "u", "m", "c", "p", "R", "X" }) do keys[key] = false end
+    toolbar = {}
+  end
   return {
     cwd = cwd,
-    follow_file = not shell,
+    title = not shell and tree_title(cwd, sidebar_width()) or nil,
+    follow_file = false,
     diagnostics = not shell,
     git_status = not shell,
     watch = not shell,
     hidden = false,
     ignored = false,
-    layout = shell and fullscreen or nil,
-    win = { list = { keys = keys }, input = { keys = { ["<CR>"] = "renorm_open", ["<Esc>"] = "renorm_cancel" } } },
-    actions = {
+    layout = shell and fullscreen or sidebar,
+    on_change = not shell and function() request_save() end or nil,
+    on_close = not shell and function(picker)
+      if not suspend_pending then
+        capture(picker)
+        state.visible = false
+        full = false
+        request_save()
+      end
+    end or nil,
+    win = {
+      list = { keys = keys, wo = #toolbar > 0 and { winbar = table.concat(toolbar, "   ") } or nil },
+      input = { keys = { ["<CR>"] = "renorm_open", ["<Esc>"] = "renorm_cancel" } },
+    },
+    actions = vim.tbl_extend("force", actions, {
       renorm_open = function(picker, item)
-        local preview = require("renorm.preview")
-        if item and not item.dir and preview.is_media(item.file) then
-          preview.open(item.file)
-        else
-          picker:action("confirm")
-        end
+        if folder and (not item or not item.dir) then return end
+        local path = file_path(item)
+        open_file(path, function()
+          if path and not shell and not picker.input.filter.meta.searching then
+            edit_file(path)
+          else
+            picker:action("confirm")
+          end
+        end)
       end,
       renorm_preview = function(_, item)
         if item and not item.dir then require("renorm.preview").open(item.file) end
@@ -100,17 +618,28 @@ local function options(cwd, shell)
       renorm_fullscreen = function(picker)
         if shell then return end
         full = not full
-        picker:set_layout(full and vim.deepcopy(fullscreen) or "sidebar")
+        resize()
       end,
-      renorm_close = function(picker)
-        if shell then browse_exit(picker:cwd()) else picker:close() end
+      renorm_close = function(picker) if shell then picker:close() else focus_main() end end,
+      renorm_browse_here = function(picker) browse_here(picker, picker:dir()) end,
+      renorm_browse_parent = function(picker)
+        if picker:cwd() ~= project.root() then browse_here(picker, vim.fs.dirname(picker:cwd())) end
+      end,
+      renorm_browse_root = function(picker) browse_here(picker, project.root()) end,
+      renorm_project_grep = function() require("renorm.keys").run("grep") end,
+      renorm_browse_enter = function(picker, item)
+        if not item or not item.dir then return end
+        picker:set_cwd(Snacks.picker.util.path(item))
+        picker:find()
+      end,
+      renorm_browse_cd = function(picker)
+        browse_exit("cd", picker:cwd())
+      end,
+      renorm_browse_project = function(picker)
+        browse_exit("open", picker:cwd())
       end,
       renorm_cancel = function(picker)
-        if shell then browse_exit() else picker:close() end
-      end,
-      renorm_trash = trash,
-      renorm_delete = function(picker)
-        if can_change(picker) then picker:action("explorer_del") end
+        if shell then browse_exit() else focus_main() end
       end,
       renorm_rename = function(picker)
         if can_change(picker) then picker:action("explorer_rename") end
@@ -118,30 +647,119 @@ local function options(cwd, shell)
       renorm_move = function(picker)
         if can_change(picker) then picker:action("explorer_move") end
       end,
-    },
+    }),
   }
+end
+
+open_sidebar = function(focus)
+  if tree and not tree.closed then return tree end
+  local cwd = project.browse_directory(state.cwd) or project.root()
+  state.cwd = cwd
+  state.width = state.width or math.min(40, math.max(24, math.floor(vim.o.columns * 0.36)))
+  local opts = options(cwd, false)
+  opts.focus = focus and "list" or false
+  local saved = vim.deepcopy(state)
+  local nodes = require("snacks.explorer.tree")
+  for _, path in ipairs(saved.expanded or {}) do
+    if type(path) == "string" and nodes:in_cwd(cwd, path) and project.browse_directory(path) then
+      nodes:find(path).open = true
+    end
+  end
+  opts.on_show = function(picker)
+    vim.schedule(function()
+      if picker.closed then return end
+      picker:find({ on_done = function()
+        if picker.closed then return end
+        local indexes = {}
+        for item, index in picker:iter() do indexes[item.file] = index end
+        local path = saved.selected
+        while path and not indexes[path] and path ~= "/" do path = vim.fs.dirname(path) end
+        picker.list:view(indexes[path] or 1, indexes[saved.top] or saved.top_index)
+      end })
+    end)
+  end
+  state.visible = true
+  tree = Snacks.explorer(opts)
+  return tree
+end
+
+function M.restore(saved)
+  state = { visible = true }
+  full = false
+  if type(saved) == "table" then
+    for _, key in ipairs({ "cwd", "selected", "top" }) do
+      if type(saved[key]) == "string" and vim.startswith(saved[key], "/") then state[key] = saved[key] end
+    end
+    state.cwd = project.browse_directory(state.cwd) or project.root()
+    for _, key in ipairs({ "width", "top_index" }) do
+      if type(saved[key]) == "number" and saved[key] > 0 then state[key] = math.floor(saved[key]) end
+    end
+    if type(saved.expanded) == "table" then state.expanded = saved.expanded end
+    state.visible = saved.visible ~= false
+  end
+  if state.visible then open_sidebar(false) end
 end
 
 function M.toggle(cwd)
   if tree and not tree.closed then
-    if cwd ~= "" then
-      tree:set_cwd(vim.fn.fnamemodify(cwd, ":p"))
-      tree:find()
-      tree:focus()
+    if cwd and cwd ~= "" then
+      if browse_here(tree, cwd) then tree:focus("list") end
     else
       tree:close()
     end
-    return
+  else
+    if cwd and cwd ~= "" then
+      local directory = project.browse_directory(cwd)
+      if not directory then return vim.notify("Browse to a directory inside the project", vim.log.levels.WARN) end
+      state.cwd = directory
+    end
+    open_sidebar(true)
   end
-  full = false
-  tree = Snacks.explorer(options(cwd ~= "" and cwd or require("renorm.project").root(), false))
+  request_save()
+end
+
+function M.reveal(path)
+  local real = project.contains(path)
+  if not real then return vim.notify("This file is outside the project tree", vim.log.levels.INFO) end
+  local nodes = require("snacks.explorer.tree")
+  local project_root = project.root()
+  if not nodes:in_cwd(project_root, path) then path = real end
+  local cwd = project.browse_directory(state.cwd) or project_root
+  if not nodes:in_cwd(cwd, path) then cwd = project_root end
+  if tree and not tree.closed then
+    browse_here(tree, cwd, path)
+    tree:focus("list")
+  else
+    state.cwd, state.selected = cwd, path
+    nodes:show(path)
+    open_sidebar(true)
+  end
 end
 
 function M.browse(cwd)
   vim.opt.laststatus = 0
   vim.opt.showtabline = 0
   vim.opt.shadafile = "NONE"
-  Snacks.explorer(options(vim.fn.fnamemodify(cwd or ".", ":p"), true))
+  M.setup(vim.fs.normalize(vim.fn.fnamemodify(cwd or ".", ":p")))
+  tree = Snacks.explorer(options(root, true))
+end
+
+function M.root_window()
+  if tree and not tree.closed and tree.layout:valid() then return tree.layout.root.win end
+end
+
+function M.focus()
+  if M.root_window() then tree:focus("list") end
+end
+
+function M.restore_width()
+  resize()
+end
+
+function M.focused()
+  if not tree or tree.closed then return false end
+  local win = api.nvim_get_current_win()
+  return win == tree.list.win.win or win == tree.input.win.win
 end
 
 function M.refresh()

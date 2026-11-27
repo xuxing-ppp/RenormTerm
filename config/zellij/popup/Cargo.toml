@@ -1,0 +1,8 @@
+[package]
+name = "renorm-popup"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+zellij-tile = "=0.46.1"
+unicode-width = "0.2"

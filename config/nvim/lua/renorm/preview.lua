@@ -15,6 +15,9 @@ end
 
 local function preview_dir()
   local base = vim.env.RENORM_CACHE or vim.fn.stdpath("cache")
+  if vim.env.RENORM_WORKSPACE and vim.env.RENORM_WORKSPACE:match("^renormterm%-%x+$") then
+    base = base .. "/workspaces/" .. vim.env.RENORM_WORKSPACE
+  end
   return base .. "/preview/" .. vim.fn.getpid()
 end
 
@@ -38,7 +41,7 @@ local function close()
 end
 
 local function display(current, kind, path)
-  if not vim.env.ZELLIJ then
+  if not workspace.available() then
     local command = vim.iter({ vim.env.RENORM_ENTRY, "_view", kind, path })
       :map(function(arg) return vim.fn.shellescape(arg, true) end):join(" ")
     vim.cmd("!" .. command)

@@ -1,11 +1,15 @@
 local lock = vim.json.decode(table.concat(vim.fn.readfile(vim.env.RENORM_CONFIG .. "/lazy-lock.json"), "\n"))
+local function search_confirm(...)
+  return require("renorm.files").search_confirm(...)
+end
+
 local plugins = {
   { "folke/lazy.nvim" },
   { "folke/snacks.nvim", priority = 1000, lazy = false, opts = {
     explorer = { enabled = true, replace_netrw = false },
     picker = { enabled = true, sources = {
-      files = { hidden = true, exclude = { ".git" } },
-      grep = { hidden = true, exclude = { ".git" } },
+      files = { hidden = true, exclude = { ".git" }, confirm = search_confirm },
+      grep = { hidden = true, exclude = { ".git" }, confirm = search_confirm },
     } },
     image = { enabled = false },
   } },
@@ -61,19 +65,26 @@ local plugins = {
   { "nvim-mini/mini.pairs", event = "InsertEnter", opts = {} },
   { "lewis6991/gitsigns.nvim", event = { "BufReadPre", "BufNewFile" }, opts = {} },
   { "akinsho/bufferline.nvim", event = "VimEnter", opts = {
-    options = { show_buffer_icons = false, show_buffer_close_icons = false },
-  } },
-  { "folke/which-key.nvim", event = "VeryLazy", opts = {
-    icons = { group = "", mappings = false },
-    spec = {
-      { "<leader>c", group = "代码与环境" },
-      { "<leader>f", group = "文件" },
-      { "<leader>g", group = "Git" },
-      { "<leader>p", group = "预览" },
-      { "<leader>s", group = "搜索" },
-      { "<leader>w", group = "工作区" },
-      { "<leader>x", group = "诊断" },
+    options = {
+      show_buffer_icons = false,
+      show_buffer_close_icons = true,
+      name_formatter = function(buf) return require("renorm.terminals").name(buf.bufnr) or buf.name end,
+      sort_by = function(a, b) return require("renorm.terminals").sort(a, b) end,
+      close_command = function(buf)
+        require("renorm.menu").close()
+        require("renorm.terminals").close(buf)
+      end,
+      right_mouse_command = function(buf) require("renorm.terminals").menu(buf) end,
+      left_mouse_command = function(buf)
+        require("renorm.menu").close()
+        require("renorm.terminals").click(buf)
+      end,
     },
+  } },
+  { "folke/which-key.nvim", opts = {
+    delay = vim.json.decode(table.concat(vim.fn.readfile(vim.env.RENORM_CONFIG .. "/../shortcuts.json"), "\n")).delay,
+    triggers = { { "<Space>", mode = "n" } },
+    icons = { group = "", mappings = false },
   } },
 }
 for _, spec in ipairs(plugins) do
