@@ -9,12 +9,36 @@ local recent, members = {}, {}
 local unzoom, choose_client
 local refreshed, scheduled = false, false
 local save_timer
+local pointer, terminal_exit
+local history_request
 
-local function call(args, callback)
+local function input_terminal(buf)
+  return vim.b[buf].renorm_client and not vim.b[buf].renorm_closed and vim.bo[buf].buftype == "terminal"
+end
+
+local function is_normal(mode)
+  return mode == "n" or mode == "nt"
+end
+
+local function resume_if_idle(buf)
+  if input_terminal(buf) and not vim.b[buf].renorm_browsing and is_normal(api.nvim_get_mode().mode) then
+    vim.cmd.startinsert()
+  end
+end
+
+local function resume_input(win, buf)
+  vim.schedule(function()
+    if api.nvim_get_current_win() ~= win or api.nvim_get_current_buf() ~= buf then return end
+    resume_if_idle(buf)
+  end)
+end
+
+local function call(args, callback, on_error)
   if not vim.env.RENORM_ENTRY then return end
   local result = vim.system(vim.list_extend({ vim.env.RENORM_ENTRY }, args), { text = true }, function(response)
     vim.schedule(function()
       if response.code ~= 0 then
+        if on_error then on_error() end
         vim.notify(vim.trim(response.stderr), vim.log.levels.ERROR)
       elseif callback then
         callback((response.stdout:gsub("\n$", "")))
@@ -168,7 +192,7 @@ local function sync_views()
         if job > 0 then
           vim.b[buf].renorm_client = job
           vim.bo[buf].scrollback = 1
-          if buf == current then vim.cmd.startinsert() end
+          if buf == current then resume_input(win, buf) end
         else
           vim.bo[buf].buftype = "nofile"
         end
@@ -272,7 +296,7 @@ function M.select(id, remote)
   end
   api.nvim_set_current_win(target)
   api.nvim_win_set_buf(target, buf)
-  if vim.b[buf].renorm_client then vim.cmd.startinsert() end
+  if input_terminal(buf) then resume_input(target, buf) end
   sync_later()
   return 1
 end
@@ -343,18 +367,50 @@ function M.close(buf, token)
   end
 end
 
-local function show_history()
-  local id = identifier(api.nvim_get_current_buf())
+local function show_history(scroll, entry_mode)
+  local source, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
+  local id = identifier(buf)
   if not id then return vim.notify("Terminal history requires a focused terminal", vim.log.levels.INFO) end
-  call({ "_terminal_history", id }, function(output)
-    Snacks.win({
+  if history_request and history_request.source == source and history_request.buf == buf then return end
+  local request = { source = source, buf = buf }
+  history_request = request
+  local mode = entry_mode or api.nvim_get_mode().mode
+  local function clear()
+    if history_request ~= request then return false end
+    history_request = nil
+    return true
+  end
+  local function unavailable()
+    if clear() and mode == "t" then resume_input(source, buf) end
+  end
+  local job = call({ "_terminal_history", id }, function(output)
+    if not clear() then return end
+    if api.nvim_get_current_win() ~= source or api.nvim_get_current_buf() ~= buf then return end
+    if mode ~= "t" then vim.b[buf].renorm_browsing = true end
+    local history = Snacks.win({
       title = " Terminal History ", text = vim.split(output, "\n", { plain = true }),
-      enter = true, width = 0.9, height = 0.85,
+      enter = true, width = 0.9, height = 0.85, border = "rounded",
       wo = { winhighlight = "NormalFloat:RenormFloat,FloatBorder:RenormFloatBorder,FloatTitle:RenormFloatTitle" },
       bo = { modifiable = false, bufhidden = "wipe", filetype = "renorm_history" },
       keys = { q = "close", ["<Esc>"] = "close" },
+      on_close = function()
+        if mode == "t" then
+          resume_input(source, buf)
+        elseif mode:match("^[vV\22]") then
+          vim.schedule(function()
+            if api.nvim_get_current_win() == source and api.nvim_get_current_buf() == buf
+              and is_normal(api.nvim_get_mode().mode) then vim.cmd.normal({ args = { "gv" }, bang = true }) end
+          end)
+        end
+      end,
     })
-  end)
+    if scroll and history:valid() then
+      local count = api.nvim_buf_line_count(history.buf)
+      api.nvim_win_set_cursor(history.win, { math.max(1, count - 3), 0 })
+      api.nvim_win_call(history.win, function() vim.cmd.normal({ args = { "zb" }, bang = true }) end)
+    end
+  end, unavailable)
+  if not job then unavailable() end
 end
 
 function M.pin()
@@ -487,7 +543,7 @@ function M.load_layout()
       return buf
     end
   end
-  local function build(node, win)
+  local function build(node, win, vertically_split)
     api.nvim_set_current_win(win)
     local kind, data = node[1], node[2]
     if kind == "leaf" then
@@ -500,7 +556,8 @@ function M.load_layout()
       end
       if data.cursor and buf then pcall(api.nvim_win_set_cursor, win, data.cursor) end
       if node[3] then pcall(api.nvim_win_set_width, win, node[3]) end
-      if node[4] then pcall(api.nvim_win_set_height, win, node[4]) end
+      -- Without a vertical split, setting the window height resizes the command area.
+      if vertically_split and node[4] then pcall(api.nvim_win_set_height, win, node[4]) end
       if node[5] then active_window = win end
       return
     end
@@ -510,7 +567,7 @@ function M.load_layout()
       vim.cmd(kind == "row" and "rightbelow vsplit" or "rightbelow split")
       wins[i] = api.nvim_get_current_win()
     end
-    for i, child in ipairs(data) do build(child, wins[i]) end
+    for i, child in ipairs(data) do build(child, wins[i], vertically_split or #data > 1 and kind == "col") end
   end
   local loaded = pcall(function()
     vim.cmd.tabonly()
@@ -657,7 +714,6 @@ local function focused(verb)
       files.focus()
     elseif target ~= before and main(target) then
       api.nvim_set_current_win(target)
-      if vim.b[api.nvim_get_current_buf()].renorm_client then vim.cmd.startinsert() end
     else
       return "outer"
     end
@@ -722,7 +778,7 @@ function M.action(id, token)
     terminal = new_terminal,
     terminal_right = function() new_terminal("right") end,
     terminal_below = function() new_terminal("below") end,
-    history = show_history,
+    history = function() show_history(false) end,
     split_right = function() split("right") end,
     split_below = function() split("below") end,
     next = function() cycle(1) end,
@@ -815,7 +871,6 @@ function M.menu(buf)
             api.nvim_set_current_win(win)
             api.nvim_win_set_buf(win, buf)
             M.hide_terminal(buf, win)
-            if vim.b[buf].renorm_client then vim.cmd.startinsert() end
           end
         end
         for i, win in ipairs(main_windows()) do
@@ -875,6 +930,55 @@ end
 function M.setup()
   if not workspace then return end
   save_timer = assert(vim.uv.new_timer())
+  local keys = vim.api.nvim_create_namespace("renorm_terminal_input")
+  vim.on_key(function(key, typed)
+    local name = vim.fn.keytrans(key)
+    local buf, win = api.nvim_get_current_buf(), api.nvim_get_current_win()
+    local mode = api.nvim_get_mode().mode
+    if name == "<LeftMouse>" then
+      local pos = vim.fn.getmousepos()
+      if mode == "t" or pos.winid ~= win then
+        -- A click beyond the current grid can still leave Terminal mode.
+        pointer = pos.winid == 0 and win or pos.winid
+      end
+    elseif name == "<LeftRelease>" then
+      local click = pointer
+      pointer = nil
+      if click == win then resume_if_idle(buf) end
+    elseif name ~= "<MouseMove>" then
+      pointer = nil
+    end
+    terminal_exit = nil
+    if not input_terminal(buf) then return end
+    if name == "<ScrollWheelUp>" and typed ~= "" then
+      local hovered = vim.fn.getmousepos().winid
+      if hovered == win or hovered == 0 then
+        if mode == "t" then terminal_exit = "wheel"
+        elseif is_normal(mode) then show_history(true, mode) end
+      end
+    elseif mode == "t" and name == "<C-N>" then
+      terminal_exit = "browse"
+    end
+  end, keys)
+  api.nvim_create_autocmd("ModeChanged", { callback = function()
+    local buf = api.nvim_get_current_buf()
+    if not input_terminal(buf) then return end
+    if vim.v.event.new_mode == "t" then
+      vim.b[buf].renorm_browsing = nil
+    elseif vim.v.event.old_mode == "t" then
+      if terminal_exit == "browse" then
+        vim.b[buf].renorm_browsing = true
+      elseif terminal_exit == "wheel" then
+        show_history(true, "t")
+      end
+    elseif vim.v.event.new_mode:match("^[vV\22]") then
+      vim.b[buf].renorm_browsing = true
+    end
+  end })
+  api.nvim_create_autocmd({ "BufEnter", "WinEnter", "TabEnter" }, { callback = function()
+    local buf, win = api.nvim_get_current_buf(), api.nvim_get_current_win()
+    if input_terminal(buf) and not pointer then resume_input(win, buf) end
+  end })
   api.nvim_create_autocmd({ "BufEnter", "BufWinEnter", "WinEnter", "TabEnter", "WinClosed", "WinResized", "WinScrolled" }, { callback = function()
     sync_later()
     if not restoring then track(api.nvim_get_current_win()) end

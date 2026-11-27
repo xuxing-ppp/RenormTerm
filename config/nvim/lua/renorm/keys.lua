@@ -61,10 +61,12 @@ local function help()
   vim.list_extend(lines, { "", "Ctrl-r twice sends a single Ctrl-r.", "", "File tree" })
   vim.list_extend(lines, files.shortcut_lines())
   vim.list_extend(lines, { "F in tree    Temporarily widen the sidebar", "",
+    "Lazygit G opens the GitHub menu. Choose Publish to publish the current repository.",
+    "Ctrl-\\ Ctrl-n browses the terminal buffer. i returns to input. t u opens tmux history.",
     ":IdeTerminalPin keeps the current terminal. :IdeTerminalRename names it.",
     "q or Esc closes this help." })
   Snacks.win({
-    title = " RenormTerm Keys ", enter = true, width = 0.92, height = 0.88,
+    title = " RenormTerm Keys ", enter = true, width = 0.92, height = 0.88, border = "rounded",
     bo = { modifiable = false, bufhidden = "wipe", filetype = "renorm_help" },
     wo = { wrap = true, linebreak = true },
     keys = { q = "close", ["<Esc>"] = "close" }, text = lines,

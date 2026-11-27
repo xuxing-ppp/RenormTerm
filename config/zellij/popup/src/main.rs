@@ -13,6 +13,18 @@ struct Popup {
     hint_mode: String,
     hint_deadline: Option<Instant>,
     project_path: Option<String>,
+    tab: Option<TabInfo>,
+    project_bars: BTreeMap<usize, u32>,
+    modal: Option<Modal>,
+    generation: usize,
+}
+
+struct Modal {
+    tab: usize,
+    session: String,
+    action: String,
+    geometry: Option<(usize, usize, usize, usize)>,
+    surface: Option<u32>,
 }
 
 register_plugin!(Popup);
@@ -55,30 +67,105 @@ impl Popup {
         );
     }
 
-    fn open(&self, command: RunCommandAction) {
-        let Some(url) = self.config.get("url") else { return };
+    fn clear_modal(&mut self) {
+        let modal = self.modal.take();
+        if let Some(surface) = modal.and_then(|modal| modal.surface) {
+            close_plugin_pane(surface);
+        }
+        self.close_child();
+    }
+
+    fn open(&mut self, command: RunCommandAction) {
         let Some(entry) = self.config.get("entry") else { return };
+        let Some(tab) = self.tab.as_ref().map(|tab| tab.tab_id) else { return };
         let [marker, action, token, session] = command.args.as_slice() else { return };
         if command.command.as_os_str() != "/bin/true" || marker != "renorm-popup"
             || !matches!(action.as_str(), "folder" | "recent" | "close" | "stop" | "queued")
         {
             return;
         }
-        let config = BTreeMap::from([
-            ("entry".into(), entry.clone()),
-            ("action".into(), action.clone()),
-            ("token".into(), token.clone()),
-            ("session".into(), session.clone()),
-        ]);
-        let (width, height) = match action.as_str() {
+        let command = CommandToRun::new_with_args(entry, vec!["_manage", action, token, session]);
+        self.clear_modal();
+        self.pane = open_command_pane_background(command, BTreeMap::new());
+        if self.pane.is_some() {
+            self.modal = Some(Modal {
+                tab, session: session.clone(), action: action.clone(), geometry: None, surface: None,
+            });
+            self.present();
+        }
+    }
+
+    fn present(&mut self) {
+        let Some(url) = self.config.get("url") else { return };
+        let (Some(tab), Some(modal), Some(PaneId::Terminal(pane))) =
+            (&self.tab, &mut self.modal, self.pane) else { return };
+        let Some(&bar) = self.project_bars.get(&tab.position) else { return };
+        if modal.geometry.is_some() && modal.surface.is_none() {
+            return;
+        }
+        let (preferred_width, preferred_height) = match modal.action.as_str() {
             "folder" => (100, 32),
             "recent" => (90, 16),
             _ => (64, 12),
         };
+        let cols = tab.viewport_columns;
+        let rows = tab.viewport_rows;
+        if rows == 0 || cols == 0 { return; }
+        let width = preferred_width.min(if cols >= 20 { cols - 2 } else { cols });
+        let height = preferred_height.min(if rows >= 10 { rows - 2 } else { rows });
+        let top_bar = tab.display_area_rows.saturating_sub(rows);
+        let row = top_bar + (rows - height) / 2;
+        let col = (cols - width) / 2;
+        let geometry = (row, col, width, height);
+        if modal.geometry == Some(geometry) { return; }
+        modal.geometry = Some(geometry);
+        modal.surface = None;
+        self.generation += 1;
+        let owner = get_plugin_ids();
+        // Zellij adds the requesting pane's content origin to popup positions.
+        // Open from the existing project bar, which starts at the screen origin.
+        pipe_message_to_plugin(MessageToPlugin {
+            destination_plugin_id: Some(bar),
+            message_name: "renorm-modal-present".into(),
+            message_args: BTreeMap::from([
+                ("surface".into(), self.generation.to_string()),
+                ("broker".into(), owner.plugin_id.to_string()),
+                ("client".into(), owner.client_id.to_string()),
+                ("pane".into(), pane.to_string()),
+                ("session".into(), modal.session.clone()),
+                ("url".into(), url.clone()),
+                ("row".into(), row.to_string()),
+                ("col".into(), col.to_string()),
+                ("width".into(), width.to_string()),
+                ("height".into(), height.to_string()),
+            ]),
+            ..Default::default()
+        });
+    }
+
+    fn open_from_project_bar(&self, broker: u32, mut config: BTreeMap<String, String>) {
+        if config.get("broker") != Some(&broker.to_string()) { return; }
+        let Some(url) = config.remove("url") else { return };
+        let [Some(row), Some(col), Some(width), Some(height)] =
+            ["row", "col", "width", "height"].map(|key| config.remove(key).and_then(|value| value.parse().ok()))
+        else { return };
         open_plugin_popup_with_options(
-            url.clone(), config, 0, 0, width, height,
+            url, config, row, col, width, height,
             PopupOptions::default().capture_all_keys(true).outside_click(OutsideClick::Block),
         );
+    }
+
+    fn report_surface(&self, name: &str) {
+        let Some(client) = self.config.get("client") else { return };
+        if *client != get_plugin_ids().client_id.to_string() { return; }
+        let Some(broker) = self.config.get("broker").and_then(|id| id.parse().ok()) else { return };
+        pipe_message_to_plugin(MessageToPlugin {
+            destination_plugin_id: Some(broker),
+            message_name: name.into(),
+            message_payload: self.config.get("surface").cloned(),
+            message_args: BTreeMap::from([("client".into(), client.clone())]),
+            ..Default::default()
+        });
     }
 }
 
@@ -96,20 +183,52 @@ impl ZellijPlugin for Popup {
             subscribe(&[EventType::ModeUpdate]);
         } else if self.config.contains_key("hint_text") {
             subscribe(&[EventType::ModeUpdate]);
-        } else if !self.config.contains_key("action") {
-            subscribe(&[EventType::UserAction, EventType::ModeUpdate, EventType::Timer]);
-        } else {
+        } else if self.config.contains_key("surface") {
             subscribe(&[
-                EventType::PermissionRequestResult, EventType::CommandPaneExited,
-                EventType::BeforeClose, EventType::LiveViewStateChanged, EventType::Key,
+                EventType::PermissionRequestResult, EventType::BeforeClose,
+                EventType::LiveViewStateChanged, EventType::Key,
             ]);
+        } else {
+            subscribe(&[EventType::UserAction, EventType::ModeUpdate, EventType::Timer,
+                        EventType::TabUpdate, EventType::PaneUpdate,
+                        EventType::CommandPaneExited, EventType::BeforeClose]);
         }
         request_permission(&[
             PermissionType::ChangeApplicationState, PermissionType::InterceptInput,
             PermissionType::RunCommands, PermissionType::OpenTerminalsOrPlugins,
             PermissionType::ReadApplicationState, PermissionType::WriteToStdin,
             PermissionType::ReadPaneContents,
+            PermissionType::MessageAndLaunchOtherPlugins,
         ]);
+    }
+
+    fn pipe(&mut self, message: PipeMessage) -> bool {
+        if message.args.get("client") != Some(&get_plugin_ids().client_id.to_string()) {
+            return false;
+        }
+        let PipeSource::Plugin(surface) = message.source else { return false };
+        if self.project_path.is_some() && message.name == "renorm-modal-present" {
+            self.open_from_project_bar(surface, message.args);
+            return false;
+        }
+        let Some(generation) = message.payload.and_then(|value| value.parse::<usize>().ok()) else {
+            return false;
+        };
+        if generation != self.generation || self.modal.is_none() {
+            if message.name == "renorm-modal-ready" { close_plugin_pane(surface); }
+            return false;
+        }
+        if let Some(modal) = &mut self.modal {
+            if message.name == "renorm-modal-ready" && modal.surface.is_none() {
+                modal.surface = Some(surface);
+                self.present();
+            } else if message.name == "renorm-modal-closed"
+                && modal.surface.map_or(true, |active| active == surface)
+            {
+                self.clear_modal();
+            }
+        }
+        false
     }
 
     fn update(&mut self, event: Event) -> bool {
@@ -151,22 +270,33 @@ impl ZellijPlugin for Popup {
             {
                 self.open(command);
             }
-            Event::PermissionRequestResult(PermissionStatus::Granted)
-                if self.config.contains_key("action") && self.pane.is_none() =>
-            {
-                let args = vec![
-                    "_manage", &self.config["action"], &self.config["token"], &self.config["session"],
-                ];
-                self.pane = open_command_pane_background(
-                    CommandToRun::new_with_args(&self.config["entry"], args), BTreeMap::new(),
-                );
-                if self.pane.is_none() {
-                    close_self();
+            Event::TabUpdate(tabs) => {
+                self.tab = tabs.into_iter().find(|tab| tab.active);
+                if self.modal.as_ref().is_some_and(|modal| {
+                    self.tab.as_ref().map(|tab| tab.tab_id) != Some(modal.tab)
+                }) {
+                    self.clear_modal();
+                } else {
+                    self.present();
                 }
+            }
+            Event::PaneUpdate(manifest) => {
+                self.project_bars = manifest.panes.into_iter().filter_map(|(tab, panes)| {
+                    panes.into_iter().find(|pane| pane.is_plugin
+                        && pane.plugin_url.as_deref() == Some("renorm-project-bar"))
+                        .map(|pane| (tab, pane.id))
+                }).collect();
+                self.present();
+            }
+            Event::PermissionRequestResult(PermissionStatus::Granted)
+                if self.config.contains_key("surface") =>
+            {
+                self.pane = self.config.get("pane").and_then(|pane| pane.parse().ok()).map(PaneId::Terminal);
+                self.report_surface("renorm-modal-ready");
                 return true;
             }
             Event::PermissionRequestResult(PermissionStatus::Denied)
-                if self.config.contains_key("action") =>
+                if self.config.contains_key("surface") =>
             {
                 close_self();
             }
@@ -181,10 +311,12 @@ impl ZellijPlugin for Popup {
                 }
             }
             Event::CommandPaneExited(id, ..) if self.pane == Some(PaneId::Terminal(id)) => {
-                self.close_child();
-                close_self();
+                if self.modal.is_some() { self.clear_modal(); }
             }
-            Event::BeforeClose => self.close_child(),
+            Event::BeforeClose if self.config.contains_key("surface") => {
+                self.report_surface("renorm-modal-closed");
+            }
+            Event::BeforeClose => self.clear_modal(),
             _ => {}
         }
         false

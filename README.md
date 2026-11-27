@@ -100,6 +100,16 @@ The tree title shows the browsing directory relative to the project root. The tr
 
 New terminals open at the project root and can activate the interpreter selected in Neovim. Use `:IdeTerminalPin` in the current terminal tab to toggle whether it survives automatic reclamation. Use `:IdeTerminalRename` to name the tab. Closing a file with unsaved changes or a terminal with running or unknown tasks or Pin requires a decision. An idle, unpinned terminal closes directly.
 
+Click a terminal to focus it for input. Use `Ctrl-\ Ctrl-n` to browse the terminal buffer in Normal mode. A drag selects text, and Esc leaves Visual mode. Press `i` from Normal mode to resume input. When the running program leaves the mouse wheel to RenormTerm, scroll up to open the persistent tmux history. The **Terminal history** shortcut `t u` opens the same output and supports search and copy. Close the history with `q` or Esc. Programs that enable mouse reporting receive their own events.
+
+## GitHub in Lazygit
+
+Open Lazygit with Space g g or Ctrl-r g g. Press **G** for the GitHub menu or find it in **?**. For a repository with no remote, choose **Publish to GitHub**. The editable name starts with the current Git repository's directory name, including when Lazygit is open in a nested repository. Visibility defaults to **Private**. Review the active GitHub.com account, repository, visibility and branch before choosing Publish.
+
+Publish sends the current committed branch and sets its upstream. Use Lazygit's regular Push and Pull afterward. If a repository was created but the push failed, reopen **Publish to GitHub** with the same account and target to resume. The menu also provides repository and pull request URLs, PR creation, authentication status, and GitHub CLI account management.
+
+On SSH, choose **Log In**, open the device URL on your local machine, and enter the displayed one-time code. Account switching and logout use GitHub CLI's saved accounts. Install or update RenormTerm to pick up GitHub CLI through the usual dependency installer, and use `renorm doctor` to check the executable.
+
 ## Manage projects
 
 | Command | Behavior |
@@ -137,6 +147,8 @@ The host test creates isolated projects, sockets, PTYs, and systemd scopes. It c
 The automatic collector freezes and verifies each idle shell before ending that shell by PID handle. The systemd worker has a runtime limit and an independent cleanup command that thaws on exit. Explicit Stop and terminal close recheck risk at commit time. A verified idle shell has its input blocked and is frozen while its process identity is rechecked before signalling. The systemd worker releases input and thaws any remaining scopes on exit, including on releases that refuse to stop frozen scopes.
 
 For client acceptance, use two real SSH clients on one project. Check that opening via a symlink reuses the editor, switch one client with Ctrl-r w o, and cancel Ctrl-r w p after using the arrows and search. Verify that popup opening, resize, cancellation, and disconnect leave the other client in its original view. Reconnect with an unsaved buffer and exercise Ctrl-r w s with an idle project and with two clients. On Mac and iPad, check mouse, external keyboard keys, F8, resize or rotation, and graphics previews.
+
+For these interaction changes, run `python3 tests/project-host.py` on Ubuntu without `--record`. In a Mac SSH session, repeat the last-client Close through Space and Ctrl-r, reopen to check the terminal history, and try plain click, drag, wheel, and native mode switching in a shell and in a mouse-enabled TUI. Check the GitHub device URL and account actions using an authorized account. Run real Publish only in an explicitly approved disposable repository, then verify visibility, branch, upstream and native Push/Pull.
 
 ## Previews
 

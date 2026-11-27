@@ -5,8 +5,10 @@ case ":$PATH:" in
 esac
 
 y() {
-    local result selection action="" directory="" status=0
-    result=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/renorm-y.XXXXXX") || return
+    local result selection action="" directory="" status=0 temp_dir=${XDG_RUNTIME_DIR:-}
+    [[ $temp_dir == /* && -d $temp_dir ]] || temp_dir=${TMPDIR:-}
+    [[ $temp_dir == /* && -d $temp_dir ]] || temp_dir=/tmp
+    result=$(mktemp -d "$temp_dir/renorm-y.XXXXXX") || return
     selection=$result/selection
     renorm _browse "$selection" "${1:-.}" || status=$?
     if [[ $status -eq 0 && -f $selection ]]; then

@@ -7,6 +7,8 @@ local plugins = {
   { "folke/lazy.nvim" },
   { "folke/snacks.nvim", priority = 1000, lazy = false, opts = {
     explorer = { enabled = true, replace_netrw = false },
+    input = { expand = false },
+    styles = { input = require("renorm.dialog").input_style },
     picker = { enabled = true, sources = {
       files = { hidden = true, exclude = { ".git" }, confirm = search_confirm },
       grep = { hidden = true, exclude = { ".git" }, confirm = search_confirm },
@@ -27,6 +29,13 @@ local plugins = {
     sources = { default = { "lsp", "path", "snippets", "buffer" } },
   } },
   { "stevearc/conform.nvim", cmd = "ConformInfo", opts = {
+    formatters = {
+      ["markdownlint-cli2"] = {
+        args = function(_, ctx) return { "--fix", "--no-globs", ":" .. ctx.filename } end,
+        cwd = function(_, ctx) return ctx.dirname end,
+        tmpfile_format = vim.fs.dirname(vim.fn.tempname()) .. "/.conform.$RANDOM.$FILENAME",
+      },
+    },
     formatters_by_ft = {
       python = { "ruff_format" }, markdown = { "markdownlint-cli2" },
       sh = { "shfmt" }, lua = { "stylua" },

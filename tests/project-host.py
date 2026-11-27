@@ -2,6 +2,7 @@
 """Isolated Ubuntu integration tests. --record enables reclamation after all checks pass."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import errno
 import fcntl
@@ -11,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import signal
 import struct
@@ -21,10 +23,13 @@ import termios
 import time
 
 
+sys.dont_write_bytecode = True
+
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / "bin/renorm"
 sys.path.insert(0, str(ENTRY.parent))
 import renorm_reclaim as reclaim
+from renorm_display import ANSI, display_width
 
 
 def load_app(name):
@@ -37,13 +42,21 @@ def load_app(name):
 
 def eventually(description, probe, timeout=15):
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        for client in clients:
-            client.drain()
-        result = probe()
-        if result:
-            return result
-        time.sleep(.08)
+    # A Neovim RPC can wait for a redraw while the Zellij PTY is full.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        while time.monotonic() < deadline:
+            pending = executor.submit(probe)
+            while True:
+                for client in clients:
+                    client.drain()
+                if pending.done() or time.monotonic() >= deadline:
+                    break
+                time.sleep(.02)
+            if not pending.done():
+                break
+            if result := pending.result():
+                return result
+            time.sleep(.06)
     for client in clients:
         if client.output:
             print(f"PTY {client.pid}: {client.output[-500:]!r}", file=sys.stderr)
@@ -51,10 +64,10 @@ def eventually(description, probe, timeout=15):
 
 
 class Frontend:
-    def __init__(self, *args):
+    def __init__(self, *args, size=(28, 100)):
         self.pid, self.fd = pty.fork()
         if not self.pid:
-            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))
             os.environ["TERM"] = "xterm-256color"
             os.execve(ENTRY, [str(ENTRY), *map(str, args)], os.environ)
         self.result = None
@@ -69,7 +82,7 @@ class Frontend:
                 break
             try:
                 output = os.read(self.fd, 65536)
-                self.output = (self.output + output)[-16000:]
+                self.output = (self.output + output)[-65536:]
             except OSError as error:
                 if error.errno != errno.EIO:
                     raise
@@ -106,12 +119,33 @@ class Frontend:
 clients = []
 
 
+def recent_centered(output, rows, columns):
+    # Read the four visible curses corners at Zellij's rendered cursor positions.
+    rendered = output.decode(errors="replace")
+    positions = list(re.finditer(r"\x1b\[(\d*);?(\d*)H", rendered))
+    corners = {}
+    for current, following in zip(positions, positions[1:]):
+        text = ANSI.sub("", rendered[current.end():following.start()])
+        for char in "╭╮╰╯":
+            if char in text:
+                corners[char] = (int(current[1] or 1),
+                                 int(current[2] or 1) + display_width(text[:text.index(char)]))
+    if len(corners) != 4:
+        return False
+    top, left = corners["╭"]
+    bottom, right = corners["╯"]
+    return (corners["╮"] == (top, right) and corners["╰"] == (bottom, left)
+            and right - left + 1 == min(90, columns - 2) and bottom - top + 1 == 16
+            and abs(left + right - (1 + columns)) <= 2
+            and abs(top + bottom - (2 + rows)) <= 2)
+
+
 def popup_process(manager, project, action):
     signature = b"\0_manage\0" + action.encode() + b"\0"
     for pid in manager.scope("workspace", project) or ():
         try:
             if signature in (Path("/proc") / str(pid) / "cmdline").read_bytes():
-                return True
+                return pid
         except FileNotFoundError:
             continue
     return False
@@ -170,6 +204,11 @@ def lifecycle(manager, source, destination):
     first = Frontend(source)
     eventually("the first client opened", lambda: manager.client_count(project) == 1)
     eventually("the project editor started", lambda: manager.editor(project, "1") == "1")
+    log = manager.app.STATE / "nvim" / "log"
+    assert manager.editor(project, "$NVIM_LOG_FILE") == str(log)
+    assert "Failed to start server" not in log.read_text()
+    assert manager.editor(project, "stdpath('run')") == os.environ["RENORM_ORIGINAL_XDG_RUNTIME_DIR"]
+    assert not (source / ".nvimlog").exists()
     tree_windows = (
         "luaeval(\"#Snacks.picker.get({ source = 'explorer' })\")"
     )
@@ -226,8 +265,12 @@ def lifecycle(manager, source, destination):
     eventually("stop confirmation opened only for the initiating client",
                lambda: b"Stop the project" in first.output and b"Stop the project" not in second.output)
     first.keys(b"\x1b[A\x1b[B\x1b[D\x1b[C")
+    initial_prompt = popup_process(manager, project, "stop")
+    first.output = b""
     first.resize(18, 42)
-    eventually("stop dialog repainted in the smaller viewport", lambda: popup_process(manager, project, "stop"))
+    eventually("stop dialog repainted in the smaller viewport",
+               lambda: b"Stop the project" in first.output)
+    assert popup_process(manager, project, "stop") == initial_prompt
     first.keys(b"\x1b")
     eventually("cancel restored both clients",
                lambda: not popup_process(manager, project, "stop")
@@ -240,10 +283,32 @@ def lifecycle(manager, source, destination):
 
     second.keys(b"\x12wp")
     eventually("recent projects opened", lambda: b"Recent Projects" in second.output)
+    eventually("Recent Projects is centered in the rendered grid",
+               lambda: recent_centered(second.output, 28, 100))
     second.keys(b"\x1b[B\x1b[Aselected-by-search")
+    eventually("search was entered", lambda: b"selected-by-search" in second.output)
+    active_prompt = popup_process(manager, project, "recent")
+    second.output = b""
+    second.resize(24, 76)
+    eventually("resize preserves search and centers the rendered popup",
+               lambda: b"selected-by-search" in second.output and recent_centered(second.output, 24, 76))
+    assert popup_process(manager, project, "recent") == active_prompt
+    second.output = b""
+    smaller = Frontend(source, size=(21, 56))
+    eventually("the new client shrinks the shared popup viewport",
+               lambda: manager.client_count(project) == 2 and b"selected-by-search" in second.output
+               and recent_centered(second.output, 21, 56))
+    assert b"Recent Projects" not in smaller.output
+    second.output = b""
+    smaller.disconnect()
+    eventually("losing a client restores popup size and search",
+               lambda: manager.client_count(project) == 1 and b"selected-by-search" in second.output
+               and recent_centered(second.output, 24, 76))
+    assert popup_process(manager, project, "recent") == active_prompt
     assert manager.client_count(project) == 1
     second.keys(b"\x1b")
     eventually("the cancelled dialog and helper exited", lambda: not popup_process(manager, project, "recent"))
+    second.resize(28, 100)
     assert manager.client_count(project) == 1 and not second.exited()
     second.output = b""
     second.keys(b"\x12wo")
@@ -295,13 +360,63 @@ def lifecycle(manager, source, destination):
     eventually("reattach retains the project root and the separate tree directory",
                lambda: root_banner in third.output and manager.editor(project, tree_cwd) == str(subdir))
     third.keys(b"\x12tt")
-    terminal = eventually("the native terminal shortcut creates a terminal",
-                          lambda: next((row["id"] for row in manager.terminals(project)), None))
+    try:
+        terminal = eventually("the native terminal shortcut creates a terminal",
+                              lambda: next((row["id"] for row in manager.terminals(project)), None))
+    except AssertionError:
+        print(manager.editor(project, "execute('messages')"), file=sys.stderr)
+        raise
     live = manager.live()[terminal]
     pid = live[2]
     assert manager.terminals(project)[0]["cwd"] == str(source)
     eventually("native shortcut entered the terminal",
                lambda: manager.editor(project, "mode()") == "t" and terminal_status(manager, terminal) == "IDLE")
+    third.click(0, 44, 11)
+    third.keys(b"printf 'click-input\\n'\r")
+    eventually("a terminal click preserves input", lambda: "\nclick-input\n" in manager.capture(terminal))
+    third.keys(b"\x1c\x0e")
+    eventually("native terminal Normal mode", lambda: manager.editor(project, "mode()") == "n")
+    third.click(0, 45, 11)
+    eventually("the click in Normal mode was processed",
+               lambda: manager.editor(project, "getmousepos().screencol") == "45")
+    assert manager.editor(project, "mode()") == "n"
+    third.keys(b"i")
+    eventually("i restores terminal input", lambda: manager.editor(project, "mode()") == "t")
+    third.keys(b"\x1b[<0;30;3M")
+    eventually("terminal drag press was processed", lambda: manager.editor(project, "mode()") == "n")
+    third.keys(b"\x1b[<32;49;5M")
+    eventually("drag selects terminal text",
+               lambda: manager.editor(project, "mode()") == "v")
+    third.keys(b"\x1b[<0;49;5m")
+    third.keys(b"\x1b")
+    eventually("left Visual mode", lambda: manager.editor(project, "mode()") == "n")
+    third.keys(b"i")
+    eventually("return to input after selection", lambda: manager.editor(project, "mode()") == "t")
+    third.keys(b"for n in {1..70}; do echo old-terminal-line-$n; done\r")
+    eventually("tmux retained older output", lambda: "\nold-terminal-line-70\n" in manager.capture(terminal))
+    third.output = b""
+    third.keys(b"\x1b[<64;45;11M")
+    eventually("terminal wheel opens persistent history", lambda: b"Terminal History" in third.output)
+    assert manager.editor(project, "&filetype") == "renorm_history"
+    assert manager.editor(project, "index(getline(1,'$'), 'old-terminal-line-1')") != "-1"
+    third.keys(b"q")
+    eventually("q restores Terminal mode after wheel history", lambda: manager.editor(project, "mode()") == "t")
+    for entry, close in ((b"\x12tu", b"q"), (b"\x12tu", b"\x1b"), (b"\x1b[<64;45;11M", b"\x1b")):
+        third.output = b""
+        third.keys(entry)
+        eventually("entered history", lambda: b"Terminal History" in third.output)
+        third.keys(close)
+        eventually("history restored the initial Terminal mode", lambda: manager.editor(project, "mode()") == "t")
+    third.keys(b"\x1c\x0e")
+    eventually("entered Normal mode deliberately", lambda: manager.editor(project, "mode()") == "n")
+    third.output = b""
+    third.keys(b"\x1b[<64;45;11M")
+    eventually("entered wheel history from Normal mode", lambda: b"Terminal History" in third.output)
+    third.keys(b"q")
+    eventually("leaving history retains Normal mode",
+               lambda: manager.editor(project, "&buftype ==# 'terminal' && mode() ==# 'n'") == "1")
+    third.keys(b"i")
+    eventually("i restores terminal input", lambda: manager.editor(project, "mode()") == "t")
     third.keys(b"printf '%s %s\\n' renorm terminal\r")
     eventually("terminal input preserves literal spaces", lambda: "\nrenorm terminal\n" in manager.capture(terminal))
     expression = (
@@ -322,7 +437,7 @@ def lifecycle(manager, source, destination):
     eventually("split is ready for project Close", lambda: manager.editor(project, "mode()") == "t")
     third.keys(b"\x12e")
     eventually("the tree can be hidden from terminal mode", lambda: manager.editor(project, tree_windows) == "0")
-    third.keys(b"\x12wq")
+    third.keys(b"\x1c\x0e wq")
     eventually("last client closed", third.exited)
     assert third.result == 0
     with manager.locked() as data:

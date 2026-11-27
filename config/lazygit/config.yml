@@ -4,3 +4,72 @@ gui:
 git:
   autoFetch: false
   autoRefresh: true
+customCommands:
+  - key: 'G'
+    description: 'GitHub'
+    commandMenu:
+      - key: 'p'
+        context: global
+        description: 'Publish to GitHub / Resume Publish'
+        prompts:
+          - type: input
+            title: Repository name
+            key: Name
+            initialValue: '{{ runCommand "renorm _github default-name" }}'
+          - type: menu
+            title: Repository visibility
+            key: Visibility
+            options:
+              - name: Private
+                value: private
+              - name: Public
+                value: public
+          - type: menuFromCommand
+            title: Confirm GitHub publication
+            key: Confirm
+            command: 'renorm _github review {{.Form.Name | quote}} {{.Form.Visibility | quote}}'
+            filter: '^(\S+)\t(.+)$'
+            valueFormat: '{{ .group_1 }}'
+            labelFormat: '{{ .group_2 }}'
+        command: 'renorm _github publish {{.Form.Confirm | quote}}'
+        loadingText: 'Publishing to GitHub'
+        output: popup
+      - key: 'o'
+        description: Open Repository
+        context: global
+        command: renorm _github open
+        output: popup
+      - key: 'c'
+        description: Create Pull Request
+        context: global
+        command: renorm _github pr-create
+        output: terminal
+      - key: 'v'
+        description: View Pull Requests
+        context: global
+        command: renorm _github prs
+        output: popup
+      - key: 'a'
+        description: Authentication Status
+        context: global
+        command: renorm _github status
+        output: terminal
+      - key: 'l'
+        description: Log In
+        context: global
+        command: renorm _github login
+        output: terminal
+      - key: 's'
+        description: Switch Account
+        context: global
+        command: renorm _github switch
+        output: terminal
+      - key: 'x'
+        description: Log Out
+        context: global
+        prompts:
+          - type: confirm
+            title: Log out of GitHub CLI
+            body: GitHub CLI will remove the selected account's login from this host.
+        command: renorm _github logout
+        output: terminal

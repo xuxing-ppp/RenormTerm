@@ -10,6 +10,7 @@ vim.opt.splitright = true
 vim.opt.splitbelow = true
 vim.opt.mouse = "a"
 vim.opt.timeoutlen = 350
+vim.opt.backupdir:remove(".")
 
 if vim.env.SSH_CONNECTION then
   vim.g.clipboard = "osc52"
@@ -23,7 +24,11 @@ require("renorm.palette").setup()
 
 if vim.env.RENORM_BROWSE_RESULT then
   vim.opt.rtp:prepend(data .. "/lazy/snacks.nvim")
-  require("snacks").setup({ explorer = { enabled = true, replace_netrw = false } })
+  require("snacks").setup({
+    explorer = { enabled = true, replace_netrw = false },
+    input = { expand = false },
+    styles = { input = require("renorm.dialog").input_style },
+  })
   vim.api.nvim_create_autocmd("VimEnter", {
     once = true,
     callback = function() require("renorm.files").browse(vim.env.RENORM_BROWSE_START) end,

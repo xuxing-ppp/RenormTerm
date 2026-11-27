@@ -2,6 +2,7 @@
 """Launch RenormTerm and maintain its user-owned Ubuntu deployment."""
 
 import argparse
+from contextlib import suppress
 import fcntl
 import gzip
 import hashlib
@@ -10,12 +11,16 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess as sp
 import sys
 import tarfile
 import tempfile
 import termios
 import tty
+
+# The installed entry point runs from the checkout.
+sys.dont_write_bytecode = True
 
 import renorm_keys
 from renorm_manage import Manager
@@ -51,6 +56,7 @@ CACHE = xdg("XDG_CACHE_HOME", HOME / ".cache") / APP
 RUNTIME = xdg("XDG_RUNTIME_DIR", Path("/run/user") / str(os.getuid()))
 MANIFEST = STATE / "deployment.json"
 RUNTIME_DATA = DATA / "runtime"
+NVIM_LOG_LIMIT = 5 * 1024 * 1024
 
 
 def run(*args, **kwargs):
@@ -83,6 +89,78 @@ def editor_env(runtime=RUNTIME_DATA):
         runtime / "bin", runtime / "mason/bin", ROOT / "bin", ENTRY.parent,
         *map(Path, env["PATH"].split(os.pathsep)),
     ))))
+    return env
+
+
+def prepare_nvim_log(directory, names):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Serialize rotation across editor launches without waiting on another process.
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for name in names:
+            log = directory / name
+            with suppress(FileNotFoundError):
+                info = log.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_size >= NVIM_LOG_LIMIT:
+                    log.replace(log.with_name(name + ".1"))
+    except BlockingIOError:
+        pass
+    except OSError as error:
+        with suppress(OSError):
+            print(f"renorm: Could not rotate Neovim logs: {error}", file=sys.stderr)
+    finally:
+        os.close(directory_fd)
+
+    log = directory / "log"
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(log, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"Not a regular log file: {log}")
+    finally:
+        os.close(fd)
+    return str(log)
+
+
+def nvim_log_file():
+    # Neovim can log before loading init.lua. Give it a usable destination
+    # so its own startup fallback does not create .nvimlog in the project.
+    try:
+        return prepare_nvim_log(STATE / "nvim", ("log", "lsp.log", "mason.log"))
+    except OSError as error:
+        with suppress(OSError):
+            print(f"renorm: Could not open the Neovim log: {error}", file=sys.stderr)
+    try:
+        os.close(os.open("/dev/stderr", os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK))
+    except OSError:
+        # Some inherited stderr descriptors, such as Unix sockets, cannot be reopened.
+        for parent in (Path("/tmp"), Path("/var/tmp")):
+            with suppress(OSError, RuntimeError):
+                directory = parent / f"{APP}-nvim-{os.getuid()}"
+                Manager.private(directory)
+                return prepare_nvim_log(directory, ("log",))
+    return "/dev/stderr"
+
+
+def nvim_env(runtime=RUNTIME_DATA):
+    env = editor_env(runtime)
+    # Neovim's private run directory is independent of the login's systemd bus.
+    env.setdefault("RENORM_SYSTEMD_RUNTIME_DIR", env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    for key, path in (
+        ("XDG_CONFIG_HOME", CONFIG), ("XDG_DATA_HOME", DATA),
+        ("XDG_STATE_HOME", STATE), ("XDG_CACHE_HOME", CACHE),
+    ):
+        env[key] = str(path.parent)
+    if RUNTIME.is_dir():
+        env["XDG_RUNTIME_DIR"] = str(RUNTIME)
+    else:
+        env.pop("XDG_RUNTIME_DIR", None)
+    for key in ("TMPDIR", "TMP", "TEMP"):
+        if key in env and not Path(env[key]).is_absolute():
+            env.pop(key)
+
+    env["NVIM_LOG_FILE"] = nvim_log_file()
     return env
 
 
@@ -144,9 +222,13 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
         permissions = permission_dir / "permissions.kdl"
         grant = ("ChangeApplicationState; InterceptInput; RunCommands; OpenTerminalsOrPlugins; "
                  "ReadApplicationState; WriteToStdin; ReadPaneContents;")
+        quoted_plugin = json.dumps(str(plugin), ensure_ascii=False)
+        previous_grant = f"{quoted_plugin} {{ {grant} }}\n"
+        new_grant = f"{quoted_plugin} {{ {grant} MessageAndLaunchOtherPlugins; }}\n"
         if not permissions.exists():
-            Manager.write_file(permissions,
-                               f'{json.dumps(str(plugin), ensure_ascii=False)} {{ {grant} }}\n')
+            Manager.write_file(permissions, new_grant)
+        elif not permissions.is_symlink() and permissions.read_text() == previous_grant:
+            Manager.write_file(permissions, new_grant)
         if target.is_symlink() or not target.is_file() or target.read_text() != contents:
             Manager.write_file(target, contents)
     command = ["zellij", "--config-dir", config, "--data-dir", DATA / "zellij"]
@@ -274,6 +356,7 @@ def missing_apt():
     missing = []
     probes = {
         "nodejs": ("node",), "npm": ("npm",), "lazygit": ("lazygit",),
+        "gh": ("gh",),
         "build-essential": ("cc", "c++", "make"),
     }
     for package in packages:
@@ -288,7 +371,7 @@ def missing_apt():
 
 
 def editor_check(runtime, sync=False):
-    env = editor_env(runtime)
+    env = nvim_env(runtime)
     if sync:
         env["npm_config_cache"] = str(CACHE / "npm")
         env["RENORM_BOOTSTRAP"] = "1"
@@ -439,11 +522,18 @@ def install(options):
 def doctor():
     env = editor_env()
     missing = []
-    for name in ("nvim", "zellij", "tmux", "systemctl", "systemd-run", "termpdf", "timg", "lazygit", "pandoc", "typst", "rg", "fd", "fzf", "zoxide"):
+    for name in ("nvim", "zellij", "tmux", "systemctl", "systemd-run", "termpdf", "timg", "lazygit", "gh", "pandoc", "typst", "rg", "fd", "fzf", "zoxide"):
         found = shutil.which(name, path=env["PATH"]) or (shutil.which("fdfind") if name == "fd" else None)
         print(f"{name}: {found or 'missing'}")
         if not found:
             missing.append(name)
+        elif name == "gh":
+            version = sp.run([found, "--version"], env=env, text=True, capture_output=True)
+            switch = sp.run([found, "auth", "switch", "--help"], env=env, capture_output=True)
+            print("GitHub CLI:", version.stdout.splitlines()[0] if version.stdout else "version unavailable")
+            if version.returncode or switch.returncode:
+                print("GitHub CLI account switching is unavailable")
+                missing.append("gh auth switch")
     for path, target in paths().items():
         print(f"{path}: {'ok' if path.is_symlink() and path.readlink() == target and path.exists() else 'not linked'}")
     user_manager = sp.run(["systemctl", "--user", "show-environment"], capture_output=True) if shutil.which("systemctl") else None
@@ -500,7 +590,7 @@ def clean(dry_run):
     if inactive and not dry_run:
         command = "lua require('renorm.bootstrap').prune(" + json.dumps(inactive).replace("[", "{").replace("]", "}") + ")"
         run("nvim", "-i", "NONE", "--headless", "-u", ROOT / "config/nvim/init.lua",
-            "-c", command, "-c", "qa", env=editor_env())
+            "-c", command, "-c", "qa", env=nvim_env())
 
 
 def uninstall(dry_run, confirm_remove_recovery=False):
@@ -632,10 +722,18 @@ Use :IdeTerminalPin in a terminal tab to keep that shell.""")
         command, env = zellij(*args)
         execute(*command, env=env)
     undo_zellij_env()
-    if action in ("ls", "la", "close", "stop", "forget"):
-        return manager().cli(action, args)
-    if action.startswith("_terminal_") or action in ("_schedule_reap", "_reap_terminals", "_thaw_terminal", "_thaw_explicit", "_commit", "_manage"):
-        return manager().internal(action, args)
+    if action == "_github":
+        execute(sys.executable, ROOT / "bin/renorm_github.py", *args, env=editor_env())
+    management = action in ("ls", "la", "close", "stop", "forget")
+    internal = action.startswith("_terminal_") or action in (
+        "_schedule_reap", "_reap_terminals", "_thaw_terminal", "_thaw_explicit", "_commit", "_manage")
+    if management or internal or action == "doctor":
+        if systemd_runtime := os.environ.get("RENORM_SYSTEMD_RUNTIME_DIR"):
+            os.environ["XDG_RUNTIME_DIR"] = systemd_runtime
+        if management:
+            return manager().cli(action, args)
+        if internal:
+            return manager().internal(action, args)
     if action == "doctor":
         return doctor()
     if action == "graphics-check":
@@ -646,7 +744,7 @@ Use :IdeTerminalPin in a terminal tab to keep that shell.""")
         os.environ.update(editor_env())
         view(*args)
     if action in ("_edit", "_browse"):
-        env = editor_env()
+        env = nvim_env()
         if action == "_browse":
             env["RENORM_BROWSE_RESULT"], env["RENORM_BROWSE_START"] = args[:2]
             env["RENORM_BROWSE_MODE"] = args[2] if len(args) > 2 else "shell"

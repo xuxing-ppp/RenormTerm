@@ -1,23 +1,44 @@
 local M = {}
 
+M.input_style = {
+  relative = "editor",
+  row = function() return nil end, -- Let Snacks center the bordered input.
+  width = function() return math.max(1, math.min(60, vim.o.columns - 2)) end,
+}
+
 function M.choose(message, choices, callback, opts)
   local api = vim.api
-  local width = math.max(1, math.min(vim.o.columns - 4, 64))
-  local height = math.max(1, math.min(vim.o.lines - 4, 12))
+  local details = vim.split(message, "\n", { plain = true })
+  local preferred_width = vim.fn.strdisplaywidth("↑↓/Tab  Enter  Esc")
+  for _, line in ipairs(details) do preferred_width = math.max(preferred_width, vim.fn.strdisplaywidth(line)) end
+  for _, choice in ipairs(choices) do
+    preferred_width = math.max(preferred_width, vim.fn.strdisplaywidth("› " .. choice[1] .. " [" .. choice[2] .. "]"))
+  end
+  local function geometry(width, height)
+    local rows, cols = math.max(1, vim.o.lines - vim.o.cmdheight), vim.o.columns
+    local frame = rows >= 3 and cols >= 3 and 2 or 0
+    width = math.max(1, math.min(width, cols - frame))
+    height = math.max(1, math.min(height, rows - frame))
+    return {
+      relative = "editor", width = width, height = height,
+      row = math.floor((rows - height - frame) / 2),
+      col = math.floor((cols - width - frame) / 2),
+      border = frame == 2 and "rounded" or "none",
+      title = frame == 2 and width >= 10 and " Confirm " or nil,
+      style = "minimal",
+    }
+  end
   local buf = api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = "wipe"
-  local win = api.nvim_open_win(buf, true, {
-    relative = "editor", width = width, height = height,
-    row = math.max(0, math.floor((vim.o.lines - height) / 2) - 1),
-    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
-    style = "minimal", border = "rounded", title = " Confirm ",
-  })
+  local width_limit = math.min(preferred_width, 64)
+  local win = api.nvim_open_win(buf, true, geometry(width_limit, 1))
   local selected = #choices
   local finished = false
   local first
   local function render()
     local lines = {}
-    for _, line in ipairs(vim.split(message, "\n", { plain = true })) do
+    local width = geometry(width_limit, 1).width
+    for _, line in ipairs(details) do
       while vim.fn.strdisplaywidth(line) > width do
         local count = vim.fn.strchars(line)
         while count > 1 and vim.fn.strdisplaywidth(vim.fn.strcharpart(line, 0, count)) > width do
@@ -28,6 +49,9 @@ function M.choose(message, choices, callback, opts)
       end
       lines[#lines + 1] = line
     end
+    local config = geometry(width_limit, math.min(16, #lines + #choices + 1))
+    api.nvim_win_set_config(win, config)
+    local height = config.height
     local max_details = math.max(0, height - #choices - 1)
     if #lines > max_details then
       if max_details > 0 then lines[max_details] = "…" end
@@ -77,6 +101,10 @@ function M.choose(message, choices, callback, opts)
       if opts and opts.click_to_choose then finish(choices[row][1]) else render() end
     end
   end)
+  api.nvim_create_autocmd("VimResized", { buffer = buf, callback = function()
+    if api.nvim_win_is_valid(win) then render() end
+  end })
+  vim.wo[win].wrap = false
   render()
 end
 

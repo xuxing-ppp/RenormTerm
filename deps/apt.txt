@@ -6,6 +6,7 @@ fzf
 zoxide
 timg
 lazygit
+gh
 nodejs
 npm
 build-essential

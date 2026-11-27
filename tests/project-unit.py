@@ -11,16 +11,19 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+sys.dont_write_bytecode = True
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 from renorm_manage import Manager
 from renorm_prompt import ESCAPE, PASTE_END, PASTE_START, Prompt
 import renorm_reclaim as reclaim
+import renorm_github as github
 
 
 class ProjectTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
+        directory = tempfile.TemporaryDirectory(prefix="rt-unit-", dir="/tmp")
         self.addCleanup(directory.cleanup)
         self.base = Path(directory.name)
         app = SimpleNamespace(ROOT=ROOT, STATE=self.base / "state", CACHE=self.base / "cache",
@@ -29,6 +32,22 @@ class ProjectTests(unittest.TestCase):
         self.manager.zellij_sessions = lambda: {}
         self.project = self.base / "project"
         self.project.mkdir()
+
+    def test_scope_exit_during_cgroup_read_is_verified(self):
+        missing = self.base / "collected"
+        with patch.object(self.manager, "scope_info", side_effect=[(missing, "old"), (None, None)]):
+            self.assertEqual(self.manager.scope_snapshot("workspace", expected="old"), (None, None, set()))
+
+    def test_scope_replacement_never_signals_new_instance(self):
+        with patch.object(self.manager, "scope_info", return_value=(self.base, "new")), \
+                patch.object(self.manager, "systemctl") as systemctl:
+            with self.assertRaisesRegex(reclaim.TerminalRiskChanged, "scope changed"):
+                self.manager.stop_scope("workspace", expected="old")
+            systemctl.assert_not_called()
+
+    def test_scope_permission_errors_are_unknown(self):
+        with patch.object(self.manager, "scope_info", side_effect=PermissionError):
+            self.assertIsNone(self.manager.scope("workspace"))
 
     def test_legacy_index_is_migrated_without_rebinding_its_terminals(self):
         name = self.manager.workspace_name(self.project)
@@ -179,6 +198,67 @@ class ProjectTests(unittest.TestCase):
                     terminate()
             kill.assert_not_called()
             self.assertEqual(thaw.call_args_list[-1].args, (manager, "test"))
+
+
+class GithubTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="rt-github-", dir="/tmp")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.journal = self.root / "publish.json"
+        self.spec = dict(root=str(self.root / "nested"), name="nested", visibility="private",
+                         branch="topic/one", commit="a" * 40, account="example", protocol="ssh")
+        self.remote = dict(id=42, full_name="example/nested", visibility="private")
+        self.addCleanup(patch.stopall)
+        patch.object(github, "journal_path", return_value=self.journal).start()
+        patch.object(github, "current", return_value=self.spec).start()
+        self.git = patch.object(github, "git", return_value="").start()
+
+    def approved(self):
+        return github.base64.urlsafe_b64encode(github.json.dumps(self.spec).encode()).decode()
+
+    def test_publish_confirms_commit_and_recovers_from_push_failure(self):
+        failure = SimpleNamespace(returncode=1)
+        success = SimpleNamespace(returncode=0)
+        with patch.object(github, "lookup", side_effect=[None, self.remote, self.remote]), \
+                patch.object(github, "command", side_effect=[success, failure, success]) as run:
+            with self.assertRaisesRegex(RuntimeError, "Push failed"):
+                github.publish(self.approved())
+            self.assertEqual(github.read_journal(self.journal)["id"], 42)
+            github.publish(self.approved())
+            self.assertEqual(run.call_args_list[0].args[0],
+                             ["gh", "repo", "create", "example/nested", "--private"])
+            self.assertEqual(run.call_count, 3)
+            for call in run.call_args_list[1:]:
+                args = call.args[0]
+                self.assertEqual(args[-1], self.spec["commit"] + ":refs/heads/topic/one")
+                self.assertNotIn("--force", args)
+            self.git.assert_any_call("branch", "--set-upstream-to=origin/topic/one", "topic/one")
+            self.assertIsNone(github.read_journal(self.journal))
+
+    def test_publish_rejects_collision_and_changed_account(self):
+        with patch.object(github, "lookup", return_value=self.remote), patch.object(github, "command") as create:
+            with self.assertRaisesRegex(RuntimeError, "already exists"):
+                github.publish(self.approved())
+            create.assert_not_called()
+        approved = self.approved()
+        self.spec["account"] = "changed"
+        with self.assertRaisesRegex(RuntimeError, "account, worktree or branch changed"):
+            github.publish(approved)
+
+    def test_cancel_has_no_side_effects(self):
+        github.publish("cancel")
+        self.git.assert_not_called()
+
+    def test_ambiguous_create_can_resume_only_the_reviewed_repository(self):
+        with patch.object(github, "lookup", return_value=None), \
+                patch.object(github, "command", side_effect=subprocess.TimeoutExpired("gh", 30)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                github.publish(self.approved())
+        self.assertNotIn("id", github.read_journal(self.journal))
+        with patch.object(github, "lookup", return_value=self.remote):
+            with self.assertRaisesRegex(RuntimeError, "already exists"):
+                github.publish(self.approved())
 
 
 class ConfirmationTests(unittest.TestCase):

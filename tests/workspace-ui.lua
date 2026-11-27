@@ -228,6 +228,22 @@ local function test()
   wait("single welcome page", function() return #vim.fn.win_findbuf(page) == 1 end)
   assert(#api.nvim_tabpage_list_wins(0) == 2)
   local current = api.nvim_get_current_win()
+  require("renorm.dialog").choose("Review the selected path", { { "Apply", "a" }, { "Cancel", "c" } }, function() end)
+  local modal = api.nvim_get_current_win()
+  local function check_center()
+    local config = api.nvim_win_get_config(modal)
+    assert(config.relative == "editor")
+    assert(math.abs(2 * config.col + config.width + 2 - vim.o.columns) <= 1)
+    assert(math.abs(2 * config.row + config.height + 2 - (vim.o.lines - vim.o.cmdheight)) <= 1)
+  end
+  check_center()
+  local cols, lines = vim.o.columns, vim.o.lines
+  vim.o.columns, vim.o.lines = 36, 13
+  api.nvim_exec_autocmds("VimResized", {})
+  check_center()
+  vim.o.columns, vim.o.lines = cols, lines
+  api.nvim_win_close(modal, true)
+  assert(api.nvim_get_current_win() == current)
   for _ = 1, 3 do
     vim.cmd.edit({ args = { path } })
     vim.cmd.wincmd("w")

@@ -13,15 +13,18 @@ fi
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 runtime=${RENORM_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/renormterm/runtime}
-temp=$(mktemp -d)
+temp=$(mktemp -d /tmp/rt-ui.XXXXXX)
 trap 'rm -rf -- "$temp"' EXIT
-mkdir "$temp/project" "$temp/state"
+mkdir -m 700 "$temp/project" "$temp/state" "$temp/runtime" "$temp/log"
 git init -q "$temp/project"
 export RENORM_DATA="$runtime" RENORM_TEST_FIXTURE=1 RENORM_ENTRY="$repo/tests/workspace-ui.sh"
 export RENORM_WORKSPACE=test RENORM_WORKSPACE_STATE="$temp/state"
-export XDG_CONFIG_HOME="$temp/config" XDG_STATE_HOME="$temp/state" XDG_CACHE_HOME="$temp/cache"
+export RENORM_STATE="$temp/state/renormterm" RENORM_CACHE="$temp/cache/renormterm"
+export XDG_CONFIG_HOME="$temp/config" XDG_DATA_HOME="$temp/data"
+export XDG_STATE_HOME="$temp/state" XDG_CACHE_HOME="$temp/cache" XDG_RUNTIME_DIR="$temp/runtime"
+export TMPDIR="$temp"
 export RENORM_TEST_LUA="$repo/tests/workspace-ui.lua"
-export NVIM_LOG_FILE="$temp/nvim.log"
+export NVIM_APPNAME=renormterm/nvim NVIM_LOG_FILE="$temp/log/nvim.log"
 cd "$temp/project"
 printf '[]\n' >"$temp/state/terminals.json"
 nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_LUA)'
@@ -56,3 +59,4 @@ for key in q Q r; do
         printf 'open\0%s\0' "$temp/project/browser folder" | cmp - "$result"
     fi
 done
+test ! -e "$temp/project/.nvimlog"

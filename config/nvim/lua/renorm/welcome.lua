@@ -58,7 +58,14 @@ local function make_page()
   vim.keymap.set("n", "<CR>", function() activate(api.nvim_win_get_cursor(0)[1]) end, { buffer = page })
   vim.keymap.set("n", "<LeftRelease>", function()
     local mouse = vim.fn.getmousepos()
-    if api.nvim_win_is_valid(mouse.winid) and api.nvim_win_get_buf(mouse.winid) == page then
+    if actions[mouse.line] and api.nvim_win_is_valid(mouse.winid) and api.nvim_win_get_buf(mouse.winid) == page then
+      local first = vim.fn.screenpos(mouse.winid, mouse.line, 1)
+      local last = vim.fn.screenpos(mouse.winid, mouse.line, #lines[mouse.line])
+      if mouse.screenrow < first.row or mouse.screenrow > last.row
+        or (mouse.screenrow == first.row and mouse.screencol < first.col)
+        or (mouse.screenrow == last.row and mouse.screencol > last.endcol) then
+        return
+      end
       activate(mouse.line)
     end
   end, { buffer = page })

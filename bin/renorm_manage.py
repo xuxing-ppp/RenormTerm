@@ -148,36 +148,47 @@ class Manager:
 
     def scope_info(self, kind, key=""):
         result = self.systemctl("show", self.unit(kind, key), "-p", "LoadState",
-                                "-p", "ControlGroup", "-p", "InvocationID")
+                                "-p", "ActiveState", "-p", "ControlGroup", "-p", "InvocationID")
         fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
         if fields.get("LoadState") == "not-found":
             return None, None
         if result.returncode or fields.get("LoadState") != "loaded":
             raise RuntimeError(f"Cannot verify process scope for {key or kind}")
         group = fields.get("ControlGroup")
-        if not group:
+        if fields.get("ActiveState") in ("inactive", "failed") and not group:
             return None, None
+        if not group or not fields.get("InvocationID"):
+            raise RuntimeError(f"Cannot verify process scope for {key or kind}")
         path = Path("/sys/fs/cgroup") / group.lstrip("/")
-        try:
-            return path, f'{fields["InvocationID"]}:{path.stat().st_ino}'
-        except FileNotFoundError:
-            return None, None
+        return path, f'{fields["InvocationID"]}:{path.stat().st_ino}'
+
+    def scope_snapshot(self, kind, key="", expected=None):
+        identity = expected
+        for attempt in range(5):
+            try:
+                path, instance = self.scope_info(kind, key)
+                if path is None:
+                    return None, None, set()
+                if identity is not None and identity != instance:
+                    raise reclaim.TerminalRiskChanged(f"Process scope changed for {key or kind}")
+                identity = instance
+                members = set()
+                for directory, _, _ in os.walk(path, onerror=self.raise_walk_error):
+                    members.update(int(pid) for pid in (Path(directory) / "cgroup.procs").read_text().split())
+                events = dict(line.split() for line in (path / "cgroup.events").read_text().splitlines())
+                if self.scope_info(kind, key) == (path, instance):
+                    if members or events.get("populated") == "0":
+                        return path, instance, members
+            except FileNotFoundError:
+                # systemd may collect the cgroup between show, stat and the walk.
+                pass
+            if attempt < 4:
+                time.sleep(.05)
+        raise RuntimeError(f"Cannot verify process ownership for {key or kind}")
 
     def scope(self, kind, key=""):
         try:
-            path, _ = self.scope_info(kind, key)
-            if path is None:
-                return set()
-            members = {int(pid) for pid in (path / "cgroup.procs").read_text().split()}
-            for directory, _, files in os.walk(path, onerror=self.raise_walk_error):
-                child = Path(directory)
-                if child != path and "cgroup.procs" in files:
-                    members.update(int(pid) for pid in (child / "cgroup.procs").read_text().split())
-            if not members:
-                events = dict(line.split() for line in (path / "cgroup.events").read_text().splitlines())
-                if events.get("populated") != "0":
-                    return None
-            return members
+            return self.scope_snapshot(kind, key)[2]
         except (OSError, ValueError, KeyError, RuntimeError, sp.SubprocessError):
             return None
 
@@ -189,18 +200,20 @@ class Manager:
         return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
                 "-p", f"TimeoutStopSec={stop_timeout}", "--unit", self.unit(kind, key), "--"]
 
-    def stop_scope(self, kind, key=""):
-        members = self.scope(kind, key)
-        if members is None:
-            raise RuntimeError(f"Cannot verify process ownership for {key or kind}")
+    def stop_scope(self, kind, key="", expected=None):
+        group, instance, members = self.scope_snapshot(kind, key, expected)
         if members:
-            group, instance = self.scope_info(kind, key)
-            if group is not None and reclaim.frozen(group):
-                self.systemctl("thaw", self.unit(kind, key))
-                if self.scope_info(kind, key) != (group, instance) or reclaim.frozen(group):
-                    raise RuntimeError(f"Could not thaw {key or kind} before explicit stop")
+            try:
+                if reclaim.frozen(group):
+                    self.systemctl("thaw", self.unit(kind, key))
+                    if reclaim.frozen(group):
+                        raise RuntimeError(f"Could not thaw {key or kind} before explicit stop")
+            except FileNotFoundError:
+                pass
+            if not self.scope_snapshot(kind, key, instance)[2]:
+                return
             result = self.systemctl("stop", self.unit(kind, key))
-            if self.scope(kind, key) != set():
+            if self.scope_snapshot(kind, key, instance)[2]:
                 raise RuntimeError(result.stderr.strip() or f"Could not stop {key or kind}")
 
     def zellij(self, *args, **options):
@@ -641,7 +654,7 @@ class Manager:
         path = self.editor_socket(name)
         if not path.is_socket():
             return None
-        env = self.app.editor_env()
+        env = self.app.nvim_env()
         result = command(["nvim", "--server", path, "--remote-expr", expression], env=env, stdin=sp.DEVNULL)
         if result.returncode:
             return None
@@ -723,6 +736,20 @@ class Manager:
         ids = self.client_ids(name)
         return None if ids is None else len(ids)
 
+    def close_has_clients(self, name, departed=False):
+        deadline = time.monotonic() + (.5 if departed else 0)
+        while True:
+            if self.client_records(name):
+                return True
+            count = self.client_count(name)
+            if count == 0:
+                return False
+            if time.monotonic() >= deadline:
+                if count is None:
+                    raise RuntimeError("Cannot verify the project's client count")
+                return True
+            time.sleep(.05)
+
     def client_records(self, name):
         records = {}
         for path in self.clients_dir.glob("*/client.json"):
@@ -732,7 +759,8 @@ class Manager:
             if not record or record["project"] != name:
                 continue
             try:
-                if reclaim.process(record["pid"]).start == record["start"]:
+                process = reclaim.process(record["pid"])
+                if process.start == record["start"] and process.state not in ("Z", "X"):
                     records[path.parent.name] = record
             except (FileNotFoundError, ProcessLookupError):
                 continue
@@ -964,8 +992,10 @@ class Manager:
         return "luaeval(" + json.dumps(code + ("()" if argument is None else "(_A)")) + (
             "" if argument is None else "," + json.dumps(json.dumps(argument))) + ")"
 
-    def workspace_instance(self, name):
-        for pid in sorted(self.scope("workspace", name) or ()):
+    def workspace_instance(self, name, members=None):
+        if members is None:
+            members = self.scope("workspace", name)
+        for pid in sorted(members or ()):
             process = Path("/proc") / str(pid)
             try:
                 args = (process / "cmdline").read_bytes().split(b"\0")
@@ -1007,9 +1037,17 @@ class Manager:
                         instances[identifier] = f"{row[2]}:{reclaim.process(row[2]).start}"
                     except FileNotFoundError:
                         raise RuntimeError("A terminal changed. Review the project and try again.") from None
+        scope_id, members = None, None
+        if operation == "close":
+            _, scope_id, members = self.scope_snapshot("workspace", name)
+            if panes and not scope_id and self.panes(name) == []:
+                panes = []
+        instance = self.workspace_instance(name, members) if panes else None
+        if operation == "close" and panes and not instance:
+            raise RuntimeError("Cannot verify the project UI process instance")
         return {"terminals": identifiers, "ui": bool(panes), "editor": any(self.is_editor(row) for row in panes),
-                "instance": self.workspace_instance(name) if panes else None, "legacy": legacy,
-                "terminal_instances": instances}
+                "instance": instance, "legacy": legacy,
+                "terminal_instances": instances, "scope_id": scope_id}
 
     def stop_client_risks(self, name, token):
         ids = self.client_ids(name)
@@ -1251,12 +1289,15 @@ class Manager:
         schedule = False
         with self.locked() as data, ExitStack() as guards:
             reclaim.thaw(self)
-            target = self.target(data, operation, name)
-            if target != payload["target"]:
-                raise reclaim.TerminalRiskChanged("The target changed. Review the project and try again.")
-            if operation == "close" and (self.client_count(name) != 0 or self.client_records(name)):
-                # Another client connected or is connecting. Leave its editor intact.
+            if operation == "close" and self.close_has_clients(name, departed=bool(payload.get("token"))):
                 return
+            target = self.target(data, operation, name)
+            prepared = payload["target"]
+            exited = (operation == "close" and prepared["ui"] and prepared.get("scope_id")
+                      and not target["ui"] and not target["scope_id"] and not self.editor(name, "1")
+                      and target["terminals"] == prepared["terminals"] and payload["modified"] in (None, "[]"))
+            if target != prepared and not exited:
+                raise reclaim.TerminalRiskChanged("The target changed. Review the project and try again.")
             live = self.live()
             stop_idle = None
             keep_recovery = operation == "close"
@@ -1284,8 +1325,9 @@ class Manager:
                 if operation != "close" and any(self.scope("terminal", identifier) is None
                                                 for identifier in target["terminals"]):
                     raise RuntimeError("Cannot verify the terminal process scopes")
-                if self.scope("workspace", name) is None:
-                    raise RuntimeError("Cannot verify the project process scope")
+                _, scope_id, _ = self.scope_snapshot("workspace", name, target["scope_id"])
+                if operation == "close" and self.close_has_clients(name):
+                    return
                 if target["editor"]:
                     args = {"modified": payload["modified"], "discard": payload["discard"]}
                     if self.editor(name, self.editor_expr("quit", args)) != "1":
@@ -1307,9 +1349,19 @@ class Manager:
                     project["operation"] = operation
                     project["closed"] = False
                     self.write_index(data)
-                if target["ui"]:
+                group, final_scope_id, members = self.scope_snapshot("workspace", name, scope_id)
+                if scope_id is None and final_scope_id is not None:
+                    raise reclaim.TerminalRiskChanged("The project process scope changed")
+                if operation == "close" and group is not None and target["ui"]:
+                    current_instance = self.workspace_instance(name, members)
+                    if current_instance != target["instance"] and self.panes(name) != []:
+                        raise reclaim.TerminalRiskChanged("The project UI instance changed")
+                if operation == "close" and self.close_has_clients(name):
+                    return
+                if target["ui"] and group is not None:
                     self.zellij("kill-session", name)
-                self.stop_scope("workspace", name)
+                if group is not None:
+                    self.stop_scope("workspace", name, expected=scope_id)
                 if self.panes(name) != []:
                     raise RuntimeError("Could not verify that the project UI stopped")
                 if keep_recovery:
@@ -1411,7 +1463,7 @@ class Manager:
         elif action == "folder":
             with self.locked() as data:
                 cwd = data["workspaces"][origin]["path"]
-            with tempfile.TemporaryDirectory(prefix="renorm-folder-") as directory:
+            with tempfile.TemporaryDirectory(prefix="renorm-folder-", dir="/tmp") as directory:
                 selection = Path(directory) / "selection"
                 result = sp.run([self.entry, "_browse", selection, cwd, "folder"])
                 if result.returncode:
