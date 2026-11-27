@@ -2,6 +2,7 @@
 """Isolated Ubuntu integration tests. --record enables reclamation after all checks pass."""
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import errno
@@ -64,11 +65,13 @@ def eventually(description, probe, timeout=15):
 
 
 class Frontend:
-    def __init__(self, *args, size=(28, 100)):
+    def __init__(self, *args, size=(28, 100), f8=False):
         self.pid, self.fd = pty.fork()
         if not self.pid:
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))
             os.environ["TERM"] = "xterm-256color"
+            if f8:
+                os.environ["RENORM_WORKSPACE_PREFIX"] = "F8"
             os.execve(ENTRY, [str(ENTRY), *map(str, args)], os.environ)
         self.result = None
         self.output = b""
@@ -146,7 +149,7 @@ def popup_process(manager, project, action):
         try:
             if signature in (Path("/proc") / str(pid) / "cmdline").read_bytes():
                 return pid
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             continue
     return False
 
@@ -158,7 +161,7 @@ def folder_browser_running(manager, project):
             command = (process / "cmdline").read_bytes().split(b"\0", 1)[0]
             if command.endswith(b"nvim") and b"RENORM_BROWSE_MODE=folder\0" in (process / "environ").read_bytes():
                 return True
-        except (FileNotFoundError, PermissionError):
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
     return False
 
@@ -180,6 +183,41 @@ def isolated_environment(base, runtime):
         os.environ.update(previous)
 
 
+def preview_shortcuts(manager, project, client, source):
+    image = source / "preview.png"
+    image.write_bytes(base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP438AAAAQBAYDFKhhdAAAAAElFTkSuQmCC"
+    ))
+    client.resize(30, 128)
+    eventually("editor has room for a side-by-side preview",
+               lambda: int(manager.editor(project, "&columns") or 0) >= 105)
+    assert manager.editor(project, "execute('IdePreview preview.png')") is not None
+
+    def preview_pane():
+        return next((pane for pane in manager.panes(project) or [] if manager.is_preview(pane)), None)
+
+    def focused(matcher):
+        return any(matcher(pane) and pane["is_focused"] for pane in manager.panes(project) or [])
+
+    eventually("image preview opened to the right", preview_pane)
+    client.keys(b"\x12ll")
+    eventually("Layout moves focus from editor to preview", lambda: focused(manager.is_preview))
+    client.keys(b"\x12lh")
+    eventually("Layout moves focus from preview to editor", lambda: focused(manager.is_editor))
+    client.keys(b"\x12l\x1b[C")
+    eventually("Layout right arrow moves focus to preview", lambda: focused(manager.is_preview))
+    client.keys(b"\x12bn")
+    client.keys(b"\x12bp")
+    eventually("tab cycling leaves preview focused", lambda: focused(manager.is_preview))
+    client.keys(b"\x12bx")
+    eventually("Tabs closes the preview and returns to the editor",
+               lambda: focused(manager.is_editor) and not preview_pane())
+    image.unlink()
+    client.resize(28, 100)
+    eventually("editor restored its original width", lambda: manager.editor(project, "&columns") == "100")
+    print("Preview pane shortcut checks passed.", flush=True)
+
+
 def lifecycle(manager, source, destination):
     project = manager.project_for(source, opening=True)
     other = manager.project_for(destination, opening=True)
@@ -191,7 +229,7 @@ def lifecycle(manager, source, destination):
     assert manager.project_for(subdir, opening=True) != project
     file = source / "retained.txt"
     file.write_text("user file\n")
-    first = Frontend(source)
+    first = Frontend(source, f8=True)
     eventually("the first client opened", lambda: manager.client_count(project) == 1)
     eventually("the project editor started", lambda: manager.editor(project, "1") == "1")
     log = manager.app.STATE / "nvim" / "log"
@@ -216,6 +254,10 @@ def lifecycle(manager, source, destination):
     eventually("bar restores the full path", lambda: root_banner in first.output)
     first.keys(b"\x12e")
     eventually("Ctrl-r e opens the same sidebar", lambda: manager.editor(project, tree_windows) == "1")
+    first.keys(b"\x1b[19~e")
+    eventually("F8 e hides the same sidebar", lambda: manager.editor(project, tree_windows) == "0")
+    first.keys(b"\x1b[19~e")
+    eventually("F8 e restores the sidebar", lambda: manager.editor(project, tree_windows) == "1")
     first.keys(b"\x12")
     eventually("global prefix hint appears after a pause", lambda: b"Toggle file tree" in first.output)
     first.output = b""
@@ -247,6 +289,7 @@ def lifecycle(manager, source, destination):
     first.click(0, 83, 8)
     eventually("one outside click closes the directory menu and focuses the editor",
                lambda: manager.editor(project, "expand('%:t')") == file.name)
+    preview_shortcuts(manager, project, first, source)
     second = Frontend(alias)
     eventually("the aliased path reused the session", lambda: manager.client_count(project) == 2)
     first.output = b""
@@ -431,7 +474,7 @@ def lifecycle(manager, source, destination):
     eventually("the terminal appeared in the split", lambda: terminal in (
         manager.editor(project, "luaeval(\"vim.json.encode(vim.fn.getbufinfo())\")") or ""))
     eventually("terminal is active before closing its split", lambda: manager.editor(project, "mode()") == "t")
-    third.keys(b"\x12rc")
+    third.keys(b"\x12lc")
     active_file = "expand('%:t')"
     eventually("Ctrl-r closes the split without closing the terminal",
                lambda: manager.editor(project, active_file) == file.name)

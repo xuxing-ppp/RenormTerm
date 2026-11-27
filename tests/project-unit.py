@@ -19,6 +19,30 @@ from renorm_manage import Manager
 from renorm_prompt import ESCAPE, PASTE_END, PASTE_START, Prompt
 import renorm_reclaim as reclaim
 import renorm_github as github
+import renorm_keys
+
+
+class ShortcutTests(unittest.TestCase):
+    def test_generated_workspace_shortcuts(self):
+        data = renorm_keys.registry(ROOT)
+        self.assertNotIn("r", data["groups"])
+        self.assertEqual(data["groups"]["l"], "Layout")
+        self.assertEqual(data["groups"]["b"], "Tabs")
+        keys = renorm_keys.bindings(data, "renorm", "workspace", "client", f8=True)
+        for binding in ('bind "Ctrl r" { SwitchToMode "Pane";',
+                        'bind "F8" { SwitchToMode "Pane";',
+                        'bind "l" { SwitchToMode "Resize";',
+                        'bind "b" { SwitchToMode "RenameTab";'):
+            self.assertIn(binding, keys)
+        self.assertNotIn('bind "r" { SwitchToMode "Resize";', keys)
+        hints = renorm_keys.hints(data)
+        self.assertIn("s  Save current file", hints["RenameTab"])
+        self.assertIn("l/Right  Focus right", hints["Resize"])
+        sequences = [key for seq, _, _, *extra in data["actions"]
+                     for key in (seq, *(extra[1] if len(extra) > 1 else []))]
+        self.assertEqual(len(sequences), len(set(sequences)))
+        documented = (ROOT / "README.md").read_text().split("<!-- shortcuts:start -->")[1]
+        self.assertEqual(documented.split("<!-- shortcuts:end -->")[0].strip(), renorm_keys.readme_table(data))
 
 
 class ProjectTests(unittest.TestCase):

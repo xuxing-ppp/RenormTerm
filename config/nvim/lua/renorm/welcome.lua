@@ -147,9 +147,10 @@ function M.setup(actions)
       for _, win in ipairs(wins) do
         if api.nvim_win_is_valid(win) then
           local buf = api.nvim_win_get_buf(win)
-          if M.pristine(buf) then
+          local terminals = require("renorm.terminals")
+          if M.pristine(buf) and terminals.is_main(win) then
             M.retire(buf)
-            api.nvim_win_set_buf(win, M.empty())
+            terminals.fill_view(win)
           end
         end
       end

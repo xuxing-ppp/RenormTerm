@@ -6,7 +6,8 @@ local workspace = vim.env.RENORM_WORKSPACE
 local terminal_buffers, records, order = {}, {}, {}
 local attach_pending, restoring, zoom
 local recent, members = {}, {}
-local unzoom, choose_client
+local unzoom, choose_client, reconcile_layout
+local closed_windows = {}
 local refreshed, scheduled = false, false
 local save_timer
 local pointer, terminal_exit
@@ -61,6 +62,19 @@ local function identifier(buf)
   return api.nvim_buf_is_valid(buf) and vim.b[buf].renorm_terminal_id or nil
 end
 
+local function writable_buffer(buf)
+  return api.nvim_buf_is_valid(buf) and vim.bo[buf].buftype == "" and not identifier(buf)
+end
+
+function M.file_buffer(buf)
+  return writable_buffer(buf) and not welcome.pristine(buf)
+end
+
+local function is_tab(buf)
+  return api.nvim_buf_is_valid(buf) and vim.bo[buf].buflisted
+    and (identifier(buf) or M.file_buffer(buf) or vim.bo[buf].buftype == "terminal")
+end
+
 local function main(win)
   if not win or not api.nvim_win_is_valid(win) then return false end
   local buf = api.nvim_win_get_buf(win)
@@ -81,9 +95,11 @@ local function editor_window()
 end
 
 M.editor_window = editor_window
+M.is_main = main
+M.terminal_id = identifier
 
 local function assign(win, buf)
-  if not vim.bo[buf].buflisted or welcome.pristine(buf) then return end
+  if not is_tab(buf) then return end
   if identifier(buf) then
     for owner, list in pairs(members) do
       if owner ~= win then
@@ -128,30 +144,35 @@ local function placeholder(id)
   return buf
 end
 
-local function replacement(buf)
-  for _, candidate in ipairs(api.nvim_list_bufs()) do
-    if candidate ~= buf and vim.bo[candidate].buflisted and vim.bo[candidate].buftype == ""
-      and not identifier(candidate) and not welcome.pristine(candidate) then
+local function replacement(win, excluded)
+  for _, candidate in ipairs(members[win] or {}) do
+    if not excluded[candidate] and is_tab(candidate)
+      and (not identifier(candidate) or #vim.fn.win_findbuf(candidate) == 0) then
       return candidate
     end
   end
-  if workspace then
-    for _, id in ipairs(order) do
-      local candidate = terminal_buffers[id]
-      if candidate and candidate ~= buf and api.nvim_buf_is_valid(candidate)
-        and #vim.fn.win_findbuf(candidate) == 0 then
-        return candidate
-      end
+  for _, candidate in ipairs(api.nvim_list_bufs()) do
+    if not excluded[candidate] and is_tab(candidate) and #vim.fn.win_findbuf(candidate) == 0 then
+      return candidate
     end
-    return welcome.empty()
   end
-  return api.nvim_create_buf(true, false)
+  return welcome.empty()
+end
+
+-- Fill a view only when its buffer disappeared or its window was recovered.
+function M.fill_view(win)
+  if not main(win) then return end
+  api.nvim_win_set_buf(win, replacement(win, {}))
+end
+
+local function replace_views(buf, excluded, except)
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    if win ~= except then api.nvim_win_set_buf(win, replacement(win, excluded)) end
+  end
 end
 
 local function remove(buf)
-  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
-    api.nvim_win_set_buf(win, replacement(buf))
-  end
+  replace_views(buf, { [buf] = true })
   if api.nvim_buf_is_valid(buf) then api.nvim_buf_delete(buf, { force = true }) end
 end
 
@@ -211,6 +232,7 @@ local function sync_later()
   scheduled = true
   vim.schedule(function()
     scheduled = false
+    reconcile_layout()
     sync_views()
   end)
 end
@@ -221,7 +243,7 @@ local function update(items)
   for _, row in ipairs(items) do
     new_records[row.id] = row
     new_order[#new_order + 1] = row.id
-    if not old[row.id] or not api.nvim_buf_is_valid(old[row.id]) then placeholder(row.id) end
+    if not old[row.id] or identifier(old[row.id]) ~= row.id then placeholder(row.id) end
   end
   records, order = new_records, new_order
   for id, buf in pairs(old) do
@@ -332,6 +354,8 @@ local function new_terminal(direction)
   end)
 end
 
+local close_files
+
 function M.close(buf, token)
   buf = buf or api.nvim_get_current_buf()
   local id = identifier(buf)
@@ -344,27 +368,7 @@ function M.close(buf, token)
     end)
     return
   end
-  local name = api.nvim_buf_get_name(buf)
-  if vim.bo[buf].modified then
-    local changedtick = api.nvim_buf_get_changedtick(buf)
-    dialog.choose("Unsaved file: " .. name,
-      { { "Save", "s" }, { "Discard", "d" }, { "Cancel", "c" } }, function(choice)
-      if not api.nvim_buf_is_valid(buf) then return end
-      if api.nvim_buf_get_changedtick(buf) ~= changedtick then
-        return vim.notify("The file changed. Review it before closing.", vim.log.levels.WARN)
-      end
-      if choice == "Save" then
-        local ok, err = pcall(api.nvim_buf_call, buf, function() vim.cmd.write() end)
-        if not ok or vim.bo[buf].modified then
-          vim.notify(err or "Could not save the file", vim.log.levels.ERROR)
-          return
-        end
-      elseif choice ~= "Discard" then return end
-      remove(buf)
-    end)
-  else
-    remove(buf)
-  end
+  if M.file_buffer(buf) then close_files({ buf }) else remove(buf) end
 end
 
 local function show_history(scroll, entry_mode)
@@ -426,14 +430,75 @@ function M.rename(buf)
   end)
 end
 
-local function file_buffer(buf)
-  return vim.bo[buf].buftype == "" and not identifier(buf) and not welcome.pristine(buf)
+local function file_label(buf)
+  local name = api.nvim_buf_get_name(buf)
+  return name == "" and "[No Name]" or vim.fn.fnamemodify(name, ":~:.")
+end
+
+-- An explicit alternate destination or range can leave the source modified.
+function M.write_file(buf, command, partial)
+  if not writable_buffer(buf) then return nil, "Select a file buffer to save." end
+  local previous_error = vim.v.errmsg
+  vim.v.errmsg = ""
+  local ok, err = pcall(api.nvim_buf_call, buf, function()
+    if command then vim.cmd(command) else vim.cmd.write() end
+  end)
+  local write_error = vim.v.errmsg
+  if write_error == "" then vim.v.errmsg = previous_error end
+  if not ok then return nil, err end
+  if write_error ~= "" then return nil, write_error end
+  if not partial and api.nvim_buf_is_valid(buf) and vim.bo[buf].modified then
+    return nil, "The file still has unsaved changes."
+  end
+  vim.cmd.redrawtabline()
+  return true
+end
+
+local function save_file(buf, callback)
+  if not writable_buffer(buf) then return callback(nil, "Select a file buffer to save.") end
+  if api.nvim_buf_get_name(buf) ~= "" then return callback(M.write_file(buf)) end
+  local tick = api.nvim_buf_get_changedtick(buf)
+  Snacks.input({ prompt = "Save as", completion = "file" }, function(path)
+    if not path or vim.trim(path) == "" then return end
+    if not writable_buffer(buf) or api.nvim_buf_get_name(buf) ~= "" or api.nvim_buf_get_changedtick(buf) ~= tick then
+      return callback(nil, "The buffer changed. Review it before saving.")
+    end
+    local target = vim.fn.fnameescape(vim.fn.fnamemodify(path, ":p"))
+    callback(M.write_file(buf, "saveas " .. target))
+  end)
+end
+
+local function save_current()
+  if not main(api.nvim_get_current_win()) then return end
+  save_file(api.nvim_get_current_buf(), function(ok, err)
+    if not ok then vim.notify(err, vim.log.levels.ERROR) end
+  end)
+end
+
+local function save_all()
+  local saved, failures = 0, {}
+  for _, buf in ipairs(api.nvim_list_bufs()) do
+    if M.file_buffer(buf) and vim.bo[buf].modified then
+      local label = file_label(buf)
+      if api.nvim_buf_get_name(buf) == "" then
+        failures[#failures + 1] = label .. " · Use b s to choose a filename."
+      else
+        local ok, err = M.write_file(buf)
+        if ok then saved = saved + 1 else failures[#failures + 1] = label .. " · " .. tostring(err) end
+      end
+    end
+  end
+  local summary = ("Saved %d file(s)."):format(saved)
+  if #failures > 0 then
+    summary = summary .. (" %d still unsaved.\n"):format(#failures) .. table.concat(failures, "\n")
+  end
+  vim.notify(summary, #failures > 0 and vim.log.levels.WARN or vim.log.levels.INFO)
 end
 
 function M.modified()
   local modified = {}
   for _, buf in ipairs(api.nvim_list_bufs()) do
-    if file_buffer(buf) and vim.bo[buf].modified then
+    if M.file_buffer(buf) and vim.bo[buf].modified then
       modified[#modified + 1] = { buf, api.nvim_buf_get_changedtick(buf), api.nvim_buf_get_name(buf) }
     end
   end
@@ -444,8 +509,7 @@ function M.save(input)
   local expected = vim.json.decode(input)
   if M.modified() ~= expected then return 0 end
   for _, item in ipairs(vim.json.decode(expected)) do
-    local ok = pcall(api.nvim_buf_call, item[1], function() vim.cmd.write() end)
-    if not ok or vim.bo[item[1]].modified then return 0 end
+    if not M.write_file(item[1]) then return 0 end
   end
   return 1
 end
@@ -481,7 +545,7 @@ local function reference(buf)
   local id = identifier(buf)
   local name = api.nvim_buf_get_name(buf)
   if id then return { id = id } end
-  if name ~= "" and file_buffer(buf) then return { file = name } end
+  if name ~= "" and M.file_buffer(buf) then return { file = name } end
 end
 
 function M.save_layout()
@@ -511,7 +575,7 @@ function M.save_layout()
   end
   for _, buf in ipairs(api.nvim_list_bufs()) do
     local name = api.nvim_buf_get_name(buf)
-    if name ~= "" and file_buffer(buf) and vim.bo[buf].buflisted then files[#files + 1] = name end
+    if name ~= "" and M.file_buffer(buf) and vim.bo[buf].buflisted then files[#files + 1] = name end
   end
   vim.fn.mkdir(vim.fs.dirname(file), "p", 448)
   local temp = file .. "." .. vim.fn.getpid()
@@ -665,35 +729,90 @@ local function local_zoom()
   end
 end
 
-function M.merge(only)
-  local win = api.nvim_get_current_win()
+local function migrate(source, target)
+  local list = members[source] or {}
+  members[source] = nil
+  for _, buf in ipairs(list) do
+    if is_tab(buf) then assign(target, buf) end
+  end
+end
+
+reconcile_layout = function()
+  if not refreshed or restoring or vim.v.exiting ~= vim.NIL then return end
+  local tab = api.nvim_get_current_tabpage()
+  local win = editor_window()
+  local recovered = not win
+  if recovered then
+    local files = require("renorm.files")
+    local anchor_win = files.root_window() or api.nvim_tabpage_get_win(tab)
+    local ok
+    if zoom and zoom.tab == tab then
+      for hidden in pairs(zoom.sizes) do
+        if api.nvim_win_is_valid(hidden) then
+          ok = pcall(api.nvim_win_set_config, hidden, { win = anchor_win, split = "right", hide = false, focusable = true })
+          if ok then
+            win, zoom.win = hidden, hidden
+            unzoom()
+            api.nvim_set_current_win(win)
+            break
+          end
+        end
+      end
+      if not win then zoom = nil end
+    end
+    if not win then
+      ok, win = pcall(api.nvim_open_win, welcome.empty(), true, { win = anchor_win, split = "right" })
+      if not ok then return end
+    end
+    files.restore_width()
+    track(win)
+    welcome.update()
+  end
+  for source, owner in pairs(closed_windows) do
+    local target = owner == tab and win or recent[owner]
+    if main(target) and api.nvim_win_get_tabpage(target) == owner then
+      migrate(source, target)
+    elseif not api.nvim_tabpage_is_valid(owner) then
+      migrate(source, win)
+    end
+    if not members[source] then closed_windows[source] = nil end
+  end
+  if recovered and api.nvim_win_get_buf(win) == welcome.empty() then M.fill_view(win) end
+end
+
+function M.merge(only, win)
+  local current = api.nvim_get_current_win()
+  win = win or current
   if not main(win) or (zoom and not unzoom()) then return end
   local wins = main_windows()
-  if #wins < 2 then return end
+  if #wins < 2 then
+    if not only then vim.notify("Cannot close the last editor split. Use :qa to quit.") end
+    return
+  end
   local target = win
   if not only then
-    for _, direction in ipairs({ "h", "l", "j", "k" }) do
-      local candidate = vim.fn.win_getid(vim.fn.winnr(direction))
-      if candidate ~= win and main(candidate) then target = candidate; break end
-    end
+    target = api.nvim_win_call(win, function()
+      for _, direction in ipairs({ "h", "l", "j", "k" }) do
+        local candidate = vim.fn.win_getid(vim.fn.winnr(direction))
+        if candidate ~= win and main(candidate) then return candidate end
+      end
+      return win
+    end)
     if target == win then target = wins[1] == win and wins[2] or wins[1] end
   end
-  members[target] = members[target] or {}
   for _, source in ipairs(wins) do
     if (only and source ~= target) or (not only and source == win) then
       track(source)
-      for _, buf in ipairs(members[source] or {}) do
-        if not vim.tbl_contains(members[target], buf) then table.insert(members[target], buf) end
-      end
       local buf = api.nvim_win_get_buf(source)
       local hidden = vim.bo[buf].bufhidden
       vim.bo[buf].bufhidden = "hide"
       local ok, err = pcall(api.nvim_win_close, source, true)
       if api.nvim_buf_is_valid(buf) then vim.bo[buf].bufhidden = hidden end
       if not ok then vim.notify(tostring(err), vim.log.levels.WARN); break end
-      members[source] = nil
+      migrate(source, target)
     end
   end
+  if not only and current ~= win and api.nvim_win_is_valid(current) then target = current end
   if main(target) then api.nvim_set_current_win(target); track(target) end
   M.schedule_save()
 end
@@ -728,8 +847,6 @@ local function focused(verb)
     local id = identifier(api.nvim_get_current_buf())
     if id then return id end
     if main(api.nvim_get_current_win()) then M.close() end
-  elseif verb == "zoom" then
-    if vim.api.nvim_win_get_config(0).relative == "" then local_zoom() end
   end
   return "done"
 end
@@ -760,9 +877,12 @@ function M.open_project(path)
 end
 
 local function cycle(step)
-  local target = editor_window()
-  if not target then return end
-  local tabs = require("bufferline").get_elements().elements
+  local target = api.nvim_get_current_win()
+  if not main(target) then return end
+  local tabs = vim.tbl_filter(function(tab)
+    return is_tab(tab.id) and vim.tbl_contains(members[target] or {}, tab.id)
+      and (not identifier(tab.id) or api.nvim_win_get_buf(target) == tab.id or #vim.fn.win_findbuf(tab.id) == 0)
+  end, require("bufferline").get_elements().elements)
   if #tabs == 0 then return end
   local current, index = api.nvim_win_get_buf(target), step > 0 and 0 or 1
   for i, tab in ipairs(tabs) do
@@ -781,6 +901,8 @@ function M.action(id, token)
     history = function() show_history(false) end,
     split_right = function() split("right") end,
     split_below = function() split("below") end,
+    save_file = save_current,
+    save_all = save_all,
     next = function() cycle(1) end,
     previous = function() cycle(-1) end,
     zoom_local = local_zoom,
@@ -800,51 +922,69 @@ function M.action(id, token)
   end
 end
 
-local function close_files(buffers)
-  local modified = {}
+close_files = function(buffers, discard, on_closed)
+  local modified, names, excluded = {}, {}, {}
   for _, buf in ipairs(buffers) do
-    if api.nvim_buf_is_valid(buf) and file_buffer(buf) and vim.bo[buf].modified then
-      modified[buf] = api.nvim_buf_get_changedtick(buf)
-    end
-  end
-  local function apply(choice)
-    if choice ~= "Save All" and choice ~= "Discard Changes" then return end
-    for _, buf in ipairs(buffers) do
-      if api.nvim_buf_is_valid(buf) and file_buffer(buf) and vim.bo[buf].modified then
-        if modified[buf] ~= api.nvim_buf_get_changedtick(buf) then
-          return vim.notify("Files changed. Review them before closing.", vim.log.levels.WARN)
-        end
-        if choice == "Save All" then
-          local ok, err = pcall(api.nvim_buf_call, buf, function() vim.cmd.write() end)
-          if not ok or vim.bo[buf].modified then return vim.notify(err or "Could not save", vim.log.levels.ERROR) end
-        end
-      end
-    end
-    for _, buf in ipairs(buffers) do
-      if api.nvim_buf_is_valid(buf) and file_buffer(buf) then
-        if vim.bo[buf].modified and modified[buf] ~= api.nvim_buf_get_changedtick(buf) then return end
-      end
-    end
-    for _, buf in ipairs(buffers) do
-      if api.nvim_buf_is_valid(buf) and file_buffer(buf) then
-        if vim.bo[buf].modified and modified[buf] ~= api.nvim_buf_get_changedtick(buf) then
-          return vim.notify("Files changed. Review them before closing.", vim.log.levels.WARN)
-        end
-        remove(buf)
+    if M.file_buffer(buf) then
+      excluded[buf] = true
+      if vim.bo[buf].modified then
+        modified[buf] = api.nvim_buf_get_changedtick(buf)
+        names[#names + 1] = file_label(buf)
       end
     end
   end
-  if next(modified) then
-    dialog.choose("Unsaved files", { { "Save All", "s" }, { "Discard Changes", "d" }, { "Cancel", "c" } }, apply)
-  else
-    apply("Save All")
+  local function unchanged(buf)
+    return not vim.bo[buf].modified or modified[buf] == api.nvim_buf_get_changedtick(buf)
   end
+  local function changed()
+    vim.notify("Files changed. Review them before closing.", vim.log.levels.WARN)
+  end
+  local function finish()
+    for _, buf in ipairs(buffers) do
+      if M.file_buffer(buf) and not unchanged(buf) then return changed() end
+    end
+    for _, buf in ipairs(buffers) do
+      if M.file_buffer(buf) then
+        if not unchanged(buf) then return changed() end
+        replace_views(buf, excluded)
+        if M.file_buffer(buf) and (vim.bo[buf].buflisted or api.nvim_buf_is_loaded(buf)) then
+          if not unchanged(buf) then return changed() end
+          -- Keep the splits and let Neovim retire the tab from its buffer list.
+          local ok, err = pcall(vim.cmd.bdelete, { count = buf, bang = discard or modified[buf] ~= nil })
+          if not ok and api.nvim_buf_is_valid(buf) and vim.bo[buf].buflisted then
+            return vim.notify(err, vim.log.levels.ERROR)
+          end
+        end
+      end
+    end
+    vim.cmd.redrawtabline()
+    welcome.update()
+    M.schedule_save()
+    if on_closed then on_closed() end
+  end
+  local function save_next(index)
+    local buf = buffers[index]
+    if not buf then return finish() end
+    if not M.file_buffer(buf) or not vim.bo[buf].modified then return save_next(index + 1) end
+    if not unchanged(buf) then return changed() end
+    return save_file(buf, function(ok, err)
+      if not ok then return vim.notify(err, vim.log.levels.ERROR) end
+      modified[buf] = nil
+      return save_next(index + 1)
+    end)
+  end
+  if discard or not next(modified) then return finish() end
+  dialog.choose("Unsaved files\n" .. table.concat(names, "\n"),
+    { { "Save", "s" }, { "Discard", "d" }, { "Cancel", "c" } }, function(choice)
+      if choice == "Discard" then finish() end
+      if choice == "Save" then save_next(1) end
+    end)
 end
 
+M.close_files = close_files
+
 function M.hide_terminal(buf, except)
-  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
-    if win ~= except then api.nvim_win_set_buf(win, replacement(buf)) end
-  end
+  replace_views(buf, { [buf] = true }, except)
   sync_later()
 end
 
@@ -890,7 +1030,7 @@ function M.menu(buf)
         call({ "_terminal_cwd", id }, function(path) if path ~= "" then files.copy(path, false) end end)
       end)
       add("x", "Close Terminal", function() M.close(buf) end)
-    elseif file_buffer(buf) then
+    elseif M.file_buffer(buf) then
       local path = api.nvim_buf_get_name(buf)
       add("s", "Open in Split…", function()
         menu.open({
@@ -908,7 +1048,7 @@ function M.menu(buf)
         local targets, after = {}, false
         for _, element in ipairs(require("bufferline").get_elements().elements) do
           if element.id == buf then after = true
-          elseif (after or not right) and api.nvim_buf_is_valid(element.id) and file_buffer(element.id) then
+          elseif (after or not right) and api.nvim_buf_is_valid(element.id) and M.file_buffer(element.id) then
             targets[#targets + 1] = element.id
           end
         end
@@ -985,7 +1125,24 @@ function M.setup()
     M.schedule_save()
   end })
   api.nvim_create_autocmd("WinClosed", { callback = function(event)
-    members[tonumber(event.match)] = nil
+    local win = tonumber(event.match)
+    if not restoring and (main(win) or members[win]) then
+      closed_windows[win] = api.nvim_win_get_tabpage(win)
+    end
+  end })
+  api.nvim_create_autocmd("BufModifiedSet", { callback = function(event)
+    if restoring then return end
+    for _, win in ipairs(vim.fn.win_findbuf(event.buf)) do
+      if main(win) then assign(win, event.buf) end
+    end
+  end })
+  api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, { callback = function(event)
+    for _, list in pairs(members) do
+      local index = vim.fn.index(list, event.buf)
+      if index >= 0 then table.remove(list, index + 1) end
+    end
+    sync_later()
+    M.schedule_save()
   end })
   api.nvim_create_autocmd("TermClose", { callback = function(event)
     if not identifier(event.buf) then return end

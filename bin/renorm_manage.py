@@ -1432,7 +1432,7 @@ class Manager:
                 self.send_client(token, shortcut)
             elif shortcut == "close_object" and focused is not None and self.is_preview(focused):
                 self.zellij("--session", origin, "action", "close-pane", "--pane-id", pane)
-            else:
+            elif shortcut not in ("next", "previous") or focused is None or not self.is_preview(focused):
                 raise RuntimeError("This shortcut requires the Neovim workspace")
             return
         token = self.identify_client(origin, token)

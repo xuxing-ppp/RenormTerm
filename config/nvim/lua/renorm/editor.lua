@@ -4,6 +4,7 @@ function M.setup()
   local map = vim.keymap.set
   local terminals = require("renorm.terminals")
   terminals.setup()
+  if vim.env.RENORM_WORKSPACE then require("renorm.ex").setup() end
   local function create(name, callback, opts)
     vim.api.nvim_create_user_command("Ide" .. name, callback, opts or {})
   end

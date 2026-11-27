@@ -748,6 +748,15 @@ function M.root_window()
   if tree and not tree.closed and tree.layout:valid() then return tree.layout.root.win end
 end
 
+function M.close_sidebar()
+  if tree and not tree.closed then tree:close() end
+end
+
+function M.is_sidebar(win)
+  return tree and not tree.closed and
+    (win == M.root_window() or win == tree.list.win.win or win == tree.input.win.win)
+end
+
 function M.focus()
   if M.root_window() then tree:focus("list") end
 end
@@ -758,8 +767,7 @@ end
 
 function M.focused()
   if not tree or tree.closed then return false end
-  local win = api.nvim_get_current_win()
-  return win == tree.list.win.win or win == tree.input.win.win
+  return M.is_sidebar(api.nvim_get_current_win())
 end
 
 function M.refresh()

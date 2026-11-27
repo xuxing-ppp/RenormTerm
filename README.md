@@ -62,30 +62,34 @@ Use Space in Neovim Normal mode or Ctrl-r anywhere in the RenormTerm workspace, 
 | `t r` | New terminal to the right | Neovim workspace |
 | `t b` | New terminal below | Neovim workspace |
 | `t u` | Terminal history | Focused terminal |
-| `r s` | Split side by side | Neovim workspace |
-| `r v` | Split top to bottom | Neovim workspace |
-| `r h` | Focus left |  |
-| `r j` | Focus down |  |
-| `r k` | Focus up |  |
-| `r l` | Focus right |  |
-| `r n` | Next tab | Neovim workspace |
-| `r p` | Previous tab | Neovim workspace |
-| `r z` | Neovim zoom | Focused main split |
-| `r Z` | Zellij fullscreen | Zellij pane |
-| `r x` | Close focused file, terminal, or preview |  |
-| `r c` | Close split and move its tabs | Focused main split |
-| `r o` | Keep only this split and merge tabs | Focused main split |
+| `l s` | Split side by side | Neovim workspace |
+| `l v` | Split top to bottom | Neovim workspace |
+| `l h` / `l Left` | Focus left |  |
+| `l j` / `l Down` | Focus down |  |
+| `l k` / `l Up` | Focus up |  |
+| `l l` / `l Right` | Focus right |  |
+| `l z` | Neovim zoom | Focused main split |
+| `l Z` | Zellij fullscreen | Zellij pane |
+| `l c` | Close split and move its tabs | Focused main split |
+| `l o` | Keep only this split and merge tabs | Focused main split |
+| `b s` | Save current file | File buffer |
+| `b a` | Save all modified files | Neovim workspace |
+| `b x` | Close focused file, terminal, or preview |  |
+| `b n` | Next tab | Neovim workspace |
+| `b p` | Previous tab | Neovim workspace |
 | `w o` | Open Folder | RenormTerm project |
 | `w p` | Recent Projects | RenormTerm project |
 | `w q` | Close Project | RenormTerm project |
 | `w s` | Stop Project | RenormTerm project |
 <!-- shortcuts:end -->
 
-After `r`, the arrow keys also move focus. From a Neovim split, focus moves inside the editor first. In a preview, q closes the viewer and r redraws an image.
+Layout arrow keys move focus inside Neovim first, then across Zellij panes. `l c` moves a split's tabs to a surviving split, and `l o` merges them into the focused split. `l z` zooms the editor split and `l Z` toggles Zellij fullscreen.
 
-`r c` moves a split's tabs to a surviving split, and `r o` merges them into the focused split. `r z` temporarily zooms the editor split and `r Z` toggles outer fullscreen. The sidebar remains independently available during zoom.
+Files finds files on disk. Tabs manages open file and terminal tabs. `b n` and `b p` cycle the tabs in the focused editor split. Focus a preview pane with Layout direction keys and close it with `b x` or the viewer's q. In an image preview, r redraws the image.
 
-Right-click a file or terminal tab for its actions. Bulk file-tab closing leaves terminal tabs available. A terminal hidden to the background can be selected again from the tab bar.
+`b s` saves the current file and asks for a path for an unnamed buffer. `b a` saves modified files across the workspace, including hidden buffers, and reports those that still need attention. Right-click a file or terminal tab for its actions. File tabs with unsaved changes offer Save, Discard, and Cancel. A terminal hidden to the background can be selected again from the tab bar.
+
+In a RenormTerm editor split, `:q`, `:quit`, and `:close` close a split and move its tabs. The last editor split stays open even with `!` or with the file tree hidden. `:wq` writes first and closes the split only if the write succeeds and another editor split remains. `:only` merges the other editor splits and keeps the file tree as it was. `:bd` closes a file tab while keeping its split. Use `:bd!` to explicitly discard that file's changes. In the tree, `:q` and `:close` hide the sidebar. Use `:qa` to exit Neovim. Persistent terminal tasks continue running after that exit. These rules apply to individual commands entered at the Neovim prompt. Scripts and compound Ex commands use native execution.
 
 ### File tree
 

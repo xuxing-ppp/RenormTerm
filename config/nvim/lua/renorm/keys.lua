@@ -52,11 +52,14 @@ local function description(entry)
 end
 
 local function help()
-  local lines = { "Space in Normal mode  ·  Ctrl-r in Zellij", "" }
+  local lines = { "Space in Normal mode  ·  Ctrl-r or optional F8 in Zellij", "" }
   for _, entry in ipairs(registry.actions) do
-    lines[#lines + 1] = ("%-9s %s"):format(entry[1], description(entry))
+    local keys = vim.list_extend({ entry[1] }, type(entry[5]) == "table" and entry[5] or {})
+    lines[#lines + 1] = ("%-16s %s"):format(table.concat(keys, " / "), description(entry))
   end
-  vim.list_extend(lines, { "", "Ctrl-r twice sends a single Ctrl-r.", "", "File tree" })
+  vim.list_extend(lines, { "", "Press Ctrl-r or F8 twice to pass it through.", "",
+    "In an editor split, :q and :close move its tabs. The last editor split stays open.",
+    ":wq saves first. :only merges editor splits. :bd closes a file tab. :qa exits Neovim.", "", "File tree" })
   vim.list_extend(lines, files.shortcut_lines())
   vim.list_extend(lines, { "F in tree    Temporarily widen the sidebar", "",
     "Lazygit G opens the GitHub menu. Choose Publish to publish the current repository.",
@@ -96,6 +99,15 @@ function M.setup()
         featured[#featured + 1] = { label = function() return "Space / Ctrl-r  " .. entry[1] end,
           desc = entry[3], run = run }
       end
+    end
+  end
+  if vim.env.RENORM_WORKSPACE then
+    for _, key in ipairs({ "l", "b" }) do
+      featured[#featured + 1] = {
+        label = function() return "Space / Ctrl-r  " .. key end,
+        desc = registry.groups[key],
+        run = function() which.show({ keys = "<Space>" .. key }) end,
+      }
     end
   end
   api.nvim_create_user_command("IdeHelp", help, {})

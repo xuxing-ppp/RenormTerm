@@ -3,7 +3,7 @@
 import json
 
 MODES = {
-    "": "Pane", "t": "Tab", "r": "Resize", "w": "Session",
+    "": "Pane", "t": "Tab", "l": "Resize", "b": "RenameTab", "w": "Session",
     "c": "Move", "f": "Tmux", "g": "Search", "p": "Scroll", "s": "Prompt", "x": "Locked",
 }
 DIRECTIONS = {"left": "Left", "down": "Down", "up": "Up", "right": "Right"}
@@ -17,7 +17,7 @@ def registry(root):
 
 def hints(data, graphics=False):
     root = [f"{key}  {label}" for key, label in data["groups"].items()
-            if not graphics or key in ("r", "w")]
+            if not graphics or key in ("l", "w")]
     result = {MODES[""]: root}
     for seq, action, label, *metadata in data["actions"]:
         if graphics and action not in {*DIRECTIONS, "zoom_outer", "close"}:
@@ -30,6 +30,15 @@ def hints(data, graphics=False):
             f"{displayed_keys}  {label}" + (f" · {condition}" if condition and not graphics else "")
         )
     return {mode: "\n".join(lines) for mode, lines in result.items()}
+
+
+def readme_table(data):
+    rows = ["| Keys after prefix | Action | Context |", "| --- | --- | --- |"]
+    for sequence, _, label, *extra in data["actions"]:
+        aliases = extra[1] if len(extra) > 1 else []
+        keys = " / ".join(f"`{key}`" for key in (sequence, *aliases))
+        rows.append(f"| {keys} | {label} | {(extra[0] or '') if extra else ''} |")
+    return "\n".join(rows)
 
 
 def bindings(data, entry, session="", token=None, f8=False, quit_graphics=False):
