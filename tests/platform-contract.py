@@ -108,21 +108,49 @@ class PlatformTests(unittest.TestCase):
 
     @unittest.skipUnless(host.DARWIN, "Darwin deployment guard")
     def test_unknown_tasks_are_retained(self):
-        with TemporaryDirectory() as folder:
+        with TemporaryDirectory(dir="/private/tmp", prefix="rt-contract.") as folder:
             base = Path(folder)
-            env = dict(os.environ, XDG_STATE_HOME=folder, RENORM_PYTHON=sys.executable)
-            managed = base / "renormterm/managed"
+            tools = base / "bin"
+            tools.mkdir()
+            env = {"HOME": str(base / "home"), "PATH": str(tools), "RENORM_PYTHON": sys.executable,
+                   "XDG_RUNTIME_DIR": str(base / "run"),
+                   **{f"XDG_{key}_HOME": str(base / key.lower()) for key in ("CONFIG", "DATA", "STATE", "CACHE")}}
+            managed = base / "state/renormterm/managed"
             managed.mkdir(mode=0o700, parents=True)
             workspace = "renormterm-" + hashlib.sha256(os.fsencode(base)).hexdigest()[:12]
             index = json.dumps({"version": 2, "workspaces": {workspace: {"path": str(base)}},
                                 "terminals": {"f" * 32: {"workspace": workspace, "name": "Unknown", "created": 0}}})
             (managed / "index.json").write_text(index)
             (managed.parent / "deployment.json").write_text(json.dumps({"root": str(ROOT)}))
-            for args in (("stop", str(base)), ("_terminal_close", "unknown"), ("uninstall",)):
-                result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", *args],
-                                        env=env, text=True, capture_output=True)
+
+            def renorm(*args):
+                return subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", *args],
+                                      env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL)
+
+            missing = renorm("stop", str(base))
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn("Zellij is unavailable", missing.stderr)
+            self.assertEqual((managed / "index.json").read_text(), index)
+
+            zellij = tools / "zellij"
+            zellij.write_text(
+                "#!/bin/sh\n"
+                "case \" $* \" in\n"
+                "  *' list-sessions --no-formatting '*) printf 'no active zellij sessions found\\n' ;;\n"
+                "  *' action list-panes --all --json '*) printf '[]\\n' ;;\n"
+                "  *) exit 99 ;;\n"
+                "esac\n"
+            )
+            zellij.chmod(0o700)
+            env["ZELLIJ_SESSION_NAME"] = workspace
+            for args, message in (
+                (("stop", str(base)), "interactive confirmation"),
+                (("_terminal_close", "f" * 32), "Could not verify that the managed pane closed; terminal retained"),
+                (("uninstall",), "task state is unverified"),
+            ):
+                result = renorm(*args)
                 self.assertEqual(result.returncode, 1)
-                self.assertRegex(result.stderr, "unavailable|Could not verify|interactive confirmation")
+                self.assertIn(message, result.stderr)
                 self.assertEqual((managed / "index.json").read_text(), index)
 
     @unittest.skipUnless(host.DARWIN, "Darwin capability status")

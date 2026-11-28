@@ -48,6 +48,14 @@ def repair_lua_launcher(runtime):
 
 
 class DarwinManager(Manager):
+    def zellij(self, *args, **options):
+        try:
+            return super().zellij(*args, **options)
+        except FileNotFoundError as error:
+            if error.filename != "zellij":
+                raise
+            raise FileNotFoundError("Zellij is unavailable. Install or repair the RenormTerm runtime.") from error
+
     def native(self, *args):
         result = sp.run([self.app.RUNTIME_DATA / "native/renorm-macos", *args], text=True,
                         errors="replace", capture_output=True, timeout=1)
