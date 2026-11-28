@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import shlex
 import shutil
@@ -15,6 +14,10 @@ import tarfile
 import tempfile
 import time
 import urllib.request
+import zipfile
+
+import renorm_platform as host
+from renorm_test import Frontend
 
 
 def probe(argv, env=None, timeout=8, cwd=None):
@@ -88,7 +91,7 @@ class Dependencies:
         directory = app.ROOT / "deps"
         self.requirements = json.loads((directory / "compatibility.json").read_text())
         self.releases = {item["name"]: item for item in
-                         json.loads((directory / "tools.json").read_text()).get(platform.machine(), [])}
+                         json.loads((directory / "tools.json").read_text()).get(host.release_target(), [])}
         self.packages = {}
         self.libraries = {}
         for line in (directory / "apt.txt").read_text().splitlines():
@@ -99,6 +102,12 @@ class Dependencies:
                 self.libraries[package] = names[0].split("=", 1)[1]
             else:
                 self.packages.update(dict.fromkeys(names, package))
+        self.brew = {}
+        if host.DARWIN:
+            self.packages = {name: None for name in self.packages
+                             if name not in ("gio", "systemctl", "systemd-run")}
+            self.libraries = {"utf8proc": host.utf8proc()}
+            self.brew = {"tmux": "tmux", "timg": "timg", "utf8proc": "utf8proc"}
         self.names = sorted(self.packages.keys() | self.requirements.keys())
         self.receipt = app.STATE / "dependencies.json"
         self.records = app.Manager.read_json(self.receipt) or {"apt": {}, "files": {}, "transactions": []}
@@ -137,6 +146,8 @@ class Dependencies:
             except OSError:
                 pass
             return "existing shared (release changed)"
+        if host.DARWIN and resolved.is_relative_to("/opt/homebrew/Cellar"):
+            return "Homebrew"
         package = self.packages.get(name)
         if path.parent.resolve() == Path("/usr/bin") and any(
                 candidate.split(":")[0] == package for candidate in self.records["apt"]):
@@ -199,6 +210,9 @@ class Dependencies:
         for name in self.names:
             attempted = set()
             for path in self.candidates(name, choices.get(name)):
+                if (host.DARWIN and name == "zellij"
+                        and not path.resolve().is_relative_to(self.app.RUNTIME_DATA.resolve())):
+                    continue
                 if not os.access(path, os.X_OK) or not path.is_file() or path in attempted:
                     continue
                 attempted.add(path)
@@ -237,7 +251,8 @@ class Dependencies:
     def verify(self, name, path, env=None):
         """Exercise features which cannot be verified by CLI help alone."""
         env = dict(self.env if env is None else env)
-        with tempfile.TemporaryDirectory(prefix="renorm-probe-") as folder:
+        with tempfile.TemporaryDirectory(prefix="renorm-probe-",
+                                         dir="/private/tmp" if host.DARWIN else None) as folder:
             temp = Path(folder)
             for key in ("CONFIG", "DATA", "STATE", "CACHE"):
                 env[f"XDG_{key}_HOME"] = str(temp / key.lower())
@@ -286,6 +301,8 @@ class Dependencies:
         for key in tuple(env):
             if key.startswith("ZELLIJ"):
                 env.pop(key)
+        if host.DARWIN:
+            env.update(HOME=str(temp), TMPDIR=str(temp))
         env["ZELLIJ_SOCKET_DIR"] = str(temp / "run")
         (temp / "run").mkdir(mode=0o700)
         plugin = self.app.ROOT / "config/zellij/popup/renorm-popup.wasm"
@@ -293,6 +310,7 @@ class Dependencies:
         layout = temp / "test.kdl"
         layout.write_text(f'layout {{\n  pane size=1 {{\n    plugin location={url} {{ project_bar "1"; }}\n  }}\n  pane command="/bin/sleep" {{ args "60"; }}\n}}\n')
         config = self.app.ROOT / "config/zellij/config.kdl"
+        client = None
         try:
             with (temp / "startup.log").open("w+") as output:
                 result = sp.run([path, "--config", config, "--layout", layout, "attach",
@@ -301,26 +319,52 @@ class Dependencies:
                 if result.returncode:
                     output.seek(0)
                     raise RuntimeError("Zellij startup failed: " + output.read().strip())
+            if host.DARWIN:
+                # The Darwin build starts a default tab with --create-background.
+                # Attach a PTY before applying the test layout to exercise the WASM.
+                client = Frontend([str(path), "--config", str(config), "attach", "probe"],
+                                  dict(env, TERM="xterm-256color"), temp)
+                for _ in range(30):
+                    client.drain()
+                    clients = checked("--session", "probe", "action", "list-clients").strip().splitlines()
+                    if len(clients) > 1:
+                        break
+                    if client.exited():
+                        raise RuntimeError(f"Zellij probe client exited: {client.output[-400:]!r}")
+                    time.sleep(0.1)
+                else:
+                    raise RuntimeError("Zellij probe client did not attach")
+                checked("--session", "probe", "action", "new-tab", "--layout", layout)
             for _ in range(30):
+                if client:
+                    client.drain()
                 listing = checked("--session", "probe", "action", "list-panes", "--all", "--json")
                 try:
                     panes = json.loads(listing)
                 except ValueError:
                     panes = []
-                if isinstance(panes, list) and any(pane.get("is_plugin") for pane in panes):
-                    return
+                if isinstance(panes, list):
+                    if host.DARWIN:
+                        if any(pane.get("is_plugin")
+                               and (pane.get("plugin_url") or "").endswith("/renorm-popup.wasm") for pane in panes):
+                            return
+                    elif any(pane.get("is_plugin") for pane in panes):
+                        return
                 time.sleep(0.1)
             raise RuntimeError("Zellij did not load the bundled WASM")
         finally:
+            if client:
+                client.cleanup()
             probe([path, "kill-session", "probe"], env)
             probe([path, "delete-session", "probe"], env)
 
-    def unpack(self, name, target):
+    def unpack(self, name, target, archive_path=None):
         item = self.releases[name]
         target.mkdir()
-        with tempfile.TemporaryFile() as archive:
-            with urllib.request.urlopen(item["url"], timeout=60) as response:
-                shutil.copyfileobj(response, archive)
+        with (archive_path.open("rb") if archive_path is not None else tempfile.TemporaryFile()) as archive:
+            if archive_path is None:
+                with urllib.request.urlopen(item["url"], timeout=60) as response:
+                    shutil.copyfileobj(response, archive)
             archive.seek(0)
             if hashlib.file_digest(archive, "sha256").hexdigest() != item["sha256"]:
                 raise RuntimeError(f"Checksum mismatch: {name}")
@@ -329,19 +373,21 @@ class Dependencies:
                 with gzip.GzipFile(fileobj=archive) as source, (target / name).open("wb") as out:
                     shutil.copyfileobj(source, out)
             else:
-                with tarfile.open(fileobj=archive) as source:
+                with (zipfile.ZipFile(archive) if item.get("zip")
+                      else tarfile.open(fileobj=archive)) as source:
                     if tree := item.get("tree"):
                         members = [m for m in source if Path(m.name).parts[:1] == (tree,)]
                         source.extractall(target, members=members, filter="data")
                     else:
                         for member in item["members"]:
-                            with source.extractfile(member) as file, (target / Path(member).name).open("wb") as out:
+                            entry = source.open(member) if item.get("zip") else source.extractfile(member)
+                            with entry as file, (target / Path(member).name).open("wb") as out:
                                 shutil.copyfileobj(file, out)
         path = target / self.release_entry(name)
         path.chmod(0o755)
         _, error = self.check(name, path)
         if error:
-            raise RuntimeError(f"Downloaded {name}: {error}")
+            raise RuntimeError(f"Release {name}: {error}")
         self.verify(name, path)
         return path
 
@@ -372,6 +418,8 @@ class Dependencies:
         return link
 
     def apt_owned(self):
+        if host.DARWIN:
+            return set()
         if self.owned_packages is None:
             state = package_state() if self.records["apt"] else {}
             self.owned_packages = {name for name, recorded in self.records["apt"].items()
@@ -450,7 +498,7 @@ def write_selection(stage, choices, policy):
 def shared_cleanup(deps, names, dry, confirmed, pick, verify=lambda: None):
     files = deps.records["files"]
     packages = deps.apt_owned()
-    all_names = set(files) | deps.records["apt"].keys()
+    all_names = set(files) | deps.records["apt"].keys() | deps.records.get("brew", {}).keys()
     eligible = set(packages)
     for name, bundle in files.items():
         try:

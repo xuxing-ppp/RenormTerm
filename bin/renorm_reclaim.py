@@ -112,6 +112,7 @@ def fingerprint(manager):
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         raise RuntimeError("pidfd signaling is unavailable")
     digest = hashlib.sha256(Path(__file__).read_bytes())
+    digest.update(Path(__file__).with_name("renorm_linux.py").read_bytes())
     for filename in ("config/shell/terminal.bash", "config/shell/rc.bash"):
         digest.update((manager.app.ROOT / filename).read_bytes())
     for line in (manager.app.ROOT / "config/tmux.conf").read_text().splitlines():

@@ -1,0 +1,46 @@
+name: Platform unit tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            arch: X64
+            machine: x86_64
+          - runner: macos-26
+            arch: ARM64
+            machine: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify runner
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          python -c 'import sys; assert sys.version_info[:2] == (3, 12)'
+      - name: Install test display library on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libutf8proc3
+      - name: Install test display library on macOS
+        if: runner.os == 'macOS'
+        run: brew list --versions utf8proc || HOMEBREW_NO_AUTO_UPDATE=1 brew install utf8proc
+      - name: Run dependency, workspace, and platform tests
+        run: |
+          python -B tests/dependencies.py
+          python -B tests/project-unit.py
+          python -B tests/platform-contract.py

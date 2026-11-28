@@ -211,3 +211,50 @@ The bundled `config/zellij/popup/renorm-popup.wasm` is built against the Zellij 
 cargo build --locked --release --target wasm32-wasip1 --manifest-path config/zellij/popup/Cargo.toml
 cp config/zellij/popup/target/wasm32-wasip1/release/renorm-popup.wasm config/zellij/popup/renorm-popup.wasm
 ```
+
+### Cross-platform foundation checks
+
+The Apple Silicon foundation can inspect and plan dependencies with `renorm doctor`
+and `renorm install --dry-run`. Managed workspaces and automatic reclamation
+remain unavailable on macOS. The smoke test uses separate private sockets and
+does not require a Neovim deployment.
+
+```bash
+python3 -B tests/dependencies.py
+python3 -B tests/project-unit.py
+python3 -B tests/platform-contract.py
+python3 -B tests/session-smoke.py --zellij /absolute/path/to/private/zellij
+```
+
+Pass `--ssh localhost` for a host with an existing trusted host key. To enter a
+password for each separate SSH connection, add `--ssh-interactive` and run from
+a local terminal. Use `--tmux-only` to check tmux when Zellij is unavailable.
+
+Run the Ubuntu host regression from the candidate commit in a separate Git
+worktree. Give the tests a copy of the installed editor runtime, since the
+existing test harness links its runtime path to the provided directory. The copy
+rebases internal symlinks and rejects links that escape the runtime. Keep the
+current systemd user session and omit `--record` to preserve the deployed
+verification receipt.
+
+```bash
+(
+    set -e
+    runtime="${XDG_DATA_HOME:-$HOME/.local/share}/renormterm/runtime"
+    test -d "$runtime"
+    systemctl --user show-environment >/dev/null
+    test -r /sys/fs/cgroup/cgroup.controllers
+    tmp=$(mktemp -d)
+    trap 'rm -rf -- "$tmp"' EXIT
+    mkdir -p "$tmp/data/renormterm" "$tmp/home"
+    python3 -B tests/runtime_copy.py "$runtime" "$tmp/data/renormterm/runtime"
+    export HOME="$tmp/home" XDG_DATA_HOME="$tmp/data"
+    export XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
+    export RENORM_DATA="$XDG_DATA_HOME/renormterm/runtime"
+    python3 -B tests/dependencies.py
+    python3 -B tests/project-unit.py
+    python3 -B tests/platform-contract.py
+    bash tests/workspace-ui.sh
+    python3 -B tests/project-host.py
+)
+```

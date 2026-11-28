@@ -20,9 +20,12 @@ import tty
 # The installed entry point runs from the checkout.
 sys.dont_write_bytecode = True
 
+import renorm_brew
 import renorm_deps
 import renorm_keys
 import renorm_test
+import renorm_platform as host
+from renorm_python import select_python
 from renorm_manage import Manager
 from renorm_reclaim import status as reclaim_status
 
@@ -53,7 +56,7 @@ CONFIG = xdg("XDG_CONFIG_HOME", HOME / ".config") / APP
 DATA = xdg("XDG_DATA_HOME", HOME / ".local/share") / APP
 STATE = xdg("XDG_STATE_HOME", HOME / ".local/state") / APP
 CACHE = xdg("XDG_CACHE_HOME", HOME / ".cache") / APP
-RUNTIME = xdg("XDG_RUNTIME_DIR", Path("/run/user") / str(os.getuid()))
+RUNTIME = xdg("XDG_RUNTIME_DIR", host.runtime_base())
 MANIFEST = STATE / "deployment.json"
 RUNTIME_DATA = DATA / "runtime"
 NVIM_LOG_LIMIT = 5 * 1024 * 1024
@@ -196,12 +199,7 @@ def nvim_env(runtime=RUNTIME_DATA):
 
 def zellij_env(make_runtime=True):
     env = editor_env()
-    runtime = RUNTIME if RUNTIME.is_dir() else xdg("XDG_CACHE_HOME", HOME / ".cache")
-    sockets = runtime / APP
-    if make_runtime:
-        sockets.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if sockets.is_symlink() or (sockets.exists() and (sockets.stat().st_uid != os.getuid() or sockets.stat().st_mode & 0o077)):
-        raise RuntimeError(f"Unsafe runtime directory: {sockets}")
+    sockets = host.socket_root(RUNTIME, xdg("XDG_CACHE_HOME", HOME / ".cache"), make_runtime, namespace=STATE)
     env["ZELLIJ_SOCKET_DIR"] = str(sockets)
     env["XDG_CACHE_HOME"] = str(CACHE / "zellij-runtime")
     env["XDG_DATA_HOME"] = str(DATA / "multiplexer")
@@ -276,6 +274,7 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
 
 
 def launch(directory):
+    host.require_managed()
     if not os.isatty(0):
         raise RuntimeError("A terminal is required. Use ssh -t from a remote client.")
     return manager().open(directory)
@@ -444,22 +443,31 @@ def dependency_plan(options):
             mode = "private" if choice == "p" else "manual"
             overrides[name] = mode
         method = "manual"
+        if name in deps.brew:
+            package = deps.brew[name]
         if not (options.update or options.local or mode == "manual"):
-            if mode == "private" and release:
+            if host.DARWIN and release and name == "zellij":
+                method = "private"
+            elif name in deps.brew and name not in conflicts:
+                method = "brew"
+            elif mode == "private" and release:
                 method = "private"
             elif name not in conflicts:
                 if package and not installed_package(package) and deps.apt_available(name, package):
                     method = "apt"
                 elif release and not os.path.lexists(ENTRY.parent / name):
                     method = "shared"
-        if method == "apt":
+        if method == "brew":
+            print(f"Plan {name}: shared Homebrew formula {package}")
+        elif method == "apt":
             print(f"Plan {name}: shared APT package {package}")
         elif method in ("private", "shared"):
             destination = (RUNTIME_DATA / "tools" if method == "private" else HOME / ".local/opt/renormterm") / name
             print(f"Plan {name}: {method} release {release['url']} -> {destination}")
         else:
             print(f"Plan {name}: install a compatible version and rerun"
-                  + (f"; Ubuntu package: sudo apt-get install {package}" if package else "")
+                  + (f"; Homebrew: brew install {package}" if name in deps.brew else
+                     f"; Ubuntu package: sudo apt-get install {package}" if package else "")
                   + (f"; verified release: {release['url']}" if release else ""))
         actions[name] = (method, package)
     apt = sorted({package for method, package in actions.values() if method == "apt"})
@@ -477,6 +485,15 @@ def dependency_plan(options):
     if apt:
         deps.install_apt(apt, operations)
     for name, (method, _) in actions.items():
+        if method == "brew":
+            if package not in renorm_brew.state():
+                renorm_brew.install(deps, package)
+            if name in deps.names:
+                selected[name] = next((path for path in deps.candidates(name, None)
+                                       if path.is_file() and not deps.check(name, path)[1]), None)
+                if selected[name] is None:
+                    raise RuntimeError(f"No compatible {name} after Homebrew installation")
+                deps.verify(name, selected[name])
         if method == "shared":
             selected[name] = deps.publish(name)
         elif method == "apt" and name in deps.names:
@@ -538,11 +555,13 @@ def setup_runtime(deps, selected, actions, policy, local):
             Manager.write_file(stamp, digest)
         return
     DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".candidate-", dir=DATA) as temp:
-        stage = Path(temp) / "runtime"
+    temp = Path(tempfile.mkdtemp(prefix=".candidate-", dir=DATA))
+    previous = temp / "previous"
+    try:
+        stage = temp / "runtime"
         stage.mkdir()
         if RUNTIME_DATA.is_dir():
-            run("cp", "-a", "--reflink=auto", str(RUNTIME_DATA) + "/.", stage)
+            host.copy_runtime(RUNTIME_DATA, stage)
         for name in private:
             path = stage / "tools" / name
             path.parent.mkdir(exist_ok=True)
@@ -559,7 +578,6 @@ def setup_runtime(deps, selected, actions, policy, local):
         editor_check(stage, sync=sync)
         relocate_links(stage)
         (stage / ".locks").write_text(digest)
-        previous = Path(temp) / "previous"
         if RUNTIME_DATA.exists():
             RUNTIME_DATA.rename(previous)
         try:
@@ -568,6 +586,11 @@ def setup_runtime(deps, selected, actions, policy, local):
             if previous.exists():
                 previous.rename(RUNTIME_DATA)
             raise
+    finally:
+        if not previous.is_dir() or RUNTIME_DATA.exists():
+            shutil.rmtree(temp)
+        else:
+            print(f"Previous RenormTerm runtime retained for recovery: {previous}", file=sys.stderr)
 
 
 def bash_hook(enable):
@@ -614,17 +637,20 @@ def install(options):
                 os.replace(replacement, path)
         else:
             path.symlink_to(target)
-    if not options.pilot:
+    if host.LINUX and not options.pilot:
         bash_hook(True)
     info = {"root": str(ROOT), "revision": commit.stdout.strip(), "links": {
         str(path): str(target) for path, target in paths().items()
     }}
+    if host.DARWIN:
+        info["python"] = sys.executable
     with tempfile.NamedTemporaryFile(mode="w", dir=STATE, delete=False) as record:
         json.dump(info, record, indent=2)
     os.replace(record.name, MANIFEST)
-    control = manager()
-    if control.store.exists():
-        control.migrate()
+    if host.MANAGED:
+        control = manager()
+        if control.store.exists():
+            control.migrate()
 
 
 def doctor(full=False):
@@ -644,18 +670,14 @@ def doctor(full=False):
     print("Dependency installation policy:", saved.get("policy", "unrecorded"))
     for transaction in deps.records["transactions"]:
         if transaction["result"] == "pending":
-            print("APT transaction interrupted; ownership is unverified for: " + ", ".join(transaction["packages"]))
+            print("Package transaction interrupted; ownership is unverified for: " + ", ".join(transaction["packages"]))
     for path, target in paths().items():
         print(f"{path}: {'ok' if path.is_symlink() and path.readlink() == target and path.exists() else 'not linked'}")
-    user_manager = sp.run(["systemctl", "--user", "show-environment"], capture_output=True, env=env) if shutil.which("systemctl", path=env["PATH"]) else None
-    print("User systemd and cgroup v2:", "ok" if user_manager and user_manager.returncode == 0 and Path("/sys/fs/cgroup/cgroup.controllers").exists() else "unavailable")
-    if not user_manager or user_manager.returncode or not Path("/sys/fs/cgroup/cgroup.controllers").exists():
-        missing.add("user systemd/cgroup v2")
-    enabled, reason = reclaim_status(manager())
-    print("Automatic terminal reclamation:", "enabled" if enabled else "disabled", f"({reason})")
-    if shutil.which("loginctl"):
-        linger = sp.run(["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"], text=True, capture_output=True)
-        print("User manager after logout:", "linger enabled" if linger.stdout.strip() == "yes" else "verify survival after the last SSH connection closes")
+    if deps.records.get("brew"):
+        print("Recorded Homebrew additions:", ", ".join(sorted(deps.records["brew"])))
+    missing.update(host.diagnose_processes(env, manager, reclaim_status))
+    if host.DARWIN:
+        print("Python:", sys.executable)
     print(f"TERM: {os.environ.get('TERM', 'unset')}")
     stamp = RUNTIME_DATA / ".locks"
     print("Runtime lock:", "matches checkout" if stamp.is_file() and stamp.read_text() == lock_hash()
@@ -678,7 +700,7 @@ def doctor(full=False):
 def clean(dry_run):
     if manifest().get("root") != str(ROOT):
         raise RuntimeError("No deployment for this checkout is registered")
-    if manager().store.exists():
+    if manager().store.exists() and host.MANAGED:
         manager().reap(dry=dry_run)
     plugins = json.loads((ROOT / "config/nvim/lazy-lock.json").read_text())
     packages = {line.split("@", 1)[0] for line in (ROOT / "deps/mason.txt").read_text().splitlines()}
@@ -689,7 +711,7 @@ def clean(dry_run):
                         if path.name.startswith(APP + "-") and not path.is_symlink())
     stale = [path for preview in previews if preview.is_dir() and not preview.is_symlink()
              for path in preview.iterdir()
-             if path.name.isdecimal() and not (Path("/proc") / path.name).exists()]
+             if path.name.isdecimal() and host.preview_ended(path.name)]
     unused_plugins = [
         path for path in (RUNTIME_DATA / "lazy").glob("*")
         if path.name not in plugins and (path / ".git").exists()
@@ -721,15 +743,19 @@ def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_
         print("No RenormTerm deployment is registered.")
         if deps.receipt.exists():
             renorm_deps.shared_cleanup(deps, remove_shared, dry_run, confirm_remove_shared, manager().pick)
-            if not dry_run:
+            if not dry_run and not deps.records.get("brew"):
                 deps.receipt.unlink()
         return
+    if host.DARWIN and os.path.lexists(STATE / "managed"):
+        host.require_managed()
     if current["root"] != str(ROOT):
         raise RuntimeError("Deployment points to a different checkout")
     env = zellij_env(False)
     control = manager()
 
     def verify():
+        if not host.MANAGED and os.path.lexists(control.store):
+            host.require_managed()
         try:
             sessions = control.zellij_sessions(make_runtime=False)
         except (OSError, sp.SubprocessError):
@@ -739,7 +765,7 @@ def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_
                 raise RuntimeError("Could not verify active RenormTerm sessions")
             print("Could not verify active RenormTerm sessions; uninstall would be blocked.")
         active = [name for name, live in (sessions or {}).items() if live]
-        if control.store.exists():
+        if host.MANAGED and control.store.exists():
             terminals = [row for row in control.terminals() if row["task"] != "Saved"]
             if (terminals or control.scope("backend") != set()
                     or any((control.store / file).exists()
@@ -753,7 +779,7 @@ def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_
             print("Active sessions: " + ", ".join(active))
 
     verify()
-    if control.store.exists():
+    if host.MANAGED and control.store.exists():
         with control.locked() as state:
             projects = len(state["workspaces"])
             terminal_count = len(state["terminals"])
@@ -775,7 +801,7 @@ def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_
     else:
         verify()
         renorm_deps.shared_cleanup(deps, remove_shared, False, confirm_remove_shared, control.pick, verify)
-    if not dry_run and control.store.exists():
+    if not dry_run and host.MANAGED and control.store.exists():
         for suffix in (".timer", ".service"):
             unit = control.reaper + suffix
             if control.systemctl("is-active", unit).returncode == 0:
@@ -789,15 +815,17 @@ def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_
                 path.unlink()
     sockets = Path(env["ZELLIJ_SOCKET_DIR"])
     for path in (sockets, DATA, CACHE, STATE / "nvim", STATE / "zellij", STATE / "lazygit",
-                 STATE / "termpdf", STATE / "multiplexer", control.store):
+                 STATE / "termpdf", STATE / "multiplexer", *((control.store,) if host.MANAGED else ())):
         if path.is_dir() and not path.is_symlink() and path.stat().st_uid == os.getuid():
             print(f"Remove {path}")
             if not dry_run:
                 shutil.rmtree(path)
     if not dry_run:
-        bash_hook(False)
+        if host.LINUX:
+            bash_hook(False)
         MANIFEST.unlink()
-        deps.receipt.unlink(missing_ok=True)
+        if not deps.records.get("brew"):
+            deps.receipt.unlink(missing_ok=True)
         for path in (CONFIG, STATE):
             try:
                 path.rmdir()
@@ -877,6 +905,8 @@ Use :IdeTerminalPin in a terminal tab to keep that shell.""")
         finally:
             os.close(lock)
         return 0
+    if action in ("graphics-check", "test-reap") or action.startswith(("_graphics", "_zellij", "_edit")):
+        host.require_managed()
     if action == "_zellij":
         command, env = zellij(*args)
         execute(*command, env=env)
@@ -889,7 +919,9 @@ Use :IdeTerminalPin in a terminal tab to keep that shell.""")
     management = action in ("ls", "la", "close", "stop", "forget")
     internal = action.startswith("_terminal_") or action in (
         "_schedule_reap", "_reap_terminals", "_thaw_terminal", "_thaw_explicit", "_commit", "_manage")
-    if management or internal or action == "doctor":
+    if management or internal:
+        host.require_managed()
+    if management or internal or (action == "doctor" and host.LINUX):
         if systemd_runtime := os.environ.get("RENORM_SYSTEMD_RUNTIME_DIR"):
             os.environ["XDG_RUNTIME_DIR"] = systemd_runtime
         if management:
@@ -928,7 +960,7 @@ Use :IdeTerminalPin in a terminal tab to keep that shell.""")
         workspace = os.environ.get("ZELLIJ_SESSION_NAME")
         if action == "_browse" and not workspace:
             workspace = os.environ.get("RENORM_WORKSPACE")
-        control = manager() if workspace else None
+        control = manager() if workspace and host.MANAGED else None
         record = None
         if control:
             with control.locked() as index:
@@ -954,6 +986,16 @@ Use :IdeTerminalPin in a terminal tab to keep that shell.""")
 
 if __name__ == "__main__":
     try:
+        if host.DARWIN:
+            if STATE.is_symlink() or MANIFEST.is_symlink():
+                raise RuntimeError("Unsafe Python deployment record")
+            if MANIFEST.exists():
+                info = MANIFEST.stat()
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                    raise RuntimeError("Unsafe Python deployment record")
+            python = select_python(manifest().get("python"))
+            if not os.path.samefile(python, sys.executable):
+                os.execv(python, [python, "-B", __file__, *sys.argv[1:]])
         raise SystemExit(main())
     except (OSError, RuntimeError, sp.SubprocessError) as error:
         print(f"renorm: {error}", file=sys.stderr)

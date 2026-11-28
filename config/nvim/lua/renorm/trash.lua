@@ -1,6 +1,7 @@
 local M = {}
 local uv = vim.uv
 local join = vim.fs.joinpath
+local supported = uv.os_uname().sysname == "Linux"
 
 local function same_file(a, b)
   return a and b and a.dev == b.dev and a.ino == b.ino
@@ -48,6 +49,7 @@ local function matching_entries(path, stat)
 end
 
 function M.put(path, stat)
+  if not supported then return nil, "System Trash is unavailable on this platform." end
   if vim.fn.executable("gio") ~= 1 then return nil, "System Trash is unavailable (gio not found)." end
   local before = matching_entries(path, stat)
   local result = vim.system({ "gio", "trash", "--", path }, { text = true }):wait()
@@ -65,6 +67,7 @@ function M.put(path, stat)
 end
 
 function M.restore(entry)
+  if not supported then return nil, "System Trash is unavailable on this platform." end
   if uv.fs_lstat(entry.path) then return nil, "Original path already exists: " .. entry.path end
   if not same_file(entry.stat, uv.fs_lstat(entry.file)) or original_path(entry.info, entry.mount) ~= entry.path then
     return nil, "Trash entry is no longer available: " .. entry.path

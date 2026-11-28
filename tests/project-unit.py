@@ -49,7 +49,7 @@ class ProjectTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="rt-unit-", dir="/tmp")
         self.addCleanup(directory.cleanup)
-        self.base = Path(directory.name)
+        self.base = Path(directory.name).resolve()
         app = SimpleNamespace(ROOT=ROOT, STATE=self.base / "state", CACHE=self.base / "cache",
                               zellij_env=lambda _: {"ZELLIJ_SOCKET_DIR": str(self.base / "runtime")})
         self.manager = Manager(app)
@@ -181,8 +181,8 @@ class ProjectTests(unittest.TestCase):
               patch.object(reclaim, "pending_input", return_value=False),
               patch.object(reclaim, "frozen", side_effect=(False, True)),
               patch.object(reclaim, "thaw") as thaw,
-              patch.object(reclaim.os, "pidfd_open", return_value=os.open("/dev/null", os.O_RDONLY)),
-              patch.object(reclaim.signal, "pidfd_send_signal") as kill):
+              patch.object(reclaim.os, "pidfd_open", create=True, return_value=os.open("/dev/null", os.O_RDONLY)),
+              patch.object(reclaim.signal, "pidfd_send_signal", create=True) as kill):
             with self.assertRaisesRegex(OSError, "disk full"):
                 reclaim.collect(manager, identifier, {}, row, float("inf"))
             kill.assert_not_called()
@@ -218,8 +218,8 @@ class ProjectTests(unittest.TestCase):
               patch.object(reclaim, "idle_shell", side_effect=[("IDLE", identity), ("IDLE", identity), ("BUSY", None)]),
               patch.object(reclaim, "frozen", side_effect=[False, True, True]),
               patch.object(reclaim, "thaw_explicit") as thaw,
-              patch.object(reclaim.os, "pidfd_open", return_value=os.open("/dev/null", os.O_RDONLY)),
-              patch.object(reclaim.signal, "pidfd_send_signal") as kill):
+              patch.object(reclaim.os, "pidfd_open", create=True, return_value=os.open("/dev/null", os.O_RDONLY)),
+              patch.object(reclaim.signal, "pidfd_send_signal", create=True) as kill):
             with self.assertRaises(reclaim.TerminalRiskChanged):
                 with reclaim.guard_idle(manager, {identifier: row}, [identifier]) as terminate:
                     terminate()

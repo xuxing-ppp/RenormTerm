@@ -1,6 +1,7 @@
 """Terminal presentation for RenormTerm's list commands."""
 
 import ctypes
+from renorm_platform import utf8proc
 import curses
 from dataclasses import dataclass
 from functools import lru_cache
@@ -29,7 +30,7 @@ STATUS = {"Attached": 23, "Detached": 24, "Closed": 238, "Stopped": 238, MISSING
 def unicode_width():
     # Ubuntu's Neovim already ships with utf8proc. Use the same Unicode data
     # for grapheme boundaries and the component widths used for display.
-    library = ctypes.CDLL("libutf8proc.so.3")
+    library = ctypes.CDLL(utf8proc())
     library.utf8proc_grapheme_break_stateful.argtypes = (
         ctypes.c_int32, ctypes.c_int32, ctypes.POINTER(ctypes.c_int32),
     )

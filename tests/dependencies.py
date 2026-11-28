@@ -22,6 +22,7 @@ app = module_from_spec(spec)
 sys.modules["renorm"] = app
 spec.loader.exec_module(app)
 from renorm_deps import Dependencies, shared_cleanup, write_selection
+import renorm_brew
 
 
 class DependencyTests(unittest.TestCase):
@@ -87,6 +88,41 @@ class DependencyTests(unittest.TestCase):
             shared_cleanup(self.deps, ["typst"], False, True, None)
         self.assertFalse(path.is_symlink())
         self.assertFalse(entry.exists())
+
+    def test_reject_bad_release_hash_before_installing_member(self):
+        self.deps.releases["typst"] = {"url": "https://example.invalid/typst", "sha256": "0" * 64}
+        target = self.home / "candidate"
+        with patch("renorm_deps.urllib.request.urlopen", return_value=io.BytesIO(b"bad archive")):
+            with self.assertRaisesRegex(RuntimeError, "Checksum mismatch"):
+                self.deps.unpack("typst", target)
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_runtime_swap_failure_restores_previous_runtime(self):
+        (self.runtime / "marker").write_text("previous")
+        rename = Path.rename
+
+        def fail_candidate(path, target):
+            if path.parent.name.startswith(".candidate-") and path.name == "runtime":
+                raise OSError("mock swap failure")
+            return rename(path, target)
+
+        with patch.object(app, "DATA", self.home), patch.object(app, "RUNTIME_DATA", self.runtime), \
+                patch.object(app, "editor_check"), patch.object(Path, "rename", fail_candidate):
+            with self.assertRaisesRegex(OSError, "mock swap failure"):
+                app.setup_runtime(self.deps, {}, {}, {"default": "private"}, True)
+        self.assertEqual((self.runtime / "marker").read_text(), "previous")
+        self.assertEqual(list(self.home.glob(".candidate-*")), [])
+
+    def test_brew_records_only_planned_new_formulae(self):
+        before = {"existing": ["1"]}
+        after = dict(before, tmux=["3.8"], libevent=["2.1.13"])
+        response = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with patch.object(renorm_brew, "state", side_effect=[before, after]), \
+                patch.object(renorm_brew, "plan", return_value={"tmux", "libevent"}), \
+                patch.object(renorm_brew, "run", return_value=response), redirect_stdout(io.StringIO()):
+            renorm_brew.install(self.deps, "tmux")
+        self.assertEqual(self.deps.records["brew"], {"tmux": ["3.8"], "libevent": ["2.1.13"]})
+        self.assertEqual(self.deps.records["transactions"][0]["result"], 0)
 
     def test_apt_collateral_removal_is_rejected(self):
         self.deps.records["apt"]["tool"] = ["installed", "2", False]
