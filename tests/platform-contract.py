@@ -91,6 +91,12 @@ assert termios.tcgetattr(0) == previous
                     wait(client, b"x=0,y=0,w=1600,h=800,c=98,r=25")
                     fcntl.ioctl(client.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 70, 0, 0))
                     wait(client, b"x=0,y=0,w=1600,h=800,c=68,r=17")
+                    fcntl.ioctl(client.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 13, 100, 0, 0))
+                    wait(client, b"x=0,y=0,w=1600,h=800,c=44,r=11")
+                    os.write(client.fd, b"+")
+                    wait(client, b"x=0,y=80,w=1600,h=640,c=55,r=11")
+                    os.write(client.fd, b"\x1b[<65;3;5M")
+                    wait(client, b"x=0,y=0,w=1600,h=800,c=44,r=11")
                     os.write(client.fd, close)
                     wait(client, b"\x1b[?1006l\x1b[?1000l\x1b[?1049l")
                     deadline = time.monotonic() + 4

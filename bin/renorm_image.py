@@ -147,7 +147,8 @@ class Viewport:
             center = min(1 - fraction / 2, max(fraction / 2, center))
             crop = max(1, round(encoded * fraction))
             offset = min(encoded - crop, max(0, round(encoded * (center - fraction / 2))))
-            span = min(count, max(1, ceil(scaled / pixels)))
+            # Ignore floating-point noise before rounding up to a whole cell.
+            span = min(count, max(1, ceil(round(scaled / pixels, 12))))
             centers.append(center)
             offsets.append(offset)
             crops.append(crop)
