@@ -1,27 +1,105 @@
 #!/usr/bin/env python3
 """Contracts shared by local and CI platform checks."""
 
+import base64
 from contextlib import redirect_stdout
+import fcntl
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import subprocess
+import struct
 import sys
+import termios
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 
+import renorm_image
 import renorm_platform as host
 from renorm_python import select_python
+from renorm_test import Frontend
 from runtime_copy import copy_runtime
 
 
 class PlatformTests(unittest.TestCase):
+    def test_image_preview_reads_timg_png_and_source_size(self):
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP438AAAAQBAYDFKhhdAAAAAElFTkSuQmCC"
+        )
+        output = (
+            b"RenormTerm:5000x5000\n\x1b_Ga=T,f=100,m=1;" + base64.b64encode(png[:36])
+            + b"\x1b\\\x1b_Gm=0;" + base64.b64encode(png[36:]) + b"\x1b\\\n"
+        )
+        result = subprocess.CompletedProcess(["timg"], 0, stdout=output, stderr=b"")
+        with patch.object(renorm_image.sp, "run", return_value=result) as run:
+            self.assertEqual(renorm_image.load_image("fixture.png", None), (png, (1, 1), (5000, 5000)))
+        self.assertTrue(run.call_args.kwargs["capture_output"])
+        self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    def test_image_preview_pty_controls(self):
+        script = """
+import sys, termios
+sys.path.insert(0, sys.argv[1])
+import renorm_image
+renorm_image.load_image = lambda *_: (b"fixture", (1600, 800), (1600, 800))
+previous = termios.tcgetattr(0)
+renorm_image.view("fixture", None)
+assert termios.tcgetattr(0) == previous
+"""
+
+        def wait(client, expected):
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                client.drain()
+                if expected in client.output:
+                    client.output = b""
+                    return
+                if client.exited():
+                    break
+                time.sleep(0.01)
+            self.fail(f"Expected {expected!r} in preview output {client.output!r}")
+
+        for close in (b"q", b"\x1b"):
+            with self.subTest(close=close):
+                client = Frontend([sys.executable, "-B", "-c", script, str(ROOT / "bin")], os.environ)
+                try:
+                    wait(client, b"x=0,y=0,w=1600,h=800,c=98,r=25")
+                    os.write(client.fd, b"\x1b[")
+                    time.sleep(0.2)
+                    os.write(client.fd, b"Ax\x03\x1b[<64;3;5M")
+                    wait(client, b"x=160,y=34,w=1280,h=731,c=98,r=28")
+                    os.write(client.fd, b"\x1bOC")
+                    wait(client, b"x=320,y=34,w=1280,h=731")
+                    os.write(client.fd, b"\x1b[<65;3;5M")
+                    wait(client, b"x=0,y=0,w=1600,h=800,c=98,r=25")
+                    os.write(client.fd, b"+")
+                    wait(client, b"x=160,y=34,w=1280,h=731")
+                    os.write(client.fd, b"-")
+                    wait(client, b"x=0,y=0,w=1600,h=800,c=98,r=25")
+                    os.write(client.fd, b"=")
+                    wait(client, b"x=160,y=34,w=1280,h=731")
+                    os.write(client.fd, b"1")
+                    wait(client, b"x=408,y=176,w=784,h=448;")
+                    os.write(client.fd, b"0")
+                    wait(client, b"x=0,y=0,w=1600,h=800,c=98,r=25")
+                    fcntl.ioctl(client.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 70, 0, 0))
+                    wait(client, b"x=0,y=0,w=1600,h=800,c=68,r=17")
+                    os.write(client.fd, close)
+                    wait(client, b"\x1b[?1006l\x1b[?1000l\x1b[?1049l")
+                    deadline = time.monotonic() + 4
+                    while not client.exited() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertEqual(client.status, 0)
+                finally:
+                    client.cleanup()
+
     def test_release_assets_match_operating_system(self):
         release = json.loads((ROOT / "deps/tools.json").read_text())[host.release_target()]
         marker = "linux" if host.LINUX else "darwin"

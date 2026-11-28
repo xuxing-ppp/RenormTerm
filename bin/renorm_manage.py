@@ -1334,19 +1334,31 @@ class Manager:
         if action.startswith("shortcut:"):
             token = self.identify_client(origin, token)
             pane = os.environ.get("ZELLIJ_ORIGIN_PANE_ID")
-            focused = next((row for row in self.panes(origin) or []
+            panes = self.panes(origin) or []
+            focused = next((row for row in panes
                             if not row.get("is_plugin") and f'terminal_{row["id"]}' == pane), None)
             shortcut = action.removeprefix("shortcut:")
+            destination = {}
+            if focused is not None and self.is_preview(focused):
+                if shortcut == "close_object":
+                    self.zellij("--session", origin, "action", "close-pane", "--pane-id", pane)
+                    return
+                if shortcut in ("preview", "next", "previous"):
+                    return
+                if shortcut in ("tree", "find", "grep", "help", "switch_tab"):
+                    editor = next((row for row in panes if self.is_editor(row)
+                                   and row.get("tab_id") == focused.get("tab_id")), None)
+                    if editor:
+                        destination = {"pane": f'terminal_{editor["id"]}', "from": pane}
+                        focused = editor
             if focused is not None and self.is_editor(focused):
-                message = json.dumps({"id": shortcut, "token": token})
+                message = json.dumps({"id": shortcut, "token": token, **destination})
                 expression = 'luaeval("require(\'renorm.keys\').remote(_A)",' + json.dumps(message) + ")"
                 if self.editor(origin, expression) != "1":
                     raise RuntimeError("The workspace editor could not run this shortcut")
             elif shortcut in ("left", "down", "up", "right"):
                 self.send_client(token, shortcut)
-            elif shortcut == "close_object" and focused is not None and self.is_preview(focused):
-                self.zellij("--session", origin, "action", "close-pane", "--pane-id", pane)
-            elif shortcut not in ("next", "previous") or focused is None or not self.is_preview(focused):
+            else:
                 raise RuntimeError("This shortcut requires the Neovim workspace")
             return
         token = self.identify_client(origin, token)

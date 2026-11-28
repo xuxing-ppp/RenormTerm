@@ -9,7 +9,7 @@ function M.setup()
     vim.api.nvim_create_user_command("Ide" .. name, callback, opts or {})
   end
   create("Files", function(opts) require("renorm.files").toggle(opts.args) end, { nargs = "?", complete = "dir" })
-  create("Preview", function(opts) require("renorm.preview").toggle(opts.args) end, { nargs = "?", complete = "file" })
+  create("Preview", function(opts) require("renorm.preview").command(opts.args) end, { nargs = "?", complete = "file" })
   create("Git", function() require("renorm.git").open() end)
   create("TerminalPin", terminals.pin)
   create("TerminalRename", terminals.rename)

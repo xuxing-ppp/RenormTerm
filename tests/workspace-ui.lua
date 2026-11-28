@@ -352,6 +352,88 @@ local function test()
   api.nvim_buf_delete(raw, {})
   preview.open = preview_open
 
+  local workspace = require("renorm.workspace")
+  local action = workspace.action
+  local panes, created, focused = {}, 0
+  workspace.action = function(args)
+    local result = { code = 0, stdout = "", stderr = "" }
+    if args[1] == "list-panes" then
+      result.stdout = vim.json.encode(vim.tbl_values(panes))
+    elseif args[1] == "list-clients" then
+      result.stdout = "CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n"
+    elseif args[1] == "new-pane" then
+      created = created + 1
+      local id = "terminal_" .. created
+      if vim.tbl_contains(args, "--in-place") then
+        assert(vim.tbl_contains(args, "--close-replaced-pane"))
+        local replace = args[vim.fn.index(args, "--pane-id") + 2]
+        assert(panes[replace])
+        panes[replace] = nil
+      else
+        assert(created == 1 or created == 3)
+        result.stdout = id
+      end
+      panes[id] = { pane_id = id, title = args[3], is_plugin = false }
+    elseif args[1] == "focus-pane-id" then
+      focused = args[2]
+      assert(panes[focused])
+    elseif args[1] == "close-pane" then
+      panes[args[3]] = nil
+    else
+      error("Unexpected workspace action: " .. vim.inspect(args))
+    end
+    return result
+  end
+  select_path(picker, pdf)
+  for _ = 1, 2 do picker:action(picker.opts.win.list.keys["<2-LeftMouse>"]) end
+  assert(created == 1 and focused == "terminal_1")
+  local image = root .. "/preview.png"
+  vim.fn.writefile({ "fixture" }, image)
+  preview.open(image)
+  assert(created == 2 and panes.terminal_2 and not panes.terminal_1)
+  preview.open(image)
+  assert(created == 2 and focused == "terminal_2")
+  -- A viewer's q/Esc exits its pane. Reopening must recreate it even
+  -- before the close watcher has run.
+  panes.terminal_2 = nil
+  preview.open(image)
+  assert(created == 3 and panes.terminal_3)
+
+  local typst = root .. "/preview.typ"
+  local system, browse_result = vim.system, vim.env.RENORM_BROWSE_RESULT
+  local render_count = 0
+  vim.fn.writefile({ "= Fixture" }, typst)
+  vim.env.RENORM_BROWSE_RESULT = "test"
+  vim.system = function(args, ...)
+    if args[1] ~= "typst" then return system(args, ...) end
+    render_count = render_count + 1
+    vim.fn.writefile({ "%PDF-1.7" }, args[#args])
+    return { wait = function() return { code = 0 } end }
+  end
+  preview.open(typst)
+  preview.open(typst)
+  vim.system, vim.env.RENORM_BROWSE_RESULT = system, browse_result
+  assert(render_count == 1 and created == 4 and focused == "terminal_4")
+  vim.fn.delete(typst)
+
+  local markdown = root .. "/inline.md"
+  vim.fn.writefile({ "# Preview", "", "Text" }, markdown)
+  preview.open(markdown)
+  assert(api.nvim_buf_get_name(0) == uv.fs_realpath(markdown))
+  api.nvim_win_set_cursor(0, { 3, 0 })
+  preview.open(markdown)
+  assert(created == 4 and api.nvim_win_get_cursor(0)[1] == 3)
+  local markdown_buf = api.nvim_get_current_buf()
+  api.nvim_win_set_buf(editor, previous)
+  api.nvim_buf_delete(markdown_buf, {})
+  vim.fn.delete(markdown)
+
+  api.nvim_exec_autocmds("VimLeavePre", { group = "RenormPreviewLifecycle" })
+  assert(vim.tbl_isempty(panes))
+  assert(not uv.fs_stat(vim.fs.dirname(preview.export_dir())))
+  workspace.action = action
+  vim.fn.delete(image)
+
   picker:close()
   terminals.close()
   wait("welcome returned", welcome)

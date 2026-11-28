@@ -57,6 +57,28 @@ class ProjectTests(unittest.TestCase):
         self.project = self.base / "project"
         self.project.mkdir()
 
+    def test_preview_shortcuts_route_to_the_pane_or_its_editor(self):
+        parent = {"id": 4, "tab_id": 2, "terminal_command": "renorm _edit"}
+        preview = {"id": 8, "tab_id": 2, "terminal_command": "renorm _view pdf sample.pdf"}
+        other = {"id": 1, "tab_id": 1, "terminal_command": "renorm _edit"}
+        with patch.dict(os.environ, {"ZELLIJ_ORIGIN_PANE_ID": "terminal_8"}), \
+                patch.object(self.manager, "identify_client", return_value="client"), \
+                patch.object(self.manager, "panes", return_value=[other, preview, parent]), \
+                patch.object(self.manager, "zellij", return_value=SimpleNamespace(returncode=0)) as zellij, \
+                patch.object(self.manager, "editor", return_value="1") as editor, \
+                patch.object(self.manager, "send_client") as send:
+            for shortcut in ("preview", "next", "previous"):
+                self.manager.menu("shortcut:" + shortcut, origin="project")
+            zellij.assert_not_called()
+            self.manager.menu("shortcut:tree", origin="project")
+            zellij.assert_not_called()
+            for value in ("tree", "terminal_4", "terminal_8"):
+                self.assertIn(value, editor.call_args.args[1])
+            self.manager.menu("shortcut:left", origin="project")
+            send.assert_called_once_with("client", "left")
+            self.manager.menu("shortcut:close_object", origin="project")
+            zellij.assert_called_with("--session", "project", "action", "close-pane", "--pane-id", "terminal_8")
+
     def test_scope_exit_during_cgroup_read_is_verified(self):
         missing = self.base / "collected"
         with patch.object(self.manager, "scope_info", side_effect=[(missing, "old"), (None, None)]):

@@ -54,7 +54,7 @@ Use Space in Neovim Normal mode or Ctrl-r anywhere in the RenormTerm workspace, 
 | `e` | Toggle file tree |  |
 | `f f` | Find files |  |
 | `s g` | Search file contents |  |
-| `p p` | Toggle document preview | Saved file or open preview |
+| `p p` | Open or focus document preview | Saved file or open preview |
 | `g g` | Open Git panel | Git repository |
 | `c f` | Format file | File buffer |
 | `c v` | Select Python interpreter | Python buffer |
@@ -94,7 +94,7 @@ Use Space in Neovim Normal mode or Ctrl-r anywhere in the RenormTerm workspace, 
 
 Layout arrow keys move focus inside Neovim first, then across Zellij panes. `l c` moves a split's tabs to a surviving split, and `l o` merges them into the focused split. `l z` zooms the editor split and `l Z` toggles Zellij fullscreen.
 
-Files finds files on disk. Tabs manages open file and terminal tabs. `b n` and `b p` cycle the tabs in the focused editor split. Focus a preview pane with Layout direction keys and close it with `b x` or the viewer's q. In an image preview, r redraws the image.
+Files finds files on disk. Tabs manages open file and terminal tabs. `b n` and `b p` cycle the tabs in the focused editor split. Focus a preview pane with Layout direction keys and close it with `b x` or the viewer's `q`. In an image preview, use `+` or `=` to zoom in, `-` to zoom out, or scroll the mouse wheel. The arrow keys pan, `0` fits the image to the pane, `1` restores its original size, `r` reloads it, and `Esc` closes the preview.
 
 `b s` saves the current file and asks for a path for an unnamed buffer. `b a` saves modified files across the workspace, including hidden buffers, and reports those that still need attention. Use `b ?` or right-click a tab for its actions. `b b` searches file and terminal tabs, including background terminals. `b m` moves a tab to another split. **Open in Split** shows the file in both splits. Drag a tab horizontally, or use `b h` and `b l`, to reorder the shared tab bar. The order is restored when you reopen the project. File tabs with unsaved changes offer Save, Discard, and Cancel. A terminal hidden to the background can be selected again from the tab bar.
 
@@ -189,7 +189,7 @@ For these interaction changes, run `python3 tests/project-host.py` on Ubuntu wit
 
 ## Previews
 
-Typst PDF previews debounce typing and keep the last good rendering after errors. Markdown renders live in the Neovim buffer. Space p p toggles Typst, PDF and image previews. Add a user-local `$XDG_CONFIG_HOME/renormterm/local.lua` to set `vim.g.renorm_typst_save_only = true`. XDG defaults apply if the variables are unset. Layout selection uses terminal width.
+Space p p opens or focuses a Typst, PDF or image preview. Opening the same file again keeps its position and zoom. Opening a different file uses the existing preview split. The first preview opens beside the editor in wide windows and below it in narrow windows. Use `q` or `b x` to close it. In PDF and Typst previews, TermPDF uses `Esc` to dismiss its search and other viewer modes. Typst PDF previews debounce typing and keep the last good rendering after errors. Markdown renders live in the Neovim buffer. Add a user-local `$XDG_CONFIG_HOME/renormterm/local.lua` to set `vim.g.renorm_typst_save_only = true`. XDG defaults apply if the variables are unset.
 
 ## Maintain and move
 

@@ -14,7 +14,7 @@ local actions = {
   tree = function() files.toggle("") end,
   find = function() Snacks.picker.files({ cwd = project.root() }) end,
   grep = function() Snacks.picker.grep({ cwd = project.root() }) end,
-  preview = function() require("renorm.preview").toggle("") end,
+  preview = function() require("renorm.preview").command("") end,
   git = function() require("renorm.git").open() end,
   format = function() require("conform").format() end,
   python = function() vim.cmd.VenvSelect() end,
@@ -43,7 +43,13 @@ end
 function M.remote(input)
   local message = vim.json.decode(input)
   if not by_id[message.id] then return 0 end
-  vim.schedule(function() M.run(message.id, message.token) end)
+  vim.schedule(function()
+    if message.pane then
+      local focused, err = require("renorm.workspace").focus(message.pane, message.from)
+      if not focused then return vim.notify(err or "Could not focus the workspace editor", vim.log.levels.WARN) end
+    end
+    M.run(message.id, message.token)
+  end)
   return 1
 end
 

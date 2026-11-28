@@ -751,7 +751,8 @@ local function options(cwd, shell)
         end)
       end,
       renorm_preview = function(_, item)
-        if item and not item.dir then require("renorm.preview").open(item.file) end
+        local path = file_path(item)
+        if path then require("renorm.preview").open(path) end
       end,
       renorm_fullscreen = function(picker)
         if shell then return end

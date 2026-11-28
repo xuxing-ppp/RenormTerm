@@ -2,7 +2,6 @@
 """Isolated Ubuntu integration tests. --record enables reclamation after all checks pass."""
 
 import argparse
-import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import errno
@@ -32,6 +31,7 @@ sys.path.insert(0, str(ENTRY.parent))
 import renorm_reclaim as reclaim
 import renorm_test
 from renorm_display import ANSI, display_width
+from preview_session import preview_shortcuts
 
 
 def load_app(name):
@@ -190,41 +190,6 @@ def isolated_environment(base, runtime):
     finally:
         os.environ.clear()
         os.environ.update(previous)
-
-
-def preview_shortcuts(manager, project, client, source):
-    image = source / "preview.png"
-    image.write_bytes(base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP438AAAAQBAYDFKhhdAAAAAElFTkSuQmCC"
-    ))
-    client.resize(30, 128)
-    eventually("editor has room for a side-by-side preview",
-               lambda: int(manager.editor(project, "&columns") or 0) >= 105)
-    assert manager.editor(project, "execute('IdePreview preview.png')") is not None
-
-    def preview_pane():
-        return next((pane for pane in manager.panes(project) or [] if manager.is_preview(pane)), None)
-
-    def focused(matcher):
-        return any(matcher(pane) and pane["is_focused"] for pane in manager.panes(project) or [])
-
-    eventually("image preview opened to the right", preview_pane)
-    client.keys(b"\x12ll")
-    eventually("Layout moves focus from editor to preview", lambda: focused(manager.is_preview))
-    client.keys(b"\x12lh")
-    eventually("Layout moves focus from preview to editor", lambda: focused(manager.is_editor))
-    client.keys(b"\x12l\x1b[C")
-    eventually("Layout right arrow moves focus to preview", lambda: focused(manager.is_preview))
-    client.keys(b"\x12bn")
-    client.keys(b"\x12bp")
-    eventually("tab cycling leaves preview focused", lambda: focused(manager.is_preview))
-    client.keys(b"\x12bx")
-    eventually("Tabs closes the preview and returns to the editor",
-               lambda: focused(manager.is_editor) and not preview_pane())
-    image.unlink()
-    client.resize(28, 100)
-    eventually("editor restored its original width", lambda: manager.editor(project, "&columns") == "100")
-    print("Preview pane shortcut checks passed.", flush=True)
 
 
 def terminal_apps(manager, project, client, terminal, source):
@@ -494,7 +459,7 @@ def lifecycle(manager, source, destination):
     first.click(0, 83, 8)
     eventually("one outside click closes the directory menu and focuses the editor",
                lambda: manager.editor(project, "expand('%:t')") == file.name)
-    preview_shortcuts(manager, project, first, source)
+    preview_shortcuts(manager, project, source, first.keys, first.resize, eventually)
     second = Frontend(alias)
     eventually("the aliased path reused the session", lambda: manager.client_count(project) == 2)
     first.output = b""

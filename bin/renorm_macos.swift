@@ -74,14 +74,17 @@ func shellState(_ identity: String, _ tty: String) throws -> String {
     return shell.info.pbi_status != SSTOP && task.pti_numrunning == 0 ? "waiting" : "other"
 }
 
-func rasterize(_ path: String, _ maxWidth: Int, _ maxHeight: Int) throws {
+func rasterize(_ path: String, _ maxWidth: Int, _ maxHeight: Int, reportSize: Bool) throws {
     guard maxWidth > 0, maxHeight > 0, let image = NSImage(contentsOfFile: path),
           image.size.width > 0, image.size.height > 0 else {
         throw Failure("Cannot decode image: \(path)")
     }
-    let scale = min(Double(maxWidth) / image.size.width, Double(maxHeight) / image.size.height, 1)
-    let width = max(1, Int(image.size.width * scale))
-    let height = max(1, Int(image.size.height * scale))
+    let source = image.representations.first { $0 is NSBitmapImageRep }
+    let sourceWidth = source?.pixelsWide ?? Int(image.size.width.rounded(.up))
+    let sourceHeight = source?.pixelsHigh ?? Int(image.size.height.rounded(.up))
+    let scale = min(Double(maxWidth) / Double(sourceWidth), Double(maxHeight) / Double(sourceHeight), 1)
+    let width = max(1, Int(Double(sourceWidth) * scale))
+    let height = max(1, Int(Double(sourceHeight) * scale))
     guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
           bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
           bytesPerRow: 0, bitsPerPixel: 0),
@@ -97,6 +100,9 @@ func rasterize(_ path: String, _ maxWidth: Int, _ maxHeight: Int) throws {
     NSGraphicsContext.restoreGraphicsState()
     guard let data = bitmap.representation(using: .png, properties: [:]) else {
         throw Failure("Cannot encode image preview")
+    }
+    if reportSize {
+        FileHandle.standardOutput.write(Data("\(sourceWidth)x\(sourceHeight)\n".utf8))
     }
     FileHandle.standardOutput.write(data)
 }
@@ -120,7 +126,8 @@ do {
         let count = proc_listchildpids(getppid(), &children, Int32(children.count * MemoryLayout<Int32>.size))
         guard count == 1, children[0] == getpid() else { exit(1) }
     case "image" where args.count == 4:
-        try rasterize(args[1], Int(args[2]) ?? 0, Int(args[3]) ?? 0)
+        try rasterize(args[1], Int(args[2]) ?? 0, Int(args[3]) ?? 0,
+                      reportSize: ProcessInfo.processInfo.environment["RENORM_IMAGE_SIZE"] == "1")
     case "trash" where args.count == 3:
         let path = URL(fileURLWithPath: args[1])
         let original = try identity(path.path)

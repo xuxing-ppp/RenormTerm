@@ -2,15 +2,19 @@
 """Exercise the deployed macOS workspace with its own sockets, PTYs and projects."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stdout
+import fcntl
 import importlib.machinery
 import importlib.util
 import os
 from pathlib import Path
 from types import SimpleNamespace
 import shlex
+import struct
 import subprocess
 import sys
+import termios
 import time
 from unittest.mock import patch
 
@@ -19,6 +23,7 @@ from runtime_copy import copy_runtime
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 from renorm_test import Frontend, isolated_directory
+from preview_session import preview_shortcuts
 
 
 def load_app():
@@ -30,7 +35,7 @@ def load_app():
     return app
 
 
-def smoke(base, runtime, stack, ssh_config=None):
+def smoke(base, runtime, stack, ssh_config=None, preview_only=False):
     env = {key: value for key, value in os.environ.items() if not key.startswith(("XDG_", "ZELLIJ", "TMUX", "RENORM_"))}
     env.update({f"XDG_{key}_HOME": str(base / key.lower()) for key in ("CONFIG", "DATA", "STATE", "CACHE")})
     env.update(XDG_RUNTIME_DIR=str(base / "run"), TMPDIR=str(base), TERM="xterm-256color",
@@ -72,12 +77,26 @@ def smoke(base, runtime, stack, ssh_config=None):
 
     def wait(message, check):
         deadline = time.monotonic() + 18
-        while time.monotonic() < deadline:
-            for client in clients:
-                client.drain()
-            if value := check():
-                return value
-            time.sleep(.1)
+        if preview_only:
+            # Viewer redraws can fill the client PTY while Neovim's RPC is running.
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                while time.monotonic() < deadline:
+                    pending = executor.submit(check)
+                    while not pending.done() and time.monotonic() < deadline:
+                        clients[0].drain()
+                        time.sleep(.02)
+                    if not pending.done():
+                        break
+                    if value := pending.result():
+                        return value
+                    time.sleep(.1)
+        else:
+            while time.monotonic() < deadline:
+                for client in clients:
+                    client.drain()
+                if value := check():
+                    return value
+                time.sleep(.1)
         for client in clients:
             client.exited()
             print(f"Client status {client.status}: {client.output[-800:]!r}", file=sys.stderr)
@@ -93,6 +112,13 @@ def smoke(base, runtime, stack, ssh_config=None):
 
     stack.callback(clean)
     first = connect(fixtures[0])
+    if preview_only:
+        wait("Preview fixture workspace started", lambda: manager.client_count(first_name) == 1
+             and manager.editor(first_name, "exists(':IdePreview')") == "2"
+             and not any(manager.bootstrap_pane(pane) for pane in manager.panes(first_name) or []))
+        return preview_shortcuts(manager, first_name, fixtures[0], lambda keys: os.write(first.fd, keys),
+                                 lambda rows, cols: fcntl.ioctl(first.fd, termios.TIOCSWINSZ,
+                                                                struct.pack("HHHH", rows, cols, 0, 0)), wait)
     second = connect(fixtures[0])
     wait("Two concurrent clients did not attach", lambda: manager.client_count(first_name) == 2
          and manager.editor(first_name, "1") == "1" and not any(
@@ -337,7 +363,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runtime", type=Path, nargs="?", default=deployed.RUNTIME_DATA)
     parser.add_argument("--ssh-config", type=Path, help="use the renorm-test host in this isolated SSH config")
+    parser.add_argument("--preview-only", action="store_true", help="run only the preview pane regression")
     options = parser.parse_args()
     with ExitStack() as stack:
         base = Path(stack.enter_context(isolated_directory()))
-        smoke(base, options.runtime, stack, options.ssh_config)
+        smoke(base, options.runtime, stack, options.ssh_config, options.preview_only)

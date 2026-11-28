@@ -2,7 +2,6 @@
 """Launch RenormTerm and maintain its user-owned deployment."""
 
 import argparse
-import base64
 import struct
 from contextlib import ExitStack, suppress
 import fcntl
@@ -11,19 +10,17 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import stat
 import subprocess as sp
 import sys
 import tempfile
-import termios
-import tty
 
 # The installed entry point runs from the checkout.
 sys.dont_write_bytecode = True
 
 import renorm_brew
 import renorm_deps
+import renorm_image
 import renorm_keys
 import renorm_test
 import renorm_platform as host
@@ -310,75 +307,10 @@ def graphics():
     execute("bash", "--rcfile", ROOT / "config/shell/rc.bash", "-i", env=env)
 
 
-def image_frame(path, cols, rows, fd):
-    if not host.DARWIN:
-        run("timg", "-pk", "-I", "--frames=1", "--threads=2", "-C", f"-g{cols}x{rows}", path)
-        return
-    screen_rows, screen_cols, width, height = struct.unpack(
-        "HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, bytes(8)))
-    cell_width = max(1, width // screen_cols) if width and screen_cols else 8
-    cell_height = max(1, height // screen_rows) if height and screen_rows else 16
-    png = run(RUNTIME_DATA / "native/renorm-macos", "image", path,
-              str(min(4096, cols * cell_width)), str(min(4096, rows * cell_height)),
-              stdout=sp.PIPE).stdout
-    pixels_x, pixels_y = struct.unpack_from(">II", png, 16)
-    columns = min(cols, (pixels_x + cell_width - 1) // cell_width)
-    lines = min(rows, (pixels_y + cell_height - 1) // cell_height)
-    data = base64.b64encode(png)
-    for offset in range(0, len(data), 4096):
-        header = f"a=T,f=100,q=2,c={columns},r={lines}," if offset == 0 else ""
-        more = int(offset + 4096 < len(data))
-        sys.stdout.buffer.write(f"\033_G{header}m={more};".encode() + data[offset:offset+4096] + b"\033\\")
-    sys.stdout.flush()
-
-
-def image_view(path):
-    input_fd = sys.stdin.fileno()
-    if not os.isatty(input_fd):
-        raise RuntimeError("Image preview requires a terminal")
-    previous = termios.tcgetattr(input_fd)
-    redraw = True
-
-    def resized(_signal, _frame):
-        nonlocal redraw
-        redraw = True
-
-    def stop(_signal, _frame):
-        raise KeyboardInterrupt
-
-    signal.signal(signal.SIGWINCH, resized)
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGHUP, stop)
-    tty.setcbreak(input_fd)
-    sys.stdout.write("\033[?1049h")
-    try:
-        import select
-
-        while True:
-            if redraw:
-                redraw = False
-                cols, rows = shutil.get_terminal_size()
-                sys.stdout.write("\033_Ga=d,d=A;\033\\\033[2J\033[H")
-                sys.stdout.flush()
-                image_frame(path, max(1, cols - 2), max(1, rows - 2), input_fd)
-            if select.select([input_fd], [], [], 0.2)[0]:
-                key = os.read(input_fd, 1)
-                if key in (b"q", b"\x1b", b""):
-                    return
-                if key == b"r":
-                    redraw = True
-    except KeyboardInterrupt:
-        pass
-    finally:
-        termios.tcsetattr(input_fd, termios.TCSANOW, previous)
-        sys.stdout.write("\033_Ga=d,d=A;\033\\\033[?1049l\033[?25h")
-        sys.stdout.flush()
-
-
 def view(kind, path):
     path = Path(path).absolute()
     if kind == "image":
-        image_view(path)
+        renorm_image.view(path, RUNTIME_DATA / "native/renorm-macos" if host.DARWIN else None)
         return
     binary = shutil.which("termpdf")
     if not binary:
