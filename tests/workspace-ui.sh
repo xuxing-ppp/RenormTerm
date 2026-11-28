@@ -13,16 +13,19 @@ fi
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 runtime=${RENORM_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/renormterm/runtime}
-if [[ -z ${RENORM_TEST_RUN:-} ]]; then
+if [[ $(uname -s) == Darwin ]]; then
+    temp=$(mktemp -d /private/tmp/rt-ui.XXXXXX)
+elif [[ -z ${RENORM_TEST_RUN:-} ]]; then
     export RENORM_DATA="$runtime"
     exec env PYTHONPATH="$repo/bin" python3 -B -c '
 import sys
 import renorm_test
 sys.exit(renorm_test.supervise("bash", sys.argv[1]))
 ' "$repo/tests/workspace-ui.sh"
+else
+    env PYTHONPATH="$repo/bin" python3 -B -c 'import renorm_test; renorm_test.worker()'
+    temp=$(mktemp -d "$RENORM_TEST_RUN/ui.XXXXXX")
 fi
-env PYTHONPATH="$repo/bin" python3 -B -c 'import renorm_test; renorm_test.worker()'
-temp=$(mktemp -d "$RENORM_TEST_RUN/ui.XXXXXX")
 trap 'rm -rf -- "$temp"' EXIT
 mkdir -m 700 "$temp/project" "$temp/state" "$temp/runtime" "$temp/log"
 git init -q "$temp/project"
@@ -44,6 +47,37 @@ nvim() {
     if rg -q 'Error executing (lua|callback)|E[0-9]+:' "$output"; then return 1; fi
 }
 cd "$temp/project"
+if [[ $(uname -s) == Darwin ]]; then
+    mkdir -p "$temp/shellhome/.local/bin" "$temp/browser target"
+    cat >"$temp/shellhome/.local/bin/renorm" <<'SH'
+#!/bin/sh
+case $1 in
+    _browse)
+        [ "$3" = "$START" ] || exit 1
+        [ -z "$ACTION" ] || printf '%s\0%s\0' "$ACTION" "$BROWSER_TARGET" >"$2"
+        ;;
+    --)
+        [ "$2" = "$BROWSER_TARGET" ] || exit 1
+        touch "$BROWSER_TARGET/opened"
+        ;;
+    *) exit 1 ;;
+esac
+SH
+    chmod 700 "$temp/shellhome/.local/bin/renorm"
+    HOME="$temp/shellhome" BROWSER_TARGET="$temp/browser target" /bin/zsh -fc '
+        set -e
+        source "$1"
+        source "$1"
+        [[ ${#${(M)path:#$HOME/.local/bin}} -eq 1 ]]
+        START=. ACTION= rb
+        [[ $PWD == "$2" ]]
+        START="$BROWSER_TARGET" ACTION=cd rb "$BROWSER_TARGET"
+        [[ $PWD == "$BROWSER_TARGET" ]]
+        START="$BROWSER_TARGET" ACTION=open rb "$BROWSER_TARGET"
+        [[ -f "$BROWSER_TARGET/opened" ]]
+        [[ -z $(find "$XDG_RUNTIME_DIR" -name "renorm-rb.*" -print -quit) ]]
+    ' -- "$repo/config/shell/init.zsh" "$temp/project"
+else
 (
     # Model the installed shell link and reload it after replacing the old init.
     mkdir "$temp/shell checkout"
@@ -86,6 +120,7 @@ cd "$temp/project"
     [[ $opened == 1 ]]
     [[ -z $(find "$XDG_RUNTIME_DIR" -name 'renorm-rb.*' -print -quit) ]]
 )
+fi
 printf '[]\n' >"$temp/state/terminals.json"
 nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_LUA)'
 printf 'restored\n' >"$temp/project/restored.txt"
@@ -99,6 +134,7 @@ RENORM_TEST_TREE_STATE=1 nvim --headless -i NONE -n -u "$repo/config/nvim/init.l
 for key in q Q o; do
     rm -rf -- "$temp/project/browser folder"
     result="$temp/selection-$key"
+    if [[ $key == Q ]]; then result="$temp/selection-cancel"; fi
     RENORM_TEST_BROWSER_KEY=$key RENORM_BROWSE_START="$temp/project" RENORM_BROWSE_RESULT="$result" \
         nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_LUA)'
     case "$key" in

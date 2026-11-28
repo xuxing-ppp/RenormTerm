@@ -548,12 +548,26 @@ local function open_file(path, edit, before_preview)
   end
 end
 
+local function protect_finder_close(picker)
+  local finder = picker.finder
+  local close = finder.close
+  -- Older finder callbacks share the task slot. Leave it observably aborted
+  -- after closing, when the picker releases its matcher.
+  function finder:close()
+    close(self)
+    self.task = setmetatable({ aborted = function() return true end }, { __index = self.task })
+  end
+end
+
 function M.search_confirm(picker, item, action)
   local selected = picker:selected({ fallback = true })
   local path = file_path(selected[1])
   open_file(path, function()
     Snacks.picker.actions.jump(picker, item, action)
-  end, function() picker:close() end)
+  end, function()
+    protect_finder_close(picker)
+    picker:close()
+  end)
 end
 
 local function context_actions(picker, item, mouse)
@@ -711,14 +725,15 @@ local function options(cwd, shell)
     ignored = false,
     layout = shell and fullscreen or sidebar,
     on_change = not shell and function() request_save() end or nil,
-    on_close = not shell and function(picker)
-      if not suspend_pending then
+    on_close = function(picker)
+      protect_finder_close(picker)
+      if not shell and not suspend_pending then
         capture(picker)
         state.visible = false
         full = false
         request_save()
       end
-    end or nil,
+    end,
     win = {
       list = { keys = keys, wo = header ~= "" and { winbar = header } or nil },
       input = { keys = { ["<CR>"] = "renorm_open", ["<Esc>"] = "renorm_cancel" } },

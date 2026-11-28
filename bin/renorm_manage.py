@@ -202,6 +202,9 @@ class Manager:
             return result
         return command(argv + list(args), env=env)
 
+    def terminal_pid(self, pid, dead):
+        return int(pid)
+
     def live(self):
         if not self.socket.exists():
             return {} if self.scope("backend") == set() else None
@@ -218,7 +221,7 @@ class Manager:
                 identifier, attached, dead, pid, tty, input_off = line.split("\t")
                 if identifier in rows:
                     return None
-                rows[identifier] = (attached != "0", dead == "1", int(pid), tty, input_off == "1")
+                rows[identifier] = (attached != "0", dead == "1", self.terminal_pid(pid, dead == "1"), tty, input_off == "1")
             except ValueError:
                 return None
         return rows
@@ -286,6 +289,22 @@ class Manager:
                     match += 1
         return "".join((old + new[match:])[-10000:])
 
+    def terminal_start_options(self, identifier):
+        return ["set-hook", "-g", "pane-died",
+                "run-shell -b " + shlex.quote(shlex.join([self.entry, "_schedule_reap"])), ";"]
+
+    def configure_terminal(self, identifier):
+        pass
+
+    def terminal_record(self, record, row=None):
+        return record
+
+    def terminal_started(self, identifier, row):
+        return self.scope("terminal", identifier)
+
+    def can_restore_terminal(self, identifier, record, row):
+        return self.scope("terminal", identifier) == set()
+
     def new_terminal(self, workspace, venv=None, identifier=None):
         with self.locked() as data:
             project = data["workspaces"].get(workspace)
@@ -299,8 +318,10 @@ class Manager:
                 names = {item["name"] for item in data["terminals"].values() if item["workspace"] == workspace}
                 label = next(f"Terminal {number}" for number in range(1, len(names) + 2)
                              if f"Terminal {number}" not in names)
-                record = {"workspace": workspace, "name": label, "created": time.time_ns(),
-                          "cwd": project["path"], "environment": venv or "", "saved": True}
+                record = self.terminal_record({
+                    "workspace": workspace, "name": label, "created": time.time_ns(),
+                    "cwd": project["path"], "environment": venv or "", "saved": True,
+                })
             else:
                 record = data["terminals"].get(identifier)
                 if not record or record["workspace"] != workspace:
@@ -308,7 +329,7 @@ class Manager:
                 row = live.get(identifier)
                 if row and not row[1]:
                     return identifier
-                if self.scope("terminal", identifier) != set():
+                if not self.can_restore_terminal(identifier, record, row):
                     raise RuntimeError("Terminal still has processes or its process state is unknown")
                 if row:
                     self.save_history(identifier)
@@ -324,14 +345,15 @@ class Manager:
             newest = max(clients.values(), key=lambda client: client.get("opened", 0), default=None)
             connection = newest.get("ssh", {}) if newest else os.environ
             args = ["new-session", "-d", "-E", "-s", identifier, "-c", cwd,
-                    "-e", f"{self.app.SHELL_BASELINE}={self.app.shell_baseline()}"]
+                    "-e", f"{self.app.SHELL_BASELINE}={self.terminal_shell_baseline(newest)}"]
             for key in SSH_KEYS:
                 if key in connection:
                     args += ["-e", f"{key}={connection[key]}"]
+            for key, value in (newest.get("shell", {}) if newest else self.client_shell_environment()).items():
+                args += ["-e", f"{key}={value}"]
             args += self.scoped("terminal", identifier)
             args += [self.entry, "_terminal_shell", workspace, identifier, record.get("environment", "")]
-            args = ["set-hook", "-g", "pane-died",
-                    "run-shell -b " + shlex.quote(shlex.join([self.entry, "_schedule_reap"])), ";"] + args
+            args = self.terminal_start_options(identifier) + args
             if not live:
                 self.tidy_backend(wait=True)
             self.terminal_marker(identifier).unlink(missing_ok=True)
@@ -340,11 +362,13 @@ class Manager:
             result = self.tmux(*args, start=not live)
             if result.returncode:
                 raise RuntimeError(result.stderr.strip() or "Could not start the terminal")
+            self.configure_terminal(identifier)
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline:
                 running = self.live()
-                if running and identifier in running and not running[identifier][1] and self.scope("terminal", identifier):
+                if running and identifier in running and not running[identifier][1] and self.terminal_started(identifier, running[identifier]):
                     record["saved"] = False
+                    self.terminal_record(record, running[identifier])
                     self.write_index(data)
                     return identifier
                 time.sleep(.05)
@@ -681,6 +705,8 @@ class Manager:
                 return True
             time.sleep(.05)
 
+    client_process = staticmethod(reclaim.process)
+
     def client_records(self, name):
         records = {}
         for path in self.clients_dir.glob("*/client.json"):
@@ -690,7 +716,7 @@ class Manager:
             if not record or record["project"] != name:
                 continue
             try:
-                process = reclaim.process(record["pid"])
+                process = self.client_process(record["pid"])
                 if process.start == record["start"] and process.state not in ("Z", "X"):
                     records[path.parent.name] = record
             except (FileNotFoundError, ProcessLookupError):
@@ -754,6 +780,12 @@ class Manager:
                 return 0
             fallback, name = name, request["next"]
 
+    def terminal_shell_baseline(self, newest):
+        return self.app.shell_baseline()
+
+    def client_shell_environment(self):
+        return {}
+
     def run_client(self, name):
         self.private(self.clients_dir)
         token = uuid.uuid4().hex
@@ -770,8 +802,10 @@ class Manager:
                 self.write_index(data)
                 child = Client(argv, env, record["path"])
                 self.write_json(path / "client.json", {
-                    "project": name, "pid": child.pid, "start": reclaim.process(child.pid).start,
-                    "opened": record["opened"], "tty": os.ttyname(0), "ssh": {key: os.environ[key] for key in SSH_KEYS if key in os.environ},
+                    "project": name, "pid": child.pid, "start": self.client_process(child.pid).start,
+                    "opened": record["opened"], "tty": os.ttyname(0),
+                    "ssh": {key: os.environ[key] for key in SSH_KEYS if key in os.environ},
+                    "shell": self.client_shell_environment(),
                 })
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as control:
                 # Relative binding avoids Linux's 108-byte Unix path limit.
@@ -782,6 +816,7 @@ class Manager:
                 finally:
                     os.fchdir(old_cwd)
                     os.close(old_cwd)
+                self.client_ready(name, child)
                 result = child.wait(control)
             with self.locked():
                 return result, self.read_json(path / "request.json")
@@ -789,6 +824,12 @@ class Manager:
             if child:
                 child.close()
             shutil.rmtree(path)
+
+    def client_ready(self, name, child):
+        pass
+
+    def request_detach(self, token, record):
+        self.signal_client(record)
 
     def leave_client(self, name, token, initial_count, payload=None, destination=None):
         with self.locked():
@@ -804,7 +845,7 @@ class Manager:
                 raise RuntimeError("A project switch or close is already pending")
             self.write_json(path, {"close": payload, "next": destination})
             try:
-                self.signal_client(record)
+                self.request_detach(token, record)
             except (OSError, RuntimeError):
                 path.unlink(missing_ok=True)
                 raise

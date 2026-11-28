@@ -9,11 +9,25 @@ local function receipt(name)
   end
 end
 
+local function check_plugins()
+  local lock = vim.json.decode(table.concat(vim.fn.readfile(vim.env.RENORM_CONFIG .. "/lazy-lock.json"), "\n"))
+  for name, spec in pairs(lock) do
+    local result = vim.system({ "git", "-C", vim.env.RENORM_DATA .. "/lazy/" .. name, "rev-parse", "HEAD" },
+      { text = true }):wait()
+    assert(result.code == 0 and vim.trim(result.stdout) == spec.commit
+      and vim.fn.filereadable(vim.env.RENORM_DATA .. "/lazy/" .. name .. ".cloning") == 0,
+      "Locked plugin not available: " .. name)
+  end
+end
+
 function M.sync()
   require("lazy").install({ wait = true, show = false, lockfile = true })
   require("lazy").restore({ wait = true, show = false })
+  check_plugins()
   local manager = require("mason")
-  manager.setup({ install_root_dir = vim.env.RENORM_DATA .. "/mason", PATH = "skip" })
+  local darwin = vim.uv.os_uname().sysname == "Darwin"
+  manager.setup({ install_root_dir = vim.env.RENORM_DATA .. "/mason", PATH = "skip",
+    max_concurrent_installers = darwin and 8 or 4 })
   local registry = require("mason-registry")
   local wanted, pending, errors = {}, 0, {}
   for _, item in ipairs(vim.fn.readfile(vim.env.RENORM_ROOT .. "/deps/mason.txt")) do
@@ -28,16 +42,24 @@ function M.sync()
     local ready
     registry.refresh(function() ready = true end)
     assert(vim.wait(120000, function() return ready end, 100), "Mason registry refresh timed out")
+    local remaining = {}
     for name, version in pairs(wanted) do
       pending = pending + 1
+      remaining[name] = true
       registry.get_package(name):install({ version = version }, function(success, failure)
         if not success then
           errors[#errors + 1] = name .. ": " .. tostring(failure)
         end
         pending = pending - 1
+        remaining[name] = nil
+        if darwin then io.stderr:write("Mason " .. name .. (success and " installed\n" or " failed\n")) end
       end)
     end
-    assert(vim.wait(300000, function() return pending == 0 end, 100), "Mason installation timed out")
+    if not vim.wait(darwin and 1200000 or 300000, function() return pending == 0 end, 100) then
+      local names = vim.tbl_keys(remaining)
+      table.sort(names)
+      error("Mason installation timed out: " .. table.concat(names, ", "))
+    end
     assert(#errors == 0, table.concat(errors, "\n"))
   end
   require("nvim-treesitter").install(parsers):wait(300000)
@@ -60,12 +82,7 @@ function M.prune(names)
 end
 
 function M.check()
-  local lock = vim.json.decode(table.concat(vim.fn.readfile(vim.env.RENORM_CONFIG .. "/lazy-lock.json"), "\n"))
-  for name, spec in pairs(lock) do
-    local result = vim.system({ "git", "-C", vim.env.RENORM_DATA .. "/lazy/" .. name, "rev-parse", "HEAD" },
-      { text = true }):wait()
-    assert(result.code == 0 and vim.trim(result.stdout) == spec.commit, "Locked plugin not available: " .. name)
-  end
+  check_plugins()
   for _, parser in ipairs(parsers) do
     assert(vim.treesitter.language.add(parser), "Missing parser: " .. parser)
   end

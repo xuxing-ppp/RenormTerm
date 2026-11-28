@@ -38,7 +38,8 @@ PASTE_START, PASTE_END = 0x601, 0x602
 def configure_keys():
     # ncurses typically registers only the application-cursor sequences (SS3)
     # for xterm-256color. A multiplexer or SSH client can send CSI instead.
-    define_key = ctypes.CDLL(_curses.__file__).define_key
+    # A built-in _curses exposes its linked ncurses symbols through the process.
+    define_key = ctypes.CDLL(getattr(_curses, "__file__", None)).define_key
     define_key.argtypes = (ctypes.c_char_p, ctypes.c_int)
     define_key.restype = ctypes.c_int
     for suffix, key in zip(b"ABCD", (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_RIGHT, curses.KEY_LEFT)):

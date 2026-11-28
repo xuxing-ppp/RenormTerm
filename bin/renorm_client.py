@@ -1,5 +1,6 @@
 """Bind project actions to the foreground client that received the key."""
 
+from contextlib import contextmanager
 import errno
 import fcntl
 import os
@@ -33,11 +34,38 @@ class Client:
                 print(f"renorm: {error}", flush=True)
                 os._exit(1)
         self.status = None
+        self.startup_input = False
 
-    def wait(self, control):
+    @contextmanager
+    def terminal_mode(self):
         previous = signal.signal(signal.SIGWINCH, self.resize)
         try:
             tty.setraw(self.input)
+            yield
+        finally:
+            signal.signal(signal.SIGWINCH, previous)
+            termios.tcsetattr(self.input, termios.TCSADRAIN, self.settings)
+
+    def drain_startup(self):
+        while select.select([self.master], [], [], 0)[0]:
+            try:
+                output = os.read(self.master, 65536)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                output = b""
+            if not output:
+                raise RuntimeError("The workspace client exited during startup")
+            write_all(self.output, output)
+        if select.select([self.input], [], [], 0)[0]:
+            payload = os.read(self.input, 65536)
+            if not payload:
+                raise RuntimeError("The project client terminal disconnected")
+            self.startup_input = True
+            write_all(self.master, payload)
+
+    def wait(self, control):
+        with self.terminal_mode():
             while self.status is None:
                 ready, _, _ = select.select([self.master, self.input, control], [], [])
                 if self.master in ready:
@@ -52,6 +80,10 @@ class Client:
                     write_all(self.output, output)
                 if control in ready:
                     request = control.recv(8)
+                    if request == b"detach":
+                        # This is our unreaped direct child, so its PID cannot be reused.
+                        os.kill(self.pid, signal.SIGTERM)
+                        continue
                     key = {
                         b"popup": b"\x1b[20~", b"left": b"\x1b[15~",
                         b"down": b"\x1b[17~", b"up": b"\x1b[18~",
@@ -67,9 +99,7 @@ class Client:
                     write_all(self.master, payload)
             _, self.status = os.waitpid(self.pid, 0)
             return os.waitstatus_to_exitcode(self.status)
-        finally:
-            signal.signal(signal.SIGWINCH, previous)
-            termios.tcsetattr(self.input, termios.TCSADRAIN, self.settings)
+
 
     def resize(self, *_):
         size = fcntl.ioctl(self.input, termios.TIOCGWINSZ, b"\0" * 8)

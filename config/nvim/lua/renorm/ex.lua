@@ -40,7 +40,8 @@ end
 
 local function handler(line)
   local ok, cmd = pcall(api.nvim_parse_cmd, line, {})
-  if not ok or cmd.nextcmd ~= "" then return end
+  if not ok or (cmd.nextcmd or "") ~= "" then return end
+  cmd.range = cmd.range or {}
   local name = cmd.cmd
   if name == "quit" or name == "close" or name == "only" then
     local win = window_target(cmd)

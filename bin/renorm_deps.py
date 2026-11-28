@@ -105,10 +105,10 @@ class Dependencies:
         self.brew = {}
         if host.DARWIN:
             self.packages = {name: None for name in self.packages
-                             if name not in ("gio", "systemctl", "systemd-run")}
+                             if name not in ("gio", "systemctl", "systemd-run", "timg")}
             self.libraries = {"utf8proc": host.utf8proc()}
-            self.brew = {"tmux": "tmux", "timg": "timg", "utf8proc": "utf8proc"}
-        self.names = sorted(self.packages.keys() | self.requirements.keys())
+            self.brew = {"tmux": "tmux", "utf8proc": "utf8proc"}
+        self.names = sorted((self.packages.keys() | self.requirements.keys()) - ({"timg"} if host.DARWIN else set()))
         self.receipt = app.STATE / "dependencies.json"
         self.records = app.Manager.read_json(self.receipt) or {"apt": {}, "files": {}, "transactions": []}
         self.base_path = self.public_path()

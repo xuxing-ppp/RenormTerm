@@ -27,7 +27,7 @@ local function trash_roundtrip(picker, path)
   -- GIO rejects trashing files on some temporary mounts. Use the same Trash
   -- structure under this run's XDG directory to test the real undo path.
   local system = vim.system
-  vim.system = function(command, ...)
+  if uv.os_uname().sysname == "Linux" then vim.system = function(command, ...)
     if command[1] ~= "gio" or command[2] ~= "trash" then return system(command, ...) end
     assert(command[4] == path)
     local trash = vim.env.XDG_DATA_HOME .. "/Trash"
@@ -37,7 +37,7 @@ local function trash_roundtrip(picker, path)
     assert(vim.fn.writefile({ "[Trash Info]", "Path=" .. vim.uri_from_fname(path):sub(8) },
       trash .. "/info/fixture.trashinfo") == 0)
     return { wait = function() return { code = 0 } end }
-  end
+  end end
   picker:action("renorm_trash")
   api.nvim_feedkeys("y", "mx", false)
   wait("item moved to Trash", function() return not uv.fs_lstat(path) end)
@@ -617,6 +617,14 @@ api.nvim_create_autocmd("VimEnter", { once = true, callback = function()
     local ok, err = xpcall(test, debug.traceback)
     if not ok then io.stderr:write(err, "\n"); vim.cmd.cquit() end
     print("Workspace UI checks passed.")
-    vim.cmd.qa()
+    if vim.env.RENORM_BROWSE_RESULT then
+      -- The browser publishes its result from the normal exit callback.
+      vim.defer_fn(function()
+        io.stderr:write("Browser did not exit after the requested action\n")
+        vim.cmd.cquit()
+      end, 4000)
+    else
+      vim.cmd.qa()
+    end
   end)
 end })

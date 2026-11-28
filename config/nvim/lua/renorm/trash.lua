@@ -1,7 +1,13 @@
 local M = {}
 local uv = vim.uv
 local join = vim.fs.joinpath
-local supported = uv.os_uname().sysname == "Linux"
+local system = uv.os_uname().sysname
+
+local function native(...)
+  local result = vim.system({ join(vim.env.RENORM_DATA, "native/renorm-macos"), ... }, { text = true }):wait()
+  if result.code ~= 0 then return nil, vim.trim(result.stderr) end
+  return result.stdout
+end
 
 local function same_file(a, b)
   return a and b and a.dev == b.dev and a.ino == b.ino
@@ -49,7 +55,15 @@ local function matching_entries(path, stat)
 end
 
 function M.put(path, stat)
-  if not supported then return nil, "System Trash is unavailable on this platform." end
+  if system == "Darwin" then
+    local result, err = native("trash", path, stat.dev .. ":" .. stat.ino)
+    if not result then return nil, err end
+    local entry = vim.json.decode(result)
+    if entry.warning then return false, entry.warning end
+    entry.path = path
+    return entry
+  end
+  if system ~= "Linux" then return nil, "System Trash is unavailable on this platform." end
   if vim.fn.executable("gio") ~= 1 then return nil, "System Trash is unavailable (gio not found)." end
   local before = matching_entries(path, stat)
   local result = vim.system({ "gio", "trash", "--", path }, { text = true }):wait()
@@ -67,7 +81,11 @@ function M.put(path, stat)
 end
 
 function M.restore(entry)
-  if not supported then return nil, "System Trash is unavailable on this platform." end
+  if system == "Darwin" then
+    local result, err = native("restore", entry.file, entry.path, entry.identity, entry.parent)
+    return result ~= nil, err
+  end
+  if system ~= "Linux" then return nil, "System Trash is unavailable on this platform." end
   if uv.fs_lstat(entry.path) then return nil, "Original path already exists: " .. entry.path end
   if not same_file(entry.stat, uv.fs_lstat(entry.file)) or original_path(entry.info, entry.mount) ~= entry.path then
     return nil, "Trash entry is no longer available: " .. entry.path

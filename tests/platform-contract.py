@@ -2,6 +2,7 @@
 """Contracts shared by local and CI platform checks."""
 
 from contextlib import redirect_stdout
+import hashlib
 import io
 import json
 import os
@@ -111,15 +112,18 @@ class PlatformTests(unittest.TestCase):
             base = Path(folder)
             env = dict(os.environ, XDG_STATE_HOME=folder, RENORM_PYTHON=sys.executable)
             managed = base / "renormterm/managed"
-            managed.mkdir(parents=True)
-            (managed / "index.json").write_text("{}")
+            managed.mkdir(mode=0o700, parents=True)
+            workspace = "renormterm-" + hashlib.sha256(os.fsencode(base)).hexdigest()[:12]
+            index = json.dumps({"version": 2, "workspaces": {workspace: {"path": str(base)}},
+                                "terminals": {"f" * 32: {"workspace": workspace, "name": "Unknown", "created": 0}}})
+            (managed / "index.json").write_text(index)
             (managed.parent / "deployment.json").write_text(json.dumps({"root": str(ROOT)}))
             for args in (("stop",), ("_terminal_close", "unknown"), ("uninstall",)):
                 result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", *args],
                                         env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("unavailable", result.stderr)
-                self.assertEqual((managed / "index.json").read_text(), "{}")
+                self.assertRegex(result.stderr, "unavailable|Could not verify")
+                self.assertEqual((managed / "index.json").read_text(), index)
 
     @unittest.skipUnless(host.DARWIN, "Darwin capability status")
     def test_unsupported_is_not_a_missing_systemd_dependency(self):

@@ -4,7 +4,7 @@ A minimal, unified terminal workspace for scientific computing and development.
 
 > Integrate out redundancy. Retain the essential degrees of freedom.
 
-RenormTerm opens project folders over SSH. Zellij provides the project interface and reconnects after a drop. Neovim provides editing, the file tree, and a shared tab bar for files and terminals. A private tmux server keeps project terminals and jobs running independently of the interface. Lazygit handles repository operations. TermPDF reads PDF and typeset previews, and timg displays images in the same preview pane.
+RenormTerm opens project folders over SSH. Zellij provides the project interface and reconnects after a drop. Neovim provides editing, the file tree, and a shared tab bar for files and terminals. A private tmux server keeps project terminals and jobs running independently of the interface. Lazygit handles repository operations. TermPDF reads PDF and typeset previews, and images use the same preview pane (timg on Linux and AppKit on macOS).
 
 ## Install and start
 
@@ -212,23 +212,42 @@ cargo build --locked --release --target wasm32-wasip1 --manifest-path config/zel
 cp config/zellij/popup/target/wasm32-wasip1/release/renorm-popup.wasm config/zellij/popup/renorm-popup.wasm
 ```
 
-### Cross-platform foundation checks
+### macOS deployment and checks
 
-The Apple Silicon foundation can inspect and plan dependencies with `renorm doctor`
-and `renorm install --dry-run`. Managed workspaces and automatic reclamation
-remain unavailable on macOS. The smoke test uses separate private sockets and
-does not require a Neovim deployment.
+On Apple Silicon, run `./bin/renorm install --private --pilot --dry-run` from the
+checkout to review dependencies, then rerun without `--dry-run` to install.
+If you already downloaded the locked release assets listed in `deps/tools.json`,
+pass `--archives DIR` to reuse them with the same SHA-256 checks.
+The installer uses the existing zsh configuration. To enable the commands in
+ordinary interactive zsh sessions, source the following from your `.zshrc`:
+
+```zsh
+[[ -r "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.zsh" ]] && source "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.zsh"
+```
+
+Run `renorm [path]` for a workspace and `rb [path]` for the standalone browser.
+Use Close to save the layout and leave persistent shells running. Exit a zsh
+terminal normally to save its history and mark its tab as exited. A closed shell
+can have unverified descendants, so its recovery data is retained. Stop,
+Forget and automatic reclamation are unavailable on macOS.
+
+After installation, use the deployed Python 3.12+ interpreter for the following
+checks. The host test uses an independent runtime copy, private sockets and
+temporary projects.
 
 ```bash
 python3 -B tests/dependencies.py
 python3 -B tests/project-unit.py
 python3 -B tests/platform-contract.py
-python3 -B tests/session-smoke.py --zellij /absolute/path/to/private/zellij
+bash tests/workspace-ui.sh
+python3 -B tests/project-darwin.py
 ```
 
+For the separate multiplexer smoke test, run
+`python3 -B tests/session-smoke.py --zellij /absolute/path/to/private/zellij`.
 Pass `--ssh localhost` for a host with an existing trusted host key. To enter a
-password for each separate SSH connection, add `--ssh-interactive` and run from
-a local terminal. Use `--tmux-only` to check tmux when Zellij is unavailable.
+password for each SSH connection, add `--ssh-interactive` and run from a local
+terminal. Use `--tmux-only` to run without Zellij.
 
 Run the Ubuntu host regression from the candidate commit in a separate Git
 worktree. Give the tests a copy of the installed editor runtime, since the

@@ -69,7 +69,16 @@ def copy_runtime(source, target):
 
 
 def preview_ended(pid):
-    return LINUX and not (Path("/proc") / pid).exists()
+    if LINUX:
+        return not (Path("/proc") / pid).exists()
+    if DARWIN and int(pid) > 0:
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            return True
+        except (PermissionError, OverflowError):
+            pass
+    return False
 
 
 def require_managed():
@@ -79,7 +88,8 @@ def require_managed():
 
 def diagnose_processes(env, manager, reclaim_status):
     if not MANAGED:
-        print("Managed project processes: unsupported")
+        print("Managed workspaces: available (normal Close and persistent terminals)")
+        print("Project process classification and forced stop: unsupported")
         print("Automatic terminal reclamation: unsupported")
         return set()
     systemd = shutil.which("systemctl", path=env["PATH"])
