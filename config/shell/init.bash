@@ -4,11 +4,20 @@ case ":$PATH:" in
     *) export PATH="$HOME/.local/bin:$PATH" ;;
 esac
 
-y() {
+# A shell reloading this file may still have the old RenormTerm function.
+if declare -F y >/dev/null && (
+    shopt -s extdebug
+    read -r _ _ source_file < <(declare -F y)
+    [[ $source_file -ef ${BASH_SOURCE[0]} ]]
+); then
+    unset -f y
+fi
+
+function rb {
     local result selection action="" directory="" status=0 temp_dir=${XDG_RUNTIME_DIR:-}
     [[ $temp_dir == /* && -d $temp_dir ]] || temp_dir=${TMPDIR:-}
     [[ $temp_dir == /* && -d $temp_dir ]] || temp_dir=/tmp
-    result=$(mktemp -d "$temp_dir/renorm-y.XXXXXX") || return
+    result=$(mktemp -d "$temp_dir/renorm-rb.XXXXXX") || return
     selection=$result/selection
     renorm _browse "$selection" "${1:-.}" || status=$?
     if [[ $status -eq 0 && -f $selection ]]; then

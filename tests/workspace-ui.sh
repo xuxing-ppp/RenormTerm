@@ -44,6 +44,48 @@ nvim() {
     if rg -q 'Error executing (lua|callback)|E[0-9]+:' "$output"; then return 1; fi
 }
 cd "$temp/project"
+(
+    # Model the installed shell link and reload it after replacing the old init.
+    mkdir "$temp/shell checkout"
+    ln -s "$temp/shell checkout" "$temp/installed-shell"
+    printf 'y() { :; }\n' >"$temp/shell checkout/init.bash"
+    source "$temp/installed-shell/init.bash"
+    alias y='printf user-alias'
+    cp "$repo/config/shell/init.bash" "$temp/shell checkout/init.bash"
+    source "$temp/shell checkout/init.bash"
+    [[ -z $(declare -F y) && -z $(declare -F ry) ]]
+    [[ $(alias y) == "alias y='printf user-alias'" ]]
+    y() { printf user-function; }
+    source "$temp/installed-shell/init.bash"
+    [[ $(y) == user-function ]]
+
+    mkdir "$temp/browser target"
+    renorm() {
+        case $1 in
+            _browse)
+                [[ $3 == "$start" ]] || return 1
+                if [[ -n $test_action ]]; then
+                    printf '%s\0%s\0' "$test_action" "$temp/browser target" >"$2"
+                fi
+                ;;
+            --)
+                [[ $2 == "$temp/browser target" ]] || return 1
+                opened=1
+                ;;
+            *) return 1 ;;
+        esac
+    }
+    start=. test_action=
+    rb
+    [[ $PWD == "$temp/project" ]]
+    start="$temp/browser target" test_action=cd
+    rb "$start"
+    [[ $PWD == "$start" ]]
+    test_action=open opened=0
+    rb "$start"
+    [[ $opened == 1 ]]
+    [[ -z $(find "$XDG_RUNTIME_DIR" -name 'renorm-rb.*' -print -quit) ]]
+)
 printf '[]\n' >"$temp/state/terminals.json"
 nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_LUA)'
 printf 'restored\n' >"$temp/project/restored.txt"

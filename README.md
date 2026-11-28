@@ -30,7 +30,9 @@ Use `--dry-run` to preview the plan and repeat `--dep NAME=shared|private|manual
 
 The links in `$XDG_CONFIG_HOME/renormterm` point into the checkout. Run the installer again if the checkout moves. `renorm` opens the current directory. `renorm <path>` opens the specified folder. Symlink aliases open the same project, and a Git subdirectory can be its own project. Use `renorm -- <path>` for folders named like CLI commands.
 
-From Bash, `y [directory]` opens the file browser. In the list, press `.` on a directory to make it the current browsing directory, `q` to change the parent shell to that directory, or `o` to open it as a project. `Q` and Escape cancel. Enter opens or expands the selected item using the usual browser behavior.
+From Bash, `rb [path]` opens Renorm Browser, the standalone file browser. Omitting the path starts in the current directory. In the list, press `.` on a directory to make it the current browsing directory, `q` to change the parent shell to that directory, or `o` to open it as a project. `Q` and Escape cancel. Enter opens or expands the selected item using the usual browser behavior.
+
+An existing installation picks up `rb` in new Bash shells. To refresh a running Bash shell in place, run `source "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.bash"`. This removes the old `y` function if it came from the RenormTerm script.
 
 ## Keys
 
@@ -99,7 +101,7 @@ In a RenormTerm editor split, `:q`, `:quit`, and `:close` close a split and move
 
 ### File tree
 
-In the workspace tree and `y` browser, use a or A, or the header buttons, to add a file or folder. Creation uses the selected directory or file's parent, with the tree's starting root as a fallback. The workspace opens a new file. The `y` browser reveals it and stays open.
+In the workspace tree and `rb` browser, use a or A, or the header buttons, to add a file or folder. Creation uses the selected directory or file's parent, with the tree's starting root as a fallback. The workspace opens a new file. The `rb` browser reveals it and stays open.
 
 | Key in tree | Action |
 | --- | --- |
@@ -116,7 +118,7 @@ In the workspace tree and `y` browser, use a or A, or the header buttons, to add
 
 Right-click a node for **Move to Trash** and **Undo Delete**. The deletion dialog shows the target path and starts on **Cancel**. Click a choice, use the arrow keys and Enter, or press Esc to cancel. The project root and its ancestors are protected. If system Trash fails, RenormTerm reports the error.
 
-Press `u` repeatedly to restore items in reverse deletion order. Undo refreshes the file tree after restoring an item and keeps any file or directory already at the original path. **Undo Delete** is disabled when the session has no deletions to undo. Neovim's editor undo still uses `u`. Replacing an existing destination during a move or rename asks for confirmation. Relative paths use the project root in the workspace and the browser’s starting directory in an independent `y` browser.
+Press `u` repeatedly to restore items in reverse deletion order. Undo refreshes the file tree after restoring an item and keeps any file or directory already at the original path. **Undo Delete** is disabled when the session has no deletions to undo. Neovim's editor undo still uses `u`. Replacing an existing destination during a move or rename asks for confirmation. Relative paths use the project root in the workspace and the browser’s starting directory in `rb`.
 
 The tree title shows the browsing directory relative to the project root. The tree restores a saved browsing directory if it still resolves inside the project. Use **Browse Here** and **Reset to Initial Root** in the context menu to change the tree view. Use `w o` or `w p` to switch projects. The current tree's browsing directory, Neovim's working directory, and each terminal's working directory can differ. Project file and content search, Git, and new terminals start from the project root.
 
@@ -193,7 +195,7 @@ Typst PDF previews debounce typing and keep the last good rendering after errors
 - `renorm clean --dry-run` lists disposable RenormTerm runtime items. Run without the flag to remove them.
 - Save work and stop projects before `renorm uninstall`. Preview its scope with `--dry-run`. Uninstall asks before deleting saved recovery records. For scripts, `--confirm-remove-recovery` approves that deletion while retaining the checks for live sessions and tasks. Uninstall keeps the checkout, user overrides and shared software by default. Run `renorm uninstall --dry-run --remove-shared NAME` to preview optional removal of recorded shared additions. Repeat `--remove-shared` as needed. APT removals are simulated and checked for reverse dependencies. Scripts use `--confirm-remove-shared` to approve the optional removal. Shared releases remain directly runnable after default uninstall.
 - Existing managed terminals and their task scopes are reused during migration. Legacy outer shell panes remain live. Save work and exit those shells when safe before closing the last project client. Old editor recovery files remain available for manual recovery if their contents could not be imported as static layout data.
-- `./bin/renorm install --pilot` deploys without editing Bash startup; inside RenormTerm, its shell still provides `y`. The `--local` flag uses a pre-provisioned RenormTerm runtime for offline migration checks.
+- `./bin/renorm install --pilot` leaves Bash startup unchanged. RenormTerm shells still provide `rb`. The `--local` flag uses a pre-provisioned RenormTerm runtime for offline migration checks.
 
 ## SSH graphics and known limits
 

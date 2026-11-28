@@ -817,6 +817,7 @@ def main():
     args = sys.argv[2:]
     if action in ("-h", "--help", "help"):
         print("""Usage: renorm [path]
+       rb [path] (standalone file browser in Bash)
        renorm ls [-a] | la
        renorm close [path]
        renorm stop [path]
@@ -842,7 +843,8 @@ Use :IdeTerminalPin in a terminal tab to keep that shell.""")
                 modes.add_argument("--" + mode, dest="mode", action="store_const", const=mode)
             parser.add_argument("--dep", action="append", default=[], type=dependency_override, metavar="NAME=MODE")
             parser.add_argument("--local", action="store_true", help="Use already prepared dependencies")
-            parser.add_argument("--pilot", action="store_true", help="Leave the Bash startup file alone")
+            parser.add_argument("--pilot", action="store_true",
+                                help="Leave Bash startup unchanged and provide rb in RenormTerm shells")
         settings = parser.parse_args(args)
         settings.update = action == "update"
         if settings.update and (settings.mode or settings.dep):

@@ -81,12 +81,12 @@ local function test()
     end
     local dir = picker:cwd() .. "/browser folder"
     create_with("A", "browser folder")
-    wait("y expanded the new folder", function()
+    wait("rb expanded the new folder", function()
       local item = picker:current()
       return item and item.file == dir and item.open
     end)
     create_with("a", "browser.txt")
-    wait("y revealed the new file", function()
+    wait("rb revealed the new file", function()
       local item = picker:current()
       return item and item.file == dir .. "/browser.txt"
     end)
