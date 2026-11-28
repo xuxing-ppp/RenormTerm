@@ -118,17 +118,17 @@ class PlatformTests(unittest.TestCase):
                                 "terminals": {"f" * 32: {"workspace": workspace, "name": "Unknown", "created": 0}}})
             (managed / "index.json").write_text(index)
             (managed.parent / "deployment.json").write_text(json.dumps({"root": str(ROOT)}))
-            for args in (("stop",), ("_terminal_close", "unknown"), ("uninstall",)):
+            for args in (("stop", str(base)), ("_terminal_close", "unknown"), ("uninstall",)):
                 result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", *args],
                                         env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 1)
-                self.assertRegex(result.stderr, "unavailable|Could not verify")
+                self.assertRegex(result.stderr, "unavailable|Could not verify|interactive confirmation")
                 self.assertEqual((managed / "index.json").read_text(), index)
 
     @unittest.skipUnless(host.DARWIN, "Darwin capability status")
     def test_unsupported_is_not_a_missing_systemd_dependency(self):
         with redirect_stdout(io.StringIO()) as output:
-            result = host.diagnose_processes({}, None, None)
+            result = host.diagnose_processes({}, lambda: type("Fixture", (), {"machine_epoch": None})(), None)
         self.assertEqual(result, set())
         self.assertIn("Automatic terminal reclamation: unsupported", output.getvalue())
 

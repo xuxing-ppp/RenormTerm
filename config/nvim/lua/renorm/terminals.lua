@@ -211,16 +211,6 @@ local function sync_views()
       local win = windows[buf]
       if not win then
         if job then reset_view(id, buf) end
-      elseif records[id] and records[id].task == "Exited" then
-        if job and not vim.b[buf].renorm_closed then
-          vim.b[buf].renorm_closed = true
-          pcall(vim.fn.jobstop, job)
-        elseif not job and not vim.b[buf].renorm_closed then
-          vim.bo[buf].modifiable = true
-          api.nvim_buf_set_lines(buf, 0, -1, false, { "Shell exited. Terminal history is available." })
-          vim.bo[buf].modifiable = false
-          vim.b[buf].renorm_closed = true
-        end
       elseif records[id] and not job and not vim.b[buf].renorm_closed then
         vim.bo[buf].buftype = ""
         job = api.nvim_buf_call(buf, function()
@@ -295,7 +285,7 @@ end
 
 function M.name(buf)
   local row = records[identifier(buf)]
-  return row and (row.name .. (row.task == "Exited" and " [Exited]" or "") .. (row.pinned and " ⚑" or "")) or nil
+  return row and (row.name .. (row.pinned and " ⚑" or "")) or nil
 end
 
 local function default_sort(a, b)
@@ -368,7 +358,7 @@ function M.select(id, remote)
   end
   local buf = terminal_buffers[id]
   if not buf or not api.nvim_buf_is_valid(buf) then return 0 end
-  if vim.b[buf].renorm_closed and records[id] and records[id].task ~= "Exited" then
+  if vim.b[buf].renorm_closed and records[id] then
     buf = reset_view(id, buf)
   end
   local target = vim.iter(vim.fn.win_findbuf(buf)):find(function(win)
@@ -1009,6 +999,7 @@ function M.action(id, token)
     terminal_right = function() new_terminal("right") end,
     terminal_below = function() new_terminal("below") end,
     history = function() show_history(false) end,
+    terminal_pin = M.pin,
     split_right = function() split("right") end,
     split_below = function() split("below") end,
     save_file = save_current,

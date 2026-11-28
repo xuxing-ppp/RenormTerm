@@ -65,7 +65,12 @@ local function help()
     "Lazygit G opens the GitHub menu. Choose Publish to publish the current repository.",
     "Ctrl-\\ Ctrl-n browses the terminal buffer. i returns to input. t u opens tmux history.",
     ":IdeTerminalPin keeps the current terminal. :IdeTerminalRename names it.",
-    "q or Esc closes this help." })
+  })
+  if vim.uv.os_uname().sysname == "Darwin" then
+    vim.list_extend(lines, { "", "macOS Close releases idle, unpinned shells when they can exit normally.",
+      "Stop, Forget and terminal close can interrupt work in verified panes. Detached processes can continue." })
+  end
+  lines[#lines + 1] = "q or Esc closes this help."
   Snacks.win({
     title = " RenormTerm Keys ", enter = true, width = 0.92, height = 0.88, border = "rounded",
     bo = { modifiable = false, bufhidden = "wipe", filetype = "renorm_help" },

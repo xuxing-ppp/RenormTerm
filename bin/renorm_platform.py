@@ -89,7 +89,9 @@ def require_managed():
 def diagnose_processes(env, manager, reclaim_status):
     if not MANAGED:
         print("Managed workspaces: available (normal Close and persistent terminals)")
-        print("Project process classification and forced stop: unsupported")
+        if DARWIN:
+            print("Close: cooperative shell exit")
+            print("Stop and Forget: close verified tmux panes; detached processes can continue")
         print("Automatic terminal reclamation: unsupported")
         return set()
     systemd = shutil.which("systemctl", path=env["PATH"])

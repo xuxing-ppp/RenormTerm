@@ -771,7 +771,9 @@ class Manager:
                 raise RuntimeError("The project client did not exit cleanly")
             try:
                 if request.get("close"):
-                    self.commit(request["close"])
+                    status = self.commit(request["close"])
+                    if status:
+                        return status
             except (RuntimeError, OSError, sp.SubprocessError) as error:
                 print(f"Could not close project: {error}", file=sys.stderr)
                 fallback = None
@@ -866,29 +868,12 @@ class Manager:
         with self.locked() as data:
             return name in data["workspaces"]
 
-    def workspaces(self):
+    def workspaces(self, *, all=False):
         self.migrate()
         self.discover()
         with self.locked() as data:
             live = self.live()
-            groups = {}
-            for identifier, terminal in data["terminals"].items():
-                row = live.get(identifier) if live is not None else None
-                if live is not None and not row and self.scope("terminal", identifier) == set():
-                    continue
-                task = self.working(identifier, row)
-                if task == "IDLE":
-                    continue
-                names = []
-                if task == "BUSY":
-                    for pid in self.scope("terminal", identifier) or ():
-                        try:
-                            names.append(self.process_name(pid))
-                        except OSError:
-                            continue
-                label = ", ".join(sorted(set(names) - {"bash", "systemd-run"}))
-                groups.setdefault(terminal["workspace"], []).append(
-                    f'{terminal["name"]} {task}' + (f' ({label})' if label else ""))
+            groups = self.workspace_tasks(data, live, all=all)
             rows = []
             for name, record in data["workspaces"].items():
                 panes = self.panes(name)
@@ -904,6 +889,27 @@ class Manager:
                 tasks = groups.get(name, [])
                 rows.append(dict(record, id=name, status=status, active=bool(tasks), tasks="; ".join(tasks)))
             return rows
+
+    def workspace_tasks(self, data, live, *, all=False):
+        groups = {}
+        for identifier, terminal in data["terminals"].items():
+            row = live.get(identifier) if live is not None else None
+            if live is not None and not row and self.scope("terminal", identifier) == set():
+                continue
+            task = self.working(identifier, row)
+            if task == "IDLE":
+                continue
+            names = []
+            if task == "BUSY":
+                for pid in self.scope("terminal", identifier) or ():
+                    try:
+                        names.append(self.process_name(pid))
+                    except OSError:
+                        continue
+            label = ", ".join(sorted(set(names) - {"bash", "systemd-run"}))
+            groups.setdefault(terminal["workspace"], []).append(
+                f'{terminal["name"]} {task}' + (f' ({label})' if label else ""))
+        return groups
 
     def menu_theme(self):
         theme = os.environ.get("RENORM_MENU_THEME")
@@ -1084,8 +1090,7 @@ class Manager:
                 self.leave_client(name, token, count, payload=payload, destination=destination)
                 return
             try:
-                self.dispatch_commit(payload)
-                return
+                return self.dispatch_commit(payload)
             except reclaim.TerminalRiskChanged as error:
                 with self.locked() as data:
                     current = self.target(data, operation, name)
@@ -1169,8 +1174,11 @@ class Manager:
 
         return set(walk(layout))
 
-    def forget_recovery(self, data, name):
+    def delete_recovery_session(self, name):
         self.zellij("delete-session", name)
+
+    def forget_recovery(self, data, name):
+        self.delete_recovery_session(name)
         socket = self.editor_socket(name)
         if socket.is_socket() and not socket.is_symlink() and socket.stat().st_uid == os.getuid():
             socket.unlink()
@@ -1432,7 +1440,8 @@ class Manager:
             if action == "ls":
                 parser.add_argument("-a", "--all", action="store_true")
             options = parser.parse_args(args)
-            rows = [row for row in self.workspaces() if action == "la" or options.all or row["active"]]
+            rows = [row for row in self.workspaces(all=action == "la" or options.all)
+                    if action == "la" or options.all or row["active"]]
             col = display.Column
             columns = (col("path", "Project", minimum=9), col("status", "Status", status=True),
                        col("tasks", "Tasks", minimum=10))
@@ -1444,7 +1453,7 @@ class Manager:
             parser.add_argument("path", nargs="?", default=".")
             name = self.project_for(parser.parse_args(args).path)
             token = self.identify_client(name) if action == "close" and self.origin() == name else None
-            self.prepare(action, name, token=token)
+            return self.prepare(action, name, token=token)
 
     def internal(self, action, args):
         if action == "_terminal_new":

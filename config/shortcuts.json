@@ -15,6 +15,7 @@
     ["t r","terminal_right","New terminal to the right","Neovim workspace"],
     ["t b","terminal_below","New terminal below","Neovim workspace"],
     ["t u","history","Terminal history","Focused terminal"],
+    ["t p","terminal_pin","Toggle terminal Pin","Focused terminal"],
     ["l s","split_right","Split side by side","Neovim workspace"],
     ["l v","split_below","Split top to bottom","Neovim workspace"],
     ["l h","left","Focus left",null,["l Left"]],

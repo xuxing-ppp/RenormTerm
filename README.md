@@ -64,6 +64,7 @@ Use Space in Neovim Normal mode or Ctrl-r anywhere in the RenormTerm workspace, 
 | `t r` | New terminal to the right | Neovim workspace |
 | `t b` | New terminal below | Neovim workspace |
 | `t u` | Terminal history | Focused terminal |
+| `t p` | Toggle terminal Pin | Focused terminal |
 | `l s` | Split side by side | Neovim workspace |
 | `l v` | Split top to bottom | Neovim workspace |
 | `l h` / `l Left` | Focus left |  |
@@ -149,15 +150,15 @@ On SSH, choose **Log In**, open the device URL on your local machine, and enter 
 | Command | Behavior |
 | --- | --- |
 | `renorm [path]` | Open, restore, or connect to the folder's project |
-| `renorm ls` | List projects with BUSY or UNKNOWN tasks |
-| `renorm ls -a`, `renorm la` | List all project records |
+| `renorm ls` | Summarize projects with busy or unknown terminals |
+| `renorm ls -a`, `renorm la` | List all retained projects |
 | `renorm close [path]` | Close the current client or close a project with no clients |
 | `renorm stop [path]` | Confirm and stop the project for all clients. Keep only its file layout |
 | `renorm forget [path]` | Confirm, stop the project, and remove its recovery records |
 
-Omitting the path uses the current directory. The lists show project paths and task states. They support `--format table` and `--format tsv`.
+Omitting the path uses the current directory. The project lists support `--format table` and `--format tsv`. Use the IDE's terminal history action for a retained shell.
 
-**Close** leaves other clients in the project. The last explicit Close saves file and terminal tabs, splits, and focus. When automatic reclamation is enabled, only terminals proved idle and unpinned are released. Reopening reconnects to live terminals and recreates released shells in their saved positions. **Stop** closes all the project's terminals and restores only files and their layout next time. **Forget** also removes the project's recovery data and caches. All three operations preserve the project directory and user files. Modified buffers offer Save, Discard, and Cancel when the editor needs to close. Stop and Forget always ask for explicit confirmation. RenormTerm confirmations start on No or Cancel. Move between choices with arrows, Tab, Shift-Tab, or a click. Enter executes the selected choice, the displayed letter executes its choice, and Esc cancels.
+**Close** leaves other clients in the project. The last explicit Close saves file and terminal tabs, splits, and focus. Close may release idle, unpinned terminals through the platform's supported exit mechanism. Reopening reconnects to live terminals and recreates released shells in their saved positions. **Stop** closes the UI and stops terminals where supported. **Forget** also removes project recovery data and caches once no terminal recovery needs retaining. All three operations preserve the project directory and user files. Modified buffers offer Save, Discard, and Cancel when the editor needs to close. Stop and Forget always ask for explicit confirmation. RenormTerm confirmations start on No or Cancel. Move between choices with arrows, Tab, Shift-Tab, or a click. Enter executes the selected choice, the displayed letter executes its choice, and Esc cancels.
 
 **Open Folder** browses from the current project. It lists directories. Press `.` to enter the highlighted directory and `o` to open the current browsing directory. `Q` or Esc cancels. **Recent Projects** searches the ten most recent projects and any additional projects with BUSY or UNKNOWN tasks. Arrow keys and clicks change the selection. Enter switches projects, and Escape cancels. A switch closes the originating client and reuses the same SSH connection. When a shared shell cannot identify the originating client, use Ctrl-r w o or Ctrl-r w p from the client that should switch.
 
@@ -226,10 +227,21 @@ ordinary interactive zsh sessions, source the following from your `.zshrc`:
 ```
 
 Run `renorm [path]` for a workspace and `rb [path]` for the standalone browser.
-Use Close to save the layout and leave persistent shells running. Exit a zsh
-terminal normally to save its history and mark its tab as exited. A closed shell
-can have unverified descendants, so its recovery data is retained. Stop,
-Forget and automatic reclamation are unavailable on macOS.
+On macOS, the last explicit Close requests normal exit from idle, unpinned zsh
+shells. The shell verifies the prompt, pending input and jobs before accepting.
+Reopening recreates released shells at their saved layout and directory, with
+their saved interpreter environment. Pin and SSH disconnect preserve the live
+shell. Shells already running from older releases gain cooperative exit after
+they are started again.
+
+Typing `exit` yourself removes that terminal's tab, history and layout entry.
+Processes detached from a terminal are managed by macOS.
+
+Stop and Forget close the UI, including when there are no terminals. They share
+the same verified private tmux pane closure as explicit terminal close. Closing
+a busy pane can interrupt its work. Unverified panes are retained and reported.
+Detached processes can continue running. Background automatic reclamation
+remains disabled on macOS.
 
 After installation, use the deployed Python 3.12+ interpreter for the following
 checks. The host test uses an independent runtime copy, private sockets and

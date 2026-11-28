@@ -394,8 +394,11 @@ def view(kind, path):
 def verify_macos_helper(runtime):
     helper = runtime / "native/renorm-macos"
     result = run(helper, "probe", capture_output=True, text=True)
-    if result.stdout.strip() != "renorm-macos 1":
+    if result.stdout.strip() != "renorm-macos 4":
         raise RuntimeError("Invalid macOS runtime helper")
+    process = run(helper, "process", str(os.getpid()), capture_output=True, text=True)
+    if not process.stdout.startswith(f"{os.getpid()}:"):
+        raise RuntimeError("Invalid macOS process identity query")
     with tempfile.TemporaryDirectory(prefix="rt-image-") as folder:
         source = Path(folder) / "fixture.svg"
         source.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16">'
@@ -451,8 +454,6 @@ def install_lazy(runtime):
 
 def lock_hash():
     files = ("deps/mason.txt", "config/nvim/lazy-lock.json")
-    if host.DARWIN:
-        files += ("bin/renorm_macos.swift",)
     digest = hashlib.sha256()
     for file in files:
         digest.update((ROOT / file).read_bytes())
@@ -610,7 +611,15 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None):
     saved = deps.saved()
     verified = {name: renorm_deps.signature(path) for name, path in selected.items()}
     repair = host.DARWIN and needs_lua_launcher_repair(RUNTIME_DATA)
-    if not sync and not private and not repair and saved == {"policy": policy, "selected": choices, "verified": verified}:
+    native_stale = False
+    if host.DARWIN:
+        native_source = ROOT / "bin/renorm_macos.swift"
+        native_digest = hashlib.sha256(native_source.read_bytes()).hexdigest()
+        native_stamp = RUNTIME_DATA / "native/.source"
+        native_stale = (not os.access(RUNTIME_DATA / "native/renorm-macos", os.X_OK)
+                        or not native_stamp.is_file() or native_stamp.read_text() != native_digest)
+    if (not sync and not private and not repair and not native_stale
+            and saved == {"policy": policy, "selected": choices, "verified": verified}):
         editor_check(RUNTIME_DATA)
         if not stamp.is_file() or stamp.read_text() != digest:
             Manager.write_file(stamp, digest)
@@ -635,12 +644,13 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None):
             if not Path(target).is_absolute():
                 verified[name] = renorm_deps.signature(stage / target)
         renorm_deps.write_selection(stage, choices, {"policy": policy, "selected": choices, "verified": verified})
-        if host.DARWIN and (sync or not (stage / "native/renorm-macos").is_file()):
+        if native_stale:
             native = stage / "native"
             native.mkdir(exist_ok=True)
             env = dict(os.environ, CLANG_MODULE_CACHE_PATH=str(temp / "clang-cache"))
             run("/usr/bin/swiftc", "-O", "-module-cache-path", temp / "swift-cache",
-                ROOT / "bin/renorm_macos.swift", "-o", native / "renorm-macos", env=env)
+                native_source, "-o", native / "renorm-macos", env=env)
+            (native / ".source").write_text(native_digest)
         if sync:
             install_lazy(stage)
         elif repair:
@@ -775,6 +785,8 @@ def clean(dry_run):
         raise RuntimeError("No deployment for this checkout is registered")
     if manager().store.exists() and host.MANAGED:
         manager().reap(dry=dry_run)
+    elif host.DARWIN and manager().store.exists():
+        manager().clean_exits(dry=dry_run)
     plugins = json.loads((ROOT / "config/nvim/lazy-lock.json").read_text())
     packages = {line.split("@", 1)[0] for line in (ROOT / "deps/mason.txt").read_text().splitlines()}
     previews = [CACHE / "preview"]
@@ -927,7 +939,9 @@ def main():
        renorm update | doctor [--full] | clean | uninstall | graphics-check
        renorm test-reap [--dry-run]""")
         if host.DARWIN:
-            print("\nClose saves the layout and keeps live shells running. Exit a shell to save its history.")
+            print("macOS Close can exit idle, unpinned shells cooperatively. Pin keeps a shell running.\n"
+                  "Stop, Forget and terminal close can interrupt work in verified tmux panes.\n"
+                  "Detached processes can continue running.")
         else:
             print("\nClose can release confirmed idle shells. Unsubmitted input may be lost.\n"
                   "Use :IdeTerminalPin in a terminal tab to keep that shell.")
@@ -1000,8 +1014,6 @@ def main():
     internal = action.startswith("_terminal_") or action in (
         "_schedule_reap", "_reap_terminals", "_thaw_terminal", "_thaw_explicit", "_commit", "_manage")
     if management or internal:
-        if host.DARWIN and action in ("stop", "forget"):
-            raise RuntimeError(f"{action} is unavailable on macOS. Use renorm close or exit the shell normally.")
         if host.DARWIN and action in ("_schedule_reap", "_reap_terminals", "_thaw_terminal", "_thaw_explicit"):
             host.require_managed()
     if management or internal or (action == "doctor" and host.LINUX):
