@@ -14,3 +14,4 @@ __pycache__/
 .local/
 device/
 /config/zellij/popup/target/
+/config/shell/zsh/.zsh_history

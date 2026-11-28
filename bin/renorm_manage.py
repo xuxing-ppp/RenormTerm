@@ -183,7 +183,7 @@ class Manager:
         return None
 
     def tmux(self, *args, start=False):
-        self.app.zellij_env(True)
+        self.app.zellij_env(start)
         argv = [self.app.tool_command("tmux"), "-u", "-S", self.socket, "-f", self.app.ROOT / "config/tmux.conf"]
         if start:
             argv = self.scoped("backend") + argv

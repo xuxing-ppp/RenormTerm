@@ -2,11 +2,12 @@
 """Exercise the deployed macOS workspace with its own sockets, PTYs and projects."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 import importlib.machinery
 import importlib.util
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import shlex
 import subprocess
 import sys
@@ -103,6 +104,17 @@ def smoke(base, runtime, stack, ssh_config=None):
     pid = manager.live()[identifier][2]
     manager.tmux("send-keys", "-t", "=" + identifier + ":", "printf 'renorm-darwin-history\\n'", "Enter")
     wait("Shell command did not run", lambda: "\nrenorm-darwin-history\n" in command("_terminal_history", identifier))
+    # Force a runtime swap using the verified copy while the editor and shell
+    # are live. The CLI's clean-checkout gate is independent of this transaction.
+    (app.RUNTIME_DATA / ".locks").unlink()
+    with (base / "update.log").open("w") as log, redirect_stdout(log):
+        app.install(SimpleNamespace(update=True, local=True, mode=None, dep=[],
+                                    archives=None, pilot=True, dry_run=False))
+    assert manager.live()[identifier][2] == pid
+    assert manager.editor(first_name, "1") == "1"
+    assert "\nrenorm-darwin-history\n" in command("_terminal_history", identifier)
+    assert (app.RUNTIME_DATA / ".locks").read_text() == app.lock_hash()
+    print("Darwin live editor and persistent terminal survived a runtime swap.")
     tokens = manager.client_records(first_name)
     token = min(tokens, key=lambda key: tokens[key]["opened"])
     manager.prepare("close", first_name, token=token)
@@ -155,6 +167,7 @@ def smoke(base, runtime, stack, ssh_config=None):
     script = base / "detached.py"
     script.write_text("""import os, time
 from pathlib import Path
+from types import SimpleNamespace
 
 base = Path(__file__).parent
 deadline = time.monotonic() + 35

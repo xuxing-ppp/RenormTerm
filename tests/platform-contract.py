@@ -121,7 +121,7 @@ class PlatformTests(unittest.TestCase):
             index = json.dumps({"version": 2, "workspaces": {workspace: {"path": str(base)}},
                                 "terminals": {"f" * 32: {"workspace": workspace, "name": "Unknown", "created": 0}}})
             (managed / "index.json").write_text(index)
-            (managed.parent / "deployment.json").write_text(json.dumps({"root": str(ROOT)}))
+            (managed.parent / "deployment.json").write_text(json.dumps({"root": str(ROOT), "links": {}}))
 
             def renorm(*args):
                 return subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", *args],
@@ -152,6 +152,20 @@ class PlatformTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(message, result.stderr)
                 self.assertEqual((managed / "index.json").read_text(), index)
+
+            saved = json.loads(index)
+            saved["terminals"]["f" * 32].update(saved=True, exit="released")
+            (managed / "index.json").write_text(json.dumps(saved))
+            preview = renorm("uninstall", "--dry-run")
+            self.assertEqual(preview.returncode, 0, preview.stderr)
+            self.assertIn("Remove saved RenormTerm data", preview.stdout)
+            self.assertTrue((managed / "index.json").is_file())
+            unconfirmed = renorm("uninstall")
+            self.assertEqual(unconfirmed.returncode, 1)
+            self.assertIn("--confirm-remove-recovery", unconfirmed.stderr)
+            result = renorm("uninstall", "--confirm-remove-recovery")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(managed.exists())
 
     @unittest.skipUnless(host.DARWIN, "Darwin capability status")
     def test_unsupported_is_not_a_missing_systemd_dependency(self):

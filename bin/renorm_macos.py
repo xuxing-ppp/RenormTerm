@@ -212,7 +212,7 @@ class DarwinManager(Manager):
             return "BUSY"
         return "IDLE" if observed == "waiting" and mark.phase == "prompt" else "UNKNOWN"
 
-    def settle_exits(self, data, live, *, workspace=None):
+    def settle_exits(self, data, live, *, workspace=None, dry=False):
         if live is None:
             return
         for identifier, record in list(data["terminals"].items()):
@@ -227,13 +227,18 @@ class DarwinManager(Manager):
                 mark = self.read_terminal_checkpoint(identifier)
                 if (mark and mark.phase == "released" and mark.pid == record.get("shell_pid")
                         and record.get("boot") == self.boot and mark.identity.startswith(f"{mark.pid}:")):
-                    record.update(cwd=mark.cwd, environment=mark.environment, saved=True)
+                    if not dry:
+                        record.update(cwd=mark.cwd, environment=mark.environment, saved=True)
                     outcome = "released"
                 else:
                     outcome = "ended"
-                record["exit"] = outcome
-                self.write_index(data)
+                if not dry:
+                    record["exit"] = outcome
+                    self.write_index(data)
             if not outcome:
+                continue
+            if dry:
+                print(f"Clean up {outcome} terminal {identifier}")
                 continue
             if outcome == "ended":
                 layout = self.path(name) / "layout.json"
@@ -252,13 +257,12 @@ class DarwinManager(Manager):
             if outcome == "ended" and identifier in data["terminals"]:
                 self.delete_terminal(data, identifier)
                 self.write_index(data)
-        if not live:
+        if not dry and not live:
             self.tidy_backend()
 
     def clean_exits(self, dry=False):
-        if not dry:
-            with self.locked() as data:
-                self.settle_exits(data, self.live())
+        with self.locked() as data:
+            self.settle_exits(data, self.live(), dry=dry)
 
     def terminals(self, workspace=None):
         with self.locked() as data:

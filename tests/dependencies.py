@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regression tests for tool selection and shared/non-owned cleanup."""
 
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import io
@@ -112,6 +112,70 @@ class DependencyTests(unittest.TestCase):
                 app.setup_runtime(self.deps, {}, {}, {"default": "private"}, True)
         self.assertEqual((self.runtime / "marker").read_text(), "previous")
         self.assertEqual(list(self.home.glob(".candidate-*")), [])
+
+    def test_install_rolls_back_after_deployment_record_write_fails(self):
+        marker = self.runtime / "marker"
+        marker.write_text("previous")
+        manifest = self.home / "deployment.json"
+        manifest.write_text("{}")
+        entry = self.public / "renorm"
+        target = self.home / "checkout/bin/renorm"
+        options = SimpleNamespace(dry_run=False, local=True, archives=None, pilot=True)
+        with patch.multiple(app, DATA=self.home, RUNTIME_DATA=self.runtime,
+                            MANIFEST=manifest, STATE=self.home), \
+                patch.object(app, "paths", return_value={entry: target}), \
+                patch.object(app, "dependency_plan", return_value=(self.deps, {}, {}, {})), \
+                patch.object(app, "run", return_value=SimpleNamespace(stdout="candidate")), \
+                patch.object(app, "editor_check"), \
+                patch.object(app, "replace_file", side_effect=OSError("record write failed")), \
+                redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(OSError, "record write failed"):
+                app.install(options)
+        self.assertEqual(marker.read_text(), "previous")
+        self.assertEqual(list(self.runtime.iterdir()), [marker])
+        self.assertEqual(manifest.read_text(), "{}")
+        self.assertFalse(entry.is_symlink())
+        self.assertEqual(list(self.home.glob(".candidate-*")), [])
+
+    def test_bash_hook_only_removes_recorded_installer_block(self):
+        shell = self.home / ".bashrc"
+        initial = b"# user configuration"
+        shell.write_bytes(initial)
+        with patch.object(app, "HOME", self.home), redirect_stdout(io.StringIO()):
+            with ExitStack() as rollback:
+                record = app.install_bash_hook(rollback)
+                rollback.pop_all()
+            installed = shell.read_bytes()
+            app.remove_bash_hook(record, True)
+            self.assertEqual(shell.read_bytes(), installed)
+            app.remove_bash_hook(record, False)
+            self.assertEqual(shell.read_bytes(), initial)
+            shell.write_bytes(app.HOOK)
+            with ExitStack() as rollback:
+                self.assertIsNone(app.install_bash_hook(rollback))
+            app.remove_bash_hook(None, False)
+            self.assertEqual(shell.read_bytes(), app.HOOK)
+
+    def test_brew_plan_installs_each_missing_formula(self):
+        tmux = self.tool(self.public / "tmux", "tmux 3.8")
+        self.deps.names = ["tmux"]
+        self.deps.packages = {"tmux": None}
+        self.deps.libraries = {"utf8proc": "fixture"}
+        self.deps.brew = {"tmux": "tmux", "utf8proc": "utf8proc"}
+        options = SimpleNamespace(mode="private", dep=[], update=False, local=False, dry_run=False)
+        with patch.object(app.host, "DARWIN", True), \
+                patch.object(app.renorm_deps, "Dependencies", return_value=self.deps), \
+                patch.object(app, "check_multiplexer_switch"), \
+                patch.object(self.deps, "scan", return_value=({"utf8proc": None}, set())), \
+                patch.object(self.deps, "candidates", return_value=[tmux]), \
+                patch.object(self.deps, "check", return_value=("tmux 3.8", "")), \
+                patch.object(self.deps, "verify"), patch("ctypes.CDLL"), \
+                patch.object(renorm_brew, "state", return_value={}), \
+                patch.object(renorm_brew, "install") as install, \
+                patch.object(sys.stdin, "isatty", return_value=False), redirect_stdout(io.StringIO()):
+            _, selected, _, _ = app.dependency_plan(options)
+        self.assertEqual([call.args[1] for call in install.call_args_list], ["tmux", "utf8proc"])
+        self.assertEqual(selected, {"tmux": tmux})
 
     def test_brew_records_only_planned_new_formulae(self):
         before = {"existing": ["1"]}

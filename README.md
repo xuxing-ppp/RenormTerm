@@ -14,7 +14,7 @@ RenormTerm opens project folders over SSH. Zellij provides the project interface
 renorm
 ```
 
-RenormTerm targets Ubuntu 26.04 on x86-64. Managed sessions require a user systemd manager and cgroup v2. The user manager must survive the last SSH logout for disconnected jobs to remain live.
+RenormTerm targets Ubuntu 26.04 on x86-64 and macOS on Apple Silicon. Ubuntu workspaces require a user systemd manager and cgroup v2. The user manager must survive the last SSH logout for disconnected jobs to remain live. macOS uses private Zellij and tmux sessions with zsh and requires Python 3.12+. See [macOS deployment and checks](#macos-deployment-and-checks) for the initial shell setup.
 
 The installer shows the tools it found, their versions and compatibility, and the proposed changes. It reuses compatible public tools and any suitable existing private copies.
 
@@ -158,11 +158,13 @@ On SSH, choose **Log In**, open the device URL on your local machine, and enter 
 
 Omitting the path uses the current directory. The project lists support `--format table` and `--format tsv`. Use the IDE's terminal history action for a retained shell.
 
+The project status shows **Attached** with clients, **Detached** with a running UI and no clients, **Closed** after closing the UI while retaining recovery, and **Stopped** after stopping it. **Unknown** means the UI or its clients could not be verified. Terminal status describes the observed local terminal. **IDLE** means the shell is at a verified prompt, **BUSY** means terminal work was detected, **UNKNOWN** means the state could not be verified, and **Saved** denotes terminal recovery data.
+
 **Close** leaves other clients in the project. The last explicit Close saves file and terminal tabs, splits, and focus. Close may release idle, unpinned terminals through the platform's supported exit mechanism. Reopening reconnects to live terminals and recreates released shells in their saved positions. **Stop** closes the UI and stops terminals where supported. **Forget** also removes project recovery data and caches once no terminal recovery needs retaining. All three operations preserve the project directory and user files. Modified buffers offer Save, Discard, and Cancel when the editor needs to close. Stop and Forget always ask for explicit confirmation. RenormTerm confirmations start on No or Cancel. Move between choices with arrows, Tab, Shift-Tab, or a click. Enter executes the selected choice, the displayed letter executes its choice, and Esc cancels.
 
 **Open Folder** browses from the current project. It lists directories. Press `.` to enter the highlighted directory and `o` to open the current browsing directory. `Q` or Esc cancels. **Recent Projects** searches the ten most recent projects and any additional projects with BUSY or UNKNOWN tasks. Arrow keys and clicks change the selection. Enter switches projects, and Escape cancels. A switch closes the originating client and reuses the same SSH connection. When a shared shell cannot identify the originating client, use Ctrl-r w o or Ctrl-r w p from the client that should switch.
 
-An unexpected SSH disconnect retains the running editor, unsaved buffers, shells, and tasks for reconnection. A forwarded agent socket can expire with the originating SSH connection. Recreated shells use the current connection, or the most recent live connection for a shared editor, and restore the saved directory and an available Conda or virtualenv. The terminal history view keeps up to 10,000 lines. An explicit Close can release an idle shell with text still in the Readline buffer. Unsubmitted input is not guaranteed to return. Use Pin for drafts, special temporary shell state, or workloads tracked by an external scheduler or host. Scope ownership covers local processes that remain in the managed scope, including disowned children. External processes with no detectable association are outside task detection and project Stop.
+An unexpected SSH disconnect retains the running editor, unsaved buffers, shells, and tasks for reconnection. A forwarded agent socket can expire with the originating SSH connection. Recreated shells use the current connection, or the most recent live connection for a shared editor, and restore the saved directory and an available Conda or virtualenv. The terminal history view keeps up to 10,000 lines. An explicit Close can release an idle shell with text still in the Readline buffer. Unsubmitted input is not guaranteed to return. Use Pin for drafts, special temporary shell state, or workloads tracked by an external scheduler or host. On Ubuntu, scope ownership covers local processes that remain in the managed scope, including disowned children. External processes with no detectable association are outside task detection and project Stop.
 
 Curses dialogs default to a dark palette. Set `RENORM_MENU_THEME=light` or put `light` in `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/menu-theme` for a light palette.
 
@@ -194,7 +196,7 @@ Typst PDF previews debounce typing and keep the last good rendering after errors
 - `renorm doctor` shows the selected tools, paths, versions, compatibility and ownership. Use `--full` to run isolated functional checks and verify the editor runtime.
 - Review and commit lock or configuration changes before `renorm update`. The command does not pull, reset or stash the checkout. It rechecks dependencies, keeps compatible selections and their saved installation strategies, and verifies the private runtime before swapping it in. Use `renorm install` to repair shared dependencies or change a strategy. Configuration itself follows the checked-out Git files. To roll back configuration, save any local edits, switch to the intended Git revision and run the installer there.
 - `renorm clean --dry-run` lists disposable RenormTerm runtime items. Run without the flag to remove them.
-- Save work and stop projects before `renorm uninstall`. Preview its scope with `--dry-run`. Uninstall asks before deleting saved recovery records. For scripts, `--confirm-remove-recovery` approves that deletion while retaining the checks for live sessions and tasks. Uninstall keeps the checkout, user overrides and shared software by default. Run `renorm uninstall --dry-run --remove-shared NAME` to preview optional removal of recorded shared additions. Repeat `--remove-shared` as needed. APT removals are simulated and checked for reverse dependencies. Scripts use `--confirm-remove-shared` to approve the optional removal. Shared releases remain directly runnable after default uninstall.
+- Save work and stop projects before `renorm uninstall`. Preview its scope with `--dry-run`. Uninstall asks before deleting saved recovery records. For scripts, `--confirm-remove-recovery` approves that deletion while retaining the checks for live sessions and tasks. Uninstall keeps the checkout, user overrides, shared software and shared ownership records by default. It removes an unchanged Bash hook recorded by the installer. If you added an integration line yourself, including the zsh example below, remove it from your shell configuration yourself. Older installations without a hook record also require manual review. Run `renorm uninstall --dry-run --remove-shared NAME` to preview optional removal of recorded shared additions. Repeat `--remove-shared` as needed. APT removals are simulated and checked for reverse dependencies. Scripts use `--confirm-remove-shared` to approve the optional removal. Shared releases remain directly runnable after default uninstall. Recorded Homebrew additions stay installed and can be inspected separately with Homebrew.
 - Existing managed terminals and their task scopes are reused during migration. Legacy outer shell panes remain live. Save work and exit those shells when safe before closing the last project client. Old editor recovery files remain available for manual recovery if their contents could not be imported as static layout data.
 - `./bin/renorm install --pilot` leaves Bash startup unchanged. RenormTerm shells still provide `rb`. The `--local` flag uses a pre-provisioned RenormTerm runtime for offline migration checks.
 
@@ -215,8 +217,10 @@ cp config/zellij/popup/target/wasm32-wasip1/release/renorm-popup.wasm config/zel
 
 ### macOS deployment and checks
 
-On Apple Silicon, run `./bin/renorm install --private --pilot --dry-run` from the
+On Apple Silicon, run `./bin/renorm install --private --dry-run` from the
 checkout to review dependencies, then rerun without `--dry-run` to install.
+The installer uses Homebrew when tmux or utf8proc is missing. It keeps Zellij
+in the private runtime.
 If you already downloaded the locked release assets listed in `deps/tools.json`,
 pass `--archives DIR` to reuse them with the same SHA-256 checks.
 The installer uses the existing zsh configuration. To enable the commands in

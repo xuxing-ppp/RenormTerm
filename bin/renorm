@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Launch RenormTerm and maintain its user-owned Ubuntu deployment."""
+"""Launch RenormTerm and maintain its user-owned deployment."""
 
 import argparse
 import base64
 import struct
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 import fcntl
 import hashlib
 import json
@@ -545,7 +545,7 @@ def dependency_plan(options):
     check_multiplexer_switch(saved, selected, actions)
     if apt:
         deps.install_apt(apt, operations)
-    for name, (method, _) in actions.items():
+    for name, (method, package) in actions.items():
         if method == "brew":
             if package not in renorm_brew.state():
                 renorm_brew.install(deps, package)
@@ -602,7 +602,7 @@ def installed_package(package):
     return result.stdout == "installed"
 
 
-def setup_runtime(deps, selected, actions, policy, local, archives=None):
+def setup_runtime(deps, selected, actions, policy, local, archives=None, rollback=None):
     stamp = RUNTIME_DATA / ".locks"
     digest = lock_hash()
     sync = not local and (not stamp.is_file() or stamp.read_text() != digest)
@@ -618,15 +618,15 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None):
         native_stamp = RUNTIME_DATA / "native/.source"
         native_stale = (not os.access(RUNTIME_DATA / "native/renorm-macos", os.X_OK)
                         or not native_stamp.is_file() or native_stamp.read_text() != native_digest)
-    if (not sync and not private and not repair and not native_stale
+    if (stamp.is_file() and stamp.read_text() == digest and not private and not repair and not native_stale
             and saved == {"policy": policy, "selected": choices, "verified": verified}):
         editor_check(RUNTIME_DATA)
-        if not stamp.is_file() or stamp.read_text() != digest:
-            Manager.write_file(stamp, digest)
         return
     DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = Path(tempfile.mkdtemp(prefix=".candidate-", dir=DATA))
     previous = temp / "previous"
+    retain = False
+    switched = False
     try:
         stage = temp / "runtime"
         stage.mkdir()
@@ -662,41 +662,102 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None):
             RUNTIME_DATA.rename(previous)
         try:
             stage.rename(RUNTIME_DATA)
+            switched = True
         except OSError:
             if previous.exists():
                 previous.rename(RUNTIME_DATA)
             raise
+        if rollback is not None:
+            rollback.callback(restore_runtime, temp)
+            retain = True
+            return temp
     finally:
-        if not previous.is_dir() or RUNTIME_DATA.exists():
-            shutil.rmtree(temp)
-        else:
+        if not retain:
+            if not previous.is_dir() or switched:
+                shutil.rmtree(temp)
+            else:
+                print(f"Previous RenormTerm runtime retained for recovery: {previous}", file=sys.stderr)
+
+
+def restore_runtime(temp):
+    previous = temp / "previous"
+    RUNTIME_DATA.rename(temp / "runtime")
+    if previous.is_dir():
+        try:
+            previous.rename(RUNTIME_DATA)
+        except OSError:
             print(f"Previous RenormTerm runtime retained for recovery: {previous}", file=sys.stderr)
+            raise
+    shutil.rmtree(temp)
 
 
-def bash_hook(enable):
-    path = HOME / ".bashrc"
-    data = path.read_bytes() if path.exists() else b""
-    updated = data
-    if enable and HOOK not in data:
-        prefix = b"" if not data or data.endswith(b"\n") else b"\n"
-        updated = data + prefix + HOOK
-    if not enable:
-        updated = data.replace(HOOK, b"", 1)
-    if updated == data:
+def replace_file(path, data, mode):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".renorm-file-", delete=False) as staged:
+        temporary = Path(staged.name)
+        try:
+            staged.write(data)
+            os.fchmod(staged.fileno(), mode)
+            staged.flush()
+            os.fsync(staged.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def install_bash_hook(rollback):
+    path = (HOME / ".bashrc").resolve()
+    existed = path.exists()
+    data = path.read_bytes() if existed else b""
+    if HOOK in data:
+        return None
+    mode = path.stat().st_mode & 0o777 if existed else 0o600
+    separator = b"\n" if data and not data.endswith(b"\n") else b""
+    replace_file(path, data + separator + HOOK, mode)
+    if existed:
+        rollback.callback(replace_file, path, data, mode)
+    else:
+        rollback.callback(path.unlink)
+    return {"path": str(path), "separator": bool(separator), "created": not existed}
+
+
+def remove_bash_hook(record, dry_run):
+    path = (HOME / ".bashrc").resolve()
+    if not record or record.get("path") != str(path) or not path.is_file():
         return
-    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
-    if path.is_symlink():
-        path = path.resolve(strict=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".renorm-bash-", delete=False) as staged:
-        staged.write(updated)
-        os.fchmod(staged.fileno(), mode)
-    os.replace(staged.name, path)
+    data = path.read_bytes()
+    start = data.find(HOOK)
+    if start < 0 or data.count(HOOK) != 1 or (start and data[start - 1:start] != b"\n"):
+        return
+    end = start + len(HOOK)
+    if record.get("separator") and end == len(data) and start and not data[:start - 1].endswith(b"\n"):
+        start -= 1
+    print(f"Remove RenormTerm Bash hook from {path}")
+    if not dry_run:
+        remaining = data[:start] + data[end:]
+        if not remaining and record.get("created"):
+            path.unlink()
+        else:
+            replace_file(path, remaining, path.stat().st_mode & 0o777)
+
+
+def replace_deployment_link(path, target):
+    if target is None:
+        path.unlink()
+    elif path.is_symlink():
+        with tempfile.TemporaryDirectory(prefix=".renorm-link-", dir=path.parent) as tmp:
+            replacement = Path(tmp) / path.name
+            replacement.symlink_to(target)
+            os.replace(replacement, path)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(target)
 
 
 def install(options):
     if any(path.is_symlink() for path in (CONFIG, DATA, CACHE, STATE, RUNTIME_DATA)):
         raise RuntimeError("An XDG RenormTerm directory is itself a symlink")
-    known = manifest().get("links", {})
+    current = manifest()
+    known = current.get("links", {})
     for path, target in paths().items():
         if (path.exists() or path.is_symlink()) and not owned_link(path, known):
             raise RuntimeError(f"Conflicting unowned path: {path}")
@@ -705,32 +766,38 @@ def install(options):
     if options.dry_run:
         return
     commit = run("git", "-C", ROOT, "rev-parse", "--verify", "HEAD", capture_output=True, text=True)
-    setup_runtime(*plan, options.local, options.archives)
-    for path, target in paths().items():
-        if owned_link(path, known) and path.readlink() == target:
-            continue
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.is_symlink():
-            with tempfile.TemporaryDirectory(prefix=".renorm-link-", dir=path.parent) as tmp:
-                replacement = Path(tmp) / path.name
-                replacement.symlink_to(target)
-                os.replace(replacement, path)
-        else:
-            path.symlink_to(target)
-    if host.LINUX and not options.pilot:
-        bash_hook(True)
     info = {"root": str(ROOT), "revision": commit.stdout.strip(), "links": {
         str(path): str(target) for path, target in paths().items()
     }}
     if host.DARWIN:
         info["python"] = sys.executable
-    with tempfile.NamedTemporaryFile(mode="w", dir=STATE, delete=False) as record:
-        json.dump(info, record, indent=2)
-    os.replace(record.name, MANIFEST)
-    if host.MANAGED:
-        control = manager()
-        if control.store.exists():
-            control.migrate()
+    with ExitStack() as rollback:
+        temp = setup_runtime(*plan, options.local, options.archives, rollback)
+        for path, target in paths().items():
+            previous = path.readlink() if path.is_symlink() else None
+            if previous == target:
+                continue
+            if os.path.lexists(path) and not owned_link(path, known):
+                raise RuntimeError(f"Conflicting unowned path: {path}")
+            replace_deployment_link(path, target)
+            rollback.callback(replace_deployment_link, path, previous)
+        if host.LINUX:
+            hook = current.get("bash_hook")
+            if not options.pilot and not hook:
+                hook = install_bash_hook(rollback)
+            if hook:
+                info["bash_hook"] = hook
+        if host.MANAGED:
+            control = manager()
+            if control.store.exists():
+                control.migrate()
+        replace_file(MANIFEST, (json.dumps(info, indent=2) + "\n").encode(), 0o600)
+        rollback.pop_all()
+    if temp is not None:
+        try:
+            shutil.rmtree(temp)
+        except OSError as error:
+            print(f"Deployment completed. Could not remove {temp}: {error}", file=sys.stderr)
 
 
 def doctor(full=False):
@@ -802,7 +869,8 @@ def clean(dry_run):
         if path.name not in plugins and (path / ".git").exists()
     ]
     for path in [*DATA.glob(".candidate-*"), *stale, *unused_plugins]:
-        if path.parent == DATA and not RUNTIME_DATA.exists() and (path / "previous").is_dir():
+        if (path.parent == DATA and (path / "previous").is_dir()
+                and (not RUNTIME_DATA.exists() or (path / "runtime").exists())):
             print(f"Keep {path}: contains the previous runtime")
             continue
         if path.is_dir() and not path.is_symlink() and path.stat().st_uid == os.getuid():
@@ -828,8 +896,6 @@ def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_
         print("No RenormTerm deployment is registered.")
         if deps.receipt.exists():
             renorm_deps.shared_cleanup(deps, remove_shared, dry_run, confirm_remove_shared, manager().pick)
-            if not dry_run and not deps.records.get("brew"):
-                deps.receipt.unlink()
         return
     if current["root"] != str(ROOT):
         raise RuntimeError("Deployment points to a different checkout")
@@ -839,8 +905,14 @@ def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_
     def verify():
         if host.DARWIN and os.path.lexists(control.store):
             with control.locked() as state:
-                if state["terminals"] or control.live() != {}:
-                    raise RuntimeError("Uninstall is unavailable while persistent terminal recovery or task state is unverified")
+                blocked = control.live() != {} or any(
+                    not control.can_restore_terminal(identifier, record, None)
+                    for identifier, record in state["terminals"].items())
+            if blocked:
+                message = "Uninstall is unavailable while persistent terminal recovery or task state is unverified"
+                if not dry_run:
+                    raise RuntimeError(message)
+                print(message)
         try:
             sessions = control.zellij_sessions(make_runtime=False) if control.socket.parent.exists() else {}
         except (OSError, sp.SubprocessError):
@@ -905,12 +977,10 @@ def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_
             print(f"Remove {path}")
             if not dry_run:
                 shutil.rmtree(path)
+    if host.LINUX:
+        remove_bash_hook(current.get("bash_hook"), dry_run)
     if not dry_run:
-        if host.LINUX:
-            bash_hook(False)
         MANIFEST.unlink()
-        if not deps.records.get("brew"):
-            deps.receipt.unlink(missing_ok=True)
         for path in (CONFIG, STATE):
             try:
                 path.rmdir()
@@ -936,14 +1006,15 @@ def main():
        renorm stop [path]
        renorm forget [path]
        renorm install [--shared | --private | --manual] [--dep NAME=MODE]
-       renorm update | doctor [--full] | clean | uninstall | graphics-check
-       renorm test-reap [--dry-run]""")
+       renorm update | doctor [--full] | clean | uninstall
+Install, update, clean and uninstall accept --dry-run.""")
         if host.DARWIN:
-            print("macOS Close can exit idle, unpinned shells cooperatively. Pin keeps a shell running.\n"
+            print("\nmacOS Close can exit idle, unpinned shells cooperatively. Pin keeps a shell running.\n"
                   "Stop, Forget and terminal close can interrupt work in verified tmux panes.\n"
-                  "Detached processes can continue running.")
+                  "Detached processes can continue running. Background automatic reclamation is unavailable.")
         else:
-            print("\nClose can release confirmed idle shells. Unsubmitted input may be lost.\n"
+            print("       renorm graphics-check | test-reap [--dry-run]\n\n"
+                  "Close can release confirmed idle shells on a verified host. Unsubmitted input may be lost.\n"
                   "Use :IdeTerminalPin in a terminal tab to keep that shell.")
         return 0
     if action in ("install", "update", "clean", "uninstall"):

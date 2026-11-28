@@ -68,7 +68,8 @@ local function help()
   })
   if vim.uv.os_uname().sysname == "Darwin" then
     vim.list_extend(lines, { "", "macOS Close releases idle, unpinned shells when they can exit normally.",
-      "Stop, Forget and terminal close can interrupt work in verified panes. Detached processes can continue." })
+      "Stop, Forget and terminal close can interrupt work in verified panes.",
+      "Detached processes can continue. Background automatic reclamation is unavailable." })
   end
   lines[#lines + 1] = "q or Esc closes this help."
   Snacks.win({
