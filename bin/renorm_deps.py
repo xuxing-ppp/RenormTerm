@@ -157,6 +157,9 @@ class Dependencies:
     def check(self, name, path, env=None):
         spec = self.requirements.get(name, {})
         env = self.env if env is None else env
+        if name == "gh":
+            # Even version and help probes can create a telemetry device ID.
+            env = dict(env, GH_TELEMETRY="0")
         version = "unavailable"
         try:
             result = probe([path, spec.get("version", "--version")], env)

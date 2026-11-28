@@ -81,14 +81,27 @@ class PlatformTests(unittest.TestCase):
 
     @unittest.skipUnless(host.DARWIN, "Darwin deployment plan")
     def test_dry_run_does_not_create_deployment_paths(self):
-        with TemporaryDirectory() as folder:
+        with TemporaryDirectory() as folder, TemporaryDirectory() as tools:
             base = Path(folder)
+            gh = Path(tools) / "gh"
+            gh.write_text(
+                '#!/bin/sh\n'
+                'if [ "$GH_TELEMETRY" != 0 ]; then\n'
+                '    mkdir -p "$XDG_STATE_HOME/gh"\n'
+                '    printf "fixture\\n" > "$XDG_STATE_HOME/gh/device-id"\n'
+                'fi\n'
+                'printf "gh version 2.105.0\\n"\n'
+            )
+            gh.chmod(0o755)
             env = dict(os.environ, HOME=folder, RENORM_PYTHON=sys.executable,
+                       PATH=os.pathsep.join((tools, os.environ["PATH"])), GH_TELEMETRY="1",
                        **{f"XDG_{key}_HOME": str(base / key.lower())
                           for key in ("CONFIG", "DATA", "STATE", "CACHE")})
             result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", "install", "--dry-run"],
                                     env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"gh: {gh} -> {gh.resolve()} | gh version 2.105.0 | existing shared | compatible",
+                          result.stdout)
             self.assertIn("Plan zellij: private release", result.stdout)
             self.assertEqual(list(base.iterdir()), [])
 
