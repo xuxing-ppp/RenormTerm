@@ -57,6 +57,12 @@ RUNTIME = xdg("XDG_RUNTIME_DIR", Path("/run/user") / str(os.getuid()))
 MANIFEST = STATE / "deployment.json"
 RUNTIME_DATA = DATA / "runtime"
 NVIM_LOG_LIMIT = 5 * 1024 * 1024
+# Only values that Zellij or the workspace editor can overwrite.
+SHELL_BASELINE = "RENORM_SHELL_BASELINE"
+SHELL_VARIABLES = (
+    "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR", "VIM", "VIMRUNTIME", "NVIM_APPNAME", "NVIM_LOG_FILE",
+)
 
 
 def run(*args, **kwargs):
@@ -83,13 +89,30 @@ def owned_link(path, recorded):
 
 def editor_env(runtime=RUNTIME_DATA):
     env = os.environ.copy()
-    env.update(NVIM_APPNAME=APP + "/nvim", RENORM_ROOT=str(ROOT), RENORM_ENTRY=str(ROOT / "bin/renorm"),
+    env.update(RENORM_ROOT=str(ROOT), RENORM_ENTRY=str(ROOT / "bin/renorm"),
                RENORM_DATA=str(runtime), RENORM_STATE=str(STATE), RENORM_CACHE=str(CACHE))
     env["PATH"] = os.pathsep.join(map(str, dict.fromkeys((
         runtime / "commands", runtime / "mason/bin", ROOT / "bin", ENTRY.parent,
         *((runtime / "bin",) if not (runtime / "commands").is_dir() else ()),
         *map(Path, env["PATH"].split(os.pathsep)),
     ))))
+    return env
+
+
+def shell_baseline():
+    if SHELL_BASELINE in os.environ:
+        return os.environ[SHELL_BASELINE]
+    return json.dumps({key: os.environ[key] for key in SHELL_VARIABLES if key in os.environ})
+
+
+def terminal_env():
+    baseline = json.loads(shell_baseline())
+    retained = {"RENORM_MENU_THEME", "RENORM_WORKSPACE_PREFIX",
+                "RENORM_TEST_RUN", "RENORM_ORIGINAL_XDG_RUNTIME_DIR"}
+    env = {key: value for key, value in os.environ.items()
+           if key not in SHELL_VARIABLES and key not in ("NVIM", "NVIM_LISTEN_ADDRESS", "ZELLIJ")
+           and not key.startswith("ZELLIJ_") and (not key.startswith("RENORM_") or key in retained)}
+    env.update({key: baseline[key] for key in SHELL_VARIABLES if key in baseline})
     return env
 
 
@@ -151,6 +174,7 @@ def nvim_log_file():
 
 def nvim_env(runtime=RUNTIME_DATA):
     env = editor_env(runtime)
+    env["NVIM_APPNAME"] = APP + "/nvim"
     # Neovim's private run directory is independent of the login's systemd bus.
     env.setdefault("RENORM_SYSTEMD_RUNTIME_DIR", env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
     for key, path in (
@@ -196,6 +220,7 @@ def undo_zellij_env():
 
 def zellij(*args, layout=None, make_runtime=True, client_token=None):
     env = zellij_env(make_runtime)
+    env[SHELL_BASELINE] = shell_baseline()
     for key in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
         env["RENORM_ORIGINAL_" + key] = os.environ.get("RENORM_ORIGINAL_" + key, os.environ.get(key, ""))
     source = ROOT / "config/zellij"

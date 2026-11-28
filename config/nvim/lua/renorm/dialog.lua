@@ -2,7 +2,9 @@ local M = {}
 
 M.input_style = {
   relative = "editor",
-  row = function() return nil end, -- Let Snacks center the bordered input.
+  row = function(win)
+    return math.max(0, math.floor((win:parent_size().height - 1) / 2) - win:border_size().top)
+  end,
   width = function() return math.max(1, math.min(60, vim.o.columns - 2)) end,
 }
 

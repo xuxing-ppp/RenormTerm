@@ -54,7 +54,7 @@ printf 'data\n' >"$temp/project/saved tree/selected.txt"
 printf '{"version":3,"tabs":[],"files":[],"tree":{"visible":true,"width":31,"cwd":"%s/saved tree","expanded":["%s/saved tree"],"selected":"%s/saved tree/selected.txt","top_index":1}}\n' \
     "$temp/project" "$temp/project" "$temp/project" >"$temp/state/layout.json"
 RENORM_TEST_TREE_STATE=1 nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_LUA)'
-for key in q Q r; do
+for key in q Q o; do
     rm -rf -- "$temp/project/browser folder"
     result="$temp/selection-$key"
     RENORM_TEST_BROWSER_KEY=$key RENORM_BROWSE_START="$temp/project" RENORM_BROWSE_RESULT="$result" \
@@ -62,11 +62,12 @@ for key in q Q r; do
     case "$key" in
         Q) test ! -e "$result" ;;
         q) printf 'cd\0%s\0' "$temp/project" | cmp - "$result" ;;
-        r) printf 'open\0%s\0' "$temp/project" | cmp - "$result" ;;
+        o) printf 'open\0%s\0' "$temp/project" | cmp - "$result" ;;
     esac
 done
 mkdir -p "$temp/project/browser folder/child"
-for key in q Q r; do
+touch "$temp/project/browser folder/example.txt"
+for key in Q o; do
     result="$temp/folder-$key"
     RENORM_TEST_BROWSER_KEY=$key RENORM_BROWSE_MODE=folder RENORM_BROWSE_START="$temp/project" \
         RENORM_BROWSE_RESULT="$result" \

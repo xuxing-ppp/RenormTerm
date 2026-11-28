@@ -257,12 +257,12 @@ class Manager:
 
     def tmux(self, *args, start=False):
         self.app.zellij_env(True)
-        argv = ["tmux", "-u", "-S", self.socket, "-f", self.app.ROOT / "config/tmux.conf"]
+        argv = [self.app.tool_command("tmux"), "-u", "-S", self.socket, "-f", self.app.ROOT / "config/tmux.conf"]
         if start:
             argv = self.scoped("backend") + argv
         else:
             argv.insert(1, "-N")
-        env = self.app.editor_env()
+        env = self.app.terminal_env()
         for key in tuple(env):
             if key.startswith(("TMUX", "ZELLIJ", "SSH_")):
                 env.pop(key)
@@ -396,7 +396,8 @@ class Manager:
             clients = self.client_records(workspace)
             newest = max(clients.values(), key=lambda client: client.get("opened", 0), default=None)
             connection = newest.get("ssh", {}) if newest else os.environ
-            args = ["new-session", "-d", "-s", identifier, "-c", cwd]
+            args = ["new-session", "-d", "-E", "-s", identifier, "-c", cwd,
+                    "-e", f"{self.app.SHELL_BASELINE}={self.app.shell_baseline()}"]
             for key in SSH_KEYS:
                 if key in connection:
                     args += ["-e", f"{key}={connection[key]}"]
@@ -434,7 +435,7 @@ class Manager:
         env.pop("TMUX_PANE", None)
         # Attachment is only possible while the project is open. The collector
         # verifies no tmux clients again after freezing.
-        self.app.execute("tmux", "-N", "-S", self.socket, "attach-session", "-t", "=" + identifier, env=env)
+        self.app.execute("tmux", "-N", "-S", self.socket, "attach-session", "-E", "-t", "=" + identifier, env=env)
 
     def reap(self, dry=False, automatic=False):
         affected = set()
@@ -1244,6 +1245,8 @@ class Manager:
         tabs = [tab for item in old_tabs if (tab := filter_node(item)) is not None] if isinstance(old_tabs, list) else []
         files = [path for path in old_files if isinstance(path, str) and path.startswith("/")] if isinstance(old_files, list) else []
         result = {"version": 3 if layout.get("version") == 3 else 2, "tabs": tabs, "files": files}
+        if isinstance(layout.get("tab_order"), list):
+            result["tab_order"] = [ref for ref in layout["tab_order"] if keep(ref)]
         if isinstance(layout.get("tree"), dict):
             result["tree"] = layout["tree"]
         return result
@@ -1643,8 +1646,8 @@ class Manager:
                     raise
         elif action == "_terminal_shell":
             workspace, identifier, venv = args
-            env = self.app.editor_env()
-            env.update(RENORM_WORKSPACE=workspace, RENORM_TERMINAL_ID=identifier,
+            env = self.app.terminal_env()
+            env.update(RENORM_ROOT=str(self.app.ROOT), RENORM_WORKSPACE=workspace, RENORM_TERMINAL_ID=identifier,
                        RENORM_TERMINAL_MARKER=str(self.terminal_marker(identifier)), RENORM_PYTHON_ENV=venv)
             self.app.execute("bash", "--rcfile", self.app.ROOT / "config/shell/rc.bash", "-i", env=env)
         else:

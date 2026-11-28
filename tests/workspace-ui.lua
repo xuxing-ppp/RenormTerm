@@ -3,6 +3,50 @@ local function wait(description, predicate)
   assert(vim.wait(4000, predicate), description)
 end
 
+local function answer_input(value)
+  assert(vim.bo.filetype == "snacks_input")
+  if value then api.nvim_buf_set_lines(0, 0, -1, false, { value }) end
+  local key = value and "<CR>" or "<Esc><Esc>"
+  api.nvim_feedkeys(api.nvim_replace_termcodes(key, true, false, true), "mx", false)
+  wait("input prompt closed", function() return vim.bo.filetype ~= "snacks_input" end)
+end
+
+local function select_path(picker, path)
+  wait("visible tree item " .. path, function()
+    for item, index in picker:iter() do
+      if item.file == path then
+        picker.list:view(index)
+        return picker:current() and picker:current().file == path
+      end
+    end
+  end)
+end
+
+local function trash_roundtrip(picker, path)
+  select_path(picker, path)
+  -- GIO rejects trashing files on some temporary mounts. Use the same Trash
+  -- structure under this run's XDG directory to test the real undo path.
+  local system = vim.system
+  vim.system = function(command, ...)
+    if command[1] ~= "gio" or command[2] ~= "trash" then return system(command, ...) end
+    assert(command[4] == path)
+    local trash = vim.env.XDG_DATA_HOME .. "/Trash"
+    vim.fn.mkdir(trash .. "/files", "p")
+    vim.fn.mkdir(trash .. "/info", "p")
+    assert(uv.fs_rename(path, trash .. "/files/fixture"))
+    assert(vim.fn.writefile({ "[Trash Info]", "Path=" .. vim.uri_from_fname(path):sub(8) },
+      trash .. "/info/fixture.trashinfo") == 0)
+    return { wait = function() return { code = 0 } end }
+  end
+  picker:action("renorm_trash")
+  api.nvim_feedkeys("y", "mx", false)
+  wait("item moved to Trash", function() return not uv.fs_lstat(path) end)
+  vim.system = system
+  picker:action("renorm_undo_delete")
+  wait("item restored from Trash", function() return uv.fs_lstat(path) ~= nil end)
+  select_path(picker, path)
+end
+
 local function test()
   local terminals = require("renorm.terminals")
   local function welcome() return vim.bo.filetype == "renorm_welcome" end
@@ -11,6 +55,9 @@ local function test()
     wait("shell browser", function() return explorer() and explorer().list.win:valid() end)
     local picker = explorer()
     if vim.env.RENORM_BROWSE_MODE == "folder" then
+      for _, key in ipairs({ "a", "A", "r", "m", "d", "u", "y", "Y", "p", "q" }) do
+        assert(picker.opts.win.list.keys[key] == false, key)
+      end
       local dir = picker:cwd() .. "/browser folder"
       wait("folder visible", function()
         for item, index in picker:iter() do
@@ -29,10 +76,8 @@ local function test()
     end
     assert(vim.wo[picker.list.win.win].winbar:find("New File%%T   %%2@"))
     local function create_with(key, name)
-      local input = Snacks.input
-      Snacks.input = function(_, callback) callback(name) end
       picker:action(picker.opts.win.list.keys[key][1])
-      Snacks.input = input
+      answer_input(name)
     end
     local dir = picker:cwd() .. "/browser folder"
     create_with("A", "browser folder")
@@ -54,9 +99,31 @@ local function test()
     assert(vim.fn.getreg('"') == dir .. "/browser.txt")
     vim.env.RENORM_PROJECT_ROOT = vim.fs.dirname(picker:cwd())
     picker:action("renorm_copy_relative")
-    assert(vim.fn.getreg('"') == "project/browser folder/browser.txt")
+    assert(vim.fn.getreg('"') == "browser folder/browser.txt")
+    picker:action("renorm_rename")
+    assert(api.nvim_get_current_line() == "browser.txt")
+    answer_input("renamed.txt")
+    wait("file renamed in the independent browser", function()
+      return picker:current() and picker:current().file == dir .. "/renamed.txt"
+    end)
+    picker:action("renorm_move")
+    assert(api.nvim_get_current_line() == dir .. "/renamed.txt")
+    answer_input(dir .. "/browser.txt")
+    wait("file moved in the independent browser", function()
+      return picker:current() and picker:current().file == dir .. "/browser.txt"
+    end)
+    trash_roundtrip(picker, dir .. "/browser.txt")
     local key = vim.env.RENORM_TEST_BROWSER_KEY or "q"
     assert(picker:cwd() ~= dir, "selection changed the browsing directory")
+    for item, index in picker:iter() do if item.file == dir then picker.list:view(index); break end end
+    local start = picker:cwd()
+    picker:action(picker.opts.win.list.keys["."])
+    assert(picker:cwd() == dir)
+    picker:action(picker.opts.win.list.keys["<BS>"])
+    picker:action(picker.opts.win.list.keys["<BS>"])
+    assert(picker:cwd() == vim.fs.dirname(start))
+    picker:action(picker.opts.win.list.keys.R)
+    assert(picker:cwd() == start)
     picker:action(picker.opts.win.list.keys[key])
     return
   end
@@ -132,11 +199,76 @@ local function test()
   create("file", "new.txt")
   wait("new file opened", function() return api.nvim_buf_get_name(0) == path end)
   vim.fn.writefile({ "original" }, path)
+  local file_index
   wait("tree refreshed", function()
+    for item, index in picker:iter() do
+      if item.file == path then
+        file_index = index
+        picker.list:view(index)
+        return true
+      end
+    end
+  end)
+  local renamed = folder .. "/renamed.txt"
+  local function rename_action()
+    local menu = require("renorm.menu")
+    local open, mouse = menu.open, vim.fn.getmousepos
+    local rename
+    menu.open = function(entries)
+      for _, entry in ipairs(entries) do
+        if entry.label == "Rename" then rename = entry.run end
+      end
+    end
+    vim.fn.getmousepos = function()
+      return { winid = picker.list.win.win, line = picker.list:idx2row(file_index) }
+    end
+    vim.fn.maparg("<RightMouse>", "n", false, true).callback()
+    vim.fn.getmousepos = mouse
+    wait("file rename present in context menu", function() return rename end)
+    menu.open = open
+    return rename
+  end
+  local rename = rename_action()
+  rename()
+  answer_input(nil)
+  assert(uv.fs_stat(path) and not uv.fs_stat(renamed))
+  local original_buf = api.nvim_get_current_buf()
+  rename()
+  assert(api.nvim_get_current_line() == "new.txt")
+  answer_input("renamed.txt")
+  assert(api.nvim_buf_get_name(original_buf) == renamed)
+  wait("file renamed", function()
+    for item, index in picker:iter() do
+      if item.file == renamed then picker.list:view(index); return true end
+    end
+  end)
+  assert(not uv.fs_stat(path))
+  Snacks.input.enable()
+  picker:action("renorm_move")
+  answer_input(vim.fn.fnamemodify(path, ":."))
+  Snacks.input.disable()
+  wait("single item move reused the rename prompt", function()
     for item, index in picker:iter() do
       if item.file == path then picker.list:view(index); return true end
     end
   end)
+  local moved_folder = root .. "/moved folder"
+  select_path(picker, folder)
+  picker:action("renorm_move")
+  answer_input(moved_folder)
+  select_path(picker, moved_folder)
+  assert(api.nvim_buf_get_name(original_buf) == moved_folder .. "/new.txt")
+  picker:action("renorm_move")
+  answer_input(folder)
+  select_path(picker, folder)
+  if not picker:current().open then picker:action("renorm_open") end
+  select_path(picker, path)
+  assert(api.nvim_buf_get_name(original_buf) == path)
+  local disposable = folder .. "/retire.txt"
+  vim.fn.writefile({ "Trash fixture" }, disposable)
+  picker:action("explorer_update")
+  trash_roundtrip(picker, disposable)
+  select_path(picker, path)
   create("file", "new.txt")
   assert(vim.deep_equal(vim.fn.readfile(path), { "original" }))
   assert(uv.fs_symlink("missing", folder .. "/dangling"))
@@ -301,11 +433,26 @@ local function test()
   terminals.merge(true)
   assert(#api.nvim_tabpage_list_wins(0) == 1 and api.nvim_get_current_win() == below)
   assert(original[1] == "row")
-  terminals.menu(api.nvim_get_current_buf())
+  terminals.action("tab_menu")
   wait("file tab menu visible", function()
-    return table.concat(api.nvim_buf_get_lines(0, 0, -1, false), "\n"):find("Close Other File Tabs", 1, true)
+    return table.concat(api.nvim_buf_get_lines(0, 0, -1, false), "\n"):find("Move to Split", 1, true)
   end)
   require("renorm.menu").close()
+  local file_tab = api.nvim_get_current_buf()
+  local original_win = api.nvim_get_current_win()
+  api.nvim_buf_set_lines(file_tab, 0, -1, false, { "unsaved across splits" })
+  terminals.action("tab_move")
+  api.nvim_feedkeys("b", "mx", false)
+  wait("file moved to new lower split", function()
+    return api.nvim_get_current_win() ~= original_win and api.nvim_get_current_buf() == file_tab
+  end)
+  assert(vim.bo[file_tab].modified and api.nvim_win_get_buf(original_win) ~= file_tab)
+  terminals.action("tab_move")
+  api.nvim_feedkeys("1", "mx", false)
+  wait("file moved back to existing split", function() return api.nvim_get_current_win() == original_win end)
+  assert(api.nvim_get_current_buf() == file_tab and vim.bo[file_tab].modified)
+  vim.cmd.edit({ bang = true })
+  terminals.merge(true)
   local columns, lines = vim.o.columns, vim.o.lines
   vim.o.columns, vim.o.lines = 27, 9
   vim.cmd.redraw()
@@ -318,6 +465,11 @@ local function test()
   assert(config.row + config.height + 2 <= vim.o.lines - vim.o.cmdheight)
   api.nvim_feedkeys("j" .. api.nvim_replace_termcodes("<CR>", true, false, true), "mx", false)
   wait("keyboard selected the narrow menu item", function() return vim.g.renorm_menu_selected end)
+  Snacks.input({ prompt = "Narrow input" }, function() end)
+  local prompt = api.nvim_win_get_config(0)
+  assert(prompt.col + prompt.width + 2 <= vim.o.columns)
+  assert(prompt.row + prompt.height + 2 <= vim.o.lines)
+  answer_input(nil)
   vim.o.columns, vim.o.lines = columns, lines
   local id = "0123456789"
   vim.fn.writefile({ vim.json.encode({ { id = id, name = "Test terminal", created = 1 } }) }, state .. "/terminals.json")
@@ -328,7 +480,7 @@ local function test()
   terminals.menu(api.nvim_get_current_buf())
   wait("terminal tab menu exposes background and close actions", function()
     local text = table.concat(api.nvim_buf_get_lines(0, 0, -1, false), "\n")
-    return text:find("Hide to Background", 1, true) and text:find("Close Terminal", 1, true)
+    return text:find("Hide to Background", 1, true) and text:find("Close", 1, true)
   end)
   api.nvim_feedkeys(api.nvim_replace_termcodes("<Esc>", true, false, true), "mx", false)
   wait("Escape returned from the terminal menu", function() return vim.b.renorm_terminal_id == id end)
@@ -402,11 +554,10 @@ local function test()
   assert(errors[#errors]:find("2 still unsaved", 1, true) and vim.bo[markdown_buf].modified)
   vim.bo[markdown_buf].readonly = false
   assert(terminals.write_file(markdown_buf))
-  local path_input = Snacks.input
   local draft = root .. "/named draft.txt"
-  Snacks.input = function(_, callback) callback(draft) end
   input(" bs")
-  Snacks.input = path_input
+  answer_input(draft)
+  wait("Save as wrote the draft", function() return uv.fs_stat(draft) end)
   assert(vim.fn.readfile(draft)[1] == "draft write" and not vim.bo.modified)
   assert(api.nvim_buf_get_name(0) == draft)
   api.nvim_buf_set_lines(0, 0, -1, false, { "unsaved" })

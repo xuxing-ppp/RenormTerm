@@ -130,12 +130,15 @@ class ProjectTests(unittest.TestCase):
     def test_partial_stop_keeps_other_terminal_recovery_and_the_tree(self):
         tree = {"visible": False, "width": 33, "expanded": ["/root/sub"]}
         leaf = ["leaf", {"id": "stopped", "members": [{"id": "survived"}, {"file": "/root/file"}]}]
-        snapshot = {"version": 3, "tabs": [leaf], "tree": tree}
+        ordered = [{"id": "survived"}, {"file": "/root/file"}, {"id": "stopped"}]
+        snapshot = {"version": 3, "tabs": [leaf], "tree": tree, "tab_order": ordered}
         partial = self.manager.file_layout(snapshot, {"stopped"})
         self.assertEqual(partial["tree"], tree)
+        self.assertEqual(partial["tab_order"], ordered[:2])
         self.assertEqual(partial["tabs"][0][1]["id"], "survived")
         final = self.manager.file_layout(partial, {"survived"})
         self.assertEqual(final["tabs"][0][1]["file"], "/root/file")
+        self.assertEqual(final["tab_order"], [ordered[1]])
 
     def test_terminal_history_survives_a_rebuilt_pane_and_wrapped_capture(self):
         identifier = "a" * 32

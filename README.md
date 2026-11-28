@@ -30,7 +30,7 @@ Use `--dry-run` to preview the plan and repeat `--dep NAME=shared|private|manual
 
 The links in `$XDG_CONFIG_HOME/renormterm` point into the checkout. Run the installer again if the checkout moves. `renorm` opens the current directory. `renorm <path>` opens the specified folder. Symlink aliases open the same project, and a Git subdirectory can be its own project. Use `renorm -- <path>` for folders named like CLI commands.
 
-From Bash, `y [directory]` opens the file browser. In the list, press `.` on a directory to make it the current browsing directory, `q` to change the parent shell to that directory, or `r` to open it as a project. `Q` and Escape cancel. Enter opens or expands the selected item using the usual browser behavior.
+From Bash, `y [directory]` opens the file browser. In the list, press `.` on a directory to make it the current browsing directory, `q` to change the parent shell to that directory, or `o` to open it as a project. `Q` and Escape cancel. Enter opens or expands the selected item using the usual browser behavior.
 
 ## Keys
 
@@ -72,11 +72,17 @@ Use Space in Neovim Normal mode or Ctrl-r anywhere in the RenormTerm workspace, 
 | `l Z` | Zellij fullscreen | Zellij pane |
 | `l c` | Close split and move its tabs | Focused main split |
 | `l o` | Keep only this split and merge tabs | Focused main split |
+| `b b` | Switch Tab | Neovim workspace |
+| `b n` | Next tab | Neovim workspace |
+| `b p` | Previous tab | Neovim workspace |
+| `b h` / `b Left` | Move tab left |  |
+| `b l` / `b Right` | Move tab right |  |
+| `b m` | Move tab to split | File or terminal tab |
+| `b r` | Rename terminal tab | Focused terminal |
 | `b s` | Save current file | File buffer |
 | `b a` | Save all modified files | Neovim workspace |
 | `b x` | Close focused file, terminal, or preview |  |
-| `b n` | Next tab | Neovim workspace |
-| `b p` | Previous tab | Neovim workspace |
+| `b ?` | Tab actions | File or terminal tab |
 | `w o` | Open Folder | RenormTerm project |
 | `w p` | Recent Projects | RenormTerm project |
 | `w q` | Close Project | RenormTerm project |
@@ -87,7 +93,7 @@ Layout arrow keys move focus inside Neovim first, then across Zellij panes. `l c
 
 Files finds files on disk. Tabs manages open file and terminal tabs. `b n` and `b p` cycle the tabs in the focused editor split. Focus a preview pane with Layout direction keys and close it with `b x` or the viewer's q. In an image preview, r redraws the image.
 
-`b s` saves the current file and asks for a path for an unnamed buffer. `b a` saves modified files across the workspace, including hidden buffers, and reports those that still need attention. Right-click a file or terminal tab for its actions. File tabs with unsaved changes offer Save, Discard, and Cancel. A terminal hidden to the background can be selected again from the tab bar.
+`b s` saves the current file and asks for a path for an unnamed buffer. `b a` saves modified files across the workspace, including hidden buffers, and reports those that still need attention. Use `b ?` or right-click a tab for its actions. `b b` searches file and terminal tabs, including background terminals. `b m` moves a tab to another split. **Open in Split** shows the file in both splits. Drag a tab horizontally, or use `b h` and `b l`, to reorder the shared tab bar. The order is restored when you reopen the project. File tabs with unsaved changes offer Save, Discard, and Cancel. A terminal hidden to the background can be selected again from the tab bar.
 
 In a RenormTerm editor split, `:q`, `:quit`, and `:close` close a split and move its tabs. The last editor split stays open even with `!` or with the file tree hidden. `:wq` writes first and closes the split only if the write succeeds and another editor split remains. `:only` merges the other editor splits and keeps the file tree as it was. `:bd` closes a file tab while keeping its split. Use `:bd!` to explicitly discard that file's changes. In the tree, `:q` and `:close` hide the sidebar. Use `:qa` to exit Neovim. Persistent terminal tasks continue running after that exit. These rules apply to individual commands entered at the Neovim prompt. Scripts and compound Ex commands use native execution.
 
@@ -98,24 +104,29 @@ In the workspace tree and `y` browser, use a or A, or the header buttons, to add
 | Key in tree | Action |
 | --- | --- |
 | Enter / l | Open or expand the selected item |
-| `.` / Backspace | Browse the selected directory / the browsing directory’s parent within the project |
-| `R` | Reset the tree to the project root |
+| `.` / Backspace | Browse the selected directory / the browsing directory’s parent |
+| `R` | Reset to the initial root |
 | F / P | Temporarily widen the tree / preview |
 | q / Esc | Return focus to the editor from the workspace tree |
-| Y / gY | Copy absolute / relative path |
-| r / m | Rename / move |
+| y / Y | Copy relative / absolute path |
+| Ctrl-y / c / p | Collect file paths for Paste / copy files / paste files |
+| r / m | Rename the selected item / move to a full path or move the selection |
 | d | Confirm and move the highlighted item to system Trash |
 | u | Undo the most recent deletion in this session |
 
 Right-click a node for **Move to Trash** and **Undo Delete**. The deletion dialog shows the target path and starts on **Cancel**. Click a choice, use the arrow keys and Enter, or press Esc to cancel. The project root and its ancestors are protected. If system Trash fails, RenormTerm reports the error.
 
-Press `u` repeatedly to restore items in reverse deletion order. Undo refreshes the file tree after restoring an item and keeps any file or directory already at the original path. **Undo Delete** is disabled when the session has no deletions to undo. Neovim's editor undo still uses `u`. Replacing an existing destination during a move or rename asks for confirmation. Outside a workspace, relative paths in `y` use the browser's starting directory.
+Press `u` repeatedly to restore items in reverse deletion order. Undo refreshes the file tree after restoring an item and keeps any file or directory already at the original path. **Undo Delete** is disabled when the session has no deletions to undo. Neovim's editor undo still uses `u`. Replacing an existing destination during a move or rename asks for confirmation. Relative paths use the project root in the workspace and the browser’s starting directory in an independent `y` browser.
 
-The tree title shows the browsing directory relative to the project root. The tree restores a saved browsing directory if it still resolves inside the project. Use **Browse Here** and **Reset to Project Root** in a folder’s context menu to change the tree view. **Open as Project** uses the same project-switch checks and confirmations as Open Folder. The current tree's browsing directory, Neovim's working directory, and each terminal's working directory can differ. Project file and content search, Git, and new terminals start from the project root.
+The tree title shows the browsing directory relative to the project root. The tree restores a saved browsing directory if it still resolves inside the project. Use **Browse Here** and **Reset to Initial Root** in the context menu to change the tree view. Use `w o` or `w p` to switch projects. The current tree's browsing directory, Neovim's working directory, and each terminal's working directory can differ. Project file and content search, Git, and new terminals start from the project root.
 
 New terminals open at the project root and can activate the interpreter selected in Neovim. Use `:IdeTerminalPin` in the current terminal tab to toggle whether it survives automatic reclamation. Use `:IdeTerminalRename` to name the tab. Closing a file with unsaved changes or a terminal with running or unknown tasks or Pin requires a decision. An idle, unpinned terminal closes directly.
 
-Click a terminal to focus it for input. Use `Ctrl-\ Ctrl-n` to browse the terminal buffer in Normal mode. A drag selects text, and Esc leaves Visual mode. Press `i` from Normal mode to resume input. When the running program leaves the mouse wheel to RenormTerm, scroll up to open the persistent tmux history. The **Terminal history** shortcut `t u` opens the same output and supports search and copy. Close the history with `q` or Esc. Programs that enable mouse reporting receive their own events.
+Selecting a terminal tab starts input immediately. Use `Ctrl-\ Ctrl-n` to browse the current terminal buffer in Normal mode. A drag selects text, and Esc leaves Visual mode. Press `i` from Normal mode to resume input. When the running program leaves the mouse wheel to RenormTerm, scroll up to open the persistent tmux history. The **Terminal history** shortcut `t u` opens the same output and supports search and copy. Close it with `q` or Esc to return to the mode you entered from. Programs that enable mouse reporting receive their own events.
+
+Shell commands, including Vim and Neovim, use the regular shell startup and configuration paths. If an older shell still loads RenormTerm's editor configuration, compare `printenv NVIM_APPNAME VIMRUNTIME NVIM_LOG_FILE` in that shell and in your SSH shell. After its work finishes, exit the affected shell and create a new terminal.
+
+The top project bar shows Zellij's shortcut mode. Neovim shows `-- TERMINAL --` or `-- VISUAL --` on its command line.
 
 ## Apply ignore rules in Lazygit
 
@@ -146,7 +157,7 @@ Omitting the path uses the current directory. The lists show project paths and t
 
 **Close** leaves other clients in the project. The last explicit Close saves file and terminal tabs, splits, and focus. When automatic reclamation is enabled, only terminals proved idle and unpinned are released. Reopening reconnects to live terminals and recreates released shells in their saved positions. **Stop** closes all the project's terminals and restores only files and their layout next time. **Forget** also removes the project's recovery data and caches. All three operations preserve the project directory and user files. Modified buffers offer Save, Discard, and Cancel when the editor needs to close. Stop and Forget always ask for explicit confirmation. RenormTerm confirmations start on No or Cancel. Move between choices with arrows, Tab, Shift-Tab, or a click. Enter executes the selected choice, the displayed letter executes its choice, and Esc cancels.
 
-**Open Folder** browses from the current project. Press `.` to enter the highlighted directory, then `q` or `r` to open the current browsing directory. **Recent Projects** searches the ten most recent projects and any additional projects with BUSY or UNKNOWN tasks. Arrow keys and clicks change the selection. Enter switches projects, and Escape cancels. A switch closes the originating client and reuses the same SSH connection. When a shared shell cannot identify the originating client, use Ctrl-r w o or Ctrl-r w p from the client that should switch.
+**Open Folder** browses from the current project. It lists directories. Press `.` to enter the highlighted directory and `o` to open the current browsing directory. `Q` or Esc cancels. **Recent Projects** searches the ten most recent projects and any additional projects with BUSY or UNKNOWN tasks. Arrow keys and clicks change the selection. Enter switches projects, and Escape cancels. A switch closes the originating client and reuses the same SSH connection. When a shared shell cannot identify the originating client, use Ctrl-r w o or Ctrl-r w p from the client that should switch.
 
 An unexpected SSH disconnect retains the running editor, unsaved buffers, shells, and tasks for reconnection. A forwarded agent socket can expire with the originating SSH connection. Recreated shells use the current connection, or the most recent live connection for a shared editor, and restore the saved directory and an available Conda or virtualenv. The terminal history view keeps up to 10,000 lines. An explicit Close can release an idle shell with text still in the Readline buffer. Unsubmitted input is not guaranteed to return. Use Pin for drafts, special temporary shell state, or workloads tracked by an external scheduler or host. Scope ownership covers local processes that remain in the managed scope, including disowned children. External processes with no detectable association are outside task detection and project Stop.
 

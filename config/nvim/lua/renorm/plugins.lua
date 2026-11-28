@@ -79,6 +79,7 @@ local plugins = {
   { "akinsho/bufferline.nvim", event = "VimEnter", opts = {
     options = {
       show_buffer_icons = false,
+      persist_buffer_sort = false,
       show_buffer_close_icons = true,
       name_formatter = function(buf) return require("renorm.terminals").name(buf.bufnr) or buf.name end,
       sort_by = function(a, b) return require("renorm.terminals").sort(a, b) end,
@@ -86,10 +87,12 @@ local plugins = {
         require("renorm.menu").close()
         require("renorm.terminals").close(buf)
       end,
-      right_mouse_command = function(buf) require("renorm.terminals").menu(buf) end,
+      right_mouse_command = function(buf)
+        require("renorm.terminals").menu(buf, vim.fn.getmousepos())
+      end,
       left_mouse_command = function(buf)
-        require("renorm.menu").close()
-        require("renorm.terminals").click(buf)
+        local tabs = require("renorm.terminals")
+        if vim.env.RENORM_WORKSPACE then tabs.press(buf) else tabs.click(buf) end
       end,
     },
   } },

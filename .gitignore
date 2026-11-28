@@ -9,6 +9,7 @@
 *.tar.gz
 *.deb
 __pycache__/
+.DS_Store
 .cache/
 .local/
 device/

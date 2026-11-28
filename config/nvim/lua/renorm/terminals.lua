@@ -6,12 +6,15 @@ local workspace = vim.env.RENORM_WORKSPACE
 local terminal_buffers, records, order = {}, {}, {}
 local attach_pending, restoring, zoom
 local recent, members = {}, {}
-local unzoom, choose_client, reconcile_layout
+local unzoom, choose_client, reconcile_layout, file_label
 local closed_windows = {}
 local refreshed, scheduled = false, false
 local save_timer
 local pointer, terminal_exit
+local tab_press, drop_marker
+local tab_order = {}
 local history_request
+local focused_win, focused_buf
 
 local function input_terminal(buf)
   return vim.b[buf].renorm_client and not vim.b[buf].renorm_closed and vim.bo[buf].buftype == "terminal"
@@ -30,6 +33,7 @@ end
 local function resume_input(win, buf)
   vim.schedule(function()
     if api.nvim_get_current_win() ~= win or api.nvim_get_current_buf() ~= buf then return end
+    if tab_press then return end
     resume_if_idle(buf)
   end)
 end
@@ -71,7 +75,7 @@ function M.file_buffer(buf)
 end
 
 local function is_tab(buf)
-  return api.nvim_buf_is_valid(buf) and vim.bo[buf].buflisted
+  return type(buf) == "number" and api.nvim_buf_is_valid(buf) and vim.bo[buf].buflisted
     and (identifier(buf) or M.file_buffer(buf) or vim.bo[buf].buftype == "terminal")
 end
 
@@ -179,6 +183,8 @@ end
 local function reset_view(id, buf)
   api.nvim_buf_set_name(buf, "")
   local next_buf = placeholder(id)
+  local index = vim.fn.index(tab_order, buf)
+  if index >= 0 then tab_order[index + 1] = next_buf end
   for _, list in pairs(members) do
     for index, value in ipairs(list) do
       if value == buf then list[index] = next_buf end
@@ -279,14 +285,63 @@ end
 
 function M.name(buf)
   local row = records[identifier(buf)]
-  return row and (row.name .. (row.pinned and " [Pinned]" or "")) or nil
+  return row and (row.name .. (row.pinned and " ⚑" or "")) or nil
+end
+
+local function default_sort(a, b)
+  local first, second = records[identifier(a.id)], records[identifier(b.id)]
+  if first and second then
+    return first.created == second.created and a.id < b.id or first.created < second.created
+  end
+  if first or second then return second ~= nil end
+  return a.id < b.id
 end
 
 function M.sort(a, b)
-  local first, second = records[identifier(a.id)], records[identifier(b.id)]
-  if first and second then return first.created < second.created end
-  if first or second then return second ~= nil end
-  return a.id < b.id
+  local first, second = vim.fn.index(tab_order, a.id), vim.fn.index(tab_order, b.id)
+  if first >= 0 or second >= 0 then
+    return first >= 0 and (second < 0 or first < second)
+  end
+  return default_sort(a, b)
+end
+
+local function ordered_tabs()
+  local tabs = {}
+  for _, buf in ipairs(api.nvim_list_bufs()) do
+    if is_tab(buf) then tabs[#tabs + 1] = { id = buf } end
+  end
+  table.sort(tabs, M.sort)
+  return vim.tbl_map(function(tab) return tab.id end, tabs)
+end
+
+local function reorder(buf, target)
+  local tabs = ordered_tabs()
+  local from, to = vim.fn.index(tabs, buf) + 1, vim.fn.index(tabs, target) + 1
+  if from < 1 or to < 1 or from == to then return end
+  table.insert(tabs, to, table.remove(tabs, from))
+  tab_order = tabs
+  M.schedule_save()
+  vim.cmd.redrawtabline()
+end
+
+local function step_tab(step)
+  local buf = api.nvim_get_current_buf()
+  local tabs = ordered_tabs()
+  local index = vim.fn.index(tabs, buf)
+  local target = tabs[index + 1 + step]
+  if index >= 0 and target then reorder(buf, target) end
+end
+
+function M.replace_file_tab(old, buf)
+  for _, list in pairs(members) do
+    local index = vim.fn.index(list, old)
+    if index >= 0 then
+      if vim.tbl_contains(list, buf) then table.remove(list, index + 1)
+      else list[index + 1] = buf end
+    end
+  end
+  for _, win in ipairs(vim.fn.win_findbuf(old)) do api.nvim_win_set_buf(win, buf) end
+  api.nvim_buf_delete(old, { force = true })
 end
 
 function M.select(id, remote)
@@ -318,12 +373,16 @@ function M.select(id, remote)
   end
   api.nvim_set_current_win(target)
   api.nvim_win_set_buf(target, buf)
-  if input_terminal(buf) then resume_input(target, buf) end
+  if input_terminal(buf) then
+    vim.b[buf].renorm_browsing = nil
+    resume_input(target, buf)
+  end
   sync_later()
   return 1
 end
 
 function M.click(buf)
+  if not is_tab(buf) then return end
   local id = identifier(buf)
   if id then M.select(id)
   else
@@ -333,6 +392,31 @@ function M.click(buf)
       api.nvim_win_set_buf(target, buf)
     end
   end
+end
+
+local function switch_tab()
+  local choices = vim.tbl_map(function(buf)
+    local id = identifier(buf)
+    local label
+    if id then
+      local kind = #vim.fn.win_findbuf(buf) > 0 and "Terminal" or "Background terminal"
+      label = kind .. " · " .. (M.name(buf) or id)
+    elseif vim.bo[buf].buftype == "terminal" then
+      label = "Terminal · " .. file_label(buf)
+    else
+      label = "File · " .. file_label(buf)
+    end
+    return { buf = buf, id = id, label = label }
+  end, ordered_tabs())
+  if #choices == 0 then return end
+  local context = M.input_context()
+  Snacks.picker.select(choices, {
+    prompt = "Switch Tab",
+    format_item = function(choice) return choice.label end,
+  }, function(choice)
+    local buf = choice and (choice.id and terminal_buffers[choice.id] or choice.buf)
+    if is_tab(buf) then M.click(buf) else require("renorm.menu").restore(context) end
+  end)
 end
 
 local function new_terminal(direction)
@@ -417,20 +501,22 @@ local function show_history(scroll, entry_mode)
   if not job then unavailable() end
 end
 
-function M.pin()
-  local id = identifier(api.nvim_get_current_buf())
+function M.pin(buf)
+  local id = identifier(type(buf) == "number" and buf or api.nvim_get_current_buf())
   if id then call({ "_terminal_pin", id }, M.refresh) end
 end
 
 function M.rename(buf)
   local id = identifier(type(buf) == "number" and buf or api.nvim_get_current_buf())
   if not id or not records[id] then return end
+  local context = M.input_context()
   vim.ui.input({ prompt = "Terminal name", default = records[id].name }, function(name)
     if name then call({ "_terminal_rename", id, name }, M.refresh) end
+    require("renorm.menu").restore(context)
   end)
 end
 
-local function file_label(buf)
+file_label = function(buf)
   local name = api.nvim_buf_get_name(buf)
   return name == "" and "[No Name]" or vim.fn.fnamemodify(name, ":~:.")
 end
@@ -580,6 +666,13 @@ function M.save_layout()
   vim.fn.mkdir(vim.fs.dirname(file), "p", 448)
   local temp = file .. "." .. vim.fn.getpid()
   local snapshot = { version = 3, tabs = tabs, files = files, tree = require("renorm.files").snapshot() }
+  if #tab_order > 0 then
+    snapshot.tab_order = {}
+    for _, buf in ipairs(ordered_tabs()) do
+      local ref = reference(buf)
+      if ref then snapshot.tab_order[#snapshot.tab_order + 1] = ref end
+    end
+  end
   local ok = vim.fn.writefile({ vim.json.encode(snapshot) }, temp, "s") == 0 and vim.uv.fs_rename(temp, file)
   if not ok then
     vim.uv.fs_unlink(temp)
@@ -646,7 +739,16 @@ function M.load_layout()
       end
       build(tab, api.nvim_get_current_win())
     end
+    tab_order = {}
+    for _, ref in ipairs(type(info.tab_order) == "table" and info.tab_order or {}) do
+      local buf = type(ref) == "table" and (ref.id and terminal_buffers[ref.id]
+        or type(ref.file) == "string" and vim.fn.bufnr(ref.file)) or nil
+      if buf and buf > 0 and is_tab(buf) and not vim.tbl_contains(tab_order, buf) then
+        tab_order[#tab_order + 1] = buf
+      end
+    end
     if active_window then api.nvim_set_current_win(active_window) end
+    vim.cmd.redrawtabline()
   end)
   files.restore(info.tree)
   restoring = false
@@ -872,10 +974,6 @@ local function client_action(action, token, argument)
   if token then dispatch(token) else choose_client(dispatch) end
 end
 
-function M.open_project(path)
-  if workspace then client_action("open-project", nil, path) end
-end
-
 local function cycle(step)
   local target = api.nvim_get_current_win()
   if not main(target) then return end
@@ -905,6 +1003,18 @@ function M.action(id, token)
     save_all = save_all,
     next = function() cycle(1) end,
     previous = function() cycle(-1) end,
+    switch_tab = switch_tab,
+    tab_left = function()
+      step_tab(-1)
+      require("renorm.menu").restore(M.input_context())
+    end,
+    tab_right = function()
+      step_tab(1)
+      require("renorm.menu").restore(M.input_context())
+    end,
+    tab_move = function() M.move_menu(api.nvim_get_current_buf()) end,
+    tab_rename = function() M.rename() end,
+    tab_menu = function() M.menu(api.nvim_get_current_buf()) end,
     zoom_local = local_zoom,
     close_split = function() M.merge(false) end,
     only_split = function() M.merge(true) end,
@@ -988,77 +1098,195 @@ function M.hide_terminal(buf, except)
   sync_later()
 end
 
-function M.menu(buf)
-  local mouse = vim.fn.getmousepos()
+function M.input_context()
+  local buf, win = api.nvim_get_current_buf(), api.nvim_get_current_win()
+  local mode = api.nvim_get_mode().mode
+  if input_terminal(buf) and is_normal(mode) and not vim.b[buf].renorm_browsing then mode = "t" end
+  return { buf = buf, source = win, mode = mode }
+end
+
+local function tab_owner(buf)
+  local here = editor_window()
+  local wins = main_windows()
+  if zoom then
+    wins = {}
+    for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+      if zoom.sizes[win] or main(win) then wins[#wins + 1] = win end
+    end
+  end
+  local function owns(win)
+    return win and (api.nvim_win_get_buf(win) == buf or vim.tbl_contains(members[win] or {}, buf))
+  end
+  if owns(here) then return here, wins end
+  for _, win in ipairs(wins) do
+    if api.nvim_win_get_buf(win) == buf then return win, wins end
+  end
+  for _, win in ipairs(wins) do
+    if owns(win) then return win, wins end
+  end
+  return here, wins
+end
+
+function M.move_menu(buf, context, mouse, copy)
+  if not is_tab(buf) then return end
+  local source, wins = tab_owner(buf)
+  if not source then return end
+  local id = identifier(buf)
+  local function apply(target, direction)
+    local selected = id and (terminal_buffers[id] or 0) or buf
+    if selected == 0 or not is_tab(selected) or not api.nvim_win_is_valid(source) then return end
+    if target and (not api.nvim_win_is_valid(target)
+        or api.nvim_win_get_tabpage(target) ~= api.nvim_win_get_tabpage(source)) then return end
+    if zoom and not unzoom() then return end
+    if direction then
+      api.nvim_set_current_win(source)
+      target = split(direction, welcome.empty())
+    end
+    if not main(target) then return end
+    if not copy and not id then
+      local index = vim.fn.index(members[source] or {}, selected)
+      if index >= 0 then table.remove(members[source], index + 1) end
+    end
+    api.nvim_win_set_buf(target, selected)
+    assign(target, selected)
+    if not copy and api.nvim_win_get_buf(source) == selected then
+      local next_buf = welcome.empty()
+      for _, candidate in ipairs(members[source] or {}) do
+        if candidate ~= selected and is_tab(candidate) then next_buf = candidate; break end
+      end
+      api.nvim_win_set_buf(source, next_buf)
+    end
+    api.nvim_set_current_win(target)
+    if input_terminal(selected) then
+      vim.b[selected].renorm_browsing = nil
+      resume_input(target, selected)
+    end
+    sync_later()
+    M.schedule_save()
+    welcome.update()
+  end
+  local destinations = {}
+  if not copy then
+    local digits = #tostring(math.max(1, #wins - 1))
+    for _, win in ipairs(wins) do
+      if win ~= source then
+        local shown = api.nvim_win_get_buf(win)
+        local label = M.name(shown) or (is_tab(shown) and file_label(shown) or "Empty")
+        local key = ("%0" .. digits .. "d"):format(#destinations + 1)
+        destinations[#destinations + 1] = { key = key, label = "Split " .. key .. " · " .. label,
+          run = function() apply(win) end }
+      end
+    end
+  end
+  destinations[#destinations + 1] = { key = "r", label = "New split right", run = function() apply(nil, "right") end }
+  destinations[#destinations + 1] = { key = "b", label = "New split below", run = function() apply(nil, "below") end }
+  require("renorm.menu").open(destinations, mouse, context or M.input_context())
+end
+
+function M.menu(buf, mouse)
+  local context = M.input_context()
   vim.schedule(function()
-    if not api.nvim_buf_is_valid(buf) then return end
+    if not is_tab(buf) then return end
     local menu = require("renorm.menu")
     local files = require("renorm.files")
     local entries = {}
     local function add(key, label, run)
-      entries[#entries + 1] = { key = key, label = label, run = function()
-        if api.nvim_buf_is_valid(buf) then run() end
+      entries[#entries + 1] = { key = key, label = label, run = function(...)
+        if is_tab(buf) then run(...) end
       end }
     end
+    local function move(ctx, anchor) M.move_menu(buf, ctx, anchor) end
     local id = identifier(buf)
-    if id then
+    if id and records[id] then
       add("r", "Rename", function() M.rename(buf) end)
-      add("m", "Move to Split…", function()
-        if zoom and not unzoom() then return end
-        local destinations = {}
-        local function move(win)
-          if main(win) and api.nvim_buf_is_valid(buf) then
-            api.nvim_set_current_win(win)
-            api.nvim_win_set_buf(win, buf)
-            M.hide_terminal(buf, win)
-          end
-        end
-        for i, win in ipairs(main_windows()) do
-          local label = vim.fn.fnamemodify(api.nvim_buf_get_name(api.nvim_win_get_buf(win)), ":t")
-          destinations[#destinations + 1] = { key = tostring(i), label = "Split " .. i .. "  " .. label,
-            run = function() move(win) end }
-        end
-        for key, direction in pairs({ r = "right", b = "below" }) do
-          destinations[#destinations + 1] = { key = key, label = "New split " .. direction,
-            run = function() move(split(direction, welcome.empty())) end }
-        end
-        menu.open(destinations, mouse)
-      end)
-      add("h", "Hide to Background", function() M.hide_terminal(buf) end)
-      add("n", "New Terminal", new_terminal)
-      add("y", "Copy Working Directory", function()
+      add("p", records[id].pinned and "Unpin" or "Pin", function() M.pin(buf) end)
+      add("Y", "Copy Working Directory", function()
         call({ "_terminal_cwd", id }, function(path) if path ~= "" then files.copy(path, false) end end)
       end)
-      add("x", "Close Terminal", function() M.close(buf) end)
+      add("u", "History", function()
+        if buf ~= api.nvim_get_current_buf() then M.click(buf) end
+        show_history(false, buf == context.buf and context.mode or "t")
+      end)
+      add("m", "Move to Split", move)
+      if #vim.fn.win_findbuf(buf) > 0 then
+        add("h", "Hide to Background", function() M.hide_terminal(buf) end)
+      end
+      add("x", "Close", function() M.close(buf) end)
     elseif M.file_buffer(buf) then
       local path = api.nvim_buf_get_name(buf)
-      add("s", "Open in Split…", function()
-        menu.open({
-          { key = "r", label = "Split Right", run = function() if api.nvim_buf_is_valid(buf) then split("right", buf) end end },
-          { key = "b", label = "Split Below", run = function() if api.nvim_buf_is_valid(buf) then split("below", buf) end end },
-        }, mouse)
+      add("s", "Save", function()
+        save_file(buf, function(ok, err) if not ok and err then vim.notify(err, vim.log.levels.ERROR) end end)
       end)
       if path ~= "" then
-        add("f", "Reveal in File Tree", function() files.reveal(path) end)
-        add("y", "Copy Path", function() files.copy(path, false) end)
-        add("gY", "Copy Relative Path", function() files.copy(path, true) end)
-      end
-      add("x", "Close File", function() M.close(buf) end)
-      local function batch(right)
-        local targets, after = {}, false
-        for _, element in ipairs(require("bufferline").get_elements().elements) do
-          if element.id == buf then after = true
-          elseif (after or not right) and api.nvim_buf_is_valid(element.id) and M.file_buffer(element.id) then
-            targets[#targets + 1] = element.id
-          end
+        if require("renorm.project").contains(path) then
+          add("f", "Reveal in File Tree", function() files.reveal(path) end)
         end
-        close_files(targets)
+        add("y", "Copy Relative Path", function() files.copy(path, true) end)
+        add("Y", "Copy Absolute Path", function() files.copy(path, false) end)
       end
-      add("o", "Close Other File Tabs", function() batch(false) end)
-      add("l", "Close File Tabs to the Right", function() batch(true) end)
+      add("v", "Open in Split", function(ctx, anchor) M.move_menu(buf, ctx, anchor, true) end)
+      add("m", "Move to Split", move)
+      add("x", "Close", function() M.close(buf) end)
+      local others, right, after = {}, {}, false
+      for _, tab in ipairs(ordered_tabs()) do
+        if tab == buf then after = true
+        elseif M.file_buffer(tab) then
+          others[#others + 1] = tab
+          if after then right[#right + 1] = tab end
+        end
+      end
+      if #others > 0 then add("o", "Close Other Files", function() close_files(others) end) end
+      if #right > 0 then add("l", "Close Files to the Right", function() close_files(right) end) end
     end
-    menu.open(entries, mouse)
+    menu.open(entries, mouse, context)
   end)
+end
+
+local function tab_at(pos)
+  if vim.o.showtabline == 0 or pos.screenrow ~= 1 then return end
+  local state = require("bufferline.state")
+  local first = state.left_offset_size + 1
+  for _, component in ipairs(state.visible_components) do
+    if pos.screencol >= first and pos.screencol < first + component.length then return component.id, first end
+    first = first + component.length
+  end
+end
+
+local function mark_drop(column)
+  if not column then
+    if drop_marker and api.nvim_win_is_valid(drop_marker) then api.nvim_win_close(drop_marker, true) end
+    drop_marker = nil
+    return
+  end
+  local config = { relative = "editor", row = 1, col = column - 1, width = 1, height = 1,
+    focusable = false, mouse = false, style = "minimal", zindex = 160 }
+  if drop_marker and api.nvim_win_is_valid(drop_marker) then
+    api.nvim_win_set_config(drop_marker, config)
+    return
+  end
+  local buf = api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  api.nvim_buf_set_lines(buf, 0, -1, false, { "▴" })
+  config.noautocmd = true
+  drop_marker = api.nvim_open_win(buf, false, config)
+  vim.wo[drop_marker].winhighlight = "NormalFloat:Title"
+end
+
+local function cancel_press()
+  local press = tab_press
+  tab_press = nil
+  if press then
+    mark_drop()
+    require("renorm.menu").restore(press.context)
+  end
+end
+
+function M.press(buf)
+  local pos = vim.fn.getmousepos()
+  if pos.screenrow ~= 1 or not is_tab(buf) then return end
+  require("renorm.menu").close()
+  pointer = nil
+  tab_press = { buf = buf, column = pos.screencol, context = M.input_context() }
 end
 
 function M.schedule_save()
@@ -1075,13 +1303,34 @@ function M.setup()
     local name = vim.fn.keytrans(key)
     local buf, win = api.nvim_get_current_buf(), api.nvim_get_current_win()
     local mode = api.nvim_get_mode().mode
-    if name == "<LeftMouse>" then
+    local mouse = name:gsub("^<[234]%-", "<")
+    if mouse == "<LeftMouse>" then
+      if tab_press then cancel_press() end
       local pos = vim.fn.getmousepos()
       if mode == "t" or pos.winid ~= win then
-        -- A click beyond the current grid can still leave Terminal mode.
         pointer = pos.winid == 0 and win or pos.winid
       end
-    elseif name == "<LeftRelease>" then
+    elseif tab_press and (mouse == "<LeftDrag>" or mouse == "<LeftRelease>") then
+      local press, pos = tab_press, vim.fn.getmousepos()
+      press.dragged = press.dragged or pos.screenrow ~= 1 or math.abs(pos.screencol - press.column) >= 2
+      local target, column = tab_at(pos)
+      if mouse == "<LeftDrag>" then
+        vim.schedule(function()
+          if tab_press == press then mark_drop(press.dragged and target ~= press.buf and column or nil) end
+        end)
+      else
+        tab_press, pointer = nil, nil
+        vim.schedule(function()
+          mark_drop()
+          if api.nvim_get_current_win() == press.context.source and api.nvim_get_current_buf() == press.context.buf then
+            if press.dragged and target then reorder(press.buf, target)
+            elseif not press.dragged and target == press.buf then M.click(press.buf) end
+          end
+          require("renorm.menu").restore(press.context)
+        end)
+      end
+      return ""
+    elseif mouse == "<LeftRelease>" then
       local click = pointer
       pointer = nil
       if click == win then resume_if_idle(buf) end
@@ -1117,7 +1366,15 @@ function M.setup()
   end })
   api.nvim_create_autocmd({ "BufEnter", "WinEnter", "TabEnter" }, { callback = function()
     local buf, win = api.nvim_get_current_buf(), api.nvim_get_current_win()
-    if input_terminal(buf) and not pointer then resume_input(win, buf) end
+    if tab_press and (tab_press.context.source ~= win or tab_press.context.buf ~= buf) then cancel_press() end
+    -- History and menus return to the same view and preserve its browsing mode.
+    if api.nvim_win_get_config(win).relative ~= "" then return end
+    local switched = win ~= focused_win or buf ~= focused_buf
+    focused_win, focused_buf = win, buf
+    if input_terminal(buf) then
+      if switched then vim.b[buf].renorm_browsing = nil end
+      if not pointer then resume_input(win, buf) end
+    end
   end })
   api.nvim_create_autocmd({ "BufEnter", "BufWinEnter", "WinEnter", "TabEnter", "WinClosed", "WinResized", "WinScrolled" }, { callback = function()
     sync_later()
@@ -1126,10 +1383,12 @@ function M.setup()
   end })
   api.nvim_create_autocmd("WinClosed", { callback = function(event)
     local win = tonumber(event.match)
+    if tab_press and tab_press.context.source == win then cancel_press() end
     if not restoring and (main(win) or members[win]) then
       closed_windows[win] = api.nvim_win_get_tabpage(win)
     end
   end })
+  api.nvim_create_autocmd({ "FocusLost", "VimResized" }, { callback = cancel_press })
   api.nvim_create_autocmd("BufModifiedSet", { callback = function(event)
     if restoring then return end
     for _, win in ipairs(vim.fn.win_findbuf(event.buf)) do
@@ -1137,6 +1396,8 @@ function M.setup()
     end
   end })
   api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, { callback = function(event)
+    local position = vim.fn.index(tab_order, event.buf)
+    if position >= 0 then table.remove(tab_order, position + 1) end
     for _, list in pairs(members) do
       local index = vim.fn.index(list, event.buf)
       if index >= 0 then table.remove(list, index + 1) end

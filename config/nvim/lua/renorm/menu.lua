@@ -7,15 +7,29 @@ function M.close(restore)
   if not menu then return end
   current = nil
   if api.nvim_win_is_valid(menu.win) then api.nvim_win_close(menu.win, true) end
-  if restore and menu.mode == "t" and api.nvim_get_current_win() == menu.source then vim.cmd.startinsert() end
+  if restore then M.restore(menu.context) end
 end
 
-function M.open(entries, mouse)
+function M.restore(context)
+  vim.schedule(function()
+    if not current and context.mode == "t" and api.nvim_get_current_win() == context.source
+      and api.nvim_get_current_buf() == context.buf and vim.bo[context.buf].buftype == "terminal"
+      and not vim.b[context.buf].renorm_browsing then
+      vim.cmd.startinsert()
+    end
+  end)
+end
+
+function M.open(entries, mouse, context)
   if #entries == 0 then return end
-  local source = current and current.source or api.nvim_get_current_win()
-  local mode = current and current.mode or api.nvim_get_mode().mode
+  context = context or (current and current.context) or {
+    source = api.nvim_get_current_win(), buf = api.nvim_get_current_buf(), mode = api.nvim_get_mode().mode,
+  }
   M.close()
-  mouse = mouse or vim.fn.getmousepos()
+  if not mouse then
+    local position = vim.fn.win_screenpos(context.source)
+    mouse = { screenrow = position[1], screencol = position[2] }
+  end
   local width = 1
   for _, entry in ipairs(entries) do width = math.max(width, vim.fn.strdisplaywidth(entry.label .. "  " .. entry.key) + 2) end
   width = math.min(width, math.max(1, vim.o.columns - 2))
@@ -27,12 +41,12 @@ function M.open(entries, mouse)
   local buf = api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].filetype = "renorm_context_menu"
-  if mode == "t" or mode == "i" then vim.cmd.stopinsert() end
+  if context.mode == "t" or context.mode == "i" then vim.cmd.stopinsert() end
   local win = api.nvim_open_win(buf, true, {
     relative = "editor", row = row, col = col, width = width, height = height,
     style = "minimal", border = "single", zindex = 150,
   })
-  local menu = { win = win, source = source, mode = mode }
+  local menu = { win = win, context = context }
   current = menu
   local lines = {}
   for _, entry in ipairs(entries) do
@@ -58,27 +72,38 @@ function M.open(entries, mouse)
     local entry = entries[index]
     if current ~= menu or not entry or entry.disabled then return end
     M.close()
-    vim.schedule(entry.run)
+    vim.schedule(function()
+      if current then return end
+      entry.run(menu.context, mouse)
+      M.restore(menu.context)
+    end)
   end
   local function map(key, rhs, expr)
     vim.keymap.set("n", key, rhs, { buffer = buf, nowait = true, expr = expr, silent = true })
   end
   map("<Esc>", function() M.close(true) end)
   map("<CR>", function() select(api.nvim_win_get_cursor(win)[1]) end)
-  map("<LeftMouse>", function()
-    local pos = vim.fn.getmousepos()
-    if pos.winid ~= win then
-      vim.schedule(function() if current == menu then M.close() end end)
-      return "<LeftMouse>"
-    end
-    return "<Ignore>"
-  end, true)
-  map("<LeftRelease>", function()
-    local pos = vim.fn.getmousepos()
-    if pos.winid ~= win then return "<LeftRelease>" end
-    vim.schedule(function() select(pos.line) end)
-    return "<Ignore>"
-  end, true)
+  local pressed
+  for _, prefix in ipairs({ "", "2-", "3-", "4-" }) do
+    map("<" .. prefix .. "LeftMouse>", function()
+      local pos = vim.fn.getmousepos()
+      pressed = pos.winid == win and pos.line > 0 and pos.line or nil
+      if pos.winid ~= win then
+        vim.schedule(function() if current == menu then M.close(true) end end)
+        return "<LeftMouse>"
+      end
+      return "<Ignore>"
+    end, true)
+    map("<" .. prefix .. "LeftRelease>", function()
+      local pos = vim.fn.getmousepos()
+      local index = pressed
+      pressed = nil
+      if index and pos.winid == win and pos.line == index then
+        vim.schedule(function() select(index) end)
+      end
+      return "<Ignore>"
+    end, true)
+  end
   for _, key in ipairs({ "<Down>", "j", "<Up>", "k" }) do
     local step = (key == "j" or key == "<Down>") and 1 or -1
     map(key, function()
@@ -88,7 +113,7 @@ function M.open(entries, mouse)
   for index, entry in ipairs(entries) do map(entry.key, function() select(index) end) end
   api.nvim_create_autocmd({ "WinLeave", "FocusLost", "VimResized" }, {
     buffer = buf, callback = function()
-      vim.schedule(function() if current == menu then M.close() end end)
+      vim.schedule(function() if current == menu then M.close(true) end end)
     end,
   })
 end

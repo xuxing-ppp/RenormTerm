@@ -95,7 +95,8 @@ function M.setup()
         end
         vim.keymap.set("n", lhs, run, { desc = description(entry), silent = true })
       end
-      if vim.tbl_contains({ "find", "grep", "terminal", "help" }, id) then
+      if vim.tbl_contains({ "find", "grep", "terminal", "help" }, id)
+        or (id == "switch_tab" and vim.env.RENORM_WORKSPACE) then
         featured[#featured + 1] = { label = function() return "Space / Ctrl-r  " .. entry[1] end,
           desc = entry[3], run = run }
       end
