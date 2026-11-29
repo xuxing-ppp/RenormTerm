@@ -287,14 +287,39 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
             assert list((resource(docx_pdf) / "media").glob("*")), "DOCX media was not extracted"
             open_file(docx)
             assert wait("Repeated DOCX PDF focuses the same pane", lambda: (p := preview_focused()) and p["id"] == docx_pdf["id"])
-            manager.editor(project, f"execute('IdeMarkdownPreview {docx.relative_to(source)}')")
-            docx_markdown = wait("DOCX Markdown preview opened beside its PDF", lambda: converted("converted.md"))
+            keys(b"\x12pm")
+            docx_markdown = wait("DOCX Markdown opened from the focused PDF preview",
+                                 lambda: converted("converted.md"))
             assert (resource(docx_markdown) / "converted.md").is_file()
             assert (resource(docx_markdown) / "media").is_dir()
             assert len(preview_panes()) >= 2
             wait("DOCX Markdown shows converted content", lambda: "Converted title" in screen(docx_markdown)
                  and "Body text" in screen(docx_markdown))
             assert hashlib.sha256(docx.read_bytes()).hexdigest() == digest
+            markdown_count = len(matching("converted.md"))
+            keys(b"\x12pm")
+            wait("Repeated Markdown preview focuses the same pane", lambda: client_focused(docx_markdown))
+            assert len(matching("converted.md")) == markdown_count
+
+            # Preview shortcuts reach a hidden editor without restoring it.
+            keys(b"\x12ln")
+            wait("The editor hides while document previews remain", lambda: editor_pane().get("is_suppressed"))
+            keys(b"\x12pp")
+            wait("PDF preview focuses while the editor is hidden", lambda: client_focused(docx_pdf))
+            assert editor_pane().get("is_suppressed")
+            keys(b"\x12pm")
+            wait("Markdown preview focuses while the editor is hidden", lambda: client_focused(docx_markdown))
+            assert editor_pane().get("is_suppressed")
+            keys(b"\x12ln")
+            wait("The editor restores after preview shortcuts", editor_focused)
+            keys(b"\x12ln")
+            wait("The editor hides before Preview Settings", lambda: editor_pane().get("is_suppressed"))
+            keys(b"\x12ps")
+            wait("Preview Settings restores the hidden editor", editor_focused)
+            wait("Preview Settings opens its picker",
+                 lambda: manager.editor(project, "&filetype") == "snacks_picker_input")
+            manager.editor(project, "execute('close')")
+            wait("Preview Settings closes", lambda: manager.editor(project, "&filetype") != "snacks_picker_input")
 
             open_file(pptx)
             wait("PPTX defaulted to a second PDF preview", lambda: len(matching("preview.pdf")) == 2)
@@ -305,6 +330,37 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
             wait("XLSX defaulted to a second Markdown preview", lambda: len(matching("converted.md")) == 2)
             xlsx_pane = matching("converted.md")[-1]
             wait("XLSX Markdown shows its table", lambda: "Alpha" in screen(xlsx_pane) and "Name" in screen(xlsx_pane))
+            for pane in (pptx_pane, xlsx_pane):
+                close_pane(pane)
+            wait("The earlier document previews close", lambda: len(preview_panes()) == 2)
+
+            typst_source = Path(folder) / "typeset.typ"
+            typst_source.write_text("= Typst title\n\nBody text.\n")
+
+            def type_pane(fragment):
+                return next((pane for pane in preview_panes()
+                             if pane.get("title") == f"Preview · {typst_source.name}"
+                             and fragment in (pane.get("terminal_command") or "")), None)
+
+            open_file(typst_source)
+            typst_native = wait("Typst native PDF preview opened", lambda: type_pane("preview.pdf"))
+            wait("Typst native PDF preview focused", lambda: client_focused(typst_native))
+            keys(b"\x12pm")
+            typst_markdown = wait("Typst Markdown preview opened from the native PDF",
+                                  lambda: type_pane("converted.md"))
+            wait("Typst Markdown preview focused", lambda: client_focused(typst_markdown))
+            assert (resource(typst_markdown) / "converted.md").is_file()
+            assert typst_native["id"] != typst_markdown["id"]
+            wait("Typst Markdown shows converted content", lambda: "Typst title" in screen(typst_markdown)
+                 and "Body text" in screen(typst_markdown))
+            typst_resources = [resource(typst_native), resource(typst_markdown)]
+            keys(b"q")
+            wait("Typst Markdown closes independently",
+                 lambda: type_pane("converted.md") is None and type_pane("preview.pdf"))
+            keys(b"q")
+            wait("Typst native PDF closes independently", lambda: type_pane("preview.pdf") is None)
+            wait("Typst preview resources were removed",
+                 lambda: not any(path.exists() for path in typst_resources))
 
             bad = Path(folder) / "broken.docx"
             bad.write_text("not a docx")
@@ -314,7 +370,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
                  lambda: "broken.docx" in (manager.editor(project, "execute('messages')") or ""))
             assert len(preview_panes()) == before, "a failed conversion opened a pane"
 
-            for pane in (docx_pdf, docx_markdown, pptx_pane, xlsx_pane):
+            for pane in (docx_pdf, docx_markdown):
                 close_pane(pane)
             wait("All converted preview panes were removed", lambda: not preview_panes())
             for label, path in (("DOCX PDF", resource(docx_pdf)), ("DOCX Markdown", resource(docx_markdown)),
@@ -332,12 +388,16 @@ def preview_recovery(manager, project, source, connect, close_client, wait):
     def by_title(name):
         return next((pane for pane in panes() if pane["title"] == f"Preview · {name}"), None)
 
+    def by_viewer(name, fragment):
+        return next((pane for pane in panes() if pane["title"] == f"Preview · {name}"
+                     and fragment in (pane.get("terminal_command") or "")), None)
+
     def action(verb, pane, *args):
         return manager.zellij("--session", project, "action", verb, "--pane-id", f"terminal_{pane['id']}", *args)
 
     def records():
         saved = manager.read_json(manager.path(project) / "layout.json") or {}
-        return {Path(item["path"]).name: item for item in saved.get("previews", [])}
+        return {(Path(item["path"]).name, item["kind"]): item for item in saved.get("previews", [])}
 
     with TemporaryDirectory(prefix="preview-recovery-", dir=source) as folder:
         base = Path(folder)
@@ -355,6 +415,14 @@ def preview_recovery(manager, project, source, connect, close_client, wait):
         md_pane = wait("The Markdown reader opens", lambda: by_title(markdown.name))
         pdf_pane = wait("The PDF reader opens", lambda: by_title(pdf.name))
         image_pane = wait("The image reader opens", lambda: by_title(image.name))
+        typst = base / "typeset.typ"
+        typst.write_text("= Recovery\n\nBody\n")
+        wait("Open Typst native preview for recovery", lambda:
+             manager.editor(project, f"execute('IdePreview {typst.relative_to(source)}')") is not None)
+        typst_native = wait("Typst native preview opens", lambda: by_viewer(typst.name, "preview.pdf"))
+        wait("Open Typst Markdown preview for recovery", lambda:
+             manager.editor(project, f"execute('IdeMarkdownPreview {typst.relative_to(source)}')") is not None)
+        typst_markdown = wait("Typst Markdown preview opens", lambda: by_viewer(typst.name, "converted.md"))
 
         def resource(pane):
             return Path(pane["terminal_command"].rsplit(" ", 1)[-1])
@@ -377,21 +445,30 @@ def preview_recovery(manager, project, source, connect, close_client, wait):
         wait("The image viewer has zoomed", lambda: viewport(image_pane).get("scale") is not None)
         geometry = ("pane_x", "pane_y", "pane_columns", "pane_rows")
 
+        def viewer(pane):
+            command = pane.get("terminal_command") or ""
+            if "converted.md" in command:
+                return "markdown"
+            if " image " in command:
+                return "image"
+            return "pdf"
+
         def arrangement():
-            return {pane["title"]: tuple(pane[key] for key in geometry) for pane in panes()}
+            return {(pane["title"], viewer(pane)): tuple(pane[key] for key in geometry) for pane in panes()}
 
         saved_arrangement = arrangement()
-        old_resources = [resource(pane) for pane in (md_pane, pdf_pane, image_pane)]
+        old_resources = [resource(pane) for pane in (md_pane, pdf_pane, image_pane, typst_native, typst_markdown)]
         close_client()
         wait("The client detached with previews alive", lambda: manager.client_count(project) == 0
-             and not manager.client_records(project) and len(panes()) == 3)
+             and not manager.client_records(project) and len(panes()) == 5)
         manager.prepare("close", project)
         wait("Close releases the workspace panes and resources",
              lambda: not panes() and not any(path.exists() for path in old_resources))
         saved = records()
-        assert saved[markdown.name]["state"]["view"]["lnum"] == len(markdown.read_text().splitlines()), saved
-        zoom = saved[pdf.name]["state"]["mark"]["zoom_percent"]
-        assert zoom > 100 and saved[pdf.name]["direction"] in ("right", "down"), saved
+        assert saved[(markdown.name, "markdown")]["state"]["view"]["lnum"] == len(markdown.read_text().splitlines()), saved
+        zoom = saved[(pdf.name, "pdf")]["state"]["mark"]["zoom_percent"]
+        assert zoom > 100 and saved[(pdf.name, "pdf")]["direction"] in ("right", "down"), saved
+        assert (typst.name, "watch") in saved and (typst.name, "markdown") in saved, saved
 
         client = connect()
         wait("All saved previews return in their previous splits", lambda: arrangement() == saved_arrangement)
@@ -401,7 +478,11 @@ def preview_recovery(manager, project, source, connect, close_client, wait):
              lambda: "Paragraph 79" in action("dump-screen", md_pane).stdout)
         image_pane = by_title(image.name)
         wait("The image viewer restores its zoom", lambda: viewport(image_pane).get("scale")
-             == saved[image.name]["state"]["scale"])
+             == saved[(image.name, "image")]["state"]["scale"])
+        wait("Typst native and Markdown previews return", lambda: by_viewer(typst.name, "preview.pdf")
+             and by_viewer(typst.name, "converted.md"))
+        typst_native = by_viewer(typst.name, "preview.pdf")
+        typst_markdown = by_viewer(typst.name, "converted.md")
         def recovered_pdf_zoom():
             # TermPDF's key hints take most of the status row in a narrow pane.
             # Ask the live reader for a fresh mark to inspect its actual zoom.
@@ -412,14 +493,18 @@ def preview_recovery(manager, project, source, connect, close_client, wait):
                         return True
 
         wait("TermPDF jumps to its saved position and zoom", recovered_pdf_zoom)
+        action("write-chars", typst_markdown, "q")
+        action("write-chars", typst_native, "q")
+        wait("Typst previews close independently", lambda: by_viewer(typst.name, "preview.pdf") is None
+             and by_viewer(typst.name, "converted.md") is None)
         action("write-chars", image_pane, "q")
         action("write-chars", pdf_pane, "q")
         wait("Closing one preview removes its layout record",
-             lambda: len(panes()) == 1 and set(records()) == {markdown.name})
+             lambda: len(panes()) == 1 and set(records()) == {(markdown.name, "markdown")})
         client.disconnect()
         wait("No clients remain for Stop", lambda: manager.client_count(project) == 0 and not manager.client_records(project))
         manager.prepare("stop", project)
-        assert set(records()) == {markdown.name}
+        assert set(records()) == {(markdown.name, "markdown")}
         markdown.unlink()
         client = connect()
         wait("Editor returns when the preview source is missing", lambda: manager.editor(project, "1") == "1")

@@ -11,10 +11,22 @@ local binary = { doc = true, docm = true, dotx = true, xls = true, xlsm = true,
   dylib = true, so = true, mp3 = true, mp4 = true, mov = true }
 local pandoc_formats = {
   docx = "docx", pptx = "pptx", odt = "odt", epub = "epub", xlsx = "xlsx",
-  md = "markdown", markdown = "markdown",
+  md = "markdown", markdown = "markdown", typ = "typst",
   html = "html", htm = "html", rst = "rst", tex = "latex", org = "org", rtf = "rtf", csv = "csv",
 }
 local pandoc_text = { html = true, htm = true, rst = true, tex = true, org = true, rtf = true, csv = true }
+local format_names = {
+  docx = "Word document", pptx = "PowerPoint presentation", odt = "OpenDocument text",
+  epub = "EPUB book", xlsx = "Excel spreadsheet", md = "Markdown document",
+  markdown = "Markdown document", typ = "Typst document", html = "HTML document",
+  htm = "HTML document", rst = "reStructuredText document", tex = "LaTeX document",
+  org = "Org document", rtf = "Rich Text document", csv = "CSV table",
+}
+local category_names = {
+  image = "Image", pdf = "PDF", document = "Document", spreadsheet = "Spreadsheet",
+  markdown = "Markdown", watch = "Typst", text = "Pandoc text",
+}
+local typst_readers = {}
 
 function M.classify(path)
   local stat = vim.uv.fs_stat(path)
@@ -47,9 +59,33 @@ function M.pandoc_format(path)
   return pandoc_formats[vim.fn.fnamemodify(path, ":e"):lower()]
 end
 
-function M.preview(path, mode)
-  local kind = M.classify(path)
-  local text = kind == "text" and pandoc_text[vim.fn.fnamemodify(path, ":e"):lower()]
+function M.pandoc_typst()
+  local path = vim.fn.exepath("pandoc")
+  if path == "" then return false end
+  if typst_readers[path] ~= nil then return typst_readers[path] end
+  local supports = false
+  local ok, job = pcall(vim.system, { path, "--list-input-formats" }, { text = true, timeout = 5000 })
+  if ok and job then
+    local result = job:wait()
+    supports = result and result.code == 0
+      and ("\n" .. (result.stdout or "") .. "\n"):find("\ntypst\n", 1, true) ~= nil
+  end
+  typst_readers[path] = supports
+  return supports
+end
+
+local function kind_for_ext(ext)
+  if images[ext] then return "image" end
+  if ext == "pdf" then return "pdf" end
+  if documents[ext] then return "document" end
+  if spreadsheets[ext] then return "spreadsheet" end
+  if ext == "typ" then return "watch" end
+  if ext == "md" or ext == "markdown" then return "markdown" end
+  if pandoc_text[ext] then return "text" end
+end
+
+local function backend(kind, ext, mode)
+  local text = kind == "text" and pandoc_text[ext]
   if mode == "auto" then
     if kind == "image" or kind == "pdf" or kind == "watch" or kind == "markdown" then return kind, nil, kind end
     if kind == "document" then return "pdf", nil, kind end
@@ -63,10 +99,58 @@ function M.preview(path, mode)
     if mode == "pdf" then return "pdf", nil, kind end
   elseif kind == "watch" then
     if mode == "watch" or mode == "pdf" then return "watch", nil, kind end
+    if mode == "markdown" then return "markdown", nil, kind end
   elseif kind == "markdown" or kind == "document" or kind == "spreadsheet" or text then
     if mode == "pdf" or mode == "markdown" then return mode, nil, kind end
   end
   return nil, "Preview unavailable for this file type.", kind
+end
+
+function M.preview(path, mode)
+  local ext = vim.fn.fnamemodify(path, ":e"):lower()
+  return backend(M.classify(path), ext, mode)
+end
+
+local function settings_kind(ext)
+  local kind = kind_for_ext(ext)
+  if not kind or kind == "image" or kind == "pdf" then return end
+  return kind
+end
+
+function M.default_mode(ext)
+  ext = ext:lower()
+  local kind = settings_kind(ext)
+  if not kind then return end
+  local automatic = backend(kind, ext, "auto")
+  if automatic == "watch" then return "pdf" end
+  return automatic
+end
+
+function M.modes(ext)
+  ext = ext:lower()
+  local kind = settings_kind(ext)
+  if not kind then return end
+  local modes = { disabled = true }
+  if backend(kind, ext, "pdf") then modes.pdf = true end
+  if backend(kind, ext, "markdown") then modes.markdown = true end
+  return modes
+end
+
+function M.formats()
+  local seen, result = {}, {}
+  local function consider(ext)
+    ext = ext:lower()
+    if seen[ext] then return end
+    seen[ext] = true
+    local modes = M.modes(ext)
+    if not modes then return end
+    local kind = kind_for_ext(ext)
+    result[#result + 1] = { ext = ext, kind = kind, name = format_names[ext] or category_names[kind],
+      modes = modes, default = M.default_mode(ext) }
+  end
+  for ext in pairs(pandoc_formats) do consider(ext) end
+  table.sort(result, function(a, b) return a.ext < b.ext end)
+  return result
 end
 
 return M

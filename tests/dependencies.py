@@ -256,7 +256,7 @@ class DependencyTests(unittest.TestCase):
             self.assertEqual(entry.get("zip", False), archive.endswith(".zip"))
         requirements = json.loads((ROOT / "deps/compatibility.json").read_text())["pandoc"]
         self.assertEqual(requirements["minimum"], "3.8.3")
-        self.assertIn([["--list-input-formats"], ["docx", "pptx", "xlsx"]], requirements["interfaces"])
+        self.assertIn([["--list-input-formats"], ["docx", "pptx", "xlsx", "typst"]], requirements["interfaces"])
         self.assertIn([["--list-output-formats"], ["typst"]], requirements["interfaces"])
 
     def test_two_component_versions_are_compared(self):
@@ -269,7 +269,7 @@ class DependencyTests(unittest.TestCase):
         path.write_text("""#!/bin/sh
 case "$1" in
   --version) printf '%s\\n' 'pandoc 3.14' ;;
-  --list-input-formats) printf '%s\\n' docx pptx xlsx markdown ;;
+  --list-input-formats) printf '%s\\n' docx pptx xlsx typst markdown ;;
   --list-output-formats) printf '%s\\n' typst pdf ;;
   *) printf '%s\\n' interface ;;
 esac

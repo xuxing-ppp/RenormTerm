@@ -14,7 +14,7 @@
   "pandoc": {
     "minimum": "3.8.3",
     "interfaces": [
-      [["--list-input-formats"], ["docx", "pptx", "xlsx"]],
+      [["--list-input-formats"], ["docx", "pptx", "xlsx", "typst"]],
       [["--list-output-formats"], ["typst"]]
     ]
   },

@@ -1,6 +1,13 @@
 local M = {}
 local api = vim.api
 local current
+local key_labels = {
+  ["<CR>"] = "Enter", ["<BS>"] = "Backspace", ["<Tab>"] = "Tab", ["<Esc>"] = "Esc",
+}
+
+function M.key_label(key)
+  return key and key_labels[key] or key
+end
 
 function M.close(restore)
   local menu = current
@@ -31,7 +38,10 @@ function M.open(entries, mouse, context)
     mouse = { screenrow = position[1], screencol = position[2] }
   end
   local width = 1
-  for _, entry in ipairs(entries) do width = math.max(width, vim.fn.strdisplaywidth(entry.label .. "  " .. entry.key) + 2) end
+  for _, entry in ipairs(entries) do
+    local key = M.key_label(entry.key)
+    width = math.max(width, vim.fn.strdisplaywidth(entry.label .. (key and ("  " .. key) or "")) + 2)
+  end
   width = math.min(width, math.max(1, vim.o.columns - 2))
   local rows = math.max(1, vim.o.lines - vim.o.cmdheight)
   local height = math.max(1, math.min(#entries, rows - 2))
@@ -51,11 +61,16 @@ function M.open(entries, mouse, context)
   local lines = {}
   for _, entry in ipairs(entries) do
     local label = " " .. entry.label
-    local space = width - vim.fn.strdisplaywidth(entry.key) - 2
+    local key = M.key_label(entry.key)
+    local space = width - (key and vim.fn.strdisplaywidth(key) + 2 or 0)
     while vim.fn.strdisplaywidth(label) > math.max(1, space) do
       label = vim.fn.strcharpart(label, 0, vim.fn.strchars(label) - 1)
     end
-    lines[#lines + 1] = label .. string.rep(" ", math.max(1, space - vim.fn.strdisplaywidth(label) + 1)) .. entry.key
+    if key then
+      lines[#lines + 1] = label .. string.rep(" ", math.max(1, space - vim.fn.strdisplaywidth(label) + 1)) .. key
+    else
+      lines[#lines + 1] = label
+    end
   end
   api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   local namespace = api.nvim_create_namespace("renorm_context_menu")
@@ -110,7 +125,9 @@ function M.open(entries, mouse, context)
       api.nvim_win_set_cursor(win, { (api.nvim_win_get_cursor(win)[1] - 1 + step) % #entries + 1, 0 })
     end)
   end
-  for index, entry in ipairs(entries) do map(entry.key, function() select(index) end) end
+  for index, entry in ipairs(entries) do
+    if entry.key then map(entry.key, function() select(index) end) end
+  end
   api.nvim_create_autocmd({ "WinLeave", "FocusLost", "VimResized" }, {
     buffer = buf, callback = function()
       vim.schedule(function() if current == menu then M.close(true) end end)

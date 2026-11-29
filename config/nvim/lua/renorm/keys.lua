@@ -14,8 +14,9 @@ local actions = {
   tree = function() files.toggle("") end,
   find = function() Snacks.picker.files({ cwd = project.root() }) end,
   grep = function() Snacks.picker.grep({ cwd = project.root() }) end,
-  preview_pdf = function() require("renorm.preview").command("", "pdf") end,
-  preview_markdown = function() require("renorm.preview").command("", "markdown") end,
+  preview_pdf = function(path) require("renorm.preview").command(path, "pdf") end,
+  preview_markdown = function(path) require("renorm.preview").command(path, "markdown") end,
+  preview_settings = function() require("renorm.preview_settings").pick() end,
   toggle_editor = function() require("renorm.workspace").toggle_editor() end,
   git = function() require("renorm.git").open() end,
   format = function() require("conform").format() end,
@@ -28,7 +29,7 @@ local conditions = {
   diagnostics = main_file,
 }
 
-function M.run(id, token)
+function M.run(id, token, path)
   local entry = by_id[id]
   if not entry then return end
   require("renorm.menu").close()
@@ -36,7 +37,7 @@ function M.run(id, token)
   if check and not check() then
     vim.notify(entry[3] .. " requires " .. entry[4], vim.log.levels.INFO)
   elseif actions[id] then
-    actions[id]()
+    actions[id](path)
   else
     terminals.action(id, token)
   end
@@ -46,11 +47,19 @@ function M.remote(input)
   local message = vim.json.decode(input)
   if not by_id[message.id] then return 0 end
   vim.schedule(function()
+    local path
+    if message.source_pane then
+      path = require("renorm.preview").source_for_pane(message.source_pane)
+      if not path then
+        return require("renorm.preview").notify("Preview source is unavailable.", vim.log.levels.INFO)
+      end
+    end
     if message.pane then
       local focused, err = require("renorm.workspace").focus(message.pane, message.from)
-      if not focused then return vim.notify(err or "Could not focus the workspace editor", vim.log.levels.WARN) end
+      if not focused then return require("renorm.preview").notify(err or "Could not focus the workspace editor",
+        vim.log.levels.WARN) end
     end
-    M.run(message.id, message.token)
+    M.run(message.id, message.token, path)
   end)
   return 1
 end
@@ -69,6 +78,9 @@ local function help()
     "In an editor split, :q and :close move its tabs. The last editor split stays open.",
     ":wq saves first. :only merges editor splits. :bd closes a file tab. :qa exits Neovim.", "", "File tree" })
   vim.list_extend(lines, files.shortcut_lines())
+  vim.list_extend(lines, { "", "Preview target  Tree selection, current file, or the focused preview's source",
+    "Enter edits text; binary documents follow p s. P uses p s. e edits source or views raw text.",
+    "p p / p m choose a viewer explicitly." })
   vim.list_extend(lines, { "F in tree    Temporarily widen the sidebar", "",
     "Lazygit G opens the GitHub menu. Choose Publish to publish the current repository.",
     "Ctrl-\\ Ctrl-n browses the terminal buffer. i returns to input. t u opens tmux history.",

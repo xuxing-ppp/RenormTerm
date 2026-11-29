@@ -16,15 +16,25 @@
 ## Document conversion
 
 DOCX, PPTX, ODT and EPUB default to PDF; XLSX defaults to Markdown. HTML,
-RST, TeX, Org, RTF and CSV stay edit-only until previewed explicitly. `p p` and
-`p m` select a viewer. A converted
-preview keeps its identity as the original file path plus the viewer type.
-Pandoc writes the converted document and extracted media into that preview's
-private instance directory; Typst compiles PDF output with that directory as
-its root. Closing the preview, Close Project and Stop remove the directory.
-Restoring a saved preview runs the conversion again. Conversion failures show
-a notification, remove the temporary directory and do not open a pane.
-Images remain on their automatic viewer; `p p` is PDF Preview only.
+RST, TeX, Org, RTF and CSV stay edit-only until previewed explicitly. Typst
+keeps its native Tinymist PDF preview; `p m` and `:IdeMarkdownPreview` convert
+it with Pandoc when the installed Pandoc lists the Typst reader. `p p` always
+selects the native PDF viewer for Typst. Preview settings only change the
+automatic preview method for binary documents and `P`; editable text always
+opens for editing and explicit preview commands ignore the settings. Legacy
+Edit overrides are treated as the automatic preview choice. The user-level
+setting file is written atomically under Neovim's state directory so separate
+workspaces do not drop each other's changes.
+
+A preview request resolves its target from the focused tree selection, the
+current editor file, or the source path recorded for the focused preview pane.
+A converted preview keeps its identity as the original file path plus the
+viewer type. Pandoc writes the converted document and extracted media into that
+preview's private instance directory; Typst compiles PDF output with that
+directory as its root. Closing the preview, Close Project and Stop remove the
+directory. Restoring a saved preview runs the conversion again. Conversion
+failures show a notification, remove the temporary directory and do not open a
+pane. Images remain on their automatic viewer; `p p` is PDF Preview only.
 
 Project identity follows the resolved folder. Symlink aliases reuse the
 same project. A Git subdirectory can be its own project. Use

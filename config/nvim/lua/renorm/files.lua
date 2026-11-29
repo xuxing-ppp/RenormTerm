@@ -6,6 +6,7 @@ local pending_browse = setmetatable({}, { __mode = "k" })
 local api = vim.api
 local project = require("renorm.project")
 local filetype = require("renorm.filetype")
+local preview_defaults = require("renorm.preview_settings")
 local creation = {
   { key = "a", action = "renorm_new_file", label = "New File" },
   { key = "A", action = "renorm_new_folder", label = "New Folder", directory = true },
@@ -547,6 +548,16 @@ end
 
 function M.open_file(path, edit, before_preview)
   local kind = path and filetype.classify(path)
+  local editable = kind and filetype.editable(kind)
+  local choice = path and not editable and not vim.env.RENORM_BROWSE_RESULT
+    and preview_defaults.get(path) or nil
+  if choice == "disabled" then
+    return vim.notify("Opening is disabled for ." .. vim.fn.fnamemodify(path, ":e"):lower() .. " files.",
+      vim.log.levels.INFO)
+  elseif choice == "pdf" or choice == "markdown" then
+    if before_preview then before_preview() end
+    return require("renorm.preview").open(path, choice)
+  end
   if previewable(kind) and not vim.env.RENORM_BROWSE_RESULT then
     if before_preview then before_preview() end
     require("renorm.preview").open(path)
@@ -555,6 +566,11 @@ function M.open_file(path, edit, before_preview)
   else
     edit()
   end
+end
+
+local function edit_source(path)
+  if not path then return end
+  edit_file(path, not filetype.editable(filetype.classify(path)))
 end
 
 local function protect_finder_close(picker)
@@ -595,13 +611,25 @@ local function context_actions(picker, item, mouse)
       if not picker.closed then run() end
     end }
   end
-  add("<CR>", item.dir and "Expand / Collapse" or "Open", function() picker.opts.actions.renorm_open(picker, item) end)
-  local path = file_path(item)
+  local path = item.dir and nil or file_path(item)
+  local kind = path and filetype.classify(path)
+  if item.dir then
+    add("<CR>", "Expand / Collapse", function() picker.opts.actions.renorm_open(picker, item) end)
+  elseif path then
+    if vim.env.RENORM_BROWSE_RESULT then
+      add("<CR>", "Open", function() picker.opts.actions.renorm_open(picker, item) end)
+    else
+      add("e", filetype.editable(kind) and "Edit" or "View as Text", function() edit_source(path) end)
+    end
+  end
   if path and not vim.env.RENORM_BROWSE_RESULT then
     add("P", "Preview", function() picker.opts.actions.renorm_preview(picker, item) end)
-    local kind = filetype.classify(path)
-    if media(kind) or kind == "binary" or kind == "document" or kind == "spreadsheet" then
-      add("t", "Open as Text", function() edit_file(path, true) end)
+    local preview = require("renorm.preview")
+    if filetype.preview(path, "pdf") then
+      add(nil, "Preview as PDF", function() preview.open(path, "pdf") end)
+    end
+    if filetype.preview(path, "markdown") then
+      add(nil, "Preview as Markdown", function() preview.open(path, "markdown") end)
     end
   end
   for _, entry in ipairs(creation) do
@@ -630,7 +658,8 @@ end
 
 function M.shortcut_lines()
   if not vim.env.RENORM_WORKSPACE then return {} end
-  local lines = { "Enter / l    Open or expand", "P    Preview", "Tab / Shift-Tab / Ctrl-a    Select items",
+  local lines = { "Enter / l    Open or expand", "e    Edit source / view raw text", "P    Preview",
+    "Tab / Shift-Tab / Ctrl-a    Select items",
     "Ctrl-y / c / p    Collect paths / Copy files / Paste files" }
   for _, entries in ipairs({ creation, node_actions, navigation }) do
     for _, entry in ipairs(entries) do lines[#lines + 1] = entry.key .. " in tree    " .. entry.label end
@@ -739,6 +768,7 @@ local function options(cwd, shell)
     keys.o = "renorm_browse_project"
   else
     keys["<leader>/"] = "renorm_project_grep"
+    keys.e = "renorm_edit_source"
   end
   if folder then
     for _, key in ipairs({ "a", "A", "P", "d", "u", "r", "m", "c", "p", "y", "Y", "<C-y>", "X", "<leader>/" }) do keys[key] = false end
@@ -803,7 +833,11 @@ local function options(cwd, shell)
       renorm_preview = function(_, item)
         if shell then return end
         local path = file_path(item)
-        if path then require("renorm.preview").open(path) end
+        if path then require("renorm.preview").open_preferred(path) end
+      end,
+      renorm_edit_source = function(_, item)
+        if shell then return end
+        edit_source(file_path(item))
       end,
       renorm_fullscreen = function(picker)
         if shell then return end
@@ -949,6 +983,14 @@ end
 function M.focused()
   if not tree or tree.closed then return false end
   return M.is_sidebar(api.nvim_get_current_win())
+end
+
+function M.selected_path()
+  if not tree or tree.closed then return end
+  local item = tree:current()
+  if not item or item.dir then return end
+  local path = Snacks.picker.util.path(item)
+  if path and path:sub(1, 1) == "/" then return path end
 end
 
 function M.refresh()

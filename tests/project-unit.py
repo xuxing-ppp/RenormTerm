@@ -67,13 +67,31 @@ class ProjectTests(unittest.TestCase):
                 patch.object(self.manager, "zellij", return_value=SimpleNamespace(returncode=0)) as zellij, \
                 patch.object(self.manager, "editor", return_value="1") as editor, \
                 patch.object(self.manager, "send_client") as send:
-            for shortcut in ("preview_pdf", "preview_markdown", "next", "previous"):
+            for shortcut in ("preview_pdf", "preview_markdown"):
                 self.manager.menu("shortcut:" + shortcut, origin="project")
+                expression = editor.call_args.args[1]
+                self.assertIn(shortcut, expression)
+                self.assertIn("source_pane", expression)
+                self.assertIn("terminal_8", expression)
+                self.assertNotIn("terminal_4", expression)
+            self.assertEqual(editor.call_count, 2)
             zellij.assert_not_called()
+
+            editor.reset_mock()
+            for shortcut in ("next", "previous"):
+                self.manager.menu("shortcut:" + shortcut, origin="project")
+            editor.assert_not_called()
+
             self.manager.menu("shortcut:tree", origin="project")
             zellij.assert_not_called()
             for value in ("tree", "terminal_4", "terminal_8"):
                 self.assertIn(value, editor.call_args.args[1])
+            self.manager.menu("shortcut:preview_settings", origin="project")
+            settings_expression = editor.call_args.args[1]
+            self.assertIn("preview_settings", settings_expression)
+            self.assertIn("pane", settings_expression)
+            self.assertIn("terminal_4", settings_expression)
+            self.assertNotIn("source_pane", settings_expression)
             self.manager.menu("shortcut:left", origin="project")
             send.assert_called_once_with("client", "left")
             self.manager.menu("shortcut:close_object", origin="project")

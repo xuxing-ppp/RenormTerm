@@ -73,15 +73,18 @@ root. The tree can browse a different directory without changing that root.
 ## File operations
 
 Press Enter or `l` on a tree item to open a file or expand a directory.
-PDFs, images and office documents open in a preview.
-Press `.` on a directory to browse inside it, Backspace to go up, or `R`
-to return to the tree’s starting root. The tree restores its browsing location
+Editable text files open in the editor; binary documents follow Preview
+Settings. Press `e` to edit the source file, or view the read-only raw content
+for a non-editable file. PDFs, images and directories keep their default open
+behavior. Press `.` on a directory to browse inside it, Backspace to go up, or
+`R` to return to the tree’s starting root. The tree restores its browsing location
 and view when you reopen the project. The tree list stays in Normal mode.
 Use Tab, Shift-Tab or Ctrl-a to select multiple items.
 
 | Keys in the tree | Action |
 | --- | --- |
 | `a` / `A` | Create a file / folder in the selected directory or file’s parent. The workspace opens a new file. |
+| `e` | Edit the source file, or view it as read-only text when it is not editable. |
 | `F` / `P` | Temporarily widen the workspace tree / preview the selection. |
 | `q` / Esc | Return focus to the editor. |
 | `y` / `Y` | Copy the relative / absolute path. |
@@ -90,9 +93,12 @@ Use Tab, Shift-Tab or Ctrl-a to select multiple items.
 | `d` / `u` | Confirm a move to system Trash / undo the most recent deletion in this session. |
 
 Right-click for actions such as **Browse Here**, **Move to Trash** and
-**Undo Delete**. Check the path in the Trash confirmation. The project root
-and its ancestors are protected. Repeated undo restores items in reverse
-order and preserves anything already at the original path.
+**Undo Delete**. Every shortcut shown in the menu also works directly in the
+tree list. **Edit** / **View as Text** uses `e`; **Preview as PDF** and
+**Preview as Markdown** have no dedicated key. Menu keys are displayed as
+Enter, Backspace and similar names. Check the path in the Trash confirmation.
+The project root and its ancestors are protected. Repeated undo restores items
+in reverse order and preserves anything already at the original path.
 
 ## Tabs and splits
 
@@ -138,16 +144,38 @@ Stopping a project can interrupt work. For platform-specific behavior, see
 
 ## Document previews
 
-Open PDFs and images with Enter in the workspace tree. DOCX, PPTX, ODT and
-EPUB open as PDF; XLSX opens as Markdown. HTML, RST, TeX, Org, RTF and CSV
-stay in the editor by default and preview through the tree's `P` action or
-`p p`/`p m`. Use `p p` for PDF Preview or `p m` for Markdown Preview to choose
-a viewer explicitly. The tree's `P` and `:IdePreview [file]` select the
-default viewer by file type. Use `:IdePdfPreview [file]` or
-`:IdeMarkdownPreview [file]` to choose explicitly. `p p` is PDF Preview and
-does not open images; images use their automatic viewer. Pandoc converts
-DOCX, PPTX, ODT, EPUB, XLSX, HTML, RST, TeX, Org, RTF and CSV for preview.
-Other files stay edit-only. The original document is never modified.
+Editable text files always open in the editor with Enter, double-click or file
+search. Binary documents that support preview, such as DOCX, PPTX, ODT, EPUB,
+XLSX, HTML, RST, TeX, Org, RTF, CSV and Typst, follow Preview Settings. PDFs,
+images and directories keep their existing default behavior.
+
+Use `p s` to set only the default preview method. Search by extension or by
+name, for example `docx`, Word, PowerPoint, Excel or Typst, then choose PDF,
+Markdown or Disabled where available. Defaults follow the automatic preview
+strategy: Markdown files default to Markdown, Typst to PDF, DOCX and PPTX to
+PDF, and XLSX to Markdown. Preferences are global and written atomically.
+`(default)` marks the automatic choice, selecting it clears the override, and
+older saved Edit settings are treated as the automatic choice. Restore all
+defaults asks for confirmation.
+
+`P` and `:IdePreview [file]` use the saved preview method for the focused
+file. Disabled stops this automatic `P` preview and the default open of binary
+documents, but editable text still opens normally. Edit, View as Text, `p p`,
+`p m`, the context menu and the explicit `:IdePdfPreview` or
+`:IdeMarkdownPreview` commands are not restricted. `p p` does not open images;
+images use their automatic viewer. Pandoc converts DOCX, PPTX, ODT, EPUB, XLSX,
+HTML, RST, TeX, Org, RTF, CSV and Typst for preview. Typst Markdown conversion
+needs a Pandoc build with its Typst reader. The original document is never
+modified.
+
+`p p` and `p m` resolve the target from the focused pane: the selected tree
+file, the current editor file, or the source file of the focused preview.
+Previewing from the tree does not open the source in the editor. From an
+existing preview, `Ctrl-r p p` / `Ctrl-r p m` opens the other viewer for the
+same source, including while Neovim is hidden with `l n`. If no valid file is
+focused, RenormTerm asks you to select one instead of using another buffer.
+Right-click a tree file for **Preview as PDF** or **Preview as Markdown** when
+that viewer applies.
 
 Each preview opens in its own tiled Zellij pane. New panes open to the right
 when space permits and below in narrow layouts. Reopening the same file with
@@ -252,6 +280,7 @@ F8 as a prefix, with double-F8 passthrough.
 | `s g` | Search file contents |  |
 | `p p` | PDF Preview | Saved file |
 | `p m` | Markdown Preview | Saved document |
+| `p s` | Preview Settings |  |
 | `g g` | Open Git panel | Git repository |
 | `c f` | Format file | File buffer |
 | `c v` | Select Python interpreter | Python buffer |

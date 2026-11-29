@@ -173,6 +173,8 @@ end
 local function test()
   local terminals = require("renorm.terminals")
   if vim.env.RENORM_TEST_TAB_DRAG == "1" then return tab_drag_feedback(terminals) end
+  local preview_defaults = require("renorm.preview_settings")
+  preview_defaults.reset_all()
   local function welcome() return vim.bo.filetype == "renorm_welcome" end
   local function explorer() return Snacks.picker.get({ source = "explorer" })[1] end
   if vim.env.RENORM_BROWSE_RESULT then
@@ -204,8 +206,10 @@ local function test()
     picker:action("explorer_update")
     select_path(picker, office)
     assert(picker.opts.win.list.keys.P == "renorm_normal")
+    preview_defaults.set(office, "markdown")
     picker:action("renorm_open")
     assert(vim.fn.bufnr(office) == -1 and not picker.closed)
+    preview_defaults.reset_all()
     vim.fn.delete(office)
     local function create_with(key, name)
       picker:action(picker.opts.win.list.keys[key][1])
@@ -441,8 +445,8 @@ local function test()
   end)
   local preview = require("renorm.preview")
   local preview_open = preview.open
-  local opened
-  preview.open = function(file) opened = file end
+  local opened, opened_mode
+  preview.open = function(file, mode) opened, opened_mode = file, mode end
   for _, key in ipairs({ "<CR>", "<2-LeftMouse>" }) do
     opened = nil
     picker:action(picker.opts.win.list.keys[key])
@@ -458,30 +462,58 @@ local function test()
 
   local menu = require("renorm.menu")
   local menu_open, getmousepos = menu.open, vim.fn.getmousepos
-  local actions = {}
+  local actions, action_keys = {}, {}
   menu.open = function(entries)
-    for _, entry in ipairs(entries) do actions[entry.label] = entry.run end
+    for _, entry in ipairs(entries) do
+      actions[entry.label] = entry.run
+      action_keys[entry.label] = entry.key
+    end
   end
   vim.fn.getmousepos = function()
     return { winid = picker.list.win.win, line = picker.list:idx2row(index) }
   end
   assert(vim.fn.maparg("<RightMouse>", "n", false, true).callback() == "<Ignore>")
   vim.fn.getmousepos = getmousepos
-  wait("PDF context menu", function() return actions["Open as Text"] end)
+  wait("PDF context menu", function() return actions["View as Text"] end)
   menu.open = menu_open
-  opened = nil
-  actions.Open()
-  assert(opened == pdf)
+  assert(action_keys["View as Text"] == "e")
+  assert(action_keys["Edit"] == nil)
+  assert(action_keys["Preview as PDF"] == nil)
+  assert(action_keys["Preview as Markdown"] == nil)
+  assert(menu.key_label("<CR>") == "Enter" and menu.key_label("<BS>") == "Backspace")
+  assert(picker.opts.win.list.keys.e == "renorm_edit_source")
+  assert(picker.opts.win.list.keys.o == "renorm_normal")
+  local context_keys = {}
+  for _, key in pairs(action_keys) do
+    assert(not context_keys[key], "duplicate context key " .. key)
+    context_keys[key] = true
+  end
+  opened, opened_mode = nil, nil
+  actions["Preview as PDF"]()
+  assert(opened == pdf and opened_mode == "pdf")
   opened = nil
   local editor = terminals.editor_window()
   local previous = api.nvim_win_get_buf(editor)
-  actions["Open as Text"]()
+  actions["View as Text"]()
   assert(opened == nil and api.nvim_get_current_win() == editor and api.nvim_buf_get_name(0) == pdf)
   assert(vim.bo.readonly and not vim.bo.modifiable and vim.bo.buflisted)
   assert(api.nvim_get_current_line() == "%PDF-1.7")
   local raw = api.nvim_get_current_buf()
   api.nvim_win_set_buf(editor, previous)
   api.nvim_buf_delete(raw, {})
+  local keys = require("renorm.keys")
+  picker:focus("list")
+  select_path(picker, pdf)
+  opened, opened_mode = nil, nil
+  keys.run("preview_pdf")
+  assert(opened == pdf and opened_mode == "pdf")
+  keys.run("preview_markdown")
+  assert(opened == pdf and opened_mode == "markdown")
+  api.nvim_set_current_win(editor)
+  vim.cmd.edit(vim.fn.fnameescape(path))
+  opened, opened_mode = nil, nil
+  keys.run("preview_markdown")
+  assert(opened == path and opened_mode == "markdown")
   preview.open = preview_open
 
   local workspace = require("renorm.workspace")
@@ -568,6 +600,132 @@ local function test()
   assert(classify.preview(plain, "auto") == nil)
   assert(classify.preview(legacy, "auto") == nil)
 
+  local formats = {}
+  for _, format in ipairs(classify.formats()) do formats[format.ext] = format end
+  assert(formats.docx and formats.docx.modes.pdf and formats.docx.modes.markdown and not formats.docx.modes.edit)
+  assert(formats.xlsx and formats.xlsx.modes.pdf and formats.xlsx.modes.markdown and not formats.xlsx.modes.edit)
+  assert(formats.md.modes.pdf and formats.md.modes.markdown and not formats.md.modes.edit)
+  assert(formats.csv.modes.pdf and formats.csv.modes.markdown and not formats.csv.modes.edit)
+  assert(formats.typ.modes.pdf and formats.typ.modes.markdown and not formats.typ.modes.edit)
+  assert(formats.docx.default == "pdf" and formats.xlsx.default == "markdown")
+  assert(formats.md.default == "markdown" and formats.csv.default == "markdown" and formats.typ.default == "pdf")
+  assert(not formats.png and not formats.pdf and not formats.zip)
+  assert(not classify.modes("zip"))
+  local rejected, reason = preview_defaults.set(office, "edit")
+  assert(not rejected and reason:find("unavailable", 1, true))
+
+  local dialog = require("renorm.dialog")
+  local dialog_confirm = dialog.confirm
+  local confirmed, confirm_message
+  dialog.confirm = function(message, callback)
+    confirm_message, confirmed = message, callback
+  end
+  local filetype_select = Snacks.picker.select
+  local first, second
+  Snacks.picker.select = function(items, opts, callback)
+    local entry = { items = items, callback = callback, prompt = opts.prompt, opts = opts }
+    if not first then first = entry else second = entry end
+  end
+  local function find_entry(items, needle, field)
+    for _, item in ipairs(items) do
+      if field then
+        if item[field] == needle then return item end
+      elseif item.label:find(needle, 1, true) then
+        return item
+      end
+    end
+  end
+  preview_defaults.pick()
+  assert(first and first.prompt == "Preview Settings")
+  local docx_entry = find_entry(first.items, ".docx")
+  assert(docx_entry and docx_entry.label:find("Word", 1, true))
+  assert(docx_entry.label:find("PDF (default)", 1, true))
+  local typst_entry = find_entry(first.items, ".typ")
+  assert(typst_entry and typst_entry.label:find("Typst", 1, true))
+  assert(typst_entry.label:find("PDF (default)", 1, true))
+  first.callback(docx_entry)
+  assert(second)
+  assert(not find_entry(second.items, "edit", "value"))
+  assert(find_entry(second.items, "pdf", "value").label:find("PDF (default)", 1, true))
+  assert(not find_entry(second.items, false, "value"))
+  second.callback(find_entry(second.items, "markdown", "value"))
+  assert(preview_defaults.get(office) == "markdown")
+  first, second = nil, nil
+  preview_defaults.pick()
+  docx_entry = find_entry(first.items, ".docx")
+  assert(docx_entry.label:find("Markdown", 1, true) and not docx_entry.label:find("(default)", 1, true))
+  first.callback(docx_entry)
+  second.callback(find_entry(second.items, "pdf", "value"))
+  assert(preview_defaults.get(office) == nil)
+
+  first, second = nil, nil
+  preview_defaults.pick()
+  first.callback(find_entry(first.items, ".typ"))
+  for _, value in ipairs({ "pdf", "markdown", "disabled" }) do
+    assert(find_entry(second.items, value, "value"), value)
+  end
+  assert(not find_entry(second.items, "edit", "value"))
+  assert(find_entry(second.items, "pdf", "value").label:find("PDF (default)", 1, true))
+  assert(not find_entry(second.items, false, "value"))
+  second.callback(find_entry(second.items, "markdown", "value"))
+  assert(preview_defaults.get("x.typ") == "markdown")
+  first, second = nil, nil
+  preview_defaults.pick()
+  first.callback(find_entry(first.items, ".typ"))
+  local viewed
+  local fake = {
+    closed = false,
+    iter = function()
+      local index = 0
+      return function()
+        index = index + 1
+        local item = second.items[index]
+        if item then return { item = item }, index end
+      end
+    end,
+    list = { view = function(_, index) viewed = index end },
+  }
+  second.opts.snacks.on_show(fake)
+  assert(vim.wait(300, function() return viewed ~= nil end))
+  assert(viewed == 2)
+  second.callback(find_entry(second.items, "pdf", "value"))
+  assert(preview_defaults.get("x.typ") == nil)
+
+  preview_defaults.set(office, "markdown")
+  preview_defaults.set("x.typ", "markdown")
+  first, second, confirm_message, confirmed = nil, nil, nil, nil
+  preview_defaults.pick()
+  first.callback(find_entry(first.items, "Restore all defaults", "label"))
+  assert(confirm_message and confirm_message:find("Restore all preview defaults?", 1, true))
+  assert(preview_defaults.get(office) == "markdown")
+  confirmed()
+  assert(preview_defaults.get(office) == nil and preview_defaults.get("x.typ") == nil)
+
+  preview_defaults.set(office, "markdown")
+  preview_defaults.set("x.typ", "markdown")
+  local settings_path = preview_defaults.path()
+  local stored = vim.json.decode(table.concat(vim.fn.readfile(settings_path), "\n"))
+  assert(stored.docx == "markdown" and stored.typ == "markdown")
+  stored.docx = "pdf"
+  stored.typ = "edit"
+  stored.csv = "pdf"
+  vim.fn.writefile({ vim.json.encode(stored) }, settings_path)
+  assert(preview_defaults.get(office) == nil and preview_defaults.get("x.csv") == "pdf")
+  assert(preview_defaults.get("x.typ") == nil, "legacy Edit is the default preview")
+  first, second = nil, nil
+  preview_defaults.pick()
+  docx_entry = find_entry(first.items, ".docx")
+  assert(docx_entry.label:find("PDF (default)", 1, true))
+  assert(find_entry(first.items, ".typ").label:find("PDF (default)", 1, true))
+  assert(preview_defaults.set(html, "pdf"))
+  assert(preview_defaults.get("x.csv") == "pdf" and preview_defaults.get("x.typ") == nil
+    and preview_defaults.get(html) == "pdf")
+  assert(vim.fn.glob(settings_path .. ".tmp*", false, true)[1] == nil)
+  assert(not uv.fs_stat(settings_path .. ".lock"))
+  preview_defaults.reset_all()
+  Snacks.picker.select = filetype_select
+  dialog.confirm = dialog_confirm
+
   local edits = 0
   local function edit() edits = edits + 1 end
   local exepath, notify = vim.fn.exepath, vim.notify
@@ -585,8 +743,56 @@ local function test()
   assert(edits == 0 and created == 4)
   files.open_file(plain, edit)
   vim.env.RENORM_BROWSE_RESULT = browse
-  vim.fn.exepath, vim.notify = exepath, notify
   assert(edits == 1)
+  local policy_open = preview.open
+  preview.open = function(file, mode) opened, opened_mode = file, mode end
+  local setting_saved, setting_error = preview_defaults.set(office, "markdown")
+  assert(setting_saved, setting_error)
+  opened, opened_mode = nil, nil
+  files.open_file(office, edit)
+  assert(opened == office and opened_mode == "markdown" and edits == 1)
+  preview_defaults.set(html, "pdf")
+  opened, opened_mode = nil, nil
+  files.open_file(html, edit)
+  assert(opened == nil and edits == 2)
+  preview_defaults.set(html, "disabled")
+  opened, opened_mode = nil, nil
+  files.open_file(html, edit)
+  assert(opened == nil and edits == 3)
+  preview_defaults.set(office, "disabled")
+  notices = {}
+  files.open_file(office, edit)
+  assert(edits == 3 and vim.iter(notices):any(function(message)
+    return message:find("Opening is disabled for .docx files.", 1, true)
+  end))
+  opened, opened_mode = nil, nil
+  preview.open_preferred(office)
+  assert(opened == nil and vim.iter(notices):any(function(message)
+    return message:find("Preview is disabled", 1, true)
+  end))
+  preview_defaults.reset_all()
+  preview_defaults.set(html, "pdf")
+  opened, opened_mode = nil, nil
+  preview.open_preferred(html)
+  assert(opened == html and opened_mode == "pdf")
+  preview_defaults.set(html, "disabled")
+  opened, opened_mode = nil, nil
+  preview.open_preferred(html)
+  assert(opened == nil and vim.iter(notices):any(function(message)
+    return message:find("Preview is disabled", 1, true)
+  end))
+  preview_defaults.reset_all()
+  api.nvim_set_current_win(editor)
+  vim.cmd.enew()
+  notices = {}
+  opened = nil
+  require("renorm.keys").run("preview_pdf")
+  assert(opened == nil and vim.iter(notices):any(function(message)
+    return message == "Select a saved file to preview"
+  end))
+  preview.open = policy_open
+  vim.cmd.edit(vim.fn.fnameescape(path))
+  vim.fn.exepath, vim.notify = exepath, notify
 
   local fake = root .. "/fake-bin"
   vim.fn.mkdir(fake, "p")
@@ -597,6 +803,7 @@ local function test()
   end
   script("pandoc", {
     "#!/bin/sh",
+    'case "$1" in --list-input-formats) printf "docx\\ntypst\\n"; exit 0;; esac',
     "out=''; to=''; last=''; prev=''",
     'for arg in "$@"; do',
     '  case "$prev" in --output) out="$arg";; --to) to="$arg";; esac',
@@ -633,6 +840,26 @@ local function test()
   local docx_markdown = preview.open(office, "markdown")
   wait("DOCX Markdown conversion", function() return docx_markdown.pane == "terminal_6" end)
   assert(uv.fs_stat(docx_markdown.dir .. "/converted.md") and uv.fs_stat(docx_markdown.dir .. "/media/pixel.png"))
+  assert(vim.fn.bufnr(office) == -1)
+  assert(preview.source_for_pane(docx_pdf.pane) == office and preview.source_for_pane(docx_markdown.pane) == office)
+  local real_open = preview.open
+  local remote_file, remote_mode
+  preview.open = function(file, mode) remote_file, remote_mode = file, mode end
+  assert(keys.remote(vim.json.encode({ id = "preview_markdown", token = "client",
+    source_pane = docx_pdf.pane })) == 1)
+  assert(vim.wait(1000, function() return remote_file ~= nil end))
+  assert(remote_file == office and remote_mode == "markdown")
+  local remote_notices = {}
+  vim.notify = function(message) remote_notices[#remote_notices + 1] = message end
+  remote_file = nil
+  assert(keys.remote(vim.json.encode({ id = "preview_markdown", token = "client",
+    source_pane = "terminal_404" })) == 1)
+  assert(vim.wait(1000, function() return #remote_notices > 0 end))
+  assert(remote_file == nil and vim.iter(remote_notices):any(function(message)
+    return message:find("Preview source is unavailable", 1, true)
+  end))
+  vim.notify = notify
+  preview.open = real_open
   local slides_pdf = preview.open(slides)
   wait("PPTX default PDF conversion", function() return slides_pdf.pane == "terminal_7" end)
   local sheet_markdown = preview.open(sheet)
@@ -641,28 +868,47 @@ local function test()
   wait("HTML default Markdown conversion", function() return html_markdown.pane == "terminal_9" end)
   local html_pdf = preview.open(html, "pdf")
   wait("HTML explicit PDF conversion", function() return html_pdf.pane == "terminal_10" end)
+  local typst_doc = root .. "/live.typ"
+  vim.fn.writefile({ "= Live", "", "Text" }, typst_doc)
+  assert(classify.classify(typst_doc) == "watch")
+  assert(classify.preview(typst_doc, "auto") == "watch")
+  assert(classify.preview(typst_doc, "markdown") == "markdown")
+  assert(classify.preview(typst_doc, "pdf") == "watch")
+  assert(classify.pandoc_typst())
+  local edits_before = edits
+  files.open_file(typst_doc, edit)
+  assert(edits == edits_before + 1)
+  local typst_markdown = preview.open(typst_doc, "markdown")
+  wait("Typst Markdown conversion", function() return typst_markdown.pane ~= nil end)
+  assert(uv.fs_stat(typst_markdown.dir .. "/converted.md"))
+  assert(preview.source_for_pane(typst_markdown.pane) == typst_doc)
   local snapshot = preview.snapshot()
   local saved = {}
   for _, entry in ipairs(snapshot) do saved[entry.kind .. "\0" .. entry.path] = entry end
   assert(saved["pdf\0" .. office] and saved["markdown\0" .. office])
+  assert(saved["markdown\0" .. typst_doc])
   assert(table.concat(vim.fn.readfile(office), "\n") == office_text)
 
   local restore_doc, restore_image = root .. "/restore.docx", root .. "/restore.png"
+  local restore_typ = root .. "/restore.typ"
   vim.fn.writefile({ "restore" }, restore_doc)
   vim.fn.writefile({ "image" }, restore_image)
+  vim.fn.writefile({ "= Restore", "", "Text" }, restore_typ)
   local restore_count = created
   vim.env.ZELLIJ_PANE_ID = "editor"
   preview.restore({
     { path = restore_doc, kind = "pdf" },
     { path = restore_doc, kind = "markdown" },
     { path = restore_image, kind = "image" },
+    { path = restore_typ, kind = "markdown" },
   })
-  wait("saved conversions and image restored by type", function() return created == restore_count + 3 end)
+  wait("saved conversions and image restored by type", function() return created == restore_count + 4 end)
   local restored = preview.snapshot()
   local restored_kinds = {}
   for _, entry in ipairs(restored) do restored_kinds[entry.kind .. "\0" .. entry.path] = true end
   assert(restored_kinds["pdf\0" .. restore_doc] and restored_kinds["markdown\0" .. restore_doc])
   assert(restored_kinds["image\0" .. restore_image])
+  assert(restored_kinds["markdown\0" .. restore_typ])
   vim.env.ZELLIJ_PANE_ID = nil
 
   local broken = root .. "/broken.docx"
@@ -675,6 +921,7 @@ local function test()
   assert(vim.iter(failures):any(function(message) return message:find("Preview conversion failed for broken.docx", 1, true) end))
   vim.notify = notify
 
+  local typst_dir = typst_markdown.dir
   local slow = root .. "/slow.docx"
   vim.fn.writefile({ "slow" }, slow)
   local slow_current = preview.open(slow)
@@ -690,7 +937,8 @@ local function test()
   local function wait_for(description, predicate)
     assert(vim.wait(5000, predicate, 20), description)
   end
-  for _, path in ipairs({ office, slides, sheet, legacy, html, binary, plain, restore_doc, restore_image, broken, slow }) do
+  for _, path in ipairs({ office, slides, sheet, legacy, html, binary, plain, restore_doc, restore_image,
+    restore_typ, typst_doc, broken, slow }) do
     vim.fn.delete(path)
   end
   for _, path in ipairs({ fake .. "/pandoc", fake .. "/typst" }) do vim.fn.delete(path) end
@@ -710,6 +958,7 @@ local function test()
   assert(vim.tbl_isempty(panes))
   assert(not uv.fs_stat(vim.fs.dirname(preview.export_dir())))
   wait_for("conversion directory removed on exit", function() return not uv.fs_stat(slow_current.dir) end)
+  wait_for("Typst conversion directory removed on exit", function() return not uv.fs_stat(typst_dir) end)
   wait_for("conversion child reaped after exit", function() return not alive(pid) end)
   workspace.action = action
   vim.fn.delete(image)
@@ -876,6 +1125,7 @@ local function test()
   end)
   assert(require("render-markdown.api").preview == nil)
   assert(vim.fn.maparg("<Space>pm", "n") ~= "")
+  assert(vim.fn.maparg("<Space>ps", "n") ~= "")
 
   local function input(keys)
     api.nvim_feedkeys(api.nvim_replace_termcodes(keys, true, false, true), "mxt", false)
@@ -981,6 +1231,9 @@ local function test()
   wait("welcome after the final tab closes", welcome)
   assert(not vim.fn.getbufinfo({ buflisted = 1 })[1])
   assert(vim.fn.maparg("<Space>rx", "n") == "" and vim.fn.maparg("<Space>l<Right>", "n") ~= "")
+  preview_defaults.reset_all()
+  vim.fn.delete(preview_defaults.path())
+  vim.fn.delete(preview_defaults.path() .. ".lock", "rf")
 
 end
 

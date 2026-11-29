@@ -1350,11 +1350,24 @@ class Manager:
                         self.zellij("--session", origin, "action", "write", "--pane-id", pane, "27")
                     self.zellij("--session", origin, "action", "write", "--pane-id", pane, "113")
                     return
-                if shortcut in ("preview_pdf", "preview_markdown", "next", "previous"):
-                    return
-                if shortcut in ("tree", "find", "grep", "help", "switch_tab"):
+                if shortcut in ("preview_pdf", "preview_markdown"):
+                    # Resolve the source file in the editor, even while it is hidden.
+                    # Do not focus it: the new preview opens beside the current pane.
                     editor = next((row for row in panes if self.is_editor(row)
-                                   and row.get("tab_id") == focused.get("tab_id") and not row.get("is_suppressed")), None)
+                                   and row.get("tab_id") == focused.get("tab_id")), None)
+                    if editor:
+                        destination = {"source_pane": pane}
+                        focused = editor
+                    else:
+                        return
+                elif shortcut in ("next", "previous"):
+                    return
+                elif shortcut in ("tree", "find", "grep", "help", "switch_tab", "preview_settings"):
+                    # Settings restore the editor so its picker is visible.
+                    visible = shortcut != "preview_settings"
+                    editor = next((row for row in panes if self.is_editor(row)
+                                   and row.get("tab_id") == focused.get("tab_id")
+                                   and (not visible or not row.get("is_suppressed"))), None)
                     if editor:
                         destination = {"pane": f'terminal_{editor["id"]}', "from": pane}
                         focused = editor

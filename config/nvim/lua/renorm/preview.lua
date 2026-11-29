@@ -1,6 +1,7 @@
 local M = {}
 local workspace = require("renorm.workspace")
 local filetype = require("renorm.filetype")
+local settings = require("renorm.preview_settings")
 local instances = {}
 local exports = {}
 local sequence = 0
@@ -16,6 +17,7 @@ local notify_options = vim.fn.has("nvim-0.12") == 1 and { _truncate = true } or 
 local function notify(message, level)
   vim.notify(message, level, notify_options)
 end
+M.notify = notify
 local conversion_timeout = 120000
 local restore_conversion_wait = conversion_timeout + 2000
 local lifecycle = vim.api.nvim_create_augroup("RenormPreviewLifecycle", { clear = true })
@@ -258,6 +260,9 @@ local function start_conversion(current)
   if not format or not pandoc or (current.backend == "pdf" and not typst) then
     return conversion_failed(current, { stderr = "the converter is unavailable" })
   end
+  if format == "typst" and not filetype.pandoc_typst() then
+    return conversion_failed(current, { stderr = "the installed Pandoc does not support Typst input" })
+  end
   current.deadline = vim.uv.now() + conversion_timeout
   local args = { pandoc, "--from", format, "--resource-path", vim.fs.dirname(current.path) }
   if current.backend == "markdown" then
@@ -414,6 +419,39 @@ function M.open(path, mode, record)
   return current
 end
 
+function M.focused_path()
+  local files = package.loaded["renorm.files"]
+  if files and files.focused and files.focused() then
+    return files.selected_path and files.selected_path()
+  end
+  local buf = vim.api.nvim_get_current_buf()
+  if vim.bo[buf].buftype ~= "" then return end
+  local name = vim.api.nvim_buf_get_name(buf)
+  if name ~= "" then return name end
+end
+
+function M.source_for_pane(pane)
+  if not pane then return end
+  for _, current in pairs(instances) do
+    if not current.closed and current.pane == pane then return current.path end
+  end
+end
+
+function M.open_preferred(path)
+  if not path or path == "" then path = M.focused_path() end
+  if not path then return notify("Select a saved file to preview", vim.log.levels.WARN) end
+  local value = settings.get(path)
+  if value == "disabled" then
+    return notify("Preview is disabled for ." .. vim.fn.fnamemodify(path, ":e"):lower() .. " files.",
+      vim.log.levels.INFO)
+  end
+  local mode = "auto"
+  if value == "pdf" or value == "markdown" then
+    if filetype.preview(path, value) then mode = value end
+  end
+  return M.open(path, mode)
+end
+
 function M.restore(records)
   if not vim.islist(records) or not vim.env.ZELLIJ_PANE_ID then return end
   for _, record in ipairs(records) do
@@ -446,7 +484,10 @@ function M.restore(records)
 end
 
 function M.command(path, mode)
-  M.open(path == "" and vim.api.nvim_buf_get_name(0) or path, mode)
+  if path == nil or path == "" then path = M.focused_path() end
+  if not path then return notify("Select a saved file to preview", vim.log.levels.WARN) end
+  if mode == nil or mode == "auto" then return M.open_preferred(path) end
+  M.open(path, mode)
 end
 
 return M

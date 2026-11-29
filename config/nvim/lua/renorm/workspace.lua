@@ -128,7 +128,9 @@ function M.open(name, args, opts)
     end
     -- A delayed acknowledgement can arrive after the pane is already live.
     for _, pane in ipairs(M.panes() or {}) do
-      if not pane.exited and (pane.terminal_command or ""):sub(-#args[#args] - 1) == " " .. args[#args] then
+      local command = pane.terminal_command
+      if not pane.exited and type(command) == "string"
+        and command:sub(-#args[#args] - 1) == " " .. args[#args] then
         return "terminal_" .. pane.id
       end
     end
