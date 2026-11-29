@@ -1,9 +1,12 @@
 """Regression for the shared preview pane lifecycle in a real workspace."""
 
 import base64
+import hashlib
 from pathlib import Path
 import re
+import subprocess
 from tempfile import TemporaryDirectory
+import zipfile
 
 from renorm_deps import write_pdf
 
@@ -11,6 +14,41 @@ from renorm_deps import write_pdf
 PIXEL_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP438AAAAQBAYDFKhhdAAAAAElFTkSuQmCC"
 )
+
+
+def write_xlsx(path):
+    content_types = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"""
+    relationships = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"""
+    workbook = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="Main" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"""
+    workbook_relationships = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"""
+    sheet = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c><c r="B1" t="inlineStr"><is><t>Value</t></is></c></row>
+<row r="2"><c r="A2" t="inlineStr"><is><t>Alpha</t></is></c><c r="B2"><v>42</v></c></row>
+</sheetData>
+</worksheet>"""
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("_rels/.rels", relationships)
+        archive.writestr("xl/workbook.xml", workbook)
+        archive.writestr("xl/_rels/workbook.xml.rels", workbook_relationships)
+        archive.writestr("xl/worksheets/sheet1.xml", sheet)
 
 
 def preview_shortcuts(manager, project, source, keys, resize, wait, attach_second=None):
@@ -208,6 +246,82 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
             wait("The remaining client can focus the image", lambda: client_focused(image_pane))
             keys(b"q")
             wait("The image closes after detaching the other client", lambda: not preview_panes())
+
+        pandoc = manager.editor(project, "exepath('pandoc')")
+        typst = manager.editor(project, "exepath('typst')")
+        if not pandoc or not typst:
+            print("Document conversion checks skipped: Pandoc or Typst is unavailable.", flush=True)
+        else:
+            document = Path(folder) / "conversion.md"
+            document.write_text("# Converted title\n\nBody text.\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n"
+                                f"![pixel](pixel.png)\n")
+            (Path(folder) / "pixel.png").write_bytes(PIXEL_PNG)
+            docx, pptx, xlsx = (Path(folder) / name for name in ("report.docx", "slides.pptx", "data.xlsx"))
+            subprocess.run([pandoc, "conversion.md", "-o", "report.docx"], check=True, cwd=folder)
+            subprocess.run([pandoc, "conversion.md", "-o", "slides.pptx"], check=True, cwd=folder)
+            write_xlsx(xlsx)
+            digest = hashlib.sha256(docx.read_bytes()).hexdigest()
+
+            def matching(part):
+                return [pane for pane in preview_panes() if part in (pane.get("terminal_command") or "")]
+
+            def converted(part):
+                return next(iter(matching(part)), None)
+
+            def close_pane(pane):
+                manager.zellij("--session", project, "action", "write-chars",
+                               "--pane-id", f"terminal_{pane['id']}", "q")
+                wait(f"Preview {pane['id']} closed", lambda: pane["id"] not in
+                     {current["id"] for current in preview_panes()})
+
+            def resource(pane):
+                return Path(pane["terminal_command"].rsplit(" ", 1)[-1])
+
+            def screen(pane):
+                return manager.zellij("--session", project, "action", "dump-screen",
+                                      "--pane-id", f"terminal_{pane['id']}").stdout
+
+            open_file(docx)
+            docx_pdf = wait("DOCX defaulted to a PDF preview", lambda: converted("preview.pdf"))
+            assert (resource(docx_pdf) / "converted.typ").is_file()
+            assert list((resource(docx_pdf) / "media").glob("*")), "DOCX media was not extracted"
+            open_file(docx)
+            assert wait("Repeated DOCX PDF focuses the same pane", lambda: (p := preview_focused()) and p["id"] == docx_pdf["id"])
+            manager.editor(project, f"execute('IdeMarkdownPreview {docx.relative_to(source)}')")
+            docx_markdown = wait("DOCX Markdown preview opened beside its PDF", lambda: converted("converted.md"))
+            assert (resource(docx_markdown) / "converted.md").is_file()
+            assert (resource(docx_markdown) / "media").is_dir()
+            assert len(preview_panes()) >= 2
+            wait("DOCX Markdown shows converted content", lambda: "Converted title" in screen(docx_markdown)
+                 and "Body text" in screen(docx_markdown))
+            assert hashlib.sha256(docx.read_bytes()).hexdigest() == digest
+
+            open_file(pptx)
+            wait("PPTX defaulted to a second PDF preview", lambda: len(matching("preview.pdf")) == 2)
+            pptx_pane = matching("preview.pdf")[-1]
+            assert (resource(pptx_pane) / "preview.pdf").is_file()
+
+            open_file(xlsx)
+            wait("XLSX defaulted to a second Markdown preview", lambda: len(matching("converted.md")) == 2)
+            xlsx_pane = matching("converted.md")[-1]
+            wait("XLSX Markdown shows its table", lambda: "Alpha" in screen(xlsx_pane) and "Name" in screen(xlsx_pane))
+
+            bad = Path(folder) / "broken.docx"
+            bad.write_text("not a docx")
+            before = len(preview_panes())
+            manager.editor(project, f"execute('IdePreview {bad.relative_to(source)}')")
+            wait("A failed conversion reports its error without blocking the editor",
+                 lambda: "broken.docx" in (manager.editor(project, "execute('messages')") or ""))
+            assert len(preview_panes()) == before, "a failed conversion opened a pane"
+
+            for pane in (docx_pdf, docx_markdown, pptx_pane, xlsx_pane):
+                close_pane(pane)
+            wait("All converted preview panes were removed", lambda: not preview_panes())
+            for label, path in (("DOCX PDF", resource(docx_pdf)), ("DOCX Markdown", resource(docx_markdown)),
+                                ("PPTX PDF", resource(pptx_pane)), ("XLSX Markdown", resource(xlsx_pane))):
+                wait(f"{label} preview resources were removed ({path})", lambda path=path: not path.exists())
+            wait("The editor is focused after document previews close", editor_focused)
+
     print("Preview coexistence, focus, fullscreen, hide and close checks passed.", flush=True)
 
 

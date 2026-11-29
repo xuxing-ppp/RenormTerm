@@ -2,13 +2,19 @@ local M = {}
 
 local images = { png = true, jpg = true, jpeg = true, gif = true, svg = true, webp = true,
   bmp = true, tiff = true }
-local convertible = { docx = true, odt = true, rtf = true, epub = true, html = true, htm = true,
-  rst = true, tex = true, org = true }
-local binary = { doc = true, docm = true, dotx = true, xls = true, xlsx = true, xlsm = true,
-  xlsb = true, ppt = true, pptx = true, pptm = true, odp = true, ods = true, zip = true,
+local documents = { docx = true, pptx = true, odt = true, epub = true }
+local spreadsheets = { xlsx = true }
+local binary = { doc = true, docm = true, dotx = true, xls = true, xlsm = true,
+  xlsb = true, ppt = true, pptm = true, odp = true, ods = true, zip = true,
   gz = true, bz2 = true, xz = true, zst = true, tar = true, rar = true, jar = true,
   ["7z"] = true, exe = true,
   dylib = true, so = true, mp3 = true, mp4 = true, mov = true }
+local pandoc_formats = {
+  docx = "docx", pptx = "pptx", odt = "odt", epub = "epub", xlsx = "xlsx",
+  md = "markdown", markdown = "markdown",
+  html = "html", htm = "html", rst = "rst", tex = "latex", org = "org", rtf = "rtf", csv = "csv",
+}
+local pandoc_text = { html = true, htm = true, rst = true, tex = true, org = true, rtf = true, csv = true }
 
 function M.classify(path)
   local stat = vim.uv.fs_stat(path)
@@ -16,7 +22,8 @@ function M.classify(path)
   local ext = vim.fn.fnamemodify(path, ":e"):lower()
   if images[ext] then return "image" end
   if ext == "pdf" then return "pdf" end
-  if ext == "docx" or ext == "odt" or ext == "epub" then return "document" end
+  if documents[ext] then return "document" end
+  if spreadsheets[ext] then return "spreadsheet" end
   if binary[ext] then return "binary" end
   if not stat then return "text" end -- A new file can be edited.
   local fd = vim.uv.fs_open(path, "r", 0)
@@ -36,16 +43,30 @@ function M.editable(kind)
   return kind == "text" or kind == "markdown" or kind == "watch"
 end
 
+function M.pandoc_format(path)
+  return pandoc_formats[vim.fn.fnamemodify(path, ":e"):lower()]
+end
+
 function M.preview(path, mode)
   local kind = M.classify(path)
-  if mode == "markdown" then return kind == "markdown" and kind or nil end
-  if kind == "pdf" or kind == "watch" or (mode == "auto" and (kind == "image" or kind == "markdown")) then
-    return kind
+  local text = kind == "text" and pandoc_text[vim.fn.fnamemodify(path, ":e"):lower()]
+  if mode == "auto" then
+    if kind == "image" or kind == "pdf" or kind == "watch" or kind == "markdown" then return kind, nil, kind end
+    if kind == "document" then return "pdf", nil, kind end
+    if kind == "spreadsheet" or text then return "markdown", nil, kind end
+    return nil, "Preview unavailable for this file type.", kind
   end
-  if (mode == "pdf" and kind == "markdown") or kind == "document"
-    or (kind == "text" and convertible[vim.fn.fnamemodify(path, ":e"):lower()]) then
-    return nil, "Preview unavailable: Pandoc is not installed."
+  if kind == "image" then
+    -- p p is PDF Preview; images only use their automatic viewer.
+    if mode == "image" then return "image", nil, kind end
+  elseif kind == "pdf" then
+    if mode == "pdf" then return "pdf", nil, kind end
+  elseif kind == "watch" then
+    if mode == "watch" or mode == "pdf" then return "watch", nil, kind end
+  elseif kind == "markdown" or kind == "document" or kind == "spreadsheet" or text then
+    if mode == "pdf" or mode == "markdown" then return mode, nil, kind end
   end
+  return nil, "Preview unavailable for this file type.", kind
 end
 
 return M

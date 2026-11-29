@@ -6,6 +6,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -239,6 +240,60 @@ class DependencyTests(unittest.TestCase):
                 self.deps.install_apt(["tool"], [["Inst", "tool", "(2"], ["Inst", "indirect", "(3"]])
         self.assertEqual(self.deps.records["apt"], {key: after[key] for key in ("tool", "indirect")})
         self.assertTrue(self.deps.receipt.is_file())
+
+    def test_pandoc_manifest_requires_office_readers_and_typst(self):
+        releases = json.loads((ROOT / "deps/tools.json").read_text())
+        expected = {
+            "linux-x86_64": ("pandoc-3.14-linux-amd64.tar.gz", "pandoc-3.14/bin/pandoc"),
+            "darwin-arm64": ("pandoc-3.14-arm64-macOS.zip", "pandoc-3.14-arm64/bin/pandoc"),
+        }
+        for target, (archive, member) in expected.items():
+            entry = next(item for item in releases[target] if item["name"] == "pandoc")
+            self.assertTrue(entry["url"].endswith(archive))
+            self.assertRegex(entry["sha256"], r"^[0-9a-f]{64}$")
+            self.assertEqual(entry["members"], [member])
+            self.assertEqual(entry["notice"], "pandoc-NOTICES.txt")
+            self.assertEqual(entry.get("zip", False), archive.endswith(".zip"))
+        requirements = json.loads((ROOT / "deps/compatibility.json").read_text())["pandoc"]
+        self.assertEqual(requirements["minimum"], "3.8.3")
+        self.assertIn([["--list-input-formats"], ["docx", "pptx", "xlsx"]], requirements["interfaces"])
+        self.assertIn([["--list-output-formats"], ["typst"]], requirements["interfaces"])
+
+    def test_two_component_versions_are_compared(self):
+        self.assertTrue(self.deps.accepts_version("pandoc", "pandoc 3.14"))
+        self.assertTrue(self.deps.accepts_version("pandoc", "pandoc 3.8.3"))
+        self.assertFalse(self.deps.accepts_version("pandoc", "pandoc 3.8.2"))
+
+    def test_pandoc_check_requires_office_readers_and_typst_writer(self):
+        path = self.home / "pandoc"
+        path.write_text("""#!/bin/sh
+case "$1" in
+  --version) printf '%s\\n' 'pandoc 3.14' ;;
+  --list-input-formats) printf '%s\\n' docx pptx xlsx markdown ;;
+  --list-output-formats) printf '%s\\n' typst pdf ;;
+  *) printf '%s\\n' interface ;;
+esac
+""")
+        path.chmod(0o755)
+        self.deps.names = ["pandoc"]
+        self.deps.base_path = [path.parent]
+        self.deps.libraries = {}
+        with redirect_stdout(io.StringIO()):
+            selected, conflicts = self.deps.scan()
+        self.assertEqual(selected["pandoc"], path)
+        self.assertEqual(conflicts, set())
+        path.write_text("""#!/bin/sh
+case "$1" in
+  --version) printf '%s\\n' 'pandoc 3.14' ;;
+  --list-input-formats) printf '%s\\n' docx pptx ;;
+  --list-output-formats) printf '%s\\n' typst ;;
+esac
+""")
+        with redirect_stdout(io.StringIO()):
+            selected, conflicts = self.deps.scan()
+        self.assertNotIn("pandoc", selected)
+        self.assertIn("pandoc", conflicts)
+
 
 
 if __name__ == "__main__":

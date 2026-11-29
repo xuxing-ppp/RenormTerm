@@ -14,6 +14,15 @@ If Lazygit cannot use GitHub CLI, check its executable with `renorm doctor`.
 Use the [dependency installer](installation.md#dependency-choices) to add
 or repair it.
 
+## A document preview fails
+
+Run `renorm doctor` and confirm Pandoc 3.8.3 or newer is selected with the
+`docx`, `pptx`, `xlsx` and `typst` interfaces, and that Typst is available.
+A conversion failure notification removes the temporary preview; fix or
+re-save the source document and open it again. RenormTerm does not modify the
+source file. The same document can have PDF and Markdown previews, so close
+the specific pane before retrying it.
+
 ## An old terminal uses the workspace’s editor configuration
 
 Commands launched from a project shell normally use regular shell startup

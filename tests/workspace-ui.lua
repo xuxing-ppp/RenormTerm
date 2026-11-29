@@ -541,19 +541,43 @@ local function test()
 
   local files = require("renorm.files")
   local classify = require("renorm.filetype")
-  local office, binary, plain = root .. "/report.docx", root .. "/data.unknown", root .. "/text.unknown"
-  vim.fn.writefile({ "placeholder" }, office)
+  local office, slides, sheet = root .. "/report.docx", root .. "/slides.pptx", root .. "/data.xlsx"
+  local legacy, html = root .. "/legacy.ppt", root .. "/page.html"
+  local binary, plain = root .. "/data.unknown", root .. "/text.unknown"
+  for _, path in ipairs({ office, slides, sheet, legacy, html }) do
+    vim.fn.writefile({ "placeholder" }, path)
+  end
   local fd = assert(uv.fs_open(binary, "w", 384))
   assert(uv.fs_write(fd, "sample\0bytes", 0))
   uv.fs_close(fd)
   vim.fn.writefile({ "ordinary text" }, plain)
-  assert(classify.classify(office) == "document" and classify.classify(binary) == "binary")
-  assert(classify.classify(plain) == "text")
-  local _, message = classify.preview(office, "auto")
-  assert(message == "Preview unavailable: Pandoc is not installed.")
+  assert(classify.classify(office) == "document" and classify.classify(slides) == "document")
+  assert(classify.classify(sheet) == "spreadsheet" and classify.classify(legacy) == "binary")
+  assert(classify.classify(binary) == "binary" and classify.classify(plain) == "text")
+  assert(classify.classify(html) == "text")
+  assert(classify.preview(office, "auto") == "pdf")
+  assert(classify.preview(office, "pdf") == "pdf")
+  assert(classify.preview(office, "markdown") == "markdown")
+  assert(classify.preview(slides, "auto") == "pdf")
+  assert(classify.preview(sheet, "auto") == "markdown")
+  assert(classify.preview(sheet, "pdf") == "pdf")
+  assert(classify.preview(html, "auto") == "markdown")
+  assert(classify.preview(html, "pdf") == "pdf")
+  assert(classify.preview(image, "pdf") == nil)
+  assert(classify.preview(image, "auto") == "image")
+  assert(classify.preview(plain, "auto") == nil)
+  assert(classify.preview(legacy, "auto") == nil)
+
   local edits = 0
   local function edit() edits = edits + 1 end
+  local exepath, notify = vim.fn.exepath, vim.notify
+  local notices = {}
+  vim.fn.exepath = function() return "" end
+  vim.notify = function(message) notices[#notices + 1] = message end
   files.open_file(office, edit)
+  preview.open(sheet)
+  assert(created == 4 and edits == 0)
+  assert(vim.tbl_contains(notices, "Preview unavailable: Pandoc is not installed."))
   files.open_file(binary, edit)
   local browse = vim.env.RENORM_BROWSE_RESULT
   vim.env.RENORM_BROWSE_RESULT = "fixture"
@@ -561,8 +585,116 @@ local function test()
   assert(edits == 0 and created == 4)
   files.open_file(plain, edit)
   vim.env.RENORM_BROWSE_RESULT = browse
+  vim.fn.exepath, vim.notify = exepath, notify
   assert(edits == 1)
-  for _, path in ipairs({ office, binary, plain }) do vim.fn.delete(path) end
+
+  local fake = root .. "/fake-bin"
+  vim.fn.mkdir(fake, "p")
+  local function script(name, lines)
+    local path = fake .. "/" .. name
+    assert(vim.fn.writefile(lines, path) == 0)
+    assert(uv.fs_chmod(path, 493))
+  end
+  script("pandoc", {
+    "#!/bin/sh",
+    "out=''; to=''; last=''; prev=''",
+    'for arg in "$@"; do',
+    '  case "$prev" in --output) out="$arg";; --to) to="$arg";; esac',
+    '  prev="$arg"; last="$arg"',
+    "done",
+    'case "$last" in',
+    '  *broken.docx) printf "fake pandoc failure\\n" >&2; exit 1;;',
+    '  *slow.docx) printf "%s\\n" "$$" > "$TMPDIR/pandoc.pid"; exec sleep 30;;',
+    "esac",
+    'if [ "$to" = "gfm-raw_html" ]; then',
+    '  mkdir -p media; printf asset > media/pixel.png',
+    "  printf '# Converted\\n\\n| A | B |\\n| --- | --- |\\n| 1 | 2 |\\n' > \"$out\"",
+    'elif [ "$to" = "typst" ]; then',
+    '  mkdir -p media; printf asset > media/pixel.png',
+    "  printf '#set page(width: 10cm, height: 10cm)\\nConverted\\n' > \"$out\"",
+    "else",
+    "  exit 1",
+    "fi",
+  })
+  script("typst", {
+    "#!/bin/sh",
+    "last=''",
+    'for arg in "$@"; do last="$arg"; done',
+    "printf '%%PDF-1.4\\n' > \"$last\"",
+  })
+  local paths = vim.env.PATH
+  vim.env.PATH = fake .. ":" .. paths
+
+  local office_text = table.concat(vim.fn.readfile(office), "\n")
+  local docx_pdf = preview.open(office)
+  wait("DOCX default PDF conversion", function() return docx_pdf.pane == "terminal_5" end)
+  assert(uv.fs_stat(docx_pdf.dir .. "/preview.pdf") and uv.fs_stat(docx_pdf.dir .. "/converted.typ"))
+  assert(uv.fs_stat(docx_pdf.dir .. "/media/pixel.png"))
+  local docx_markdown = preview.open(office, "markdown")
+  wait("DOCX Markdown conversion", function() return docx_markdown.pane == "terminal_6" end)
+  assert(uv.fs_stat(docx_markdown.dir .. "/converted.md") and uv.fs_stat(docx_markdown.dir .. "/media/pixel.png"))
+  local slides_pdf = preview.open(slides)
+  wait("PPTX default PDF conversion", function() return slides_pdf.pane == "terminal_7" end)
+  local sheet_markdown = preview.open(sheet)
+  wait("XLSX default Markdown conversion", function() return sheet_markdown.pane == "terminal_8" end)
+  local html_markdown = preview.open(html)
+  wait("HTML default Markdown conversion", function() return html_markdown.pane == "terminal_9" end)
+  local html_pdf = preview.open(html, "pdf")
+  wait("HTML explicit PDF conversion", function() return html_pdf.pane == "terminal_10" end)
+  local snapshot = preview.snapshot()
+  local saved = {}
+  for _, entry in ipairs(snapshot) do saved[entry.kind .. "\0" .. entry.path] = entry end
+  assert(saved["pdf\0" .. office] and saved["markdown\0" .. office])
+  assert(table.concat(vim.fn.readfile(office), "\n") == office_text)
+
+  local restore_doc, restore_image = root .. "/restore.docx", root .. "/restore.png"
+  vim.fn.writefile({ "restore" }, restore_doc)
+  vim.fn.writefile({ "image" }, restore_image)
+  local restore_count = created
+  vim.env.ZELLIJ_PANE_ID = "editor"
+  preview.restore({
+    { path = restore_doc, kind = "pdf" },
+    { path = restore_doc, kind = "markdown" },
+    { path = restore_image, kind = "image" },
+  })
+  wait("saved conversions and image restored by type", function() return created == restore_count + 3 end)
+  local restored = preview.snapshot()
+  local restored_kinds = {}
+  for _, entry in ipairs(restored) do restored_kinds[entry.kind .. "\0" .. entry.path] = true end
+  assert(restored_kinds["pdf\0" .. restore_doc] and restored_kinds["markdown\0" .. restore_doc])
+  assert(restored_kinds["image\0" .. restore_image])
+  vim.env.ZELLIJ_PANE_ID = nil
+
+  local broken = root .. "/broken.docx"
+  vim.fn.writefile({ "broken" }, broken)
+  local failures = {}
+  vim.notify = function(message) failures[#failures + 1] = message end
+  local failed = preview.open(broken)
+  assert(failed and not failed.pane)
+  wait("conversion failure cleaned its preview", function() return failed.closed and not uv.fs_stat(failed.dir) end)
+  assert(vim.iter(failures):any(function(message) return message:find("Preview conversion failed for broken.docx", 1, true) end))
+  vim.notify = notify
+
+  local slow = root .. "/slow.docx"
+  vim.fn.writefile({ "slow" }, slow)
+  local slow_current = preview.open(slow)
+  wait("slow conversion started", function() return uv.fs_stat(slow_current.dir .. "/pandoc.pid") end)
+  local slow_created = created
+  preview.open(slow)
+  assert(created == slow_created)
+  local pid = tonumber(table.concat(vim.fn.readfile(slow_current.dir .. "/pandoc.pid"), ""))
+  assert(pid)
+  local function alive(process)
+    return uv.kill(process, 0) == 0
+  end
+  local function wait_for(description, predicate)
+    assert(vim.wait(5000, predicate, 20), description)
+  end
+  for _, path in ipairs({ office, slides, sheet, legacy, html, binary, plain, restore_doc, restore_image, broken, slow }) do
+    vim.fn.delete(path)
+  end
+  for _, path in ipairs({ fake .. "/pandoc", fake .. "/typst" }) do vim.fn.delete(path) end
+  vim.fn.delete(fake, "rf")
 
   picker:focus("list")
   for _, key in ipairs({ "i", "R", "v", "V", "<C-v>" }) do
@@ -577,6 +709,8 @@ local function test()
   api.nvim_exec_autocmds("VimLeavePre", { group = "RenormPreviewLifecycle" })
   assert(vim.tbl_isempty(panes))
   assert(not uv.fs_stat(vim.fs.dirname(preview.export_dir())))
+  wait_for("conversion directory removed on exit", function() return not uv.fs_stat(slow_current.dir) end)
+  wait_for("conversion child reaped after exit", function() return not alive(pid) end)
   workspace.action = action
   vim.fn.delete(image)
 

@@ -9,6 +9,15 @@ local queued = {}
 local finalized
 local checkpointed
 local mark_command = "renorm-session"
+-- Neovim 0.12 can turn a notification into a blocking hit-enter prompt, which
+-- stops the event loop while a preview has focus and would freeze conversions.
+-- Ask it to truncate the message instead of waiting for a key.
+local notify_options = vim.fn.has("nvim-0.12") == 1 and { _truncate = true } or nil
+local function notify(message, level)
+  vim.notify(message, level, notify_options)
+end
+local conversion_timeout = 120000
+local restore_conversion_wait = conversion_timeout + 2000
 local lifecycle = vim.api.nvim_create_augroup("RenormPreviewLifecycle", { clear = true })
 
 local function request_save()
@@ -54,6 +63,10 @@ end
 local function dispose(current)
   instances[current.key] = nil
   current.closed = true
+  if current.job then
+    pcall(function() current.job:kill(9) end)
+    current.job = nil
+  end
   if current.timer then current.timer:stop(); current.timer:close() end
   if current.group then vim.api.nvim_del_augroup_by_id(current.group) end
   vim.fn.delete(current.dir, "rf")
@@ -163,14 +176,14 @@ local function display(current, path)
   })
   if not pane then
     dispose(current)
-    vim.notify(err, vim.log.levels.WARN)
+    notify(err, vim.log.levels.WARN)
     return
   end
   current.pane, current.direction = pane, placed or direction
   request_save()
   if not current.restored then
     local _, focus_error = workspace.focus(pane)
-    if focus_error then vim.notify(focus_error, vim.log.levels.WARN) end
+    if focus_error then notify(focus_error, vim.log.levels.WARN) end
   elseif current.state and current.state.mark then
     vim.defer_fn(function() resume_pdf(current, 30) end, 150)
   end
@@ -188,6 +201,83 @@ local function display(current, path)
     if sweep then sweep:start(750, 0, tick) end
   end)
   sweep:start(750, 0, tick)
+end
+
+local function executable(name)
+  local path = vim.fn.exepath(name)
+  if path == "" then return nil end
+  return path
+end
+
+local function conversion_message(result)
+  local text = result and ((result.stderr or ""):gsub("%s+$", "")) or ""
+  if text == "" then text = result and ((result.stdout or ""):gsub("%s+$", "")) or "" end
+  return text:match("[^\n]+") or ("exit code " .. tostring(result and result.code or "unknown"))
+end
+
+local function conversion_failed(current, result)
+  if current.closed then return end
+  current.job = nil
+  current.failed = true
+  local detail = conversion_message(result)
+  local name = vim.fn.fnamemodify(current.path, ":t")
+  dispose(current)
+  notify("Preview conversion failed for " .. name .. ": " .. detail, vim.log.levels.WARN)
+end
+
+local function conversion_remaining(current)
+  return math.max(1, current.deadline - vim.uv.now())
+end
+
+local function conversion_run(current, args, callback)
+  local ok, job = pcall(vim.system, args, {
+    cwd = current.dir, env = { TMPDIR = current.dir }, text = true, timeout = conversion_remaining(current),
+  }, function(result)
+    vim.schedule(function()
+      if current.closed then return end
+      current.job = nil
+      if result.code ~= 0 then return conversion_failed(current, result) end
+      callback()
+    end)
+  end)
+  if not ok then return conversion_failed(current, { stderr = tostring(job) }) end
+  current.job = job
+end
+
+local function conversion_ready(current)
+  if vim.fn.filereadable(current.output) ~= 1 then
+    return conversion_failed(current, { stderr = "the converter produced no output" })
+  end
+  display(current, current.output)
+end
+
+local function start_conversion(current)
+  local format = filetype.pandoc_format(current.path)
+  local pandoc = executable("pandoc")
+  local typst = current.backend == "pdf" and executable("typst") or nil
+  if not format or not pandoc or (current.backend == "pdf" and not typst) then
+    return conversion_failed(current, { stderr = "the converter is unavailable" })
+  end
+  current.deadline = vim.uv.now() + conversion_timeout
+  local args = { pandoc, "--from", format, "--resource-path", vim.fs.dirname(current.path) }
+  if current.backend == "markdown" then
+    vim.list_extend(args, { "--to", "gfm-raw_html", "--wrap=none", "--extract-media=.",
+      "--output", "converted.md" })
+    current.output = current.dir .. "/converted.md"
+    args[#args + 1] = current.path
+    return conversion_run(current, args, function() conversion_ready(current) end)
+  end
+  vim.list_extend(args, { "--to", "typst", "--standalone", "--extract-media=.",
+    "--output", "converted.typ" })
+  args[#args + 1] = current.path
+  current.output = current.dir .. "/preview.pdf"
+  conversion_run(current, args, function()
+    if vim.fn.filereadable(current.dir .. "/converted.typ") ~= 1 then
+      return conversion_failed(current, { stderr = "Pandoc produced no Typst source" })
+    end
+    conversion_run(current, { typst, "compile", "--root", current.dir, "converted.typ", "preview.pdf" },
+      function() conversion_ready(current) end)
+  end)
 end
 
 local refresh
@@ -217,7 +307,7 @@ refresh = function(current)
         if not current.pane then display(current, current.pdf) end
       elseif not current.pane and not current.failed then
         current.failed = true
-        vim.notify("Preview waiting for a valid document", vim.log.levels.INFO)
+        notify("Preview waiting for a valid document", vim.log.levels.INFO)
       end
     end
     vim.fn.delete(output)
@@ -236,25 +326,27 @@ function M.open(path, mode, record)
   if finalized then return end
   if not path or path == "" or vim.fn.filereadable(path) ~= 1 then
     if record then return end
-    return vim.notify("Select a saved file to preview", vim.log.levels.WARN)
+    return notify("Select a saved file to preview", vim.log.levels.WARN)
   end
   path = vim.fn.fnamemodify(path, ":p")
-  local backend, message = filetype.preview(path, mode or "auto")
+  local backend, message, kind = filetype.preview(path, mode or "auto")
   if record and backend ~= record.kind then return end
   if not backend then
-    return vim.notify(message or "Preview unavailable for this file type.", vim.log.levels.INFO)
+    return notify(message or "Preview unavailable for this file type.", vim.log.levels.INFO)
   end
+  local convert = (backend == "markdown" and kind ~= "markdown")
+    or (backend == "pdf" and kind ~= "pdf")
   if vim.env.RENORM_BROWSE_RESULT or not workspace.available() then
-    return vim.notify("Preview requires the RenormTerm workspace.", vim.log.levels.INFO)
+    return notify("Preview requires the RenormTerm workspace.", vim.log.levels.INFO)
   end
   if backend == "markdown" then
     if vim.fn.isdirectory(vim.env.RENORM_DATA .. "/lazy/render-markdown.nvim") == 0 then
-      return vim.notify("Preview unavailable: Markdown renderer is missing.", vim.log.levels.WARN)
+      return notify("Preview unavailable: Markdown renderer is missing.", vim.log.levels.WARN)
     end
     for _, lang in ipairs({ "markdown", "markdown_inline" }) do
       local ok, loaded = pcall(vim.treesitter.language.add, lang)
       if not ok or not loaded then
-        return vim.notify("Preview unavailable: Markdown parser is missing.", vim.log.levels.WARN)
+        return notify("Preview unavailable: Markdown parser is missing.", vim.log.levels.WARN)
       end
     end
   end
@@ -264,20 +356,36 @@ function M.open(path, mode, record)
     if record or not current.pane then return end
     local focused, err = workspace.focus(current.pane)
     if focused ~= false then
-      if err then vim.notify(err, vim.log.levels.WARN) end
+      if err then notify(err, vim.log.levels.WARN) end
       return
     end
     dispose(current)
+  end
+  if convert then
+    if not executable("pandoc") then
+      return notify("Preview unavailable: Pandoc is not installed.", vim.log.levels.WARN)
+    end
+    if backend == "pdf" and not executable("typst") then
+      return notify("Preview unavailable: Typst is not installed.", vim.log.levels.WARN)
+    end
+    if not filetype.pandoc_format(path) then
+      return notify("Preview unavailable for this file type.", vim.log.levels.INFO)
+    end
   end
 
   sequence = sequence + 1
   current = { key = key, path = path, backend = backend, dir = preview_dir() .. "/" .. sequence,
     root = vim.fs.root(path, ".git") or vim.fs.dirname(path), order = sequence,
-    restored = record ~= nil, direction = record and record.direction, state = record and record.state }
+    converted = convert, restored = record ~= nil,
+    direction = record and record.direction, state = record and record.state }
   instances[key] = current
   vim.fn.mkdir(current.dir, "p", 448)
   if current.state then
     vim.fn.writefile({ vim.json.encode(current.state) }, current.dir .. "/state.json")
+  end
+  if convert then
+    start_conversion(current)
+    return current
   end
   if backend ~= "watch" then
     display(current, path)
@@ -320,11 +428,12 @@ function M.restore(records)
   local function next_preview()
     if finalized or #queued == 0 then return end
     local record = table.remove(queued, 1)
-    local ok, current = pcall(M.open, record.path, "auto", record)
+    local ok, current = pcall(M.open, record.path, record.kind, record)
     if not ok or type(current) ~= "table" then current = nil end
     local started = vim.uv.now()
+    local limit = current and current.converted and restore_conversion_wait or 2500
     local function advance()
-      if not current or current.pane or current.closed or current.failed or vim.uv.now() - started >= 2500 then
+      if not current or current.pane or current.closed or current.failed or vim.uv.now() - started >= limit then
         request_save()
         vim.schedule(next_preview)
       else

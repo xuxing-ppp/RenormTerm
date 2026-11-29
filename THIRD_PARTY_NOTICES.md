@@ -34,6 +34,7 @@ components under their own terms.
 | TermPDF | 0.5.0 | MIT. [License](https://github.com/NiJingzhe/TermPDF/blob/v0.5.0/LICENSE) |
 | PDFium, from TermPDF | chromium/7789 | BSD-style with additional terms for included components. [Exact binary notices](deps/termpdf-PDFIUM-NOTICES.txt) · [Source release](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium/7789) |
 | Typst | 0.15.1 | Apache-2.0 with additional notices. [Source release](https://github.com/typst/typst/tree/v0.15.1) |
+| Pandoc | 3.14 | GPL-2.0-or-later with upstream exceptions. [Exact binary notices](deps/pandoc-NOTICES.txt) · [Source release](https://github.com/jgm/pandoc/tree/3.14) |
 | Tree-sitter CLI | 0.26.11 | MIT. [License](https://github.com/tree-sitter/tree-sitter/blob/v0.26.11/LICENSE) |
 | Neovim | 0.12.6 | Apache-2.0 and Vim-licensed portions. [License](https://github.com/neovim/neovim/blob/v0.12.6/LICENSE.txt) |
 | lazygit | 0.66.3 | MIT. [Source release](https://github.com/jesseduffield/lazygit/tree/v0.66.3) |
@@ -45,10 +46,11 @@ components under their own terms.
 
 Both pinned TermPDF archives contain the same PDFium libraries as the
 corresponding chromium/7789 archives. The installer adds their accompanying
-PDFium notices to the installation. The pinned Zellij, Tree-sitter CLI, and
-fzf archives contain only an executable. Neovim's archives include the netrw
-license in the runtime tree, while the top-level Neovim license is in the
-source release. Before mirroring or repackaging any upstream binary, check its
+PDFium notices to the installation. The pinned Zellij, Tree-sitter CLI,
+fzf and Pandoc archives contain only an executable; Pandoc's copyright and
+GPL notices are added from the source release. Neovim's archives include the
+netrw license in the runtime tree, while the top-level Neovim license is in
+the source release. Before mirroring or repackaging any upstream binary, check its
 complete release-specific obligations and obtain any missing materials.
 
 ## Neovim plugins, parsers, and language tools

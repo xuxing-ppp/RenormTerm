@@ -48,6 +48,9 @@ updating a release download, verify its checksum and inspect actual archive
 members on both supported platforms. Keep upstream notices alongside the
 installed tool. For TermPDF, check that the PDFium library still matches the
 recorded upstream build and refresh the PDFium notices when that build changes.
+For Pandoc, confirm the archive still lacks its license files and refresh
+`deps/pandoc-NOTICES.txt` from the pinned source tag. Document conversion
+checks require the installed Pandoc and Typst binaries.
 
 When updating the popup or its lockfile or toolchain, regenerate the Cargo
 portion of the [popup notices](../config/zellij/popup/THIRD_PARTY_NOTICES.txt).

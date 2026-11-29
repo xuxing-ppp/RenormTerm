@@ -523,6 +523,10 @@ local function media(kind)
   return kind == "image" or kind == "pdf"
 end
 
+local function previewable(kind)
+  return media(kind) or kind == "document" or kind == "spreadsheet"
+end
+
 local function edit_file(path, as_text)
   local win = require("renorm.terminals").editor_window()
   if not win then return end
@@ -543,7 +547,7 @@ end
 
 function M.open_file(path, edit, before_preview)
   local kind = path and filetype.classify(path)
-  if media(kind) and not vim.env.RENORM_BROWSE_RESULT then
+  if previewable(kind) and not vim.env.RENORM_BROWSE_RESULT then
     if before_preview then before_preview() end
     require("renorm.preview").open(path)
   elseif path and not filetype.editable(kind) then
@@ -596,7 +600,7 @@ local function context_actions(picker, item, mouse)
   if path and not vim.env.RENORM_BROWSE_RESULT then
     add("P", "Preview", function() picker.opts.actions.renorm_preview(picker, item) end)
     local kind = filetype.classify(path)
-    if media(kind) or kind == "binary" or kind == "document" then
+    if media(kind) or kind == "binary" or kind == "document" or kind == "spreadsheet" then
       add("t", "Open as Text", function() edit_file(path, true) end)
     end
   end

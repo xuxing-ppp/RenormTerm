@@ -30,6 +30,15 @@
       ]
     },
     {
+      "name": "pandoc",
+      "notice": "pandoc-NOTICES.txt",
+      "url": "https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-linux-amd64.tar.gz",
+      "sha256": "c5f4720cdefb3f7bdc5d07202ef579feef0d1370773c873804dd8fdaa8c4f1b8",
+      "members": [
+        "pandoc-3.14/bin/pandoc"
+      ]
+    },
+    {
       "name": "tree-sitter",
       "url": "https://github.com/tree-sitter/tree-sitter/releases/download/v0.26.11/tree-sitter-linux-x64.gz",
       "sha256": "8dac3c89bb632eece700ea7a261ad963b251f2228c4aef3b58458ebea8dbe4eb",
@@ -119,6 +128,16 @@
         "termpdf-0.5.0-aarch64-apple-darwin/termpdf",
         "termpdf-0.5.0-aarch64-apple-darwin/libpdfium.dylib",
         "termpdf-0.5.0-aarch64-apple-darwin/LICENSE"
+      ]
+    },
+    {
+      "name": "pandoc",
+      "notice": "pandoc-NOTICES.txt",
+      "url": "https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-arm64-macOS.zip",
+      "sha256": "58d6593884fec9d4424b641b92503c316d9c36decb2891ff8d73ae74dd3b6304",
+      "zip": true,
+      "members": [
+        "pandoc-3.14-arm64/bin/pandoc"
       ]
     },
     {

@@ -69,6 +69,12 @@ records recommended downloads and SHA-256 digests. Pass `--archives DIR`
 to reuse matching release archives with the same checksum verification.
 Use `--local` with a pre-provisioned runtime for offline migration checks.
 
+Pandoc powers document conversion for DOCX, PPTX, ODT, EPUB, XLSX and
+Pandoc-readable text formats. The installer uses the pinned 3.14 release
+(compatible with 3.8.3 or newer) rather than an older distribution package.
+It adds about 162 MiB on Ubuntu and 188 MiB on macOS, plus the usual checksum
+verification and license notice.
+
 Neovim plugins, parsers, Mason language tools and the bundled Zellij popup
 stay private. Manage project environments, repositories and GPU tools
 separately.

@@ -11,6 +11,20 @@
 | Private tmux server | Keeps project shells, local jobs and terminal history independent of the editor UI. |
 | Lazygit and GitHub CLI | Handle repository operations and GitHub account, publishing and pull request actions. |
 | TermPDF and image backends | Display PDF and typeset Typst output. Images use timg on Ubuntu and AppKit on macOS. |
+| Pandoc | Converts documents and Pandoc-readable text to Markdown or Typst PDF for preview. |
+
+## Document conversion
+
+DOCX, PPTX, ODT and EPUB default to PDF; XLSX defaults to Markdown. HTML,
+RST, TeX, Org, RTF and CSV stay edit-only until previewed explicitly. `p p` and
+`p m` select a viewer. A converted
+preview keeps its identity as the original file path plus the viewer type.
+Pandoc writes the converted document and extracted media into that preview's
+private instance directory; Typst compiles PDF output with that directory as
+its root. Closing the preview, Close Project and Stop remove the directory.
+Restoring a saved preview runs the conversion again. Conversion failures show
+a notification, remove the temporary directory and do not open a pane.
+Images remain on their automatic viewer; `p p` is PDF Preview only.
 
 Project identity follows the resolved folder. Symlink aliases reuse the
 same project. A Git subdirectory can be its own project. Use

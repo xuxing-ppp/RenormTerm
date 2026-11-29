@@ -185,8 +185,9 @@ class Dependencies:
         floor = self.requirements.get(name, {}).get("minimum")
         if floor is None:
             return True
-        numbers = re.search(r"(\d+)\.(\d+)\.(\d+)", version)
-        return bool(numbers and tuple(map(int, numbers.groups())) >= tuple(map(int, floor.split("."))))
+        numbers = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", version)
+        return bool(numbers and tuple(int(number or 0) for number in numbers.groups())
+                    >= tuple(map(int, floor.split("."))))
 
     def apt_available(self, name, package):
         result = probe(["apt-cache", "policy", package], self.env)
@@ -282,6 +283,11 @@ class Dependencies:
                 checked("compile", "--root", temp, temp / "test.typ", temp / "test.pdf")
                 if not (temp / "test.pdf").read_bytes().startswith(b"%PDF-"):
                     raise RuntimeError("Typst did not produce a PDF")
+            elif name == "pandoc":
+                (temp / "test.md").write_text("# RenormTerm\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n")
+                output = checked("test.md", "--to", "typst", "--standalone")
+                if "RenormTerm" not in output:
+                    raise RuntimeError("Pandoc did not produce Typst output")
             elif name == "termpdf":
                 write_pdf(temp / "test.pdf")
                 checked("extract", temp / "test.pdf", "--out", temp / "layout")

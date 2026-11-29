@@ -73,7 +73,7 @@ root. The tree can browse a different directory without changing that root.
 ## File operations
 
 Press Enter or `l` on a tree item to open a file or expand a directory.
-PDFs and images open in a preview.
+PDFs, images and office documents open in a preview.
 Press `.` on a directory to browse inside it, Backspace to go up, or `R`
 to return to the tree’s starting root. The tree restores its browsing location
 and view when you reopen the project. The tree list stays in Normal mode.
@@ -138,19 +138,29 @@ Stopping a project can interrupt work. For platform-specific behavior, see
 
 ## Document previews
 
-Open PDFs and images with Enter in the workspace tree. Use `p p` for PDF
-Preview of PDF or Typst files, or `p m` for Markdown Preview. The tree's
-`P` and `:IdePreview [file]` select the viewer by file type. Use `:IdePdfPreview [file]` or `:IdeMarkdownPreview [file]` to choose
-explicitly. Formats that require Pandoc display an availability message.
+Open PDFs and images with Enter in the workspace tree. DOCX, PPTX, ODT and
+EPUB open as PDF; XLSX opens as Markdown. HTML, RST, TeX, Org, RTF and CSV
+stay in the editor by default and preview through the tree's `P` action or
+`p p`/`p m`. Use `p p` for PDF Preview or `p m` for Markdown Preview to choose
+a viewer explicitly. The tree's `P` and `:IdePreview [file]` select the
+default viewer by file type. Use `:IdePdfPreview [file]` or
+`:IdeMarkdownPreview [file]` to choose explicitly. `p p` is PDF Preview and
+does not open images; images use their automatic viewer. Pandoc converts
+DOCX, PPTX, ODT, EPUB, XLSX, HTML, RST, TeX, Org, RTF and CSV for preview.
+Other files stay edit-only. The original document is never modified.
 
 Each preview opens in its own tiled Zellij pane. New panes open to the right
 when space permits and below in narrow layouts. Reopening the same file with
 the same viewer focuses its existing pane and preserves its reading position.
+Converted files and extracted media stay in the preview's private cache
+directory and are removed with its pane. The same document can have its PDF
+and Markdown previews open at the same time.
 
 Typst updates as you type and keeps the last valid rendering after an error.
 See [local settings](docs/installation.md#local-settings) for updates on save.
 The read-only Markdown pane supports scrolling, `/` search and refreshes when
-the source file is saved.
+the source file is saved. A converted preview does not watch its source;
+close it and open it again after changing the document.
 
 Use `q` or `b x` to close the focused preview. In an image preview, Esc also
 closes it. Use `+` or `=` to zoom in, `-` to zoom out, arrows to pan,
@@ -161,12 +171,15 @@ Use `l n` to hide Neovim while previews are open and `Ctrl-r l n` in a
 preview to restore it. Closing the last preview restores the editor
 automatically, including its open files, unsaved edits and terminals.
 
-Detach leaves preview processes running. Close Project and Stop release the
-processes and save the preview files, viewer types, and split order and
-direction. When the project reopens, Markdown restores its scroll and cursor,
-the image viewer restores zoom and pan, and TermPDF restores its reading
-position and zoom when available. Missing files are skipped. Closing a preview
-removes its saved entry. Forget clears the project's saved layout.
+Detach leaves preview processes and in-flight document conversions running.
+Close Project and Stop release the processes, conversions and temporary files,
+and save the preview files, viewer types, and split order and direction. When
+the project reopens, saved conversion previews are rebuilt from their original
+documents. Markdown restores its scroll and cursor, the image viewer restores
+zoom and pan, and TermPDF restores its reading position and zoom when
+available. Missing files are skipped. Closing a preview removes its saved
+entry. Forget clears the project's saved layout. A conversion failure shows a
+notification and removes its temporary preview without opening a pane.
 
 ## Git and GitHub
 
@@ -238,7 +251,7 @@ F8 as a prefix, with double-F8 passthrough.
 | `f f` | Find files |  |
 | `s g` | Search file contents |  |
 | `p p` | PDF Preview | Saved file |
-| `p m` | Markdown Preview | Saved Markdown file |
+| `p m` | Markdown Preview | Saved document |
 | `g g` | Open Git panel | Git repository |
 | `c f` | Format file | File buffer |
 | `c v` | Select Python interpreter | Python buffer |

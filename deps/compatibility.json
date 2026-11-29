@@ -11,6 +11,13 @@
   },
   "tree-sitter": {"minimum": "0.26.1", "interfaces": [[["generate", "--help"], ["--abi"]]]},
   "typst": {"interfaces": [[["compile", "--help"], ["--root"]]]},
+  "pandoc": {
+    "minimum": "3.8.3",
+    "interfaces": [
+      [["--list-input-formats"], ["docx", "pptx", "xlsx"]],
+      [["--list-output-formats"], ["typst"]]
+    ]
+  },
   "termpdf": {"interfaces": [[["--help"], ["--watch", "--force-kitty"]]]},
   "tmux": {"version": "-V"},
   "timg": {"interfaces": [[["--help"], ["--frames", "--threads"]]]},
