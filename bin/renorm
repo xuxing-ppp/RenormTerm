@@ -307,17 +307,52 @@ def graphics():
     execute("bash", "--rcfile", ROOT / "config/shell/rc.bash", "-i", env=env)
 
 
-def view(kind, path):
+def restore_pdf_mark(path, state_path, reader):
+    # TermPDF v0.5.0 keys marks by canonical path and PDF hash. A Typst
+    # render is rebuilt in a fresh private directory, so seed its new key.
+    try:
+        state = json.loads(state_path.read_text())
+        mark = state.get("mark") if isinstance(state, dict) else None
+        if not isinstance(mark, dict) or not {
+            "ref_id", "page_index", "relative_x", "relative_y", "zoom_percent",
+        } <= mark.keys():
+            return
+        resolved = path.resolve()
+        with resolved.open("rb") as pdf:
+            digest = hashlib.file_digest(pdf, "sha256").hexdigest()
+        key = hashlib.sha256(os.fsencode(resolved) + b"\0" + digest.encode()).hexdigest()
+        directory = reader / "Library/Application Support" if host.DARWIN else reader
+        marks = directory / "termpdf/marks.json"
+        marks.parent.mkdir(parents=True, exist_ok=True)
+        marks.write_text(json.dumps({"schema": "termpdf.marks.v1", "documents": {
+            key: {"source_path": str(resolved), "source_sha256": digest, "marks": {"renorm-session": mark}},
+        }}))
+    except (OSError, ValueError):
+        pass
+
+
+def view(kind, path, resource_dir=None):
     path = Path(path).absolute()
+    state_path = Path(resource_dir) / "state.json" if resource_dir else None
+    if kind == "markdown":
+        env = nvim_env()
+        if state_path:
+            env["RENORM_PREVIEW_STATE"] = str(state_path)
+        execute("nvim", "-R", "-n", "-i", "NONE", "-u", ROOT / "config/nvim/markdown-preview.lua",
+                "--", path, env=env)
     if kind == "image":
-        renorm_image.view(path, RUNTIME_DATA / "native/renorm-macos" if host.DARWIN else None)
+        renorm_image.view(path, RUNTIME_DATA / "native/renorm-macos" if host.DARWIN else None, state_path)
         return
     binary = shutil.which("termpdf")
     if not binary:
         raise RuntimeError("TermPDF is missing")
-    if kind == "watch":
-        marks = path.parent / "reader"
-        os.environ["XDG_STATE_HOME"] = str(marks)
+    if resource_dir:
+        reader = Path(resource_dir) / "reader"
+        os.environ["XDG_STATE_HOME"] = str(reader)
+        if host.DARWIN:
+            os.environ["HOME"] = str(reader)
+        if state_path.is_file():
+            restore_pdf_mark(path, state_path, reader)
     else:
         os.environ["XDG_STATE_HOME"] = str(STATE)
     execute(binary, "--force-kitty", *(["--watch"] if kind == "watch" else []), path)

@@ -271,7 +271,7 @@ local function refresh(callback)
     update(items)
     if not refreshed then
       refreshed = true
-      M.load_layout()
+      M.load_layout(true)
       welcome.recovered()
     end
     if callback then callback() end
@@ -607,7 +607,8 @@ function M.quit(input)
   if M.modified() ~= options.modified or not M.save_layout() then return 0 end
   vim.schedule(function()
     if M.modified() ~= options.modified then return end
-    if not M.save_layout() then return end
+    require("renorm.preview").checkpoint(true)
+    if M.modified() ~= options.modified or not M.save_layout() then return end
     if options.discard then pcall(vim.cmd, "qa!") else pcall(vim.cmd.qa) end
   end)
   return 1
@@ -667,7 +668,8 @@ function M.save_layout()
   end
   vim.fn.mkdir(vim.fs.dirname(file), "p", 448)
   local temp = file .. "." .. vim.fn.getpid()
-  local snapshot = { version = 3, tabs = tabs, files = files, tree = require("renorm.files").snapshot() }
+  local snapshot = { version = 3, tabs = tabs, files = files, tree = require("renorm.files").snapshot(),
+    previews = require("renorm.preview").snapshot() }
   if #tab_order > 0 then
     snapshot.tab_order = {}
     for _, buf in ipairs(ordered_tabs()) do
@@ -683,7 +685,7 @@ function M.save_layout()
   return ok
 end
 
-function M.load_layout()
+function M.load_layout(restore_previews)
   local file = layout_file()
   local files = require("renorm.files")
   local ok, info = pcall(function() return vim.json.decode(table.concat(vim.fn.readfile(file), "\n")) end)
@@ -693,14 +695,18 @@ function M.load_layout()
   restoring = true
   local active_window
   members = {}
-  local function resolve(data)
-    if type(data) ~= "table" then return end
-    if data.id then return terminal_buffers[data.id] end
-    if type(data.file) == "string" and data.file:sub(1, 1) == "/" then
-      local buf = vim.fn.bufadd(data.file)
+  local filetype = require("renorm.filetype")
+  local function restore_file(path)
+    if type(path) == "string" and path:sub(1, 1) == "/" and filetype.editable(filetype.classify(path)) then
+      local buf = vim.fn.bufadd(path)
       vim.bo[buf].buflisted = true
       return buf
     end
+  end
+  local function resolve(data)
+    if type(data) ~= "table" then return end
+    if data.id then return terminal_buffers[data.id] end
+    return restore_file(data.file)
   end
   local function build(node, win, vertically_split)
     api.nvim_set_current_win(win)
@@ -731,9 +737,7 @@ function M.load_layout()
   local loaded = pcall(function()
     vim.cmd.tabonly()
     vim.cmd.only()
-    for _, name in ipairs(info.files or {}) do
-      if type(name) == "string" and name:sub(1, 1) == "/" then vim.bo[vim.fn.bufadd(name)].buflisted = true end
-    end
+    for _, name in ipairs(info.files or {}) do restore_file(name) end
     for i, tab in ipairs(info.tabs or {}) do
       if i > 1 then
         vim.cmd.tabnew()
@@ -753,6 +757,7 @@ function M.load_layout()
     vim.cmd.redrawtabline()
   end)
   files.restore(info.tree)
+  if restore_previews then require("renorm.preview").restore(info.previews) end
   restoring = false
   track(editor_window())
   if not loaded then vim.notify("Could not restore the editor layout", vim.log.levels.WARN) end
@@ -1260,6 +1265,9 @@ end
 -- handler inside the span.
 function M.tabline()
   local line = _G.nvim_bufferline()
+  if vim.g.renorm_editor_focused == false then
+    line = line:gsub("%%#BufferLineIndicatorSelected#", "%%#RenormSplitInactive#")
+  end
   local press = tab_press
   if not press or not press.dragged then return line end
 

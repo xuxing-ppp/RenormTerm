@@ -15,6 +15,7 @@ struct Popup {
     project_path: Option<String>,
     tab: Option<TabInfo>,
     project_bars: BTreeMap<usize, u32>,
+    panes: PaneManifest,
     modal: Option<Modal>,
     generation: usize,
 }
@@ -44,7 +45,53 @@ fn compact_path(path: &str, width: usize) -> String {
     format!("…{}", tail.into_iter().rev().collect::<String>())
 }
 
+fn is_editor(pane: &PaneInfo) -> bool {
+    !pane.is_plugin && !pane.exited && pane.terminal_command.as_deref()
+        .is_some_and(|command| command.ends_with(" _edit"))
+}
+
+fn is_preview(pane: &PaneInfo) -> bool {
+    !pane.is_plugin && pane.terminal_command.as_deref()
+        .is_some_and(|command| command.contains(" _view "))
+        && pane.title.starts_with("Preview · ")
+}
+
 impl Popup {
+    fn toggle_editor(&self, origin: u32) {
+        let Some(panes) = self.panes.panes.values().find(|panes| {
+            panes.iter().any(|pane| !pane.is_plugin && pane.id == origin)
+        }) else { return };
+        let Some(editor) = panes.iter().find(|pane| is_editor(pane)) else { return };
+        let id = PaneId::Terminal(editor.id);
+        if editor.is_suppressed {
+            show_pane_with_id(id, false, true);
+        } else if panes.iter().any(|pane| is_preview(pane) && !pane.exited
+            && !pane.is_suppressed && pane.is_selectable && !pane.is_floating)
+        {
+            if editor.is_fullscreen || panes.iter().any(|pane| is_preview(pane) && pane.is_fullscreen) {
+                toggle_focus_fullscreen();
+            }
+            hide_pane_with_id(id);
+        }
+    }
+
+    fn settle_preview_exits(&self) {
+        for panes in self.panes.panes.values() {
+            let exited = panes.iter().filter(|pane| is_preview(pane) && pane.exited);
+            if exited.clone().next().is_none() { continue; }
+            if let Some(editor) = panes.iter().find(|pane| is_editor(pane) && pane.is_suppressed) {
+                if !panes.iter().any(|pane| is_preview(pane) && !pane.exited && !pane.is_suppressed) {
+                    // A held pane keeps the tab alive until the editor is tiled again.
+                    show_pane_with_id(PaneId::Terminal(editor.id), false, false);
+                    continue;
+                }
+            }
+            for pane in exited {
+                close_terminal_pane(pane.id);
+            }
+        }
+    }
+
     fn close_child(&mut self) {
         if let Some(pane) = self.pane.take() {
             close_pane_with_id(pane);
@@ -203,6 +250,25 @@ impl ZellijPlugin for Popup {
     }
 
     fn pipe(&mut self, message: PipeMessage) -> bool {
+        if matches!(&message.source, PipeSource::Cli(_)) && self.config.contains_key("entry")
+            && message.args.get("client") == Some(&get_plugin_ids().client_id.to_string())
+        {
+            if let Some(id) = message.payload.as_deref().and_then(|id| id.parse::<u32>().ok()) {
+                match message.name.as_str() {
+                    "renorm-toggle-editor" => self.toggle_editor(id),
+                    "renorm-focus-pane" => {
+                        let fullscreen = get_focused_pane_info().ok().is_some_and(|(_, focused)| {
+                            self.panes.panes.values().flatten().any(|pane|
+                                !pane.is_plugin && focused == PaneId::Terminal(pane.id) && pane.is_fullscreen)
+                        });
+                        focus_terminal_pane(id, false, false);
+                        if fullscreen { toggle_focus_fullscreen(); }
+                    },
+                    _ => (),
+                }
+            }
+            return false;
+        }
         if message.args.get("client") != Some(&get_plugin_ids().client_id.to_string()) {
             return false;
         }
@@ -265,10 +331,20 @@ impl ZellijPlugin for Popup {
                     }
                 }
             }
-            Event::UserAction(Action::RunInBackground { command }, client, _, None)
+            Event::UserAction(Action::RunInBackground { command }, client, origin, None)
                 if client == get_plugin_ids().client_id =>
             {
-                self.open(command);
+                if command.command.as_os_str() == "/bin/true"
+                    && command.args.as_slice() == ["renorm-toggle-editor"]
+                {
+                    if let Ok((_, PaneId::Terminal(pane))) = get_focused_pane_info() {
+                        self.toggle_editor(pane);
+                    } else if let Some(pane) = origin {
+                        self.toggle_editor(pane);
+                    }
+                } else {
+                    self.open(command);
+                }
             }
             Event::TabUpdate(tabs) => {
                 self.tab = tabs.into_iter().find(|tab| tab.active);
@@ -281,11 +357,13 @@ impl ZellijPlugin for Popup {
                 }
             }
             Event::PaneUpdate(manifest) => {
-                self.project_bars = manifest.panes.into_iter().filter_map(|(tab, panes)| {
-                    panes.into_iter().find(|pane| pane.is_plugin
+                self.project_bars = manifest.panes.iter().filter_map(|(tab, panes)| {
+                    panes.iter().find(|pane| pane.is_plugin
                         && pane.plugin_url.as_deref() == Some("renorm-project-bar"))
-                        .map(|pane| (tab, pane.id))
+                        .map(|pane| (*tab, pane.id))
                 }).collect();
+                self.panes = manifest;
+                self.settle_preview_exits();
                 self.present();
             }
             Event::PermissionRequestResult(PermissionStatus::Granted)

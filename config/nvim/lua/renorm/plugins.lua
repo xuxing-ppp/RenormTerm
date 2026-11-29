@@ -70,9 +70,8 @@ local plugins = {
     end
     return opts
   end },
-  { "MeanderingProgrammer/render-markdown.nvim", ft = "markdown", opts = {}, config = function(_, opts)
-    require("render-markdown").setup(opts)
-    require("render-markdown.api").preview = nil
+  { "MeanderingProgrammer/render-markdown.nvim", ft = "markdown", config = function()
+    require("renorm.markdown").setup(false)
   end },
   { "nvim-mini/mini.pairs", event = "InsertEnter", opts = {} },
   { "lewis6991/gitsigns.nvim", event = { "BufReadPre", "BufNewFile" }, opts = {} },

@@ -5,6 +5,7 @@ local deleted = {}
 local pending_browse = setmetatable({}, { __mode = "k" })
 local api = vim.api
 local project = require("renorm.project")
+local filetype = require("renorm.filetype")
 local creation = {
   { key = "a", action = "renorm_new_file", label = "New File" },
   { key = "A", action = "renorm_new_folder", label = "New Folder", directory = true },
@@ -518,8 +519,8 @@ local function file_path(item)
   return item and not item.dir and Snacks.picker.util.path(item) or nil
 end
 
-local function default_preview(path)
-  return path and require("renorm.preview").is_media(path)
+local function media(kind)
+  return kind == "image" or kind == "pdf"
 end
 
 local function edit_file(path, as_text)
@@ -528,10 +529,11 @@ local function edit_file(path, as_text)
   api.nvim_set_current_win(win)
   local ok, err
   if as_text then
-    ok, err = pcall(vim.cmd.view, { args = { path }, magic = { file = false } })
+    ok, err = pcall(vim.cmd.view, { args = { path }, mods = { noautocmd = true }, magic = { file = false } })
     if ok then
       vim.bo.readonly = true
       vim.bo.modifiable = false
+      api.nvim_exec_autocmds("BufEnter", { buffer = api.nvim_get_current_buf() })
     end
   else
     ok, err = pcall(vim.cmd.edit, { args = { path }, magic = { file = false } })
@@ -539,10 +541,13 @@ local function edit_file(path, as_text)
   if not ok then vim.notify(err, vim.log.levels.ERROR) end
 end
 
-local function open_file(path, edit, before_preview)
-  if default_preview(path) then
+function M.open_file(path, edit, before_preview)
+  local kind = path and filetype.classify(path)
+  if media(kind) and not vim.env.RENORM_BROWSE_RESULT then
     if before_preview then before_preview() end
     require("renorm.preview").open(path)
+  elseif path and not filetype.editable(kind) then
+    vim.notify("This file cannot be opened as text.", vim.log.levels.INFO)
   else
     edit()
   end
@@ -562,7 +567,15 @@ end
 function M.search_confirm(picker, item, action)
   local selected = picker:selected({ fallback = true })
   local path = file_path(selected[1])
-  open_file(path, function()
+  if #selected > 1 then
+    for _, entry in ipairs(selected) do
+      local selected_path = file_path(entry)
+      if selected_path and not filetype.editable(filetype.classify(selected_path)) then
+        return vim.notify("Select preview and binary files individually.", vim.log.levels.INFO)
+      end
+    end
+  end
+  M.open_file(path, function()
     Snacks.picker.actions.jump(picker, item, action)
   end, function()
     protect_finder_close(picker)
@@ -580,9 +593,10 @@ local function context_actions(picker, item, mouse)
   end
   add("<CR>", item.dir and "Expand / Collapse" or "Open", function() picker.opts.actions.renorm_open(picker, item) end)
   local path = file_path(item)
-  if path then
+  if path and not vim.env.RENORM_BROWSE_RESULT then
     add("P", "Preview", function() picker.opts.actions.renorm_preview(picker, item) end)
-    if default_preview(path) and not vim.env.RENORM_BROWSE_RESULT then
+    local kind = filetype.classify(path)
+    if media(kind) or kind == "binary" or kind == "document" then
       add("t", "Open as Text", function() edit_file(path, true) end)
     end
   end
@@ -612,7 +626,7 @@ end
 
 function M.shortcut_lines()
   if not vim.env.RENORM_WORKSPACE then return {} end
-  local lines = { "Enter / l    Open or expand", "P    Preview",
+  local lines = { "Enter / l    Open or expand", "P    Preview", "Tab / Shift-Tab / Ctrl-a    Select items",
     "Ctrl-y / c / p    Collect paths / Copy files / Paste files" }
   for _, entries in ipairs({ creation, node_actions, navigation }) do
     for _, entry in ipairs(entries) do lines[#lines + 1] = entry.key .. " in tree    " .. entry.label end
@@ -642,8 +656,17 @@ function M.setup(directory)
       return "<Ignore>"
     end, { expr = true, desc = "File tree context menu" })
   end
-  if not vim.env.RENORM_WORKSPACE then return end
   local group = api.nvim_create_augroup("RenormSidebar", { clear = true })
+  api.nvim_create_autocmd({ "ModeChanged", "WinEnter" }, { group = group, callback = function()
+    if not tree or tree.closed or api.nvim_get_current_win() ~= tree.list.win.win then return end
+    local mode = api.nvim_get_mode().mode:sub(1, 1)
+    if mode == "i" or mode == "R" then
+      vim.cmd.stopinsert()
+    elseif mode == "v" or mode == "V" or mode == "\22" or mode == "s" or mode == "S" or mode == "\19" then
+      vim.cmd.normal({ args = { "\27" }, bang = true })
+    end
+  end })
+  if not vim.env.RENORM_WORKSPACE then return end
   api.nvim_create_autocmd("TabLeave", { group = group, callback = M.suspend })
   api.nvim_create_autocmd("TabEnter", { group = group, callback = function()
     vim.schedule(function() if state.visible and open_sidebar then open_sidebar(false) end end)
@@ -667,14 +690,23 @@ local function options(cwd, shell)
     ["<CR>"] = "renorm_open",
     ["<2-LeftMouse>"] = "renorm_open",
     l = "renorm_open",
-    P = "renorm_preview",
+    P = not shell and "renorm_preview" or false,
+    ["<a-p>"] = false,
+    ["<S-CR>"] = "renorm_pick_window",
+    ["<c-s>"] = "renorm_open_split",
+    ["<c-v>"] = "renorm_normal",
     F = not shell and "renorm_fullscreen" or false,
     q = "renorm_close",
     ["<Esc>"] = "renorm_cancel",
     D = false,
-    o = false,
+    o = "renorm_normal",
     ["<c-t>"] = false,
   }
+  for _, key in ipairs({ "i", "I", "a", "A", "o", "O", "s", "S", "c", "C", "R", "gR", "gi",
+    "gI", "gv", "v", "V", "<C-v>", "<Insert>", "<LeftDrag>", "<MiddleMouse>", "P" }) do
+    if keys[key] == nil then keys[key] = "renorm_normal" end
+  end
+  if shell then keys.P = "renorm_normal" end
   local folder = shell and vim.env.RENORM_BROWSE_MODE == "folder"
   local function focus_main()
     local win = require("renorm.terminals").editor_window()
@@ -706,6 +738,7 @@ local function options(cwd, shell)
   end
   if folder then
     for _, key in ipairs({ "a", "A", "P", "d", "u", "r", "m", "c", "p", "y", "Y", "<C-y>", "X", "<leader>/" }) do keys[key] = false end
+    for _, key in ipairs({ "a", "A", "P", "c" }) do keys[key] = "renorm_normal" end
     toolbar = {}
   end
   local header = table.concat(toolbar, "   ")
@@ -742,15 +775,29 @@ local function options(cwd, shell)
       renorm_open = function(picker, item)
         if folder and (not item or not item.dir) then return end
         local path = file_path(item)
-        open_file(path, function()
+        M.open_file(path, function()
           if path and not shell and not picker.input.filter.meta.searching then
             edit_file(path)
           else
-            picker:action("confirm")
+            require("snacks.explorer.actions").actions.confirm(picker, item)
           end
         end)
       end,
+      renorm_open_split = function(picker, item)
+        if not folder and file_path(item) then M.search_confirm(picker, item, { cmd = "split" }) end
+      end,
+      renorm_pick_window = function(picker, item, action)
+        local path = file_path(item)
+        if folder or not path then return end
+        M.open_file(path, function()
+          if not Snacks.picker.actions.pick_win(picker, item, action) then
+            M.search_confirm(picker, item, action)
+          end
+        end)
+      end,
+      renorm_normal = function() end,
       renorm_preview = function(_, item)
+        if shell then return end
         local path = file_path(item)
         if path then require("renorm.preview").open(path) end
       end,

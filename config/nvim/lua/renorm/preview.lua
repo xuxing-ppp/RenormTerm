@@ -1,26 +1,42 @@
 local M = {}
 local workspace = require("renorm.workspace")
-local active, shown, watch
+local filetype = require("renorm.filetype")
+local instances = {}
+local exports = {}
 local sequence = 0
-local group = vim.api.nvim_create_augroup("RenormPreview", { clear = true })
+local sweep
+local queued = {}
+local finalized
+local checkpointed
+local mark_command = "renorm-session"
 local lifecycle = vim.api.nvim_create_augroup("RenormPreviewLifecycle", { clear = true })
-local images = { png = true, jpg = true, jpeg = true, gif = true, svg = true, webp = true, bmp = true, tiff = true }
 
-local function extension(path)
-  return vim.fn.fnamemodify(path, ":e"):lower()
+local function request_save()
+  local terminals = package.loaded["renorm.terminals"]
+  if terminals then terminals.schedule_save() end
 end
 
-local function kind(path)
-  local ext = extension(path)
-  if images[ext] then return "image" end
-  if ext == "pdf" then return "pdf" end
-  if ext == "typ" then return "watch" end
-  if ext == "md" or ext == "markdown" then return "markdown" end
+local function read_state(path)
+  if vim.fn.filereadable(path) ~= 1 then return end
+  local ok, state = pcall(function() return vim.json.decode(table.concat(vim.fn.readfile(path), "\n")) end)
+  if ok and type(state) == "table" then return state end
 end
 
-function M.is_media(path)
-  local backend = kind(path)
-  return backend == "image" or backend == "pdf"
+local function pdf_command(pane, command)
+  local args = { "write", "--pane-id", pane }
+  for byte = 1, #command do args[#args + 1] = tostring(command:byte(byte)) end
+  args[#args + 1] = "13"
+  return workspace.action(args)
+end
+
+local function resume_pdf(current, attempts)
+  if current.closed or attempts == 0 then return end
+  local result = workspace.action({ "dump-screen", "--pane-id", current.pane })
+  if result and result.code == 0 and result.stdout:find("NORMAL", 1, true) then
+    pdf_command(current.pane, ":jump " .. mark_command)
+  else
+    vim.defer_fn(function() resume_pdf(current, attempts - 1) end, 150)
+  end
 end
 
 local function preview_dir()
@@ -35,184 +51,293 @@ function M.export_dir()
   return preview_dir() .. "/exports"
 end
 
-local function stop_source()
-  local current = active
-  active = nil
-  vim.api.nvim_clear_autocmds({ group = group })
-  if current then
-    if current.timer then current.timer:stop(); current.timer:close() end
-    if current.request then current.request[1]:cancel_request(current.request[2]) end
-    if current.pdf and (not shown or shown.pdf ~= current.pdf) then vim.fn.delete(current.pdf) end
-  end
+local function dispose(current)
+  instances[current.key] = nil
+  current.closed = true
+  if current.timer then current.timer:stop(); current.timer:close() end
+  if current.group then vim.api.nvim_del_augroup_by_id(current.group) end
+  vim.fn.delete(current.dir, "rf")
+  if not next(instances) and sweep then sweep:stop(); sweep:close(); sweep = nil end
+  request_save()
 end
 
-local function close()
-  stop_source()
-  if watch then watch:stop(); watch:close(); watch = nil end
-  local previous = shown
-  shown = nil
-  if previous then workspace.action({ "close-pane", "--pane-id", previous.pane }) end
-  vim.fn.delete(preview_dir(), "rf")
+local function live_panes()
+  local list = workspace.panes()
+  if not list then return end
+  local live = {}
+  for _, entry in ipairs(list) do
+    if not entry.is_plugin and not entry.exited then
+      live[entry.pane_id or ("terminal_" .. tostring(entry.id))] = true
+    end
+  end
+  return live
+end
+
+function M.snapshot()
+  if finalized then return finalized end
+  local result, ordered = {}, {}
+  local live = next(instances) and live_panes()
+  for _, current in pairs(instances) do
+    if not live or not current.pane or live[current.pane] then
+      ordered[#ordered + 1] = current
+    end
+  end
+  table.sort(ordered, function(a, b) return a.order < b.order end)
+  for _, current in ipairs(ordered) do
+    result[#result + 1] = { path = current.path, kind = current.backend, direction = current.direction,
+      state = read_state(current.dir .. "/state.json") or current.state }
+  end
+  vim.list_extend(result, queued)
+  return result
+end
+
+function M.checkpoint(force)
+  if checkpointed and not force then return end
+  checkpointed = true
+  local live = next(instances) and live_panes()
+  if not live then return end
+  local bookmarks = {}
+  for _, current in pairs(instances) do
+    if live[current.pane] and (current.backend == "pdf" or current.backend == "watch") then
+      local reader = current.dir .. "/reader"
+      if vim.uv.os_uname().sysname == "Darwin" then reader = reader .. "/Library/Application Support" end
+      local path = reader .. "/termpdf/marks.json"
+      local old = vim.uv.fs_stat(path)
+      local before = read_state(path)
+      workspace.action({ "write", "--pane-id", current.pane, "27" })
+      local rc = pdf_command(current.pane, ":mark " .. mark_command)
+      if rc and rc.code == 0 then bookmarks[#bookmarks + 1] = { current, path, old, before } end
+    end
+  end
+  if #bookmarks > 0 then
+    vim.wait(450, function()
+      return vim.iter(bookmarks):all(function(item)
+        local stat = vim.uv.fs_stat(item[2])
+        return stat and (not item[3] or not vim.deep_equal(stat.mtime, item[3].mtime))
+      end)
+    end, 30)
+    for _, item in ipairs(bookmarks) do
+      local current, path = item[1], item[2]
+      local data = read_state(path)
+      local mark
+      local previous = item[4] and item[4].documents or {}
+      for key, doc in pairs(data and data.documents or {}) do
+        local value = doc.marks and doc.marks[mark_command]
+        if value and not vim.deep_equal(doc, previous[key]) then
+          mark = value
+          break
+        end
+      end
+      if mark then
+        current.state = { mark = mark }
+        vim.fn.writefile({ vim.json.encode(current.state) }, current.dir .. "/state.json")
+      end
+    end
+  end
 end
 
 vim.api.nvim_create_autocmd("VimLeavePre", { group = lifecycle, callback = function()
-  if active or shown then close() end
+  M.checkpoint()
+  finalized = M.snapshot()
+  for _, current in pairs(instances) do
+    if current.pane then workspace.action({ "close-pane", "--pane-id", current.pane }) end
+    dispose(current)
+  end
+  vim.fn.delete(preview_dir(), "rf")
 end })
 
-local function display(current, backend, path)
-  if not workspace.available() then
-    local command = vim.iter({ vim.env.RENORM_ENTRY, "_view", backend, path })
-      :map(function(arg) return vim.fn.shellescape(arg, true) end):join(" ")
-    vim.cmd("!" .. command)
-    close()
-    return
-  end
-  local previous = shown
-  local replace = previous and workspace.pane(previous.pane) ~= false and previous.pane or nil
-  local opts = { cwd = current.root, direction = vim.o.columns < 105 and "down" or "right", replace = replace }
-  local args = { "_view", backend, path }
+local function display(current, path)
   local title = "Preview · " .. vim.fn.fnamemodify(current.path, ":t")
-  local pane, error_message = workspace.open(title, args, opts)
-  if not pane and replace and workspace.pane(replace) == false then
-    opts.replace = nil
-    pane, error_message = workspace.open(title, args, opts)
+  local width = vim.o.columns
+  local editor = workspace.pane("terminal_" .. (vim.env.ZELLIJ_PANE_ID or ""))
+  if editor then
+    for _, pane in ipairs(workspace.panes() or {}) do
+      if pane.tab_id == editor.tab_id and not pane.is_suppressed and not pane.is_floating then
+        width = math.max(width, pane.pane_x + pane.pane_columns)
+      end
+    end
   end
+  local direction = current.direction or ((width < 105 or vim.o.columns < 40) and "down" or "right")
+  local pane, err, placed = workspace.open(title, { "_view", current.backend, path, current.dir }, {
+    cwd = current.root, direction = direction, background = current.restored,
+  })
   if not pane then
-    vim.notify(error_message, vim.log.levels.ERROR)
+    dispose(current)
+    vim.notify(err, vim.log.levels.WARN)
     return
   end
-  shown = { pane = pane, key = current.key, path = current.path, pdf = backend == "watch" and path or nil }
-  if previous and previous.pdf then vim.fn.delete(previous.pdf) end
-  workspace.focus(pane)
-  if watch then return end
-  watch = vim.uv.new_timer()
-  watch:start(1000, 1000, vim.schedule_wrap(function()
-    if shown and workspace.pane(shown.pane) == false then
-      shown = nil
-      close()
+  current.pane, current.direction = pane, placed or direction
+  request_save()
+  if not current.restored then
+    local _, focus_error = workspace.focus(pane)
+    if focus_error then vim.notify(focus_error, vim.log.levels.WARN) end
+  elseif current.state and current.state.mark then
+    vim.defer_fn(function() resume_pdf(current, 30) end, 150)
+  end
+  if sweep then return end
+  sweep = vim.uv.new_timer()
+  local tick
+  tick = vim.schedule_wrap(function()
+    if not sweep then return end
+    local live = live_panes()
+    if live then
+      for _, instance in pairs(instances) do
+        if instance.pane and not live[instance.pane] then dispose(instance) end
+      end
     end
-  end))
+    if sweep then sweep:start(750, 0, tick) end
+  end)
+  sweep:start(750, 0, tick)
 end
 
-local function refresh(current)
-  if active ~= current then return end
-  if current.busy then
+local refresh
+local function schedule(current, delay)
+  if current.closed then return end
+  current.timer:start(delay or 300, 0, vim.schedule_wrap(function() refresh(current) end))
+end
+
+refresh = function(current)
+  if current.closed then return end
+  local source = current.source
+  local client = vim.lsp.get_clients({ bufnr = source, name = "tinymist" })[1]
+  if not client then return end
+  local output = current.output
+  if exports[output] then
     current.pending = true
     return
   end
-  current.busy, current.pending = true, false
-  local target = current.pdf
-  local function ready(path)
-    if active ~= current then return end
-    current.busy = false
-    local visible = shown and shown.key == current.key
-    if path and vim.fn.filereadable(path) == 1 and vim.uv.fs_rename(path, target) then
-      vim.b.renorm_preview_status = ""
-      if not visible then display(current, "watch", target) end
-    else
-      local first_failure = not visible and vim.b.renorm_preview_status ~= "Waiting for valid document"
-      vim.b.renorm_preview_status = "Waiting for valid document"
-      if first_failure then vim.notify("Preview waiting for a valid document", vim.log.levels.INFO) end
-    end
-    if current.pending then vim.schedule(function() refresh(current) end) end
-  end
-  local source_buf = vim.fn.bufadd(current.path)
-  vim.fn.bufload(source_buf)
-  local client = vim.lsp.get_clients({ bufnr = source_buf, name = "tinymist" })[1]
-  if not client then
-    current.busy = false
-    if not current.waiting then
-      current.waiting = true
-      vim.api.nvim_create_autocmd("LspAttach", {
-        buffer = source_buf, once = true, group = group,
-        callback = function() vim.schedule(function() refresh(current) end) end,
-      })
-    end
-    return
-  end
-  local output = M.export_dir() .. "/" .. vim.fn.fnamemodify(current.path, ":t:r") .. ".pdf"
+  exports[output] = current
+  current.pending = false
   vim.fn.delete(output)
-  local requested, request_id = client:request("workspace/executeCommand", {
+  local function ready(error_message)
+    exports[output] = nil
+    if not current.closed then
+      if not error_message and vim.fn.filereadable(output) == 1 and vim.uv.fs_rename(output, current.pdf) then
+        current.failed = false
+        if not current.pane then display(current, current.pdf) end
+      elseif not current.pane and not current.failed then
+        current.failed = true
+        vim.notify("Preview waiting for a valid document", vim.log.levels.INFO)
+      end
+    end
+    vim.fn.delete(output)
+    for _, instance in pairs(instances) do
+      if instance.output == output and instance.pending then schedule(instance, 0) end
+    end
+  end
+  -- Keep the shared output locked until Tinymist replies, even if its pane closes.
+  local requested = client:request("workspace/executeCommand", {
     command = "tinymist.exportPdf", arguments = { current.path },
-  }, function(error_message)
-    current.request = nil
-    if active ~= current then return end
-    ready(not error_message and output or nil)
-  end, source_buf)
-  if requested then current.request = { client, request_id } else ready(nil) end
+  }, ready, source)
+  if not requested then ready(true) end
 end
 
-function M.open(path)
+function M.open(path, mode, record)
+  if finalized then return end
+  if not path or path == "" or vim.fn.filereadable(path) ~= 1 then
+    if record then return end
+    return vim.notify("Select a saved file to preview", vim.log.levels.WARN)
+  end
   path = vim.fn.fnamemodify(path, ":p")
-  local key = vim.uv.fs_realpath(path) or path
-  if shown and shown.key == key then
-    local focused, err = workspace.focus(shown.pane)
+  local backend, message = filetype.preview(path, mode or "auto")
+  if record and backend ~= record.kind then return end
+  if not backend then
+    return vim.notify(message or "Preview unavailable for this file type.", vim.log.levels.INFO)
+  end
+  if vim.env.RENORM_BROWSE_RESULT or not workspace.available() then
+    return vim.notify("Preview requires the RenormTerm workspace.", vim.log.levels.INFO)
+  end
+  if backend == "markdown" then
+    if vim.fn.isdirectory(vim.env.RENORM_DATA .. "/lazy/render-markdown.nvim") == 0 then
+      return vim.notify("Preview unavailable: Markdown renderer is missing.", vim.log.levels.WARN)
+    end
+    for _, lang in ipairs({ "markdown", "markdown_inline" }) do
+      local ok, loaded = pcall(vim.treesitter.language.add, lang)
+      if not ok or not loaded then
+        return vim.notify("Preview unavailable: Markdown parser is missing.", vim.log.levels.WARN)
+      end
+    end
+  end
+  local key = backend .. "\0" .. (vim.uv.fs_realpath(path) or path)
+  local current = instances[key]
+  if current then
+    if record or not current.pane then return end
+    local focused, err = workspace.focus(current.pane)
     if focused ~= false then
       if err then vim.notify(err, vim.log.levels.WARN) end
       return
     end
-    shown = nil
-    close()
+    dispose(current)
   end
-  if active and active.key == key then return end
-  if vim.fn.filereadable(path) ~= 1 then
-    vim.notify("Select a saved file to preview", vim.log.levels.WARN)
-    return
-  end
-  local backend = kind(path)
-  if backend == "markdown" then
-    local buf = vim.fn.bufadd(key)
-    local terminals = require("renorm.terminals")
-    for _, win in ipairs(vim.fn.win_findbuf(buf)) do
-      if terminals.is_main(win) and not vim.api.nvim_win_get_config(win).hide then
-        vim.api.nvim_set_current_win(win)
-        return
-      end
-    end
-    vim.bo[buf].buflisted = true
-    terminals.click(buf)
-    return
-  end
-  if not backend then
-    vim.notify("Preview is available for PDF, images, Typst and Markdown", vim.log.levels.INFO)
-    return
-  end
-  stop_source()
+
   sequence = sequence + 1
-  local current = { key = key, path = path, root = vim.fs.root(path, ".git") or vim.fs.dirname(path) }
-  active = current
+  current = { key = key, path = path, backend = backend, dir = preview_dir() .. "/" .. sequence,
+    root = vim.fs.root(path, ".git") or vim.fs.dirname(path), order = sequence,
+    restored = record ~= nil, direction = record and record.direction, state = record and record.state }
+  instances[key] = current
+  vim.fn.mkdir(current.dir, "p", 448)
+  if current.state then
+    vim.fn.writefile({ vim.json.encode(current.state) }, current.dir .. "/state.json")
+  end
   if backend ~= "watch" then
-    display(current, backend, path)
-    if not shown or shown.key ~= key then stop_source() end
-    return
+    display(current, path)
+    return current
   end
-  current.pdf = preview_dir() .. "/view-" .. sequence .. ".pdf"
-  if vim.env.RENORM_BROWSE_RESULT then
-    vim.fn.mkdir(preview_dir(), "p", 448)
-    local status = vim.system({ "typst", "compile", "--root", current.root, path, current.pdf },
-      { cwd = current.root }):wait()
-    if status.code == 0 then display(current, "watch", current.pdf) end
-    if not shown then close() elseif shown.key ~= key then stop_source() end
-    return
-  end
+
   vim.fn.mkdir(M.export_dir(), "p", 448)
+  current.pdf = current.dir .. "/preview.pdf"
+  current.output = M.export_dir() .. "/" .. vim.fn.fnamemodify(path, ":t:r") .. ".pdf"
   current.timer = vim.uv.new_timer()
-  local function schedule()
-    current.timer:start(300, 0, vim.schedule_wrap(function() refresh(current) end))
-  end
-  vim.api.nvim_create_autocmd("BufWritePost", { group = group, pattern = "*.typ", callback = schedule })
-  if not vim.g.renorm_typst_save_only then
-    vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, { group = group, pattern = "*.typ", callback = schedule })
-  end
-  schedule()
+  current.group = vim.api.nvim_create_augroup("RenormPreview" .. sequence, { clear = true })
+  current.source = vim.fn.bufadd(path)
+  vim.api.nvim_create_autocmd("LspAttach", { group = current.group, buffer = current.source,
+    callback = function() schedule(current) end })
+  vim.fn.bufload(current.source)
+  local events = { "BufWritePost" }
+  if not vim.g.renorm_typst_save_only then vim.list_extend(events, { "TextChanged", "TextChangedI" }) end
+  -- A document can import another Typst file.
+  vim.api.nvim_create_autocmd(events, { group = current.group, pattern = "*.typ",
+    callback = function(event)
+      if event.buf == current.source or vim.fs.relpath(current.root, vim.api.nvim_buf_get_name(event.buf)) then
+        schedule(current)
+      end
+    end })
+  schedule(current)
+  return current
 end
 
-function M.command(path)
-  if path == "" then
-    path = vim.api.nvim_buf_get_name(0)
-    if not kind(path) and (shown or active) then path = (shown or active).path end
+function M.restore(records)
+  if not vim.islist(records) or not vim.env.ZELLIJ_PANE_ID then return end
+  for _, record in ipairs(records) do
+    if type(record) == "table" and type(record.path) == "string" and record.path:sub(1, 1) == "/"
+      and type(record.kind) == "string" then
+      queued[#queued + 1] = {
+        path = record.path, kind = record.kind, state = type(record.state) == "table" and record.state or nil,
+        direction = (record.direction == "right" or record.direction == "down") and record.direction or nil,
+      }
+    end
   end
-  M.open(path)
+  local function next_preview()
+    if finalized or #queued == 0 then return end
+    local record = table.remove(queued, 1)
+    local ok, current = pcall(M.open, record.path, "auto", record)
+    if not ok or type(current) ~= "table" then current = nil end
+    local started = vim.uv.now()
+    local function advance()
+      if not current or current.pane or current.closed or current.failed or vim.uv.now() - started >= 2500 then
+        request_save()
+        vim.schedule(next_preview)
+      else
+        vim.defer_fn(advance, 100)
+      end
+    end
+    advance()
+  end
+  vim.schedule(next_preview)
+end
+
+function M.command(path, mode)
+  M.open(path == "" and vim.api.nvim_buf_get_name(0) or path, mode)
 end
 
 return M

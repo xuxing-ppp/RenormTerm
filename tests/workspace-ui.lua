@@ -122,6 +122,9 @@ local function tab_drag_feedback(terminals)
   assert(highlight(middle, starts[1]) == "RenormTabDragIndicator")
   feedback(1, column(baseline, labels[3]), start - 1)
   api.nvim_exec_autocmds("FocusLost", {})
+  assert(vim.g.renorm_editor_focused == false)
+  assert(vim.wo.winhighlight:find("WinSeparator:RenormSplitInactive", 1, true))
+  api.nvim_exec_autocmds("FocusGained", {})
   assert(vim.deep_equal(snapshot(), baseline))
 
   local columns = vim.o.columns
@@ -140,6 +143,7 @@ local function tab_drag_feedback(terminals)
         == narrow.str:gsub(require("bufferline.config").options.indicator.icon, " ", 1)
   end)
   api.nvim_exec_autocmds("FocusLost", {})
+  api.nvim_exec_autocmds("FocusGained", {})
   assert(vim.deep_equal(snapshot(), narrow))
   vim.o.columns = columns
   snapshot()
@@ -175,7 +179,7 @@ local function test()
     wait("shell browser", function() return explorer() and explorer().list.win:valid() end)
     local picker = explorer()
     if vim.env.RENORM_BROWSE_MODE == "folder" then
-      for _, key in ipairs({ "a", "A", "r", "m", "d", "u", "y", "Y", "p", "q" }) do
+      for _, key in ipairs({ "r", "m", "d", "u", "y", "Y", "p", "q" }) do
         assert(picker.opts.win.list.keys[key] == false, key)
       end
       local dir = picker:cwd() .. "/browser folder"
@@ -195,6 +199,14 @@ local function test()
       return
     end
     assert(vim.wo[picker.list.win.win].winbar:find("New File%%T   %%2@"))
+    local office = picker:cwd() .. "/rb fixture.docx"
+    vim.fn.writefile({ "office fixture" }, office)
+    picker:action("explorer_update")
+    select_path(picker, office)
+    assert(picker.opts.win.list.keys.P == "renorm_normal")
+    picker:action("renorm_open")
+    assert(vim.fn.bufnr(office) == -1 and not picker.closed)
+    vim.fn.delete(office)
     local function create_with(key, name)
       picker:action(picker.opts.win.list.keys[key][1])
       answer_input(name)
@@ -484,21 +496,16 @@ local function test()
     elseif args[1] == "new-pane" then
       created = created + 1
       local id = "terminal_" .. created
-      if vim.tbl_contains(args, "--in-place") then
-        assert(vim.tbl_contains(args, "--close-replaced-pane"))
-        local replace = args[vim.fn.index(args, "--pane-id") + 2]
-        assert(panes[replace])
-        panes[replace] = nil
-      else
-        assert(created == 1 or created == 3)
-        result.stdout = id
-      end
+      assert(not vim.tbl_contains(args, "--in-place"))
+      result.stdout = id
       panes[id] = { pane_id = id, title = args[3], is_plugin = false }
     elseif args[1] == "focus-pane-id" then
       focused = args[2]
       assert(panes[focused])
     elseif args[1] == "close-pane" then
       panes[args[3]] = nil
+    elseif args[1] == "write" or args[1] == "write-chars" then
+      assert(panes[args[3]])
     else
       error("Unexpected workspace action: " .. vim.inspect(args))
     end
@@ -509,8 +516,10 @@ local function test()
   assert(created == 1 and focused == "terminal_1")
   local image = root .. "/preview.png"
   vim.fn.writefile({ "fixture" }, image)
+  preview.open(image, "pdf")
+  assert(created == 1)
   preview.open(image)
-  assert(created == 2 and panes.terminal_2 and not panes.terminal_1)
+  assert(created == 2 and panes.terminal_2 and panes.terminal_1)
   preview.open(image)
   assert(created == 2 and focused == "terminal_2")
   -- A viewer's q/Esc exits its pane. Reopening must recreate it even
@@ -519,34 +528,51 @@ local function test()
   preview.open(image)
   assert(created == 3 and panes.terminal_3)
 
-  local typst = root .. "/preview.typ"
-  local system, browse_result = vim.system, vim.env.RENORM_BROWSE_RESULT
-  local render_count = 0
-  vim.fn.writefile({ "= Fixture" }, typst)
-  vim.env.RENORM_BROWSE_RESULT = "test"
-  vim.system = function(args, ...)
-    if args[1] ~= "typst" then return system(args, ...) end
-    render_count = render_count + 1
-    vim.fn.writefile({ "%PDF-1.7" }, args[#args])
-    return { wait = function() return { code = 0 } end }
-  end
-  preview.open(typst)
-  preview.open(typst)
-  vim.system, vim.env.RENORM_BROWSE_RESULT = system, browse_result
-  assert(render_count == 1 and created == 4 and focused == "terminal_4")
-  vim.fn.delete(typst)
-
   local markdown = root .. "/inline.md"
   vim.fn.writefile({ "# Preview", "", "Text" }, markdown)
+  local active_buffer = api.nvim_get_current_buf()
+  preview.open(markdown, "pdf")
+  assert(created == 3)
+  preview.open(markdown, "markdown")
+  assert(created == 4 and api.nvim_get_current_buf() == active_buffer and focused == "terminal_4")
   preview.open(markdown)
-  assert(api.nvim_buf_get_name(0) == uv.fs_realpath(markdown))
-  api.nvim_win_set_cursor(0, { 3, 0 })
-  preview.open(markdown)
-  assert(created == 4 and api.nvim_win_get_cursor(0)[1] == 3)
-  local markdown_buf = api.nvim_get_current_buf()
-  api.nvim_win_set_buf(editor, previous)
-  api.nvim_buf_delete(markdown_buf, {})
+  assert(created == 4 and api.nvim_get_current_buf() == active_buffer)
   vim.fn.delete(markdown)
+
+  local files = require("renorm.files")
+  local classify = require("renorm.filetype")
+  local office, binary, plain = root .. "/report.docx", root .. "/data.unknown", root .. "/text.unknown"
+  vim.fn.writefile({ "placeholder" }, office)
+  local fd = assert(uv.fs_open(binary, "w", 384))
+  assert(uv.fs_write(fd, "sample\0bytes", 0))
+  uv.fs_close(fd)
+  vim.fn.writefile({ "ordinary text" }, plain)
+  assert(classify.classify(office) == "document" and classify.classify(binary) == "binary")
+  assert(classify.classify(plain) == "text")
+  local _, message = classify.preview(office, "auto")
+  assert(message == "Preview unavailable: Pandoc is not installed.")
+  local edits = 0
+  local function edit() edits = edits + 1 end
+  files.open_file(office, edit)
+  files.open_file(binary, edit)
+  local browse = vim.env.RENORM_BROWSE_RESULT
+  vim.env.RENORM_BROWSE_RESULT = "fixture"
+  files.open_file(pdf, edit)
+  assert(edits == 0 and created == 4)
+  files.open_file(plain, edit)
+  vim.env.RENORM_BROWSE_RESULT = browse
+  assert(edits == 1)
+  for _, path in ipairs({ office, binary, plain }) do vim.fn.delete(path) end
+
+  picker:focus("list")
+  for _, key in ipairs({ "i", "R", "v", "V", "<C-v>" }) do
+    api.nvim_feedkeys(api.nvim_replace_termcodes(key, true, false, true), "mx", false)
+    assert(api.nvim_get_mode().mode == "n", key)
+  end
+  api.nvim_feedkeys(api.nvim_replace_termcodes("<Tab>", true, false, true), "mx", false)
+  assert(#picker:selected() == 1)
+  picker.list:set_selected()
+  api.nvim_set_current_win(editor)
 
   api.nvim_exec_autocmds("VimLeavePre", { group = "RenormPreviewLifecycle" })
   assert(vim.tbl_isempty(panes))
@@ -605,8 +631,11 @@ local function test()
   local files = require("renorm.files")
   terminals.merge(true)
   local main = api.nvim_get_current_win()
+  if explorer() then files.close_sidebar() end
   files.toggle("")
-  wait("sidebar opened", function() return explorer() and explorer().layout:valid() end)
+  wait("sidebar opened and focused", function()
+    return explorer() and explorer().layout:valid() and files.focused()
+  end)
   local sidebar = explorer().layout.root.win
   local normal_width = api.nvim_win_get_width(sidebar)
   explorer():action("renorm_fullscreen")
@@ -615,6 +644,13 @@ local function test()
   explorer():action("renorm_fullscreen")
   assert(api.nvim_win_get_width(sidebar) == normal_width)
   assert(files.focused())
+  wait("the focused tree uses an accent background", function()
+    local list = explorer().list.win.win
+    return vim.wo[list].winhighlight:find("WinBar:RenormStatusActive", 1, true)
+  end)
+  local active = api.nvim_get_hl(0, { name = "RenormStatusActive" })
+  local inactive = api.nvim_get_hl(0, { name = "RenormStatusInactive" })
+  assert(active.bg and inactive.bg and active.bg ~= inactive.bg)
   terminals.action("close_object")
   terminals.merge(true)
   assert(files.focused() and api.nvim_win_is_valid(sidebar))
@@ -705,7 +741,7 @@ local function test()
     return namespace and #api.nvim_buf_get_extmarks(0, namespace, 0, -1, {}) > 0
   end)
   assert(require("render-markdown.api").preview == nil)
-  assert(vim.fn.maparg("<Space>pm", "n") == "")
+  assert(vim.fn.maparg("<Space>pm", "n") ~= "")
 
   local function input(keys)
     api.nvim_feedkeys(api.nvim_replace_termcodes(keys, true, false, true), "mxt", false)

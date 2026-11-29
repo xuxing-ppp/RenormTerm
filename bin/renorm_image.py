@@ -2,7 +2,8 @@
 
 import base64
 import fcntl
-from math import ceil
+import json
+from math import ceil, isfinite
 import os
 import re
 import select
@@ -163,7 +164,7 @@ class Viewport:
         return f"\x1b[{row};{col}H", f"x={x},y={y},w={width},h={height}{sizing}"
 
 
-def view(path, helper):
+def view(path, helper, state_path=None):
     fd = sys.stdin.fileno()
     if not os.isatty(fd):
         raise RuntimeError("Image preview requires a terminal")
@@ -173,6 +174,27 @@ def view(path, helper):
     delete_image = f"\x1b_Ga=d,d=I,i={image_id},q=2;\x1b\\".encode()
     delete_placement = f"\x1b_Ga=d,d=i,i={image_id},q=2;\x1b\\".encode()
     viewport = Viewport()
+    if state_path and state_path.is_file():
+        try:
+            state = json.loads(state_path.read_text())
+            scale, center = state.get("scale"), state.get("center")
+            if isinstance(scale, (float, int)) and isfinite(scale) and scale > 0:
+                viewport.scale = scale
+            if isinstance(center, list) and len(center) == 2 and all(
+                    isinstance(value, (float, int)) and 0 <= value <= 1 for value in center):
+                viewport.center = tuple(center)
+        except (ValueError, OSError, AttributeError):
+            pass
+
+    def save_viewport():
+        if state_path:
+            temporary = state_path.with_suffix(".tmp")
+            try:
+                temporary.write_text(json.dumps({"scale": viewport.scale, "center": viewport.center}))
+                temporary.replace(state_path)
+            except OSError:
+                pass
+
     data = bytearray()
     redraw = reload = True
     window = None
@@ -215,6 +237,7 @@ def view(path, helper):
                 output.write(delete_placement)
                 output.write(f"\x1b[2J{cursor}\x1b_Ga=p,i={image_id},q=2,C=1,{placement};\x1b\\".encode())
                 output.flush()
+                save_viewport()
                 redraw = False
 
             escape = data == b"\x1b"

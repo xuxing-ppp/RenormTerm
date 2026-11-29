@@ -1,116 +1,145 @@
 local M = {}
 
 function M.available()
-  return vim.env.RENORM_ENTRY and (vim.env.ZELLIJ or vim.env.RENORM_WORKSPACE)
+  return vim.env.RENORM_ENTRY and vim.env.RENORM_WORKSPACE
 end
 
-function M.action(args)
+local function command(args)
   if not M.available() then return nil end
   local command = { vim.env.RENORM_ENTRY, "_zellij" }
   if not vim.env.ZELLIJ then vim.list_extend(command, { "--session", vim.env.RENORM_WORKSPACE }) end
-  command[#command + 1] = "action"
-  return vim.system(vim.list_extend(command, args), { text = true }):wait()
+  return vim.list_extend(command, args)
 end
 
-local function panes()
+function M.action(args)
+  local argv = command(vim.list_extend({ "action" }, args))
+  if argv then return vim.system(argv, { text = true }):wait(3000) end
+end
+
+function M.panes()
   local result = M.action({ "list-panes", "--json" })
   if not result or result.code ~= 0 then return nil end
   local ok, list = pcall(vim.json.decode, result.stdout)
   if ok and type(list) == "table" and vim.islist(list) then return list end
 end
 
-local function terminal_id(pane)
-  if not pane.is_plugin then return pane.pane_id or ("terminal_" .. tostring(pane.id)) end
-end
-
-local function find_pane(list, id)
-  if not id then return false end
+function M.pane(id)
+  local list = M.panes()
+  if not list then return end
   for _, pane in ipairs(list) do
-    if terminal_id(pane) == id and not pane.exited then return pane end
+    if not pane.is_plugin and not pane.exited and (pane.pane_id or ("terminal_" .. tostring(pane.id))) == id then
+      return pane
+    end
   end
   return false
 end
 
-function M.pane(id)
-  local list = panes()
-  if list then return find_pane(list, id) end
-end
-
-local function client_pane(preferred)
-  local clients = M.action({ "list-clients" })
-  if not clients or clients.code ~= 0 then return end
-  local first
-  for line in clients.stdout:gmatch("[^\n]+") do
-    local id = line:match("^%s*%*?%s*%d+%*?%s+(terminal_%d+)")
-    if id and id == preferred then return id end
-    first = first or id
+local function parse_clients(result)
+  local list = {}
+  if not result or result.code ~= 0 then return list end
+  for line in result.stdout:gmatch("[^\n]+") do
+    local id, pane = line:match("^%s*%*?%s*(%d+)%*?%s+(terminal_%d+)")
+    if id then list[#list + 1] = { id = id, pane = pane } end
   end
-  return first
+  return list
 end
 
-local function direction(source, target)
-  if source.pane_y + source.pane_rows <= target.pane_y then return "down" end
-  if target.pane_y + target.pane_rows <= source.pane_y then return "up" end
-  if source.pane_x + source.pane_columns <= target.pane_x then return "right" end
-  if target.pane_x + target.pane_columns <= source.pane_x then return "left" end
+local function clients()
+  return parse_clients(M.action({ "list-clients" }))
+end
+
+local function editor_pane()
+  return "terminal_" .. (vim.env.ZELLIJ_PANE_ID or "")
+end
+
+function M.shared_editor_focus(callback)
+  if not vim.env.ZELLIJ_PANE_ID then return end
+  local argv = command({ "action", "list-clients" })
+  if not argv then return end
+  vim.system(argv, { text = true, timeout = 1200 }, vim.schedule_wrap(function(result)
+    local attached = parse_clients(result)
+    if #attached > 1 then
+      callback(vim.iter(attached):all(function(entry) return entry.pane == editor_pane() end))
+    end
+  end))
+end
+
+local function send(name, client, pane)
+  local argv = command({ "pipe", "--name", name, "--args", "client=" .. client,
+    "--", pane:match("^terminal_(%d+)$") })
+  if argv then return vim.system(argv, { text = true }):wait(1000) end
 end
 
 function M.focus(id, from)
-  local list = panes()
-  if not list then return nil, "Could not list workspace panes" end
-  local target = find_pane(list, id)
-  if not target then return false end
-  local focused = client_pane(from or ("terminal_" .. (vim.env.ZELLIJ_PANE_ID or "")))
-  if focused == id then return true end
-  local source = find_pane(list, focused)
-  -- Directional actions reach the attached client. In Zellij 0.46 an
-  -- ID-based focus on a visible pane can instead update only the CLI client.
-  local command = { "focus-pane-id", id }
-  if source and source.tab_id == target.tab_id then
-    local move = direction(source, target)
-    if move then
-      command = { "move-focus", move }
-    elseif source.is_fullscreen and not source.is_floating and not target.is_floating then
-      local selectable = vim.tbl_filter(function(pane)
-        return pane.tab_id == source.tab_id and pane.is_selectable
-          and not pane.is_suppressed and not pane.is_floating
-      end, list)
-      if #selectable == 2 then command = { "focus-next-pane" } end
+  local target = M.pane(id)
+  if target == false then return false end
+  if not target then return nil, "Could not list workspace panes" end
+  local attached = clients()
+  from = from or editor_pane()
+  for _, entry in ipairs(attached) do
+    if entry.pane == from or #attached == 1 then
+      if entry.pane == id then return true end
+      send("renorm-focus-pane", entry.id, id)
+      if vim.wait(600, function()
+        return vim.iter(clients()):any(function(row) return row.id == entry.id and row.pane == id end)
+      end, 50) then return true end
+      if M.pane(id) == false then return false end
+      return nil, "Could not focus the requested pane"
     end
   end
-  local result = M.action(command)
-  if result and result.code == 0 then return true end
-  if M.pane(id) == false then return false end
-  return nil, result and vim.trim(result.stderr) or "Could not focus the preview pane"
+  -- Allow a detached editor to place the pane for the next attach.
+  if #attached == 0 then
+    local result = M.action({ "focus-pane-id", id })
+    if result and result.code == 0 then return true end
+  end
+  if vim.iter(attached):any(function(entry) return entry.pane == id end) then return true end
+  return nil, "Could not identify the client to focus the requested pane"
+end
+
+function M.toggle_editor()
+  if not M.available() then return end
+  local editor = editor_pane()
+  local pane = M.pane(editor)
+  if not pane then return end
+  if not vim.iter(M.panes() or {}):any(function(entry)
+    return entry.tab_id == pane.tab_id and not entry.exited and not entry.is_suppressed
+      and not entry.is_plugin and (entry.terminal_command or ""):find(" _view ", 1, true)
+  end) then
+    return vim.notify("Open a preview before hiding Neovim.", vim.log.levels.INFO)
+  end
+  for _, entry in ipairs(clients()) do
+    if entry.pane == editor then
+      send("renorm-toggle-editor", entry.id, editor)
+      return
+    end
+  end
 end
 
 function M.open(name, args, opts)
-  local replaced = opts.replace and M.pane(opts.replace)
-  local command = { "new-pane", "--name", name, "--close-on-exit", "--cwd", opts.cwd }
-  if opts.replace then
-    vim.list_extend(command, { "--in-place", "--close-replaced-pane", "--pane-id", opts.replace })
-  else
-    vim.list_extend(command, { "--direction", opts.direction or "right", "--near-current-pane" })
-  end
-  local result = M.action(vim.list_extend(command, vim.list_extend({ "--", vim.env.RENORM_ENTRY }, args)))
-  if not result or result.code ~= 0 then
-    return nil, (result and vim.trim(result.stderr) or "Start RenormTerm from a terminal")
-  end
-  local id = result.stdout:match("terminal_%d+")
-  if not id and opts.replace then
-    -- Zellij 0.46 replaces the pane in place but does not print its new ID.
-    vim.wait(500, function()
-      for _, pane in ipairs(panes() or {}) do
-        if not pane.exited and pane.title == name and terminal_id(pane) ~= opts.replace
-          and (not replaced or pane.tab_id == replaced.tab_id) then
-          id = terminal_id(pane)
-          if id then return true end
-        end
+  local no_focus = opts.background or #clients() > 1
+  local function split(direction)
+    local command = { "new-pane", "--name", name, "--cwd", opts.cwd,
+      "--direction", direction, "--near-current-pane" }
+    if no_focus then command[#command + 1] = "--no-focus" end
+    vim.list_extend(command, { "--", vim.env.RENORM_ENTRY })
+    local result = M.action(vim.list_extend(command, args))
+    if result and result.code == 0 then
+      return result.stdout:match("terminal_%d+")
+    end
+    -- A delayed acknowledgement can arrive after the pane is already live.
+    for _, pane in ipairs(M.panes() or {}) do
+      if not pane.exited and (pane.terminal_command or ""):sub(-#args[#args] - 1) == " " .. args[#args] then
+        return "terminal_" .. pane.id
       end
-      return false
-    end, 25)
+    end
   end
-  return id, "Could not identify the preview pane"
+  local direction = opts.direction or "right"
+  local id = split(direction)
+  if not id and direction ~= "down" then
+    direction = "down"
+    id = split(direction)
+  end
+  return id, "Could not open another preview pane.", direction
 end
 
 return M

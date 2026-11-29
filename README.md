@@ -76,7 +76,8 @@ Press Enter or `l` on a tree item to open a file or expand a directory.
 PDFs and images open in a preview.
 Press `.` on a directory to browse inside it, Backspace to go up, or `R`
 to return to the tree’s starting root. The tree restores its browsing location
-and view when you reopen the project.
+and view when you reopen the project. The tree list stays in Normal mode.
+Use Tab, Shift-Tab or Ctrl-a to select multiple items.
 
 | Keys in the tree | Action |
 | --- | --- |
@@ -137,22 +138,35 @@ Stopping a project can interrupt work. For platform-specific behavior, see
 
 ## Document previews
 
-Open a PDF or image from the tree. For a saved Typst document, press
-**Space p p** from the file. The preview opens beside the editor in a wide
-window and below it in a narrow one. Opening another preview reuses the
-pane. Opening the same preview again keeps its position and zoom.
+Open PDFs and images with Enter in the workspace tree. Use `p p` for PDF
+Preview of PDF or Typst files, or `p m` for Markdown Preview. The tree's
+`P` and `:IdePreview [file]` select the viewer by file type. Use `:IdePdfPreview [file]` or `:IdeMarkdownPreview [file]` to choose
+explicitly. Formats that require Pandoc display an availability message.
 
-<!-- Add a real screenshot of a document and its preview here. -->
+Each preview opens in its own tiled Zellij pane. New panes open to the right
+when space permits and below in narrow layouts. Reopening the same file with
+the same viewer focuses its existing pane and preserves its reading position.
 
-Typst previews update as you type and keep the last good rendering after
-an error. Markdown renders live in the editor. For Typst updates on save,
-see [local settings](docs/installation.md#local-settings).
+Typst updates as you type and keeps the last valid rendering after an error.
+See [local settings](docs/installation.md#local-settings) for updates on save.
+The read-only Markdown pane supports scrolling, `/` search and refreshes when
+the source file is saved.
 
-Focus the preview and use `q` or the workspace action `b x` to close it.
-In a PDF or Typst preview, Esc dismisses viewer modes such as search. In an
-image preview, use `+` or `=` to zoom in, `-` to zoom out, arrows to pan,
-`0` to fit, `1` for original size, `r` to reload, or Esc to close.
-The mouse wheel also zooms images.
+Use `q` or `b x` to close the focused preview. In an image preview, Esc also
+closes it. Use `+` or `=` to zoom in, `-` to zoom out, arrows to pan,
+`0` to fit, `1` for original size, or `r` to reload. The mouse wheel also
+zooms images.
+
+Use `l n` to hide Neovim while previews are open and `Ctrl-r l n` in a
+preview to restore it. Closing the last preview restores the editor
+automatically, including its open files, unsaved edits and terminals.
+
+Detach leaves preview processes running. Close Project and Stop release the
+processes and save the preview files, viewer types, and split order and
+direction. When the project reopens, Markdown restores its scroll and cursor,
+the image viewer restores zoom and pan, and TermPDF restores its reading
+position and zoom when available. Missing files are skipped. Closing a preview
+removes its saved entry. Forget clears the project's saved layout.
 
 ## Git and GitHub
 
@@ -207,7 +221,8 @@ or Esc to cancel.
 The browser shares the [file operations](#file-operations) for creating,
 moving, copying and trashing items. A new file is revealed in the browser.
 Relative move and rename paths use the browser’s starting directory. The
-workspace tree resolves them from the project root.
+workspace tree resolves them from the project root. Previews are available
+in the workspace tree. The standalone browser opens regular text files.
 
 ## Shortcut reference
 
@@ -222,7 +237,8 @@ F8 as a prefix, with double-F8 passthrough.
 | `e` | Toggle file tree |  |
 | `f f` | Find files |  |
 | `s g` | Search file contents |  |
-| `p p` | Open or focus document preview | Saved file or open preview |
+| `p p` | PDF Preview | Saved file |
+| `p m` | Markdown Preview | Saved Markdown file |
 | `g g` | Open Git panel | Git repository |
 | `c f` | Format file | File buffer |
 | `c v` | Select Python interpreter | Python buffer |
@@ -240,6 +256,7 @@ F8 as a prefix, with double-F8 passthrough.
 | `l k` / `l Up` | Focus up |  |
 | `l l` / `l Right` | Focus right |  |
 | `l z` | Neovim zoom | Focused main split |
+| `l n` | Hide or restore Neovim | Preview open |
 | `l Z` | Zellij fullscreen | Zellij pane |
 | `l c` | Close split and move its tabs | Focused main split |
 | `l o` | Keep only this split and merge tabs | Focused main split |

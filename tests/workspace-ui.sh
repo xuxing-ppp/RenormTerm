@@ -65,6 +65,7 @@ rm -f -- "$temp/state/layout.json" restored.txt second.txt
 if [[ ${RENORM_TEST_SPACE_ONLY:-} == 1 ]]; then exit; fi
 RENORM_TEST_TAB_DRAG=1 nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_LUA)'
 if [[ ${RENORM_TEST_TAB_DRAG_ONLY:-} == 1 ]]; then exit; fi
+rm -f -- "$temp/state/layout.json"
 
 if [[ $(uname -s) == Darwin ]]; then
     mkdir -p "$temp/shellhome/.local/bin" "$temp/browser target"

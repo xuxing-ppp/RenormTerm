@@ -4,6 +4,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stdout
+import errno
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -23,7 +24,7 @@ from runtime_copy import copy_runtime
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 from renorm_test import Frontend, isolated_directory
-from preview_session import preview_shortcuts
+from preview_session import preview_recovery, preview_shortcuts
 
 
 def load_app():
@@ -83,7 +84,8 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False):
                 while time.monotonic() < deadline:
                     pending = executor.submit(check)
                     while not pending.done() and time.monotonic() < deadline:
-                        clients[0].drain()
+                        for client in clients:
+                            client.drain()
                         time.sleep(.02)
                     if not pending.done():
                         break
@@ -116,9 +118,21 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False):
         wait("Preview fixture workspace started", lambda: manager.client_count(first_name) == 1
              and manager.editor(first_name, "exists(':IdePreview')") == "2"
              and not any(manager.bootstrap_pane(pane) for pane in manager.panes(first_name) or []))
-        return preview_shortcuts(manager, first_name, fixtures[0], lambda keys: os.write(first.fd, keys),
-                                 lambda rows, cols: fcntl.ioctl(first.fd, termios.TIOCSWINSZ,
-                                                                struct.pack("HHHH", rows, cols, 0, 0)), wait)
+        preview_shortcuts(manager, first_name, fixtures[0], lambda keys: os.write(first.fd, keys),
+                          lambda rows, cols: fcntl.ioctl(first.fd, termios.TIOCSWINSZ,
+                                                         struct.pack("HHHH", rows, cols, 0, 0)), wait,
+                          attach_second=lambda: connect(fixtures[0]))
+
+        def connect_preview():
+            client = connect(fixtures[0])
+            wait("The recovery client is attached", lambda: manager.client_count(first_name) == 1)
+            fcntl.ioctl(client.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 160, 0, 0))
+            return client
+
+        fcntl.ioctl(first.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 160, 0, 0))
+        with patch.object(manager, "pick", return_value="confirm"):
+            preview_recovery(manager, first_name, fixtures[0], connect_preview, first.disconnect, wait)
+        return
     second = connect(fixtures[0])
     wait("Two concurrent clients did not attach", lambda: manager.client_count(first_name) == 2
          and manager.editor(first_name, "1") == "1" and not any(
@@ -366,5 +380,20 @@ if __name__ == "__main__":
     parser.add_argument("--preview-only", action="store_true", help="run only the preview pane regression")
     options = parser.parse_args()
     with ExitStack() as stack:
-        base = Path(stack.enter_context(isolated_directory()))
+        directory = isolated_directory()
+
+        def cleanup_directory():
+            # Closing Zellij can race late shutdown subprocesses writing their
+            # private config or logs into the fixture directory.
+            for attempt in range(5):
+                try:
+                    directory.cleanup()
+                    return
+                except OSError as error:
+                    if error.errno != errno.ENOTEMPTY or attempt == 4:
+                        raise
+                    time.sleep(.2)
+
+        stack.callback(cleanup_directory)
+        base = Path(directory.name)
         smoke(base, options.runtime, stack, options.ssh_config, options.preview_only)

@@ -43,7 +43,14 @@ local function handler(line)
   if not ok or (cmd.nextcmd or "") ~= "" then return end
   cmd.range = cmd.range or {}
   local name = cmd.cmd
-  if name == "quit" or name == "close" or name == "only" then
+  if vim.tbl_contains({ "edit", "view", "split", "vsplit", "tabedit", "drop" }, name)
+    and #cmd.args == 1 and cmd.args[1]:sub(1, 2) ~= "++" then
+    local path = vim.fn.expand(cmd.args[1])
+    local filetype = require("renorm.filetype")
+    if vim.fn.isdirectory(path) == 0 and not filetype.editable(filetype.classify(path)) then
+      return function() files.open_file(path, function() end) end
+    end
+  elseif name == "quit" or name == "close" or name == "only" then
     local win = window_target(cmd)
     if terminals.is_main(win) then
       return function() terminals.merge(name == "only", win) end

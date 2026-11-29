@@ -1157,6 +1157,8 @@ class Manager:
             result["tab_order"] = [ref for ref in layout["tab_order"] if keep(ref)]
         if isinstance(layout.get("tree"), dict):
             result["tree"] = layout["tree"]
+        if isinstance(layout.get("previews"), list):
+            result["previews"] = layout["previews"]
         return result
 
     @staticmethod
@@ -1341,13 +1343,18 @@ class Manager:
             destination = {}
             if focused is not None and self.is_preview(focused):
                 if shortcut == "close_object":
-                    self.zellij("--session", origin, "action", "close-pane", "--pane-id", pane)
+                    # Let the child exit so Zellij can hold the pane until the
+                    # workspace plugin has restored a suppressed editor.
+                    viewer = (focused.get("terminal_command") or "").split(" _view ", 1)[-1].split(" ", 1)[0]
+                    if viewer != "image":
+                        self.zellij("--session", origin, "action", "write", "--pane-id", pane, "27")
+                    self.zellij("--session", origin, "action", "write", "--pane-id", pane, "113")
                     return
-                if shortcut in ("preview", "next", "previous"):
+                if shortcut in ("preview_pdf", "preview_markdown", "next", "previous"):
                     return
                 if shortcut in ("tree", "find", "grep", "help", "switch_tab"):
                     editor = next((row for row in panes if self.is_editor(row)
-                                   and row.get("tab_id") == focused.get("tab_id")), None)
+                                   and row.get("tab_id") == focused.get("tab_id") and not row.get("is_suppressed")), None)
                     if editor:
                         destination = {"pane": f'terminal_{editor["id"]}', "from": pane}
                         focused = editor

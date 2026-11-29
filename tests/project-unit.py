@@ -67,7 +67,7 @@ class ProjectTests(unittest.TestCase):
                 patch.object(self.manager, "zellij", return_value=SimpleNamespace(returncode=0)) as zellij, \
                 patch.object(self.manager, "editor", return_value="1") as editor, \
                 patch.object(self.manager, "send_client") as send:
-            for shortcut in ("preview", "next", "previous"):
+            for shortcut in ("preview_pdf", "preview_markdown", "next", "previous"):
                 self.manager.menu("shortcut:" + shortcut, origin="project")
             zellij.assert_not_called()
             self.manager.menu("shortcut:tree", origin="project")
@@ -77,7 +77,7 @@ class ProjectTests(unittest.TestCase):
             self.manager.menu("shortcut:left", origin="project")
             send.assert_called_once_with("client", "left")
             self.manager.menu("shortcut:close_object", origin="project")
-            zellij.assert_called_with("--session", "project", "action", "close-pane", "--pane-id", "terminal_8")
+            self.assertEqual([call.args[-1] for call in zellij.call_args_list], ["27", "113"])
 
     def test_scope_exit_during_cgroup_read_is_verified(self):
         missing = self.base / "collected"
@@ -154,11 +154,14 @@ class ProjectTests(unittest.TestCase):
         leaf = ["leaf", {"id": "stopped", "members": [{"id": "survived"}, {"file": "/root/file"}]}]
         ordered = [{"id": "survived"}, {"file": "/root/file"}, {"id": "stopped"}]
         snapshot = {"version": 3, "tabs": [leaf], "tree": tree, "tab_order": ordered}
+        previews = [{"path": "/project/readme.md", "kind": "markdown", "direction": "right"}]
+        snapshot["previews"] = previews
         partial = self.manager.file_layout(snapshot, {"stopped"})
         self.assertEqual(partial["tree"], tree)
         self.assertEqual(partial["tab_order"], ordered[:2])
         self.assertEqual(partial["tabs"][0][1]["id"], "survived")
         final = self.manager.file_layout(partial, {"survived"})
+        self.assertEqual(final.pop("previews"), previews)
         self.assertEqual(final["tabs"][0][1]["file"], "/root/file")
         self.assertEqual(final["tab_order"], [ordered[1]])
 

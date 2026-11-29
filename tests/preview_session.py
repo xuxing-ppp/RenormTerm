@@ -8,7 +8,12 @@ from tempfile import TemporaryDirectory
 from renorm_deps import write_pdf
 
 
-def preview_shortcuts(manager, project, source, keys, resize, wait):
+PIXEL_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP438AAAAQBAYDFKhhdAAAAAElFTkSuQmCC"
+)
+
+
+def preview_shortcuts(manager, project, source, keys, resize, wait, attach_second=None):
     def preview_panes():
         return [pane for pane in manager.panes(project) or [] if manager.is_preview(pane)]
 
@@ -24,9 +29,10 @@ def preview_shortcuts(manager, project, source, keys, resize, wait):
         return any(manager.is_editor(pane) and client_focused(pane) for pane in manager.panes(project) or [])
 
     def preview_focused():
-        pane = preview()
-        if pane and client_focused(pane):
-            return pane
+        return next((pane for pane in preview_panes() if not pane["exited"] and client_focused(pane)), None)
+
+    def editor_pane():
+        return next((pane for pane in manager.panes(project) or [] if manager.is_editor(pane)), {})
 
     def open_file(path):
         wait("The editor opened the preview", lambda:
@@ -36,14 +42,9 @@ def preview_shortcuts(manager, project, source, keys, resize, wait):
         keys(b"\x12lh")
         wait("Layout returns to the editor", editor_focused)
 
-    def pane_geometry(pane):
-        return tuple(pane[field] for field in ("pane_x", "pane_y", "pane_columns", "pane_rows"))
-
     with TemporaryDirectory(prefix="preview-", dir=source) as folder:
         image = Path(folder) / "image.png"
-        image.write_bytes(base64.b64decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP438AAAAQBAYDFKhhdAAAAAElFTkSuQmCC"
-        ))
+        image.write_bytes(PIXEL_PNG)
         pdf = image.with_name("document.pdf")
         write_pdf(pdf)
         resize(30, 128)
@@ -53,7 +54,12 @@ def preview_shortcuts(manager, project, source, keys, resize, wait):
         open_file(image)
         original = wait("Image preview opened", preview_focused)
         assert not original["is_fullscreen"]
+        focus_flag = "luaeval('vim.g.renorm_editor_focused and 1 or 0')"
+        wait("Neovim dims its internal highlight when the preview is focused",
+             lambda: manager.editor(project, focus_flag) == "0")
         focus_editor()
+        wait("Neovim restores its inner highlight on focus",
+             lambda: manager.editor(project, focus_flag) == "1")
         open_file(image)
         refocused = wait("Repeated image open focused the preview", preview_focused)
         assert refocused["id"] == original["id"] and not refocused["is_fullscreen"]
@@ -71,20 +77,64 @@ def preview_shortcuts(manager, project, source, keys, resize, wait):
         focus_editor()
 
         open_file(pdf)
-        replacement = wait("PDF replaced the image preview",
-                           lambda: (p := preview_focused()) and p["id"] != original["id"] and p)
-        assert pane_geometry(replacement) == pane_geometry(original)
-        focus_editor()
-        open_file(pdf)
-        refocused = wait("Repeated PDF open focused the preview", preview_focused)
-        assert refocused["id"] == replacement["id"] and not refocused["is_fullscreen"]
+        document = wait("PDF opened beside the image",
+                        lambda: (p := preview_focused()) and p["id"] != original["id"] and p)
+        assert len(preview_panes()) == 2
+        markdown = image.with_name("reading.md")
+        markdown.write_text("# Preview fixture\n\nBefore save\n")
+        open_file(markdown)
+        reading = wait("Markdown opened in its own pane",
+                       lambda: (p := preview_focused()) and "reading.md" in p["title"] and p)
+        assert len(preview_panes()) == 3
+        assert manager.editor(project, f"bufnr('{markdown}')") == "-1"
+
+        def markdown_screen():
+            return manager.zellij("--session", project, "action", "dump-screen",
+                                  "--pane-id", f"terminal_{reading['id']}").stdout
+
+        wait("Markdown content is rendered", lambda: "Before save" in markdown_screen())
+        markdown.write_text("# Preview fixture\n\nAfter save\n")
+        wait("Markdown refreshes when the source is saved", lambda: "After save" in markdown_screen())
+        typst = image.with_name("watch.typ")
+        typst.write_text("= Typst fixture\n")
+        open_file(typst)
+        wait("Typst opened beside the other previews",
+                       lambda: (p := preview_focused()) and "watch.typ" in p["title"] and p)
+        assert len(preview_panes()) == 4
         keys(b"q")
-        wait("PDF q closed the preview and restored the editor", lambda: not preview_panes() and editor_focused())
+        wait("Typst closed independently", lambda: len(preview_panes()) == 3)
+        open_file(pdf)
+        wait("Repeated PDF focuses the exact pane", lambda: (p := preview_focused()) and p["id"] == document["id"])
+        keys(b"q")
+        wait("PDF closes independently", lambda: len(preview_panes()) == 2)
+        open_file(markdown)
+        wait("Repeated Markdown focuses the exact pane", lambda: (p := preview_focused()) and p["id"] == reading["id"])
+        keys(b"q")
+        wait("Markdown closes independently", lambda: len(preview_panes()) == 1)
 
         open_file(image)
-        wait("Image preview reopened", preview_focused)
+        wait("Image remains available after the other panes close", preview_focused)
+        editor = editor_pane()["id"]
+        live = image.with_name("live.txt")
+        live.write_text("on disk\n")
+        assert manager.editor(project, f"execute('edit {live}')") is not None
+        assert manager.editor(project, "setline(1, 'unsaved preview regression')") == "0"
+        layout = manager.editor(project, "string(winlayout())")
+        keys(b"\x12ln")
+        wait("Hide Neovim while a preview remains", lambda: editor_pane().get("is_suppressed"))
+        keys(b"\x12ln")
+        wait("Restore the same editor in the tiled layout", lambda: editor_focused()
+             and not editor_pane().get("is_floating") and editor_pane().get("id") == editor)
+        keys(b"\x12ln")
+        wait("Editor hidden again", lambda: editor_pane().get("is_suppressed"))
         keys(b"\x1b")
-        wait("Image Esc closed the preview and restored the editor", lambda: not preview_panes() and editor_focused())
+        wait("Image Esc restored the hidden editor", lambda: not preview_panes() and editor_focused())
+        assert manager.editor(project, "getline(1)") == "unsaved preview regression"
+        assert manager.editor(project, "&modified") == "1"
+        assert manager.editor(project, "string(winlayout())") == layout
+        assert manager.editor(project, "execute('edit!')") is not None
+        keys(b"\x12ln")
+        assert not editor_pane().get("is_suppressed")
         open_file(image)
         wait("Image preview can open after Esc", preview_focused)
         keys(b"\x12pp")
@@ -114,4 +164,154 @@ def preview_shortcuts(manager, project, source, keys, resize, wait):
         assert wait("Narrow preview was focused again", preview_focused)["id"] == narrow["id"]
         keys(b"q")
         wait("Closing the narrow preview restores the editor", lambda: not preview_panes() and editor_focused())
-    print("Preview pane reuse, focus, fullscreen and close checks passed.", flush=True)
+        resize(34, 140)
+        same_name = [Path(folder) / directory / "shared.typ" for directory in ("one", "two")]
+        for index, path in enumerate(same_name):
+            path.parent.mkdir()
+            path.write_text(f"= Document {index}\n")
+        open_file(same_name[0])
+        first_watch = wait("The first same-name Typst preview opens", preview_focused)
+        open_file(same_name[1])
+        second_watch = wait("The second same-name Typst preview opens",
+                            lambda: (p := preview_focused()) and p["id"] != first_watch["id"] and p)
+        first_pdf, second_pdf = (Path(p["terminal_command"].rsplit(" ", 2)[-2])
+                                 for p in (first_watch, second_watch))
+        assert first_pdf != second_pdf
+        before_first, before_second = first_pdf.read_bytes(), second_pdf.read_bytes()
+        assert before_first != before_second
+        wait("Save only the first same-name Typst source", lambda: manager.editor(
+            project, f"execute('edit {same_name[0]}')") is not None)
+        assert manager.editor(project, "setline(1, '= Updated first Typst source')") == "0"
+        assert manager.editor(project, "execute('write')") is not None
+        wait("The first same-name preview refreshes", lambda: first_pdf.read_bytes() != before_first)
+        assert second_pdf.read_bytes() == before_second
+        keys(b"q")
+        wait("The second preview closes without removing the first PDF",
+             lambda: len(preview_panes()) == 1 and first_pdf.is_file())
+        open_file(same_name[0])
+        wait("The remaining Typst preview is focused", lambda: client_focused(first_watch))
+        keys(b"q")
+        wait("Both same-name preview resources are cleaned",
+             lambda: not preview_panes() and not first_pdf.parent.exists() and not second_pdf.parent.exists())
+
+        if attach_second:
+            resize(32, 140)
+            second = attach_second()
+            wait("Two preview clients are attached", lambda: manager.client_count(project) == 2)
+            open_file(image)
+            image_pane = wait("A client focused the image", preview_focused)
+            editor = editor_pane()
+            wait("The other client keeps editor focus", lambda: client_focused(editor))
+            second.disconnect()
+            wait("The second client detached", lambda: manager.client_count(project) == 1)
+            open_file(image)
+            wait("The remaining client can focus the image", lambda: client_focused(image_pane))
+            keys(b"q")
+            wait("The image closes after detaching the other client", lambda: not preview_panes())
+    print("Preview coexistence, focus, fullscreen, hide and close checks passed.", flush=True)
+
+
+def preview_recovery(manager, project, source, connect, close_client, wait):
+    def panes():
+        return [pane for pane in manager.panes(project) or [] if manager.is_preview(pane) and not pane["exited"]]
+
+    def by_title(name):
+        return next((pane for pane in panes() if pane["title"] == f"Preview · {name}"), None)
+
+    def action(verb, pane, *args):
+        return manager.zellij("--session", project, "action", verb, "--pane-id", f"terminal_{pane['id']}", *args)
+
+    def records():
+        saved = manager.read_json(manager.path(project) / "layout.json") or {}
+        return {Path(item["path"]).name: item for item in saved.get("previews", [])}
+
+    with TemporaryDirectory(prefix="preview-recovery-", dir=source) as folder:
+        base = Path(folder)
+        markdown = base / "reading.md"
+        markdown.write_text("# Heading\n\n[label](https://example.invalid)\n\n| A | B |\n| --- | --- |\n| a | b |\n"
+                            "\n```lua\nlocal value = 42\n```\n\n"
+                            + "\n".join(f"Paragraph {line:02d}" for line in range(80)) + "\n")
+        pdf = base / "reading.pdf"
+        write_pdf(pdf)
+        image = base / "reading.png"
+        image.write_bytes(PIXEL_PNG)
+        for path in (markdown, pdf, image):
+            wait(f"Open {path.name} for recovery", lambda:
+                 manager.editor(project, f"execute('IdePreview {path.relative_to(source)}')") is not None)
+        md_pane = wait("The Markdown reader opens", lambda: by_title(markdown.name))
+        pdf_pane = wait("The PDF reader opens", lambda: by_title(pdf.name))
+        image_pane = wait("The image reader opens", lambda: by_title(image.name))
+
+        def resource(pane):
+            return Path(pane["terminal_command"].rsplit(" ", 1)[-1])
+
+        def viewport(pane):
+            return manager.read_json(resource(pane) / "state.json") or {}
+
+        rendered = wait("Markdown heading, link, table, and code block render",
+                        lambda: (result := action("dump-screen", md_pane).stdout)
+                        and "Heading" in result and "label" in result and "local value" in result and result)
+        assert "# Heading" not in rendered and "https://example.invalid" not in rendered
+        assert "| --- | --- |" not in rendered and "```lua" not in rendered
+        action("write-chars", md_pane, "G")
+        wait("The reading cursor moves to the last line",
+             lambda: "Paragraph 79" in action("dump-screen", md_pane).stdout)
+        wait("TermPDF has started", lambda: "NORMAL" in action("dump-screen", pdf_pane).stdout)
+        action("write-chars", pdf_pane, "=")
+        wait("The image viewer has written its state", lambda: "scale" in viewport(image_pane))
+        action("write-chars", image_pane, "=")
+        wait("The image viewer has zoomed", lambda: viewport(image_pane).get("scale") is not None)
+        geometry = ("pane_x", "pane_y", "pane_columns", "pane_rows")
+
+        def arrangement():
+            return {pane["title"]: tuple(pane[key] for key in geometry) for pane in panes()}
+
+        saved_arrangement = arrangement()
+        old_resources = [resource(pane) for pane in (md_pane, pdf_pane, image_pane)]
+        close_client()
+        wait("The client detached with previews alive", lambda: manager.client_count(project) == 0
+             and not manager.client_records(project) and len(panes()) == 3)
+        manager.prepare("close", project)
+        wait("Close releases the workspace panes and resources",
+             lambda: not panes() and not any(path.exists() for path in old_resources))
+        saved = records()
+        assert saved[markdown.name]["state"]["view"]["lnum"] == len(markdown.read_text().splitlines()), saved
+        zoom = saved[pdf.name]["state"]["mark"]["zoom_percent"]
+        assert zoom > 100 and saved[pdf.name]["direction"] in ("right", "down"), saved
+
+        client = connect()
+        wait("All saved previews return in their previous splits", lambda: arrangement() == saved_arrangement)
+        md_pane = by_title(markdown.name)
+        pdf_pane = by_title(pdf.name)
+        wait("Markdown reopens at its saved position",
+             lambda: "Paragraph 79" in action("dump-screen", md_pane).stdout)
+        image_pane = by_title(image.name)
+        wait("The image viewer restores its zoom", lambda: viewport(image_pane).get("scale")
+             == saved[image.name]["state"]["scale"])
+        def recovered_pdf_zoom():
+            # TermPDF's key hints take most of the status row in a narrow pane.
+            # Ask the live reader for a fresh mark to inspect its actual zoom.
+            action("write", pdf_pane, *map(str, b":mark recovery-check\r"))
+            for path in resource(pdf_pane).rglob("marks.json"):
+                for doc in (manager.read_json(path) or {}).get("documents", {}).values():
+                    if doc.get("marks", {}).get("recovery-check", {}).get("zoom_percent") == zoom:
+                        return True
+
+        wait("TermPDF jumps to its saved position and zoom", recovered_pdf_zoom)
+        action("write-chars", image_pane, "q")
+        action("write-chars", pdf_pane, "q")
+        wait("Closing one preview removes its layout record",
+             lambda: len(panes()) == 1 and set(records()) == {markdown.name})
+        client.disconnect()
+        wait("No clients remain for Stop", lambda: manager.client_count(project) == 0 and not manager.client_records(project))
+        manager.prepare("stop", project)
+        assert set(records()) == {markdown.name}
+        markdown.unlink()
+        client = connect()
+        wait("Editor returns when the preview source is missing", lambda: manager.editor(project, "1") == "1")
+        wait("The missing preview is dropped", lambda: not panes() and records() == {})
+        client.disconnect()
+        wait("No clients remain for Forget", lambda: manager.client_count(project) == 0 and not manager.client_records(project))
+        manager.prepare("forget", project)
+        assert not (manager.path(project) / "layout.json").exists()
+    print("Preview reading state, Close, Stop and Forget checks passed.", flush=True)
