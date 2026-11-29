@@ -1,8 +1,18 @@
-# RenormTerm
+<p align="center">
+  <img src="assets/logo.svg" width="128" height="128" alt="RenormTerm logo">
+</p>
 
-A minimal, unified terminal workspace for scientific computing and development.
+<h1 align="center">RenormTerm</h1>
 
-> Integrate out redundancy. Retain the essential degrees of freedom.
+<p align="center">A minimal, unified terminal workspace for scientific computing and development.</p>
+
+<p align="center"><em>Integrate out redundancy. Retain the essential degrees of freedom.</em></p>
+
+<p align="center">
+  <img src="assets/badges.svg" width="164" height="22" alt="MIT license · Ubuntu · macOS">
+</p>
+
+<!-- Save future screenshots of the actual interface in assets/. -->
 
 [Install](#quick-install) · [Workspace](#workspace) · [Files](#file-operations) · [Tabs and splits](#tabs-and-splits) · [Terminals](#persistent-terminals) · [Previews](#document-previews)
 
