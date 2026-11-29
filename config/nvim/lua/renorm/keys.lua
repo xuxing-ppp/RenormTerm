@@ -90,6 +90,17 @@ actions.help = help
 
 function M.setup()
   local which = require("which-key")
+  api.nvim_create_autocmd({ "LspAttach", "LspDetach" }, { callback = function(ev)
+    local buf = ev.buf
+    vim.schedule(function()
+      local config = package.loaded["which-key.config"]
+      if not config or not config.loaded or not api.nvim_buf_is_valid(buf)
+        or api.nvim_get_current_buf() ~= buf then return end
+      -- which-key 3aab2147 can track the sidebar buffer after it returns focus.
+      -- Rebuild the focused buffer's Normal cache after which-key clears it on LSP events.
+      require("which-key.buf").get({ buf = buf, mode = "n" })
+    end)
+  end })
   local groups = {}
   for key, label in pairs(registry.groups) do groups[#groups + 1] = { "<Space>" .. key, group = label } end
   which.add(groups)

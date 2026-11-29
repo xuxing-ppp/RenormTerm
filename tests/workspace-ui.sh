@@ -47,6 +47,23 @@ nvim() {
     if rg -q 'Error executing (lua|callback)|E[0-9]+:' "$output"; then return 1; fi
 }
 cd "$temp/project"
+printf '[]\n' >"$temp/state/terminals.json"
+printf 'restored text\n' >restored.txt
+printf 'second file\n' >second.txt
+for scenario in fresh empty file split; do
+    case "$scenario" in
+        fresh) ;;
+        empty) printf '{"version":3,"tabs":[],"files":[]}\n' >"$temp/state/layout.json" ;;
+        file) printf '{"tabs":[["leaf",{"file":"%s/restored.txt"}]],"files":[]}\n' "$PWD" >"$temp/state/layout.json" ;;
+        split) printf '{"tabs":[["row",[["leaf",{"file":"%s/restored.txt"},40,20,true],["leaf",{"file":"%s/second.txt"}]]]],"files":[]}\n' \
+            "$PWD" "$PWD" >"$temp/state/layout.json" ;;
+    esac
+    RENORM_TEST_SPACE="$scenario" RENORM_TEST_SPACE_LUA="$repo/tests/workspace-space.lua" \
+        nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_SPACE_LUA)'
+done
+rm -f -- "$temp/state/layout.json" restored.txt second.txt
+if [[ ${RENORM_TEST_SPACE_ONLY:-} == 1 ]]; then exit; fi
+
 if [[ $(uname -s) == Darwin ]]; then
     mkdir -p "$temp/shellhome/.local/bin" "$temp/browser target"
     cat >"$temp/shellhome/.local/bin/renorm" <<'SH'
