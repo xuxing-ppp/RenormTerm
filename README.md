@@ -269,3 +269,14 @@ Rerun the installer if you move the checkout. See
 [Architecture](docs/architecture.md) for workspace and recovery behavior,
 [Development](docs/development.md) for tests and shortcut maintenance, and
 [Troubleshooting](docs/troubleshooting.md) for common failures.
+
+## License
+
+RenormTerm's own code and documentation are available under the [MIT License](LICENSE).
+See [Third-party notices](THIRD_PARTY_NOTICES.md) for the terms that apply to
+the bundled Zellij popup and the software installed separately.
+
+## Acknowledgements
+
+RenormTerm builds on Neovim, Zellij, tmux, and the work of the plugin and tool
+maintainers credited in the [third-party notices](THIRD_PARTY_NOTICES.md).

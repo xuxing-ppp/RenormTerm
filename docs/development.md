@@ -30,13 +30,72 @@ runtime for editor, workspace and browser changes.
 ## Rebuild the native popup
 
 The bundled `config/zellij/popup/renorm-popup.wasm` uses the Zellij API
-recorded in its Cargo lockfile. When changing the popup source, rebuild
-with the `wasm32-wasip1` target installed.
+recorded in its Cargo lockfile. The current artifact records Rust 1.93.1.
+Rebuild it with that toolchain and the `wasm32-wasip1` target installed.
+Rust and the license audit tools are only needed for development.
 
 ```bash
-cargo build --locked --release --target wasm32-wasip1 --manifest-path config/zellij/popup/Cargo.toml
+cargo +1.93.1 build --locked --release --target wasm32-wasip1 --manifest-path config/zellij/popup/Cargo.toml
 cp config/zellij/popup/target/wasm32-wasip1/release/renorm-popup.wasm config/zellij/popup/renorm-popup.wasm
 ```
+
+## Audit release licenses
+
+Update [the notices inventory](../THIRD_PARTY_NOTICES.md) when copying upstream
+code or updating installed dependencies. Record the exact source revision and
+retain its existing copyright, license, and applicable NOTICE files. When
+updating a release download, verify its checksum and inspect actual archive
+members on both supported platforms. Keep upstream notices alongside the
+installed tool. For TermPDF, check that the PDFium library still matches the
+recorded upstream build and refresh the PDFium notices when that build changes.
+
+When updating the popup or its lockfile or toolchain, regenerate the Cargo
+portion of the [popup notices](../config/zellij/popup/THIRD_PARTY_NOTICES.txt).
+Run the following from the checkout with Rust 1.93.1 and cargo-about 0.9.3
+available. Install any audit-only tools into a temporary directory or use
+existing copies. Keep the lockfile unchanged during the audit.
+
+```bash
+(
+    set -e
+    audit=$(mktemp -d)
+    trap 'rm -rf -- "$audit"' EXIT
+    export CARGO_HOME="$audit/cargo" CARGO_TARGET_DIR="$audit/target"
+    manifest=config/zellij/popup/Cargo.toml
+
+    cargo +1.93.1 fetch --locked --manifest-path "$manifest"
+    cargo +1.93.1 rustc --offline --locked --release --target wasm32-wasip1 \
+        --manifest-path "$manifest" --message-format=json-render-diagnostics \
+        -- -C "link-arg=-Map=$audit/popup.map" >"$audit/build.jsonl"
+
+    cat >"$audit/about.toml" <<'EOF'
+targets = ["wasm32-wasip1"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+accepted = ["MIT", "Apache-2.0", "Unicode-3.0", "MPL-2.0", "ISC"]
+EOF
+    cargo +1.93.1 about generate --offline --locked --fail --format json \
+        --manifest-path "$manifest" --config "$audit/about.toml" >"$audit/about.json"
+    shasum -a 256 "$audit/target/wasm32-wasip1/release/renorm-popup.wasm" \
+        config/zellij/popup/renorm-popup.wasm config/zellij/popup/Cargo.lock
+
+    # Keep this subshell open while reviewing or copying the audit output.
+    printf 'Audit files are in %s\n' "$audit"
+    "${SHELL:-/bin/sh}"
+)
+```
+
+Use each `licenses` entry in the JSON to list its `used_by` crates and full
+`text`. Review the build records and linker map alongside that inventory for
+generated code, embedded data, and native inputs. Verify fallback text against
+the crate's published source and add applicable LICENSE, COPYRIGHT, and NOTICE
+files that the scan misses. Include the exact source URLs for any distributed
+MPL-covered code. Review the Rust release's `COPYRIGHT-library.html` and the
+versions of its linked WASI libc, startup objects, and compiler builtins.
+Refresh the standard-library report and the supplemental license texts as
+needed. Record the released WASM and lockfile hashes in the resulting notices.
+Compare symbols and build inputs when builds from different hosts differ.
+Ship both notice files with the WASM and run the multiplexer smoke test below.
 
 ## macOS host and SSH checks
 

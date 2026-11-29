@@ -4,15 +4,18 @@
 from contextlib import ExitStack, redirect_stdout
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+import hashlib
 import io
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import zipfile
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,6 +99,34 @@ class DependencyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Checksum mismatch"):
                 self.deps.unpack("typst", target)
         self.assertEqual(list(target.iterdir()), [])
+
+    def test_release_unpack_preserves_notices_alongside_tool(self):
+        files = {"release/termpdf": b"binary", "release/LICENSE": b"upstream license"}
+        notice = "termpdf-PDFIUM-NOTICES.txt"
+        for zipped in (False, True):
+            with self.subTest(zipped=zipped):
+                archive = self.home / f"archive-{zipped}"
+                target = self.home / f"installed-{zipped}"
+                if zipped:
+                    with zipfile.ZipFile(archive, "w") as output:
+                        for member, data in files.items():
+                            output.writestr(member, data)
+                else:
+                    with tarfile.open(archive, "w") as output:
+                        for member, data in files.items():
+                            info = tarfile.TarInfo(member)
+                            info.size = len(data)
+                            output.addfile(info, io.BytesIO(data))
+                self.deps.releases["termpdf"] = {
+                    "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+                    "members": list(files), "zip": zipped, "notice": notice,
+                }
+                with patch.object(self.deps, "check", return_value=(True, None)), \
+                        patch.object(self.deps, "verify"):
+                    entry = self.deps.unpack("termpdf", target, archive)
+                self.assertEqual(entry.read_bytes(), files["release/termpdf"])
+                self.assertEqual((target / "LICENSE").read_bytes(), files["release/LICENSE"])
+                self.assertEqual((target / notice).read_bytes(), (ROOT / "deps" / notice).read_bytes())
 
     def test_runtime_swap_failure_restores_previous_runtime(self):
         (self.runtime / "marker").write_text("previous")

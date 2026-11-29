@@ -386,6 +386,8 @@ class Dependencies:
                             entry = source.open(member) if item.get("zip") else source.extractfile(member)
                             with entry as file, (target / Path(member).name).open("wb") as out:
                                 shutil.copyfileobj(file, out)
+        if notice := item.get("notice"):
+            shutil.copyfile(self.app.ROOT / "deps" / notice, target / notice)
         path = target / self.release_entry(name)
         path.chmod(0o755)
         _, error = self.check(name, path)

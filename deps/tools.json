@@ -10,11 +10,13 @@
     },
     {
       "name": "termpdf",
+      "notice": "termpdf-PDFIUM-NOTICES.txt",
       "url": "https://github.com/NiJingzhe/TermPDF/releases/download/v0.5.0/termpdf-0.5.0-x86_64-unknown-linux-gnu.tar.gz",
       "sha256": "c8258e39e58d2b3623663f3a2184b7e53e5c780633f2772d1923cd079af24e79",
       "members": [
         "termpdf-0.5.0-x86_64-unknown-linux-gnu/termpdf",
-        "termpdf-0.5.0-x86_64-unknown-linux-gnu/libpdfium.so"
+        "termpdf-0.5.0-x86_64-unknown-linux-gnu/libpdfium.so",
+        "termpdf-0.5.0-x86_64-unknown-linux-gnu/LICENSE"
       ]
     },
     {
@@ -22,7 +24,9 @@
       "url": "https://github.com/typst/typst/releases/download/v0.15.1/typst-x86_64-unknown-linux-musl.tar.xz",
       "sha256": "a6d077d0a95eed5a2eba715b2dae06be954f624ccbf85758a03f389ded33118c",
       "members": [
-        "typst-x86_64-unknown-linux-musl/typst"
+        "typst-x86_64-unknown-linux-musl/typst",
+        "typst-x86_64-unknown-linux-musl/LICENSE",
+        "typst-x86_64-unknown-linux-musl/NOTICE"
       ]
     },
     {
@@ -45,7 +49,8 @@
       "url": "https://github.com/jesseduffield/lazygit/releases/download/v0.66.3/lazygit_0.66.3_linux_x86_64.tar.gz",
       "sha256": "0a23f429a95f0d09db298b3c291536d818de066aa5a85c255806f0490ff6656b",
       "members": [
-        "lazygit"
+        "lazygit",
+        "LICENSE"
       ]
     },
     {
@@ -53,7 +58,8 @@
       "url": "https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_linux_amd64.tar.gz",
       "sha256": "a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033",
       "members": [
-        "gh_2.106.0_linux_amd64/bin/gh"
+        "gh_2.106.0_linux_amd64/bin/gh",
+        "gh_2.106.0_linux_amd64/LICENSE"
       ]
     },
     {
@@ -69,7 +75,10 @@
       "url": "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz",
       "sha256": "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0",
       "members": [
-        "ripgrep-16.0.0-x86_64-unknown-linux-musl/rg"
+        "ripgrep-16.0.0-x86_64-unknown-linux-musl/rg",
+        "ripgrep-16.0.0-x86_64-unknown-linux-musl/LICENSE-MIT",
+        "ripgrep-16.0.0-x86_64-unknown-linux-musl/UNLICENSE",
+        "ripgrep-16.0.0-x86_64-unknown-linux-musl/COPYING"
       ]
     },
     {
@@ -77,7 +86,9 @@
       "url": "https://github.com/sharkdp/fd/releases/download/v10.5.2/fd-v10.5.2-x86_64-unknown-linux-musl.tar.gz",
       "sha256": "7e2d07fa2b8807642aaec67b7e2972a9fbe4db26fcb340a7372392db42b26694",
       "members": [
-        "fd-v10.5.2-x86_64-unknown-linux-musl/fd"
+        "fd-v10.5.2-x86_64-unknown-linux-musl/fd",
+        "fd-v10.5.2-x86_64-unknown-linux-musl/LICENSE-APACHE",
+        "fd-v10.5.2-x86_64-unknown-linux-musl/LICENSE-MIT"
       ]
     },
     {
@@ -85,7 +96,8 @@
       "url": "https://github.com/ajeetdsouza/zoxide/releases/download/v0.10.0/zoxide-0.10.0-x86_64-unknown-linux-musl.tar.gz",
       "sha256": "2d93385b99f3e82cf2701609a1bffcad863fbeb75aa3fe7eb6be4d29be68b1ae",
       "members": [
-        "zoxide"
+        "zoxide",
+        "LICENSE"
       ]
     }
   ],
@@ -100,11 +112,13 @@
     },
     {
       "name": "termpdf",
+      "notice": "termpdf-PDFIUM-NOTICES.txt",
       "url": "https://github.com/NiJingzhe/TermPDF/releases/download/v0.5.0/termpdf-0.5.0-aarch64-apple-darwin.tar.gz",
       "sha256": "da1806002bf20bc523e700ffbf74f8783582f57db5a316e595ac1f09a973e406",
       "members": [
         "termpdf-0.5.0-aarch64-apple-darwin/termpdf",
-        "termpdf-0.5.0-aarch64-apple-darwin/libpdfium.dylib"
+        "termpdf-0.5.0-aarch64-apple-darwin/libpdfium.dylib",
+        "termpdf-0.5.0-aarch64-apple-darwin/LICENSE"
       ]
     },
     {
@@ -127,7 +141,8 @@
       "url": "https://github.com/jesseduffield/lazygit/releases/download/v0.66.3/lazygit_0.66.3_darwin_arm64.tar.gz",
       "sha256": "6873e6b7a538b521c4d7ff3f76ec49e6dcafa41e6053a6aae33c12f62663e163",
       "members": [
-        "lazygit"
+        "lazygit",
+        "LICENSE"
       ]
     },
     {
@@ -136,7 +151,8 @@
       "sha256": "22b2b723dfbc69b6022b1b08604ff51c0db5aa8b6774b4ced1a47b8413a995d6",
       "zip": true,
       "members": [
-        "gh_2.106.0_macOS_arm64/bin/gh"
+        "gh_2.106.0_macOS_arm64/bin/gh",
+        "gh_2.106.0_macOS_arm64/LICENSE"
       ]
     }
   ]
