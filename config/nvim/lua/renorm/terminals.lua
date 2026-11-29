@@ -11,7 +11,7 @@ local closed_windows = {}
 local refreshed, scheduled = false, false
 local save_timer
 local pointer, terminal_exit
-local tab_press, drop_marker
+local tab_press
 local tab_order = {}
 local history_request
 local focused_win, focused_buf
@@ -1250,36 +1250,93 @@ local function tab_at(pos)
   local state = require("bufferline.state")
   local first = state.left_offset_size + 1
   for _, component in ipairs(state.visible_components) do
-    if pos.screencol >= first and pos.screencol < first + component.length then return component.id, first end
+    if pos.screencol >= first and pos.screencol < first + component.length then return component.id end
     first = first + component.length
   end
 end
 
-local function mark_drop(column)
-  if not column then
-    if drop_marker and api.nvim_win_is_valid(drop_marker) then api.nvim_win_close(drop_marker, true) end
-    drop_marker = nil
-    return
+-- Decorate the pinned Bufferline renderer's buffer spans in place. Its
+-- opening and closing click markers are identical, with a separate close
+-- handler inside the span.
+function M.tabline()
+  local line = _G.nvim_bufferline()
+  local press = tab_press
+  if not press or not press.dragged then return line end
+
+  local state = require("bufferline.state")
+  local icon = require("bufferline.config").options.indicator.icon
+  local drop = "%#RenormTabDrop#" .. icon
+  local before, after
+  if press.target and press.target ~= press.buf then
+    local tabs = ordered_tabs()
+    local from, to = vim.fn.index(tabs, press.buf), vim.fn.index(tabs, press.target)
+    if from >= 0 and to >= 0 then
+      if from > to then
+        before = press.target
+      else
+        for i, component in ipairs(state.visible_components) do
+          if component.id == press.target then
+            local next_tab = state.visible_components[i + 1]
+            if next_tab then before = next_tab.id else after = press.target end
+            break
+          end
+        end
+      end
+    end
   end
-  local config = { relative = "editor", row = 1, col = column - 1, width = 1, height = 1,
-    focusable = false, mouse = false, style = "minimal", zindex = 160 }
-  if drop_marker and api.nvim_win_is_valid(drop_marker) then
-    api.nvim_win_set_config(drop_marker, config)
-    return
+
+  local cursor, parts = 1, {}
+  for _, component in ipairs(state.visible_components) do
+    local id = component.id
+    if id == press.buf or id == before or id == after then
+      local click = ("%%%d@v:lua.___bufferline_private.handle_click@"):format(id)
+      local _, start = line:find(click, cursor, true)
+      local finish, last
+      if start then finish, last = line:find(click, start + 1, true) end
+      if finish then
+        local body = line:sub(start + 1, finish - 1)
+        local indicator, rest = body:match("^(%%#[^#]+#)(.*)$")
+        local glyph = rest and rest:sub(1, #icon) == icon and icon or " "
+        if indicator and rest:sub(1, #glyph) == glyph then
+          if id == press.buf then
+            body = body:gsub("%%#BufferLine(%w+)#", function(group)
+              if group:match("^Separator") then return end
+              return group == "IndicatorSelected" and "%#RenormTabDragIndicator#" or "%#RenormTabDrag#"
+            end)
+          end
+          if id == before then
+            body = body:gsub("^%%#[^#]+#", "", 1)
+            body = drop .. body:sub(#glyph + 1)
+          end
+        end
+        parts[#parts + 1] = line:sub(cursor, start) .. body .. line:sub(finish, last)
+        cursor = last + 1
+        if id == after then
+          local suffix = line:sub(cursor)
+          local hl, blank = suffix:match("^(%%#BufferLineTruncMarker#)( )")
+          if blank then
+            parts[#parts + 1] = drop .. hl
+            cursor = cursor + #hl + #blank
+          elseif suffix:sub(1, #"%#BufferLineFill#%=") == "%#BufferLineFill#%=" then
+            -- The alignment directive supplies the blank cell, if there is room.
+            local fill = cursor + #"%#BufferLineFill#"
+            local unaligned = line:sub(1, fill - 1) .. line:sub(fill + 2)
+            local occupied = api.nvim_eval_statusline(unaligned, { use_tabline = true }).width
+            if occupied < vim.o.columns then parts[#parts + 1] = drop end
+          end
+        end
+      end
+    end
   end
-  local buf = api.nvim_create_buf(false, true)
-  vim.bo[buf].bufhidden = "wipe"
-  api.nvim_buf_set_lines(buf, 0, -1, false, { "▴" })
-  config.noautocmd = true
-  drop_marker = api.nvim_open_win(buf, false, config)
-  vim.wo[drop_marker].winhighlight = "NormalFloat:Title"
+  parts[#parts + 1] = line:sub(cursor)
+  return table.concat(parts)
 end
 
 local function cancel_press()
   local press = tab_press
   tab_press = nil
   if press then
-    mark_drop()
+    if press.dragged then vim.schedule(vim.cmd.redrawtabline) end
     require("renorm.menu").restore(press.context)
   end
 end
@@ -1316,15 +1373,18 @@ function M.setup()
     elseif tab_press and (mouse == "<LeftDrag>" or mouse == "<LeftRelease>") then
       local press, pos = tab_press, vim.fn.getmousepos()
       press.dragged = press.dragged or pos.screenrow ~= 1 or math.abs(pos.screencol - press.column) >= 2
-      local target, column = tab_at(pos)
+      local target = tab_at(pos)
       if mouse == "<LeftDrag>" then
         vim.schedule(function()
-          if tab_press == press then mark_drop(press.dragged and target ~= press.buf and column or nil) end
+          if tab_press == press and press.dragged then
+            press.target = target
+            vim.cmd.redrawtabline()
+          end
         end)
       else
         tab_press, pointer = nil, nil
         vim.schedule(function()
-          mark_drop()
+          if press.dragged then vim.cmd.redrawtabline() end
           if api.nvim_get_current_win() == press.context.source and api.nvim_get_current_buf() == press.context.buf then
             if press.dragged and target then reorder(press.buf, target)
             elseif not press.dragged and target == press.buf then M.click(press.buf) end

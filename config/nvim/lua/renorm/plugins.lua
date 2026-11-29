@@ -76,7 +76,12 @@ local plugins = {
   end },
   { "nvim-mini/mini.pairs", event = "InsertEnter", opts = {} },
   { "lewis6991/gitsigns.nvim", event = { "BufReadPre", "BufNewFile" }, opts = {} },
-  { "akinsho/bufferline.nvim", event = "VimEnter", opts = {
+  { "akinsho/bufferline.nvim", event = "VimEnter", config = function(_, opts)
+    require("bufferline").setup(opts)
+    if vim.env.RENORM_WORKSPACE then
+      vim.o.tabline = "%!v:lua.require'renorm.terminals'.tabline()"
+    end
+  end, opts = {
     options = {
       show_buffer_icons = false,
       persist_buffer_sort = false,

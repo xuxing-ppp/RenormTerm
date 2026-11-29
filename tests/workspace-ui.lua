@@ -47,8 +47,128 @@ local function trash_roundtrip(picker, path)
   select_path(picker, path)
 end
 
+local function tab_drag_feedback(terminals)
+  vim.cmd.edit("drag-a.txt")
+  vim.cmd.badd("drag-b.txt")
+  vim.cmd.badd("drag-c.txt")
+  local state = require("bufferline.state")
+  local function snapshot()
+    return api.nvim_eval_statusline(vim.o.tabline, { use_tabline = true, highlights = true })
+  end
+  local function column(view, label)
+    local first = assert(view.str:find(label, 1, true), label)
+    return vim.fn.strdisplaywidth(view.str:sub(1, first - 1)) + 1
+  end
+  local function highlight(view, col)
+    local result
+    local byte = vim.fn.byteidx(view.str, col - 1)
+    for _, item in ipairs(view.highlights) do
+      if item.start > byte then break end
+      result = item.group
+    end
+    return result
+  end
+  local baseline = snapshot()
+  local entries = vim.tbl_map(function(tab) return tab.id end, state.visible_components)
+  assert(#entries == 3)
+  api.nvim_set_current_buf(entries[1])
+  baseline = snapshot()
+  local labels, starts = {}, {}
+  local start = state.left_offset_size + 1
+  for i, tab in ipairs(state.visible_components) do
+    labels[i] = vim.fn.fnamemodify(api.nvim_buf_get_name(tab.id), ":t")
+    starts[i] = start
+    start = start + tab.length
+  end
+  local mouse = vim.fn.getmousepos
+  local pos = {}
+  vim.fn.getmousepos = function() return pos end
+  local function point(col, row)
+    pos = { screenrow = row or 1, screencol = col }
+  end
+  local function event(key, col, row)
+    point(col, row)
+    api.nvim_feedkeys(api.nvim_replace_termcodes(key, true, false, true), "mx", false)
+  end
+  local function begin(i)
+    point(column(baseline, labels[i]))
+    terminals.press(entries[i])
+  end
+  local function feedback(i, col, marker)
+    event("<LeftDrag>", col)
+    local view
+    wait("tab drag feedback", function()
+      view = snapshot()
+      return highlight(view, column(view, labels[i])) == "RenormTabDrag"
+        and (not marker or highlight(view, marker) == "RenormTabDrop")
+    end)
+    assert(view.width == baseline.width)
+    for _, label in ipairs(labels) do assert(column(view, label) == column(baseline, label)) end
+    assert(api.nvim_get_current_buf() == entries[1])
+    if not marker then
+      for _, item in ipairs(view.highlights) do assert(item.group ~= "RenormTabDrop") end
+    end
+    return view
+  end
+
+  begin(3)
+  feedback(3, column(baseline, labels[3]) + 2)
+  feedback(3, column(baseline, labels[1]), starts[1])
+  event("<LeftRelease>", column(baseline, labels[1]), 3)
+  wait("outside release clears feedback", function() return vim.deep_equal(snapshot(), baseline) end)
+
+  begin(1)
+  local middle = feedback(1, column(baseline, labels[2]), starts[3])
+  assert(highlight(middle, starts[1]) == "RenormTabDragIndicator")
+  feedback(1, column(baseline, labels[3]), start - 1)
+  api.nvim_exec_autocmds("FocusLost", {})
+  assert(vim.deep_equal(snapshot(), baseline))
+
+  local columns = vim.o.columns
+  vim.o.columns = starts[3] + 6
+  local narrow = snapshot()
+  assert(#state.visible_components == 2 and not narrow.str:find(labels[3], 1, true))
+  begin(1)
+  local target_col = column(narrow, labels[2])
+  event("<LeftDrag>", target_col)
+  wait("drop marker uses truncation padding", function()
+    local view = snapshot()
+    return highlight(view, starts[3] - 1) == "RenormTabDrop"
+      and column(view, labels[2]) == target_col
+      and view.width == narrow.width
+      and view.str:gsub(require("bufferline.config").options.indicator.icon, " ", 2)
+        == narrow.str:gsub(require("bufferline.config").options.indicator.icon, " ", 1)
+  end)
+  api.nvim_exec_autocmds("FocusLost", {})
+  assert(vim.deep_equal(snapshot(), narrow))
+  vim.o.columns = columns
+  snapshot()
+
+  begin(3)
+  feedback(3, column(baseline, labels[1]), starts[1])
+  event("<LeftRelease>", column(baseline, labels[1]))
+  wait("drop matches preview", function()
+    local view = snapshot()
+    return column(view, labels[3]) < column(view, labels[1])
+      and highlight(view, column(view, labels[3])) ~= "RenormTabDrag"
+  end)
+  assert(api.nvim_get_current_buf() == entries[1])
+  local moved = snapshot()
+  point(column(moved, labels[3]))
+  terminals.press(entries[3])
+  event("<LeftDrag>", column(moved, labels[2]))
+  wait("rightward drop previews the last position", function()
+    local view = snapshot()
+    return highlight(view, start - 1) == "RenormTabDrop"
+  end)
+  event("<LeftRelease>", column(moved, labels[2]))
+  wait("rightward drop restores the original order", function() return vim.deep_equal(snapshot(), baseline) end)
+  vim.fn.getmousepos = mouse
+end
+
 local function test()
   local terminals = require("renorm.terminals")
+  if vim.env.RENORM_TEST_TAB_DRAG == "1" then return tab_drag_feedback(terminals) end
   local function welcome() return vim.bo.filetype == "renorm_welcome" end
   local function explorer() return Snacks.picker.get({ source = "explorer" })[1] end
   if vim.env.RENORM_BROWSE_RESULT then

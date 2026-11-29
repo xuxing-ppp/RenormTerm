@@ -42,6 +42,16 @@ function M.setup()
     set("SnacksPickerPrompt", p.accent, nil, true)
     set("SnacksPickerMatch", p.accent, nil, true)
     set("SnacksPickerIdx", p.accent)
+    local dark = vim.o.background == "dark"
+    local tint = dark and "#203138" or "#e0eff2"
+    local indexed_tint = dark and 236 or 254
+    vim.api.nvim_set_hl(0, "RenormTabDrag", {
+      fg = hex(p.accent), ctermfg = p.accent, bg = tint, ctermbg = indexed_tint,
+    })
+    vim.api.nvim_set_hl(0, "RenormTabDragIndicator", {
+      fg = "#ffffff", ctermfg = 15, bg = tint, ctermbg = indexed_tint,
+    })
+    set("RenormTabDrop", p.accent)
     set("RenormDanger", p.danger, nil, true)
   end
 
