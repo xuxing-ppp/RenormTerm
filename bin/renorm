@@ -482,11 +482,19 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
     if not maintain:
         previous = {name: path for name, path in previous.items() if Path(path).is_absolute() or
                     overrides.get(name, default) == "private"}
+    scan_policies = {name: overrides.get(name, default) for name in required_names}
+    if options.update or options.local:
+        for name, value in previous.items():
+            if name not in required_names or value is None:
+                continue
+            path = Path(value)
+            scan_policies[name] = ("private" if (not path.is_absolute()
+                                                or path.is_relative_to(RUNTIME_DATA))
+                                   else "shared")
     selected, conflicts = deps.scan(previous, promote, full=not options.dry_run or
                                      bool(getattr(options, "full_scan", False)),
-                                     signatures=saved.get("verified"), names=required_names,
-                                     policies={name: overrides.get(name, default)
-                                               for name in required_names})
+                                     signatures=saved.get("verified"),
+                                     names=sorted(required_names), policies=scan_policies)
     for name, provider in providers.items():
         if provider["provider"] == "shared" and provider["shared"]:
             selected[name] = Path(provider["shared"])
@@ -503,6 +511,7 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
         print("Reuse: " + ", ".join(reused))
 
     actions = {}
+    blockers = []
     core_missing = []
     for name in sorted(required_names - selected.keys()
                        | {n for n, path in selected.items() if path is None}):
@@ -547,6 +556,20 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
                      f"; Ubuntu package: sudo apt-get install {package}" if package else "")
                   + (f"; verified release: {release['url']}" if release else ""))
         actions[name] = (method, package)
+        if method == "manual" and not (options.update or options.local):
+            if mode == "private" and not (release or name in deps.mason):
+                blockers.append(f"{name}: private installation is not provided by RenormTerm")
+            elif mode == "shared" and not (release or name in deps.brew or package):
+                blockers.append(f"{name}: no compatible shared installation backend is available")
+            elif mode == "manual":
+                blockers.append(f"{name}: manual installation is required")
+            else:
+                hint = (f"Homebrew: brew install {package}" if name in deps.brew else
+                        f"Ubuntu package: sudo apt-get install {package}" if package else
+                        f"verified release: {release['url']}" if release else "")
+                blockers.append(f"{name}: install a compatible version and rerun"
+                                + (f" ({hint})" if hint else ""))
+    options.plan_blockers = blockers
 
     for name in sorted(set(refresh)):
         if name not in deps.releases or name not in required_names:
@@ -622,8 +645,8 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
     operations = renorm_deps.apt_plan("install", apt) if apt else []
     if options.dry_run:
         return deps, selected, actions, {"default": default, "overrides": overrides}
-    if not options.update and any(method == "manual" for method, _ in actions.values()):
-        raise RuntimeError("Dependencies need attention. Use renorm install with the appropriate mode or --dep override")
+    if blockers:
+        raise RuntimeError("Dependencies need attention: " + "; ".join(blockers))
     explicit = bool(getattr(options, "mode", None) or getattr(options, "dep", None)
                     or getattr(options, "preset", None) or getattr(options, "feature", None)
                     or getattr(options, "language", None) or getattr(options, "component", None))
@@ -774,8 +797,20 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
     choices = {name: deps.encode(path) for name, path in selected.items() if path is not None}
     private = sorted({name for name, (method, _) in actions.items() if method == "private"} | set(refresh))
     saved = deps.saved()
-    verified = {name: renorm_deps.signature(path) for name, path in selected.items()
-                if path is not None}
+    saved_verified = saved.get("verified", {}) if isinstance(saved.get("verified"), dict) else {}
+    saved_selected = saved.get("selected", {}) if isinstance(saved.get("selected"), dict) else {}
+    changed = set(private) | {name for name, (method, _) in actions.items()
+                              if method in ("shared", "shared-refresh", "brew", "apt")}
+    verified = {}
+    for name, path in selected.items():
+        if path is None:
+            continue
+        encoded = deps.encode(path)
+        if name in changed or saved_selected.get(name) != encoded:
+            verified[name] = renorm_deps.signature(path)
+        elif name in saved_verified:
+            # Keep pending verification state for untouched external content.
+            verified[name] = saved_verified[name]
     repair = host.DARWIN and needs_lua_launcher_repair(RUNTIME_DATA)
     native_stale = False
     if host.DARWIN:
@@ -827,11 +862,28 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
             archive = archives / deps.releases[name]["url"].rsplit("/", 1)[-1] if archives else None
             entry = deps.unpack(name, path, archive if archive and archive.is_file() else None)
             choices[name] = str(entry.relative_to(stage))
+        for name in private:
+            value = choices.get(name)
+            if value is not None and name in deps.releases and not Path(value).is_absolute():
+                # Record the pin only after the archive was unpacked and verified.
+                releases[name] = deps.releases[name]["sha256"]
         for name, target in choices.items():
-            if not Path(target).is_absolute():
+            if not Path(target).is_absolute() and name in changed:
                 verified[name] = renorm_deps.signature(stage / target)
-        aliases = {name: deps.mason[name]["executable"] for name in choices
-                   if name in deps.mason}
+        aliases = {}
+        for name in choices:
+            if name not in deps.mason:
+                continue
+            info = deps.mason[name]
+            value = choices[name]
+            base = Path(value) if Path(value).is_absolute() else stage / value
+            aliases[info["executable"]] = value
+            version_tool = info.get("version_executable")
+            if version_tool:
+                sibling = base.parent / version_tool
+                if sibling.is_file():
+                    aliases[version_tool] = (str(sibling) if sibling.is_absolute()
+                                             else str(sibling.relative_to(stage)))
         renorm_deps.write_selection(stage, choices, {"policy": policy, "selected": choices,
                                                      "verified": verified, "releases": releases},
                                     aliases=aliases)

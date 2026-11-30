@@ -69,9 +69,11 @@ class Catalog:
                                        + ", ".join(sorted(unknown)))
 
     def tool_names(self):
+        runtime = {tool for info in self.mason.values()
+                   for tool in info.get("runtime", [])}
         return (set(self.core) | {tool for feature in self.features.values()
                                   for tool in feature.get("tools", [])}
-                | set(self.mason))
+                | set(self.mason) | runtime)
 
     def feature_applies(self, feature, platform):
         return platform in feature.get("platforms", ["linux", "darwin"])

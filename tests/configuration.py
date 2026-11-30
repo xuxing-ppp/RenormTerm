@@ -52,6 +52,18 @@ class CatalogTests(unittest.TestCase):
     def setUp(self):
         self.catalog = Catalog(ROOT)
 
+    def test_tool_names_include_declared_language_runtime(self):
+        names = self.catalog.tool_names()
+        self.assertIn("node", names)
+        self.assertIn("npm", names)
+        config = self.catalog.default_config()
+        config["dependencies"]["overrides"] = {"node": "shared", "npm": "shared"}
+        normalized = self.catalog.normalized(config)
+        self.assertEqual(normalized["dependencies"]["overrides"],
+                         {"node": "shared", "npm": "shared"})
+        config["languages"]["python"]["lsp"] = True
+        self.assertTrue({"node", "npm"} <= self.catalog.required_tools(config, "linux"))
+
     def test_tool_usage_includes_core_and_language_runtime(self):
         config = self.catalog.default_config()
         config["languages"]["python"]["lsp"] = True

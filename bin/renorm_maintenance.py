@@ -70,10 +70,24 @@ class Context:
         path = Path(value)
         return path if path.is_absolute() else self.app.RUNTIME_DATA / path
 
+    def selection_policies(self):
+        result = {}
+        for name, value in self.choices.items():
+            if value is None:
+                continue
+            path = Path(value)
+            result[name] = ("private" if (not path.is_absolute()
+                                          or path.is_relative_to(self.app.RUNTIME_DATA))
+                            else "shared")
+        return result
+
     def installed(self):
-        names = set(self.deps.selected_state(self.choices))
+        states = self.deps.selected_state(self.choices)
+        names = {name for name, state in states.items() if state.get("compatible")}
+        policies = self.selection_policies()
         for name in self.required_names - names:
-            found, _ = self.deps.scan(self.choices, quiet=True, names=[name])
+            found, _ = self.deps.scan(self.choices, quiet=True, names=[name],
+                                      policies=policies)
             names.update(found)
         mason = {}
         for name in self.required_mason:
@@ -241,7 +255,8 @@ def status(app):
     """Return the dependency inventory shared by ``renorm deps`` and the Manager."""
     context = Context(app)
     selected, _ = context.deps.scan(context.choices, quiet=True,
-                                    names=sorted(context.required_names))
+                                    names=sorted(context.required_names),
+                                    policies=context.selection_policies())
     states = context.deps.selected_state(selected)
     installed, mason = context.installed()
     inventory = context.inventory()
@@ -462,6 +477,20 @@ def current_mason_selection(context):
         if state["private"]:
             result.append(name)
     return result
+
+
+def locked_update_blockers(app):
+    """Return reasons a locked runtime update cannot proceed."""
+    try:
+        result = sp.run(["git", "-C", str(app.ROOT), "status", "--porcelain"],
+                        capture_output=True, text=True)
+    except (OSError, sp.SubprocessError) as error:
+        return ["Cannot inspect the RenormTerm Git worktree: " + str(error)]
+    if result.returncode:
+        return ["Cannot inspect the RenormTerm Git worktree: "
+                + (result.stderr.strip() or f"exit {result.returncode}")]
+    return (["Commit local changes before applying a locked update."]
+            if result.stdout.strip() else [])
 
 
 def plan_update(app):

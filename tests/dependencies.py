@@ -289,6 +289,61 @@ class DependencyTests(unittest.TestCase):
             self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None,
                                                     "private", set()), "manual")
 
+    def test_macos_private_release_does_not_replace_existing_shared_tool(self):
+        shared = self.public / "fzf"
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        shared.write_text("#!/bin/sh\n"
+                          "case \"$1\" in --version) echo 0.75.0 ;; "
+                          "--help) echo --bash ;; *) echo ok ;; esac\n")
+        shared.chmod(0o755)
+        self.deps.base_path = [self.public]
+        self.deps.names = ["fzf"]
+        self.deps.libraries = {}
+        with patch.object(app.host, "DARWIN", True), patch.object(app.host, "LINUX", False):
+            self.assertIn("fzf", self.deps.releases)
+            selected, _ = self.deps.scan()
+        self.assertEqual(selected["fzf"], shared)
+
+    def test_mason_shared_compatibility_and_versions_are_independent(self):
+        self.deps.base_path = [self.public]
+        shared = self.tool(self.public / "pyright-langserver", "pyright 9.9.9")
+        version_tool = self.tool(self.public / "pyright", "pyright 9.9.9")
+        state = self.deps.mason_state("pyright")
+        self.assertEqual(state["shared"], shared)
+        self.assertEqual(self.deps.mason_version("pyright", shared, private=False),
+                         "pyright 9.9.9")
+
+        package = self.runtime / "mason/packages/pyright"
+        package.mkdir(parents=True)
+        (package / "mason-receipt.json").write_text(json.dumps({
+            "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
+        private = self.tool(self.runtime / "mason/bin/pyright-langserver", "private")
+        self.tool(self.runtime / "mason/bin/pyright", "private")
+        state = self.deps.mason_state("pyright")
+        self.assertEqual(state["private"], private)
+        self.assertEqual(self.deps.mason_version("pyright", private, private=True), "1.1.414")
+        self.assertEqual(self.deps.mason_provider("pyright", "private")["provider"], "private")
+
+        version_tool.write_text("#!/bin/sh\nexit 1\n")
+        version_tool.chmod(0o755)
+        state = self.deps.mason_state("pyright")
+        self.assertIsNone(state["shared"])
+        private.unlink()
+        state = self.deps.mason_state("pyright")
+        self.assertIsNone(state["shared"])
+        self.assertEqual(self.deps.mason_provider("pyright", "auto")["provider"], "mason")
+
+    def test_shared_policy_never_falls_back_to_a_private_release(self):
+        with patch.object(self.deps, "policy_capabilities", return_value={
+                "auto": True, "shared": False, "private": True,
+                "shared_backend": False, "private_backend": True,
+                "shared_existing": False, "private_existing": False,
+                "release": True, "brew": False, "apt": False, "mason": False,
+                "brew_available": False, "apt_available": False}):
+            method = app.dependency_backend(self.deps, "fzf", "fzf",
+                                            self.deps.releases["fzf"], "shared", set())
+        self.assertEqual(method, "manual")
+
     def test_policy_capabilities_match_private_and_shared_backends(self):
         capabilities = self.deps.policy_capabilities("nvim")
         self.assertTrue(capabilities["private"])

@@ -67,6 +67,7 @@ class ManagerUI:
         self.status_time = 0
         self.sizes = None
         self.plan_cache = {}
+        self._capability_cache = {}
         self.last_output = None
         self.revision = renorm_manager.revision(app)
         self.branch = renorm_manager.branch(app)
@@ -80,6 +81,9 @@ class ManagerUI:
         self._row_positions = {}
         self._nav_positions = {}
         self.expanded_languages = set()
+        self.nav_expanded = set()
+        self.nav_last = {}
+        self._review_action_hit = None
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -220,6 +224,7 @@ class ManagerUI:
             self.status_error = str(error)
         self.sizes = None
         self.plan_cache.clear()
+        self._capability_cache.clear()
         self._rows_cache.clear()
         if not initial:
             self._set_notice("Reloaded configuration and dependency state")
@@ -239,7 +244,9 @@ class ManagerUI:
         return policy.get("overrides", {}).get(name, policy.get("default", "auto"))
 
     def _policy_capabilities(self, name):
-        return self._deps().policy_capabilities(name)
+        if name not in self._capability_cache:
+            self._capability_cache[name] = self._deps().policy_capabilities(name)
+        return self._capability_cache[name]
 
     def _policy_options(self, name):
         capabilities = self._policy_capabilities(name)
@@ -249,6 +256,45 @@ class ManagerUI:
         if capabilities["private"]:
             options.append("private")
         return options
+
+    def _migration_targets(self, name, entry=None):
+        if name in self.catalog.mason:
+            return []
+        deps = self._deps()
+        if name not in deps.releases:
+            return []
+        if entry is None:
+            entry = (self._tool_entries(self.base_config)[0].get(name) or {})
+        if not entry.get("installed", entry.get("source") is not None):
+            return []
+        current = entry.get("source")
+        capabilities = self._policy_capabilities(name)
+        options = []
+        if current != "shared" and capabilities["shared"]:
+            options.append(("shared", "Use Shared"))
+        if current != "private" and capabilities["private"]:
+            options.append(("private", "Use Private"))
+        return options
+
+    def _policy_suggestions(self, config=None):
+        config = config or self.stage
+        deps = self._deps()
+        result = {"overrides": {}, "items": []}
+        if not hasattr(deps, "policy_capabilities"):
+            return result
+        names = getattr(deps, "names", set())
+        mason = getattr(deps, "mason", {})
+        for name in sorted(self._required(config)):
+            if name not in names and name not in mason:
+                continue
+            policy = self._effective_policy(config, name)
+            if policy not in ("shared", "private"):
+                continue
+            if self._policy_capabilities(name)[policy]:
+                continue
+            result["items"].append((name, policy, "auto"))
+            result["overrides"][name] = "auto"
+        return result
 
     def _tool_entries(self, config):
         data = self._status()
@@ -312,6 +358,12 @@ class ManagerUI:
     def _dirty(self):
         return self.stage != self.base_config
 
+    def _pending_changes(self):
+        diff = self._config_diff()
+        return (len(diff["features"]) + len(diff["components"])
+                + len(diff["policies"]) + (1 if diff["default"] else 0)
+                + (1 if diff["python"] else 0))
+
     def _config_digest(self):
         return renorm_manager.snapshot_digest(self.base_snapshot)
 
@@ -367,10 +419,13 @@ class ManagerUI:
     def _cycle_policy(self, name):
         options = self._policy_options(name)
         current = self._effective_policy(self.stage, name)
+        if not options:
+            self._set_notice("No supported policy is available for " + name, "warning")
+            return
         if current not in options:
-            options.append(current)
-        index = options.index(current) if current in options else 0
-        target = options[(index + 1) % len(options)]
+            target = options[0]
+        else:
+            target = options[(options.index(current) + 1) % len(options)]
         policy = self.stage["dependencies"]
         default = policy.get("default", "auto")
         if target == default:
@@ -379,6 +434,18 @@ class ManagerUI:
             policy.setdefault("overrides", {})[name] = target
         self._after_edit()
         self._set_notice(f"{name}: {target} (staged)")
+
+    def _fix_policies(self):
+        suggestions = self._policy_suggestions(self.stage)
+        if not suggestions["items"]:
+            self._set_notice("All configured policies have a supported backend", "hint")
+            return
+        overrides = self.stage.setdefault("dependencies", {}).setdefault("overrides", {})
+        overrides.update(suggestions["overrides"])
+        self._after_edit()
+        self._capability_cache.clear()
+        self._set_notice(f"{len(suggestions['items'])} incompatible policy item(s) set to Auto "
+                         "(staged)", "warning")
 
     def _config_diff(self):
         result = {"features": [], "components": [], "policies": [], "python": None,
@@ -411,6 +478,32 @@ class ManagerUI:
             result["python"] = (before, after)
         return result
 
+    def _nav_staged(self, section):
+        page, sub = section
+        diff = self._config_diff()
+        if page == "features":
+            if sub is None:
+                return bool(diff["features"] or diff["components"])
+            if sub == "language":
+                return bool(diff["components"])
+            names = {feature["name"] for feature in self.catalog.features.values()
+                     if feature.get("group") == sub
+                     and feature["name"] in {name for name, _enabled in diff["features"]}}
+            return bool(names)
+        if page == "dependencies":
+            policy_names = {name for name, _before, _after in diff["policies"]}
+            if sub is None:
+                return bool(diff["policies"] or diff["default"] or diff["python"])
+            if sub == "core":
+                return bool(diff["python"] or diff["default"]
+                            or (policy_names & set(self.catalog.core)))
+            if sub == "optional":
+                return bool((policy_names - set(self.catalog.core)
+                             - set(self.catalog.mason)))
+            if sub == "language-tools":
+                return bool(policy_names & set(self.catalog.mason))
+        return False
+
     def _prune_items(self, config):
         try:
             deps = self._deps()
@@ -422,20 +515,84 @@ class ManagerUI:
 
     # -- layout ------------------------------------------------------------
 
+    def _nav_children(self, page):
+        if page == "features":
+            return [("language", "Language Support"), ("preview", "Preview & Docs"),
+                    ("integrations", "Integrations")]
+        if page == "dependencies":
+            return [("core", "Core Dependencies"), ("optional", "Optional Dependencies"),
+                    ("language-tools", "Language Tools")]
+        if page == "maintenance":
+            return [("update", "Runtime Changes"), ("diagnostics", "Diagnostics"),
+                    ("duplicates", "Find Duplicates"), ("relocate", "Relocate Shared"),
+                    ("clean", "Clean Up"), ("uninstall", "Uninstall")]
+        return []
+
     def _nav(self):
-        return [
-            {"label": "Overview", "section": ("overview", None)},
-            {"label": "Features", "section": ("features", None)},
-            {"label": "Dependencies", "section": ("dependencies", None)},
-            {"label": "Maintenance", "section": ("maintenance", None)},
-        ]
+        items = [{"label": "Overview", "section": ("overview", None), "depth": 0,
+                  "parent": False}]
+        for page, label in (("features", "Features"), ("dependencies", "Dependencies"),
+                            ("maintenance", "Maintenance")):
+            children = self._nav_children(page)
+            expanded = page in self.nav_expanded
+            items.append({"label": label, "section": (page, None), "depth": 0,
+                          "parent": bool(children), "page": page, "expanded": expanded})
+            if expanded:
+                items.extend({"label": child, "section": (page, identifier), "depth": 2,
+                              "parent": False, "page": page}
+                             for identifier, child in children)
+        return items
 
     def _nav_section_index(self, section):
+        for index, item in enumerate(self._nav()):
+            if item["section"] == section:
+                return index
         page = page_of(section)
         for index, item in enumerate(self._nav()):
-            if page_of(item["section"]) == page:
+            if page_of(item["section"]) == page and item["section"][1] is None:
                 return index
         return 0
+
+    def _nav_width(self):
+        return max(22, min(28, 10 + max(
+            (item.get("depth", 0) + display_width(item["label"])
+             for item in self._nav()), default=0)))
+
+    def _ensure_nav(self, section):
+        page, sub = section
+        if sub is not None and self._nav_children(page):
+            self.nav_expanded.add(page)
+
+    def _default_sub(self, page):
+        return {"features": "language", "dependencies": "core",
+                "maintenance": "update"}.get(page)
+
+    def _nav_sub(self, page):
+        children = {identifier for identifier, _label in self._nav_children(page)}
+        sub = self.nav_last.get(page) or self._default_sub(page)
+        return sub if sub in children else (self._default_sub(page) or None)
+
+    def _remember_section(self, section):
+        page, sub = section
+        if sub is not None and self._nav_children(page):
+            self.nav_last[page] = sub
+
+    def _narrow_layout(self):
+        if self._screen is None:
+            return False
+        try:
+            return not self._wide(self._screen.getmaxyx()[1])
+        except curses.error:
+            return False
+
+    def _open_page(self, page, narrow=False):
+        sub = None if narrow and self._nav_children(page) else self._nav_sub(page)
+        self.section = (page, sub)
+        self._remember_section(self.section)
+        self._ensure_nav(self.section)
+        self.nav_index = self._nav_section_index(self.section)
+        self.detail = None
+        self.focus = "content"
 
     def _top_page(self):
         return page_of(self.section)
@@ -449,9 +606,11 @@ class ManagerUI:
             return self._detail_title()
         labels = {
             "overview": "Overview",
-            "features": "Features",
-            "dependencies": "Dependencies",
-            "maintenance": {"update": "Check for Updates",
+            "features": {"language": "Language Support", "preview": "Preview & Documents",
+                         "integrations": "Integrations"}.get(sub, "Features"),
+            "dependencies": {"core": "Core Dependencies", "optional": "Optional Dependencies",
+                             "language-tools": "Language Tools"}.get(sub, "Dependencies"),
+            "maintenance": {"update": "Review Runtime Changes",
                             "diagnostics": "Diagnostics",
                             "duplicates": "Find Duplicates",
                             "relocate": "Relocate Shared Tools",
@@ -467,12 +626,18 @@ class ManagerUI:
         if page == "overview":
             return "Manage your RenormTerm installation."
         if page == "features":
-            return "Choose the capabilities you need."
+            return {"language": "Choose language servers, formatters and linters.",
+                    "preview": "Choose document and media previews.",
+                    "integrations": "Choose Git and GitHub integration."}.get(
+                        sub, "Choose the capabilities you need.")
         if page == "dependencies":
-            return "Manage installation sources and versions."
+            return {"core": "Required for the RenormTerm runtime.",
+                    "optional": "Features and installed but disabled tools.",
+                    "language-tools": "Language servers, formatters and Mason packages."}.get(
+                        sub, "Manage installation sources and versions.")
         if page == "maintenance":
             return {
-                "update": "Review available application and runtime updates.",
+                "update": "Review version, archive, redeploy and synchronization changes.",
                 "diagnostics": "Check the health of your installation.",
                 "duplicates": "Review redundant shared and private installations.",
                 "relocate": "Migrate legacy shared installation paths.",
@@ -606,8 +771,6 @@ class ManagerUI:
         items = []
         if self.config_conflict:
             items.append(("warning", "Configuration changed in another session; reload with r"))
-        if self.config_source in ("migrated", "default"):
-            items.append(("warning", "Configuration was derived from the current deployment and has not been written"))
         if status:
             missing = set(status.get("missing", []))
             core_missing = sorted(missing & set(self.catalog.core))
@@ -632,7 +795,8 @@ class ManagerUI:
             updates = sorted(set(status.get("update", {}).get("refresh_private", []))
                              | set(status.get("update", {}).get("refresh_shared", [])))
             if updates:
-                items.append(("note", "Updates available for: " + ", ".join(updates)))
+                items.append(("note", f"{len(updates)} runtime component(s) require review: "
+                                      + ", ".join(updates)))
             python = status.get("python", {})
             if python.get("configured_error"):
                 items.append(("warning", "Python selection fallback: " + python["configured_error"]))
@@ -661,7 +825,7 @@ class ManagerUI:
             overall = ("error", "Runtime incomplete")
         elif not effective and python.get("error"):
             overall = ("error", "Runtime status unavailable")
-        elif self._attention_items():
+        elif any(role in ("warning", "error") for role, _text in self._attention_items()):
             overall = ("warning", "Runtime ready with attention")
         else:
             overall = ("ok", "Runtime ready")
@@ -712,57 +876,63 @@ class ManagerUI:
                     names.append(item)
         return ", ".join(names)
 
-    def _staged_features(self):
-        return {name for name, enabled in self._config_diff()["features"]}
+    def _section_overview_blocks(self, page, entries):
+        return [self._block("action", label=title, detail=detail,
+                            action="open-section", sub=page, name=identifier,
+                            button=False)
+                for identifier, title, detail in entries]
 
     def _feature_blocks(self):
-        blocks = []
-        blocks.append(self._block("action", label="Review & Apply",
-                                  detail="Review staged feature and dependency changes.",
-                                  action="config-review", button=True,
-                                  right="Staged" if self._dirty() else "No changes"))
+        sub = self.section[1]
         staged_features = {name for name, _enabled in self._config_diff()["features"]}
         staged_components = {name for name, _enabled in self._config_diff()["components"]}
-        blocks.append(self._block("section", text="Language Support",
-                                  note="Enter expands a language. Space toggles the whole language."))
-        for identifier, language in self.catalog.languages.items():
-            roles = language.get("components", {})
-            enabled = [bool(self.stage["languages"].get(identifier, {}).get(role))
-                       for role in roles]
-            state = ("on" if roles and all(enabled) else
-                     "off" if not any(enabled) else "mixed")
-            expanded = identifier in self.expanded_languages
-            count = sum(1 for value in enabled if value)
-            blocks.append(self._block(
-                "check", state=state, label=language["name"],
-                prefix=self._glyph("▾", "v") if expanded else self._glyph("▸", ">"),
-                right=f"{count}/{len(roles)} enabled",
-                indent=2, payload={"kind": "language", "id": identifier},
-                staged=any(name.startswith(language["name"] + " ")
-                           for name in staged_components)))
-            if expanded:
-                for role in roles:
-                    tools = language["components"][role]
-                    value = bool(self.stage["languages"].get(identifier, {}).get(role))
-                    blocks.append(self._block(
-                        "check", state="on" if value else "off",
-                        label=self._role_name(role), detail=", ".join(tools),
-                        indent=4,
-                        payload={"kind": "component", "id": identifier, "role": role},
-                        staged=f"{language['name']} {role.upper()}" in staged_components))
-        for group, title, note in (
-                ("preview", "Preview & Documents", "Document and media previews."),
-                ("integrations", "Integrations", "Git and GitHub integration.")):
-            blocks.append(self._block("section", text=title, note=note))
+        if sub is None:
+            if not self._narrow_layout():
+                return [self._block(
+                    "note", text="Expand Features in the navigation to choose a section.")]
+            return [self._block("note", text="Choose a feature group."),
+                    self._block("blank")] + self._section_overview_blocks(
+                "features", [("language", "Language Support",
+                              "Language servers, formatters and linters."),
+                             ("preview", "Preview & Documents", "Document and media previews."),
+                             ("integrations", "Integrations", "Git and GitHub integration.")])
+        blocks = []
+        if sub == "language":
+            for identifier, language in self.catalog.languages.items():
+                roles = language.get("components", {})
+                enabled = [bool(self.stage["languages"].get(identifier, {}).get(role))
+                           for role in roles]
+                state = ("on" if roles and all(enabled) else
+                         "off" if not any(enabled) else "mixed")
+                expanded = identifier in self.expanded_languages
+                count = sum(1 for value in enabled if value)
+                blocks.append(self._block(
+                    "check", state=state, label=language["name"],
+                    prefix=self._glyph("▾", "v") if expanded else self._glyph("▸", ">"),
+                    right=f"{count}/{len(roles)} enabled",
+                    payload={"kind": "language", "id": identifier},
+                    staged=any(name.startswith(language["name"] + " ")
+                               for name in staged_components)))
+                if expanded:
+                    for role in roles:
+                        tools = language["components"][role]
+                        value = bool(self.stage["languages"].get(identifier, {}).get(role))
+                        blocks.append(self._block(
+                            "check", state="on" if value else "off",
+                            label=self._role_name(role), detail=", ".join(tools),
+                            indent=2,
+                            payload={"kind": "component", "id": identifier, "role": role},
+                            staged=f"{language['name']} {role.upper()}" in staged_components))
+        else:
             for identifier, feature in self.catalog.features.items():
-                if feature.get("group") != group or not self.catalog.feature_applies(
-                        feature, self.platform):
+                if (feature.get("group") != sub
+                        or not self.catalog.feature_applies(feature, self.platform)):
                     continue
                 enabled = self._feature_state(identifier)
                 blocks.append(self._block(
                     "check", state="on" if enabled else "off",
                     label=feature["name"], detail=", ".join(feature.get("tools", [])),
-                    indent=2, payload={"kind": "feature", "id": identifier},
+                    payload={"kind": "feature", "id": identifier},
                     staged=feature["name"] in staged_features))
         return blocks
 
@@ -787,7 +957,7 @@ class ManagerUI:
         return self._block("table_row", columns=self._dependency_columns(),
                            cells=cells, role=role,
                            payload={"kind": kind, "name": name, "entry": entry},
-                           state=state, staged=policy != configured)
+                           state=state, staged=policy != configured, staged_field=1)
 
     def _dependency_columns(self):
         return [("Tool", 22, 5), ("Policy", 10, 5),
@@ -796,82 +966,91 @@ class ManagerUI:
     def _dependency_blocks(self):
         status = self._status()
         blocks = []
-        blocks.append(self._block("action", label="Review & Apply",
-                                  detail="Review staged feature and dependency changes.",
-                                  action="config-review", button=True,
-                                  right="Staged" if self._dirty() else "No changes"))
+        suggestions = self._policy_suggestions(self.stage)
+        if suggestions["items"]:
+            blocks.append(self._block(
+                "action", label="Fix incompatible policies",
+                detail="Stage Auto for policies whose configured backend is unavailable.",
+                action="fix-policies", right=f"{len(suggestions['items'])} item(s)"))
         if not status:
             return blocks + [self._status_block(
                 "Dependency status unavailable: " + (self.status_error or "unknown"), "error")]
+        sub = self.section[1]
+        if sub is None:
+            if not self._narrow_layout():
+                return blocks + [self._block(
+                    "note", text="Expand Dependencies in the navigation to choose a section.")]
+            return blocks + [self._block("note", text="Choose a dependency group."),
+                             self._block("blank")] + self._section_overview_blocks(
+                "dependencies", [("core", "Core Dependencies",
+                                  "Required for the RenormTerm runtime."),
+                                 ("optional", "Optional Dependencies",
+                                  "Features and installed but disabled tools."),
+                                 ("language-tools", "Language Tools",
+                                  "Language servers, formatters and retained Mason packages.")])
         entries, _ = self._tool_entries(self.base_config)
         required = self._required(self.base_config)
         available = set(self._deps().names)
         core = set(self.catalog.core)
-        blocks.append(self._block("section", text="Core Dependencies",
-                                  note="Required for the RenormTerm runtime."))
-        blocks.append(self._block("table_header", columns=self._dependency_columns()))
         python = status.get("python", {})
         effective = python.get("effective") or {}
-        selection = python.get("configuration", {})
-        blocks.append(self._block(
-            "table_row", columns=self._dependency_columns(),
-            cells=["Python Runtime", self.stage.get("python", {}).get("mode", "auto").title(),
-                   str(effective.get("source") or "Unavailable").title(),
-                   self._short_version(effective.get("version")),
-                   effective.get("backend") or "—",
-                   effective.get("ownership") or "—", "RenormTerm launcher"],
-            role="warning" if not effective else "body",
-            staged=(self.stage.get("python") or {"mode": "auto"}) !=
-                   (self.base_config.get("python") or {"mode": "auto"}),
-            payload={"kind": "python"}))
-        core_names = [name for name in sorted(core)
-                      if name in available or name in entries]
-        for name in core_names:
-            entry = entries.get(name)
-            if entry is None:
-                entry = {"name": name, "label": name, "source": None,
-                         "version": "unavailable", "installed": False,
-                         "used_by": self._usage(self.base_config).get(name, [])}
-            blocks.append(self._tool_row(name, entry))
-        unsupported = sorted(core - available)
-        if unsupported:
+        python_staged = ((self.stage.get("python") or {"mode": "auto"}) !=
+                         (self.base_config.get("python") or {"mode": "auto"}))
+        if sub == "core":
+            blocks.append(self._block("table_header", columns=self._dependency_columns()))
             blocks.append(self._block(
-                "note", text="Not applicable on this platform: " + ", ".join(unsupported)))
-        blocks.append(self._block("blank"))
-        blocks.append(self._block("section", text="Optional Dependencies",
-                                  note="Features and installed but disabled tools."))
-        blocks.append(self._block("table_header", columns=self._dependency_columns()))
-        optional_names = [name for name in sorted(required)
-                          if name not in core and name in available]
-        unused = {item["name"]: item for item in status.get("unused_private", [])}
-        for name in sorted(unused):
-            if name not in optional_names:
-                optional_names.append(name)
-        for name in optional_names:
-            entry = entries.get(name)
-            if entry is None and name in unused:
-                item = unused[name]
-                try:
-                    version, error = self._deps().check(name, Path(item["path"]))
-                    version = "Unknown" if error else version
-                except (OSError, RuntimeError, AttributeError, sp.SubprocessError):
-                    version = "Unknown"
-                entry = {"name": name, "label": name, "source": "private",
-                         "backend": "Official Release", "ownership": "renormterm",
-                         "installed": True, "path": item["path"], "version": version,
-                         "size": item["size"], "used_by": []}
-            if entry is None:
-                entry = {"name": name, "label": name, "source": None,
-                         "version": "unavailable", "installed": False,
-                         "used_by": self._usage(self.base_config).get(name, [])}
-            blocks.append(self._tool_row(name, entry))
-        if not optional_names:
-            blocks.append(self._block("note", text="No optional dependencies are selected."))
-
-        blocks.append(self._block("blank"))
-        blocks.append(self._block("section", text="Language Tools",
-                                  note="Language servers, formatters and retained Mason packages."))
-        blocks.append(self._block("table_header", columns=self._dependency_columns()))
+                "table_row", columns=self._dependency_columns(),
+                cells=["Python Runtime", self.stage.get("python", {}).get("mode", "auto").title(),
+                       str(effective.get("source") or "Unavailable").title(),
+                       self._short_version(effective.get("version")),
+                       effective.get("backend") or "—",
+                       effective.get("ownership") or "—", "RenormTerm launcher"],
+                role="warning" if not effective else "body",
+                staged=python_staged, staged_field=1,
+                payload={"kind": "python"}))
+            for name in sorted(core):
+                if name not in available and name not in entries:
+                    continue
+                entry = entries.get(name)
+                if entry is None:
+                    entry = {"name": name, "label": name, "source": None,
+                             "version": "unavailable", "installed": False,
+                             "used_by": self._usage(self.base_config).get(name, [])}
+                blocks.append(self._tool_row(name, entry))
+            unsupported = sorted(core - available)
+            if unsupported:
+                blocks.append(self._block(
+                    "note", text="Not applicable on this platform: " + ", ".join(unsupported)))
+            return blocks
+        if sub == "optional":
+            optional_names = [name for name in sorted(required)
+                              if name not in core and name in available]
+            unused = {item["name"]: item for item in status.get("unused_private", [])}
+            for name in sorted(unused):
+                if name not in optional_names:
+                    optional_names.append(name)
+            blocks.append(self._block("table_header", columns=self._dependency_columns()))
+            for name in optional_names:
+                entry = entries.get(name)
+                if entry is None and name in unused:
+                    item = unused[name]
+                    try:
+                        version, error = self._deps().check(name, Path(item["path"]))
+                        version = "Unknown" if error else version
+                    except (OSError, RuntimeError, AttributeError, sp.SubprocessError):
+                        version = "Unknown"
+                    entry = {"name": name, "label": name, "source": "private",
+                             "backend": "Official Release", "ownership": "renormterm",
+                             "installed": True, "path": item["path"], "version": version,
+                             "size": item["size"], "used_by": []}
+                if entry is None:
+                    entry = {"name": name, "label": name, "source": None,
+                             "version": "unavailable", "installed": False,
+                             "used_by": self._usage(self.base_config).get(name, [])}
+                blocks.append(self._tool_row(name, entry))
+            if not optional_names:
+                blocks.append(self._block("note", text="No optional dependencies are selected."))
+            return blocks
         packages = {item["name"]: item for item in
                     status.get("mason", {}).get("managed_unused", [])
                     + status.get("mason", {}).get("manual", [])}
@@ -879,6 +1058,7 @@ class ManagerUI:
         for name in sorted(packages):
             if name not in language_names:
                 language_names.append(name)
+        blocks.append(self._block("table_header", columns=self._dependency_columns()))
         for name in language_names:
             entry = entries.get(name)
             if entry is None:
@@ -904,8 +1084,12 @@ class ManagerUI:
     def _maintenance_blocks(self):
         if self.section[1]:
             return getattr(self, "_maintenance_" + self.section[1] + "_blocks")()
+        if not self._narrow_layout():
+            return [self._block(
+                "note", text="Expand Maintenance in the navigation to choose a section.")]
         items = [
-            ("update", "Check for Updates", "Review available application and runtime updates."),
+            ("update", "Review Runtime Changes",
+             "Review version, archive, redeploy and plugin/Mason changes."),
             ("diagnostics", "Run Diagnostics", "Check the health of your installation."),
             ("duplicates", "Find Duplicates", "Review redundant shared and private installations."),
             ("relocate", "Relocate Shared Tools", "Migrate legacy shared installation paths."),
@@ -962,7 +1146,7 @@ class ManagerUI:
                 if not path.is_absolute():
                     path = self.app.RUNTIME_DATA / path
                 try:
-                    if path.is_file() and renorm_deps.signature(path) != verified:
+                    if path.is_file() and not renorm_deps.signature_matches(path, verified):
                         return "Content changed: redeploy"
                 except OSError:
                     pass
@@ -975,6 +1159,17 @@ class ManagerUI:
         if installed == "Unknown":
             return "Version unknown: redeploy"
         return "Redeploy (same pin)"
+
+    def _change_label(self, name, shared=False):
+        reason = self._refresh_reason(name, shared)
+        return {
+            "Version change": "Version update",
+            "Archive pin changed": "Archive refresh",
+            "Missing pin: redeploy": "Redeploy",
+            "Redeploy (same pin)": "Redeploy",
+            "Content changed: redeploy": "Modified content",
+            "Version unknown: redeploy": "Version unknown",
+        }.get(reason, "Review")
 
     def _maintenance_update_blocks(self):
         plan, error = self._maintenance_plan("update", lambda: renorm_maintenance.plan_update(self.app))
@@ -990,9 +1185,9 @@ class ManagerUI:
             for message in plan["blocked"]:
                 blocks.append(self._status_block(message, "warning"))
             blocks.append(self._block("blank"))
-        columns = [("Update", 18, 5), ("Kind", 15, 4), ("Installed", 10, 4),
-                   ("Target", 10, 4), ("Reason", 29, 3)]
-        blocks.append(self._block("action", label="Review selected updates",
+        columns = [("Component", 20, 5), ("Change", 16, 4), ("Installed", 12, 4),
+                   ("Target", 12, 4)]
+        blocks.append(self._block("action", label="Review selected changes",
                                   action="maintenance-action", sub="update", button=True,
                                   right=f"{len(self._update_selected)} selected"))
         blocks.append(self._block("table_header", columns=columns))
@@ -1000,15 +1195,16 @@ class ManagerUI:
             blocks.append(self._block(
                 "table_row", columns=columns,
                 cells=[self._checkbox("on" if name in self._update_selected else "off") + " " + name,
-                       "Private release", self._installed_version(name),
-                       self._release_version(name), self._refresh_reason(name)],
+                       self._change_label(name), self._installed_version(name),
+                       self._release_version(name)],
                 payload={"kind": "update", "name": name}))
         for name in plan["refresh_shared"]:
             blocks.append(self._block(
                 "table_row", columns=columns,
                 cells=[self._checkbox("on" if name in self._update_selected else "off") + " " + name,
-                       "Shared release", self._installed_version(name, shared=True),
-                       self._release_version(name), self._refresh_reason(name, shared=True)],
+                       self._change_label(name, shared=True),
+                       self._installed_version(name, shared=True),
+                       self._release_version(name)],
                 payload={"kind": "update", "name": name}))
         if not names:
             blocks.append(self._block("note", text="No installed components need a refresh."))
@@ -1020,15 +1216,8 @@ class ManagerUI:
                                                    "missing; enable/reinstall them explicitly): "
                                                    + ", ".join(plan["missing_optional"])))
         if plan.get("plugins_sync"):
-            detail = "Plugins and Mason selection will be synchronized in the same runtime transaction."
-            if plan.get("mason_selection"):
-                detail += " Private Mason selection: " + ", ".join(plan["mason_selection"]) + "."
-            if plan.get("mason_install"):
-                detail += (" Mason tools not installed (run install to add): "
-                           + ", ".join(plan["mason_install"]) + ".")
-            if plan.get("mason_shared"):
-                detail += " Reused shared Mason tools: " + ", ".join(plan["mason_shared"]) + "."
-            blocks.append(self._block("status", text=detail, status="warning"))
+            blocks.append(self._block(
+                "status", text="Plugin and Mason synchronization required.", status="warning"))
         elif plan.get("mason_install"):
             blocks.append(self._status_block(
                 "Mason tools not installed (run install to add): "
@@ -1046,6 +1235,7 @@ class ManagerUI:
         python = status.get("python", {})
         effective = python.get("effective") or {}
         configuration = status.get("configuration", {})
+        derived = configuration.get("source") in ("migrated", "default")
         checks = [
             ("Core dependencies", "error" if summary["core"] else "ok",
              ", ".join(summary["core"]) or "All present"),
@@ -1053,25 +1243,38 @@ class ManagerUI:
              ", ".join(summary["optional"]) or "All present"),
             ("Python Runtime", "ok" if effective and effective.get("compatible") else "error",
              (effective.get("version") or "Unavailable") if effective else "Unavailable"),
-            ("Configuration", "warning" if configuration.get("source") in ("migrated", "default")
-             else "ok", "Derived" if configuration.get("source") in ("migrated", "default")
-             else "Valid"),
+            ("Configuration", "hint" if derived else "ok",
+             "Derived / Not saved" if derived else "Saved"),
         ]
+        if code != 0:
+            checks.append(("Doctor exit", "warning", f"exit {code}"))
         blocks = []
         critical = any(item[1] == "error" for item in checks)
-        blocks.append(self._status_block("Critical errors detected" if critical
-                                         else "No critical errors",
-                                         "error" if critical else "ok"))
+        warned = any(item[1] == "warning" for item in checks)
+        if critical:
+            overall = ("error", "Critical errors detected")
+        elif output.startswith("Doctor failed:"):
+            overall = ("error", f"Diagnostics failed (exit {code})")
+        elif code != 0:
+            overall = ("warning", f"Diagnostics reported problems (exit {code})")
+        elif warned:
+            overall = ("warning", "Diagnostics passed with warnings")
+        else:
+            overall = ("ok", "Diagnostics passed")
+        blocks.append(self._status_block(overall[1], overall[0]))
         blocks.append(self._block("blank"))
         columns = [("Check", 24, 5), ("Status", 14, 4), ("Detail", 44, 2)]
         blocks.append(self._block("table_header", columns=columns))
         for label, role, detail in checks:
-            symbol = {"ok": self._glyph("✓", "+"), "warning": "!", "error": self._glyph("×", "x")}.get(role, ".")
+            symbol = {"ok": self._glyph("✓", "+"), "warning": "!",
+                      "error": self._glyph("×", "x"), "hint": "i"}.get(role, ".")
             blocks.append(self._block("table_row", columns=columns,
                                       cells=[label, symbol + " " + {
                                           "ok": "Passed", "warning": "Attention",
-                                          "error": "Failed"}.get(role, "Unknown"), detail],
-                                      role="success" if role == "ok" else role if role in ("warning", "error") else "body"))
+                                          "error": "Failed", "hint": "Info"}.get(role, "Unknown"),
+                                             detail],
+                                      role="success" if role == "ok" else role if role in
+                                      ("warning", "error", "hint") else "body"))
         blocks.append(self._block("blank"))
         blocks.extend(self._attention_blocks())
         blocks.append(self._block("blank"))
@@ -1213,9 +1416,11 @@ class ManagerUI:
             blocks.append(self._block("section", text="Private Dependencies",
                                       note="Migrate before removing the runtime."))
             for name in private:
-                blocks.append(self._block("action", label=f"Migrate {name} to Shared",
-                                          detail="Run the reviewed migration before uninstall.",
-                                          action="uninstall-migrate", name=name))
+                if any(target == "shared" for target, _label
+                       in self._migration_targets(name)):
+                    blocks.append(self._block("action", label=f"Migrate {name} to Shared",
+                                              detail="Run the reviewed migration before uninstall.",
+                                              action="uninstall-migrate", name=name))
         if plan.get("eligible_shared"):
             blocks.append(self._block("blank"))
             blocks.append(self._block("section", text="Shared Releases",
@@ -1258,6 +1463,21 @@ class ManagerUI:
             self._screen.addstr(y, x, text, self.styles.get(role, self.styles["body"]))
         except curses.error:
             pass
+
+    def _put_line(self, y, x, line, role, width, active=False):
+        if isinstance(line, str):
+            self._put(y, x, clip(line, width), "selected" if active else role)
+            return
+        column = 0
+        for text, segment_role in line:
+            if column >= width:
+                break
+            shown = clip(str(text), width - column)
+            if active:
+                segment_role = ("selected_warning" if segment_role == "warning"
+                                else "selected")
+            self._put(y, x + column, shown, segment_role)
+            column += display_width(shown)
 
     def _fill(self, y, x, width, role):
         if width > 0:
@@ -1323,7 +1543,10 @@ class ManagerUI:
         if kind == "blank":
             return [("", "body")]
         if kind == "section":
-            lines = [("", "body"), (block.get("text", ""), "title")]
+            title = block.get("text", "")
+            if block.get("right"):
+                title += "  ·  " + str(block["right"])
+            lines = [("", "body"), (title, "title")]
             if block.get("note"):
                 lines.extend((line, "hint")
                              for line in self._word_wrap(block["note"], max(1, width)))
@@ -1351,21 +1574,45 @@ class ManagerUI:
         if kind == "table_row":
             columns = block.get("columns", [])
             cells = list(block.get("cells", []))
-            if block.get("staged") and cells:
-                cells[0] = str(cells[0]) + " *"
+            staged = bool(block.get("staged"))
+            field = block.get("staged_field", 0)
+            if not isinstance(field, int) or field >= len(cells):
+                field = 0
+            marker = " " + self._glyph("●", "*")
             if narrow:
-                title = cells[0] if cells else ""
-                detail = "  ·  ".join(str(cell) for cell in cells[1:] if cell not in ("", None))
-                lines = [(clip(title, width), role)]
+                title = str(cells[0]) if cells else ""
+                line = [(title, role)]
+                if staged:
+                    line.append((marker, "warning"))
+                lines = [(line, role)]
+                detail = []
+                for index, cell in enumerate(cells[1:], 1):
+                    if cell in ("", None):
+                        continue
+                    if detail:
+                        detail.append(("  ·  ", "hint"))
+                    if staged and index == field:
+                        detail.append((str(cell) + marker, "warning"))
+                    else:
+                        detail.append((str(cell), "hint"))
                 if detail:
-                    lines.extend((line, "hint") for line in self._word_wrap(detail, max(1, width)))
+                    lines.append((detail, "hint"))
                 return lines
             active, _starts = self._table_layout(columns, width)
             parts = []
             for index, (_title, size, _priority) in enumerate(active):
-                cell = cells[index] if index < len(cells) else ""
-                parts.append(self._pad(cell, size))
-            return [("  ".join(parts).rstrip(), role)]
+                cell = str(cells[index]) if index < len(cells) else ""
+                if staged and index == field:
+                    content = clip(cell, max(0, size - display_width(marker)))
+                    parts.append((content, role))
+                    parts.append((marker, "warning"))
+                    parts.append((" " * max(0, size - display_width(content)
+                                             - display_width(marker)), role))
+                else:
+                    parts.append((self._pad(cell, size), role))
+                if index < len(active) - 1:
+                    parts.append(("  ", "body"))
+            return [(parts, role)]
         if kind == "check":
             prefix = block.get("prefix")
             state = block.get("state", "off")
@@ -1376,19 +1623,31 @@ class ManagerUI:
                 line += prefix + " "
             line += mark + " " + label
             right = block.get("right") or ""
-            if block.get("staged"):
-                right = self._glyph("●", "*") + " " + right if right else self._glyph("●", "*")
-            lines = [(line, role)]
-            if right:
-                target = min(width, 80)
-                if display_width(line) + display_width(right) + 2 <= target:
-                    lines[0] = (line + " " * (target - display_width(line) - display_width(right))
-                                + right, role)
-                else:
-                    lines.append((" " * (block.get("indent", 0) + 6) + right, "hint"))
+            staged = bool(block.get("staged"))
+            target = min(width, 80)
+            if staged:
+                segments = [(line, role), (" " + self._glyph("●", "*"), "warning")]
+                used = display_width(line) + 2
+                if right and used + display_width(right) + 2 <= target:
+                    segments.append((" " * (target - used - display_width(right)), role))
+                    segments.append((right, "hint"))
+                elif right:
+                    segments = [(line, role), (" " + self._glyph("●", "*"), "warning")]
+                lines = [(segments, role)]
+                if right and used + display_width(right) + 2 > target:
+                    lines.append(([(" " * (block.get("indent", 0) + 6), "body"),
+                                   (right, "hint")], "hint"))
+            else:
+                lines = [(line, role)]
+                if right:
+                    if display_width(line) + display_width(right) + 2 <= target:
+                        lines[0] = (line + " " * (target - display_width(line)
+                                                  - display_width(right)) + right, role)
+                    else:
+                        lines.append((" " * (block.get("indent", 0) + 6) + right, "hint"))
             if block.get("detail"):
                 prefix = " " * (block.get("indent", 0) + 6)
-                lines.extend((prefix + line, "hint") for line in
+                lines.extend((prefix + detail_line, "hint") for detail_line in
                              self._word_wrap(block["detail"], max(1, width - len(prefix))))
             return lines
         if kind == "action":
@@ -1470,21 +1729,26 @@ class ManagerUI:
         breadcrumb = "  " + self._breadcrumb()
         if 2 + display_width(title) + display_width(breadcrumb) < width - 18:
             self._put(0, 2 + display_width(title), clip(breadcrumb, width - 4), "hint")
-        right = (self._glyph("●", "*") + " Unsaved") if self._dirty() else ""
-        if right:
-            self._put(0, width - display_width(right) - 1, right, "warning")
         self._line(1, 0, width)
+        self._review_action_hit = None
         if loading:
             self._put(max(3, height // 2), 2, loading, "hint")
             self._put(height - 1, 2, "q Close", "hint")
             return
         wide = self._wide(width)
-        body_top = 3
         if not wide:
             self._draw_tabs(2, width)
+            action_y = 3
+            body_top = 5
+        else:
+            action_y = 2
+            body_top = 4
+        self._draw_review_action(action_y, width)
         body_bottom = height - 2
+        self._ensure_nav(self.section)
+        self.nav_index = self._nav_section_index(self.section)
         if wide:
-            nav_width = 20
+            nav_width = self._nav_width()
             nav_x = 1
             self._draw_nav(body_top, nav_x, nav_width, body_bottom - body_top)
             for y in range(body_top, body_bottom):
@@ -1508,6 +1772,22 @@ class ManagerUI:
             self._line(height - 2, 0, width)
         self._draw_footer(height - 1, width)
 
+    def _draw_review_action(self, y, width):
+        pending = self._pending_changes()
+        derived = self.base_snapshot is None
+        if pending:
+            label = f"Review & Apply · {pending} change(s)"
+            role = "warning"
+        elif derived:
+            label = "Review & Apply · Save configuration"
+            role = "warning"
+        else:
+            label = "Review & Apply"
+            role = "hint"
+        text = "[ " + label + " ]"
+        self._put(y, 2, clip(text, width - 4), role)
+        self._review_action_hit = (2, 2 + display_width(text), y)
+
     def _draw_tabs(self, y, width):
         page = self._top_page()
         labels = [("overview", "1 Overview"), ("features", "2 Features"),
@@ -1526,19 +1806,30 @@ class ManagerUI:
     def _draw_nav(self, top, x, width, height):
         items = self._nav()
         selected = self.nav_index
-        offset = max(0, min(selected, len(items) - height))
+        offset = 0
+        if len(items) > height:
+            offset = max(0, min(selected - height // 2, len(items) - height))
         for line, index in enumerate(range(offset, min(len(items), offset + height))):
             item = items[index]
             y = top + line
             active = index == selected
-            role = "selected" if active and self.focus == "nav" else (
-                "title" if active else "body")
-            if active and self.focus == "content":
-                role = "title"
-            label = item["label"]
+            focus = active and self.focus == "nav"
+            role = "selected" if focus else ("title" if active else "body")
+            indent = item.get("depth", 0)
             self._put(y, x, " ", "body")
-            self._put(y, x + 1, self._glyph("▌", ">") if active else " ", "title" if active else "body")
-            self._put(y, x + 3, clip(label, width - 3), role)
+            self._put(y, x + 1, self._glyph("▌", ">") if active else " ",
+                      "selected" if focus else ("title" if active else "body"))
+            cursor = x + 3 + indent
+            if item.get("parent"):
+                arrow = self._glyph("▾", "v") if item.get("expanded") else self._glyph("▸", ">")
+                self._put(y, cursor, arrow + " ", role)
+                cursor += 2
+            label = clip(item["label"], max(1, width - (cursor - x)))
+            self._put(y, cursor, label, role)
+            if self._nav_staged(item["section"]):
+                dot_role = "selected_warning" if focus else "warning"
+                self._put(y, cursor + display_width(label), " " + self._glyph("●", "*"),
+                          dot_role)
             self._nav_positions[y] = index
 
     def _draw_blocks(self, top, x, width, bottom, blocks):
@@ -1593,7 +1884,7 @@ class ManagerUI:
             for offset, (line, role) in enumerate(lines):
                 if y + offset >= bottom:
                     break
-                self._put(y + offset, x, clip(line, width), "selected" if active else role)
+                self._put_line(y + offset, x, line, role, width, active)
                 self._row_positions[y + offset] = index
             y += len(lines)
             index += 1
@@ -1601,7 +1892,10 @@ class ManagerUI:
     def _draw_footer(self, y, width):
         page = self._top_page()
         if self.focus == "nav":
-            hints = "Tab Focus   ↑↓ Move   Enter Open   / Search   q Close"
+            item = self._nav()[self.nav_index] if self._nav() else {}
+            hints = ("Tab Focus   ↑↓ Move   Enter Expand/Collapse   / Search   q Close"
+                     if item.get("parent") else
+                     "Tab Focus   ↑↓ Move   Enter Open   / Search   q Close")
         elif self.detail is not None:
             hints = "↑↓ Move   Enter Select   Esc Back   q Close"
         elif page == "overview":
@@ -1627,6 +1921,8 @@ class ManagerUI:
             }.get(page, "↑↓ Move  Enter  Esc  q")
             if self.detail is not None:
                 short = "↑↓ Move  Enter  Esc  q"
+            elif page in ("features", "dependencies") and self.section[1] is None:
+                short = "↑↓ Move  Enter Open  q Close"
             elif self.section[1]:
                 short = "↑↓ Move  Space  Enter  Esc"
             hints = short
@@ -1638,17 +1934,15 @@ class ManagerUI:
         if key != curses.KEY_RESIZE and self.notice:
             self.notice = ""
         if key == curses.KEY_RESIZE:
+            self._rows_cache.clear()
             return False
         width = self._screen.getmaxyx()[1]
         if not self._wide(width) and key not in ("1", "2", "3", "4"):
             self.focus = "content"
         if isinstance(key, str) and key in ("1", "2", "3", "4"):
-            sections = {"1": ("overview", None), "2": ("features", None),
-                        "3": ("dependencies", None), "4": ("maintenance", None)}
-            self.section = sections[key]
-            self.nav_index = self._nav_section_index(self.section)
-            self.detail = None
-            self.focus = "content"
+            pages = {"1": "overview", "2": "features", "3": "dependencies",
+                     "4": "maintenance"}
+            self._open_page(pages[key], narrow=not self._wide(width))
             self._set_notice("")
             return False
         if key in ("q", "Q"):
@@ -1782,6 +2076,7 @@ class ManagerUI:
         if self.focus == "nav":
             self.nav_index = max(0, min(len(self._nav()) - 1, self.nav_index + delta))
             self.section = self._nav()[self.nav_index]["section"]
+            self._remember_section(self.section)
             self.detail = None
             return
         rows = self._rows()
@@ -1810,7 +2105,22 @@ class ManagerUI:
 
     def _activate_current(self):
         if self.focus == "nav":
-            self.section = self._nav()[self.nav_index]["section"]
+            item = self._nav()[self.nav_index]
+            page = page_of(item["section"])
+            if item.get("parent"):
+                if page in self.nav_expanded:
+                    self.nav_expanded.remove(page)
+                    self.section = (page, None)
+                else:
+                    self.nav_expanded.add(page)
+                    self.section = (page, self._nav_sub(page))
+                    self._remember_section(self.section)
+                self.nav_index = self._nav_section_index((page, None))
+                self.detail = None
+                self.focus = "nav"
+                return
+            self.section = item["section"]
+            self._remember_section(self.section)
             self.detail = None
             self.focus = "content"
             return
@@ -1923,8 +2233,14 @@ class ManagerUI:
 
     def _run_action(self, payload):
         action = payload.get("action")
-        if action == "config-review":
-            self._config_review()
+        if action == "open-section":
+            self.section = (payload.get("sub"), payload.get("name"))
+            self._remember_section(self.section)
+            self._ensure_nav(self.section)
+            self.nav_index = self._nav_section_index(self.section)
+            self.detail = None
+            self.focus = "content"
+            self._rows_cache.clear()
         elif action == "overview-details":
             status = self._status() or {}
             python = status.get("python", {})
@@ -1961,6 +2277,8 @@ class ManagerUI:
             self._set_notice("Diagnostics rerun")
         elif action == "policy":
             self._policy_modal(payload["name"])
+        elif action == "fix-policies":
+            self._fix_policies()
         elif action == "migrate":
             self._migrate_tool(payload["name"])
         elif action == "remove-mason":
@@ -2068,7 +2386,7 @@ class ManagerUI:
         else:
             delta = 0
         if delta:
-            if wide and x < 22:
+            if wide and x < self._nav_width() + 2:
                 self.focus = "nav"
                 self._move(delta)
             else:
@@ -2077,14 +2395,25 @@ class ManagerUI:
             return
         if not (event & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED)):
             return
-        if wide and x < 22:
+        hit = self._review_action_hit
+        if (hit and y == hit[2] and hit[0] <= x <= hit[1]
+                and event & curses.BUTTON1_CLICKED):
+            self._config_review()
+            return
+        if wide and x < self._nav_width() + 2:
             index = self._nav_positions.get(y)
             if index is None:
                 return
-            self.nav_index = index
-            self.section = self._nav()[index]["section"]
+            item = self._nav()[index]
             self.detail = None
             self.focus = "nav"
+            if self.nav_index == index and event & curses.BUTTON1_CLICKED:
+                self._activate_current()
+                return
+            self.nav_index = index
+            self.section = item["section"]
+            self._remember_section(self.section)
+            self._ensure_nav(self.section)
             return
         if not wide and y == 2:
             labels = [("overview", "1 Overview"), ("features", "2 Features"),
@@ -2096,10 +2425,7 @@ class ManagerUI:
             for identifier, label in labels:
                 end = offset + display_width(label) + 1
                 if offset <= x <= end:
-                    self.section = (identifier, None)
-                    self.nav_index = self._nav_section_index(self.section)
-                    self.detail = None
-                    self.focus = "content"
+                    self._open_page(identifier, narrow=True)
                     return
                 offset = end + 1
             return
@@ -2247,8 +2573,8 @@ class ManagerUI:
                 blocks.append(self._block("note", text="Shared is unavailable: no compatible "
                                                        "shared backend is available."))
             if not capabilities["private"]:
-                blocks.append(self._block("note", text="Private is unavailable: no RenormTerm "
-                                                       "private release or Mason backend exists."))
+                blocks.append(self._block("note", text="Private installation is not provided by "
+                                                       "RenormTerm for this tool."))
             if capabilities["shared_existing"] and not capabilities["shared_backend"]:
                 blocks.append(self._block("note", text="An existing compatible shared tool can "
                                                        "be reused, but cannot be installed here."))
@@ -2262,9 +2588,10 @@ class ManagerUI:
                                                    "current source. RenormTerm keeps the existing "
                                                    "installation until you apply an explicit change."))
         blocks.append(self._block("blank"))
-        blocks.append(self._block("action", label="Change Policy", button=True,
-                                  action="policy", name=name))
-        if name in self._deps().releases and name not in self.catalog.mason:
+        if len(options) > 1 or policy != options[0]:
+            blocks.append(self._block("action", label="Change Policy", button=True,
+                                      action="policy", name=name))
+        if self._migration_targets(name, entry):
             blocks.append(self._block("action", label="Migrate", button=True,
                                       action="migrate", name=name))
         if name in self.catalog.mason and name not in self._required(self.base_config):
@@ -2451,8 +2778,9 @@ class ManagerUI:
     def _policy_modal(self, name):
         options = self._policy_options(name)
         current = self._effective_policy(self.stage, name)
-        if len(options) <= 1:
-            self._set_notice("Shared and Private are unavailable for this tool", "warning")
+        if len(options) <= 1 and current in options:
+            self._set_notice("No alternative supported policy is available for this tool",
+                             "warning")
             return
         labels = []
         for value in options:
@@ -2523,12 +2851,7 @@ class ManagerUI:
                              "warning")
             return
         entry = (self._tool_entries(self.base_config)[0].get(name) or {})
-        current = entry.get("source")
-        options = []
-        if current != "shared":
-            options.append(("shared", "Use Shared"))
-        if current != "private":
-            options.append(("private", "Use Private"))
+        options = self._migration_targets(name, entry)
         if not options:
             self._set_notice("No migration target is available", "warning")
             return
@@ -2611,6 +2934,9 @@ class ManagerUI:
         if self._dirty():
             self._set_notice("Apply or discard staged changes before migrating", "warning")
             return
+        if not any(target == "shared" for target, _label in self._migration_targets(name)):
+            self._set_notice("No shared migration target is available for " + name, "warning")
+            return
         self._operation_review({"kind": "migration", "targets": {name: "shared"}},
                                "Migrate " + name + " to Shared")
     # -- apply flows -------------------------------------------------------
@@ -2639,12 +2965,22 @@ class ManagerUI:
         prune = False
         private, mason, manual = self._prune_items(self.stage)
         can_prune = bool(private or mason)
+
+        def applicable(state):
+            pruning = bool(state) and bool(private or mason)
+            if (self._pending_changes() == 0 and self.base_snapshot is not None
+                    and not pruning):
+                return False
+            plan, error = self._config_plan(bool(state))
+            return error is None and not (plan or {}).get("blockers")
+
         while True:
             result = self._review(
                 "Review & Apply",
                 lambda state, width: self._config_review_lines(state, private, mason, manual, width),
                 toggle="Delete unused private dependencies" if can_prune else None,
                 toggle_state=prune,
+                apply=applicable,
                 full_plan=lambda state: (self._config_plan(bool(state))[0] or {}).get("output", ""))
             if result is None:
                 return
@@ -2718,9 +3054,7 @@ class ManagerUI:
     def _config_review_lines(self, prune, private, mason, manual, width):
         diff = self._config_diff()
         table_width = max(24, width - 8)
-        pending = (len(diff["features"]) + len(diff["components"])
-                   + len(diff["policies"]) + (1 if diff["default"] else 0)
-                   + (1 if diff["python"] else 0))
+        pending = self._pending_changes()
         lines = [("warning", f"{pending} pending change(s)")] if pending else []
         if diff["features"]:
             lines.append(("section", "Enable / Disable Features"))
@@ -2741,6 +3075,14 @@ class ManagerUI:
                 [("Tool", 22, 5), ("From", 12, 4), ("To", 12, 4)],
                 [[name, before, after] for name, before, after in diff["policies"]], table_width)
             lines.extend(("pre", line) for line in table)
+        suggestions = self._policy_suggestions(self.stage)
+        if suggestions["items"]:
+            lines.append(("section", "Policy Compatibility"))
+            lines.append(("warning", "Configured policies without a supported backend: "
+                                     + ", ".join(f"{name}={policy}" for name, policy, _suggest
+                                                 in suggestions["items"])))
+            lines.append(("body", "Use Fix incompatible policies on Dependencies to stage Auto "
+                                  "for these entries, then review again."))
         if diff["python"]:
             before, after = diff["python"]
             lines.append(("section", "Python Runtime"))
@@ -2749,6 +3091,7 @@ class ManagerUI:
             if after.get("path"):
                 lines.append(("body", "Path: " + after["path"]))
         plan, error = self._config_plan(prune)
+        blockers = list((plan or {}).get("blockers") or [])
         installs, reuse, remove, keep, notes = self._parse_install_plan(
             plan["output"] if plan else "")
         if installs:
@@ -2779,6 +3122,10 @@ class ManagerUI:
                                   + ", ".join(manual)))
         if error:
             lines.append(("warning", "Plan unavailable: " + error))
+        if blockers:
+            lines.append(("section", "Apply Blocked"))
+            for blocker in blockers:
+                lines.append(("warning", blocker))
         for note in notes:
             lines.append(("warning", note))
         if not any((diff["features"], diff["components"], diff["default"],
@@ -2794,7 +3141,8 @@ class ManagerUI:
                 self._text_view(title, [("warning", "Plan unavailable: " + str(error))])
                 return
             lines = lambda state, width: self._operation_lines(request, plan, width)
-            blocked = (plan.get("errors") or plan.get("blockers"))
+            blocked = (plan.get("errors") or plan.get("blockers")
+                       or plan.get("blocked"))
             result = self._review(title, lines, apply=not bool(blocked))
             if result is None:
                 return
@@ -2836,10 +3184,16 @@ class ManagerUI:
             else:
                 lines.append(("hint", "No components selected."))
             if plan.get("plugins_sync"):
-                lines.append(("warning", "Plugin lock and Mason selection will be synchronized."))
+                lines.append(("warning", "Plugin and Mason synchronization required."))
                 if plan.get("mason_selection"):
-                    lines.append(("body", "Mason private selection: "
+                    lines.append(("body", "Synchronized private Mason selection: "
                                           + ", ".join(plan["mason_selection"])))
+                if plan.get("mason_install"):
+                    lines.append(("hint", "Not installed (update keeps missing): "
+                                          + ", ".join(plan["mason_install"])))
+                if plan.get("mason_shared"):
+                    lines.append(("body", "Shared Mason providers reused: "
+                                          + ", ".join(plan["mason_shared"])))
             for name in plan.get("missing_core", []):
                 lines.append(("error", "Core missing: " + name))
             for name in plan.get("missing_optional", []):
@@ -2915,37 +3269,40 @@ class ManagerUI:
         if self._screen is None:
             return 1, ""
         curses.def_prog_mode()
-        self._screen.endwin()
-        print(f"\n{title}\n")
+        curses.endwin()
         output = []
         code = 1
         try:
-            process = sp.Popen(argv, stdin=sp.DEVNULL, stdout=sp.PIPE,
-                               stderr=sp.STDOUT, text=True, errors="replace", bufsize=1)
-            if process.stdout is not None:
-                for line in iter(process.stdout.readline, ""):
-                    output.append(line)
-                    sys.stdout.write(line)
-                    sys.stdout.flush()
-            code = process.wait()
-        except KeyboardInterrupt:
-            code = 130
-            print("\nInterrupted.")
-        except (OSError, sp.SubprocessError) as error:
-            code = 1
-            print(f"\n{error}")
-            output.append(str(error) + "\n")
-        print(f"\nRenormTerm Manager: exit {code}")
-        if sys.stdin.isatty():
+            print(f"\n{title}\n")
             try:
-                input("Press Enter to return to RenormTerm Manager…")
-            except EOFError:
-                pass
-        self.last_output = {"title": title, "code": code, "lines": "".join(output).splitlines()}
-        curses.reset_prog_mode()
-        self._screen.clear()
-        self._screen.refresh()
-        return code, "".join(output)
+                process = sp.Popen(argv, stdin=sp.DEVNULL, stdout=sp.PIPE,
+                                   stderr=sp.STDOUT, text=True, errors="replace", bufsize=1)
+                if process.stdout is not None:
+                    for line in iter(process.stdout.readline, ""):
+                        output.append(line)
+                        sys.stdout.write(line)
+                        sys.stdout.flush()
+                code = process.wait()
+            except KeyboardInterrupt:
+                code = 130
+                print("\nInterrupted.")
+            except (OSError, sp.SubprocessError) as error:
+                code = 1
+                print(f"\n{error}")
+                output.append(str(error) + "\n")
+            print(f"\nRenormTerm Manager: exit {code}")
+            if sys.stdin.isatty():
+                try:
+                    input("Press Enter to return to RenormTerm Manager…")
+                except (EOFError, KeyboardInterrupt):
+                    pass
+            self.last_output = {"title": title, "code": code,
+                                "lines": "".join(output).splitlines()}
+            return code, "".join(output)
+        finally:
+            curses.reset_prog_mode()
+            self._screen.clear()
+            self._screen.refresh()
 
     def _show_last_output(self):
         if not self.last_output:
@@ -3063,6 +3420,9 @@ class ManagerUI:
         scroll = 0
         selected = 0 if not apply else 1
         while True:
+            applicable = apply(state) if callable(apply) else apply
+            if not applicable:
+                selected = 0
             height, width = self._screen.getmaxyx()
             self._screen.bkgdset(" ", self.styles["body"])
             self._screen.erase()
@@ -3098,7 +3458,8 @@ class ManagerUI:
                 self._put(toggle_y, 2, mark + " " + label, "body")
                 toggle_hit = (2, 2 + display_width(label) + 4, toggle_y)
             self._line(rule_y, 0, width)
-            labels = [("apply", "Apply"), ("cancel", "Cancel")] if apply else [("cancel", "Close")]
+            labels = ([("apply", "Apply"), ("cancel", "Cancel")] if applicable
+                      else [("cancel", "Close")])
             x = 2
             hitboxes = []
             for index, (value, label) in enumerate(labels):

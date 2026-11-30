@@ -433,13 +433,17 @@ def config_plan(app, config, prune_unused_private=False):
     options = config_install_options(app, config, prune_unused_private, True)
     output = capture_install(app, options)
     return {"kind": "config", "output": output, "digest": hashlib.sha256(
-        output.encode()).hexdigest(), "prune_unused_private": bool(prune_unused_private)}
+        output.encode()).hexdigest(), "prune_unused_private": bool(prune_unused_private),
+        "blockers": list(getattr(options, "plan_blockers", []) or [])}
 
 
 def build_operation_plan(app, request):
     kind = request.get("kind")
     if kind == "update":
         plan = json.loads(json.dumps(renorm_maintenance.plan_update(app)))
+        for blocker in renorm_maintenance.locked_update_blockers(app):
+            if blocker not in plan.setdefault("blocked", []):
+                plan["blocked"].append(blocker)
         only = sorted(set(request.get("only") or []))
         available = set(plan["refresh_private"]) | set(plan["refresh_shared"])
         unknown = set(only) - available
@@ -497,9 +501,9 @@ def update_options(app):
 def apply_operation(app, request, plan):
     kind = request.get("kind")
     if kind == "update":
-        if sp.run(["git", "-C", str(app.ROOT), "status", "--porcelain"],
-                  capture_output=True, text=True).stdout:
-            raise RuntimeError("Commit local changes before applying a locked update.")
+        blockers = renorm_maintenance.locked_update_blockers(app)
+        if blockers:
+            raise RuntimeError(blockers[0])
         renorm_maintenance.update(app, update_options(app), plan=plan,
                                   only=request.get("only"))
         return
@@ -554,6 +558,9 @@ def apply_config_plan(app, plan, dry_run=False):
         actual_digest = hashlib.sha256(actual.encode()).hexdigest()
         if reviewed_digest != actual_digest:
             raise PlanChanged(changed_output(reviewed or "", actual))
+        blockers = list(getattr(options, "plan_blockers", []) or [])
+        if blockers:
+            raise RuntimeError("Dependencies need attention: " + "; ".join(blockers))
         if dry_run:
             print(actual)
             return 0

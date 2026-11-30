@@ -20,6 +20,7 @@ import urllib.request
 import uuid
 import zipfile
 
+import renorm_brew
 import renorm_platform as host
 from renorm_config import Catalog
 from renorm_test import Frontend
@@ -350,20 +351,32 @@ class Dependencies:
         release = name in self.releases
         brew = name in self.brew
         apt = name in self.packages
-        candidates = []
+        package = self.packages.get(name) or self.brew.get(name)
+        shared_existing = False
+        private_existing = False
         try:
-            candidates = self.candidates(name, None)
+            for path in self.candidates(name, None):
+                try:
+                    if not path.is_file() or not os.access(path, os.X_OK):
+                        continue
+                    _version, error = self.check(name, path)
+                except (OSError, RuntimeError, sp.SubprocessError):
+                    continue
+                if error:
+                    continue
+                resolved = path.resolve()
+                if resolved.is_relative_to(self.app.RUNTIME_DATA.resolve()):
+                    private_existing = True
+                else:
+                    shared_existing = True
         except (OSError, RuntimeError):
-            candidates = []
-        shared_existing = any(
-            path.is_file() and not path.is_relative_to(self.app.RUNTIME_DATA)
-            for path in candidates)
-        private_existing = any(
-            path.is_file() and path.is_relative_to(self.app.RUNTIME_DATA)
-            for path in candidates)
-        shared_install = bool(release and not os.path.lexists(self.shared_destination(name))
-                              and not os.path.lexists(self.app.ENTRY.parent / name))
-        shared_install = shared_install or brew or apt
+            pass
+        release_install = bool(release and not os.path.lexists(self.shared_destination(name))
+                               and not os.path.lexists(self.app.ENTRY.parent / name))
+        brew_available = bool(brew and host.DARWIN and renorm_brew.available())
+        apt_available = bool(apt and package and host.LINUX
+                             and self.apt_available(name, package))
+        shared_install = release_install or brew_available or apt_available
         shared = bool(shared_existing or shared_install)
         private = bool(private_existing or release or mason)
         if host.DARWIN and name == "zellij":
@@ -382,6 +395,8 @@ class Dependencies:
             "brew": brew,
             "apt": apt,
             "mason": mason,
+            "brew_available": brew_available,
+            "apt_available": apt_available,
         }
 
     def mason_provider(self, name, policy):
@@ -452,10 +467,14 @@ class Dependencies:
                 continue
             release = self.releases[name]
             old = legacy.get(name, {}) if isinstance(legacy.get(name), dict) else {}
-            if pins.get(name) != release["sha256"] and old.get("archive_sha256") != release["sha256"]:
+            if name in pins:
+                if pins[name] != release["sha256"]:
+                    refresh.add(name)
+                    continue
+            elif old.get("archive_sha256") != release["sha256"]:
                 refresh.add(name)
                 continue
-            if name in verified and signature(path) != verified[name]:
+            if name in verified and not signature_matches(path, verified[name]):
                 refresh.add(name)
         return refresh
 
@@ -634,27 +653,45 @@ class Dependencies:
         except (FileNotFoundError, OSError, ValueError):
             return None
 
-    def mason_version(self, name, path):
-        receipt = self.mason_receipt(name)
-        source = (receipt or {}).get("source", {})
-        identifier = source.get("id") if isinstance(source, dict) else None
-        if isinstance(identifier, str) and "@" in identifier:
-            return identifier.rsplit("@", 1)[1]
+    def _mason_binary(self, name, path):
         info = self.mason.get(name, {})
-        executable = info.get("version_executable") or info.get("executable")
-        if not executable:
-            return "unavailable"
-        binary = path.parent / executable if path.parent.name == "bin" else Path(executable)
-        if not binary.is_absolute():
-            binary = next((directory / executable for directory in self.base_path
-                           if (directory / executable).is_file()), binary)
+        executable = info.get("version_executable")
+        if executable:
+            binary = Path(path).parent / executable
+            if binary.is_file() and os.access(binary, os.X_OK):
+                return binary
+        return Path(path)
+
+    def _mason_probe(self, name, path):
+        """Return a version and whether the executable starts successfully."""
+        binary = self._mason_binary(name, path)
         try:
-            result = probe([binary, "--version"], self.env)
-            if result.stdout.strip():
-                return next(iter(result.stdout.splitlines())).strip()
+            result = probe([binary, "--version"], self.env, timeout=8)
         except (OSError, sp.TimeoutExpired):
-            pass
-        return "unavailable"
+            return "unavailable", False
+        output = (result.stdout or "").strip()
+        version = next(iter(output.splitlines()), "unavailable").strip() or "unavailable"
+        if result.returncode == 0:
+            return version, True
+        # LSP servers such as pyright-langserver and vscode-json-language-server
+        # reject --version after successfully starting their Node runtime.
+        if ("connection input stream is not set" in output.lower()
+                or "command line parameters" in output.lower()):
+            return version, True
+        return version, False
+
+    def mason_version(self, name, path, private=None):
+        path = Path(path)
+        if private is None:
+            private = path.resolve().is_relative_to(self.app.RUNTIME_DATA.resolve())
+        if private:
+            receipt = self.mason_receipt(name)
+            source = (receipt or {}).get("source", {})
+            identifier = source.get("id") if isinstance(source, dict) else None
+            if isinstance(identifier, str) and "@" in identifier:
+                return identifier.rsplit("@", 1)[1]
+        version, _compatible = self._mason_probe(name, path)
+        return version
 
     def mason_state(self, name, full_path=None):
         info = self.mason.get(name)
@@ -662,21 +699,39 @@ class Dependencies:
             raise RuntimeError(f"Unknown Mason tool: {name}")
         executable = info["executable"]
         private = self.app.RUNTIME_DATA / "mason/bin" / executable
-        shared = next((path for directory in self.base_path
-                       if (path := directory / executable).is_file() and os.access(path, os.X_OK)), None)
         private = private if private.is_file() and os.access(private, os.X_OK) else None
+        shared = None
+        for directory in self.base_path:
+            path = directory / executable
+            if not path.is_file() or not os.access(path, os.X_OK):
+                continue
+            try:
+                if path.resolve().is_relative_to(self.app.RUNTIME_DATA.resolve()):
+                    continue
+                _version, compatible = self._mason_probe(name, path)
+            except (OSError, RuntimeError, sp.SubprocessError):
+                continue
+            if compatible:
+                shared = path
+                break
         if full_path:
-            if Path(full_path).is_relative_to(self.app.RUNTIME_DATA):
+            if Path(full_path).resolve().is_relative_to(self.app.RUNTIME_DATA.resolve()):
                 private = Path(full_path)
             else:
                 shared = Path(full_path)
+        if private:
+            version = self.mason_version(name, private, private=True)
+        elif shared:
+            version = self.mason_version(name, shared, private=False)
+        else:
+            version = "unavailable"
         return {
             "name": name,
             "label": info.get("label", name),
             "executable": executable,
             "private": private,
             "shared": shared,
-            "version": self.mason_version(name, private or shared) if (private or shared) else "unavailable",
+            "version": version,
             "runtime": list(info.get("runtime", [])),
         }
 
@@ -819,14 +874,14 @@ class Dependencies:
                 policy = policies.get(name)
                 if policy == "shared" and private:
                     continue
-                if policy == "private" and name in self.releases and not private:
+                if policy == "private" and not private:
                     continue
                 if not os.access(path, os.X_OK) or not path.is_file() or path in attempted:
                     continue
                 attempted.add(path)
                 origin = self.origin(name, path)
                 version, error = self.check(name, path)
-                if not error and full and signatures.get(name) != signature(path):
+                if not error and full and not signature_matches(path, signatures.get(name)):
                     try:
                         self.verify(name, path)
                     except (OSError, RuntimeError, sp.SubprocessError) as failure:
@@ -1178,9 +1233,47 @@ def write_pdf(path):
     path.write_bytes(pdf)
 
 
+_signature_cache = {}
+
+
 def signature(path):
-    return [[item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns]
-            for item in (path.lstat(), path.stat())]
+    """Return a content signature which is stable across runtime copies."""
+    path = Path(path)
+    info = path.lstat()
+    target = path.stat()
+    key = (str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+           info.st_mode, target.st_dev, target.st_ino, target.st_size,
+           target.st_mtime_ns, target.st_mode)
+    cached = _signature_cache.get(key)
+    if cached is not None:
+        return cached
+    value = {"digest": file_digest(path), "size": target.st_size,
+             "mtime_ns": target.st_mtime_ns,
+             "mode": stat.S_IMODE(target.st_mode)}
+    if path.is_symlink():
+        value["link"] = os.readlink(path)
+    if len(_signature_cache) > 512:
+        _signature_cache.clear()
+    _signature_cache[key] = value
+    return value
+
+
+def signature_matches(path, saved):
+    """Compare content signatures, tolerating legacy inode-based records."""
+    if isinstance(saved, dict):
+        return signature(path) == saved
+    if (isinstance(saved, list) and len(saved) == 2
+            and all(isinstance(item, list) and len(item) >= 4 for item in saved)):
+        try:
+            link = Path(path).lstat()
+            target = Path(path).stat()
+        except OSError:
+            return False
+        # Legacy: [dev, inode, size, mtime]. Ignore dev/inode, which change
+        # on every runtime copy, while still detecting normal edits.
+        return ([saved[0][2], saved[0][3]] == [link.st_size, link.st_mtime_ns]
+                and [saved[1][2], saved[1][3]] == [target.st_size, target.st_mtime_ns])
+    return False
 
 
 def write_selection(stage, choices, policy, metadata=None, aliases=None):
@@ -1189,9 +1282,9 @@ def write_selection(stage, choices, policy, metadata=None, aliases=None):
         shutil.rmtree(commands)
     commands.mkdir()
     entries = {name: target for name, target in choices.items() if target is not None}
-    for name, alias in (aliases or {}).items():
-        if name in entries and alias and alias not in entries:
-            entries[alias] = entries[name]
+    for alias, target in (aliases or {}).items():
+        if alias and target:
+            entries[alias] = target
     for name, target in entries.items():
         path = Path(target)
         shell = shlex.quote(target) if path.is_absolute() else '"${0%/*}/../"' + shlex.quote(target)

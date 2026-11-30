@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -461,6 +462,45 @@ class MaintenanceTests(unittest.TestCase):
             plan = maintenance.plan_update(self.app)
         self.assertIn("nvim", plan["missing_core"])
 
+    def test_policy_only_change_keeps_an_existing_provider_without_reinstall(self):
+        config = self.save_config("typst_preview")
+        config["dependencies"]["overrides"]["typst"] = "auto"
+        self.selection({"typst": "tools/typst/typst"},
+                       {"default": "auto", "overrides": {}})
+        private = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst",
+                            "typst", "0.15.1")
+        options = SimpleNamespace(config_data=config, update=False, local=False,
+                                  dry_run=True, mode=None, dep=[], preset=None,
+                                  feature=[], language=[], component=[],
+                                  archives=None, prune_unused_private=False)
+        with patch.object(renorm_deps.Dependencies, "scan",
+                          return_value=({"typst": private}, set())), \
+                patch.object(renorm_deps.Dependencies, "apt_available",
+                             return_value=False), \
+                patch.object(self.app, "installed_package", return_value=False), \
+                redirect_stdout(io.StringIO()):
+            _deps, selected, actions, _policy = self.app.dependency_plan(options)
+        self.assertEqual(selected["typst"], private)
+        self.assertNotIn("typst", actions)
+
+    def test_update_does_not_switch_a_missing_private_tool_to_shared(self):
+        config = self.save_config("typst_preview")
+        self.selection({"typst": "tools/typst/typst"})
+        fake_tool(self.app.ENTRY.parent / "typst", "typst", "0.15.1")
+        options = SimpleNamespace(config_data=config, update=True, local=False,
+                                  dry_run=True, mode=None, dep=[], preset=None,
+                                  feature=[], language=[], component=[],
+                                  archives=None, prune_unused_private=False)
+        with patch.object(renorm_deps.Dependencies, "apt_available",
+                          return_value=False), \
+                patch.object(renorm_config.Catalog, "required_tools",
+                             return_value={"typst"}), \
+                patch.object(self.app, "installed_package", return_value=False), \
+                redirect_stdout(io.StringIO()):
+            _deps, selected, _actions, _policy = self.app.dependency_plan(options)
+        self.assertNotIn("typst", selected)
+        self.assertIn("typst", maintenance.plan_update(self.app)["missing_optional"])
+
     def test_update_plan_reports_mason_provider_and_plugin_sync_scope(self):
         config = self.catalog.default_config()
         config["languages"]["python"]["lsp"] = True
@@ -524,6 +564,8 @@ class MaintenanceTests(unittest.TestCase):
         renorm_config.save(self.app, config)
         shared = fake_tool(self.app.ENTRY.parent / "pyright-langserver",
                            "pyright", "1.1.414")
+        version_tool = fake_tool(self.app.ENTRY.parent / "pyright",
+                                 "pyright", "1.1.414")
         options = SimpleNamespace(config_data=config, update=False, local=False,
                                   dry_run=True, mode=None, dep=[], preset=None,
                                   feature=[], language=[], component=[],
@@ -551,6 +593,9 @@ class MaintenanceTests(unittest.TestCase):
         wrapper = self.app.RUNTIME_DATA / "commands/pyright-langserver"
         self.assertTrue(wrapper.is_file())
         self.assertIn(str(shared), wrapper.read_text())
+        version_wrapper = self.app.RUNTIME_DATA / "commands/pyright"
+        self.assertTrue(version_wrapper.is_file())
+        self.assertIn(str(version_tool), version_wrapper.read_text())
 
     def test_private_language_policy_selects_mason_not_shared(self):
         config = self.catalog.default_config()
@@ -570,6 +615,123 @@ class MaintenanceTests(unittest.TestCase):
             _deps, selected, actions, _policy = self.app.dependency_plan(options)
         self.assertIn("pyright", options.mason_selection)
         self.assertEqual(actions.get("pyright"), ("mason", None))
+
+    def test_first_private_install_records_real_archive_pin(self):
+        self.selection({})
+        deps = self.deps()
+        archive_dir = self.base / "archives"
+        archive_dir.mkdir()
+        source = archive_dir / "fzf"
+        source.write_text("#!/bin/sh\n"
+                          "case \"$1\" in\n"
+                          "  --version) echo 0.75.0 ;;\n"
+                          "  --help) echo --bash ;;\n"
+                          "  *) echo ok ;;\n"
+                          "esac\n")
+        source.chmod(0o755)
+        archive = archive_dir / "fzf-test.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(source, arcname="fzf")
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        release = dict(deps.releases["fzf"])
+        release.update(url="https://example.invalid/fzf-test.tar.gz",
+                       sha256=digest, members=["fzf"])
+        deps.releases["fzf"] = release
+        with patch.object(self.app, "install_lazy", lambda runtime: None), \
+                patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
+            self.app.setup_runtime(
+                deps, {}, {"fzf": ("private", None)},
+                {"default": "private", "overrides": {}}, False, archives=archive_dir)
+        saved = self.deps().saved()
+        self.assertEqual(saved["releases"]["fzf"], digest)
+        self.assertTrue((self.app.RUNTIME_DATA / "tools/fzf/fzf").is_file())
+
+    def test_failed_first_install_does_not_commit_a_pin(self):
+        self.selection({})
+        deps = self.deps()
+        archive_dir = self.base / "archives"
+        archive_dir.mkdir()
+        source = archive_dir / "fzf"
+        source.write_text("#!/bin/sh\n"
+                          "case \"$1\" in\n"
+                          "  --version) echo 0.75.0 ;;\n"
+                          "  --help) echo unsupported ;;\n"
+                          "  *) exit 1 ;;\n"
+                          "esac\n")
+        source.chmod(0o755)
+        archive = archive_dir / "fzf-test.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(source, arcname="fzf")
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        release = dict(deps.releases["fzf"])
+        release.update(url="https://example.invalid/fzf-test.tar.gz",
+                       sha256=digest, members=["fzf"])
+        deps.releases["fzf"] = release
+        with patch.object(self.app, "install_lazy", lambda runtime: None), \
+                patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
+            with self.assertRaises(RuntimeError):
+                self.app.setup_runtime(
+                    deps, {}, {"fzf": ("private", None)},
+                    {"default": "private", "overrides": {}}, False, archives=archive_dir)
+        saved = self.deps().saved()
+        self.assertNotIn("fzf", saved.get("releases", {}))
+        self.assertFalse((self.app.RUNTIME_DATA / "tools/fzf").exists())
+
+    def test_plain_apply_preserves_pending_verification_after_external_change(self):
+        self.selection({"fzf": "tools/fzf/fzf"})
+        path = fake_tool(self.app.RUNTIME_DATA / "tools/fzf/fzf", "fzf", "0.75.0")
+        deps = self.deps()
+        digest = deps.releases["fzf"]["sha256"]
+        verified = renorm_deps.signature(path)
+        (self.app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
+            "policy": {"default": "private", "overrides": {}},
+            "selected": {"fzf": "tools/fzf/fzf"},
+            "verified": {"fzf": verified}, "releases": {"fzf": digest},
+        }))
+        path.write_text(path.read_text() + "\n# changed outside RenormTerm\n")
+        deps = self.deps()
+        with patch.object(self.app, "install_lazy", lambda runtime: None), \
+                patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
+            self.app.setup_runtime(
+                deps, {"fzf": self.app.RUNTIME_DATA / "tools/fzf/fzf"}, {},
+                {"default": "private", "overrides": {}}, False)
+        saved = self.deps().saved()
+        self.assertEqual(saved["verified"]["fzf"], verified)
+        self.assertIn("fzf", self.deps().release_refresh_names(saved["selected"]))
+
+    def test_runtime_copy_does_not_mark_untouched_releases_modified(self):
+        self.selection({"typst": "tools/typst/typst",
+                        "pandoc": "tools/pandoc/pandoc"})
+        typst = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst",
+                          "typst", "0.15.1")
+        pandoc = fake_tool(self.app.RUNTIME_DATA / "tools/pandoc/pandoc",
+                           "pandoc", "3.14")
+        deps = self.deps()
+        current = {"typst": renorm_deps.signature(typst),
+                   "pandoc": renorm_deps.signature(pandoc)}
+        legacy = [[info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+                  for info in (pandoc.lstat(), pandoc.stat())]
+        (self.app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
+            "policy": {"default": "private", "overrides": {}},
+            "selected": {"typst": "tools/typst/typst",
+                         "pandoc": "tools/pandoc/pandoc"},
+            "verified": {"typst": current["typst"], "pandoc": legacy},
+            "releases": {"typst": deps.releases["typst"]["sha256"],
+                         "pandoc": deps.releases["pandoc"]["sha256"]},
+        }))
+        deps = self.deps()
+        with patch.object(self.app, "install_lazy", lambda runtime: None), \
+                patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
+            self.app.setup_runtime(
+                deps, {"typst": self.app.RUNTIME_DATA / "tools/typst/typst",
+                       "pandoc": self.app.RUNTIME_DATA / "tools/pandoc/pandoc"}, {},
+                {"default": "private", "overrides": {}}, False)
+        saved = self.deps().saved()
+        self.assertEqual(self.deps().release_refresh_names(saved["selected"]), set())
+        self.assertEqual(self.deps().release_refresh_names(saved["selected"]), set())
+        copied = self.app.RUNTIME_DATA / "tools/typst/typst"
+        copied.write_text(copied.read_text() + "\n# changed\n")
+        self.assertIn("typst", self.deps().release_refresh_names(saved["selected"]))
 
     def test_private_release_refresh_records_the_new_pin(self):
         self.save_config("typst_preview")
@@ -594,6 +756,15 @@ class MaintenanceTests(unittest.TestCase):
         saved = self.deps().saved()
         self.assertEqual(saved["releases"], {"typst": pin})
         self.assertEqual(saved["selected"]["typst"], "tools/typst/typst")
+
+    def test_legacy_pin_does_not_override_an_explicit_new_record(self):
+        self.selection({"fzf": "tools/fzf/fzf"}, releases={"fzf": "0" * 64})
+        fake_tool(self.app.RUNTIME_DATA / "tools/fzf/fzf", "fzf", "0.75.0")
+        deps = self.deps()
+        deps.records["private_files"] = {
+            "fzf": {"archive_sha256": deps.releases["fzf"]["sha256"]}}
+        deps.store()
+        self.assertIn("fzf", deps.release_refresh_names({"fzf": "tools/fzf/fzf"}))
 
     def test_legacy_url_only_release_record_does_not_skip_refresh(self):
         self.selection({"typst": "tools/typst/typst"}, releases={})
