@@ -1,6 +1,7 @@
 local M = {}
 local workspace = require("renorm.workspace")
 local filetype = require("renorm.filetype")
+local features = require("renorm.features")
 local settings = require("renorm.preview_settings")
 local instances = {}
 local exports = {}
@@ -327,6 +328,24 @@ refresh = function(current)
   if not requested then ready(true) end
 end
 
+function M.allowed(path, mode)
+  local backend, _, kind = filetype.preview(path, mode or "auto")
+  if not backend then return true end
+  local convert = (backend == "markdown" and kind ~= "markdown")
+    or (backend == "pdf" and kind ~= "pdf")
+  local feature
+  if backend == "image" then
+    feature = "image_preview"
+  elseif convert then
+    feature = "document_preview"
+  elseif backend == "pdf" then
+    feature = "pdf_preview"
+  elseif backend == "watch" then
+    feature = "typst_preview"
+  end
+  return feature == nil or features.enabled(feature), feature
+end
+
 function M.open(path, mode, record)
   if finalized then return end
   if not path or path == "" or vim.fn.filereadable(path) ~= 1 then
@@ -341,6 +360,10 @@ function M.open(path, mode, record)
   end
   local convert = (backend == "markdown" and kind ~= "markdown")
     or (backend == "pdf" and kind ~= "pdf")
+  local allowed, feature = M.allowed(path, mode)
+  if not allowed then
+    return features.notify(feature)
+  end
   if vim.env.RENORM_BROWSE_RESULT or not workspace.available() then
     return notify("Preview requires the RenormTerm workspace.", vim.log.levels.INFO)
   end

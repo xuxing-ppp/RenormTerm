@@ -182,7 +182,8 @@ assert termios.tcgetattr(0) == previous
                        PATH=os.pathsep.join((tools, os.environ["PATH"])), GH_TELEMETRY="1",
                        **{f"XDG_{key}_HOME": str(base / key.lower())
                           for key in ("CONFIG", "DATA", "STATE", "CACHE")})
-            result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", "install", "--dry-run"],
+            result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", "install", "--dry-run",
+                                     "--preset", "full"],
                                     env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(f"gh: {gh} -> {gh.resolve()} | gh version 2.105.0 | existing shared | compatible",

@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess as sp
 import tarfile
 import tempfile
@@ -17,6 +18,7 @@ import urllib.request
 import zipfile
 
 import renorm_platform as host
+from renorm_config import Catalog
 from renorm_test import Frontend
 
 
@@ -42,6 +44,35 @@ def identity(path):
 
 def path_list(path):
     return sorted(path.rglob("*"), key=str)
+
+
+def path_size(path):
+    """Return allocated bytes without following links or counting hard links twice."""
+    total, seen = 0, set()
+    try:
+        path = Path(path)
+        if not path.exists():
+            return 0
+        if path.is_file() and not path.is_symlink():
+            info = path.lstat()
+            return info.st_blocks * 512
+        for directory, _, names in os.walk(path, followlinks=False):
+            for name in names:
+                entry = Path(directory) / name
+                try:
+                    info = entry.lstat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                identity = (info.st_dev, info.st_ino)
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                total += info.st_blocks * 512
+    except OSError:
+        return total
+    return total
 
 
 def package_state():
@@ -92,6 +123,8 @@ class Dependencies:
         self.requirements = json.loads((directory / "compatibility.json").read_text())
         self.releases = {item["name"]: item for item in
                          json.loads((directory / "tools.json").read_text()).get(host.release_target(), [])}
+        self.catalog = Catalog(app.ROOT)
+        self.mason = self.catalog.mason
         self.packages = {}
         self.libraries = {}
         for line in (directory / "apt.txt").read_text().splitlines():
@@ -107,7 +140,8 @@ class Dependencies:
             self.packages = {name: None for name in self.packages
                              if name not in ("gio", "systemctl", "systemd-run", "timg")}
             self.libraries = {"utf8proc": host.utf8proc()}
-            self.brew = {"tmux": "tmux", "utf8proc": "utf8proc"}
+            self.brew = {"tmux": "tmux", "utf8proc": "utf8proc",
+                         "node": "node", "npm": "node"}
         self.names = sorted((self.packages.keys() | self.requirements.keys()) - ({"timg"} if host.DARWIN else set()))
         self.receipt = app.STATE / "dependencies.json"
         self.records = app.Manager.read_json(self.receipt) or {"apt": {}, "files": {}, "transactions": []}
@@ -207,15 +241,178 @@ class Dependencies:
                 yield directory / alias
         yield self.app.RUNTIME_DATA / "tools" / name / self.release_entry(name)
 
-    def scan(self, choices=None, promote=(), full=False, signatures=None):
+    def mason_receipt(self, name):
+        path = self.app.RUNTIME_DATA / "mason/packages" / name / "mason-receipt.json"
+        try:
+            if path.is_symlink():
+                return None
+            return json.loads(path.read_text())
+        except (FileNotFoundError, OSError, ValueError):
+            return None
+
+    def mason_version(self, name, path):
+        receipt = self.mason_receipt(name)
+        source = (receipt or {}).get("source", {})
+        identifier = source.get("id") if isinstance(source, dict) else None
+        if isinstance(identifier, str) and "@" in identifier:
+            return identifier.rsplit("@", 1)[1]
+        info = self.mason.get(name, {})
+        executable = info.get("version_executable") or info.get("executable")
+        if not executable:
+            return "unavailable"
+        binary = path.parent / executable if path.parent.name == "bin" else Path(executable)
+        if not binary.is_absolute():
+            binary = next((directory / executable for directory in self.base_path
+                           if (directory / executable).is_file()), binary)
+        try:
+            result = probe([binary, "--version"], self.env)
+            if result.stdout.strip():
+                return next(iter(result.stdout.splitlines())).strip()
+        except (OSError, sp.TimeoutExpired):
+            pass
+        return "unavailable"
+
+    def mason_state(self, name, full_path=None):
+        info = self.mason.get(name)
+        if not info:
+            raise RuntimeError(f"Unknown Mason tool: {name}")
+        executable = info["executable"]
+        private = self.app.RUNTIME_DATA / "mason/bin" / executable
+        shared = next((path for directory in self.base_path
+                       if (path := directory / executable).is_file() and os.access(path, os.X_OK)), None)
+        private = private if private.is_file() and os.access(private, os.X_OK) else None
+        if full_path:
+            if Path(full_path).is_relative_to(self.app.RUNTIME_DATA):
+                private = Path(full_path)
+            else:
+                shared = Path(full_path)
+        return {
+            "name": name,
+            "label": info.get("label", name),
+            "executable": executable,
+            "private": private,
+            "shared": shared,
+            "version": self.mason_version(name, private or shared) if (private or shared) else "unavailable",
+            "runtime": list(info.get("runtime", [])),
+        }
+
+    def masonry(self, names):
+        return {name: self.mason_state(name) for name in names if name in self.mason}
+
+    def source(self, name, path, origin):
+        if origin == "private":
+            return "private"
+        system = {"cc", "c++", "make", "git", "curl", "unzip", "gio", "systemctl",
+                  "systemd-run", "bash"}
+        if name in system or (path.parent.resolve() == Path("/usr/bin") and origin == "existing shared"
+                              and name not in self.records.get("apt", {})):
+            return "system"
+        return "shared"
+
+    def ownership(self, name, path, origin):
+        if origin in ("private", "RenormTerm shared release", "RenormTerm APT"):
+            return "renormterm"
+        if name in self.records.get("brew", {}):
+            return "renormterm"
+        if origin == "Homebrew":
+            return "user"
+        if self.source(name, path, origin) == "system":
+            return "system"
+        return "unknown"
+
+    def tool_state(self, name, path, version, error, origin, selected=False):
+        state = {
+            "name": name,
+            "label": self.mason.get(name, {}).get("label", name),
+            "path": str(path),
+            "version": version,
+            "compatible": not error,
+            "error": error,
+            "source": self.source(name, path, origin),
+            "origin": origin,
+            "ownership": self.ownership(name, path, origin),
+            "selected": selected,
+        }
+        if path.is_relative_to(self.app.RUNTIME_DATA / "tools"):
+            parts = path.relative_to(self.app.RUNTIME_DATA / "tools").parts
+            if parts and parts[0] in self.releases:
+                state["size"] = path_size(self.app.RUNTIME_DATA / "tools" / parts[0])
+        return state
+
+    def candidate_states(self, name, saved=None):
+        states, seen = [], set()
+        for path in self.candidates(name, saved):
+            try:
+                if path in seen or not path.is_file() or not os.access(path, os.X_OK):
+                    continue
+                seen.add(path)
+                origin = self.origin(name, path)
+                version, error = self.check(name, path)
+            except (OSError, ValueError):
+                continue
+            if not error:
+                states.append(self.tool_state(name, path, version, error, origin))
+        return states
+
+    def inventory(self, names):
+        result = {}
+        for name in names:
+            if name in self.mason:
+                state = self.mason_state(name)
+                entries = []
+                for source, path in (("private", state["private"]), ("shared", state["shared"])):
+                    if path:
+                        entries.append({
+                            "name": name, "label": state["label"], "path": str(path),
+                            "version": state["version"], "compatible": True, "error": "",
+                            "source": source, "origin": "private" if source == "private" else "existing shared",
+                            "ownership": "renormterm" if source == "private" else "user",
+                            "selected": source == "private" and self.app.RUNTIME_DATA in path.parents,
+                        })
+                result[name] = {"mason": state, "candidates": entries}
+            else:
+                result[name] = {"mason": None, "candidates": self.candidate_states(name)}
+        return result
+
+    def duplicates(self, names):
+        duplicates = []
+        for name, entry in self.inventory(names).items():
+            sources = {item["source"] for item in entry["candidates"]}
+            if {"private", "shared"} <= sources:
+                duplicates.append({"name": name, "candidates": entry["candidates"]})
+        return duplicates
+
+    def selected_state(self, choices):
+        states = {}
+        for name, path in (choices or {}).items():
+            candidate = Path(path)
+            if not candidate.is_absolute():
+                candidate = self.app.RUNTIME_DATA / candidate
+            try:
+                origin = self.origin(name, candidate)
+                version, error = self.check(name, candidate)
+            except (OSError, ValueError):
+                continue
+            states[name] = self.tool_state(name, candidate, version, error, origin, selected=True)
+        return states
+
+    def scan(self, choices=None, promote=(), full=False, signatures=None, names=None, quiet=False,
+             policies=None):
         choices = choices or {}
         signatures = signatures or {}
+        policies = policies or {}
         selected, conflicts = {}, set()
-        for name in self.names:
+        for name in (self.names if names is None else names):
             attempted = set()
             for path in self.candidates(name, choices.get(name)):
                 if (host.DARWIN and name == "zellij"
                         and not path.resolve().is_relative_to(self.app.RUNTIME_DATA.resolve())):
+                    continue
+                private = path.is_relative_to(self.app.RUNTIME_DATA)
+                policy = policies.get(name)
+                if policy == "shared" and private:
+                    continue
+                if policy == "private" and name in self.releases and not private:
                     continue
                 if not os.access(path, os.X_OK) or not path.is_file() or path in attempted:
                     continue
@@ -227,21 +424,24 @@ class Dependencies:
                         self.verify(name, path)
                     except (OSError, RuntimeError, sp.SubprocessError) as failure:
                         error = str(failure)
-                print(f"{name}: {path} -> {path.resolve()} | {version} | {origin} | {error or 'compatible'}")
+                if not quiet:
+                    print(f"{name}: {path} -> {path.resolve()} | {version} | {origin} | {error or 'compatible'}")
                 if error:
                     if origin != "private":
                         conflicts.add(name)
                 elif name not in promote or origin != "private":
                     selected[name] = path
                     break
-            if name not in selected:
+            if name not in selected and not quiet:
                 print(f"{name}: no compatible {'shared ' if name in promote else ''}tool")
         for package, library in self.libraries.items():
             try:
                 ctypes.CDLL(library)
-                print(f"{library}: available ({package})")
+                if not quiet:
+                    print(f"{library}: available ({package})")
             except OSError:
-                print(f"{library}: missing ({package})")
+                if not quiet:
+                    print(f"{library}: missing ({package})")
                 selected[package] = None
         return selected, conflicts
 

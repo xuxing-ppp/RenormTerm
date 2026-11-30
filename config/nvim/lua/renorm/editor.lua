@@ -34,7 +34,9 @@ function M.setup()
   } })
   vim.lsp.config("ruff", { on_attach = function(client) client.server_capabilities.hoverProvider = false end })
   vim.lsp.config("clangd", { filetypes = { "c", "cpp", "objc", "objcpp", "cuda" } })
-  vim.lsp.enable({ "bashls", "clangd", "jsonls", "lua_ls", "marksman", "pyright", "ruff", "taplo", "tinymist" })
+  local servers = require("renorm.features").lsp_servers()
+  vim.lsp.enable(servers or { "bashls", "clangd", "jsonls", "lua_ls", "marksman", "pyright",
+    "ruff", "taplo", "tinymist" })
 
   vim.api.nvim_create_autocmd("FileType", {
     pattern = { "bash", "sh", "c", "cpp", "cuda", "diff", "json", "lua", "markdown", "python", "toml", "typst" },

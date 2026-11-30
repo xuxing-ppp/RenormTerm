@@ -20,47 +20,75 @@ local function check_plugins()
   end
 end
 
+local function wanted_tools()
+  local selected = vim.env.RENORM_DATA .. "/mason-selected.txt"
+  if vim.fn.filereadable(selected) == 1 then
+    local names = {}
+    for _, name in ipairs(vim.fn.readfile(selected)) do
+      if name ~= "" then names[name] = true end
+    end
+    return names
+  end
+  local names = {}
+  for _, item in ipairs(vim.fn.readfile(vim.env.RENORM_ROOT .. "/deps/mason.txt")) do
+    local name = item:match("^(.+)@([^@]+)$")
+    if name then names[name] = true end
+  end
+  return names
+end
+
 function M.sync()
   require("lazy").install({ wait = true, show = false, lockfile = true })
   require("lazy").restore({ wait = true, show = false })
   check_plugins()
-  local manager = require("mason")
-  local darwin = vim.uv.os_uname().sysname == "Darwin"
-  manager.setup({ install_root_dir = vim.env.RENORM_DATA .. "/mason", PATH = "skip",
-    max_concurrent_installers = darwin and 8 or 4 })
-  local registry = require("mason-registry")
-  local wanted, pending, errors = {}, 0, {}
-  for _, item in ipairs(vim.fn.readfile(vim.env.RENORM_ROOT .. "/deps/mason.txt")) do
-    local name, version = item:match("^(.+)@([^@]+)$")
-    local existing = receipt(name)
-    local source = existing and (existing.source or existing.primary_source)
-    if not source or not vim.endswith(source.id, "@" .. version) then
-      wanted[name] = version
+  local selected = wanted_tools()
+  local update_only = vim.env.RENORM_MASON_UPDATE_ONLY == "1"
+  if next(selected) then
+    local manager = require("mason")
+    local darwin = vim.uv.os_uname().sysname == "Darwin"
+    manager.setup({ install_root_dir = vim.env.RENORM_DATA .. "/mason", PATH = "skip",
+      max_concurrent_installers = darwin and 8 or 4 })
+    local registry = require("mason-registry")
+    local wanted, pending, errors = {}, 0, {}
+    local pinned = {}
+    for _, item in ipairs(vim.fn.readfile(vim.env.RENORM_ROOT .. "/deps/mason.txt")) do
+      local name, version = item:match("^(.+)@([^@]+)$")
+      pinned[name] = version
     end
-  end
-  if next(wanted) then
-    local ready
-    registry.refresh(function() ready = true end)
-    assert(vim.wait(120000, function() return ready end, 100), "Mason registry refresh timed out")
-    local remaining = {}
-    for name, version in pairs(wanted) do
-      pending = pending + 1
-      remaining[name] = true
-      registry.get_package(name):install({ version = version }, function(success, failure)
-        if not success then
-          errors[#errors + 1] = name .. ": " .. tostring(failure)
+    for name in pairs(selected) do
+      local version = pinned[name]
+      if version then
+        local existing = receipt(name)
+        local source = existing and (existing.source or existing.primary_source)
+        if (existing or not update_only) and (not source or not vim.endswith(source.id, "@" .. version)) then
+          wanted[name] = version
         end
-        pending = pending - 1
-        remaining[name] = nil
-        if darwin then io.stderr:write("Mason " .. name .. (success and " installed\n" or " failed\n")) end
-      end)
+      end
     end
-    if not vim.wait(darwin and 1200000 or 300000, function() return pending == 0 end, 100) then
-      local names = vim.tbl_keys(remaining)
-      table.sort(names)
-      error("Mason installation timed out: " .. table.concat(names, ", "))
+    if next(wanted) then
+      local ready
+      registry.refresh(function() ready = true end)
+      assert(vim.wait(120000, function() return ready end, 100), "Mason registry refresh timed out")
+      local remaining = {}
+      for name, version in pairs(wanted) do
+        pending = pending + 1
+        remaining[name] = true
+        registry.get_package(name):install({ version = version }, function(success, failure)
+          if not success then
+            errors[#errors + 1] = name .. ": " .. tostring(failure)
+          end
+          pending = pending - 1
+          remaining[name] = nil
+          if darwin then io.stderr:write("Mason " .. name .. (success and " installed\n" or " failed\n")) end
+        end)
+      end
+      if not vim.wait(darwin and 1200000 or 300000, function() return pending == 0 end, 100) then
+        local names = vim.tbl_keys(remaining)
+        table.sort(names)
+        error("Mason installation timed out: " .. table.concat(names, ", "))
+      end
+      assert(#errors == 0, table.concat(errors, "\n"))
     end
-    assert(#errors == 0, table.concat(errors, "\n"))
   end
   require("nvim-treesitter").install(parsers):wait(300000)
 end
@@ -85,15 +113,6 @@ function M.check()
   check_plugins()
   for _, parser in ipairs(parsers) do
     assert(vim.treesitter.language.add(parser), "Missing parser: " .. parser)
-  end
-  for _, item in ipairs(vim.fn.readfile(vim.env.RENORM_ROOT .. "/deps/mason.txt")) do
-    local name, version = item:match("^(.+)@([^@]+)$")
-    local installed = receipt(name)
-    local source = installed and (installed.source or installed.primary_source)
-    assert(source and vim.endswith(source.id, "@" .. version), "Locked Mason tool not available: " .. item)
-  end
-  for _, tool in ipairs({ "pyright-langserver", "ruff", "clangd", "tinymist", "marksman", "markdownlint-cli2" }) do
-    assert(vim.fn.executable(tool) == 1, "Missing language tool: " .. tool)
   end
 end
 

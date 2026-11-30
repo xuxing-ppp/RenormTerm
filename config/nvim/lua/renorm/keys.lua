@@ -19,7 +19,14 @@ local actions = {
   preview_settings = function() require("renorm.preview_settings").pick() end,
   toggle_editor = function() require("renorm.workspace").toggle_editor() end,
   git = function() require("renorm.git").open() end,
-  format = function() require("conform").format() end,
+  format = function()
+    if not require("renorm.features").component(vim.bo.filetype, "formatter") then
+      vim.notify("Formatting is disabled for this language. Enable it in RenormTerm Manager.",
+        vim.log.levels.INFO)
+      return
+    end
+    require("conform").format()
+  end,
   python = function() vim.cmd.VenvSelect() end,
   diagnostics = vim.diagnostic.setloclist,
 }

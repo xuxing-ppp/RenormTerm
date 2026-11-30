@@ -131,6 +131,16 @@
       ]
     },
     {
+      "name": "typst",
+      "url": "https://github.com/typst/typst/releases/download/v0.15.1/typst-aarch64-apple-darwin.tar.xz",
+      "sha256": "48f62ed034aa3a7978309579ac6ca00045e2ef0da73114e8af27cfd8e74dc05a",
+      "members": [
+        "typst-aarch64-apple-darwin/typst",
+        "typst-aarch64-apple-darwin/LICENSE",
+        "typst-aarch64-apple-darwin/NOTICE"
+      ]
+    },
+    {
       "name": "pandoc",
       "notice": "pandoc-NOTICES.txt",
       "url": "https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-arm64-macOS.zip",

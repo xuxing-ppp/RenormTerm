@@ -1,0 +1,216 @@
+{
+  "version": 1,
+  "groups": [
+    {"id": "language", "name": "Language Support"},
+    {"id": "preview", "name": "Preview & Documents"},
+    {"id": "integrations", "name": "Integrations"}
+  ],
+  "core": [
+    "nvim", "zellij", "tmux", "fzf", "rg", "fd", "zoxide", "git",
+    "tree-sitter", "cc", "c++", "make", "curl", "unzip", "gio",
+    "systemctl", "systemd-run"
+  ],
+  "features": [
+    {
+      "id": "pdf_preview",
+      "group": "preview",
+      "name": "PDF Preview",
+      "description": "View PDFs with TermPDF.",
+      "tools": ["termpdf"],
+      "platforms": ["linux", "darwin"]
+    },
+    {
+      "id": "image_preview",
+      "group": "preview",
+      "name": "Image Preview",
+      "description": "View images in a preview pane.",
+      "tools": ["timg"],
+      "platforms": ["linux", "darwin"],
+      "builtin": ["darwin"],
+      "platform_note": "macOS uses the built-in AppKit viewer."
+    },
+    {
+      "id": "typst_preview",
+      "group": "preview",
+      "name": "Typst Preview",
+      "description": "Compile Typst documents and follow their PDF preview.",
+      "tools": ["typst", "termpdf", "tinymist"],
+      "platforms": ["linux", "darwin"]
+    },
+    {
+      "id": "document_preview",
+      "group": "preview",
+      "name": "Extended Document Preview",
+      "description": "Convert office documents and Pandoc-readable text for preview.",
+      "tools": ["pandoc", "typst", "termpdf"],
+      "platforms": ["linux", "darwin"]
+    },
+    {
+      "id": "git",
+      "group": "integrations",
+      "name": "Git Integration",
+      "description": "Open Lazygit for repository operations.",
+      "tools": ["git", "lazygit"],
+      "platforms": ["linux", "darwin"]
+    },
+    {
+      "id": "github",
+      "group": "integrations",
+      "name": "GitHub Integration",
+      "description": "Publish repositories and manage pull requests with GitHub CLI.",
+      "tools": ["git", "lazygit", "gh"],
+      "requires": ["git"],
+      "platforms": ["linux", "darwin"]
+    }
+  ],
+  "languages": [
+    {
+      "id": "python",
+      "name": "Python",
+      "filetypes": ["python"],
+      "components": {
+        "lsp": ["pyright"],
+        "formatter": ["ruff"],
+        "linter": ["ruff"]
+      }
+    },
+    {
+      "id": "c",
+      "name": "C/C++",
+      "filetypes": ["c", "cpp", "cuda", "objc", "objcpp"],
+      "components": {
+        "lsp": ["clangd"]
+      }
+    },
+    {
+      "id": "lua",
+      "name": "Lua",
+      "filetypes": ["lua"],
+      "components": {
+        "lsp": ["lua-language-server"],
+        "formatter": ["stylua"]
+      }
+    },
+    {
+      "id": "markdown",
+      "name": "Markdown",
+      "filetypes": ["markdown"],
+      "components": {
+        "lsp": ["marksman"],
+        "formatter": ["markdownlint-cli2"],
+        "linter": ["markdownlint-cli2"]
+      }
+    },
+    {
+      "id": "typst",
+      "name": "Typst",
+      "filetypes": ["typst"],
+      "components": {
+        "lsp": ["tinymist"]
+      }
+    },
+    {
+      "id": "shell",
+      "name": "Shell",
+      "filetypes": ["sh", "bash", "zsh"],
+      "components": {
+        "lsp": ["bash-language-server"],
+        "formatter": ["shfmt"]
+      }
+    },
+    {
+      "id": "json",
+      "name": "JSON",
+      "filetypes": ["json", "jsonc"],
+      "components": {
+        "lsp": ["json-lsp"]
+      }
+    },
+    {
+      "id": "toml",
+      "name": "TOML",
+      "filetypes": ["toml"],
+      "components": {
+        "lsp": ["taplo"]
+      }
+    }
+  ],
+  "mason": {
+    "bash-language-server": {
+      "label": "Bash Language Server",
+      "executable": "bash-language-server",
+      "lsp": "bashls",
+      "runtime": ["node", "npm"]
+    },
+    "clangd": {
+      "label": "clangd",
+      "executable": "clangd",
+      "lsp": "clangd"
+    },
+    "json-lsp": {
+      "label": "JSON Language Server",
+      "executable": "vscode-json-language-server",
+      "lsp": "jsonls",
+      "runtime": ["node", "npm"]
+    },
+    "lua-language-server": {
+      "label": "Lua Language Server",
+      "executable": "lua-language-server",
+      "lsp": "lua_ls"
+    },
+    "markdownlint-cli2": {
+      "label": "markdownlint-cli2",
+      "executable": "markdownlint-cli2",
+      "runtime": ["node", "npm"]
+    },
+    "marksman": {
+      "label": "Marksman",
+      "executable": "marksman",
+      "lsp": "marksman"
+    },
+    "pyright": {
+      "label": "Pyright",
+      "executable": "pyright-langserver",
+      "version_executable": "pyright",
+      "lsp": "pyright",
+      "runtime": ["node", "npm"]
+    },
+    "ruff": {
+      "label": "Ruff",
+      "executable": "ruff",
+      "lsp": "ruff"
+    },
+    "shfmt": {
+      "label": "shfmt",
+      "executable": "shfmt"
+    },
+    "stylua": {
+      "label": "Stylua",
+      "executable": "stylua"
+    },
+    "taplo": {
+      "label": "Taplo",
+      "executable": "taplo",
+      "lsp": "taplo"
+    },
+    "tinymist": {
+      "label": "Tinymist",
+      "executable": "tinymist",
+      "lsp": "tinymist"
+    }
+  },
+  "presets": {
+    "minimal": {
+      "features": [],
+      "languages": {}
+    },
+    "recommended": {
+      "features": ["pdf_preview", "image_preview", "git"],
+      "languages": {}
+    },
+    "full": {
+      "features": ["pdf_preview", "image_preview", "typst_preview", "document_preview", "git", "github"],
+      "languages": "all"
+    }
+  }
+}

@@ -555,10 +555,14 @@ function M.open_file(path, edit, before_preview)
     return vim.notify("Opening is disabled for ." .. vim.fn.fnamemodify(path, ":e"):lower() .. " files.",
       vim.log.levels.INFO)
   elseif choice == "pdf" or choice == "markdown" then
+    local allowed, feature = require("renorm.preview").allowed(path, choice)
+    if not allowed then return require("renorm.features").notify(feature) end
     if before_preview then before_preview() end
     return require("renorm.preview").open(path, choice)
   end
   if previewable(kind) and not vim.env.RENORM_BROWSE_RESULT then
+    local allowed, feature = require("renorm.preview").allowed(path, "auto")
+    if not allowed then return require("renorm.features").notify(feature) end
     if before_preview then before_preview() end
     require("renorm.preview").open(path)
   elseif path and not filetype.editable(kind) then
