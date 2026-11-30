@@ -483,6 +483,23 @@ def plan_update(app):
                              if name in context.required_names)
     refresh_shared = sorted(context.deps.shared_refresh_names(
         context.required_names, context.choices))
+    policy = context.config.get("dependencies", {})
+    default = policy.get("default", "auto")
+    overrides = policy.get("overrides", {})
+    providers = {name: context.deps.mason_provider(name, overrides.get(name, default))
+                 for name in context.required_mason}
+    mason_selection = sorted(name for name, provider in providers.items()
+                             if provider["provider"] == "private")
+    mason_install = sorted(name for name, provider in providers.items()
+                           if provider["provider"] == "mason")
+    mason_shared = sorted(name for name, provider in providers.items()
+                          if provider["provider"] == "shared")
+    stamp = app.RUNTIME_DATA / ".locks"
+    try:
+        expected_lock = app.lock_hash(mason_selection)
+        plugins_sync = not stamp.is_file() or stamp.read_text() != expected_lock
+    except (OSError, AttributeError):
+        plugins_sync = True
     running = activity(app)
     blocked = []
     if refresh_shared and _active(running):
@@ -495,6 +512,10 @@ def plan_update(app):
         "refresh_shared": refresh_shared,
         "missing_core": missing_core,
         "missing_optional": missing_optional,
+        "mason_selection": mason_selection,
+        "mason_install": mason_install,
+        "mason_shared": mason_shared,
+        "plugins_sync": plugins_sync,
         "duplicates": duplicates,
         "blocked": blocked,
         "running": running,

@@ -459,7 +459,6 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
     required = catalog.required_tools(config, platform)
     required_names = {name for name in required if name in deps.names}
     mason_names = sorted(name for name in required if name in deps.mason)
-    options.mason_selection = mason_names
 
     saved = deps.saved()
     policy = config.get("dependencies", {})
@@ -471,6 +470,13 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
     if unknown:
         raise RuntimeError("Unknown dependencies: " + ", ".join(sorted(unknown)))
     promote = {name for name, mode in overrides.items() if mode == "shared"}
+    providers = {name: deps.mason_provider(name, overrides.get(name, default))
+                 for name in mason_names}
+    options.mason_selection = sorted(
+        name for name, provider in providers.items()
+        if provider["provider"] == "private"
+        or (provider["provider"] == "mason"
+            and not (options.update or options.local)))
     maintain = options.update or options.local or os.environ.get("ZELLIJ_SESSION_NAME")
     previous = dict(saved.get("selected", {}))
     if not maintain:
@@ -481,6 +487,9 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
                                      signatures=saved.get("verified"), names=required_names,
                                      policies={name: overrides.get(name, default)
                                                for name in required_names})
+    for name, provider in providers.items():
+        if provider["provider"] == "shared" and provider["shared"]:
+            selected[name] = Path(provider["shared"])
 
     features = sorted(catalog.enabled_features(config))
     components = [f"{language}.{role}" for language, roles in sorted(
@@ -554,27 +563,28 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
         print(f"Update {name}: replace the unchanged shared release with the pinned archive")
 
     for name in mason_names:
-        state = deps.mason_state(name)
+        provider = providers[name]
         mode = overrides.get(name, default)
-        if state["private"] or state["shared"]:
+        if provider["provider"] == "shared":
             continue
-        if options.update or options.local or mode == "manual":
-            method = "manual"
-        elif mode == "shared":
-            method = "manual"
-            print(f"Plan {name}: a shared {catalog.mason[name]['label']} was not found; "
-                  "Mason is a private backend. Choose Private or install it manually")
-        else:
-            method = "mason"
-            print(f"Plan {name}: private Mason package")
-        if method == "manual" and options.update:
-            if name in catalog.core:
-                core_missing.append(name)
-            else:
+        if provider["provider"] == "private":
+            continue
+        if provider["provider"] == "mason":
+            if options.update or options.local:
                 print(f"Not installed: {name}. Update does not restore optional Mason tools; "
                       "use renorm install to add it")
+                continue
+            actions[name] = ("mason", None)
+            print(f"Plan {name}: private Mason package")
             continue
-        actions[name] = (method, None)
+        if options.update:
+            print(f"Not installed: {name}. Update does not restore optional Mason tools; "
+                  "use renorm install to add it")
+        else:
+            if mode == "shared":
+                print(f"Plan {name}: a shared {catalog.mason[name]['label']} was not found; "
+                      "Mason is a private backend. Choose Private or install it manually")
+            actions[name] = ("manual", None)
 
     if core_missing and options.update:
         raise RuntimeError("Core dependencies are missing: " + ", ".join(sorted(core_missing))
@@ -611,7 +621,7 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
     apt = sorted({package for method, package in actions.values() if method == "apt"})
     operations = renorm_deps.apt_plan("install", apt) if apt else []
     if options.dry_run:
-        return
+        return deps, selected, actions, {"default": default, "overrides": overrides}
     if not options.update and any(method == "manual" for method, _ in actions.values()):
         raise RuntimeError("Dependencies need attention. Use renorm install with the appropriate mode or --dep override")
     explicit = bool(getattr(options, "mode", None) or getattr(options, "dep", None)
@@ -687,8 +697,15 @@ def dependency_backend(deps, name, package, release, mode, conflicts):
     """Choose Shared/Auto installation backends without upgrading user tools."""
     if mode == "manual":
         return "manual"
-    if host.DARWIN and name == "zellij" and release:
-        return "private"
+    capabilities = (deps.policy_capabilities(name)
+                    if hasattr(deps, "policy_capabilities") else None)
+    if capabilities is not None:
+        if mode == "private" and not capabilities["private"]:
+            return "manual"
+        if mode == "shared" and not capabilities["shared"]:
+            return "manual"
+    if host.DARWIN and name == "zellij":
+        return "private" if release and mode in ("auto", "private") else "manual"
     if release and mode in ("auto", "private"):
         return "private"
     apt_ok = (host.LINUX and name not in conflicts and package is not None
@@ -708,13 +725,8 @@ def dependency_backend(deps, name, package, release, mode, conflicts):
                        and not os.path.lexists(deps.shared_destination(name))
                        and not os.path.lexists(ENTRY.parent / name))
     if mode == "private":
-        if release:
-            return "private"
-        if brew_ok:
-            return "brew"
-        if apt_ok:
-            return "apt"
-        return "manual"
+        # Private must never silently select a shared Homebrew or APT package.
+        return "private" if release else "manual"
     if mode == "shared":
         if apt_ok:
             return "apt"
@@ -772,8 +784,17 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
         native_stamp = RUNTIME_DATA / "native/.source"
         native_stale = (not os.access(RUNTIME_DATA / "native/renorm-macos", os.X_OK)
                         or not native_stamp.is_file() or native_stamp.read_text() != native_digest)
-    releases = {name: deps.releases[name]["sha256"] for name in choices if name in deps.releases
-                and not Path(choices[name]).is_absolute()}
+    releases = {}
+    saved_releases = saved.get("releases", {}) if isinstance(saved.get("releases"), dict) else {}
+    for name in choices:
+        if name not in deps.releases or Path(choices[name]).is_absolute():
+            continue
+        if name in private:
+            releases[name] = deps.releases[name]["sha256"]
+        elif saved_releases.get(name):
+            # An untouched private tool keeps the archive pin it was installed
+            # from. A missing legacy pin is not upgraded to the current target.
+            releases[name] = saved_releases[name]
     unchanged = (saved.get("policy") == policy and saved.get("selected") == choices
                  and saved.get("verified") == verified and saved.get("releases") == releases)
     if (stamp.is_file() and stamp.read_text() == digest and not private and not drop and not prune_mason
@@ -809,10 +830,11 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
         for name, target in choices.items():
             if not Path(target).is_absolute():
                 verified[name] = renorm_deps.signature(stage / target)
-        releases = {name: deps.releases[name]["sha256"] for name in choices if name in deps.releases
-                    and not Path(choices[name]).is_absolute()}
+        aliases = {name: deps.mason[name]["executable"] for name in choices
+                   if name in deps.mason}
         renorm_deps.write_selection(stage, choices, {"policy": policy, "selected": choices,
-                                                     "verified": verified, "releases": releases})
+                                                     "verified": verified, "releases": releases},
+                                    aliases=aliases)
         (stage / "mason-selected.txt").write_text(
             "".join(name + "\n" for name in sorted(mason_selection)))
         if native_stale:
@@ -946,7 +968,7 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     info = {"root": str(ROOT), "revision": commit.stdout.strip(), "links": {
         str(path): str(target) for path, target in paths().items()
     }}
-    info["python"] = sys.executable
+    info["python"] = getattr(options, "python_record", None) or sys.executable
     deps, selected, actions, policy = plan
     before_packages = deps.mason_receipts() if deps is not None else {}
     drop = set(drop) | set(getattr(options, "prune_private", []) or [])

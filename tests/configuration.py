@@ -52,6 +52,16 @@ class CatalogTests(unittest.TestCase):
     def setUp(self):
         self.catalog = Catalog(ROOT)
 
+    def test_tool_usage_includes_core_and_language_runtime(self):
+        config = self.catalog.default_config()
+        config["languages"]["python"]["lsp"] = True
+        usage = self.catalog.tool_usage(config)
+        self.assertIn("Persistent terminals", usage["tmux"])
+        self.assertIn("Core editor", usage["nvim"])
+        self.assertIn("Python LSP", usage["pyright"])
+        self.assertIn("Python LSP runtime", usage["node"])
+        self.assertIn("Python LSP runtime", usage["npm"])
+
     def test_presets_select_expected_features_and_components(self):
         minimal = self.catalog.default_config()
         self.assertEqual(minimal["preset"], "minimal")

@@ -194,7 +194,7 @@ class DependencyTests(unittest.TestCase):
         self.deps.packages = {"tmux": None}
         self.deps.libraries = {"utf8proc": "fixture"}
         self.deps.brew = {"tmux": "tmux", "utf8proc": "utf8proc"}
-        options = SimpleNamespace(mode="private", dep=[], update=False, local=False, dry_run=False)
+        options = SimpleNamespace(mode="auto", dep=[], update=False, local=False, dry_run=False)
         with patch.object(app.host, "DARWIN", True), \
                 patch.object(app.renorm_deps, "Dependencies", return_value=self.deps), \
                 patch.object(app, "check_multiplexer_switch"), \
@@ -209,7 +209,7 @@ class DependencyTests(unittest.TestCase):
                 patch.object(sys.stdin, "isatty", return_value=False), redirect_stdout(io.StringIO()):
             _, selected, _, _ = app.dependency_plan(options)
         self.assertEqual([call.args[1] for call in install.call_args_list], ["tmux", "utf8proc"])
-        self.assertEqual(selected, {"tmux": tmux})
+        self.assertEqual(selected.get("tmux"), tmux)
 
     def test_brew_records_only_planned_new_formulae(self):
         before = {"existing": ["1"]}
@@ -269,6 +269,37 @@ class DependencyTests(unittest.TestCase):
             self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None, "auto", set()), "brew")
             self.assertEqual(app.dependency_backend(deps, "gh", "gh", deps.releases["gh"],
                                                     "shared", set()), "shared")
+
+    def test_private_policy_never_falls_back_to_a_shared_backend(self):
+        deps = SimpleNamespace(
+            brew={"fzf": "fzf"}, packages={}, releases={},
+            shared_destination=lambda name: self.home / ".local/opt" / name,
+            accepts_version=lambda name, version: True,
+            apt_available=lambda name, package: True,
+        )
+        with patch.object(app.host, "DARWIN", True), patch.object(app.host, "LINUX", False), \
+                patch.object(app.renorm_brew, "available", return_value=True), \
+                patch.object(app.renorm_brew, "state", return_value={}), \
+                patch.object(app.renorm_brew, "formula_version", return_value="0.75.0"):
+            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None,
+                                                    "private", set()), "manual")
+        with patch.object(app.host, "DARWIN", False), patch.object(app.host, "LINUX", True), \
+                patch.object(app, "installed_package", return_value=False), \
+                patch.object(deps, "apt_available", return_value=True):
+            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None,
+                                                    "private", set()), "manual")
+
+    def test_policy_capabilities_match_private_and_shared_backends(self):
+        capabilities = self.deps.policy_capabilities("nvim")
+        self.assertTrue(capabilities["private"])
+        self.assertTrue(capabilities["release"])
+        tmux = self.deps.policy_capabilities("tmux")
+        self.assertTrue(tmux["shared"])
+        self.assertFalse(tmux["private"])
+        zellij = self.deps.policy_capabilities("zellij")
+        self.assertTrue(zellij["private"])
+        if app.host.DARWIN:
+            self.assertFalse(zellij["shared"])
 
     def test_no_homebrew_or_apt_still_supports_shared_release_and_auto_private(self):
         deps = SimpleNamespace(

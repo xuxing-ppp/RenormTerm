@@ -339,6 +339,75 @@ class Dependencies:
             self.store()
         return removed
 
+    def policy_capabilities(self, name):
+        """Return the install backends that are meaningful for one tool.
+
+        Private means a RenormTerm-owned private release or Mason package.
+        Homebrew and APT are shared system backends and never satisfy an
+        explicit Private policy.
+        """
+        mason = name in self.mason
+        release = name in self.releases
+        brew = name in self.brew
+        apt = name in self.packages
+        candidates = []
+        try:
+            candidates = self.candidates(name, None)
+        except (OSError, RuntimeError):
+            candidates = []
+        shared_existing = any(
+            path.is_file() and not path.is_relative_to(self.app.RUNTIME_DATA)
+            for path in candidates)
+        private_existing = any(
+            path.is_file() and path.is_relative_to(self.app.RUNTIME_DATA)
+            for path in candidates)
+        shared_install = bool(release and not os.path.lexists(self.shared_destination(name))
+                              and not os.path.lexists(self.app.ENTRY.parent / name))
+        shared_install = shared_install or brew or apt
+        shared = bool(shared_existing or shared_install)
+        private = bool(private_existing or release or mason)
+        if host.DARWIN and name == "zellij":
+            shared = False
+            shared_install = False
+            private = bool(private_existing or release)
+        return {
+            "auto": True,
+            "shared": shared,
+            "private": private,
+            "shared_backend": bool(shared_install),
+            "private_backend": bool(release or mason),
+            "shared_existing": shared_existing,
+            "private_existing": private_existing,
+            "release": release,
+            "brew": brew,
+            "apt": apt,
+            "mason": mason,
+        }
+
+    def mason_provider(self, name, policy):
+        """Resolve the actual provider for one Mason language tool."""
+        state = self.mason_state(name)
+        private = state["private"]
+        shared = state["shared"]
+        if policy == "private":
+            provider = "private" if private else "mason"
+        elif policy == "shared":
+            provider = "shared" if shared else "unavailable"
+        elif policy == "manual":
+            provider = "shared" if shared else "private" if private else "unavailable"
+        else:
+            provider = "shared" if shared else "private" if private else "mason"
+        return {
+            "name": name,
+            "policy": policy,
+            "provider": provider,
+            "private": str(private) if private else None,
+            "shared": str(shared) if shared else None,
+            "install": provider == "mason",
+            "version": state.get("version"),
+            "label": state.get("label", name),
+        }
+
     def private_tools(self, with_size=False):
         """Return release tools stored in the active private runtime."""
         result = {}
@@ -370,8 +439,10 @@ class Dependencies:
         return not path.is_absolute() or path.is_relative_to(self.app.RUNTIME_DATA)
 
     def release_refresh_names(self, selected):
-        """Installed private release tools whose pinned archive changed."""
-        pins = self.saved().get("releases", {}) or {}
+        """Installed private release tools whose pin or content changed."""
+        saved = self.saved()
+        pins = saved.get("releases", {}) or {}
+        verified = saved.get("verified", {}) or {}
         legacy = self.records.get("private_files", {}) or {}
         refresh = set()
         for name in self.private_release_names(selected):
@@ -380,12 +451,12 @@ class Dependencies:
             if not path.is_file():
                 continue
             release = self.releases[name]
-            if pins.get(name) == release["sha256"]:
-                continue
             old = legacy.get(name, {}) if isinstance(legacy.get(name), dict) else {}
-            if old.get("archive_sha256") == release["sha256"] or old.get("url") == release.get("url"):
+            if pins.get(name) != release["sha256"] and old.get("archive_sha256") != release["sha256"]:
+                refresh.add(name)
                 continue
-            refresh.add(name)
+            if name in verified and signature(path) != verified[name]:
+                refresh.add(name)
         return refresh
 
     def bundle_unchanged(self, name):
@@ -1112,14 +1183,16 @@ def signature(path):
             for item in (path.lstat(), path.stat())]
 
 
-def write_selection(stage, choices, policy, metadata=None):
+def write_selection(stage, choices, policy, metadata=None, aliases=None):
     commands = stage / "commands"
     if commands.exists():
         shutil.rmtree(commands)
     commands.mkdir()
-    for name, target in choices.items():
-        if target is None:
-            continue
+    entries = {name: target for name, target in choices.items() if target is not None}
+    for name, alias in (aliases or {}).items():
+        if name in entries and alias and alias not in entries:
+            entries[alias] = entries[name]
+    for name, target in entries.items():
         path = Path(target)
         shell = shlex.quote(target) if path.is_absolute() else '"${0%/*}/../"' + shlex.quote(target)
         script = commands / name

@@ -424,7 +424,7 @@ def config_install_options(app, config, prune_unused_private, dry_run, full_scan
 def capture_install(app, options):
     output = io.StringIO()
     with redirect_stdout(output), redirect_stderr(output):
-        app.install(options)
+        renorm_maintenance.install(app, options)
     return "\n".join(line.rstrip() for line in output.getvalue().splitlines()).strip()
 
 
@@ -445,7 +445,7 @@ def build_operation_plan(app, request):
         unknown = set(only) - available
         if unknown:
             raise RuntimeError("Cannot update: " + ", ".join(sorted(unknown)))
-        if not only:
+        if not only and not plan.get("plugins_sync"):
             raise RuntimeError("Select at least one update")
         plan["refresh_private"] = [name for name in plan["refresh_private"] if name in only]
         plan["refresh_shared"] = [name for name in plan["refresh_shared"] if name in only]
@@ -565,13 +565,14 @@ def apply_config_plan(app, plan, dry_run=False):
         new_python = config.get("python", {"mode": "auto", "path": None})
         python_value = ("auto" if new_python.get("mode", "auto") == "auto"
                         else new_python.get("path"))
+        python_record = None
         if old_python != new_python:
-            renorm_maintenance.set_python(app, python_value, dry_run=True)
+            validated = renorm_maintenance.set_python(app, python_value, dry_run=True)
+            python_record = validated["interpreter"]["path"]
         options = config_install_options(app, config, prune, False)
         options.expected_config = current
-        app.install(options)
-        if old_python != new_python:
-            renorm_maintenance.set_python(app, python_value)
+        options.python_record = python_record
+        renorm_maintenance.install(app, options)
         return 0
 
 

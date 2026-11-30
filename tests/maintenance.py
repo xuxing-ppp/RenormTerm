@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Update, migration, clean and uninstall plans and transactions."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 import hashlib
 import io
 import json
@@ -185,6 +185,8 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(sources, {"private", "shared"})
         typst = next(item for item in report["tools"] if item["name"] == "typst")
         self.assertEqual(typst["backend"], "Official Release")
+        tmux = next(item for item in report["tools"] if item["name"] == "tmux")
+        self.assertIn("Persistent terminals", tmux["used_by"])
         self.assertEqual(typst["policy"], "auto")
         self.assertEqual(report["mason"]["managed_unused"][0]["backend"], "Mason")
         self.assertEqual(report["mason"]["managed_unused"][0]["source"], "private")
@@ -459,6 +461,43 @@ class MaintenanceTests(unittest.TestCase):
             plan = maintenance.plan_update(self.app)
         self.assertIn("nvim", plan["missing_core"])
 
+    def test_update_plan_reports_mason_provider_and_plugin_sync_scope(self):
+        config = self.catalog.default_config()
+        config["languages"]["python"]["lsp"] = True
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        fake_tool(self.app.ENTRY.parent / "pyright-langserver", "pyright", "1.1.414")
+        runtime = self.runtime()
+        plan = maintenance.plan_update(self.app)
+        self.assertEqual(plan["mason_shared"], ["pyright"])
+        self.assertEqual(plan["mason_selection"], [])
+        self.assertEqual(plan["mason_install"], [])
+        self.assertTrue(plan["plugins_sync"])
+        (runtime / ".locks").write_text(self.app.lock_hash([]))
+        self.assertFalse(maintenance.plan_update(self.app)["plugins_sync"])
+
+        config["dependencies"]["overrides"]["pyright"] = "private"
+        renorm_config.save(self.app, config)
+        plan = maintenance.plan_update(self.app)
+        self.assertEqual(plan["mason_selection"], [])
+        self.assertEqual(plan["mason_install"], ["pyright"])
+        self.assertEqual(plan["mason_shared"], [])
+
+        provider = self.deps().mason_provider("pyright", "private")
+        self.assertEqual(provider["provider"], "mason")
+        self.assertTrue(provider["install"])
+        shared = self.deps().mason_provider("pyright", "shared")
+        self.assertEqual(shared["provider"], "shared")
+        self.assertFalse(shared["install"])
+
+        fake_tool(self.app.RUNTIME_DATA / "mason/bin/pyright-langserver",
+                  "pyright", "1.1.414")
+        (runtime / ".locks").write_text(self.app.lock_hash([]))
+        plan = maintenance.plan_update(self.app)
+        self.assertEqual(plan["mason_selection"], ["pyright"])
+        self.assertEqual(plan["mason_install"], [])
+        self.assertTrue(plan["plugins_sync"])
+
     def test_runtime_transaction_drops_private_tools_and_managed_mason_in_one_swap(self):
         self.save_config()
         self.selection({})
@@ -477,6 +516,60 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse((self.app.RUNTIME_DATA / "tools/pandoc").exists())
         self.assertFalse(package.exists())
         self.assertFalse(deps.mason_owned("ruff"))
+
+    def test_shared_language_tool_is_reused_without_mason_install(self):
+        config = self.catalog.default_config()
+        config["languages"]["python"]["lsp"] = True
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        shared = fake_tool(self.app.ENTRY.parent / "pyright-langserver",
+                           "pyright", "1.1.414")
+        options = SimpleNamespace(config_data=config, update=False, local=False,
+                                  dry_run=True, mode=None, dep=[], preset=None,
+                                  feature=[], language=[], component=[],
+                                  archives=None, prune_unused_private=False)
+        with patch.object(renorm_deps.Dependencies, "scan",
+                          return_value=({"pyright": shared}, set())), \
+                patch.object(self.app.host, "DARWIN", True), \
+                patch.object(self.app.host, "LINUX", False), \
+                redirect_stdout(io.StringIO()):
+            deps, selected, actions, _policy = self.app.dependency_plan(options)
+        self.assertEqual(selected["pyright"], shared)
+        self.assertNotIn("pyright", options.mason_selection)
+        self.assertNotIn("pyright", actions)
+
+        with patch.object(self.app, "install_lazy", lambda runtime: None), \
+                patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
+            self.app.setup_runtime(
+                deps, selected, {name: value for name, value in actions.items()
+                                 if name == "pyright"},
+                {"default": "auto", "overrides": {}}, True,
+                mason_selection=options.mason_selection)
+        self.assertFalse((self.app.RUNTIME_DATA / "mason/packages/pyright").exists())
+        selection = (self.app.RUNTIME_DATA / "mason-selected.txt").read_text()
+        self.assertNotIn("pyright", selection)
+        wrapper = self.app.RUNTIME_DATA / "commands/pyright-langserver"
+        self.assertTrue(wrapper.is_file())
+        self.assertIn(str(shared), wrapper.read_text())
+
+    def test_private_language_policy_selects_mason_not_shared(self):
+        config = self.catalog.default_config()
+        config["languages"]["python"]["lsp"] = True
+        config["dependencies"]["overrides"]["pyright"] = "private"
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        fake_tool(self.app.ENTRY.parent / "pyright-langserver", "pyright", "1.1.414")
+        options = SimpleNamespace(config_data=config, update=False, local=False,
+                                  dry_run=True, mode=None, dep=[], preset=None,
+                                  feature=[], language=[], component=[],
+                                  archives=None, prune_unused_private=False)
+        with patch.object(renorm_deps.Dependencies, "scan", return_value=({}, set())), \
+                patch.object(self.app.host, "DARWIN", True), \
+                patch.object(self.app.host, "LINUX", False), \
+                redirect_stdout(io.StringIO()):
+            _deps, selected, actions, _policy = self.app.dependency_plan(options)
+        self.assertIn("pyright", options.mason_selection)
+        self.assertEqual(actions.get("pyright"), ("mason", None))
 
     def test_private_release_refresh_records_the_new_pin(self):
         self.save_config("typst_preview")
@@ -501,6 +594,76 @@ class MaintenanceTests(unittest.TestCase):
         saved = self.deps().saved()
         self.assertEqual(saved["releases"], {"typst": pin})
         self.assertEqual(saved["selected"]["typst"], "tools/typst/typst")
+
+    def test_legacy_url_only_release_record_does_not_skip_refresh(self):
+        self.selection({"typst": "tools/typst/typst"}, releases={})
+        fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
+        deps = self.deps()
+        deps.records["private_files"] = {
+            "typst": {"url": deps.releases["typst"]["url"]}}
+        deps.store()
+        self.assertIn("typst", deps.release_refresh_names(
+            {"typst": "tools/typst/typst"}))
+
+    def test_selective_release_refresh_preserves_other_archive_pins(self):
+        self.save_config("typst_preview")
+        self.save_config("document_preview")
+        pin_typst = self.deps().releases["typst"]["sha256"]
+        old_pandoc = "0" * 64
+        self.selection({"typst": "tools/typst/typst",
+                        "pandoc": "tools/pandoc/pandoc"},
+                       releases={"pandoc": old_pandoc})
+        typst = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst", "typst", "0.15.1")
+        pandoc = fake_tool(self.app.RUNTIME_DATA / "tools/pandoc/pandoc", "pandoc", "3.14")
+        before = pandoc.read_bytes()
+
+        def unpack(deps, name, target, archive=None):
+            target.mkdir()
+            path = target / name
+            fake_tool(path, name, "0.15.1" if name == "typst" else "3.14")
+            return path
+
+        deps = self.deps()
+        with patch.object(renorm_deps.Dependencies, "unpack", unpack), \
+                patch.object(self.app, "install_lazy", lambda runtime: None), \
+                patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
+            self.app.setup_runtime(
+                deps, {"typst": self.app.RUNTIME_DATA / "tools/typst/typst",
+                       "pandoc": self.app.RUNTIME_DATA / "tools/pandoc/pandoc"},
+                {}, {"default": "private", "overrides": {}}, False,
+                mason_selection=[], refresh={"typst"})
+        saved = self.deps().saved()
+        self.assertEqual(saved["releases"]["typst"], pin_typst)
+        self.assertEqual(saved["releases"]["pandoc"], old_pandoc)
+        self.assertEqual((self.app.RUNTIME_DATA / "tools/pandoc/pandoc").read_bytes(), before)
+        self.assertIn("3.14", self.deps().check(
+            "pandoc", self.app.RUNTIME_DATA / "tools/pandoc/pandoc")[0])
+        refresh = self.deps().release_refresh_names(saved["selected"])
+        self.assertIn("pandoc", refresh)
+        self.assertNotIn("typst", refresh)
+
+    def test_missing_release_pin_is_not_invented_for_untouched_tools(self):
+        self.save_config("typst_preview")
+        self.selection({"typst": "tools/typst/typst"}, releases={})
+        fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
+
+        def unpack(deps, name, target, archive=None):
+            target.mkdir()
+            path = target / name
+            fake_tool(path)
+            return path
+
+        deps = self.deps()
+        with patch.object(renorm_deps.Dependencies, "unpack", unpack), \
+                patch.object(self.app, "install_lazy", lambda runtime: None), \
+                patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
+            self.app.setup_runtime(
+                deps, {"typst": self.app.RUNTIME_DATA / "tools/typst/typst"},
+                {}, {"default": "private", "overrides": {}}, False,
+                mason_selection=[])
+        self.assertNotIn("typst", self.deps().saved().get("releases", {}))
+        self.assertIn("typst", self.deps().release_refresh_names(
+            self.deps().saved()["selected"]))
 
     def legacy_shared_bundle(self):
         deps = self.deps()

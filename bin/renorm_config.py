@@ -189,17 +189,38 @@ class Catalog:
                 "dependencies": {"default": default, "overrides": dict(overrides)},
                 "python": {"mode": python_mode, "path": python_path}}
 
+    CORE_USAGE = {
+        "nvim": "Core editor", "zellij": "Workspace", "tmux": "Persistent terminals",
+        "fzf": "File finder", "rg": "Search", "fd": "File finder",
+        "zoxide": "Directory navigation", "git": "Version control",
+        "tree-sitter": "Syntax highlighting", "cc": "Native builds",
+        "c++": "Native builds", "make": "Native builds", "curl": "Downloads",
+        "unzip": "Archives", "gio": "Linux integration", "systemctl": "Linux integration",
+        "systemd-run": "Linux integration",
+    }
+
     def tool_usage(self, config):
         usage = {}
+
+        def add(tool, label):
+            values = usage.setdefault(tool, [])
+            if label not in values:
+                values.append(label)
+
+        for tool in self.core:
+            if tool in self.CORE_USAGE:
+                add(tool, self.CORE_USAGE[tool])
         for identifier in self.enabled_features(config):
             for tool in self.features[identifier].get("tools", []):
-                usage.setdefault(tool, []).append(self.features[identifier]["name"])
+                add(tool, self.features[identifier]["name"])
         components = self.enabled_components(config)
         for identifier, roles in components.items():
             for role in sorted(roles):
-                for tool in self.languages[identifier].get("components", {}).get(role, []):
-                    usage.setdefault(tool, []).append(
-                        f"{self.languages[identifier]['name']} {role.upper()}")
+                tools = self.languages[identifier].get("components", {}).get(role, [])
+                for tool in tools:
+                    add(tool, f"{self.languages[identifier]['name']} {role.upper()}")
+                    for runtime in self.mason.get(tool, {}).get("runtime", []):
+                        add(runtime, f"{self.languages[identifier]['name']} {role.upper()} runtime")
         return usage
 
 
