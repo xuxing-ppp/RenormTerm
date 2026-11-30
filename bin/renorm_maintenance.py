@@ -1,0 +1,1108 @@
+"""Plan and apply dependency, cleanup and uninstall operations.
+
+The CLI and the future Manager use these functions so that review, ownership
+and safety checks stay identical. Additive operations run inside the runtime
+swap transaction; removal operations are planned first and rechecked before
+they touch the filesystem.
+"""
+
+from contextlib import ExitStack, contextmanager, suppress
+import ctypes
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import uuid
+
+import renorm_config
+import renorm_deps
+
+
+DEFAULT_REMOVE = {"links", "runtime", "cache", "state"}
+CATEGORIES = {"links", "runtime", "cache", "state", "recovery", "config", "ownership",
+              "manual-mason"}
+
+
+@contextmanager
+def locked(app):
+    """Serialize every operation that can change a deployment."""
+    if app.STATE.is_symlink():
+        raise RuntimeError(f"Unexpected symlink: {app.STATE}")
+    app.STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(app.STATE, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+class Context:
+    def __init__(self, app):
+        self.app = app
+        self.deps = renorm_deps.Dependencies(app)
+        self.catalog = self.deps.catalog
+        self.platform = "darwin" if app.host.DARWIN else "linux"
+        self.config, self.config_source = renorm_config.load_or_migrate(
+            app, self.catalog, self.platform)
+        self.required = self.catalog.required_tools(self.config, self.platform)
+        self.required_names = {name for name in self.required if name in self.deps.names}
+        self.required_mason = {name for name in self.required if name in self.deps.mason}
+        self.usage = self.catalog.tool_usage(self.config)
+        self.saved = self.deps.saved()
+        self.choices = dict(self.saved.get("selected", {}) or {})
+        self._inventory = None
+
+    def inventory(self):
+        if self._inventory is None:
+            names = sorted(self.required_names | set(self.deps.private_tools()))
+            self._inventory = self.deps.inventory(names)
+        return self._inventory
+
+    def selected_path(self, name):
+        value = self.choices.get(name)
+        if value is None:
+            return None
+        path = Path(value)
+        return path if path.is_absolute() else self.app.RUNTIME_DATA / path
+
+    def installed(self):
+        names = set(self.deps.selected_state(self.choices))
+        for name in self.required_names - names:
+            found, _ = self.deps.scan(self.choices, quiet=True, names=[name])
+            names.update(found)
+        mason = {}
+        for name in self.required_mason:
+            state = self.deps.mason_state(name)
+            mason[name] = state
+            if state["private"] or state["shared"]:
+                names.add(name)
+        return names, mason
+
+    def duplicates(self):
+        result = []
+        for name, entry in self.inventory().items():
+            sources = {item["source"] for item in entry["candidates"]}
+            if {"private", "shared"} <= sources:
+                result.append({"name": name, "candidates": entry["candidates"]})
+        return result
+
+
+def _json(value):
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(key): _json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json(item) for item in value]
+    return value
+
+
+def _size(path):
+    try:
+        return renorm_deps.path_size(path)
+    except OSError:
+        return 0
+
+
+def _used_by(context, name):
+    return list(context.usage.get(name, []))
+
+
+def status(app):
+    """Return the dependency inventory shared by ``renorm deps`` and the Manager."""
+    context = Context(app)
+    selected, _ = context.deps.scan(context.choices, quiet=True,
+                                    names=sorted(context.required_names))
+    states = context.deps.selected_state(selected)
+    installed, mason = context.installed()
+    inventory = context.inventory()
+    duplicates = context.duplicates()
+    duplicate_names = {item["name"] for item in duplicates}
+    tools = []
+    for name in sorted(context.required_names):
+        state = states.get(name)
+        entry = {
+            "name": name,
+            "label": context.deps.mason.get(name, {}).get("label", name),
+            "required": True,
+            "used_by": _used_by(context, name),
+            "installed": name in installed and state is not None,
+            "duplicate": name in duplicate_names,
+            "candidates": inventory.get(name, {}).get("candidates", []),
+        }
+        if state is not None:
+            entry.update({key: _json(value) for key, value in state.items()
+                          if key not in ("name", "label")})
+            if "size" not in entry:
+                path = Path(entry["path"])
+                if path.is_relative_to(app.RUNTIME_DATA / "tools"):
+                    entry["size"] = _size(app.RUNTIME_DATA / "tools" / path.relative_to(
+                        app.RUNTIME_DATA / "tools").parts[0])
+        tools.append(entry)
+
+    unused_private = []
+    for name, info in sorted(context.deps.private_tools(with_size=True).items()):
+        if name in context.required:
+            continue
+        unused_private.append({"name": name, "path": info["path"],
+                               "size": info["size"], "source": "private",
+                               "ownership": "renormterm"})
+
+    packages = context.deps.mason_receipts(with_size=True)
+    managed_unused, manual = [], []
+    for name, package in sorted(packages.items()):
+        if name in context.required_mason:
+            continue
+        item = {"name": name, "path": package["path"], "version": package["version"],
+                "size": package["size"], "source": package.get("source")}
+        if context.deps.mason_owned(name, packages):
+            managed_unused.append(item)
+        else:
+            manual.append(item)
+    for name in context.deps.mason_unknown():
+        if name in context.required_mason:
+            continue
+        path = context.app.RUNTIME_DATA / "mason/packages" / name
+        manual.append({"name": name, "path": str(path), "version": "unverified",
+                       "size": _size(path), "source": None})
+
+    shared = []
+    for name in sorted(context.deps.records.get("files", {})):
+        bundle = context.deps.records["files"][name]
+        directory = Path(bundle["directory"]) if bundle.get("directory") else None
+        shared.append({
+            "name": name,
+            "directory": str(directory) if directory else "",
+            "size": _size(directory) if directory else 0,
+            "owned": context.deps.bundle_unchanged(name),
+            "pin": bundle.get("sha256"),
+            "pin_current": context.deps.releases.get(name, {}).get("sha256"),
+        })
+
+    missing = {name for name in context.required_names if name not in installed}
+    for package, library in context.deps.libraries.items():
+        try:
+            ctypes.CDLL(library)
+        except OSError:
+            missing.add(package)
+    missing = sorted(missing)
+    missing_mason = []
+    for name in sorted(context.required_mason):
+        state = mason.get(name) or context.deps.mason_state(name)
+        if not (state["private"] or state["shared"]):
+            missing_mason.append(name)
+
+    return _json({
+        "configuration": {
+            "path": str(renorm_config.config_path(app)),
+            "source": context.config_source,
+            "preset": context.config.get("preset", "custom"),
+            "features": sorted(context.catalog.enabled_features(context.config)),
+            "components": [f"{language}.{role}" for language, roles in sorted(
+                context.catalog.enabled_components(context.config).items())
+                for role in sorted(roles)],
+            "policy": context.config.get("dependencies", {}),
+        },
+        "tools": tools,
+        "duplicates": duplicates,
+        "missing": missing,
+        "missing_mason": missing_mason,
+        "unused_private": unused_private,
+        "mason": {"required": sorted(context.required_mason),
+                  "managed_unused": managed_unused, "manual": manual},
+        "shared": shared,
+        "update": {
+            "refresh_private": sorted(name for name in
+                                      context.deps.release_refresh_names(context.choices)
+                                      if name in context.required_names),
+            "refresh_shared": sorted(context.deps.shared_refresh_names(
+                context.required_names, context.choices)),
+        },
+    })
+
+
+def activity(app):
+    """Describe running components without changing them."""
+    manager = app.manager()
+    result = {"sessions": [], "terminals": [], "previews": [], "unknown": False}
+    try:
+        if manager.socket.parent.exists():
+            sessions = manager.zellij_sessions(make_runtime=False)
+        else:
+            sessions = {}
+    except (OSError, RuntimeError, sp.SubprocessError):
+        sessions = None
+    if sessions is None:
+        result["unknown"] = True
+    else:
+        result["sessions"] = sorted(name for name, live in sessions.items() if live)
+    if manager.store.exists():
+        try:
+            result["terminals"] = [row["id"] for row in manager.terminals()
+                                   if row["task"] != "Saved"]
+        except (OSError, RuntimeError, sp.SubprocessError):
+            result["unknown"] = True
+    if app.host.MANAGED:
+        try:
+            if manager.scope("backend") != set():
+                result["terminals"].append("private backend")
+        except (OSError, RuntimeError, sp.SubprocessError):
+            result["unknown"] = True
+    previews = [app.CACHE / "preview"]
+    workspaces = app.CACHE / "workspaces"
+    if workspaces.is_dir() and not workspaces.is_symlink():
+        try:
+            previews.extend(path / "preview" for path in workspaces.iterdir()
+                            if path.name.startswith(app.APP + "-") and not path.is_symlink())
+        except OSError:
+            pass
+    for preview in previews:
+        if not preview.is_dir() or preview.is_symlink():
+            continue
+        try:
+            entries = list(preview.iterdir())
+        except OSError:
+            continue
+        for path in entries:
+            if path.name.isdecimal() and not app.host.preview_ended(path.name):
+                result["previews"].append(str(path))
+    return result
+
+
+def _active(activity_result, include_previews=True):
+    return bool(activity_result["sessions"] or activity_result["terminals"]
+                or activity_result["unknown"]
+                or (include_previews and activity_result["previews"]))
+
+
+def _activity_message(activity_result):
+    parts = []
+    if activity_result["sessions"]:
+        parts.append("sessions: " + ", ".join(activity_result["sessions"]))
+    if activity_result["terminals"]:
+        parts.append("terminals: " + ", ".join(activity_result["terminals"]))
+    if activity_result["previews"]:
+        parts.append("previews: " + str(len(activity_result["previews"])))
+    if activity_result["unknown"]:
+        parts.append("unverified process state")
+    return "; ".join(parts)
+
+
+def current_mason_selection(context):
+    """Reuse the active selection so migrations never install a missing optional tool."""
+    selected = context.app.RUNTIME_DATA / "mason-selected.txt"
+    if selected.is_file() and not selected.is_symlink():
+        return [line for line in selected.read_text().splitlines() if line]
+    result = []
+    for name in sorted(context.required_mason):
+        state = context.deps.mason_state(name)
+        if state["private"]:
+            result.append(name)
+    return result
+
+
+def plan_update(app):
+    context = Context(app)
+    installed, _ = context.installed()
+    missing_core = sorted(name for name in context.required_names - installed
+                          if name in context.catalog.core)
+    missing_core += sorted(name for name in context.required_mason - installed
+                           if name in context.catalog.core)
+    for package, library in context.deps.libraries.items():
+        try:
+            ctypes.CDLL(library)
+        except OSError:
+            missing_core.append(package)
+    missing_core = sorted(set(missing_core))
+    missing_optional = sorted((context.required_names | context.required_mason) - installed
+                              - set(missing_core))
+    refresh_private = sorted(name for name in context.deps.release_refresh_names(context.choices)
+                             if name in context.required_names)
+    refresh_shared = sorted(context.deps.shared_refresh_names(
+        context.required_names, context.choices))
+    running = activity(app)
+    blocked = []
+    if refresh_shared and _active(running):
+        blocked.append("Close running RenormTerm work before replacing shared releases: "
+                       + _activity_message(running))
+    duplicates = context.duplicates()
+    return _json({
+        "kind": "update",
+        "refresh_private": refresh_private,
+        "refresh_shared": refresh_shared,
+        "missing_core": missing_core,
+        "missing_optional": missing_optional,
+        "duplicates": duplicates,
+        "blocked": blocked,
+        "running": running,
+    })
+
+
+def update(app, options, plan=None):
+    """Selective update: refresh installed, enabled components only."""
+    plan = plan or plan_update(app)
+    if plan["blocked"]:
+        if options.dry_run:
+            for message in plan["blocked"]:
+                print("Blocked: " + message)
+        else:
+            raise RuntimeError(plan["blocked"][0])
+    if plan["missing_core"]:
+        raise RuntimeError("Core dependencies are missing: " + ", ".join(plan["missing_core"])
+                           + ". Run renorm install to repair the runtime")
+    local = bool(getattr(options, "local", False))
+    return app.install(options, refresh=[] if local else plan["refresh_private"],
+                       refresh_shared=[] if local else plan["refresh_shared"])
+
+
+def install(app, options):
+    if getattr(options, "update", False):
+        return update(app, options)
+    if getattr(options, "prune_unused_private", False) and not getattr(options, "dry_run", False):
+        running = activity(app)
+        if _active(running):
+            raise RuntimeError("Close running RenormTerm work before pruning private dependencies: "
+                               + _activity_message(running))
+    return app.install(options)
+
+
+def prune_plan(deps, required, required_mason):
+    """Return unused owned private releases, unused managed Mason packages, and manual packages."""
+    tools = deps.private_tools()
+    packages = deps.mason_receipts()
+    private = sorted(name for name in tools if name not in required)
+    mason = sorted(name for name in packages
+                   if name not in required_mason and deps.mason_owned(name, packages))
+    manual = {name for name in packages
+              if name not in required_mason and not deps.mason_owned(name, packages)}
+    manual.update(name for name in deps.mason_unknown() if name not in required_mason)
+    return private, mason, sorted(manual)
+
+
+def _migration_candidates(context, name):
+    entry = context.deps.inventory([name]).get(name, {})
+    return entry.get("candidates", [])
+
+
+def print_status(report):
+    configuration = report["configuration"]
+    print(f"Configuration: {configuration['path']} | preset {configuration['preset']}"
+          f" | {configuration['source']}")
+    print("Features:", ", ".join(configuration["features"]) or "none")
+    if configuration["components"]:
+        print("Components:", ", ".join(configuration["components"]))
+    for tool in report["tools"]:
+        if tool.get("installed"):
+            detail = (f"{tool.get('version', 'unavailable')} | {tool.get('source', 'unknown')}"
+                      f" | {tool.get('ownership', 'unknown')} | {tool.get('path', '')}")
+        else:
+            detail = "not installed"
+        print(f"{tool['name']}: {detail}"
+              + (f" | used by: {', '.join(tool['used_by'])}" if tool["used_by"] else ""))
+    for item in report["duplicates"]:
+        sources = ", ".join(f"{entry['source']} {entry['path']}" for entry in item["candidates"])
+        print(f"Duplicate {item['name']}: {sources}")
+        print(f"  renorm deps --migrate {item['name']}=shared|private")
+    for item in report["unused_private"]:
+        print(f"Unused private {item['name']}: {item['path']} ({item['size']} bytes)")
+    for item in report["mason"]["managed_unused"]:
+        print(f"Unused managed Mason package {item['name']}: {item['version']} ({item['size']} bytes)")
+    for item in report["mason"]["manual"]:
+        print(f"Manual Mason package (retained) {item['name']}: {item['version']}")
+    for item in report["mason"]["required"]:
+        print(f"Mason {item}: " + ("installed" if item not in report["missing_mason"] else "missing"))
+    for item in report["shared"]:
+        state = "owned, unchanged" if item["owned"] else "changed or unverified"
+        print(f"Shared release {item['name']}: {item['directory']} ({item['size']} bytes) | {state}")
+    if report["missing"]:
+        print("Missing tools: " + ", ".join(report["missing"]))
+    if report["missing_mason"]:
+        print("Missing Mason tools: " + ", ".join(report["missing_mason"]))
+
+
+def print_migration(plan):
+    for item in plan["items"]:
+        print(f"Migrate {item['name']} {item['current_source']} -> {item['target']}: "
+              + item.get("description", ""))
+        if item.get("retain_shared"):
+            print(f"  Keep the shared copy: {item['retain_shared']}")
+    for error in plan["errors"]:
+        print("Cannot migrate: " + error)
+
+
+def plan_migration(app, targets):
+    """Validate every requested source switch before any configuration changes."""
+    context = Context(app)
+    items, errors = [], []
+    for name, target in sorted(dict(targets).items()):
+        if target not in ("shared", "private"):
+            errors.append(f"{name}: expected shared or private")
+            continue
+        if name in context.deps.mason:
+            errors.append(f"{name}: Mason tools have no shared backend and cannot be migrated here")
+            continue
+        if name not in context.deps.releases or name not in context.catalog.tool_names():
+            errors.append(f"{name}: only catalogued release-backed tools support shared/private migration")
+            continue
+        current = context.selected_path(name)
+        if current is None or not current.exists():
+            errors.append(f"{name}: not installed; migrate an installed dependency")
+            continue
+        candidates = _migration_candidates(context, name)
+        current_source = next((item["source"] for item in candidates
+                               if Path(item["path"]).resolve() == current.resolve()), None)
+        if current_source is None:
+            current_source = "private" if current.is_relative_to(app.RUNTIME_DATA) else "shared"
+        if current_source == target:
+            errors.append(f"{name}: already uses the {target} copy")
+            continue
+        item = {"name": name, "target": target, "current": str(current),
+                "current_source": current_source, "publish": False,
+                "install_private": False, "shared": None,
+                "cleanup_shared": False, "size": None}
+        if target == "shared":
+            if app.host.DARWIN and name == "zellij":
+                errors.append(f"{name}: macOS keeps Zellij private for workspace isolation")
+                continue
+            shared = [entry for entry in candidates
+                      if entry["source"] == "shared" and entry["compatible"]
+                      and not Path(entry["path"]).is_relative_to(app.RUNTIME_DATA)]
+            if shared:
+                item["shared"] = shared[0]["path"]
+                try:
+                    context.deps.verify(name, Path(shared[0]["path"]))
+                except (OSError, RuntimeError, sp.SubprocessError) as error:
+                    errors.append(f"{name}: shared target failed verification: {error}")
+                    continue
+            else:
+                destination = app.HOME / ".local/opt/renormterm" / name
+                link = app.ENTRY.parent / name
+                if os.path.lexists(destination) or os.path.lexists(link):
+                    errors.append(f"{name}: a shared destination exists but is not a verified candidate")
+                    continue
+                item["publish"] = True
+            item["description"] = ("Publish the pinned shared release, verify it, then remove the "
+                                   "private copy" if item["publish"] else
+                                   "Verify the shared copy, switch the policy, then remove the private copy")
+        else:
+            private = [entry for entry in candidates
+                       if entry["source"] == "private" and entry["compatible"]]
+            if private:
+                item["private"] = private[0]["path"]
+                try:
+                    context.deps.verify(name, Path(private[0]["path"]))
+                except (OSError, RuntimeError, sp.SubprocessError) as error:
+                    errors.append(f"{name}: private target failed verification: {error}")
+                    continue
+            else:
+                item["install_private"] = True
+            cleanup = context.deps.records.get("files", {}).get(name)
+            if cleanup and context.deps.bundle_unchanged(name):
+                item["cleanup_shared"] = True
+            elif cleanup:
+                item["retain_shared"] = "shared release changed outside RenormTerm"
+            item["description"] = ("Install and verify the pinned private release, then switch the policy"
+                                   if item["install_private"] else
+                                   "Verify the private copy, switch the policy, then remove the owned shared copy")
+        if target == "private" and item["install_private"]:
+            item["size"] = None
+        items.append(item)
+    return _json({"kind": "migration", "items": items, "errors": errors,
+                  "targets": dict(targets)})
+
+
+def apply_migration(app, plan, archives=None):
+    if plan.get("errors"):
+        raise RuntimeError("; ".join(plan["errors"]))
+    context = Context(app)
+    if not plan.get("items"):
+        return []
+    if any(item.get("cleanup_shared") or item["current_source"] == "private"
+           for item in plan["items"]):
+        running = activity(app)
+        if _active(running):
+            raise RuntimeError("Close running RenormTerm work before migrating away from a private copy: "
+                               + _activity_message(running))
+    config = json.loads(json.dumps(context.config))
+    overrides = config.setdefault("dependencies", {}).setdefault("overrides", {})
+    selected = {name: value for name, value in context.choices.items() if value is not None}
+    actions, drop = {}, set()
+    mason_selection = current_mason_selection(context)
+    before_packages = context.deps.mason_receipts()
+    with ExitStack() as rollback:
+        for item in plan["items"]:
+            name, target = item["name"], item["target"]
+            overrides[name] = target
+            if target == "shared":
+                drop.add(name)
+                selected.pop(name, None)
+                if item.get("publish"):
+                    link = context.deps.publish(name)
+                    rollback.callback(context.deps.remove_shared_bundle, name)
+                    selected[name] = str(link)
+                else:
+                    selected[name] = str(item["shared"])
+            elif item.get("install_private"):
+                actions[name] = ("private", None)
+                selected.pop(name, None)
+            else:
+                selected[name] = str(item["private"])
+        previous_config = renorm_config.snapshot(app)
+        policy = config["dependencies"]
+        selected_paths = {name: Path(value) for name, value in selected.items()}
+        temp = app.setup_runtime(context.deps, selected_paths, actions, policy, False, archives, rollback,
+                                 mason_selection=mason_selection, mason_update_only=True,
+                                 drop=drop)
+        for item in plan["items"]:
+            if item["target"] == "shared":
+                path = Path(selected[item["name"]])
+            else:
+                path = (app.RUNTIME_DATA / "tools" / item["name"]
+                        / context.deps.release_entry(item["name"]))
+            version, error = context.deps.check(item["name"], path)
+            if error:
+                raise RuntimeError(f"{item['name']}: migration target became unusable: {error}")
+        renorm_config.save(app, config)
+        rollback.callback(renorm_config.restore, app, previous_config)
+        rollback.pop_all()
+    try:
+        for item in plan["items"]:
+            if item.get("cleanup_shared"):
+                try:
+                    context.deps.remove_shared_bundle(item["name"])
+                except (OSError, RuntimeError) as error:
+                    print(f"Migration completed; shared {item['name']} was retained: {error}",
+                          file=sys.stderr)
+        context.deps.sync_mason_records(mason_selection, before=before_packages)
+    finally:
+        if temp is not None and Path(temp).exists():
+            with suppress(OSError):
+                shutil.rmtree(temp)
+    return plan["items"]
+
+
+def _clean_item(category, path, description, blocked=None, kind="path", name=None):
+    return {
+        "category": category,
+        "kind": kind,
+        "name": name or (Path(path).name if path else ""),
+        "path": str(path) if path else "",
+        "description": description,
+        "size": _size(path) if path else 0,
+        "blocked": blocked,
+    }
+
+
+def _candidate_items(app):
+    items, notices = [], []
+    for path in sorted(app.DATA.glob(".candidate-*")):
+        try:
+            if path.is_symlink() or not path.is_dir() or path.stat().st_uid != os.getuid():
+                continue
+        except OSError:
+            continue
+        if (path / "previous").is_dir() and (not app.RUNTIME_DATA.exists() or (path / "runtime").exists()):
+            notices.append(f"Keep {path}: contains the previous runtime")
+            continue
+        items.append(_clean_item("runtime", path, "Incomplete runtime swap"))
+    return items, notices
+
+
+def _stale_previews(app):
+    items = []
+    previews = [app.CACHE / "preview"]
+    workspaces = app.CACHE / "workspaces"
+    if workspaces.is_dir() and not workspaces.is_symlink():
+        try:
+            previews.extend(path / "preview" for path in workspaces.iterdir()
+                            if path.name.startswith(app.APP + "-") and not path.is_symlink())
+        except OSError:
+            pass
+    for preview in previews:
+        if not preview.is_dir() or preview.is_symlink():
+            continue
+        try:
+            entries = list(preview.iterdir())
+        except OSError:
+            continue
+        for path in entries:
+            if path.name.isdecimal() and app.host.preview_ended(path.name):
+                items.append(_clean_item("cache", path, "Ended preview session"))
+    return items
+
+
+def _clean_journal(app):
+    return app.STATE / "clean-journal.json"
+
+
+def _recover_clean(app):
+    journal = _clean_journal(app)
+    try:
+        entries = json.loads(journal.read_text())
+    except (FileNotFoundError, OSError, ValueError):
+        return
+    for entry in entries:
+        value = entry.get("quarantine")
+        if not value:
+            continue
+        quarantine = Path(value)
+        if quarantine.is_dir() and not quarantine.is_symlink():
+            shutil.rmtree(quarantine, ignore_errors=True)
+        elif quarantine.is_file() or quarantine.is_symlink():
+            quarantine.unlink(missing_ok=True)
+    journal.unlink(missing_ok=True)
+
+
+def plan_clean(app):
+    context = Context(app)
+    running = activity(app)
+    blocked = None if not _active(running) else _activity_message(running)
+    items, notices = _candidate_items(app)
+    items.extend(_stale_previews(app))
+    plugins = json.loads((app.ROOT / "config/nvim/lazy-lock.json").read_text())
+    lazy = app.RUNTIME_DATA / "lazy"
+    if lazy.is_dir() and not lazy.is_symlink():
+        for path in sorted(lazy.glob("*")):
+            if (path.is_dir() and not path.is_symlink() and path.name not in plugins
+                    and (path / ".git").exists()):
+                items.append(_clean_item("runtime", path, "Plugin not in the current lock",
+                                         blocked=blocked))
+    for name, info in sorted(context.deps.private_tools(with_size=True).items()):
+        if name in context.required:
+            continue
+        items.append(_clean_item("private", Path(info["directory"]),
+                                 f"Private {name} is not used by enabled features",
+                                 blocked=blocked, name=name))
+        command = app.RUNTIME_DATA / "commands" / name
+        if command.is_file() or command.is_symlink():
+            items.append(_clean_item("private", command, f"Stale command wrapper for {name}",
+                                     blocked=blocked, name=name))
+    packages = context.deps.mason_receipts(with_size=True)
+    for name, package in sorted(packages.items()):
+        if name in context.required_mason:
+            continue
+        if context.deps.mason_owned(name, packages):
+            items.append(_clean_item("mason", Path(package["path"]),
+                                     f"Managed Mason package {name} is no longer selected",
+                                     blocked=blocked, name=name))
+        else:
+            notices.append(f"Keep manual Mason package {name}")
+    for name in context.deps.mason_unknown():
+        if name not in context.required_mason:
+            notices.append(f"Keep Mason package with unverified ownership {name}")
+    cache = app.CACHE
+    if not cache.is_symlink():
+        for name in ("nvim", "npm", "zellij-home", "zellij-runtime"):
+            path = cache / name
+            if path.is_dir() and not path.is_symlink():
+                items.append(_clean_item("cache", path, f"Rebuildable cache: {name}", blocked=blocked))
+    logs = app.STATE / "nvim"
+    if logs.is_dir() and not logs.is_symlink():
+        for path in sorted(logs.glob("*.1")):
+            if path.is_file() and not path.is_symlink():
+                items.append(_clean_item("logs", path, "Rotated Neovim log"))
+    journal = _clean_journal(app)
+    if journal.is_file():
+        try:
+            entries = json.loads(journal.read_text())
+        except (OSError, ValueError):
+            entries = []
+        for entry in entries:
+            value = entry.get("quarantine")
+            if not value:
+                continue
+            path = Path(value)
+            if path.exists() or path.is_symlink():
+                items.append(_clean_item("recovery", path, "Interrupted clean transaction"))
+    return _json({"kind": "clean", "items": items, "notices": notices,
+                  "total": sum(item["size"] for item in items if not item["blocked"]),
+                  "blocked": blocked, "running": running})
+
+
+def _quarantine(app, paths):
+    entries = [{"path": str(path),
+                "quarantine": str(path.with_name(f".renorm-clean-{uuid.uuid4().hex}-{path.name}"))}
+               for path in paths]
+    journal = _clean_journal(app)
+    app.STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    app.Manager.write_file(journal, json.dumps(entries, indent=2) + "\n")
+    moved = []
+    try:
+        for entry in entries:
+            path, quarantine = Path(entry["path"]), Path(entry["quarantine"])
+            if not path.exists() and not path.is_symlink():
+                continue
+            if quarantine.exists() or quarantine.is_symlink():
+                raise RuntimeError(f"Clean quarantine already exists: {quarantine}")
+            path.rename(quarantine)
+            moved.append((path, quarantine))
+    except BaseException:
+        for path, quarantine in reversed(moved):
+            with suppress(OSError):
+                quarantine.rename(path)
+        journal.unlink(missing_ok=True)
+        raise
+    remaining = []
+    for path, quarantine in moved:
+        try:
+            if quarantine.is_dir() and not quarantine.is_symlink():
+                shutil.rmtree(quarantine)
+            else:
+                quarantine.unlink()
+        except OSError as error:
+            print(f"Could not remove {quarantine}: {error}", file=sys.stderr)
+            remaining.append({"path": str(path), "quarantine": str(quarantine)})
+    if remaining:
+        app.Manager.write_file(journal, json.dumps(remaining, indent=2) + "\n")
+    else:
+        journal.unlink(missing_ok=True)
+
+
+def _drop_mason_selection(app, names):
+    selected = app.RUNTIME_DATA / "mason-selected.txt"
+    if not selected.is_file() or selected.is_symlink() or not names:
+        return
+    wanted = [line for line in selected.read_text().splitlines() if line and line not in names]
+    app.Manager.write_file(selected, "".join(name + "\n" for name in wanted))
+
+
+def _drop_runtime_records(app, names):
+    path = app.RUNTIME_DATA / "dependencies.json"
+    if not path.is_file() or not names:
+        return
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return
+    changed = False
+    for section in ("selected", "verified", "releases"):
+        values = data.get(section)
+        if not isinstance(values, dict):
+            continue
+        for name in names:
+            if name in values:
+                values.pop(name)
+                changed = True
+    if changed:
+        app.Manager.write_file(path, json.dumps(data, indent=2) + "\n")
+
+
+def apply_clean(app, plan):
+    running = activity(app)
+    if _active(running):
+        plan = plan_clean(app)
+    _recover_clean(app)
+    deps = renorm_deps.Dependencies(app)
+    required = Context(app).required
+    packages = deps.mason_receipts()
+    paths, mason, private = [], [], set()
+    for item in plan["items"]:
+        if item.get("blocked"):
+            print(f"Keep {item['path']}: {item['blocked']}")
+            continue
+        path = Path(item["path"])
+        if item["category"] in ("private", "mason") and item.get("name") in required:
+            print(f"Keep {path}: now required by enabled features")
+            item["skipped"] = True
+            continue
+        if item["category"] == "mason":
+            if not deps.mason_owned(item["name"], packages):
+                print(f"Keep {path}: Mason ownership changed")
+                item["skipped"] = True
+                continue
+            mason.append(item["name"])
+            for link in deps._mason_bin_links(app.RUNTIME_DATA / "mason/bin", path, path):
+                with suppress(OSError):
+                    link.unlink()
+            staging = app.RUNTIME_DATA / "mason/staging" / item["name"]
+            if staging.is_dir() and not staging.is_symlink():
+                shutil.rmtree(staging, ignore_errors=True)
+            elif staging.exists() or staging.is_symlink():
+                staging.unlink(missing_ok=True)
+            paths.append(path)
+        elif item["category"] == "private" and item["kind"] == "path":
+            private.add(item["name"])
+            paths.append(path)
+        elif path.exists() or path.is_symlink():
+            paths.append(path)
+    if paths:
+        _quarantine(app, paths)
+    if private:
+        _drop_runtime_records(app, private)
+    if mason:
+        records = deps.records.setdefault("mason", {})
+        for name in mason:
+            records.pop(name, None)
+        deps.store()
+        _drop_mason_selection(app, mason)
+    for item in plan["items"]:
+        print(f"Removed {item['path']} ({item['size']} bytes)"
+              if not (item.get("blocked") or item.get("skipped")) else f"Retained {item['path']}")
+    for notice in plan.get("notices", []):
+        print(notice)
+    return plan
+
+
+def clean(app, dry_run):
+    control = app.manager()
+    if control.store.exists():
+        try:
+            if app.host.MANAGED and hasattr(control, "reap"):
+                control.reap(dry=dry_run)
+            elif app.host.DARWIN and hasattr(control, "clean_exits"):
+                control.clean_exits(dry=dry_run)
+        except (OSError, RuntimeError, sp.SubprocessError) as error:
+            print(f"Terminal cleanup deferred: {error}", file=sys.stderr)
+    if not dry_run:
+        _recover_clean(app)
+    plan = plan_clean(app)
+    if dry_run:
+        print_clean(plan)
+        return plan
+    return apply_clean(app, plan)
+
+
+def print_clean(plan):
+    total = 0
+    for item in plan["items"]:
+        state = "keep" if item.get("blocked") else "remove"
+        total += 0 if item.get("blocked") else item["size"]
+        print(f"{state:6} {item['category']:8} {item['path']} ({item['size']} bytes) - {item['description']}")
+    for notice in plan.get("notices", []):
+        print(notice)
+    if plan.get("blocked"):
+        print("Live components block private and Mason removal: " + plan["blocked"])
+    print(f"Total removable: {total} bytes")
+
+
+def _uninstall_blockers(app):
+    control = app.manager()
+    messages = []
+    if app.host.DARWIN and os.path.lexists(control.store):
+        try:
+            with control.locked() as state:
+                blocked = control.live() != {} or any(
+                    not control.can_restore_terminal(identifier, record, None)
+                    for identifier, record in state["terminals"].items())
+            if blocked:
+                messages.append("task state is unverified")
+        except (OSError, RuntimeError, sp.SubprocessError):
+            messages.append("task state is unverified")
+    try:
+        sessions = control.zellij_sessions(make_runtime=False) if control.socket.parent.exists() else {}
+    except (OSError, sp.SubprocessError):
+        sessions = None
+    if sessions is None:
+        messages.append("Could not verify active RenormTerm sessions")
+    else:
+        active = sorted(name for name, live in sessions.items() if live)
+        if active:
+            messages.append("active sessions: " + ", ".join(active))
+    if app.host.MANAGED and control.store.exists():
+        try:
+            terminals = [row for row in control.terminals() if row["task"] != "Saved"]
+            if (terminals or control.scope("backend") != set()
+                    or any((control.store / file).exists()
+                           for file in ("frozen-terminal.json", "explicit-terminal-guard.json"))):
+                messages.append("persistent terminals or private backend are active or unverified")
+        except (OSError, RuntimeError, sp.SubprocessError):
+            messages.append("persistent terminal state is unverified")
+    running = activity(app)
+    if running["previews"]:
+        messages.append("running previews: " + str(len(running["previews"])))
+    if running["unknown"] and not messages:
+        messages.append("unverified process state")
+    return messages
+
+
+def _category_paths(app, selected):
+    items = []
+    if "runtime" in selected and app.DATA.is_dir() and not app.DATA.is_symlink():
+        items.append(_clean_item("runtime", app.DATA, "Private runtime and editor data"))
+    if "cache" in selected and app.CACHE.is_dir() and not app.CACHE.is_symlink():
+        items.append(_clean_item("cache", app.CACHE, "Caches and compiled Lua"))
+    sockets = Path(app.zellij_env(False)["ZELLIJ_SOCKET_DIR"])
+    if "cache" in selected and sockets.is_dir() and not sockets.is_symlink():
+        items.append(_clean_item("cache", sockets, "Zellij runtime sockets"))
+    if "state" in selected:
+        for name in ("nvim", "zellij", "lazygit", "termpdf", "multiplexer"):
+            path = app.STATE / name
+            if path.is_dir() and not path.is_symlink():
+                items.append(_clean_item("state", path, "Transient editor state"))
+    if "recovery" in selected:
+        store = app.manager().store
+        if store.is_dir() and not store.is_symlink():
+            count = 0
+            try:
+                with app.manager().locked() as state:
+                    count = len(state["workspaces"]) + len(state["terminals"])
+            except (OSError, RuntimeError):
+                pass
+            items.append(_clean_item("recovery", store,
+                                     f"Saved project and terminal recovery data ({count} records)"))
+    if "ownership" in selected:
+        receipt = app.STATE / "dependencies.json"
+        if receipt.is_file() and not receipt.is_symlink():
+            items.append(_clean_item("ownership", receipt, "Shared dependency ownership records"))
+    if "config" in selected and app.CONFIG.is_dir() and not app.CONFIG.is_symlink():
+        for path in sorted(app.CONFIG.rglob("*")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            items.append(_clean_item("config", path, "User configuration"))
+    return items
+
+
+def plan_uninstall(app, remove=(), keep=(), remove_shared=(), confirm_shared=False):
+    remove = set(remove or ())
+    keep = set(keep or ())
+    unknown = (remove | keep) - CATEGORIES
+    if unknown:
+        raise RuntimeError("Unknown uninstall categories: " + ", ".join(sorted(unknown)))
+    selected = (DEFAULT_REMOVE | remove) - keep
+    deps = renorm_deps.Dependencies(app)
+    shared = sorted(set(remove_shared or ()))
+    eligible = deps.shared_eligible_names()
+    if not set(shared) <= eligible:
+        raise RuntimeError("Shared removal is unavailable for: "
+                           + ", ".join(sorted(set(shared) - eligible)))
+    private = sorted(deps.private_tools()) if "runtime" in selected else []
+    packages = deps.mason_receipts()
+    manual_mason = {name for name in packages if not deps.mason_owned(name, packages)}
+    manual_mason.update(deps.mason_unknown())
+    manual_mason = sorted(manual_mason)
+    current = app.manifest() if hasattr(app, "manifest") else {}
+    if not current:
+        explicit = set(remove or ()) - {"links"}
+        items = _category_paths(app, explicit) if explicit else []
+        return _json({"kind": "uninstall", "registered": False, "items": items,
+                      "retained": sorted(CATEGORIES - selected), "remove": sorted(selected),
+                      "blockers": _uninstall_blockers(app) if items else [],
+                      "shared": shared, "eligible_shared": sorted(eligible),
+                      "private": private, "manual_mason": manual_mason})
+    if current.get("root") != str(app.ROOT):
+        raise RuntimeError("Deployment points to a different checkout")
+    items = _category_paths(app, selected)
+    links = [path for path, target in app.paths().items()
+             if app.owned_link(path, current.get("links", {}))]
+    items.extend(_clean_item("links", path, "Deployment link") for path in links)
+    retained = sorted(CATEGORIES - selected)
+    blockers = _uninstall_blockers(app)
+    if "runtime" in selected and manual_mason and "manual-mason" not in remove:
+        blockers.append("Manual Mason packages would be removed with the runtime: "
+                        + ", ".join(manual_mason) + ". Use --remove manual-mason to confirm")
+    return _json({
+        "kind": "uninstall", "registered": True, "items": items,
+        "retained": retained, "remove": sorted(selected),
+        "blockers": blockers,
+        "shared": shared, "eligible_shared": sorted(eligible),
+        "private": private, "manual_mason": manual_mason,
+        "bash_hook": current.get("bash_hook"),
+    })
+
+
+def print_uninstall(plan, dry_run=True):
+    if not plan["registered"]:
+        print("No RenormTerm deployment is registered.")
+    for item in plan["items"]:
+        print(f"Remove {item['category']:8} {item['path']} ({item['size']} bytes)")
+    print("Retained categories: " + ", ".join(plan["retained"]))
+    if plan.get("private"):
+        print("Private releases removed with the runtime: " + ", ".join(plan["private"])
+              + " (use --migrate NAME=shared to keep one)")
+    if plan.get("manual_mason"):
+        print("Manual Mason packages: " + ", ".join(plan["manual_mason"])
+              + " (retained unless --remove manual-mason is confirmed)")
+    if plan.get("eligible_shared"):
+        print("Optional shared cleanup (--remove-shared NAME): " + ", ".join(plan["eligible_shared"]))
+    if plan.get("blockers"):
+        print("Uninstall blocked: " + "; ".join(plan["blockers"]))
+
+
+def apply_uninstall(app, plan, dry_run=False, confirm_shared=False):
+    deps = renorm_deps.Dependencies(app)
+    control = app.manager()
+    if plan["blockers"]:
+        raise RuntimeError("; ".join(plan["blockers"]))
+    if not dry_run:
+        _recover_clean(app)
+
+    def verify():
+        messages = _uninstall_blockers(app)
+        if messages:
+            raise RuntimeError("; ".join(messages))
+
+    if not plan["registered"]:
+        if plan["shared"]:
+            renorm_deps.shared_cleanup(deps, plan["shared"], dry_run, confirm_shared,
+                                       control.pick, verify)
+        if dry_run or not plan["items"]:
+            return plan
+        verify()
+        paths = [Path(item["path"]) for item in plan["items"]]
+        _quarantine(app, paths)
+        for path in (app.CONFIG, app.STATE):
+            with suppress(OSError):
+                path.rmdir()
+        return plan
+    if plan["shared"]:
+        renorm_deps.shared_cleanup(deps, plan["shared"], dry_run, confirm_shared,
+                                   control.pick, verify)
+    if dry_run:
+        _category_paths(app, set(plan["remove"]))
+        return plan
+    verify()
+    packages = deps.mason_receipts()
+    manual_mason = {name for name in packages if not deps.mason_owned(name, packages)}
+    manual_mason.update(deps.mason_unknown())
+    manual_mason = sorted(manual_mason)
+    if "runtime" in plan["remove"] and manual_mason and "manual-mason" not in plan["remove"]:
+        raise RuntimeError("Manual Mason packages changed after review: "
+                           + ", ".join(manual_mason)
+                           + ". Use --remove manual-mason to confirm")
+    if app.host.MANAGED and control.store.exists():
+        for suffix in (".timer", ".service"):
+            unit = control.reaper + suffix
+            if control.systemctl("is-active", unit).returncode == 0:
+                result = control.systemctl("stop", unit)
+                if result.returncode:
+                    raise RuntimeError(result.stderr.strip() or f"Could not stop {unit}")
+    for item in plan["items"]:
+        if item["category"] != "links":
+            continue
+        path = Path(item["path"])
+        if path.is_symlink():
+            print(f"Remove {path}")
+            path.unlink()
+    paths = [Path(item["path"]) for item in plan["items"]
+             if item["category"] not in ("links", "config")]
+    if paths:
+        _quarantine(app, paths)
+    if "config" in plan["remove"]:
+        paths = [Path(item["path"]) for item in plan["items"] if item["category"] == "config"]
+        if paths:
+            _quarantine(app, paths)
+    app.remove_bash_hook(plan.get("bash_hook"), False)
+    manifest = app.MANIFEST
+    if manifest.exists() or manifest.is_symlink():
+        print(f"Remove {manifest}")
+        manifest.unlink()
+    for path in (app.CONFIG, app.STATE):
+        with suppress(OSError):
+            path.rmdir()
+    return plan
+
+
+def uninstall(app, dry_run, remove=(), keep=(), remove_shared=(), confirm_shared=False,
+              remove_recovery=False):
+    remove = set(remove or ())
+    if remove_recovery:
+        remove.add("recovery")
+    plan = plan_uninstall(app, remove, keep, remove_shared, confirm_shared)
+    print_uninstall(plan, dry_run)
+    if dry_run:
+        return plan
+    return apply_uninstall(app, plan, False, confirm_shared)

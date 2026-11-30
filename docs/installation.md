@@ -95,10 +95,26 @@ for a light palette.
 
 ## Update, move and roll back
 
-`renorm update` requires a clean checkout. It uses the current Git revision,
-retains compatible dependency selections and saved strategies, and verifies
-the private runtime before swapping it in. Manage Git revisions separately.
-Use `renorm install` to repair shared dependencies or change a strategy.
+`renorm update` requires a clean checkout. It refreshes only enabled
+components that are already installed, reuses the saved dependency strategy,
+and verifies the private runtime before swapping it in. It does not install a
+missing optional tool; the output names it and points to `renorm install`.
+Mason tools, plugin locks, parsers and private/shared release bundles are
+updated only when they are selected. System, APT and Homebrew tools are left
+to their own package managers. Manage Git revisions separately.
+
+`renorm deps` reports shared/private sources, ownership and duplicates.
+When both copies exist, review the verified target and migrate explicitly:
+
+```bash
+renorm deps --migrate typst=shared --dry-run
+renorm deps --migrate typst=shared
+```
+
+The policy changes only after the target is verified. The old private copy is
+removed by the same runtime transaction. A RenormTerm-owned shared copy is
+removed only when its recorded identity is unchanged. User-owned shared tools
+and tools with unknown ownership are retained.
 
 Configuration links in `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm` point
 into the checkout. If you move it, rerun the installer there. To roll back,
@@ -111,22 +127,45 @@ shell panes remain live. Save work and exit those shells when safe before
 closing the last project client. Old editor recovery files remain available
 for manual recovery when they cannot be imported as layout data.
 
+## Cleanup
+
+Review disposable items and their sizes with `renorm clean --dry-run`. Clean
+removes private release tools that no enabled feature uses, Mason packages
+whose ownership record matches an unchanged receipt, incomplete runtime
+swaps, rebuildable caches and rotated logs. Manual or unverified Mason
+packages, shared tools and user data are retained. Live Zellij sessions,
+persistent terminals, private backends and previews block private and Mason
+removal. Interrupted clean transactions are recovered on the next run.
+
 ## Uninstall
 
-Save work, stop projects and review `renorm uninstall --dry-run`. Then
-run `renorm uninstall`. It asks before deleting saved recovery records.
-For scripts, `--confirm-remove-recovery` approves that deletion while
-retaining checks for live sessions and tasks.
+Save work, stop projects and review `renorm uninstall --dry-run`. Then run
+`renorm uninstall`. Default uninstall removes deployment links, the private
+runtime, caches and transient state. It keeps saved project/terminal recovery
+data, user configuration and shared dependency ownership records. Add
+`--remove recovery`, `--remove config` or `--remove ownership` to remove
+those categories explicitly. `--keep runtime`, `--keep cache` and
+`--keep state` retain individual categories. Scripts can use
+`--confirm-remove-recovery` instead of `--remove recovery`. Manual Mason
+packages block runtime removal until `--remove manual-mason` confirms that
+they may be deleted with the private runtime.
 
-Default uninstall keeps the checkout, local overrides, shared software
-and its ownership records. Shared releases remain directly runnable.
-Uninstall removes an unchanged Bash hook recorded by the installer.
-Remove any manually added shell integration yourself, including the zsh
-line above. Review shell startup files for older installs without a hook record.
+Remove any manually added shell integration yourself, including the zsh line
+above. Uninstall removes an unchanged Bash hook recorded by the installer.
+Review shell startup files for older installs without a hook record.
+
+Before uninstalling, private releases can be migrated to verified shared
+copies in the same safe transaction:
+
+```bash
+renorm uninstall --dry-run --migrate typst=shared
+renorm uninstall --migrate typst=shared
+```
 
 Preview removal of recorded shared additions with
 `renorm uninstall --dry-run --remove-shared NAME`. Repeat `--remove-shared`
 for multiple tools. APT removals are simulated and checked for reverse
 dependencies. Scripts use `--confirm-remove-shared` to approve these
 removals. Recorded Homebrew additions stay installed and can be inspected
-with Homebrew.
+with Homebrew. Uninstall never removes the checkout, project files, manual
+Mason packages or shared tools with unknown ownership.

@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""Update, migration, clean and uninstall plans and transactions."""
+
+from contextlib import contextmanager
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "bin"))
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+
+import renorm_config
+import renorm_deps
+import renorm_maintenance as maintenance
+import renorm_platform
+from renorm_config import Catalog
+
+
+def load_app():
+    loader = SourceFileLoader("renorm_maintenance_fixture", str(ROOT / "bin/renorm"))
+    spec = spec_from_loader(loader.name, loader)
+    module = module_from_spec(spec)
+    sys.modules[loader.name] = module
+    loader.exec_module(module)
+    return module
+
+
+class FakeManager:
+    def __init__(self, base):
+        self.socket = base / "run/zellij/tmux"
+        self.store = base / "state/renormterm/managed"
+        self.reaper = "renorm-test-reap"
+
+    def zellij_sessions(self, **options):
+        return {}
+
+    def live(self):
+        return {}
+
+    def terminals(self, workspace=None):
+        return []
+
+    def scope(self, kind, key=""):
+        return set()
+
+    def can_restore_terminal(self, identifier, record, row):
+        return True
+
+    def systemctl(self, *args, **kwargs):
+        return SimpleNamespace(returncode=1, stderr="")
+
+    @contextmanager
+    def locked(self, write=False):
+        index = self.store / "index.json"
+        data = json.loads(index.read_text()) if index.is_file() else {"workspaces": {}, "terminals": {}}
+        data.setdefault("workspaces", {})
+        data.setdefault("terminals", {})
+        yield data
+
+    def pick(self, title, items, default=None, dangerous=()):
+        return default
+
+
+def fake_tool(path, name="typst", version="typst 0.15.1"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"""#!/bin/sh
+case "$1" in
+  compile)
+    if [ "$2" = "--help" ]; then printf '%s\\n' '--root'; else
+      out="$4"; [ -n "$out" ] && printf '%%PDF-1.4\\n' > "$out"
+    fi ;;
+  --version) printf '%s\\n' '{version}' ;;
+  *) printf '%s\\n' '{version}' ;;
+esac
+""")
+    path.chmod(0o755)
+    return path
+
+
+class MaintenanceTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.base = Path(self.directory.name)
+        self.app = load_app()
+        self.addCleanup(lambda: sys.modules.pop("renorm_maintenance_fixture", None))
+        self.manager = FakeManager(self.base)
+        self.patch = patch.multiple(
+            self.app,
+            HOME=self.base / "home",
+            CONFIG=self.base / "config/renormterm",
+            DATA=self.base / "data/renormterm",
+            STATE=self.base / "state/renormterm",
+            CACHE=self.base / "cache/renormterm",
+            RUNTIME_DATA=self.base / "data/renormterm/runtime",
+            MANIFEST=self.base / "state/renormterm/deployment.json",
+            ENTRY=self.base / "home/.local/bin/renorm",
+            host=SimpleNamespace(
+                DARWIN=False, LINUX=True, MANAGED=False,
+                copy_runtime=renorm_platform.copy_runtime, preview_ended=renorm_platform.preview_ended),
+            manager=lambda: self.manager,
+            zellij_env=lambda make=True: {"ZELLIJ_SOCKET_DIR": str(self.base / "run/zellij")},
+            paths=lambda: {},
+            install_lazy=lambda runtime: None,
+            editor_check=lambda *args, **kwargs: None,
+            needs_lua_launcher_repair=lambda runtime: False,
+        )
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.stdout = patch("sys.stdout", new=io.StringIO())
+        self.stdout.start()
+        self.addCleanup(self.stdout.stop)
+        self.app.STATE.mkdir(parents=True)
+        self.catalog = Catalog(ROOT)
+
+    def save_config(self, feature=None):
+        config = self.catalog.default_config()
+        if feature:
+            config["features"][feature] = True
+            config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        return config
+
+    def runtime(self):
+        self.app.RUNTIME_DATA.mkdir(parents=True, exist_ok=True)
+        return self.app.RUNTIME_DATA
+
+    def selection(self, selected, policy=None, releases=None):
+        runtime = self.runtime()
+        (runtime / "dependencies.json").write_text(json.dumps({
+            "policy": policy or {"default": "private", "overrides": {}},
+            "selected": selected, "verified": {},
+            "releases": releases or {},
+        }))
+        return runtime
+
+    def deps(self):
+        return renorm_deps.Dependencies(self.app)
+
+    def receipt(self, name, version="0.17.6"):
+        package = self.app.RUNTIME_DATA / "mason/packages" / name
+        package.mkdir(parents=True)
+        receipt = package / "mason-receipt.json"
+        receipt.write_text(json.dumps({"source": {"id": f"pkg:github/example/{name}@{version}"}}))
+        return package, receipt
+
+    def test_existing_unchanged_mason_package_is_not_claimed_as_managed(self):
+        self.runtime()
+        self.receipt("ruff")
+        deps = self.deps()
+        before = deps.mason_receipts()
+        deps.sync_mason_records(["ruff"], before=before)
+        self.assertFalse(deps.mason_record("ruff"))
+        deps.sync_mason_records(["ruff"], before={})
+        self.assertTrue(deps.mason_record("ruff"))
+
+    def test_status_reports_duplicates_and_protects_manual_mason(self):
+        self.save_config("typst_preview")
+        private = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
+        shared = fake_tool(self.app.ENTRY.parent / "typst")
+        self.selection({"typst": "tools/typst/typst"})
+        package, _ = self.receipt("ruff")
+        manual, _ = self.receipt("marksman", "2026-02-08")
+        deps = self.deps()
+        meta = deps.mason_receipts()["ruff"]
+        deps.records["mason"] = {"ruff": {key: meta[key] for key in
+                                          ("source", "version", "receipt_sha256")}}
+        deps.store()
+
+        report = maintenance.status(self.app)
+        self.assertEqual([item["name"] for item in report["duplicates"]], ["typst"])
+        sources = {item["source"] for item in report["duplicates"][0]["candidates"]}
+        self.assertEqual(sources, {"private", "shared"})
+        self.assertEqual([item["name"] for item in report["mason"]["managed_unused"]], ["ruff"])
+        self.assertEqual([item["name"] for item in report["mason"]["manual"]], ["marksman"])
+        self.assertTrue(private.is_file() and shared.is_file())
+        self.assertTrue(package.is_dir() and manual.is_dir())
+
+    def test_prune_plan_only_selects_owned_private_and_managed_mason(self):
+        self.runtime()
+        fake_tool(self.app.RUNTIME_DATA / "tools/pandoc/pandoc")
+        package, _ = self.receipt("ruff")
+        manual, _ = self.receipt("marksman", "2026-02-08")
+        deps = self.deps()
+        meta = deps.mason_receipts()["ruff"]
+        deps.records["mason"] = {"ruff": {key: meta[key] for key in
+                                          ("source", "version", "receipt_sha256")}}
+        deps.store()
+        private, managed, manual_names = maintenance.prune_plan(deps, set(), set())
+        self.assertEqual(private, ["pandoc"])
+        self.assertEqual(managed, ["ruff"])
+        self.assertEqual(manual_names, ["marksman"])
+
+    def test_private_to_shared_migration_verifies_then_switches_and_removes_private_copy(self):
+        self.save_config("typst_preview")
+        self.selection({"typst": "tools/typst/typst"})
+        fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
+        shared = fake_tool(self.app.ENTRY.parent / "typst")
+        path = f"{self.app.ENTRY.parent}:/usr/bin:/bin"
+        with patch.dict(os.environ, {"PATH": path}), \
+                patch.object(renorm_deps.Dependencies, "verify", lambda *args, **kwargs: None):
+            plan = maintenance.plan_migration(self.app, {"typst": "shared"})
+            self.assertEqual(plan["errors"], [])
+            self.assertEqual(plan["items"][0]["shared"], str(shared))
+            maintenance.apply_migration(self.app, plan)
+        config = renorm_config.load(self.app, self.catalog)
+        self.assertEqual(config["dependencies"]["overrides"]["typst"], "shared")
+        self.assertFalse((self.app.RUNTIME_DATA / "tools/typst").exists())
+        saved = self.deps().saved()
+        self.assertEqual(saved["selected"]["typst"], str(shared))
+        self.assertNotIn("typst", saved.get("releases", {}))
+
+    def test_shared_to_private_migration_installs_and_keeps_user_shared_copy(self):
+        self.save_config("typst_preview")
+        shared = fake_tool(self.app.ENTRY.parent / "typst")
+        self.selection({"typst": str(shared)},
+                       {"default": "shared", "overrides": {"typst": "shared"}})
+        plan = maintenance.plan_migration(self.app, {"typst": "private"})
+        self.assertEqual(plan["errors"], [])
+        self.assertTrue(plan["items"][0]["install_private"])
+
+        def unpack(deps, name, target, archive=None):
+            target.mkdir()
+            path = target / name
+            fake_tool(path)
+            return path
+
+        with patch.object(renorm_deps.Dependencies, "verify", lambda *args, **kwargs: None), \
+                patch.object(renorm_deps.Dependencies, "unpack", unpack):
+            maintenance.apply_migration(self.app, plan)
+        config = renorm_config.load(self.app, self.catalog)
+        self.assertEqual(config["dependencies"]["overrides"]["typst"], "private")
+        self.assertTrue((self.app.RUNTIME_DATA / "tools/typst/typst").is_file())
+        self.assertTrue(shared.is_file())
+        self.assertEqual(self.deps().saved()["selected"]["typst"],
+                         "tools/typst/typst")
+
+    def test_failed_config_commit_restores_the_previous_runtime(self):
+        self.save_config("typst_preview")
+        self.selection({"typst": "tools/typst/typst"})
+        fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
+        fake_tool(self.app.ENTRY.parent / "typst")
+        plan = maintenance.plan_migration(self.app, {"typst": "shared"})
+        with patch.object(renorm_deps.Dependencies, "verify", lambda *args, **kwargs: None), \
+                patch.object(renorm_config, "save", side_effect=OSError("commit failed")):
+            with self.assertRaisesRegex(OSError, "commit failed"):
+                maintenance.apply_migration(self.app, plan)
+        self.assertTrue((self.app.RUNTIME_DATA / "tools/typst/typst").is_file())
+        config = renorm_config.load(self.app, self.catalog)
+        self.assertEqual(config["dependencies"]["overrides"].get("typst"), None)
+
+    def test_clean_removes_owned_unused_items_and_preserves_manual_mason(self):
+        self.save_config()
+        self.selection({})
+        fake_tool(self.app.RUNTIME_DATA / "tools/pandoc/pandoc")
+        fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
+        package, _ = self.receipt("ruff")
+        manual, _ = self.receipt("marksman", "2026-02-08")
+        deps = self.deps()
+        meta = deps.mason_receipts()["ruff"]
+        deps.records["mason"] = {"ruff": {key: meta[key] for key in
+                                          ("source", "version", "receipt_sha256")}}
+        deps.store()
+        before = sorted(str(path.relative_to(self.base)) for path in self.base.rglob("*"))
+        plan = maintenance.clean(self.app, True)
+        after = sorted(str(path.relative_to(self.base)) for path in self.base.rglob("*"))
+        self.assertEqual(before, after)
+        names = {item["name"] for item in plan["items"]}
+        self.assertTrue({"pandoc", "typst", "ruff"} <= names)
+        maintenance.apply_clean(self.app, plan)
+        self.assertFalse((self.app.RUNTIME_DATA / "tools/pandoc").exists())
+        self.assertFalse((self.app.RUNTIME_DATA / "tools/typst").exists())
+        self.assertFalse(package.exists())
+        self.assertTrue(manual.is_dir())
+        self.assertNotIn("ruff", self.deps().records.get("mason", {}))
+        self.assertFalse((self.app.STATE / "clean-journal.json").exists())
+
+    def test_running_workspace_blocks_private_cleanup(self):
+        self.save_config()
+        self.selection({})
+        fake_tool(self.app.RUNTIME_DATA / "tools/pandoc/pandoc")
+        self.manager.socket.parent.mkdir(parents=True)
+        with patch.object(self.manager, "zellij_sessions",
+                          return_value={"renormterm-active": True}):
+            plan = maintenance.plan_clean(self.app)
+            maintenance.apply_clean(self.app, plan)
+        private = [item for item in plan["items"] if item["category"] == "private"]
+        self.assertTrue(private)
+        self.assertTrue(all(item["blocked"] for item in private))
+        self.assertTrue((self.app.RUNTIME_DATA / "tools/pandoc").exists())
+
+    def test_clean_recovers_an_interrupted_quarantine(self):
+        self.save_config()
+        quarantine = self.base / "state/renormterm/.renorm-clean-test-old"
+        quarantine.mkdir()
+        (quarantine / "file").write_text("old")
+        journal = self.app.STATE / "clean-journal.json"
+        journal.write_text(json.dumps([{"path": str(self.base / "old"),
+                                        "quarantine": str(quarantine)}]))
+        maintenance.clean(self.app, True)
+        self.assertTrue(quarantine.is_dir())
+        maintenance.clean(self.app, False)
+        self.assertFalse(quarantine.exists())
+        self.assertFalse(journal.exists())
+
+    def test_default_uninstall_keeps_recovery_configuration_and_ownership(self):
+        self.save_config()
+        self.selection({"nvim": "/usr/bin/nvim"})
+        runtime = self.app.RUNTIME_DATA
+        (runtime / "marker").write_text("runtime")
+        (self.app.CACHE / "preview").mkdir(parents=True)
+        (self.app.STATE / "nvim").mkdir()
+        (self.app.STATE / "managed").mkdir()
+        (self.app.STATE / "managed/index.json").write_text(json.dumps({
+            "version": 2, "workspaces": {}, "terminals": {}}))
+        (self.app.STATE / "dependencies.json").write_text("{}")
+        config_file = renorm_config.config_path(self.app)
+        self.assertTrue(config_file.is_file())
+        link = self.app.CONFIG / "nvim"
+        target = self.base / "checkout/nvim"
+        target.mkdir(parents=True)
+        link.symlink_to(target)
+        self.app.paths = lambda: {self.app.ENTRY: self.base / "checkout/bin/renorm",
+                                  link: target}
+        self.app.MANIFEST.write_text(json.dumps({"root": str(ROOT), "links": {
+            str(self.app.ENTRY): str(self.base / "checkout/bin/renorm"),
+            str(link): str(target)}}))
+
+        plan = maintenance.uninstall(self.app, True)
+        self.assertIn("recovery", plan["retained"])
+        self.assertIn("config", plan["retained"])
+        self.assertIn("ownership", plan["retained"])
+        maintenance.apply_uninstall(self.app, plan)
+        self.assertFalse(runtime.exists())
+        self.assertFalse(self.app.CACHE.exists())
+        self.assertFalse((self.app.STATE / "nvim").exists())
+        self.assertTrue((self.app.STATE / "managed/index.json").is_file())
+        self.assertTrue((self.app.STATE / "dependencies.json").is_file())
+        self.assertTrue(config_file.is_file())
+        self.assertFalse(self.app.MANIFEST.exists())
+        self.assertFalse(link.is_symlink())
+
+    def test_uninstall_requires_explicit_manual_mason_confirmation(self):
+        self.save_config()
+        self.selection({})
+        self.receipt("marksman", "2026-02-08")
+        self.app.MANIFEST.write_text(json.dumps({"root": str(ROOT), "links": {}}))
+        plan = maintenance.plan_uninstall(self.app)
+        self.assertTrue(any("manual Mason" in message or "Manual Mason" in message
+                            for message in plan["blockers"]))
+        with self.assertRaisesRegex(RuntimeError, "Manual Mason"):
+            maintenance.apply_uninstall(self.app, plan)
+        plan = maintenance.plan_uninstall(self.app, remove={"manual-mason"})
+        self.assertFalse(any("Manual Mason" in message for message in plan["blockers"]))
+        maintenance.apply_uninstall(self.app, plan)
+        self.assertFalse(self.app.RUNTIME_DATA.exists())
+
+    def test_explicit_uninstall_categories_remove_recovery_and_configuration(self):
+        self.save_config()
+        self.selection({})
+        self.app.STATE.joinpath("managed").mkdir()
+        self.app.STATE.joinpath("managed/index.json").write_text(
+            json.dumps({"version": 2, "workspaces": {}, "terminals": {}}))
+        (self.app.STATE / "dependencies.json").write_text("{}")
+        self.app.MANIFEST.write_text(json.dumps({"root": str(ROOT), "links": {}}))
+        plan = maintenance.plan_uninstall(self.app, remove={"recovery", "config", "ownership"})
+        self.assertTrue({"recovery", "config", "ownership"} <= set(plan["remove"]))
+        self.assertFalse({"recovery", "config", "ownership"} & set(plan["retained"]))
+        maintenance.apply_uninstall(self.app, plan)
+        self.assertFalse((self.app.STATE / "managed").exists())
+        self.assertFalse((self.app.STATE / "dependencies.json").exists())
+        self.assertFalse(renorm_config.config_path(self.app).exists())
+
+    def test_update_plan_skips_missing_optional_but_fails_for_missing_core(self):
+        self.save_config("typst_preview")
+        self.selection({})
+        with patch.object(maintenance.Context, "installed",
+                          lambda context: (context.required - {"typst"}, {})):
+            plan = maintenance.plan_update(self.app)
+        self.assertIn("typst", plan["missing_optional"])
+        self.assertNotIn("typst", plan["missing_core"])
+        with patch.object(maintenance.Context, "installed",
+                          lambda context: (context.required - {"nvim"}, {})):
+            plan = maintenance.plan_update(self.app)
+        self.assertIn("nvim", plan["missing_core"])
+
+    def test_runtime_transaction_drops_private_tools_and_managed_mason_in_one_swap(self):
+        self.save_config()
+        self.selection({})
+        fake_tool(self.app.RUNTIME_DATA / "tools/pandoc/pandoc")
+        package, _ = self.receipt("ruff")
+        deps = self.deps()
+        meta = deps.mason_receipts()["ruff"]
+        deps.records["mason"] = {"ruff": {key: meta[key] for key in
+                                          ("source", "version", "receipt_sha256")}}
+        deps.store()
+        with patch.object(self.app, "install_lazy", lambda runtime: None), \
+                patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
+            self.app.setup_runtime(
+                deps, {}, {}, {"default": "auto", "overrides": {}}, False,
+                mason_selection=[], drop={"pandoc"}, prune_mason={"ruff"})
+        self.assertFalse((self.app.RUNTIME_DATA / "tools/pandoc").exists())
+        self.assertFalse(package.exists())
+        self.assertFalse(deps.mason_owned("ruff"))
+
+    def test_private_release_refresh_records_the_new_pin(self):
+        self.save_config("typst_preview")
+        pin = self.deps().releases["typst"]["sha256"]
+        self.selection({"typst": "tools/typst/typst"}, releases={})
+        fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
+
+        def unpack(deps, name, target, archive=None):
+            target.mkdir()
+            path = target / name
+            fake_tool(path)
+            return path
+
+        deps = self.deps()
+        with patch.object(renorm_deps.Dependencies, "unpack", unpack), \
+                patch.object(self.app, "install_lazy", lambda runtime: None), \
+                patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
+            self.app.setup_runtime(
+                deps, {"typst": self.app.RUNTIME_DATA / "tools/typst/typst"}, {}, 
+                {"default": "private", "overrides": {"typst": "private"}}, False,
+                mason_selection=[], refresh={"typst"})
+        saved = self.deps().saved()
+        self.assertEqual(saved["releases"], {"typst": pin})
+        self.assertEqual(saved["selected"]["typst"], "tools/typst/typst")
+
+    def test_shared_release_refresh_requires_unchanged_ownership(self):
+        deps = self.deps()
+
+        def unpack(instance, name, target, archive=None):
+            target.mkdir()
+            path = target / name
+            fake_tool(path, version="typst 0.16.0")
+            return path
+
+        with patch.object(renorm_deps.Dependencies, "unpack", unpack):
+            link = deps.publish("typst")
+        self.assertTrue(deps.bundle_unchanged("typst"))
+        deps.releases["typst"] = dict(deps.releases["typst"], sha256="1" * 64)
+        self.assertEqual(deps.shared_refresh_names({"typst"}, {"typst": str(link)}), {"typst"})
+        with patch.object(renorm_deps.Dependencies, "unpack", unpack):
+            deps.refresh_shared("typst")
+        self.assertTrue(link.is_symlink())
+        self.assertIn("0.16.0", subprocess.check_output([str(link)], text=True))
+        self.assertEqual(deps.records["files"]["typst"]["sha256"], "1" * 64)
+        self.assertTrue(deps.bundle_unchanged("typst"))
+        fake_tool(link.resolve(), version="tampered")
+        self.assertFalse(deps.bundle_unchanged("typst"))
+        with self.assertRaisesRegex(RuntimeError, "changed outside RenormTerm"):
+            deps.refresh_shared("typst")
+
+    def test_install_prune_plan_is_explicit_and_keeps_manual_tools(self):
+        self.save_config()
+        catalog = Catalog(ROOT)
+        config = catalog.default_config()
+        deps = SimpleNamespace(
+            catalog=catalog, names=set(catalog.core), mason=set(),
+            packages={}, libraries={}, brew={}, releases={},
+            saved=lambda: {"selected": {}},
+            scan=lambda *args, **kwargs: ({name: Path("/usr/bin/true") for name in catalog.core}, set()),
+            private_tools=lambda with_size=False: {"pandoc": {"directory": "/runtime/tools/pandoc",
+                                                             "path": "/runtime/tools/pandoc/pandoc"}},
+            mason_receipts=lambda with_size=False: {
+                "ruff": {"name": "ruff", "source": "ruff", "version": "0.17.6"},
+                "marksman": {"name": "marksman", "source": "marksman", "version": "1"}},
+            mason_owned=lambda name, packages=None: name == "ruff",
+            mason_unknown=lambda: [],
+            duplicates=lambda names: [],
+        )
+        options = SimpleNamespace(config_data=config, update=False, local=False, dry_run=True,
+                                  mode=None, dep=[], preset=None, feature=[], language=[],
+                                  component=[], archives=None, prune_unused_private=True)
+        with patch.object(renorm_deps, "Dependencies", return_value=deps):
+            self.app.dependency_plan(options)
+        self.assertEqual(options.prune_private, ["pandoc"])
+        self.assertEqual(options.prune_mason, ["ruff"])
+
+        options = SimpleNamespace(config_data=config, update=False, local=False, dry_run=True,
+                                  mode=None, dep=[], preset=None, feature=[], language=[],
+                                  component=[], archives=None, prune_unused_private=False)
+        with patch.object(renorm_deps, "Dependencies", return_value=deps):
+            self.app.dependency_plan(options)
+        self.assertFalse(getattr(options, "prune_private", []))
+        self.assertFalse(getattr(options, "prune_mason", []))
+
+    def test_operation_lock_is_exclusive_across_processes(self):
+        probe = (
+            "import fcntl, os, sys\n"
+            "fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)\n"
+            "try:\n"
+            "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "except BlockingIOError:\n"
+            "    sys.exit(3)\n"
+            "sys.exit(0)\n"
+        )
+        with maintenance.locked(self.app):
+            result = subprocess.run([sys.executable, "-c", probe, str(self.app.STATE)],
+                                    text=True, capture_output=True)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        after = subprocess.run([sys.executable, "-c", probe, str(self.app.STATE)],
+                               text=True, capture_output=True)
+        self.assertEqual(after.returncode, 0, after.stderr)
+
+    def test_running_workspace_blocks_migration_away_from_a_private_copy(self):
+        self.save_config("typst_preview")
+        self.selection({"typst": "tools/typst/typst"})
+        fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
+        fake_tool(self.app.ENTRY.parent / "typst")
+        path = f"{self.app.ENTRY.parent}:/usr/bin:/bin"
+        with patch.dict(os.environ, {"PATH": path}), \
+                patch.object(renorm_deps.Dependencies, "verify", lambda *args, **kwargs: None):
+            plan = maintenance.plan_migration(self.app, {"typst": "shared"})
+        self.manager.socket.parent.mkdir(parents=True)
+        with patch.object(self.manager, "zellij_sessions",
+                          return_value={"renormterm-active": True}):
+            with self.assertRaisesRegex(RuntimeError, "Close running RenormTerm work"):
+                maintenance.apply_migration(self.app, plan)
+        self.assertTrue((self.app.RUNTIME_DATA / "tools/typst/typst").is_file())
+
+    def test_migration_dry_run_does_not_change_the_deployment(self):
+        self.save_config("typst_preview")
+        self.selection({"typst": "tools/typst/typst"})
+        fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
+        fake_tool(self.app.ENTRY.parent / "typst")
+        before = sorted(str(path.relative_to(self.base)) for path in self.base.rglob("*"))
+        path = f"{self.app.ENTRY.parent}:/usr/bin:/bin"
+        with patch.dict(os.environ, {"PATH": path}), \
+                patch.object(renorm_deps.Dependencies, "verify", lambda *args, **kwargs: None):
+            plan = maintenance.plan_migration(self.app, {"typst": "shared"})
+        after = sorted(str(path.relative_to(self.base)) for path in self.base.rglob("*"))
+        self.assertEqual(before, after)
+        self.assertEqual(plan["errors"], [])
+
+    def test_update_applies_only_computed_refreshes(self):
+        self.save_config()
+        options = SimpleNamespace(dry_run=False, update=True, local=False, archives=None,
+                                  pilot=True, mode=None, dep=[], preset=None, feature=[],
+                                  language=[], component=[], prune_unused_private=False)
+        with patch.object(maintenance, "plan_update", return_value={
+                "missing_core": [], "blocked": [], "refresh_private": ["typst"],
+                "refresh_shared": ["gh"], "missing_optional": ["pandoc"],
+                "duplicates": []}), patch.object(self.app, "install") as install:
+            maintenance.update(self.app, options)
+        install.assert_called_once_with(options, refresh=["typst"], refresh_shared=["gh"])
+
+
+if __name__ == "__main__":
+    unittest.main()

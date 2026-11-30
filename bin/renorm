@@ -23,6 +23,7 @@ import renorm_config
 import renorm_deps
 import renorm_image
 import renorm_keys
+import renorm_maintenance
 import renorm_test
 import renorm_platform as host
 from renorm_python import select_python
@@ -447,7 +448,7 @@ def relocate_links(stage):
                 path.symlink_to(os.path.relpath(target, path.parent))
 
 
-def dependency_plan(options):
+def dependency_plan(options, refresh=(), refresh_shared=()):
     deps = renorm_deps.Dependencies(sys.modules[__name__])
     config = getattr(options, "config_data", None)
     if config is None:
@@ -492,6 +493,7 @@ def dependency_plan(options):
         print("Reuse: " + ", ".join(reused))
 
     actions = {}
+    core_missing = []
     for name in sorted(required_names - selected.keys()
                        | {n for n, path in selected.items() if path is None}):
         package = deps.packages.get(name, name if name in deps.libraries else None)
@@ -519,6 +521,14 @@ def dependency_plan(options):
                     method = "apt"
                 elif release and not os.path.lexists(ENTRY.parent / name):
                     method = "shared"
+        if options.update and method == "manual":
+            # Updating never restores a tool the user removed or declined.
+            if name in catalog.core:
+                core_missing.append(name)
+            else:
+                print(f"Not installed: {name}. Update does not install optional tools; "
+                      "use renorm install to add it")
+            continue
         if method == "brew":
             print(f"Plan {name}: shared Homebrew formula {package}")
         elif method == "apt":
@@ -538,6 +548,20 @@ def dependency_plan(options):
                   + (f"; verified release: {release['url']}" if release else ""))
         actions[name] = (method, package)
 
+    for name in sorted(set(refresh)):
+        if name not in deps.releases or name not in required_names:
+            raise RuntimeError(f"Cannot refresh unknown or disabled dependency: {name}")
+        if name not in selected or not deps._private_selection(name, deps.encode(selected[name])):
+            raise RuntimeError(f"Cannot refresh {name}: it is not installed privately")
+        actions[name] = ("private", None)
+        print(f"Update {name}: refresh the pinned private release")
+
+    for name in sorted(set(refresh_shared)):
+        if name not in deps.releases or name not in required_names:
+            raise RuntimeError(f"Cannot refresh unknown or disabled dependency: {name}")
+        actions[name] = ("shared-refresh", None)
+        print(f"Update {name}: replace the unchanged shared release with the pinned archive")
+
     for name in mason_names:
         state = deps.mason_state(name)
         mode = overrides.get(name, default)
@@ -553,8 +577,41 @@ def dependency_plan(options):
             method = "mason"
             print(f"Plan {name}: private Mason package")
         if method == "manual" and options.update:
-            print(f"Missing {name}: update does not install optional tools. Use renorm install to add it")
+            if name in catalog.core:
+                core_missing.append(name)
+            else:
+                print(f"Not installed: {name}. Update does not restore optional Mason tools; "
+                      "use renorm install to add it")
+            continue
         actions[name] = (method, None)
+
+    if core_missing and options.update:
+        raise RuntimeError("Core dependencies are missing: " + ", ".join(sorted(core_missing))
+                           + ". Run renorm install to repair the runtime")
+
+    unused_private, unused_mason, manual_mason = renorm_maintenance.prune_plan(
+        deps, required, set(mason_names))
+    if getattr(options, "prune_unused_private", False) and not (options.update or options.local):
+        options.prune_private = unused_private
+        options.prune_mason = unused_mason
+        if unused_private:
+            print("Remove unused private tools: " + ", ".join(unused_private))
+        if unused_mason:
+            print("Remove unused managed Mason packages: " + ", ".join(unused_mason))
+    else:
+        if unused_private:
+            print("Retained unused private tools: " + ", ".join(unused_private)
+                  + " (renorm install --prune-unused-private or renorm clean removes them)")
+        if unused_mason:
+            print("Retained unused managed Mason packages: " + ", ".join(unused_mason)
+                  + " (renorm clean removes them)")
+    if manual_mason:
+        print("Keep manually installed Mason packages: " + ", ".join(manual_mason))
+
+    duplicates = deps.duplicates(required_names)
+    for duplicate in duplicates:
+        print(f"Duplicate {duplicate['name']}: private and shared copies are installed. "
+              f"Choose one with renorm deps --migrate {duplicate['name']}=shared|private")
 
     if actions:
         print("Install size: unknown for release, Homebrew and Mason additions"
@@ -564,12 +621,12 @@ def dependency_plan(options):
     operations = renorm_deps.apt_plan("install", apt) if apt else []
     if options.dry_run:
         return
-    if any(method == "manual" for method, _ in actions.values()):
+    if not options.update and any(method == "manual" for method, _ in actions.values()):
         raise RuntimeError("Dependencies need attention. Use renorm install with the appropriate mode or --dep override")
     explicit = bool(getattr(options, "mode", None) or getattr(options, "dep", None)
                     or getattr(options, "preset", None) or getattr(options, "feature", None)
                     or getattr(options, "language", None) or getattr(options, "component", None))
-    if actions and not sys.stdin.isatty() and not explicit:
+    if not options.update and actions and not sys.stdin.isatty() and not explicit:
         raise RuntimeError("Specify a preset, --shared, --private or --manual for unattended dependency installation")
     if not options.local and not options.update and sys.stdin.isatty():
         if input(f"Apply the {default} installation plan? [y/N] ").strip().lower() not in ("y", "yes"):
@@ -589,6 +646,8 @@ def dependency_plan(options):
                 deps.verify(name, selected[name])
         if method == "shared":
             selected[name] = deps.publish(name)
+        elif method == "shared-refresh":
+            selected[name] = deps.refresh_shared(name)
         elif method == "apt" and name in deps.names:
             for path in deps.candidates(name, None):
                 if not path.is_relative_to(RUNTIME_DATA) and path.is_file() and not deps.check(name, path)[1]:
@@ -603,7 +662,6 @@ def dependency_plan(options):
             ctypes.CDLL(library)
             selected.pop(package, None)
     return deps, selected, actions, {"default": default, "overrides": overrides}
-
 
 def check_multiplexer_switch(saved, selected, actions):
     if not MANIFEST.is_file():
@@ -635,23 +693,28 @@ def installed_package(package):
 
 
 def setup_runtime(deps, selected, actions, policy, local, archives=None, rollback=None,
-                  mason_selection=None, mason_update_only=False):
-    stamp = RUNTIME_DATA / ".locks"
-    digest = lock_hash(mason_selection)
+                  mason_selection=None, mason_update_only=False, drop=(), refresh=(),
+                  prune_mason=()):
+    drop = set(drop)
+    prune_mason = set(prune_mason)
     selection_file = RUNTIME_DATA / "mason-selected.txt"
     if mason_selection is None and selection_file.is_file() and not selection_file.is_symlink():
         mason_selection = [line for line in selection_file.read_text().splitlines() if line]
     if mason_selection is None:
         mason_selection = [line.split("@", 1)[0]
                            for line in (ROOT / "deps/mason.txt").read_text().splitlines() if line]
+    mason_selection = [name for name in mason_selection if name not in prune_mason]
+    stamp = RUNTIME_DATA / ".locks"
+    digest = lock_hash(mason_selection)
     ready = all((RUNTIME_DATA / "mason/bin" / deps.mason.get(name, {}).get("executable", "")).is_file()
                 for name in mason_selection)
     sync = not local and (not stamp.is_file() or stamp.read_text() != digest
                           or (not mason_update_only and not ready))
-    choices = {name: deps.encode(path) for name, path in selected.items()}
-    private = [name for name, (method, _) in actions.items() if method == "private"]
+    choices = {name: deps.encode(path) for name, path in selected.items() if path is not None}
+    private = sorted({name for name, (method, _) in actions.items() if method == "private"} | set(refresh))
     saved = deps.saved()
-    verified = {name: renorm_deps.signature(path) for name, path in selected.items()}
+    verified = {name: renorm_deps.signature(path) for name, path in selected.items()
+                if path is not None}
     repair = host.DARWIN and needs_lua_launcher_repair(RUNTIME_DATA)
     native_stale = False
     if host.DARWIN:
@@ -660,8 +723,12 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
         native_stamp = RUNTIME_DATA / "native/.source"
         native_stale = (not os.access(RUNTIME_DATA / "native/renorm-macos", os.X_OK)
                         or not native_stamp.is_file() or native_stamp.read_text() != native_digest)
-    if (stamp.is_file() and stamp.read_text() == digest and not private and not repair and not native_stale
-            and saved == {"policy": policy, "selected": choices, "verified": verified}):
+    releases = {name: deps.releases[name]["sha256"] for name in choices if name in deps.releases
+                and not Path(choices[name]).is_absolute()}
+    unchanged = (saved.get("policy") == policy and saved.get("selected") == choices
+                 and saved.get("verified") == verified and saved.get("releases") == releases)
+    if (stamp.is_file() and stamp.read_text() == digest and not private and not drop and not prune_mason
+            and not repair and not native_stale and unchanged):
         editor_check(RUNTIME_DATA)
         return
     DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -674,6 +741,14 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
         stage.mkdir()
         if RUNTIME_DATA.is_dir():
             host.copy_runtime(RUNTIME_DATA, stage)
+        for name in sorted(drop):
+            path = stage / "tools" / name
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            elif path.is_dir():
+                shutil.rmtree(path)
+        if prune_mason:
+            deps.remove_mason_from_stage(stage, sorted(prune_mason))
         for name in private:
             path = stage / "tools" / name
             path.parent.mkdir(exist_ok=True)
@@ -685,7 +760,10 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
         for name, target in choices.items():
             if not Path(target).is_absolute():
                 verified[name] = renorm_deps.signature(stage / target)
-        renorm_deps.write_selection(stage, choices, {"policy": policy, "selected": choices, "verified": verified})
+        releases = {name: deps.releases[name]["sha256"] for name in choices if name in deps.releases
+                    and not Path(choices[name]).is_absolute()}
+        renorm_deps.write_selection(stage, choices, {"policy": policy, "selected": choices,
+                                                     "verified": verified, "releases": releases})
         (stage / "mason-selected.txt").write_text(
             "".join(name + "\n" for name in sorted(mason_selection)))
         if native_stale:
@@ -803,7 +881,7 @@ def feature_enabled(identifier):
     return config is None or config.get("features", {}).get(identifier) is True
 
 
-def install(options):
+def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     if any(path.is_symlink() for path in (CONFIG, DATA, CACHE, STATE, RUNTIME_DATA)):
         raise RuntimeError("An XDG RenormTerm directory is itself a symlink")
     current = manifest()
@@ -812,7 +890,7 @@ def install(options):
         if (path.exists() or path.is_symlink()) and not owned_link(path, known):
             raise RuntimeError(f"Conflicting unowned path: {path}")
         print(f"{path} -> {target}")
-    plan = dependency_plan(options)
+    plan = dependency_plan(options, refresh, refresh_shared)
     if options.dry_run:
         return
     commit = run("git", "-C", ROOT, "rev-parse", "--verify", "HEAD", capture_output=True, text=True)
@@ -821,10 +899,17 @@ def install(options):
     }}
     if host.DARWIN:
         info["python"] = sys.executable
+    deps, selected, actions, policy = plan
+    before_packages = deps.mason_receipts() if deps is not None else {}
+    drop = set(drop) | set(getattr(options, "prune_private", []) or [])
+    prune_mason = set(prune_mason or ()) | set(getattr(options, "prune_mason", []) or [])
+    for name in drop:
+        selected.pop(name, None)
     with ExitStack() as rollback:
-        temp = setup_runtime(*plan, options.local, options.archives, rollback,
+        temp = setup_runtime(deps, selected, actions, policy, options.local, options.archives, rollback,
                              mason_selection=getattr(options, "mason_selection", None),
-                             mason_update_only=bool(getattr(options, "update", False)))
+                             mason_update_only=bool(getattr(options, "update", False)),
+                             drop=drop, refresh=refresh, prune_mason=prune_mason)
         for path, target in paths().items():
             previous = path.readlink() if path.is_symlink() else None
             if previous == target:
@@ -838,6 +923,16 @@ def install(options):
             previous_config = renorm_config.snapshot(sys.modules[__name__])
             renorm_config.save(sys.modules[__name__], config_data)
             rollback.callback(renorm_config.restore, sys.modules[__name__], previous_config)
+        if deps is not None:
+            previous_mason = json.loads(json.dumps(deps.records.get("mason", {})))
+
+            def restore_mason(records):
+                deps.records["mason"] = json.loads(json.dumps(records))
+                deps.store()
+
+            deps.sync_mason_records(getattr(options, "mason_selection", []) or [],
+                                    before=before_packages)
+            rollback.callback(restore_mason, previous_mason)
         if host.LINUX:
             hook = current.get("bash_hook")
             if not options.pilot and not hook:
@@ -915,6 +1010,28 @@ def doctor(full=False):
     if host.DARWIN and not os.access(RUNTIME_DATA / "native/renorm-macos", os.X_OK):
         print("macOS preview and Trash helper: missing")
         missing.add("macOS helper")
+    try:
+        report = renorm_maintenance.status(sys.modules[__name__])
+    except (OSError, RuntimeError) as error:
+        print("Dependency inventory: unavailable: " + str(error))
+    else:
+        for duplicate in report["duplicates"]:
+            print(f"Duplicate dependency: {duplicate['name']} has private and shared copies; "
+                  f"renorm deps --migrate {duplicate['name']}=shared|private")
+        if report["unused_private"]:
+            print("Unused private tools: " + ", ".join(
+                item["name"] for item in report["unused_private"])
+                + " (renorm clean)")
+        if report["mason"]["managed_unused"]:
+            print("Unused managed Mason packages: " + ", ".join(
+                item["name"] for item in report["mason"]["managed_unused"]) + " (renorm clean)")
+        if report["mason"]["manual"]:
+            print("Manual Mason packages retained: " + ", ".join(
+                item["name"] for item in report["mason"]["manual"]))
+        if report["update"]["refresh_private"]:
+            print("Private releases needing refresh: " + ", ".join(report["update"]["refresh_private"]))
+        if report["update"]["refresh_shared"]:
+            print("Shared releases needing refresh: " + ", ".join(report["update"]["refresh_shared"]))
     if full:
         editor_check(RUNTIME_DATA)
     return int(bool(missing))
@@ -923,143 +1040,29 @@ def doctor(full=False):
 def clean(dry_run):
     if manifest().get("root") != str(ROOT):
         raise RuntimeError("No deployment for this checkout is registered")
-    if manager().store.exists() and host.MANAGED:
-        manager().reap(dry=dry_run)
-    elif host.DARWIN and manager().store.exists():
-        manager().clean_exits(dry=dry_run)
-    plugins = json.loads((ROOT / "config/nvim/lazy-lock.json").read_text())
-    packages = {line.split("@", 1)[0] for line in (ROOT / "deps/mason.txt").read_text().splitlines()}
-    previews = [CACHE / "preview"]
-    workspace_cache = CACHE / "workspaces"
-    if workspace_cache.is_dir() and not workspace_cache.is_symlink():
-        previews.extend(path / "preview" for path in workspace_cache.iterdir()
-                        if path.name.startswith(APP + "-") and not path.is_symlink())
-    stale = [path for preview in previews if preview.is_dir() and not preview.is_symlink()
-             for path in preview.iterdir()
-             if path.name.isdecimal() and host.preview_ended(path.name)]
-    unused_plugins = [
-        path for path in (RUNTIME_DATA / "lazy").glob("*")
-        if path.name not in plugins and (path / ".git").exists()
-    ]
-    for path in [*DATA.glob(".candidate-*"), *stale, *unused_plugins]:
-        if (path.parent == DATA and (path / "previous").is_dir()
-                and (not RUNTIME_DATA.exists() or (path / "runtime").exists())):
-            print(f"Keep {path}: contains the previous runtime")
-            continue
-        if path.is_dir() and not path.is_symlink() and path.stat().st_uid == os.getuid():
-            print(f"Remove {path}")
-            if not dry_run:
-                shutil.rmtree(path)
-    inactive = [
-        path.name for path in (RUNTIME_DATA / "mason/packages").glob("*")
-        if path.name not in packages and (path / "mason-receipt.json").is_file()
-    ]
-    for name in inactive:
-        print(f"Uninstall project Mason package {name}")
-    if inactive and not dry_run:
-        command = "lua require('renorm.bootstrap').prune(" + json.dumps(inactive).replace("[", "{").replace("]", "}") + ")"
-        run("nvim", "-i", "NONE", "--headless", "-u", ROOT / "config/nvim/init.lua",
-            "-c", command, "-c", "qa", env=nvim_env())
+    return renorm_maintenance.clean(sys.modules[__name__], dry_run)
 
 
-def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_remove_shared=False):
-    deps = renorm_deps.Dependencies(sys.modules[__name__])
-    current = manifest()
-    if not current:
-        print("No RenormTerm deployment is registered.")
-        if deps.receipt.exists():
-            renorm_deps.shared_cleanup(deps, remove_shared, dry_run, confirm_remove_shared, manager().pick)
-        return
-    if current["root"] != str(ROOT):
-        raise RuntimeError("Deployment points to a different checkout")
-    env = zellij_env(False)
-    control = manager()
-
-    def verify():
-        if host.DARWIN and os.path.lexists(control.store):
-            with control.locked() as state:
-                blocked = control.live() != {} or any(
-                    not control.can_restore_terminal(identifier, record, None)
-                    for identifier, record in state["terminals"].items())
-            if blocked:
-                message = "Uninstall is unavailable while persistent terminal recovery or task state is unverified"
-                if not dry_run:
-                    raise RuntimeError(message)
-                print(message)
-        try:
-            sessions = control.zellij_sessions(make_runtime=False) if control.socket.parent.exists() else {}
-        except (OSError, sp.SubprocessError):
-            sessions = None
-        if sessions is None:
-            if not dry_run:
-                raise RuntimeError("Could not verify active RenormTerm sessions")
-            print("Could not verify active RenormTerm sessions; uninstall would be blocked.")
-        active = [name for name, live in (sessions or {}).items() if live]
-        if host.MANAGED and control.store.exists():
-            terminals = [row for row in control.terminals() if row["task"] != "Saved"]
-            if (terminals or control.scope("backend") != set()
-                    or any((control.store / file).exists()
-                           for file in ("frozen-terminal.json", "explicit-terminal-guard.json"))):
-                if not dry_run:
-                    raise RuntimeError("Stop persistent terminals before uninstalling. Use renorm la.")
-                print("Persistent terminals or private backend are active or could not be verified.")
-        if active:
-            if not dry_run:
-                raise RuntimeError("Close RenormTerm sessions and save your work before uninstalling: " + ", ".join(active))
-            print("Active sessions: " + ", ".join(active))
-
-    verify()
-    if control.store.exists():
-        with control.locked() as state:
-            projects = len(state["workspaces"])
-            terminal_count = len(state["terminals"])
-        if projects or terminal_count:
-            detail = f"Remove saved RenormTerm data for {projects} projects and {terminal_count} terminals"
-            if dry_run:
-                print(detail)
-            elif not confirm_remove_recovery:
-                if not sys.stdin.isatty():
-                    raise RuntimeError(detail + ". Use --confirm-remove-recovery to approve from a script.")
-                if control.pick(detail, [("confirm", "Yes"), ("cancel", "No")], "cancel") != "confirm":
-                    return
-                verify()
-                with control.locked() as state:
-                    if (projects, terminal_count) != (len(state["workspaces"]), len(state["terminals"])):
-                        raise RuntimeError("Saved recovery data changed. Review it and retry uninstall.")
-    if dry_run:
-        renorm_deps.shared_cleanup(deps, remove_shared, True, confirm_remove_shared, control.pick)
-    else:
-        verify()
-        renorm_deps.shared_cleanup(deps, remove_shared, False, confirm_remove_shared, control.pick, verify)
-    if not dry_run and host.MANAGED and control.store.exists():
-        for suffix in (".timer", ".service"):
-            unit = control.reaper + suffix
-            if control.systemctl("is-active", unit).returncode == 0:
-                result = control.systemctl("stop", unit)
-                if result.returncode:
-                    raise RuntimeError(result.stderr.strip() or f"Could not stop {unit}")
-    for path in paths():
-        if owned_link(path, current["links"]):
-            print(f"Remove {path}")
-            if not dry_run:
-                path.unlink()
-    sockets = Path(env["ZELLIJ_SOCKET_DIR"])
-    for path in (sockets, DATA, CACHE, STATE / "nvim", STATE / "zellij", STATE / "lazygit",
-                 STATE / "termpdf", STATE / "multiplexer", control.store):
-        if path.is_dir() and not path.is_symlink() and path.stat().st_uid == os.getuid():
-            print(f"Remove {path}")
-            if not dry_run:
-                shutil.rmtree(path)
-    if host.LINUX:
-        remove_bash_hook(current.get("bash_hook"), dry_run)
-    if not dry_run:
-        MANIFEST.unlink()
-        for path in (CONFIG, STATE):
-            try:
-                path.rmdir()
-            except OSError:
-                pass
-
+def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_remove_shared=False,
+              remove=(), keep=(), migrate=()):
+    remove = set(remove or ())
+    if confirm_remove_recovery:
+        remove.add("recovery")
+    migration = {}
+    for name, target in migrate or ():
+        if target != "shared":
+            raise RuntimeError(f"{name}: only a shared migration can run before uninstall")
+        migration[name] = target
+    if migration:
+        plan = renorm_maintenance.plan_migration(sys.modules[__name__], migration)
+        renorm_maintenance.print_migration(plan)
+        if not dry_run:
+            if plan["errors"]:
+                raise RuntimeError("; ".join(plan["errors"]))
+            renorm_maintenance.apply_migration(sys.modules[__name__], plan)
+    return renorm_maintenance.uninstall(sys.modules[__name__], dry_run, remove=remove, keep=keep,
+                                        remove_shared=remove_shared,
+                                        confirm_shared=confirm_remove_shared)
 
 def dependency_override(value):
     name, separator, mode = value.partition("=")
@@ -1096,8 +1099,15 @@ def main():
        renorm install [--preset minimal|recommended|full] [--shared | --private | --manual]
                      [--feature NAME=on|off] [--language NAME=on|off]
                      [--component LANGUAGE:ROLE=on|off] [--dep NAME=MODE]
-       renorm update | doctor [--full] | clean | uninstall
-Install, update, clean and uninstall accept --dry-run.""")
+                     [--prune-unused-private]
+       renorm deps [--json] [--duplicates]
+       renorm deps --migrate NAME=shared|private [--dry-run] [--yes]
+       renorm update | doctor [--full] | clean
+       renorm uninstall [--remove CATEGORY] [--keep CATEGORY]
+                        [--migrate NAME=shared] [--remove-shared NAME]
+Install, update, deps migration, clean and uninstall accept --dry-run.
+Uninstall categories: links, runtime, cache, state, recovery, config, ownership, manual-mason.
+Recovery data, user configuration and ownership records are kept by default.""")
         if host.DARWIN:
             print("\nmacOS Close can exit idle, unpinned shells cooperatively. Pin keeps a shell running.\n"
                   "Stop, Forget and terminal close can interrupt work in verified tmux panes.\n"
@@ -1107,10 +1117,57 @@ Install, update, clean and uninstall accept --dry-run.""")
                   "Close can release confirmed idle shells on a verified host. Unsubmitted input may be lost.\n"
                   "Use :IdeTerminalPin in a terminal tab to keep that shell.")
         return 0
+    if action == "deps":
+        parser = argparse.ArgumentParser(prog="renorm deps")
+        parser.add_argument("--json", action="store_true")
+        parser.add_argument("--duplicates", action="store_true")
+        parser.add_argument("--migrate", action="append", default=[], type=dependency_override,
+                            metavar="NAME=shared|private")
+        parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--yes", action="store_true")
+        settings = parser.parse_args(args)
+        app_module = sys.modules[__name__]
+        if settings.migrate:
+            targets = {}
+            for name, mode in settings.migrate:
+                if mode not in ("shared", "private"):
+                    parser.error("migration target must be shared or private")
+                targets[name] = mode
+            if settings.dry_run:
+                plan = renorm_maintenance.plan_migration(app_module, targets)
+                renorm_maintenance.print_migration(plan)
+                return int(bool(plan["errors"]))
+            with renorm_maintenance.locked(app_module):
+                plan = renorm_maintenance.plan_migration(app_module, targets)
+                renorm_maintenance.print_migration(plan)
+                if plan["errors"]:
+                    raise RuntimeError("; ".join(plan["errors"]))
+                if not settings.yes and sys.stdin.isatty():
+                    if input("Apply the migration plan? [y/N] ").strip().lower() not in ("y", "yes"):
+                        return 0
+                renorm_maintenance.apply_migration(app_module, plan)
+            return 0
+        report = renorm_maintenance.status(app_module)
+        if settings.json:
+            print(json.dumps(report, indent=2))
+        elif settings.duplicates:
+            for item in report["duplicates"]:
+                sources = ", ".join(f"{entry['source']} {entry['path']}" for entry in item["candidates"])
+                print(f"{item['name']}: {sources}")
+                print(f"  renorm deps --migrate {item['name']}=shared|private")
+        else:
+            renorm_maintenance.print_status(report)
+        return 0
     if action in ("install", "update", "clean", "uninstall"):
         parser = argparse.ArgumentParser(prog=f"renorm {action}")
         parser.add_argument("--dry-run", action="store_true")
         if action == "uninstall":
+            parser.add_argument("--remove", action="append", default=[],
+                                choices=sorted(renorm_maintenance.CATEGORIES), metavar="CATEGORY")
+            parser.add_argument("--keep", action="append", default=[],
+                                choices=sorted(renorm_maintenance.CATEGORIES), metavar="CATEGORY")
+            parser.add_argument("--migrate", action="append", default=[], type=dependency_override,
+                                metavar="NAME=shared")
             parser.add_argument("--remove-shared", action="append", default=[], metavar="NAME")
             parser.add_argument("--confirm-remove-shared", action="store_true")
             parser.add_argument("--confirm-remove-recovery", action="store_true",
@@ -1134,38 +1191,39 @@ Install, update, clean and uninstall accept --dry-run.""")
             parser.add_argument("--archives", type=Path, metavar="DIR", help="Use matching, checksum-verified private release archives from DIR")
             parser.add_argument("--pilot", action="store_true",
                                 help="Leave Bash startup unchanged and provide rb in RenormTerm shells")
+            if action == "install":
+                parser.add_argument("--prune-unused-private", action="store_true",
+                                    help="remove private dependencies no longer used by enabled features")
         settings = parser.parse_args(args)
         settings.update = action == "update"
         if settings.update and (settings.mode or settings.dep or settings.preset
                                 or settings.feature or settings.language or settings.component):
             parser.error("Use renorm install to change features or dependency strategies")
+        app_module = sys.modules[__name__]
         if settings.dry_run and action in ("install", "update"):
-            install(settings)
+            renorm_maintenance.install(app_module, settings)
             return 0
         if settings.dry_run:
             if action == "clean":
                 clean(True)
             else:
-                uninstall(True, remove_shared=settings.remove_shared)
+                uninstall(True, settings.confirm_remove_recovery,
+                          remove_shared=settings.remove_shared, remove=settings.remove,
+                          keep=settings.keep, migrate=settings.migrate)
             return 0
-        if STATE.is_symlink():
-            raise RuntimeError(f"Unexpected symlink: {STATE}")
-        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-        lock = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with renorm_maintenance.locked(app_module):
             if action in ("install", "update"):
                 if action == "update":
                     if run("git", "-C", ROOT, "status", "--porcelain", capture_output=True).stdout:
                         raise RuntimeError("Commit local changes before applying a locked update.")
                     settings.pilot = not (HOME / ".bashrc").is_file() or HOOK not in (HOME / ".bashrc").read_bytes()
-                install(settings)
+                renorm_maintenance.install(app_module, settings)
             elif action == "clean":
                 clean(settings.dry_run)
             else:
-                uninstall(False, settings.confirm_remove_recovery, settings.remove_shared, settings.confirm_remove_shared)
-        finally:
-            os.close(lock)
+                uninstall(False, settings.confirm_remove_recovery, settings.remove_shared,
+                          settings.confirm_remove_shared, remove=settings.remove,
+                          keep=settings.keep, migrate=settings.migrate)
         return 0
     if host.DARWIN and (action == "graphics-check" or action.startswith("_graphics")):
         raise RuntimeError("The standalone graphics check is unavailable on macOS. Open a preview inside the workspace.")

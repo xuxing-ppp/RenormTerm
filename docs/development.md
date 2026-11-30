@@ -7,7 +7,9 @@ project and platform tests that [CI](../.github/workflows/platform.yml) runs on
 Ubuntu x86-64 and Apple Silicon macOS.
 
 ```bash
+python3 -B tests/configuration.py
 python3 -B tests/dependencies.py
+python3 -B tests/maintenance.py
 python3 -B tests/project-unit.py
 python3 -B tests/platform-contract.py
 ```

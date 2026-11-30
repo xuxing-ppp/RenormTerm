@@ -328,10 +328,13 @@ and [document previews](#document-previews) for their local keys.
 
 | Command | Use it to |
 | --- | --- |
-| `renorm doctor` | Check tool paths, versions and compatibility. Add `--full` for isolated functional checks. |
-| `renorm update` | Refresh the runtime for the checked-out revision. Commit local changes first. |
-| `renorm clean --dry-run` | Review disposable runtime items. Run `renorm clean` to remove them. |
-| `renorm uninstall --dry-run` | Review what uninstall will remove. Save work and stop projects before uninstalling. |
+| `renorm doctor` | Check tool paths, versions, ownership and compatibility. Add `--full` for isolated functional checks. |
+| `renorm deps` | Inspect shared/private sources, duplicates, unused private tools and Mason ownership. Add `--json` for scripts. |
+| `renorm deps --migrate NAME=shared\|private` | Verify a target copy, switch the policy, then remove the old private or owned shared copy. |
+| `renorm update` | Refresh installed, enabled components for the checked-out revision. Missing optional tools are reported, not restored. Commit local changes first. |
+| `renorm install --prune-unused-private` | Remove private dependencies no longer used after disabling features. The default keeps them. |
+| `renorm clean --dry-run` | Review disposable private tools, managed Mason packages, caches and logs with their sizes. Run `renorm clean` to remove them. |
+| `renorm uninstall --dry-run` | Review removable categories. Recovery data, user configuration and ownership records are kept by default. Save work and stop projects first. |
 
 Rerun the installer if you move the checkout. See
 [Installation](docs/installation.md) for upgrades and removal,

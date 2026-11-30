@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import time
 import urllib.request
+import uuid
 import zipfile
 
 import renorm_platform as host
@@ -40,6 +41,11 @@ def identity(path):
         with path.open("rb") as file:
             result.append(hashlib.file_digest(file, "sha256").hexdigest())
     return result
+
+
+def file_digest(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def path_list(path):
@@ -164,6 +170,297 @@ class Dependencies:
 
     def store(self):
         self.app.Manager.write_file(self.receipt, json.dumps(self.records, indent=2) + "\n")
+
+    def snapshot_records(self):
+        return json.loads(json.dumps(self.records))
+
+    def restore_records(self, records):
+        self.records = json.loads(json.dumps(records))
+        self.owned_packages = None
+        self.store()
+
+    def mason_receipts(self, with_size=False):
+        """Return installed Mason packages with receipt content and ownership evidence."""
+        result = {}
+        root = self.app.RUNTIME_DATA / "mason/packages"
+        try:
+            entries = sorted(root.iterdir())
+        except OSError:
+            return result
+        for package in entries:
+            receipt = package / "mason-receipt.json"
+            if package.is_symlink() or not package.is_dir() or receipt.is_symlink() or not receipt.is_file():
+                continue
+            try:
+                data = json.loads(receipt.read_text())
+                digest = file_digest(receipt)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            source = data.get("source")
+            identifier = source.get("id") if isinstance(source, dict) else None
+            version = identifier.rsplit("@", 1)[1] if isinstance(identifier, str) and "@" in identifier else None
+            item = {
+                "name": package.name,
+                "path": str(package),
+                "source": identifier,
+                "version": version,
+                "receipt_sha256": digest,
+            }
+            if with_size:
+                item["size"] = path_size(package)
+            result[package.name] = item
+        return result
+
+    def mason_unknown(self):
+        """Packages whose ownership cannot be established are retained by default."""
+        result = []
+        root = self.app.RUNTIME_DATA / "mason/packages"
+        try:
+            entries = sorted(root.iterdir())
+        except OSError:
+            return result
+        for package in entries:
+            receipt = package / "mason-receipt.json"
+            if package.is_symlink() or not package.is_dir() or receipt.is_symlink() or not receipt.is_file():
+                result.append(package.name)
+                continue
+            try:
+                data = json.loads(receipt.read_text())
+            except (OSError, ValueError):
+                result.append(package.name)
+                continue
+            if not isinstance(data, dict):
+                result.append(package.name)
+        return result
+
+    def mason_record(self, name):
+        return (self.records.get("mason") or {}).get(name)
+
+    def mason_owned(self, name, packages=None):
+        """Only a receipt recorded by RenormTerm proves ownership."""
+        current = (packages if packages is not None else self.mason_receipts()).get(name)
+        record = self.mason_record(name)
+        return bool(current and record and record.get("source") == current.get("source")
+                    and record.get("receipt_sha256") == current.get("receipt_sha256"))
+
+    def sync_mason_records(self, selected, before=None):
+        """Track packages RenormTerm installed.
+
+        A package that already existed with an unchanged receipt and has no
+        ownership record is treated as a manual installation and is not claimed.
+        """
+        packages = self.mason_receipts()
+        records = self.records.setdefault("mason", {})
+        changed = False
+        for name in list(records):
+            if name not in packages:
+                del records[name]
+                changed = True
+        for name in selected:
+            package = packages.get(name)
+            if package is None:
+                continue
+            if name not in records and before is not None and before.get(name) == package:
+                continue
+            wanted = {key: package[key] for key in ("source", "version", "receipt_sha256")}
+            if records.get(name) != wanted:
+                records[name] = wanted
+                changed = True
+        if changed:
+            self.store()
+
+    def _mason_bin_links(self, bin_root, package, previous):
+        if not bin_root.is_dir() or bin_root.is_symlink():
+            return []
+        result = []
+        for entry in bin_root.iterdir():
+            if not entry.is_symlink():
+                continue
+            try:
+                target = entry.resolve()
+            except OSError:
+                target = entry.parent / os.readlink(entry)
+            if target.is_relative_to(package.resolve()) or target.is_relative_to(previous.resolve()):
+                result.append(entry)
+        return result
+
+    def remove_mason_from_stage(self, stage, names):
+        """Remove managed packages and their bin links from a candidate runtime."""
+        packages = self.mason_receipts()
+        for name in names:
+            if not self.mason_owned(name, packages):
+                raise RuntimeError(f"Mason package ownership changed: {name}")
+            previous = self.app.RUNTIME_DATA / "mason/packages" / name
+            package = stage / "mason/packages" / name
+            for link in self._mason_bin_links(stage / "mason/bin", package, previous):
+                link.unlink()
+            for path in (package, stage / "mason/staging" / name):
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                elif path.exists() or path.is_symlink():
+                    path.unlink()
+
+    def remove_mason_packages(self, names):
+        """Remove managed packages from the active runtime after all running work has stopped."""
+        packages = self.mason_receipts()
+        removed = []
+        for name in names:
+            if not self.mason_owned(name, packages):
+                raise RuntimeError(f"Mason package ownership changed: {name}")
+            package = self.app.RUNTIME_DATA / "mason/packages" / name
+            for link in self._mason_bin_links(self.app.RUNTIME_DATA / "mason/bin", package, package):
+                link.unlink(missing_ok=True)
+            for path in (package, self.app.RUNTIME_DATA / "mason/staging" / name):
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                elif path.exists() or path.is_symlink():
+                    path.unlink()
+            removed.append(name)
+            self.records.get("mason", {}).pop(name, None)
+        if removed:
+            self.store()
+        return removed
+
+    def private_tools(self, with_size=False):
+        """Return release tools stored in the active private runtime."""
+        result = {}
+        root = self.app.RUNTIME_DATA / "tools"
+        try:
+            entries = sorted(root.iterdir())
+        except OSError:
+            return result
+        for directory in entries:
+            if directory.is_symlink() or not directory.is_dir() or directory.name not in self.releases:
+                continue
+            entry = directory / self.release_entry(directory.name)
+            item = {
+                "name": directory.name,
+                "directory": str(directory),
+                "path": str(entry if entry.exists() else directory),
+            }
+            if with_size:
+                item["size"] = path_size(directory)
+            result[directory.name] = item
+        return result
+
+    def private_release_names(self, selected):
+        return {name for name, value in (selected or {}).items()
+                if name in self.releases and self._private_selection(name, value)}
+
+    def _private_selection(self, name, value):
+        path = Path(value)
+        return not path.is_absolute() or path.is_relative_to(self.app.RUNTIME_DATA)
+
+    def release_refresh_names(self, selected):
+        """Installed private release tools whose pinned archive changed."""
+        pins = self.saved().get("releases", {}) or {}
+        legacy = self.records.get("private_files", {}) or {}
+        refresh = set()
+        for name in self.private_release_names(selected):
+            value = Path(selected[name])
+            path = value if value.is_absolute() else self.app.RUNTIME_DATA / value
+            if not path.is_file():
+                continue
+            release = self.releases[name]
+            if pins.get(name) == release["sha256"]:
+                continue
+            old = legacy.get(name, {}) if isinstance(legacy.get(name), dict) else {}
+            if old.get("archive_sha256") == release["sha256"] or old.get("url") == release.get("url"):
+                continue
+            refresh.add(name)
+        return refresh
+
+    def bundle_unchanged(self, name):
+        bundle = (self.records.get("files") or {}).get(name)
+        if not bundle:
+            return False
+        try:
+            directory = Path(bundle["directory"])
+            recorded = bundle["files"]
+            link = self.app.ENTRY.parent / name
+            if directory.is_symlink() or not directory.is_dir():
+                return False
+            if set(map(str, path_list(directory))) != set(recorded) - {str(link)}:
+                return False
+            return all(identity(Path(path)) == info for path, info in recorded.items())
+        except (OSError, KeyError, TypeError):
+            return False
+
+    def shared_eligible_names(self):
+        eligible = set(self.apt_owned())
+        eligible.update(name for name in (self.records.get("files") or {}) if self.bundle_unchanged(name))
+        return eligible
+
+    def shared_refresh_names(self, required, selected):
+        """Owned shared releases whose pin changed and which are still actively selected."""
+        refresh = set()
+        for name, bundle in (self.records.get("files") or {}).items():
+            if name not in required or name not in self.releases:
+                continue
+            link = self.app.ENTRY.parent / name
+            value = (selected or {}).get(name)
+            if not value or Path(value) != link:
+                continue
+            if not self.bundle_unchanged(name):
+                continue
+            if bundle.get("sha256") != self.releases[name]["sha256"]:
+                refresh.add(name)
+        return refresh
+
+    def refresh_shared(self, name):
+        """Replace an unchanged RenormTerm-owned shared release with the pinned archive."""
+        if name not in self.releases:
+            raise RuntimeError(f"{name} has no shared release")
+        if not self.bundle_unchanged(name):
+            raise RuntimeError(f"Shared {name} changed outside RenormTerm; refusing to replace it")
+        bundle = self.records["files"][name]
+        directory = Path(bundle["directory"])
+        link = self.app.ENTRY.parent / name
+        parent = directory.parent
+        staging = parent / f".{name}.new-{uuid.uuid4().hex}"
+        backup = parent / f".{name}.old-{uuid.uuid4().hex}"
+        try:
+            path = self.unpack(name, staging)
+            if directory.exists():
+                directory.rename(backup)
+            staging.rename(directory)
+            target = directory / path.relative_to(staging)
+            with tempfile.TemporaryDirectory(prefix=".renorm-link-", dir=link.parent) as tmp:
+                replacement = Path(tmp) / name
+                replacement.symlink_to(target)
+                os.replace(replacement, link)
+            files = [link, *path_list(directory)]
+            self.records["files"][name] = {
+                "directory": str(directory), "sha256": self.releases[name]["sha256"],
+                "files": {str(entry): identity(entry) for entry in files},
+            }
+            self.store()
+        except BaseException:
+            if backup.exists():
+                if directory.exists():
+                    shutil.rmtree(directory)
+                backup.rename(directory)
+            raise
+        finally:
+            if staging.exists():
+                shutil.rmtree(staging)
+            if backup.exists():
+                shutil.rmtree(backup)
+        return link
+
+    def remove_shared_bundle(self, name):
+        if not self.bundle_unchanged(name):
+            raise RuntimeError(f"Shared {name} changed outside RenormTerm; refusing to remove it")
+        bundle = self.records["files"][name]
+        directory = Path(bundle["directory"])
+        link = self.app.ENTRY.parent / name
+        if link.is_symlink() and link.resolve().is_relative_to(directory.resolve()):
+            link.unlink()
+        shutil.rmtree(directory)
+        self.records["files"].pop(name, None)
+        self.store()
 
     def origin(self, name, path):
         resolved = path.resolve()
@@ -385,6 +682,8 @@ class Dependencies:
     def selected_state(self, choices):
         states = {}
         for name, path in (choices or {}).items():
+            if path is None:
+                continue
             candidate = Path(path)
             if not candidate.is_absolute():
                 candidate = self.app.RUNTIME_DATA / candidate
@@ -624,6 +923,7 @@ class Dependencies:
                 raise
         files = [link, *path_list(destination)]
         self.records["files"][name] = {"directory": str(destination),
+                                       "sha256": self.releases[name]["sha256"],
                                        "files": {str(path): identity(path) for path in files}}
         self.store()
         return link
@@ -689,12 +989,14 @@ def signature(path):
             for item in (path.lstat(), path.stat())]
 
 
-def write_selection(stage, choices, policy):
+def write_selection(stage, choices, policy, metadata=None):
     commands = stage / "commands"
     if commands.exists():
         shutil.rmtree(commands)
     commands.mkdir()
     for name, target in choices.items():
+        if target is None:
+            continue
         path = Path(target)
         shell = shlex.quote(target) if path.is_absolute() else '"${0%/*}/../"' + shlex.quote(target)
         script = commands / name
@@ -703,25 +1005,17 @@ def write_selection(stage, choices, policy):
                           f'    printf "%s\\n" "RenormTerm: selected {name} is unavailable: $target. Run renorm doctor." >&2\n'
                           f'    exit 127\nfi\nexec "$target" "$@"\n')
         script.chmod(0o755)
-    (stage / "dependencies.json").write_text(json.dumps(policy, indent=2) + "\n")
+    payload = dict(policy)
+    if metadata:
+        payload.update(metadata)
+    (stage / "dependencies.json").write_text(json.dumps(payload, indent=2) + "\n")
 
 
 def shared_cleanup(deps, names, dry, confirmed, pick, verify=lambda: None):
     files = deps.records["files"]
     packages = deps.apt_owned()
     all_names = set(files) | deps.records["apt"].keys() | deps.records.get("brew", {}).keys()
-    eligible = set(packages)
-    for name, bundle in files.items():
-        try:
-            directory = Path(bundle["directory"])
-            recorded = bundle["files"]
-            if directory.is_symlink() or set(map(str, path_list(directory))) != set(recorded) - {
-                    str(deps.app.ENTRY.parent / name)}:
-                continue
-            if all(identity(Path(path)) == info for path, info in recorded.items()):
-                eligible.add(name)
-        except OSError:
-            continue
+    eligible = deps.shared_eligible_names()
     print("Retained by default: existing shared software and " +
           (", ".join(sorted(all_names)) or "no recorded shared additions"))
     if eligible:
