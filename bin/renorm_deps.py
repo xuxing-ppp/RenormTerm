@@ -1,5 +1,6 @@
 """Discover, verify and record the tools used by a RenormTerm deployment."""
 
+from contextlib import suppress
 import ctypes
 import gzip
 import hashlib
@@ -11,6 +12,7 @@ import shlex
 import shutil
 import stat
 import subprocess as sp
+import sys
 import tarfile
 import tempfile
 import time
@@ -33,19 +35,28 @@ def file_metadata(path):
     return [info.st_dev, info.st_ino, info.st_mode, info.st_ctime_ns]
 
 
+def file_digest(source):
+    """Hash a path or readable binary stream with a Python 3.11-compatible helper."""
+    digest = hashlib.sha256()
+    if hasattr(source, "read"):
+        chunks = iter(lambda: source.read(1024 * 1024), b"")
+        for chunk in chunks:
+            digest.update(chunk)
+    else:
+        with Path(source).open("rb") as file:
+            chunks = iter(lambda: file.read(1024 * 1024), b"")
+            for chunk in chunks:
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
 def identity(path):
     result = file_metadata(path)
     if path.is_symlink():
         result.append(os.readlink(path))
     elif path.is_file():
-        with path.open("rb") as file:
-            result.append(hashlib.file_digest(file, "sha256").hexdigest())
+        result.append(file_digest(path))
     return result
-
-
-def file_digest(path):
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def path_list(path):
@@ -146,8 +157,13 @@ class Dependencies:
             self.packages = {name: None for name in self.packages
                              if name not in ("gio", "systemctl", "systemd-run", "timg")}
             self.libraries = {"utf8proc": host.utf8proc()}
-            self.brew = {"tmux": "tmux", "utf8proc": "utf8proc",
-                         "node": "node", "npm": "node"}
+            self.brew = {
+                "tmux": "tmux", "utf8proc": "utf8proc", "node": "node", "npm": "node",
+                "fzf": "fzf", "rg": "ripgrep", "fd": "fd", "zoxide": "zoxide",
+                "gh": "gh", "lazygit": "lazygit", "nvim": "neovim",
+                "pandoc": "pandoc", "typst": "typst", "tree-sitter": "tree-sitter",
+                "zellij": "zellij",
+            }
         self.names = sorted((self.packages.keys() | self.requirements.keys()) - ({"timg"} if host.DARWIN else set()))
         self.receipt = app.STATE / "dependencies.json"
         self.records = app.Manager.read_json(self.receipt) or {"apt": {}, "files": {}, "transactions": []}
@@ -617,6 +633,25 @@ class Dependencies:
             return "system"
         return "unknown"
 
+    def backend(self, name, path, origin):
+        if origin == "private":
+            if name in self.mason:
+                return "Mason"
+            return "Official Release" if name in self.releases else "External"
+        if origin in ("RenormTerm shared release", "existing shared (release changed)"):
+            return "Official Release"
+        if origin == "Homebrew":
+            return "Homebrew"
+        if origin in ("RenormTerm APT", "existing shared (APT changed)"):
+            return "APT"
+        resolved = path.resolve()
+        if host.DARWIN and (resolved.is_relative_to("/opt/homebrew") or
+                            "/Cellar/" in str(resolved)):
+            return "Homebrew"
+        if self.source(name, path, origin) == "system":
+            return "System"
+        return "External"
+
     def tool_state(self, name, path, version, error, origin, selected=False):
         state = {
             "name": name,
@@ -626,6 +661,7 @@ class Dependencies:
             "compatible": not error,
             "error": error,
             "source": self.source(name, path, origin),
+            "backend": self.backend(name, path, origin),
             "origin": origin,
             "ownership": self.ownership(name, path, origin),
             "selected": selected,
@@ -662,7 +698,8 @@ class Dependencies:
                         entries.append({
                             "name": name, "label": state["label"], "path": str(path),
                             "version": state["version"], "compatible": True, "error": "",
-                            "source": source, "origin": "private" if source == "private" else "existing shared",
+                            "source": source, "backend": "Mason" if source == "private" else "External",
+                            "origin": "private" if source == "private" else "existing shared",
                             "ownership": "renormterm" if source == "private" else "user",
                             "selected": source == "private" and self.app.RUNTIME_DATA in path.parents,
                         })
@@ -874,7 +911,7 @@ class Dependencies:
                 with urllib.request.urlopen(item["url"], timeout=60) as response:
                     shutil.copyfileobj(response, archive)
             archive.seek(0)
-            if hashlib.file_digest(archive, "sha256").hexdigest() != item["sha256"]:
+            if file_digest(archive) != item["sha256"]:
                 raise RuntimeError(f"Checksum mismatch: {name}")
             archive.seek(0)
             if item.get("gzip"):
@@ -901,12 +938,31 @@ class Dependencies:
         self.verify(name, path)
         return path
 
+    def shared_destination(self, name):
+        return self.app.HOME / ".local/opt" / name
+
+    def legacy_shared_destination(self, name):
+        return self.app.HOME / ".local/opt/renormterm" / name
+
+    def shared_legacy_names(self):
+        result = []
+        for name, bundle in (self.records.get("files") or {}).items():
+            try:
+                directory = Path(bundle["directory"])
+            except (KeyError, TypeError):
+                continue
+            if directory == self.legacy_shared_destination(name):
+                result.append(name)
+        return sorted(result)
+
     def publish(self, name):
         link = self.app.ENTRY.parent / name
-        parent = self.app.HOME / ".local/opt/renormterm"
-        destination = parent / name
+        destination = self.shared_destination(name)
+        parent = destination.parent
         if os.path.lexists(link) or os.path.lexists(destination):
             raise RuntimeError(f"Occupied public destination for {name}; use Private or Manual")
+        if parent.is_symlink():
+            raise RuntimeError(f"Unsafe shared installation directory: {parent}")
         parent.mkdir(parents=True, exist_ok=True)
         link.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".download-", dir=parent) as temp:
@@ -926,6 +982,73 @@ class Dependencies:
                                        "sha256": self.releases[name]["sha256"],
                                        "files": {str(path): identity(path) for path in files}}
         self.store()
+        return link
+
+    def relocate_shared(self, name):
+        """Reinstall a verified legacy shared release at the new public location."""
+        bundle = (self.records.get("files") or {}).get(name)
+        if not bundle:
+            raise RuntimeError(f"{name} is not a recorded shared release")
+        if name not in self.releases:
+            raise RuntimeError(f"{name} has no verified release archive to relocate")
+        directory = Path(bundle.get("directory", ""))
+        legacy = self.legacy_shared_destination(name)
+        target = self.shared_destination(name)
+        link = self.app.ENTRY.parent / name
+        if directory != legacy:
+            raise RuntimeError(f"{name} is already outside the legacy shared path")
+        if not self.bundle_unchanged(name):
+            raise RuntimeError(f"Shared {name} changed outside RenormTerm; refusing to relocate it")
+        if not link.is_symlink() or not link.resolve().is_relative_to(directory.resolve()):
+            raise RuntimeError(f"Shared {name} command entry does not point into its legacy directory")
+        if os.path.lexists(target):
+            raise RuntimeError(f"Shared destination already exists: {target}")
+        parent = target.parent
+        if parent.is_symlink():
+            raise RuntimeError(f"Unsafe shared installation directory: {parent}")
+        parent.mkdir(parents=True, exist_ok=True)
+        staging = parent / f".{name}.new-{uuid.uuid4().hex}"
+        old_target = str(link.resolve())
+        switched = False
+        created = False
+        try:
+            path = self.unpack(name, staging)
+            staging.rename(target)
+            created = True
+            entry = target / path.relative_to(staging)
+            with tempfile.TemporaryDirectory(prefix=".renorm-link-", dir=link.parent) as tmp:
+                replacement = Path(tmp) / name
+                replacement.symlink_to(entry)
+                os.replace(replacement, link)
+            switched = True
+            files = [link, *path_list(target)]
+            self.records["files"][name] = {
+                "directory": str(target), "sha256": self.releases[name]["sha256"],
+                "files": {str(item): identity(item) for item in files},
+            }
+            self.store()
+        except BaseException:
+            if switched:
+                with suppress(OSError):
+                    with tempfile.TemporaryDirectory(prefix=".renorm-link-", dir=link.parent) as tmp:
+                        replacement = Path(tmp) / name
+                        replacement.symlink_to(old_target)
+                        os.replace(replacement, link)
+            if created and target.exists() and not target.is_symlink():
+                shutil.rmtree(target, ignore_errors=True)
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            raise
+        # The new link and ownership record are already valid. Removing the
+        # old copy is best-effort so a cleanup failure cannot break the tool.
+        try:
+            if directory.exists() and not directory.is_symlink():
+                shutil.rmtree(directory)
+            with suppress(OSError):
+                directory.parent.rmdir()
+        except OSError as error:
+            print(f"Shared {name} relocated; old copy retained at {directory}: {error}",
+                  file=sys.stderr)
         return link
 
     def apt_owned(self):

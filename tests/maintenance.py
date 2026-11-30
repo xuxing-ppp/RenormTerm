@@ -182,8 +182,14 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual([item["name"] for item in report["duplicates"]], ["typst"])
         sources = {item["source"] for item in report["duplicates"][0]["candidates"]}
         self.assertEqual(sources, {"private", "shared"})
+        typst = next(item for item in report["tools"] if item["name"] == "typst")
+        self.assertEqual(typst["backend"], "Official Release")
+        self.assertEqual(typst["policy"], "auto")
+        self.assertEqual(report["mason"]["managed_unused"][0]["backend"], "Mason")
+        self.assertEqual(report["mason"]["managed_unused"][0]["source"], "private")
         self.assertEqual([item["name"] for item in report["mason"]["managed_unused"]], ["ruff"])
         self.assertEqual([item["name"] for item in report["mason"]["manual"]], ["marksman"])
+        self.assertEqual(report["python"]["configuration"]["mode"], "auto")
         self.assertTrue(private.is_file() and shared.is_file())
         self.assertTrue(package.is_dir() and manual.is_dir())
 
@@ -300,6 +306,44 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(all(item["blocked"] for item in private))
         self.assertTrue((self.app.RUNTIME_DATA / "tools/pandoc").exists())
 
+    def test_named_mason_removal_handles_manual_and_managed_packages(self):
+        self.save_config()
+        self.selection({})
+        manual, _ = self.receipt("marksman", "2026-02-08")
+        managed, _ = self.receipt("ruff")
+        deps = self.deps()
+        meta = deps.mason_receipts()["ruff"]
+        deps.records["mason"] = {"ruff": {key: meta[key] for key in
+                                          ("source", "version", "receipt_sha256")}}
+        deps.store()
+        plan = maintenance.plan_mason_removal(self.app, ["marksman", "ruff"])
+        self.assertEqual(plan["errors"], [])
+        ownership = {item["name"]: item["ownership"] for item in plan["items"]}
+        self.assertEqual(ownership, {"marksman": "user", "ruff": "renormterm"})
+        maintenance.apply_mason_removal(self.app, plan)
+        self.assertFalse(manual.exists())
+        self.assertFalse(managed.exists())
+        self.assertNotIn("ruff", self.deps().records.get("mason", {}))
+
+    def test_named_mason_removal_blocks_enabled_and_running_tools(self):
+        config = self.catalog.default_config()
+        config["languages"]["python"]["lsp"] = True
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        self.selection({})
+        self.receipt("pyright", "1.1.414")
+        plan = maintenance.plan_mason_removal(self.app, ["pyright"])
+        self.assertTrue(any("enabled feature" in error for error in plan["errors"]))
+        self.receipt("marksman", "2026-02-08")
+        plan = maintenance.plan_mason_removal(self.app, ["marksman"])
+        self.assertEqual(plan["errors"], [])
+        self.manager.socket.parent.mkdir(parents=True)
+        with patch.object(self.manager, "zellij_sessions",
+                          return_value={"renormterm-active": True}):
+            with self.assertRaisesRegex(RuntimeError, "Close running RenormTerm work"):
+                maintenance.apply_mason_removal(self.app, plan)
+        self.assertTrue((self.app.RUNTIME_DATA / "mason/packages/marksman").is_dir())
+
     def test_clean_recovers_an_interrupted_quarantine(self):
         self.save_config()
         quarantine = self.base / "state/renormterm/.renorm-clean-test-old"
@@ -350,6 +394,25 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(config_file.is_file())
         self.assertFalse(self.app.MANIFEST.exists())
         self.assertFalse(link.is_symlink())
+
+    def test_uninstall_keeps_shared_release_independent_of_the_runtime(self):
+        self.save_config()
+        self.selection({})
+        deps = self.deps()
+
+        def unpack(instance, name, target, archive=None):
+            target.mkdir()
+            return fake_tool(target / name)
+
+        with patch.object(renorm_deps.Dependencies, "unpack", unpack):
+            link = deps.publish("typst")
+        self.app.MANIFEST.write_text(json.dumps({"root": str(ROOT), "links": {}}))
+        plan = maintenance.plan_uninstall(self.app)
+        maintenance.apply_uninstall(self.app, plan)
+        self.assertFalse(self.app.RUNTIME_DATA.exists())
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(link.resolve().is_file())
+        self.assertIn("typst", subprocess.check_output([str(link)], text=True))
 
     def test_uninstall_requires_explicit_manual_mason_confirmation(self):
         self.save_config()
@@ -437,6 +500,75 @@ class MaintenanceTests(unittest.TestCase):
         saved = self.deps().saved()
         self.assertEqual(saved["releases"], {"typst": pin})
         self.assertEqual(saved["selected"]["typst"], "tools/typst/typst")
+
+    def legacy_shared_bundle(self):
+        deps = self.deps()
+
+        def unpack(instance, name, target, archive=None):
+            target.mkdir()
+            path = target / name
+            fake_tool(path)
+            return path
+
+        with patch.object(renorm_deps.Dependencies, "unpack", unpack):
+            link = deps.publish("typst")
+        target = deps.shared_destination("typst")
+        legacy = deps.legacy_shared_destination("typst")
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        target.rename(legacy)
+        link.unlink()
+        link.symlink_to(legacy / "typst")
+        files = [link, *renorm_deps.path_list(legacy)]
+        deps.records["files"]["typst"] = {
+            "directory": str(legacy), "sha256": deps.releases["typst"]["sha256"],
+            "files": {str(path): renorm_deps.identity(path) for path in files}}
+        deps.store()
+        return deps, legacy, link
+
+    def test_legacy_shared_release_relocation_is_verified_and_transactional(self):
+        self.save_config()
+        deps, legacy, link = self.legacy_shared_bundle()
+
+        def unpack(instance, name, target, archive=None):
+            target.mkdir()
+            path = target / name
+            fake_tool(path, version="typst 0.15.1")
+            return path
+
+        with patch.object(renorm_deps.Dependencies, "verify", lambda *args, **kwargs: None), \
+                patch.object(renorm_deps.Dependencies, "unpack", unpack):
+            plan = maintenance.plan_shared_relocation(self.app, ["typst"])
+            self.assertEqual(plan["errors"], [])
+            maintenance.apply_shared_relocation(self.app, plan)
+        new = deps.shared_destination("typst")
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(link.resolve().is_relative_to(new.resolve()))
+        self.assertFalse(legacy.exists())
+        self.assertEqual(self.deps().records["files"]["typst"]["directory"], str(new))
+
+    def test_legacy_shared_relocation_failure_keeps_old_link(self):
+        self.save_config()
+        deps, legacy, link = self.legacy_shared_bundle()
+        with patch.object(renorm_deps.Dependencies, "verify", lambda *args, **kwargs: None):
+            plan = maintenance.plan_shared_relocation(self.app, ["typst"])
+        self.assertEqual(plan["errors"], [])
+        with patch.object(renorm_deps.Dependencies, "unpack", side_effect=RuntimeError("download failed")):
+            with self.assertRaisesRegex(RuntimeError, "download failed"):
+                maintenance.apply_shared_relocation(self.app, plan)
+        self.assertTrue(link.resolve().is_relative_to(legacy.resolve()))
+        self.assertTrue((legacy / "typst").is_file())
+        self.assertFalse(deps.shared_destination("typst").exists())
+
+    def test_legacy_shared_relocation_refuses_occupied_target(self):
+        self.save_config()
+        deps, legacy, link = self.legacy_shared_bundle()
+        target = deps.shared_destination("typst")
+        target.mkdir(parents=True)
+        with patch.object(renorm_deps.Dependencies, "verify", lambda *args, **kwargs: None):
+            plan = maintenance.plan_shared_relocation(self.app, ["typst"])
+        self.assertTrue(any("destination already exists" in error for error in plan["errors"]))
+        self.assertTrue((legacy / "typst").is_file())
+        self.assertTrue(target.is_dir())
 
     def test_shared_release_refresh_requires_unchanged_ownership(self):
         deps = self.deps()

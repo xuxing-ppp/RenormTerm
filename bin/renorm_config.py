@@ -129,7 +129,8 @@ class Catalog:
                 roles = set((wanted or {}).get(identifier, []))
             languages[identifier] = {role: role in roles for role in language.get("components", {})}
         return {"version": 1, "preset": name, "features": features, "languages": languages,
-                "dependencies": {"default": "auto", "overrides": {}}}
+                "dependencies": {"default": "auto", "overrides": {}},
+                "python": {"mode": "auto", "path": None}}
 
     def default_config(self):
         return self.preset_config("minimal")
@@ -169,11 +170,24 @@ class Catalog:
                 raise RuntimeError(f"Unknown dependency override: {name}")
             if policy not in POLICIES:
                 raise RuntimeError(f"Unknown policy for {name}: {policy}")
+        selected_python = data.get("python", {})
+        if not isinstance(selected_python, dict):
+            raise RuntimeError("Python runtime selection must be a JSON object")
+        python_mode = selected_python.get("mode", "auto")
+        if python_mode not in ("auto", "explicit"):
+            raise RuntimeError(f"Unknown Python runtime mode: {python_mode}")
+        python_path = selected_python.get("path")
+        if python_mode == "explicit":
+            if not isinstance(python_path, str) or not Path(python_path).is_absolute():
+                raise RuntimeError("An explicit Python runtime requires an absolute path")
+        else:
+            python_path = None
         chosen = data.get("preset", preset)
         if chosen not in PRESETS:
             raise RuntimeError(f"Unknown preset: {chosen}")
         return {"version": 1, "preset": chosen, "features": features, "languages": languages,
-                "dependencies": {"default": default, "overrides": dict(overrides)}}
+                "dependencies": {"default": default, "overrides": dict(overrides)},
+                "python": {"mode": python_mode, "path": python_path}}
 
     def tool_usage(self, config):
         usage = {}

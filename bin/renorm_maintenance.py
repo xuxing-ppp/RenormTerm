@@ -19,6 +19,7 @@ import uuid
 
 import renorm_config
 import renorm_deps
+import renorm_python
 
 
 DEFAULT_REMOVE = {"links", "runtime", "cache", "state"}
@@ -91,6 +92,130 @@ class Context:
         return result
 
 
+def python_status(app, config=None):
+    """Return discovery and selection evidence for the Python runtime entry."""
+    try:
+        if getattr(app, "MANIFEST", None) is not None and app.MANIFEST.is_symlink():
+            manifest = {}
+        else:
+            manifest = app.manifest()
+    except (OSError, ValueError, RuntimeError, AttributeError):
+        manifest = {}
+    recorded = manifest.get("python") if isinstance(manifest, dict) else None
+    config_path = renorm_config.config_path(app)
+    if config is None:
+        try:
+            config, _ = renorm_config.load_or_migrate(app)
+        except (OSError, RuntimeError, AttributeError):
+            config = None
+    selection = (config or {}).get("python", {"mode": "auto", "path": None})
+    candidates = renorm_python.discover(recorded)
+    try:
+        resolved = renorm_python.resolve_python(recorded, config_path)
+        error = None
+    except (OSError, RuntimeError) as failure:
+        resolved = {"path": None, "source": None, "configured_error": None,
+                    "override": bool(os.environ.get("RENORM_PYTHON"))}
+        error = str(failure)
+    effective = None
+    if resolved["path"]:
+        key = os.path.realpath(resolved["path"])
+        detail = next((entry for entry in candidates
+                       if entry["resolved"] == key), None)
+        if detail is None:
+            detail = renorm_python.probe_python(resolved["path"])
+            detail["source"] = resolved["source"]
+        origin = renorm_python.path_source(resolved["path"])
+        effective = {
+            "path": resolved["path"],
+            "source": resolved["source"],
+            "origin": origin,
+            "backend": ("Homebrew" if origin == "homebrew" else
+                        "System" if origin == "system" else "External"),
+            "ownership": "system" if origin == "system" else "user",
+            "version": detail.get("version_text"),
+            "compatible": bool(detail.get("compatible")),
+            "stable": bool(detail.get("stable")),
+            "policy": "managed",
+            "used_by": ["RenormTerm launcher"],
+            "size": None,
+        }
+    return _json({
+        "minimum": renorm_python.REQUIREMENT,
+        "configuration": {
+            "path": str(config_path),
+            "mode": selection.get("mode", "auto"),
+            "selected": selection.get("path"),
+        },
+        "environment": os.environ.get("RENORM_PYTHON"),
+        "recorded": recorded,
+        "effective": effective,
+        "configured_error": resolved.get("configured_error"),
+        "error": error,
+        "candidates": candidates,
+    })
+
+
+def set_python(app, value, dry_run=False):
+    """Validate and persist Auto or an explicit interpreter path."""
+    catalog = renorm_config.Catalog(app.ROOT)
+    config, _ = renorm_config.load_or_migrate(app, catalog)
+    recorded = None
+    try:
+        recorded = app.manifest().get("python")
+    except (OSError, ValueError, RuntimeError, AttributeError):
+        pass
+    if value == "auto":
+        selected = renorm_python.auto_python(recorded)
+        info = selected
+        choice = {"mode": "auto", "path": None}
+    else:
+        info = renorm_python.set_python(value)
+        choice = {"mode": "explicit", "path": info["path"]}
+    if not dry_run:
+        config["python"] = choice
+        renorm_config.save(app, config)
+        try:
+            if (app.MANIFEST.is_file() and not app.MANIFEST.is_symlink()
+                    and app.manifest().get("root") == str(app.ROOT)):
+                manifest = app.manifest()
+                manifest["python"] = info["path"]
+                app.Manager.write_file(app.MANIFEST, json.dumps(manifest, indent=2) + "\n")
+        except (OSError, ValueError, RuntimeError):
+            pass
+    return {"choice": choice, "interpreter": info, "dry_run": dry_run}
+
+
+def print_python(report):
+    configuration = report["configuration"]
+    print(f"Python runtime: {configuration['path']} | mode {configuration['mode']}"
+          + (f" | configured {configuration['selected']}" if configuration.get("selected") else ""))
+    if report.get("effective"):
+        effective = report["effective"]
+        print(f"Effective: {effective['path']} | {effective['version']}"
+              f" | {effective['source']} | backend {effective['backend']}"
+              f" | {'compatible' if effective['compatible'] else 'incompatible'}"
+              f" | {'stable' if effective['stable'] else 'unstable'}")
+    else:
+        print("Effective: unavailable" + (f" | {report['error']}" if report.get("error") else ""))
+    if report.get("recorded"):
+        print("Deployment record:", report["recorded"])
+    if report.get("environment"):
+        print("RENORM_PYTHON override:", report["environment"])
+    if report.get("configured_error"):
+        print("Configured selection fallback:", report["configured_error"])
+    for candidate in report["candidates"]:
+        flags = []
+        for key in ("current", "recorded", "environment"):
+            if candidate.get(key):
+                flags.append(key)
+        print(f"  {candidate['path']} | {candidate['version_text']} | {candidate['source']}"
+              f" | {'compatible' if candidate['compatible'] else 'incompatible'}"
+              f" | {'stable' if candidate['stable'] else 'unstable'}"
+              + (f" | {', '.join(flags)}" if flags else "")
+              + (f" | {candidate['error']}" if candidate["error"] else ""))
+
+
 def _json(value):
     if isinstance(value, Path):
         return str(value)
@@ -129,6 +254,8 @@ def status(app):
             "name": name,
             "label": context.deps.mason.get(name, {}).get("label", name),
             "required": True,
+            "policy": context.config.get("dependencies", {}).get("overrides", {}).get(
+                name, context.config.get("dependencies", {}).get("default", "auto")),
             "used_by": _used_by(context, name),
             "installed": name in installed and state is not None,
             "duplicate": name in duplicate_names,
@@ -150,7 +277,7 @@ def status(app):
             continue
         unused_private.append({"name": name, "path": info["path"],
                                "size": info["size"], "source": "private",
-                               "ownership": "renormterm"})
+                               "backend": "Official Release", "ownership": "renormterm"})
 
     packages = context.deps.mason_receipts(with_size=True)
     managed_unused, manual = [], []
@@ -158,26 +285,38 @@ def status(app):
         if name in context.required_mason:
             continue
         item = {"name": name, "path": package["path"], "version": package["version"],
-                "size": package["size"], "source": package.get("source")}
+                "size": package["size"], "source": "private", "backend": "Mason",
+                "package_source": package.get("source")}
         if context.deps.mason_owned(name, packages):
+            item["ownership"] = "renormterm"
             managed_unused.append(item)
         else:
+            item["ownership"] = "user"
             manual.append(item)
     for name in context.deps.mason_unknown():
         if name in context.required_mason:
             continue
         path = context.app.RUNTIME_DATA / "mason/packages" / name
         manual.append({"name": name, "path": str(path), "version": "unverified",
-                       "size": _size(path), "source": None})
+                       "size": _size(path), "source": "private", "backend": "Mason",
+                       "ownership": "unknown", "package_source": None})
 
     shared = []
     for name in sorted(context.deps.records.get("files", {})):
         bundle = context.deps.records["files"][name]
         directory = Path(bundle["directory"]) if bundle.get("directory") else None
+        legacy = bool(directory and directory == context.deps.legacy_shared_destination(name))
         shared.append({
             "name": name,
             "directory": str(directory) if directory else "",
+            "target": str(context.deps.shared_destination(name)),
+            "legacy": legacy,
+            "relocatable": bool(legacy and context.deps.bundle_unchanged(name)
+                                and name in context.deps.releases),
             "size": _size(directory) if directory else 0,
+            "source": "shared",
+            "backend": "Official Release",
+            "ownership": "renormterm",
             "owned": context.deps.bundle_unchanged(name),
             "pin": bundle.get("sha256"),
             "pin_current": context.deps.releases.get(name, {}).get("sha256"),
@@ -191,10 +330,28 @@ def status(app):
             missing.add(package)
     missing = sorted(missing)
     missing_mason = []
+    required_mason = []
     for name in sorted(context.required_mason):
         state = mason.get(name) or context.deps.mason_state(name)
-        if not (state["private"] or state["shared"]):
+        private = bool(state["private"])
+        shared = bool(state["shared"])
+        if not (private or shared):
             missing_mason.append(name)
+        required_mason.append({
+            "name": name, "label": state["label"],
+            "policy": context.config.get("dependencies", {}).get("overrides", {}).get(
+                name, context.config.get("dependencies", {}).get("default", "auto")),
+            "installed": private or shared,
+            "source": "private" if private else "shared" if shared else None,
+            "backend": "Mason" if private else "External" if shared else None,
+            "ownership": ("renormterm" if private and context.deps.mason_owned(name, packages)
+                          else "user" if private or shared else None),
+            "path": str(state["private"] or state["shared"] or ""),
+            "version": state["version"],
+            "compatible": private or shared,
+            "used_by": _used_by(context, name),
+            "size": _size(state["private"]) if private and state["private"] else None,
+        })
 
     return _json({
         "configuration": {
@@ -213,8 +370,10 @@ def status(app):
         "missing_mason": missing_mason,
         "unused_private": unused_private,
         "mason": {"required": sorted(context.required_mason),
+                  "required_detail": required_mason,
                   "managed_unused": managed_unused, "manual": manual},
         "shared": shared,
+        "python": python_status(app, context.config),
         "update": {
             "refresh_private": sorted(name for name in
                                       context.deps.release_refresh_names(context.choices)
@@ -395,13 +554,24 @@ def print_status(report):
     print("Features:", ", ".join(configuration["features"]) or "none")
     if configuration["components"]:
         print("Components:", ", ".join(configuration["components"]))
+    runtime = report.get("python", {})
+    if runtime.get("effective"):
+        effective = runtime["effective"]
+        print(f"Python runtime: {effective['path']} | {effective['version']}"
+              f" | {effective['source']} | backend {effective['backend']}"
+              + (f" | fallback: {runtime['configured_error']}"
+                 if runtime.get("configured_error") else ""))
+    elif runtime.get("error"):
+        print("Python runtime: unavailable | " + runtime["error"])
     for tool in report["tools"]:
         if tool.get("installed"):
             detail = (f"{tool.get('version', 'unavailable')} | {tool.get('source', 'unknown')}"
+                      f" | backend {tool.get('backend', 'External')}"
                       f" | {tool.get('ownership', 'unknown')} | {tool.get('path', '')}")
         else:
             detail = "not installed"
         print(f"{tool['name']}: {detail}"
+              + (f" | policy {tool.get('policy', 'auto')}")
               + (f" | used by: {', '.join(tool['used_by'])}" if tool["used_by"] else ""))
     for item in report["duplicates"]:
         sources = ", ".join(f"{entry['source']} {entry['path']}" for entry in item["candidates"])
@@ -413,11 +583,16 @@ def print_status(report):
         print(f"Unused managed Mason package {item['name']}: {item['version']} ({item['size']} bytes)")
     for item in report["mason"]["manual"]:
         print(f"Manual Mason package (retained) {item['name']}: {item['version']}")
+    if report["mason"]["manual"]:
+        print("Remove a specific Mason package with: renorm clean --remove-mason NAME")
     for item in report["mason"]["required"]:
         print(f"Mason {item}: " + ("installed" if item not in report["missing_mason"] else "missing"))
     for item in report["shared"]:
         state = "owned, unchanged" if item["owned"] else "changed or unverified"
-        print(f"Shared release {item['name']}: {item['directory']} ({item['size']} bytes) | {state}")
+        print(f"Shared release {item['name']}: {item['directory']} ({item['size']} bytes)"
+              f" | {state}")
+        if item.get("relocatable"):
+            print(f"  legacy location; use renorm deps --relocate-shared {item['name']}")
     if report["missing"]:
         print("Missing tools: " + ", ".join(report["missing"]))
     if report["missing_mason"]:
@@ -479,7 +654,7 @@ def plan_migration(app, targets):
                     errors.append(f"{name}: shared target failed verification: {error}")
                     continue
             else:
-                destination = app.HOME / ".local/opt/renormterm" / name
+                destination = context.deps.shared_destination(name)
                 link = app.ENTRY.parent / name
                 if os.path.lexists(destination) or os.path.lexists(link):
                     errors.append(f"{name}: a shared destination exists but is not a verified candidate")
@@ -583,6 +758,173 @@ def apply_migration(app, plan, archives=None):
             with suppress(OSError):
                 shutil.rmtree(temp)
     return plan["items"]
+
+
+def plan_shared_relocation(app, names=None):
+    """Validate moving legacy official releases to ~/.local/opt/<tool>."""
+    context = Context(app)
+    if names is None:
+        names = context.deps.shared_legacy_names()
+    items, errors = [], []
+    for name in sorted(dict.fromkeys(names)):
+        bundle = (context.deps.records.get("files") or {}).get(name)
+        if not bundle:
+            errors.append(f"{name}: no recorded shared release")
+            continue
+        directory = Path(bundle.get("directory", ""))
+        legacy = context.deps.legacy_shared_destination(name)
+        target = context.deps.shared_destination(name)
+        link = app.ENTRY.parent / name
+        if directory != legacy:
+            errors.append(f"{name}: already outside the legacy shared path")
+            continue
+        if name not in context.deps.releases:
+            errors.append(f"{name}: no verified release archive to reinstall")
+            continue
+        if not context.deps.bundle_unchanged(name):
+            errors.append(f"{name}: ownership or contents changed; relocation refused")
+            continue
+        if os.path.lexists(target):
+            errors.append(f"{name}: destination already exists: {target}")
+            continue
+        try:
+            if not link.is_symlink() or not link.resolve().is_relative_to(directory.resolve()):
+                errors.append(f"{name}: command entry does not point into the legacy directory")
+                continue
+            _, problem = context.deps.check(name, link)
+            if problem:
+                raise RuntimeError(problem)
+            context.deps.verify(name, link)
+        except (OSError, RuntimeError, sp.SubprocessError) as error:
+            errors.append(f"{name}: legacy tool failed verification: {error}")
+            continue
+        items.append({
+            "name": name, "legacy": str(directory), "target": str(target),
+            "link": str(link), "size": _size(directory),
+            "description": "Reinstall the verified pinned release at the new public path",
+        })
+    return _json({"kind": "shared-relocation", "items": items, "errors": errors,
+                  "names": sorted(dict.fromkeys(names))})
+
+
+def print_shared_relocation(plan):
+    for item in plan["items"]:
+        print(f"Relocate shared {item['name']}: {item['legacy']} -> {item['target']}"
+              f" ({item['size']} bytes)")
+    for error in plan["errors"]:
+        print("Cannot relocate: " + error)
+
+
+def apply_shared_relocation(app, plan):
+    if plan.get("errors"):
+        raise RuntimeError("; ".join(plan["errors"]))
+    if not plan.get("items"):
+        return []
+    running = activity(app)
+    if _active(running):
+        raise RuntimeError("Close running RenormTerm work before relocating shared releases: "
+                           + _activity_message(running))
+    deps = renorm_deps.Dependencies(app)
+    for item in plan["items"]:
+        deps.relocate_shared(item["name"])
+    return plan["items"]
+
+
+def plan_mason_removal(app, names):
+    """Plan explicit removal of named Mason packages, including manual/unknown ones."""
+    context = Context(app)
+    packages = context.deps.mason_receipts(with_size=True)
+    unknown = set(context.deps.mason_unknown())
+    items, errors = [], []
+    for name in sorted(dict.fromkeys(names)):
+        if name in context.required_mason:
+            errors.append(f"{name}: used by an enabled feature; disable it before removal")
+            continue
+        package = packages.get(name)
+        if package:
+            ownership = "renormterm" if context.deps.mason_owned(name, packages) else "user"
+            items.append({"name": name, "path": package["path"],
+                          "version": package["version"], "size": package["size"],
+                          "receipt_sha256": package["receipt_sha256"],
+                          "backend": "Mason", "source": "private", "ownership": ownership})
+        elif name in unknown:
+            path = app.RUNTIME_DATA / "mason/packages" / name
+            items.append({"name": name, "path": str(path), "version": "unverified",
+                          "size": _size(path), "receipt_sha256": None,
+                          "backend": "Mason", "source": "private",
+                          "ownership": "unknown"})
+        else:
+            errors.append(f"{name}: Mason package not found")
+    return _json({"kind": "mason-removal", "items": items, "errors": errors,
+                  "names": sorted(dict.fromkeys(names))})
+
+
+def print_mason_removal(plan):
+    for item in plan["items"]:
+        print(f"Remove Mason {item['name']}: {item['version']} | {item['ownership']}"
+              f" | {item['path']} ({item['size']} bytes)")
+    for error in plan["errors"]:
+        print("Cannot remove: " + error)
+
+
+def apply_mason_removal(app, plan):
+    if plan.get("errors"):
+        raise RuntimeError("; ".join(plan["errors"]))
+    if not plan.get("items"):
+        return []
+    running = activity(app)
+    if _active(running):
+        raise RuntimeError("Close running RenormTerm work before removing Mason packages: "
+                           + _activity_message(running))
+    deps = renorm_deps.Dependencies(app)
+    packages = deps.mason_receipts()
+    unknown = set(deps.mason_unknown())
+    paths = []
+    for item in plan["items"]:
+        current = packages.get(item["name"])
+        if item.get("receipt_sha256") is not None:
+            if current is None or current["receipt_sha256"] != item["receipt_sha256"]:
+                raise RuntimeError(f"Mason package changed after review: {item['name']}")
+        elif item["name"] not in unknown:
+            raise RuntimeError(f"Mason package changed after review: {item['name']}")
+        package = app.RUNTIME_DATA / "mason/packages" / item["name"]
+        try:
+            unsafe = package.is_symlink() or not package.is_dir() or package.stat().st_uid != os.getuid()
+        except OSError as error:
+            raise RuntimeError(f"Unsafe Mason package path: {package}: {error}") from error
+        if unsafe:
+            raise RuntimeError(f"Unsafe Mason package path: {package}")
+        link_root = app.RUNTIME_DATA / "mason/bin"
+        paths.extend(deps._mason_bin_links(link_root, package, package))
+        paths.append(package)
+        staging = app.RUNTIME_DATA / "mason/staging" / item["name"]
+        if staging.exists() and not staging.is_symlink():
+            paths.append(staging)
+    _quarantine(app, paths)
+    records = deps.records.setdefault("mason", {})
+    for item in plan["items"]:
+        records.pop(item["name"], None)
+    deps.store()
+    _drop_mason_selection(app, [item["name"] for item in plan["items"]])
+    return plan["items"]
+
+
+def clean_mason(app, names, dry_run, confirmed=False):
+    if not dry_run:
+        _recover_clean(app)
+    plan = plan_mason_removal(app, names)
+    print_mason_removal(plan)
+    if plan["errors"]:
+        return plan
+    if dry_run:
+        return plan
+    if not confirmed:
+        if not os.isatty(0):
+            raise RuntimeError("Use --yes to confirm explicit Mason removal from a script")
+        if input("Remove the Mason packages shown above? [y/N] ").strip().lower() not in ("y", "yes"):
+            return plan
+    apply_mason_removal(app, plan)
+    return plan
 
 
 def _clean_item(category, path, description, blocked=None, kind="path", name=None):

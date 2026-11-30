@@ -30,8 +30,21 @@ shells still provide `rb`.
 
 ## macOS
 
-Use Apple Silicon with Python 3.12 or later. If the launcher cannot find
-a compatible interpreter, set `RENORM_PYTHON` to its absolute path.
+Use Apple Silicon with Python 3.11 or later, including `tarfile` extraction
+filters (Python 3.11.4+). The launcher discovers system, PATH, Homebrew, uv and
+Conda/Miniforge interpreters. Auto reuses a stable compatible interpreter and
+avoids project virtual environments. Set `RENORM_PYTHON` to an absolute path
+for a one-run override, or choose a persistent interpreter with:
+
+```zsh
+renorm python
+renorm python --set auto
+renorm python --set /absolute/path/to/python3
+```
+
+Changing the selection validates the target first and keeps the previous
+configuration if validation or writing fails. RenormTerm never installs or
+removes Python, uv, Homebrew or Conda environments.
 
 ```zsh
 ./bin/renorm install --private --dry-run
@@ -62,6 +75,21 @@ for an individual tool. Repeat the option for multiple tools. For example,
 `./bin/renorm install --dep lazygit=shared` requests a shared Lazygit.
 Unattended installs that need to add dependencies require an explicit mode
 or a previously saved strategy.
+
+Shared policy prefers an existing compatible tool, then a supported system
+package manager, then a checksum-verified official release. Homebrew or APT is
+used only when it is already available and its version satisfies the
+compatibility manifest. RenormTerm does not install Homebrew for you.
+Auto still prefers an existing shared tool and otherwise installs private
+releases when one is available.
+
+Official shared releases are installed under `~/.local/opt/<tool>/` and linked
+from `~/.local/bin/<tool>`. They do not depend on the RenormTerm checkout or
+private runtime, so they keep working when uninstall keeps shared tools. Older
+`~/.local/opt/renormterm/<tool>/` installations remain usable. Verify and
+reinstall one at the new path with `renorm deps --relocate-shared NAME`;
+relocation refuses changed
+ownership, occupied targets or failed verification.
 
 The [compatibility manifest](../deps/compatibility.json) lists required
 interfaces and minimum versions. The [release manifest](../deps/tools.json)
@@ -136,6 +164,11 @@ swaps, rebuildable caches and rotated logs. Manual or unverified Mason
 packages, shared tools and user data are retained. Live Zellij sessions,
 persistent terminals, private backends and previews block private and Mason
 removal. Interrupted clean transactions are recovered on the next run.
+Manual or unverified Mason packages can be inspected but are never removed by
+the general clean pass. Remove one explicitly after reviewing it with
+`renorm clean --remove-mason NAME --dry-run`; the normal command asks for
+confirmation, or use `--yes` in a reviewed script. A package required by an
+enabled feature is refused until that feature is disabled.
 
 ## Uninstall
 

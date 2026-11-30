@@ -320,8 +320,7 @@ def restore_pdf_mark(path, state_path, reader):
         } <= mark.keys():
             return
         resolved = path.resolve()
-        with resolved.open("rb") as pdf:
-            digest = hashlib.file_digest(pdf, "sha256").hexdigest()
+        digest = renorm_deps.file_digest(resolved)
         key = hashlib.sha256(os.fsencode(resolved) + b"\0" + digest.encode()).hexdigest()
         directory = reader / "Library/Application Support" if host.DARWIN else reader
         marks = directory / "termpdf/marks.json"
@@ -504,23 +503,12 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
             choice = input(f"{name} is incompatible. Use [p]rivate or [m]anual (m): ").strip().lower()
             mode = "private" if choice == "p" else "manual"
             overrides[name] = mode
-        method = "manual"
         if name in deps.brew:
             package = deps.brew[name]
-        if not (options.update or options.local or mode == "manual"):
-            if host.DARWIN and release and name == "zellij":
-                method = "private"
-            elif name in deps.brew and name not in conflicts:
-                method = "brew"
-            elif mode == "private" and release:
-                method = "private"
-            elif mode == "auto" and release:
-                method = "private"
-            elif name not in conflicts:
-                if package and not installed_package(package) and deps.apt_available(name, package):
-                    method = "apt"
-                elif release and not os.path.lexists(ENTRY.parent / name):
-                    method = "shared"
+        if options.update or options.local or mode == "manual":
+            method = "manual"
+        else:
+            method = dependency_backend(deps, name, package, release, mode, conflicts)
         if options.update and method == "manual":
             # Updating never restores a tool the user removed or declined.
             if name in catalog.core:
@@ -534,7 +522,8 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
         elif method == "apt":
             print(f"Plan {name}: shared APT package {package}")
         elif method in ("private", "shared"):
-            destination = (RUNTIME_DATA / "tools" if method == "private" else HOME / ".local/opt/renormterm") / name
+            destination = (RUNTIME_DATA / "tools" / name if method == "private"
+                           else deps.shared_destination(name))
             source = release["url"]
             if method == "private" and options.archives:
                 archive = options.archives / source.rsplit("/", 1)[-1]
@@ -690,6 +679,64 @@ def check_multiplexer_switch(saved, selected, actions):
 def installed_package(package):
     result = renorm_deps.probe(["dpkg-query", "-W", "-f=${db:Status-Status}", package])
     return result.stdout == "installed"
+
+
+def dependency_backend(deps, name, package, release, mode, conflicts):
+    """Choose Shared/Auto installation backends without upgrading user tools."""
+    if mode == "manual":
+        return "manual"
+    if host.DARWIN and name == "zellij" and release:
+        return "private"
+    if release and mode in ("auto", "private"):
+        return "private"
+    apt_ok = (host.LINUX and name not in conflicts and package is not None
+              and not installed_package(package) and deps.apt_available(name, package))
+    brew_ok = False
+    brew_present = False
+    if host.DARWIN and name not in conflicts and name in deps.brew \
+            and renorm_brew.available():
+        try:
+            brew_present = deps.brew[name] in renorm_brew.state()
+        except (OSError, RuntimeError, sp.SubprocessError):
+            brew_present = True
+        if not brew_present:
+            version = renorm_brew.formula_version(deps.brew[name])
+            brew_ok = bool(version and deps.accepts_version(name, version))
+    shared_slot = bool(release and name not in conflicts
+                       and not os.path.lexists(deps.shared_destination(name))
+                       and not os.path.lexists(ENTRY.parent / name))
+    if mode == "private":
+        if release:
+            return "private"
+        if brew_ok:
+            return "brew"
+        if apt_ok:
+            return "apt"
+        return "manual"
+    if mode == "shared":
+        if apt_ok:
+            return "apt"
+        if brew_ok:
+            return "brew"
+        if brew_present:
+            return "manual"
+        if shared_slot:
+            return "shared"
+        return "manual"
+    # Auto keeps its historical meaning: reuse an existing shared tool, then
+    # prefer a private release, and only use a package manager for tools with
+    # no private release.
+    if release:
+        return "private"
+    if brew_ok:
+        return "brew"
+    if brew_present:
+        return "manual"
+    if apt_ok:
+        return "apt"
+    if shared_slot:
+        return "shared"
+    return "manual"
 
 
 def setup_runtime(deps, selected, actions, policy, local, archives=None, rollback=None,
@@ -897,8 +944,7 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     info = {"root": str(ROOT), "revision": commit.stdout.strip(), "links": {
         str(path): str(target) for path, target in paths().items()
     }}
-    if host.DARWIN:
-        info["python"] = sys.executable
+    info["python"] = sys.executable
     deps, selected, actions, policy = plan
     before_packages = deps.mason_receipts() if deps is not None else {}
     drop = set(drop) | set(getattr(options, "prune_private", []) or [])
@@ -973,6 +1019,22 @@ def doctor(full=False):
             missing.add(name)
     print("Configuration:", renorm_config.config_path(sys.modules[__name__]),
           f"| preset {config.get('preset', 'custom')} | {source}")
+    runtime = renorm_maintenance.python_status(sys.modules[__name__], config)
+    if runtime.get("effective"):
+        effective = runtime["effective"]
+        print("Python runtime:", effective["path"], f"| {effective['version']}",
+              f"| {effective['source']}", f"| backend {effective['backend']}")
+    else:
+        print("Python runtime: unavailable" + (f" | {runtime.get('error')}" if runtime.get("error") else ""))
+        missing.add("Python runtime")
+    if runtime.get("configured_error"):
+        print("Python selection fallback:", runtime["configured_error"])
+    if runtime.get("recorded") and runtime.get("effective"):
+        if os.path.realpath(runtime["recorded"]) != os.path.realpath(runtime["effective"]["path"]):
+            print("Python deployment record differs from the effective interpreter; "
+                  "run renorm install to refresh the record")
+    if runtime.get("environment"):
+        print("RENORM_PYTHON override:", runtime["environment"])
     enabled = sorted(deps.catalog.enabled_features(config))
     print("Enabled features:", ", ".join(enabled) or "none")
     for name in mason_names:
@@ -1102,10 +1164,12 @@ def main():
                      [--prune-unused-private]
        renorm deps [--json] [--duplicates]
        renorm deps --migrate NAME=shared|private [--dry-run] [--yes]
-       renorm update | doctor [--full] | clean
+       renorm deps --relocate-shared NAME|--relocate-shared-all [--dry-run] [--yes]
+       renorm python [--json] [--set auto|PATH] [--dry-run]
+       renorm update | doctor [--full] | clean [--remove-mason NAME]
        renorm uninstall [--remove CATEGORY] [--keep CATEGORY]
                         [--migrate NAME=shared] [--remove-shared NAME]
-Install, update, deps migration, clean and uninstall accept --dry-run.
+Install, update, deps migration/relocation, python changes, clean and uninstall accept --dry-run.
 Uninstall categories: links, runtime, cache, state, recovery, config, ownership, manual-mason.
 Recovery data, user configuration and ownership records are kept by default.""")
         if host.DARWIN:
@@ -1123,10 +1187,38 @@ Recovery data, user configuration and ownership records are kept by default.""")
         parser.add_argument("--duplicates", action="store_true")
         parser.add_argument("--migrate", action="append", default=[], type=dependency_override,
                             metavar="NAME=shared|private")
+        parser.add_argument("--relocate-shared", action="append", default=[], metavar="NAME")
+        parser.add_argument("--relocate-shared-all", action="store_true")
         parser.add_argument("--dry-run", action="store_true")
         parser.add_argument("--yes", action="store_true")
         settings = parser.parse_args(args)
         app_module = sys.modules[__name__]
+        if settings.relocate_shared or settings.relocate_shared_all:
+            if settings.migrate:
+                parser.error("Use separate commands for dependency and shared-path migration")
+            names = None if settings.relocate_shared_all else settings.relocate_shared
+            if settings.dry_run:
+                plan = renorm_maintenance.plan_shared_relocation(app_module, names)
+                if settings.json:
+                    print(json.dumps(plan, indent=2))
+                else:
+                    renorm_maintenance.print_shared_relocation(plan)
+                return int(bool(plan["errors"]))
+            with renorm_maintenance.locked(app_module):
+                plan = renorm_maintenance.plan_shared_relocation(app_module, names)
+                if settings.json:
+                    print(json.dumps(plan, indent=2))
+                else:
+                    renorm_maintenance.print_shared_relocation(plan)
+                if plan["errors"]:
+                    raise RuntimeError("; ".join(plan["errors"]))
+                if not plan["items"]:
+                    return 0
+                if not settings.yes and sys.stdin.isatty():
+                    if input("Apply the shared relocation plan? [y/N] ").strip().lower() not in ("y", "yes"):
+                        return 0
+                renorm_maintenance.apply_shared_relocation(app_module, plan)
+            return 0
         if settings.migrate:
             targets = {}
             for name, mode in settings.migrate:
@@ -1158,9 +1250,44 @@ Recovery data, user configuration and ownership records are kept by default.""")
         else:
             renorm_maintenance.print_status(report)
         return 0
+    if action == "python":
+        parser = argparse.ArgumentParser(prog="renorm python")
+        parser.add_argument("--json", action="store_true")
+        parser.add_argument("--set", metavar="auto|PATH",
+                            help="validate and save Auto or an explicit interpreter")
+        parser.add_argument("--dry-run", action="store_true")
+        settings = parser.parse_args(args)
+        app_module = sys.modules[__name__]
+        if settings.set is not None:
+            if settings.dry_run:
+                result = renorm_maintenance.set_python(app_module, settings.set, dry_run=True)
+            else:
+                with renorm_maintenance.locked(app_module):
+                    result = renorm_maintenance.set_python(app_module, settings.set)
+            if settings.json:
+                print(json.dumps(result, indent=2))
+            else:
+                interpreter = result["interpreter"]
+                print(f"Python selection: {result['choice']['mode']}"
+                      + (f" -> {result['choice']['path']}" if result['choice'].get("path") else "")
+                      + f" | verified {interpreter['path']} {interpreter['version_text']}"
+                      + (" (dry run)" if result["dry_run"] else ""))
+            if settings.json or settings.dry_run:
+                return 0
+        report = renorm_maintenance.python_status(app_module)
+        if settings.json:
+            print(json.dumps(report, indent=2))
+        else:
+            renorm_maintenance.print_python(report)
+        return int(bool(report.get("error")))
     if action in ("install", "update", "clean", "uninstall"):
         parser = argparse.ArgumentParser(prog=f"renorm {action}")
         parser.add_argument("--dry-run", action="store_true")
+        if action == "clean":
+            parser.add_argument("--remove-mason", action="append", default=[], metavar="NAME",
+                                help="remove a named managed, manual or unverified Mason package")
+            parser.add_argument("--yes", action="store_true",
+                                help="confirm explicit Mason removal from a script")
         if action == "uninstall":
             parser.add_argument("--remove", action="append", default=[],
                                 choices=sorted(renorm_maintenance.CATEGORIES), metavar="CATEGORY")
@@ -1205,7 +1332,12 @@ Recovery data, user configuration and ownership records are kept by default.""")
             return 0
         if settings.dry_run:
             if action == "clean":
-                clean(True)
+                if settings.remove_mason:
+                    result = renorm_maintenance.clean_mason(app_module, settings.remove_mason, True)
+                    if result["errors"]:
+                        raise RuntimeError("; ".join(result["errors"]))
+                else:
+                    clean(True)
             else:
                 uninstall(True, settings.confirm_remove_recovery,
                           remove_shared=settings.remove_shared, remove=settings.remove,
@@ -1219,7 +1351,13 @@ Recovery data, user configuration and ownership records are kept by default.""")
                     settings.pilot = not (HOME / ".bashrc").is_file() or HOOK not in (HOME / ".bashrc").read_bytes()
                 renorm_maintenance.install(app_module, settings)
             elif action == "clean":
-                clean(settings.dry_run)
+                if settings.remove_mason:
+                    result = renorm_maintenance.clean_mason(app_module, settings.remove_mason, False,
+                                                            settings.yes)
+                    if result["errors"]:
+                        raise RuntimeError("; ".join(result["errors"]))
+                else:
+                    clean(settings.dry_run)
             else:
                 uninstall(False, settings.confirm_remove_recovery, settings.remove_shared,
                           settings.confirm_remove_shared, remove=settings.remove,
@@ -1322,9 +1460,13 @@ if __name__ == "__main__":
                 info = MANIFEST.stat()
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
                     raise RuntimeError("Unsafe Python deployment record")
-            python = select_python(manifest().get("python"))
-            if not os.path.samefile(python, sys.executable):
-                os.execv(python, [python, "-B", __file__, *sys.argv[1:]])
+        try:
+            recorded_python = manifest().get("python")
+        except (OSError, ValueError):
+            recorded_python = None
+        python = select_python(recorded_python, CONFIG / "config.json")
+        if not os.path.samefile(python, sys.executable):
+            os.execv(python, [python, "-B", __file__, *sys.argv[1:]])
         raise SystemExit(main())
     except (OSError, RuntimeError, sp.SubprocessError) as error:
         print(f"renorm: {error}", file=sys.stderr)

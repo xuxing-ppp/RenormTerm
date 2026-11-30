@@ -36,8 +36,10 @@ your platform.
 
 Add `--dry-run` to review the installation plan. Ubuntu needs a user systemd
 manager and cgroup v2. After installing on Ubuntu, open a new Bash shell.
-On macOS, use Python 3.12 or later and follow the
-[zsh setup](docs/installation.md#macos) before launching.
+On macOS, use Python 3.11.4 or later (with `tarfile` extraction filters) and
+follow the [zsh setup](docs/installation.md#macos) before launching.
+`renorm python` shows discovered interpreters and can persist an Auto or
+explicit selection.
 
 ```bash
 renorm ~/projects/example
@@ -331,9 +333,12 @@ and [document previews](#document-previews) for their local keys.
 | `renorm doctor` | Check tool paths, versions, ownership and compatibility. Add `--full` for isolated functional checks. |
 | `renorm deps` | Inspect shared/private sources, duplicates, unused private tools and Mason ownership. Add `--json` for scripts. |
 | `renorm deps --migrate NAME=shared\|private` | Verify a target copy, switch the policy, then remove the old private or owned shared copy. |
+| `renorm deps --relocate-shared NAME` | Verify and reinstall a legacy shared release under `~/.local/opt/<tool>`. |
+| `renorm python` | Show discovered interpreters, compatibility, stability and the effective runtime. Use `--set auto\|PATH` to persist a selection. |
 | `renorm update` | Refresh installed, enabled components for the checked-out revision. Missing optional tools are reported, not restored. Commit local changes first. |
 | `renorm install --prune-unused-private` | Remove private dependencies no longer used after disabling features. The default keeps them. |
 | `renorm clean --dry-run` | Review disposable private tools, managed Mason packages, caches and logs with their sizes. Run `renorm clean` to remove them. |
+| `renorm clean --remove-mason NAME` | Explicitly remove one managed, manual or unverified Mason package after confirming it is not used by an enabled feature. |
 | `renorm uninstall --dry-run` | Review removable categories. Recovery data, user configuration and ownership records are kept by default. Save work and stop projects first. |
 
 Rerun the installer if you move the checkout. See

@@ -202,6 +202,8 @@ class DependencyTests(unittest.TestCase):
                 patch.object(self.deps, "candidates", return_value=[tmux]), \
                 patch.object(self.deps, "check", return_value=("tmux 3.8", "")), \
                 patch.object(self.deps, "verify"), patch("ctypes.CDLL"), \
+                patch.object(renorm_brew, "available", return_value=True), \
+                patch.object(renorm_brew, "formula_version", return_value="3.8"), \
                 patch.object(renorm_brew, "state", return_value={}), \
                 patch.object(renorm_brew, "install") as install, \
                 patch.object(sys.stdin, "isatty", return_value=False), redirect_stdout(io.StringIO()):
@@ -240,6 +242,64 @@ class DependencyTests(unittest.TestCase):
                 self.deps.install_apt(["tool"], [["Inst", "tool", "(2"], ["Inst", "indirect", "(3"]])
         self.assertEqual(self.deps.records["apt"], {key: after[key] for key in ("tool", "indirect")})
         self.assertTrue(self.deps.receipt.is_file())
+
+    def test_shared_backend_priority_and_auto_semantics(self):
+        deps = SimpleNamespace(
+            brew={}, packages={"gh": "gh"}, releases={"gh": {"url": "fixture"}},
+            shared_destination=lambda name: self.home / ".local/opt" / name,
+            accepts_version=lambda name, version: True,
+            apt_available=lambda name, package: True,
+        )
+        with patch.object(app, "installed_package", return_value=False), \
+                patch.object(app.host, "DARWIN", False), patch.object(app.host, "LINUX", True):
+            self.assertEqual(app.dependency_backend(deps, "gh", "gh", deps.releases["gh"],
+                                                    "auto", set()), "private")
+            self.assertEqual(app.dependency_backend(deps, "gh", "gh", deps.releases["gh"],
+                                                    "shared", set()), "apt")
+            self.assertEqual(app.dependency_backend(deps, "gh", "gh", deps.releases["gh"],
+                                                    "private", set()), "private")
+            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None, "auto", set()), "apt")
+
+        deps.brew = {"fzf": "fzf"}
+        with patch.object(app.host, "DARWIN", True), patch.object(app.host, "LINUX", False), \
+                patch.object(app.renorm_brew, "available", return_value=True), \
+                patch.object(app.renorm_brew, "state", return_value={}), \
+                patch.object(app.renorm_brew, "formula_version", return_value="0.60.0"):
+            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None, "shared", set()), "brew")
+            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None, "auto", set()), "brew")
+            self.assertEqual(app.dependency_backend(deps, "gh", "gh", deps.releases["gh"],
+                                                    "shared", set()), "shared")
+
+    def test_no_homebrew_or_apt_still_supports_shared_release_and_auto_private(self):
+        deps = SimpleNamespace(
+            brew={"nvim": "neovim", "fzf": "fzf"}, packages={}, releases={"nvim": {"url": "fixture"}},
+            shared_destination=lambda name: self.home / ".local/opt" / name,
+            accepts_version=lambda name, version: True,
+            apt_available=lambda name, package: False,
+        )
+        with patch.object(app.host, "DARWIN", True), patch.object(app.host, "LINUX", False), \
+                patch.object(app.renorm_brew, "available", return_value=False):
+            self.assertEqual(app.dependency_backend(deps, "nvim", "neovim", deps.releases["nvim"],
+                                                    "shared", set()), "shared")
+            self.assertEqual(app.dependency_backend(deps, "nvim", "neovim", deps.releases["nvim"],
+                                                    "auto", set()), "private")
+            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None,
+                                                    "shared", set()), "manual")
+
+    def test_shared_release_install_uses_public_opt_path(self):
+        with patch.object(self.deps, "unpack", side_effect=lambda n, p: self.tool(p / n, "fixture")):
+            link = self.deps.publish("typst")
+        self.assertEqual(link, self.home / ".local/bin/typst")
+        self.assertTrue(link.resolve().is_relative_to((self.home / ".local/opt/typst").resolve()))
+        self.assertFalse((self.home / ".local/opt/renormterm/typst").exists())
+
+    def test_shared_release_publish_protects_existing_public_paths(self):
+        destination = self.home / ".local/opt/typst"
+        destination.mkdir(parents=True)
+        with patch.object(self.deps, "unpack", side_effect=lambda n, p: self.tool(p / n, "fixture")):
+            with self.assertRaisesRegex(RuntimeError, "Occupied public destination"):
+                self.deps.publish("typst")
+        self.assertTrue(destination.is_dir())
 
     def test_pandoc_manifest_requires_office_readers_and_typst(self):
         releases = json.loads((ROOT / "deps/tools.json").read_text())

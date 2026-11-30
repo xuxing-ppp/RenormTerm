@@ -1,5 +1,6 @@
 """Homebrew formula discovery and accounting for shared additions on macOS."""
 
+import json
 import os
 from pathlib import Path
 import re
@@ -16,6 +17,37 @@ def run(*args, cache=None, timeout=90):
         env["HOMEBREW_CACHE"] = str(cache)
         env["HOMEBREW_LOGS"] = str(Path(cache) / "logs")
     return subprocess.run([homebrew(), *args], env=env, text=True, capture_output=True, timeout=timeout)
+
+
+def available():
+    executable = Path(homebrew())
+    return executable.is_file() and os.access(executable, os.X_OK)
+
+
+_formula_versions = {}
+
+
+def formula_version(formula):
+    """Return the candidate formula version, or None when it cannot be verified."""
+    if formula in _formula_versions:
+        return _formula_versions[formula]
+    if not available():
+        return None
+    try:
+        with TemporaryDirectory(prefix="rt-brew-info-") as cache:
+            result = run("info", "--json=v2", formula, cache=cache, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    version = None
+    if result.returncode == 0:
+        try:
+            data = json.loads(result.stdout)
+            formulae = data.get("formulae") or []
+            version = (formulae[0].get("versions") or {}).get("stable") or None
+        except (ValueError, IndexError, AttributeError):
+            version = None
+    _formula_versions[formula] = version
+    return version
 
 
 def state():

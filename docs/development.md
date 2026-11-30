@@ -2,14 +2,16 @@
 
 [Back to README](../README.md)
 
-Run commands from the checkout. Use Python 3.12 for the same dependency,
-project and platform tests that [CI](../.github/workflows/platform.yml) runs on
-Ubuntu x86-64 and Apple Silicon macOS.
+Run commands from the checkout. Use Python 3.11+ with `tarfile` extraction
+filters for the same dependency, project and platform tests that
+[CI](../.github/workflows/platform.yml) runs on Ubuntu x86-64 and Apple Silicon
+macOS. Python 3.12 is the recommended development interpreter.
 
 ```bash
 python3 -B tests/configuration.py
 python3 -B tests/dependencies.py
 python3 -B tests/maintenance.py
+python3 -B tests/python-runtime.py
 python3 -B tests/project-unit.py
 python3 -B tests/platform-contract.py
 ```
@@ -104,8 +106,8 @@ Ship both notice files with the WASM and run the multiplexer smoke test below.
 
 ## macOS host and SSH checks
 
-After installation, use the deployed Python 3.12+ interpreter for the following
-checks. The host test uses an independent runtime copy, private sockets and
+After installation, use the deployed Python 3.11+ interpreter for the following
+checks. `renorm python` shows the effective interpreter. The host test uses an independent runtime copy, private sockets and
 temporary projects.
 
 ```bash
