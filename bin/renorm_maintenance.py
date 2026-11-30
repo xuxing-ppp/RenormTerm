@@ -334,21 +334,21 @@ def status(app):
     for name in sorted(context.required_mason):
         state = mason.get(name) or context.deps.mason_state(name)
         private = bool(state["private"])
-        shared = bool(state["shared"])
-        if not (private or shared):
+        shared_state = bool(state["shared"])
+        if not (private or shared_state):
             missing_mason.append(name)
         required_mason.append({
             "name": name, "label": state["label"],
             "policy": context.config.get("dependencies", {}).get("overrides", {}).get(
                 name, context.config.get("dependencies", {}).get("default", "auto")),
-            "installed": private or shared,
-            "source": "private" if private else "shared" if shared else None,
-            "backend": "Mason" if private else "External" if shared else None,
+            "installed": private or shared_state,
+            "source": "private" if private else "shared" if shared_state else None,
+            "backend": "Mason" if private else "External" if shared_state else None,
             "ownership": ("renormterm" if private and context.deps.mason_owned(name, packages)
-                          else "user" if private or shared else None),
+                          else "user" if private or shared_state else None),
             "path": str(state["private"] or state["shared"] or ""),
             "version": state["version"],
-            "compatible": private or shared,
+            "compatible": private or shared_state,
             "used_by": _used_by(context, name),
             "size": _size(state["private"]) if private and state["private"] else None,
         })
@@ -501,7 +501,7 @@ def plan_update(app):
     })
 
 
-def update(app, options, plan=None):
+def update(app, options, plan=None, only=None):
     """Selective update: refresh installed, enabled components only."""
     plan = plan or plan_update(app)
     if plan["blocked"]:
@@ -514,8 +514,17 @@ def update(app, options, plan=None):
         raise RuntimeError("Core dependencies are missing: " + ", ".join(plan["missing_core"])
                            + ". Run renorm install to repair the runtime")
     local = bool(getattr(options, "local", False))
-    return app.install(options, refresh=[] if local else plan["refresh_private"],
-                       refresh_shared=[] if local else plan["refresh_shared"])
+    private = plan["refresh_private"]
+    shared = plan["refresh_shared"]
+    if only is not None:
+        chosen = set(only)
+        unknown = chosen - set(private) - set(shared)
+        if unknown:
+            raise RuntimeError("Cannot update: " + ", ".join(sorted(unknown)))
+        private = [name for name in private if name in chosen]
+        shared = [name for name in shared if name in chosen]
+    return app.install(options, refresh=[] if local else private,
+                       refresh_shared=[] if local else shared)
 
 
 def install(app, options):
@@ -939,6 +948,28 @@ def _clean_item(category, path, description, blocked=None, kind="path", name=Non
     }
 
 
+def select_clean(plan, paths):
+    """Restrict a clean plan to explicitly reviewed paths."""
+    wanted = {str(Path(path)) for path in paths or ()}
+    if not wanted:
+        raise RuntimeError("Select at least one item to clean")
+    items = []
+    for item in plan.get("items", []):
+        if item["path"] not in wanted:
+            continue
+        if item.get("blocked"):
+            raise RuntimeError(f"Cannot clean {item['path']}: {item['blocked']}")
+        items.append(item)
+    missing = wanted - {item["path"] for item in plan.get("items", [])}
+    if missing:
+        raise RuntimeError("Clean plan no longer contains: " + ", ".join(sorted(missing)))
+    result = dict(plan)
+    result["items"] = items
+    result["selection"] = sorted(wanted)
+    result["total"] = sum(item["size"] for item in items)
+    return result
+
+
 def _candidate_items(app):
     items, notices = [], []
     for path in sorted(app.DATA.glob(".candidate-*")):
@@ -1136,7 +1167,13 @@ def _drop_runtime_records(app, names):
 def apply_clean(app, plan):
     running = activity(app)
     if _active(running):
+        selected = plan.get("selection")
         plan = plan_clean(app)
+        if selected is not None:
+            available = {item["path"] for item in plan["items"]}
+            plan = select_clean(plan, [path for path in selected if path in available])
+            if not plan["items"]:
+                return plan
     _recover_clean(app)
     deps = renorm_deps.Dependencies(app)
     required = Context(app).required
@@ -1189,7 +1226,7 @@ def apply_clean(app, plan):
     return plan
 
 
-def clean(app, dry_run):
+def clean(app, dry_run, select=()):
     control = app.manager()
     if control.store.exists():
         try:
@@ -1202,6 +1239,8 @@ def clean(app, dry_run):
     if not dry_run:
         _recover_clean(app)
     plan = plan_clean(app)
+    if select:
+        plan = select_clean(plan, select)
     if dry_run:
         print_clean(plan)
         return plan

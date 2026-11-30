@@ -12,6 +12,7 @@
     ["c f","format","Format file","File buffer"],
     ["c v","python","Select Python interpreter","Python buffer"],
     ["x x","diagnostics","Show diagnostics","Main split"],
+    ["m","manager","RenormTerm Manager"],
     ["?","help","Keyboard shortcuts"],
     ["t t","terminal","New terminal tab","Neovim workspace"],
     ["t r","terminal_right","New terminal to the right","Neovim workspace"],

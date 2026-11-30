@@ -11,9 +11,22 @@ macOS. Python 3.12 is the recommended development interpreter.
 python3 -B tests/configuration.py
 python3 -B tests/dependencies.py
 python3 -B tests/maintenance.py
+python3 -B tests/manager.py
 python3 -B tests/python-runtime.py
 python3 -B tests/project-unit.py
 python3 -B tests/platform-contract.py
+```
+
+`tests/manager.py` includes a PTY smoke test for the curses entry, page
+switching and terminal resize. The launcher requires Python 3.11+ with
+`tarfile` extraction filters, so run it with the same interpreter used for the
+other tests. `tests/manager-zellij.py` starts an isolated real Zellij session,
+reuses the installed private Zellij through a temporary runtime path, and
+checks Manager creation, duplicate focus, rendering and focus restoration. It
+is optional because it requires an existing private runtime:
+
+```bash
+python3 -B tests/manager-zellij.py
 ```
 
 ## Update the shortcut reference

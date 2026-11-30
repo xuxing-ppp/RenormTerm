@@ -123,6 +123,15 @@ for a light palette.
 
 ## Update, move and roll back
 
+Run `renorm manage` for a reviewed interface over the same update, migration,
+cleanup and uninstall operations. Inside a RenormTerm workspace the Manager
+opens in a floating Zellij pane; `Space m` and `Ctrl-r m` are equivalent
+entries. `renorm manage --direct` keeps the curses interface in the current
+terminal. The Manager stages configuration changes, shows the real dry-run
+install plan, and applies it only if the configuration snapshot and plan still
+match. It does not bypass the CLI safety checks. `renorm update --only NAME`
+and `renorm clean --select PATH` expose the reviewed subsets from a script.
+
 `renorm update` requires a clean checkout. It refreshes only enabled
 components that are already installed, reuses the saved dependency strategy,
 and verifies the private runtime before swapping it in. It does not install a
@@ -160,7 +169,8 @@ for manual recovery when they cannot be imported as layout data.
 Review disposable items and their sizes with `renorm clean --dry-run`. Clean
 removes private release tools that no enabled feature uses, Mason packages
 whose ownership record matches an unchanged receipt, incomplete runtime
-swaps, rebuildable caches and rotated logs. Manual or unverified Mason
+swaps, rebuildable caches and rotated logs. `renorm clean --select PATH`
+removes only items from a reviewed plan. Manual or unverified Mason
 packages, shared tools and user data are retained. Live Zellij sessions,
 persistent terminals, private backends and previews block private and Mason
 removal. Interrupted clean transactions are recovered on the next run.

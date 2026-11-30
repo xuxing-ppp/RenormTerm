@@ -179,6 +179,7 @@ class MaintenanceTests(unittest.TestCase):
         deps.store()
 
         report = maintenance.status(self.app)
+        self.assertIsInstance(report["shared"], list)
         self.assertEqual([item["name"] for item in report["duplicates"]], ["typst"])
         sources = {item["source"] for item in report["duplicates"][0]["candidates"]}
         self.assertEqual(sources, {"private", "shared"})
@@ -688,6 +689,16 @@ class MaintenanceTests(unittest.TestCase):
                 "duplicates": []}), patch.object(self.app, "install") as install:
             maintenance.update(self.app, options)
         install.assert_called_once_with(options, refresh=["typst"], refresh_shared=["gh"])
+
+    def test_update_only_filters_the_reviewed_refresh_scope(self):
+        options = SimpleNamespace(dry_run=False, update=True, local=False, archives=None,
+                                  pilot=True)
+        with patch.object(maintenance, "plan_update", return_value={
+                "missing_core": [], "blocked": [], "refresh_private": ["typst", "pandoc"],
+                "refresh_shared": ["gh"], "missing_optional": [],
+                "duplicates": []}), patch.object(self.app, "install") as install:
+            maintenance.update(self.app, options, only=["pandoc", "gh"])
+        install.assert_called_once_with(options, refresh=["pandoc"], refresh_shared=["gh"])
 
 
 if __name__ == "__main__":

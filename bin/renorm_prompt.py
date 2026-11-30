@@ -45,6 +45,12 @@ def configure_keys():
     for suffix, key in zip(b"ABCD", (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_RIGHT, curses.KEY_LEFT)):
         for prefix in (b"\x1b[", b"\x1bO"):
             define_key(prefix + bytes([suffix]), key)
+    for sequence, key in (
+            (b"\x1b[H", curses.KEY_HOME), (b"\x1b[F", curses.KEY_END),
+            (b"\x1b[1~", curses.KEY_HOME), (b"\x1b[4~", curses.KEY_END),
+            (b"\x1b[5~", curses.KEY_PPAGE), (b"\x1b[6~", curses.KEY_NPAGE),
+            (b"\x1b[3~", curses.KEY_DC)):
+        define_key(sequence, key)
     define_key(b"\x1b[27u", ESCAPE)
     define_key(b"\x1b[13u", curses.KEY_ENTER)
     define_key(b"\x1b[200~", PASTE_START)

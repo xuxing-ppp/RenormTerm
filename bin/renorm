@@ -24,6 +24,7 @@ import renorm_deps
 import renorm_image
 import renorm_keys
 import renorm_maintenance
+import renorm_manager
 import renorm_test
 import renorm_platform as host
 from renorm_python import select_python
@@ -475,7 +476,8 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
     if not maintain:
         previous = {name: path for name, path in previous.items() if Path(path).is_absolute() or
                     overrides.get(name, default) == "private"}
-    selected, conflicts = deps.scan(previous, promote, full=not options.dry_run,
+    selected, conflicts = deps.scan(previous, promote, full=not options.dry_run or
+                                     bool(getattr(options, "full_scan", False)),
                                      signatures=saved.get("verified"), names=required_names,
                                      policies={name: overrides.get(name, default)
                                                for name in required_names})
@@ -966,6 +968,9 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
             rollback.callback(replace_deployment_link, path, previous)
         config_data = getattr(options, "config_data", None)
         if config_data is not None:
+            if hasattr(options, "expected_config"):
+                if renorm_config.snapshot(sys.modules[__name__]) != options.expected_config:
+                    raise RuntimeError("Configuration changed in another session; reload before applying")
             previous_config = renorm_config.snapshot(sys.modules[__name__])
             renorm_config.save(sys.modules[__name__], config_data)
             rollback.callback(renorm_config.restore, sys.modules[__name__], previous_config)
@@ -1099,10 +1104,10 @@ def doctor(full=False):
     return int(bool(missing))
 
 
-def clean(dry_run):
+def clean(dry_run, select=()):
     if manifest().get("root") != str(ROOT):
         raise RuntimeError("No deployment for this checkout is registered")
-    return renorm_maintenance.clean(sys.modules[__name__], dry_run)
+    return renorm_maintenance.clean(sys.modules[__name__], dry_run, select)
 
 
 def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_remove_shared=False,
@@ -1158,6 +1163,7 @@ def main():
        renorm close [path]
        renorm stop [path]
        renorm forget [path]
+       renorm manage [--direct]
        renorm install [--preset minimal|recommended|full] [--shared | --private | --manual]
                      [--feature NAME=on|off] [--language NAME=on|off]
                      [--component LANGUAGE:ROLE=on|off] [--dep NAME=MODE]
@@ -1166,7 +1172,8 @@ def main():
        renorm deps --migrate NAME=shared|private [--dry-run] [--yes]
        renorm deps --relocate-shared NAME|--relocate-shared-all [--dry-run] [--yes]
        renorm python [--json] [--set auto|PATH] [--dry-run]
-       renorm update | doctor [--full] | clean [--remove-mason NAME]
+       renorm update [--only NAME] | doctor [--full]
+       renorm clean [--remove-mason NAME] [--select PATH]
        renorm uninstall [--remove CATEGORY] [--keep CATEGORY]
                         [--migrate NAME=shared] [--remove-shared NAME]
 Install, update, deps migration/relocation, python changes, clean and uninstall accept --dry-run.
@@ -1280,14 +1287,44 @@ Recovery data, user configuration and ownership records are kept by default.""")
         else:
             renorm_maintenance.print_python(report)
         return int(bool(report.get("error")))
+    if action == "manage":
+        parser = argparse.ArgumentParser(prog="renorm manage")
+        parser.add_argument("--direct", action="store_true",
+                            help="run the Manager in this terminal instead of a floating pane")
+        settings = parser.parse_args(args)
+        return renorm_manager.run_manage(sys.modules[__name__], settings.direct)
+    if action == "_manager":
+        return renorm_manager.run_ui(sys.modules[__name__])
+    if action == "_manager-open":
+        return renorm_manager.open_workspace(sys.modules[__name__])
+    if action == "_manager-run":
+        if len(args) != 1:
+            raise RuntimeError("Usage: renorm _manager-run PLAN")
+        app_module = sys.modules[__name__]
+        plan = renorm_manager.load_plan(app_module, args[0])
+        try:
+            if plan.get("kind") == "config":
+                return renorm_manager.apply_config_plan(app_module, plan)
+            return renorm_manager.apply_request(app_module, plan)
+        except renorm_manager.ConfigChanged as error:
+            print(str(error), file=sys.stderr)
+            return renorm_manager.CONFIG_CHANGED
+        except renorm_manager.PlanChanged as error:
+            print(str(error), file=sys.stderr)
+            return renorm_manager.PLAN_CHANGED
     if action in ("install", "update", "clean", "uninstall"):
         parser = argparse.ArgumentParser(prog=f"renorm {action}")
         parser.add_argument("--dry-run", action="store_true")
         if action == "clean":
             parser.add_argument("--remove-mason", action="append", default=[], metavar="NAME",
                                 help="remove a named managed, manual or unverified Mason package")
+            parser.add_argument("--select", action="append", default=[], metavar="PATH",
+                                help="remove only the reviewed clean-plan paths")
             parser.add_argument("--yes", action="store_true",
                                 help="confirm explicit Mason removal from a script")
+        if action == "update":
+            parser.add_argument("--only", action="append", default=[], metavar="NAME",
+                                help="refresh only the named reviewed components")
         if action == "uninstall":
             parser.add_argument("--remove", action="append", default=[],
                                 choices=sorted(renorm_maintenance.CATEGORIES), metavar="CATEGORY")
@@ -1326,9 +1363,14 @@ Recovery data, user configuration and ownership records are kept by default.""")
         if settings.update and (settings.mode or settings.dep or settings.preset
                                 or settings.feature or settings.language or settings.component):
             parser.error("Use renorm install to change features or dependency strategies")
+        if action == "clean" and settings.remove_mason and settings.select:
+            parser.error("Use either --remove-mason or --select for a single clean operation")
         app_module = sys.modules[__name__]
         if settings.dry_run and action in ("install", "update"):
-            renorm_maintenance.install(app_module, settings)
+            if action == "update":
+                renorm_maintenance.update(app_module, settings, only=settings.only or None)
+            else:
+                renorm_maintenance.install(app_module, settings)
             return 0
         if settings.dry_run:
             if action == "clean":
@@ -1337,7 +1379,7 @@ Recovery data, user configuration and ownership records are kept by default.""")
                     if result["errors"]:
                         raise RuntimeError("; ".join(result["errors"]))
                 else:
-                    clean(True)
+                    clean(True, settings.select)
             else:
                 uninstall(True, settings.confirm_remove_recovery,
                           remove_shared=settings.remove_shared, remove=settings.remove,
@@ -1349,7 +1391,9 @@ Recovery data, user configuration and ownership records are kept by default.""")
                     if run("git", "-C", ROOT, "status", "--porcelain", capture_output=True).stdout:
                         raise RuntimeError("Commit local changes before applying a locked update.")
                     settings.pilot = not (HOME / ".bashrc").is_file() or HOOK not in (HOME / ".bashrc").read_bytes()
-                renorm_maintenance.install(app_module, settings)
+                    renorm_maintenance.update(app_module, settings, only=settings.only or None)
+                else:
+                    renorm_maintenance.install(app_module, settings)
             elif action == "clean":
                 if settings.remove_mason:
                     result = renorm_maintenance.clean_mason(app_module, settings.remove_mason, False,
@@ -1357,7 +1401,7 @@ Recovery data, user configuration and ownership records are kept by default.""")
                     if result["errors"]:
                         raise RuntimeError("; ".join(result["errors"]))
                 else:
-                    clean(settings.dry_run)
+                    clean(settings.dry_run, settings.select)
             else:
                 uninstall(False, settings.confirm_remove_recovery, settings.remove_shared,
                           settings.confirm_remove_shared, remove=settings.remove,

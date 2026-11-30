@@ -14,7 +14,7 @@
 
 <!-- Save future screenshots of the actual interface in assets/. -->
 
-[Install](#quick-install) · [Workspace](#workspace) · [Files](#file-operations) · [Tabs and splits](#tabs-and-splits) · [Terminals](#persistent-terminals) · [Previews](#document-previews)
+[Install](#quick-install) · [Workspace](#workspace) · [Manager](#renormterm-manager) · [Files](#file-operations) · [Tabs and splits](#tabs-and-splits) · [Terminals](#persistent-terminals) · [Previews](#document-previews)
 
 [Git and GitHub](#git-and-github) · [Projects](#project-management) · [Browser](#renorm-browser) · [Shortcuts](#shortcut-reference) · [Maintenance](#routine-maintenance)
 
@@ -71,6 +71,51 @@ then **Ctrl-r t t** to open a shell in the project.
 
 File search, content search, Git and new terminals start from the project
 root. The tree can browse a different directory without changing that root.
+
+## RenormTerm Manager
+
+Run `renorm manage` from an external terminal, press **Space m** in Neovim, or
+press **Ctrl-r m** in the workspace. Inside a RenormTerm workspace the same
+Manager opens in a full-screen floating Zellij pane; a second request focuses
+the existing Manager. Closing it returns to the originating pane and leaves
+the project layout unchanged.
+
+The Manager uses a compact left navigation, a padded content area and a
+context-sensitive action bar. On narrow terminals the navigation becomes a
+single tab row and the content becomes a single-column list/detail view.
+
+The Manager has four pages:
+
+- **Overview** separates installation and Python Runtime summaries, storage
+  bars and attention items. Long paths and the full revision are available in
+  a detail view.
+- **Features** groups Language Support, Preview & Documents and Integrations.
+  Language rows are collapsed by default and use three-state checkboxes;
+  Enter expands one, Space enables or disables the whole language, and expanded
+  Language Server, Formatter and Linter rows can be changed independently.
+- **Dependencies** uses a properly aligned table with Tool, Install Policy,
+  Source and Version. Open an item for backend, ownership, path, compatibility,
+  size, candidates and Used By. Python Runtime has its own Auto/Explicit
+  selection and is not mixed with shared/private install policies.
+- **Maintenance** is a concise menu. Diagnostics shows structured health
+  checks, while updates, duplicates, relocation, cleanup and uninstall use
+  aligned selectable lists and explicit Review actions.
+
+Configuration changes are staged. Use the visible **Review & Apply** action or
+press `a` to inspect a structured summary of enabled/disabled features, policy
+changes, installs, removals, retained dependencies and Python changes. The
+full install plan remains available from the review page. Applying rechecks
+the configuration snapshot and reconstructs the plan under the maintenance
+lock; if the plan changed, the Manager asks for review again instead of
+applying a different plan. Simple confirmations use a centered modal with a
+safe default. If the operation is long, the Manager temporarily leaves curses
+and shows the real command output.
+
+Use arrow keys or `hjkl` to move, Enter to open or activate, Space to toggle,
+`1`–`4` for the primary pages, `i` for details, `r` to reload, `/` to search,
+`o` for the last operation output, and `q` or Esc to go back and close. Mouse
+clicks and the wheel work as well. The same operations remain available from
+the CLI; `renorm manage --direct` runs the UI in the current terminal.
 
 ## File operations
 
@@ -287,6 +332,7 @@ F8 as a prefix, with double-F8 passthrough.
 | `c f` | Format file | File buffer |
 | `c v` | Select Python interpreter | Python buffer |
 | `x x` | Show diagnostics | Main split |
+| `m` | RenormTerm Manager |  |
 | `?` | Keyboard shortcuts |  |
 | `t t` | New terminal tab | Neovim workspace |
 | `t r` | New terminal to the right | Neovim workspace |
@@ -330,14 +376,15 @@ and [document previews](#document-previews) for their local keys.
 
 | Command | Use it to |
 | --- | --- |
+| `renorm manage` | Open RenormTerm Manager. Use `--direct` to keep it in the current terminal. |
 | `renorm doctor` | Check tool paths, versions, ownership and compatibility. Add `--full` for isolated functional checks. |
 | `renorm deps` | Inspect shared/private sources, duplicates, unused private tools and Mason ownership. Add `--json` for scripts. |
 | `renorm deps --migrate NAME=shared\|private` | Verify a target copy, switch the policy, then remove the old private or owned shared copy. |
 | `renorm deps --relocate-shared NAME` | Verify and reinstall a legacy shared release under `~/.local/opt/<tool>`. |
 | `renorm python` | Show discovered interpreters, compatibility, stability and the effective runtime. Use `--set auto\|PATH` to persist a selection. |
-| `renorm update` | Refresh installed, enabled components for the checked-out revision. Missing optional tools are reported, not restored. Commit local changes first. |
+| `renorm update` | Refresh installed, enabled components for the checked-out revision. Missing optional tools are reported, not restored. Commit local changes first. Add `--only NAME` to refresh a reviewed subset. |
 | `renorm install --prune-unused-private` | Remove private dependencies no longer used after disabling features. The default keeps them. |
-| `renorm clean --dry-run` | Review disposable private tools, managed Mason packages, caches and logs with their sizes. Run `renorm clean` to remove them. |
+| `renorm clean --dry-run` | Review disposable private tools, managed Mason packages, caches and logs with their sizes. Run `renorm clean` to remove them. Use `--select PATH` for a reviewed subset. |
 | `renorm clean --remove-mason NAME` | Explicitly remove one managed, manual or unverified Mason package after confirming it is not used by an enabled feature. |
 | `renorm uninstall --dry-run` | Review removable categories. Recovery data, user configuration and ownership records are kept by default. Save work and stop projects first. |
 
