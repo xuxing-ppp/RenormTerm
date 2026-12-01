@@ -11,6 +11,16 @@ POLICIES = ("auto", "shared", "private", "manual")
 PRESETS = ("minimal", "recommended", "full", "custom")
 ROLES = ("lsp", "formatter", "linter", "debugger")
 
+# Components added after the first published configuration inherit the
+# component that previously provided the same behaviour. Explicit false values
+# written by a newer Manager are preserved.
+LEGACY_COMPONENT_DEFAULTS = {
+    ("toml", "formatter"): "lsp",
+    ("c", "formatter"): "lsp",
+    ("json", "formatter"): "lsp",
+    ("typst", "formatter"): "lsp",
+}
+
 
 def _read_json(path):
     try:
@@ -71,9 +81,28 @@ class Catalog:
     def tool_names(self):
         runtime = {tool for info in self.mason.values()
                    for tool in info.get("runtime", [])}
+        components = {tool for language in self.languages.values()
+                      for tools in language.get("components", {}).values()
+                      for tool in tools}
         return (set(self.core) | {tool for feature in self.features.values()
                                   for tool in feature.get("tools", [])}
-                | set(self.mason) | runtime)
+                | components | set(self.mason) | runtime)
+
+    def component_meta(self, identifier, role):
+        language = self.languages.get(identifier) or {}
+        return dict((language.get("component_meta") or {}).get(role) or {})
+
+    def component_backend(self, identifier, role):
+        return self.component_meta(identifier, role).get("backend", "cli")
+
+    def component_requires(self, identifier, role):
+        return list(self.component_meta(identifier, role).get("requires", []))
+
+    def component_available(self, config, identifier, role):
+        values = (config.get("languages") or {}).get(identifier) or {}
+        if values.get(role) is not True:
+            return False
+        return all(values.get(required) is True for required in self.component_requires(identifier, role))
 
     def feature_applies(self, feature, platform):
         return platform in feature.get("platforms", ["linux", "darwin"])
@@ -155,7 +184,11 @@ class Catalog:
                 raise RuntimeError(f"Language {identifier} configuration is invalid")
             languages[identifier] = {}
             for role in language.get("components", {}):
-                value = values.get(role, False)
+                if role in values:
+                    value = values[role]
+                else:
+                    inherited = LEGACY_COMPONENT_DEFAULTS.get((identifier, role))
+                    value = bool(values.get(inherited, False)) if inherited else False
                 if not isinstance(value, bool):
                     raise RuntimeError(f"Language component {identifier}.{role} is invalid")
                 languages[identifier][role] = value

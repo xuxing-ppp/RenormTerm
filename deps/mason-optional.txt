@@ -1,0 +1,2 @@
+tex-fmt@v0.5.7
+texlab@v5.26.0

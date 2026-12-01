@@ -94,6 +94,8 @@ installation receipts. The terms describe the named upstream tool.
 | stylua | 2.6.0 | MPL-2.0. [License](https://github.com/JohnnyMorganz/StyLua/blob/v2.6.0/LICENSE.md) |
 | taplo | 0.10.0 | MIT. [License](https://github.com/tamasfe/taplo/blob/0.10.0/LICENSE) |
 | tinymist | 0.15.12 | Apache-2.0. [License](https://github.com/Myriad-Dreamin/tinymist/blob/v0.15.12/LICENSE) |
+| tex-fmt | 0.5.7 | MIT. [License](https://github.com/WGUNDERWOOD/tex-fmt/blob/v0.5.7/LICENSE) |
+| texlab | 5.26.0 | GPL-3.0-or-later. [License](https://github.com/latex-lsp/texlab/blob/v5.26.0/LICENSE) |
 
 ## System packages
 
@@ -108,7 +110,8 @@ terms respectively. [Ubuntu package catalog](https://packages.ubuntu.com/)
 The remaining package families include timg (GPL v2), Node.js (MIT plus
 third-party terms), npm (Artistic-2.0 plus additional terms), Ubuntu build tools
 (package-specific terms including GPL), Info-ZIP unzip (Info-ZIP), GLib utilities (LGPL-2.1-or-later),
-and systemd utilities (primarily LGPL-2.1-or-later, with file-level exceptions).
+systemd utilities (primarily LGPL-2.1-or-later, with file-level exceptions), and
+ChkTeX on Ubuntu or an existing MacTeX installation (GPL-2.0-or-later).
 The macOS installer can use Homebrew's [tmux formula](https://formulae.brew.sh/formula/tmux)
 and [utf8proc formula](https://formulae.brew.sh/formula/utf8proc). Python and
 platform tools are provided by the user's system. RenormTerm builds its own

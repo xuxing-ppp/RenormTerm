@@ -14,6 +14,7 @@ import stat
 import subprocess as sp
 import sys
 import tempfile
+import urllib.parse
 
 # The installed entry point runs from the checkout.
 sys.dont_write_bytecode = True
@@ -377,7 +378,35 @@ def verify_macos_helper(runtime):
             raise RuntimeError("The macOS runtime helper did not render a valid scaled PNG")
 
 
+def verify_lua_cache_path(runtime):
+    """Fail clearly when Neovim's percent-encoded module cache exceeds NAME_MAX.
+
+    Neovim stores compiled Lua modules as a single encoded filename under
+    XDG_CACHE_HOME. Extremely long XDG paths otherwise surface as a misleading
+    "loop or previous error loading module" message from Neovim.
+    """
+    cache = CACHE / "nvim/luac"
+    nvim_tree = "nvim-macos-arm64" if host.DARWIN else "nvim-linux-x86_64"
+    samples = (
+        runtime / "tools/nvim" / nvim_tree / "share/nvim/runtime/lua/vim/treesitter/languagetree.lua",
+        runtime / "lazy/nvim-treesitter/lua/nvim-treesitter/install.lua",
+        ROOT / "config/nvim/lua/renorm/bootstrap.lua",
+    )
+    for sample in samples:
+        encoded = urllib.parse.quote(str(sample), safe="")
+        try:
+            length = len(os.fsencode(str(cache / encoded)))
+        except UnicodeEncodeError:
+            continue
+        if length > 255:
+            raise RuntimeError(
+                "Neovim cannot cache compiled Lua modules because the cache path is too long "
+                f"({length} bytes; limit 255). Use a shorter HOME or XDG_CACHE_HOME. "
+                f"Current cache: {cache}")
+
+
 def editor_check(runtime, sync=False, mason_update_only=False):
+    verify_lua_cache_path(runtime)
     env = nvim_env(runtime)
     if host.DARWIN:
         verify_macos_helper(runtime)
@@ -435,6 +464,13 @@ def lock_hash(mason_selection=None):
         else:
             mason_selection = [line.split("@", 1)[0]
                                for line in (ROOT / "deps/mason.txt").read_text().splitlines() if line]
+    selected = set(mason_selection)
+    optional = ROOT / "deps/mason-optional.txt"
+    if optional.is_file():
+        for line in optional.read_text().splitlines():
+            name = line.split("@", 1)[0]
+            if line and name in selected:
+                digest.update((line + "\n").encode())
     digest.update(json.dumps(sorted(mason_selection), ensure_ascii=False).encode())
     return digest.hexdigest()
 
@@ -470,19 +506,45 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
     if unknown:
         raise RuntimeError("Unknown dependencies: " + ", ".join(sorted(unknown)))
     promote = {name for name, mode in overrides.items() if mode == "shared"}
-    providers = {name: deps.mason_provider(name, overrides.get(name, default))
+    stable = bool(options.update or options.local)
+    cli_default = getattr(options, "mode", None)
+
+    def tool_policy(name):
+        # An explicit --shared/--private/--manual run is authoritative for
+        # every tool. Otherwise a global default without a backend for this
+        # tool resolves to Auto; explicit per-tool overrides are preserved.
+        if name in overrides:
+            return overrides[name]
+        if cli_default:
+            return cli_default
+        if hasattr(deps, "effective_policy"):
+            return deps.effective_policy(config, name)
+        if hasattr(deps, "policy_capabilities"):
+            default = policy.get("default", "auto")
+            if default in ("shared", "private") and not deps.policy_capabilities(
+                    name).get(default):
+                return "auto"
+        return policy.get("default", "auto")
+
+    providers = {name: deps.mason_provider(name, tool_policy(name), stable=stable)
                  for name in mason_names}
     options.mason_selection = sorted(
         name for name, provider in providers.items()
         if provider["provider"] == "private"
         or (provider["provider"] == "mason"
-            and not (options.update or options.local)))
+            and not stable))
+    if stable:
+        active = deps.mason_selection()
+        if active is not None:
+            # Ordinary updates keep the installed private Mason selection so a
+            # newly available shared candidate cannot change the provider.
+            options.mason_selection = sorted(active)
     maintain = options.update or options.local or os.environ.get("ZELLIJ_SESSION_NAME")
     previous = dict(saved.get("selected", {}))
     if not maintain:
         previous = {name: path for name, path in previous.items() if Path(path).is_absolute() or
-                    overrides.get(name, default) == "private"}
-    scan_policies = {name: overrides.get(name, default) for name in required_names}
+                    tool_policy(name) == "private"}
+    scan_policies = {name: tool_policy(name) for name in required_names}
     if options.update or options.local:
         for name, value in previous.items():
             if name not in required_names or value is None:
@@ -498,6 +560,11 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
     for name, provider in providers.items():
         if provider["provider"] == "shared" and provider["shared"]:
             selected[name] = Path(provider["shared"])
+
+    if stable:
+        for name in sorted(providers):
+            if providers[name].get("reason"):
+                print(f"Provider {name}: {providers[name]['reason']}")
 
     features = sorted(catalog.enabled_features(config))
     components = [f"{language}.{role}" for language, roles in sorted(
@@ -517,7 +584,7 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
                        | {n for n, path in selected.items() if path is None}):
         package = deps.packages.get(name, name if name in deps.libraries else None)
         release = deps.releases.get(name)
-        mode = overrides.get(name, default)
+        mode = tool_policy(name)
         if (name in conflicts and release and mode == "shared" and name not in overrides
                 and not (options.update or options.local or options.dry_run) and sys.stdin.isatty()):
             choice = input(f"{name} is incompatible. Use [p]rivate or [m]anual (m): ").strip().lower()
@@ -566,9 +633,12 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
             else:
                 hint = (f"Homebrew: brew install {package}" if name in deps.brew else
                         f"Ubuntu package: sudo apt-get install {package}" if package else
-                        f"verified release: {release['url']}" if release else "")
+                        f"verified release: {release['url']}" if release else
+                        f"install {name} outside RenormTerm or disable the component that requires it")
+                used_by = ", ".join(catalog.tool_usage(config).get(name, []) or [])
                 blockers.append(f"{name}: install a compatible version and rerun"
-                                + (f" ({hint})" if hint else ""))
+                                + (f" ({hint})" if hint else "")
+                                + (f"; required by {used_by}" if used_by else ""))
     options.plan_blockers = blockers
 
     for name in sorted(set(refresh)):
@@ -587,7 +657,7 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
 
     for name in mason_names:
         provider = providers[name]
-        mode = overrides.get(name, default)
+        mode = tool_policy(name)
         if provider["provider"] == "shared":
             continue
         if provider["provider"] == "private":
@@ -599,6 +669,18 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
                 continue
             actions[name] = ("mason", None)
             print(f"Plan {name}: private Mason package")
+            continue
+        if provider["provider"] == "unavailable":
+            if options.update or options.local:
+                print(f"Not updated: {name}. " + (provider.get("reason") or
+                                                  "no compatible provider is available"))
+            else:
+                if mode == "shared":
+                    print(f"Plan {name}: a shared {catalog.mason[name]['label']} was not found; "
+                          "Mason is a private backend. Choose Private or install it manually")
+                elif provider.get("reason"):
+                    print(f"Plan {name}: {provider['reason']}")
+                actions[name] = ("manual", None)
             continue
         if options.update:
             print(f"Not installed: {name}. Update does not restore optional Mason tools; "
@@ -833,7 +915,7 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
     unchanged = (saved.get("policy") == policy and saved.get("selected") == choices
                  and saved.get("verified") == verified and saved.get("releases") == releases)
     if (stamp.is_file() and stamp.read_text() == digest and not private and not drop and not prune_mason
-            and not repair and not native_stale and unchanged):
+            and not repair and not native_stale and unchanged and not sync):
         editor_check(RUNTIME_DATA)
         return
     DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -846,6 +928,24 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
         stage.mkdir()
         if RUNTIME_DATA.is_dir():
             host.copy_runtime(RUNTIME_DATA, stage)
+        repaired = False
+        if not local and not mason_update_only:
+            packages = deps.mason_receipts()
+            for name in mason_selection:
+                info = deps.mason.get(name)
+                if not info or not deps.mason_owned(name, packages):
+                    continue
+                package = stage / "mason/packages" / name
+                executable = stage / "mason/bin" / info["executable"]
+                if (package.is_dir() and not package.is_symlink()
+                        and (not executable.is_file() or not os.access(executable, os.X_OK))):
+                    shutil.rmtree(package)
+                    bin_dir = stage / "mason/bin"
+                    if bin_dir.is_dir():
+                        for link in bin_dir.iterdir():
+                            if link.is_symlink() and not link.exists():
+                                link.unlink()
+                    repaired = True
         for name in sorted(drop):
             path = stage / "tools" / name
             if path.is_symlink() or path.is_file():
@@ -889,6 +989,8 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
                                     aliases=aliases)
         (stage / "mason-selected.txt").write_text(
             "".join(name + "\n" for name in sorted(mason_selection)))
+        if repaired:
+            sync = True
         if native_stale:
             native = stage / "native"
             native.mkdir(exist_ok=True)
@@ -1046,8 +1148,16 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
                 if renorm_config.snapshot(sys.modules[__name__]) != options.expected_config:
                     raise RuntimeError("Configuration changed in another session; reload before applying")
             previous_config = renorm_config.snapshot(sys.modules[__name__])
+            try:
+                previous_data = json.loads(previous_config) if previous_config else None
+            except ValueError:
+                previous_data = None
             renorm_config.save(sys.modules[__name__], config_data)
             rollback.callback(renorm_config.restore, sys.modules[__name__], previous_config)
+            if (previous_data is None
+                    or previous_data.get("features") != config_data.get("features")
+                    or previous_data.get("languages") != config_data.get("languages")):
+                print("Feature and language component changes apply to newly opened workspaces.")
         if deps is not None:
             previous_mason = json.loads(json.dumps(deps.records.get("mason", {})))
 
@@ -1133,16 +1243,31 @@ def doctor(full=False):
     if host.DARWIN:
         print("Python:", sys.executable)
     print(f"TERM: {os.environ.get('TERM', 'unset')}")
+    selection = deps.mason_selection()
     stamp = RUNTIME_DATA / ".locks"
-    print("Runtime lock:", "matches checkout" if stamp.is_file() and stamp.read_text() == lock_hash(mason_names)
+    print("Runtime lock:", "matches checkout"
+          if stamp.is_file() and stamp.read_text() == lock_hash(selection)
           else "differs from checkout")
+    expected_private = {name for name in mason_names
+                        if deps.mason_provider(
+                            name, deps.effective_policy(config, name),
+                            stable=True)["provider"] == "private"}
+    mason_expected = bool(selection) if selection is not None else bool(mason_names)
+    if selection is not None:
+        stale = sorted(set(selection) - set(mason_names))
+        absent = sorted(expected_private - set(selection))
+        if stale:
+            print("Mason selection includes disabled tools: " + ", ".join(stale))
+        if absent:
+            print("Mason selection is missing required private tools: " + ", ".join(absent))
+            missing.update(absent)
     print("Last verified commit:", manifest().get("revision", "unrecorded"))
-    for name in ("lazy", "site") + (("mason",) if mason_names else ()):
+    for name in ("lazy", "site") + (("mason",) if mason_expected else ()):
         path = RUNTIME_DATA / name
         print(f"{name}: {path} | private | {'present' if path.is_dir() else 'missing'}")
         if not path.is_dir():
             missing.add(name)
-    if not mason_names:
+    if not mason_expected:
         print("mason: not selected")
     popup = ROOT / "config/zellij/popup/renorm-popup.wasm"
     print(f"Zellij popup: {popup} | bundled | {'present' if popup.is_file() else 'missing'}")
@@ -1442,9 +1567,9 @@ Recovery data, user configuration and ownership records are kept by default.""")
         app_module = sys.modules[__name__]
         if settings.dry_run and action in ("install", "update"):
             if action == "update":
-                renorm_maintenance.update(app_module, settings, only=settings.only or None)
-            else:
-                renorm_maintenance.install(app_module, settings)
+                return renorm_maintenance.update(app_module, settings,
+                                                 only=settings.only or None)
+            renorm_maintenance.install(app_module, settings)
             return 0
         if settings.dry_run:
             if action == "clean":

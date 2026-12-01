@@ -588,10 +588,71 @@ Keep manually installed Mason packages: ruff
                 "brew": False, "apt": True, "mason": False,
                 "brew_available": False, "apt_available": True})
         ui.stage["dependencies"]["default"] = "private"
+        # A shared-only tool with no explicit override resolves to Auto instead
+        # of producing an impossible default. The global default is unchanged.
+        self.assertEqual(ui._effective_policy(ui.stage, "node"), "auto")
+        self.assertEqual(ui._policy_suggestions(ui.stage)["items"], [])
+        self.assertEqual(ui.stage["dependencies"]["default"], "private")
+        # An explicit incompatible override is preserved and repairable.
+        ui.stage["dependencies"]["overrides"]["node"] = "private"
+        self.assertEqual(ui._effective_policy(ui.stage, "node"), "private")
         suggestions = ui._policy_suggestions(ui.stage)
         self.assertEqual(suggestions["overrides"], {"node": "auto"})
         ui._fix_policies()
         self.assertEqual(ui.stage["dependencies"]["overrides"]["node"], "auto")
+        self.assertEqual(ui._effective_policy(ui.stage, "node"), "auto")
+
+    def test_fix_policies_preserves_other_staged_changes(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._required = lambda config: {"chktex", "texlab", "tex-fmt"}
+        ui._deps = lambda: SimpleNamespace(
+            names={"chktex"}, mason={},
+            policy_capabilities=lambda name: {
+                "auto": True, "shared": True, "private": False,
+                "shared_backend": True, "private_backend": False,
+                "shared_existing": True, "private_existing": False, "release": False,
+                "brew": False, "apt": False, "mason": False,
+                "brew_available": False, "apt_available": False})
+        ui.stage["languages"]["latex"] = {"lsp": True, "formatter": True, "linter": True}
+        ui.stage["features"]["git"] = not ui.base_config["features"]["git"]
+        ui.stage["dependencies"]["overrides"]["chktex"] = "private"
+        ui._fix_policies()
+        self.assertEqual(ui.stage["dependencies"]["overrides"]["chktex"], "auto")
+        self.assertEqual(ui.stage["languages"]["latex"],
+                         {"lsp": True, "formatter": True, "linter": True})
+        self.assertNotEqual(ui.stage["features"]["git"], ui.base_config["features"]["git"])
+
+    def test_dependencies_show_staged_latex_tools_before_apply(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.stage["languages"]["latex"] = {"lsp": True, "formatter": True, "linter": True}
+        ui.section = ("dependencies", "language-tools")
+        blocks = ui._dependency_blocks()
+        rows = {(row.get("payload") or {}).get("name"): row for row in blocks
+                if row.get("type") == "table_row"}
+        for name in ("texlab", "tex-fmt", "chktex"):
+            self.assertIn(name, rows)
+        for name in ("texlab", "tex-fmt"):
+            self.assertFalse(rows[name]["payload"]["entry"]["installed"])
+            self.assertEqual(rows[name]["cells"][2], "Missing")
+            self.assertEqual(rows[name]["cells"][3], "Missing")
+        # ChkTeX reflects the real shared MacTeX installation when present.
+        chktex = rows["chktex"]["payload"]["entry"]
+        self.assertEqual(chktex["used_by"], ["LaTeX LINTER"])
+        if chktex["installed"]:
+            self.assertEqual(chktex["source"], "shared")
+        else:
+            self.assertEqual(rows["chktex"]["cells"][2], "Missing")
+        self.assertEqual(ui._config_diff()["components"],
+                         [("LaTeX LSP", True), ("LaTeX FORMATTER", True),
+                          ("LaTeX LINTER", True)])
+        ui.section = ("dependencies", "optional")
+        optional = [row["cells"][0] for row in ui._dependency_blocks()
+                    if row.get("type") == "table_row"]
+        self.assertNotIn("chktex", optional)
 
     def test_dependencies_show_enabled_mason_and_disabled_private_tools(self):
         from renorm_manager_ui import ManagerUI
@@ -1012,6 +1073,37 @@ Keep manually installed Mason packages: ruff
                       and row["payload"]["kind"] == "language")
         self.assertEqual(python["state"], "mixed")
 
+    def test_lsp_formatter_backend_and_dependency_are_visible(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.section = ("features", "language")
+        ui.stage["languages"]["c"] = {"lsp": True, "formatter": True}
+        ui._toggle_expansion("c")
+        rows = ui._feature_blocks()
+
+        def component(language, role):
+            return next(row for row in rows
+                        if (row.get("payload") or {}).get("kind") == "component"
+                        and row["payload"].get("id") == language
+                        and row["payload"].get("role") == role)
+
+        formatter = component("c", "formatter")
+        self.assertIn("(LSP)", formatter["detail"])
+        self.assertNotIn("requires", formatter["detail"])
+        self.assertEqual(component("c", "lsp")["detail"], "clangd")
+
+        ui.stage["languages"]["c"]["lsp"] = False
+        rows = ui._feature_blocks()
+        formatter = component("c", "formatter")
+        self.assertIn("requires Language Server", formatter["detail"])
+        self.assertEqual(formatter["role"], "warning")
+
+        latex = next(row for row in rows
+                     if (row.get("payload") or {}).get("kind") == "language"
+                     and row["payload"].get("id") == "latex")
+        self.assertEqual(latex["right"], "0/3 enabled")
+
 
 class ManagerPTYTests(unittest.TestCase):
     @staticmethod
@@ -1021,7 +1113,8 @@ class ManagerPTYTests(unittest.TestCase):
                          ("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state"),
                          ("XDG_CACHE_HOME", "cache"), ("XDG_RUNTIME_DIR", "run")):
             path = base / sub
-            path.mkdir(parents=True, exist_ok=True)
+            path.mkdir(parents=True, mode=0o700, exist_ok=True)
+            path.chmod(0o700)
             env[key] = str(path)
         env["TERM"] = "xterm-256color"
         env["RENORM_PYTHON"] = sys.executable

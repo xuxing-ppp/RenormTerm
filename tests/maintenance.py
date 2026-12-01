@@ -538,6 +538,57 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(plan["mason_install"], [])
         self.assertTrue(plan["plugins_sync"])
 
+    def test_update_keeps_existing_mason_provider_when_shared_appears(self):
+        config = self.catalog.default_config()
+        config["languages"]["python"]["lsp"] = True
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        runtime = self.runtime()
+        self.receipt("pyright")
+        fake_tool(runtime / "mason/bin/pyright-langserver", name="pyright", version="pyright 1.1.414")
+        fake_tool(runtime / "mason/bin/pyright", name="pyright", version="pyright 1.1.414")
+        (runtime / "mason-selected.txt").write_text("pyright\n")
+        (runtime / ".locks").write_text(self.app.lock_hash(["pyright"]))
+
+        fake_tool(self.app.ENTRY.parent / "pyright-langserver",
+                  name="pyright", version="pyright 9.9.9")
+        fake_tool(self.app.ENTRY.parent / "pyright",
+                  name="pyright", version="pyright 9.9.9")
+        plan = maintenance.plan_update(self.app)
+        self.assertEqual(plan["mason_selection"], ["pyright"])
+        self.assertEqual(plan["mason_shared"], [])
+        self.assertEqual(plan["provider_issues"], [])
+        self.assertFalse(plan["plugins_sync"])
+
+        (runtime / "mason/bin/pyright-langserver").unlink()
+        plan = maintenance.plan_update(self.app)
+        self.assertEqual(plan["mason_selection"], ["pyright"])
+        self.assertEqual(plan["mason_shared"], [])
+        self.assertEqual([item["name"] for item in plan["provider_issues"]], ["pyright"])
+        self.assertIn("repair", plan["provider_issues"][0]["reason"])
+        self.assertFalse(plan["plugins_sync"])
+
+    def test_update_dry_run_prints_plan_and_blockers(self):
+        options = SimpleNamespace(dry_run=True, update=True, local=False, archives=None,
+                                  pilot=True)
+        plan = {
+            "refresh_private": ["typst"], "refresh_shared": [], "reasons": {},
+            "missing_core": [], "missing_optional": [], "mason_selection": [],
+            "mason_install": [], "mason_shared": [], "provider_issues": [],
+            "plugins_sync": False, "blocked": ["Commit local changes before applying a locked update."],
+        }
+        with patch.object(maintenance, "plan_update", return_value=plan):
+            code = maintenance.update(self.app, options)
+        self.assertEqual(code, 1)
+        output = sys.stdout.getvalue()
+        self.assertIn("Refresh typst:", output)
+        self.assertIn("Blocked: Commit local changes", output)
+
+    def test_long_lua_cache_path_is_reported_clearly(self):
+        self.app.CACHE = Path("/private/tmp") / ("cache-" + "x" * 300)
+        with self.assertRaisesRegex(RuntimeError, "cache path is too long"):
+            self.app.verify_lua_cache_path(self.app.RUNTIME_DATA)
+
     def test_runtime_transaction_drops_private_tools_and_managed_mason_in_one_swap(self):
         self.save_config()
         self.selection({})

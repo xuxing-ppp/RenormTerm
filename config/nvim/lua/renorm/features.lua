@@ -15,37 +15,61 @@ local names = {
   github = "GitHub Integration",
 }
 
+-- New components inherit an existing component when old configuration files
+-- predate them. Explicit false values remain false.
+local legacy_components = {
+  toml = { formatter = "lsp" },
+  c = { formatter = "lsp" },
+  json = { formatter = "lsp" },
+  typst = { formatter = "lsp" },
+}
+
+-- RenormTerm sets NVIM_APPNAME=renormterm/nvim, so stdpath("config") is the
+-- authoritative XDG configuration. RENORM_CONFIG remains the checkout config
+-- directory used for lazy-lock.json, shortcuts.json and plugin assets.
 local function config_path()
   if config_file then return config_file end
-  local directory = vim.fn.fnamemodify(vim.env.RENORM_CONFIG or vim.fn.stdpath("config"), ":h")
+  local directory = vim.fn.fnamemodify(vim.fn.stdpath("config"), ":h")
   config_file = directory .. "/config.json"
   return config_file
 end
 
+-- Return (value, state), where state is "ok", "missing" or "invalid".
+-- A missing file is a legacy installation and keeps the historical
+-- all-enabled behaviour. A damaged file must not silently enable everything.
+local function invalid(path)
+  if not warned then
+    warned = true
+    vim.notify("RenormTerm configuration is invalid: " .. path
+      .. "\nComponent features are disabled until it is repaired.", vim.log.levels.WARN)
+  end
+  return nil, "invalid"
+end
+
 local function read_json(path)
-  local stat = vim.uv.fs_stat(path)
-  if not stat then return nil end
+  local stat, stat_error = vim.uv.fs_stat(path)
+  if not stat then
+    if stat_error and not stat_error:match("ENOENT") and not stat_error:match("ENOTDIR") then
+      return invalid(path)
+    end
+    return nil, "missing"
+  end
   local stamp = tostring(stat.mtime.sec) .. ":" .. tostring(stat.mtime.nsec) .. ":" .. tostring(stat.size)
   if config_cache[path] and config_cache[path].stamp == stamp then
-    return config_cache[path].value
+    return config_cache[path].value, "ok"
   end
   local ok, value = pcall(function()
     return vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
   end)
   if not ok or type(value) ~= "table" then
-    if not warned then
-      warned = true
-      vim.notify("RenormTerm configuration could not be read: " .. path, vim.log.levels.WARN)
-    end
-    return nil
+    return invalid(path)
   end
   config_cache[path] = { stamp = stamp, value = value }
-  return value
+  return value, "ok"
 end
 
 local function config()
-  local value = read_json(config_path())
-  return type(value) == "table" and value or nil
+  return read_json(config_path())
 end
 
 local function catalog()
@@ -56,23 +80,113 @@ local function catalog()
   return catalog_cache or nil
 end
 
+function M.config_status()
+  local _, state = config()
+  return state
+end
+
+function M.config_path()
+  return config_path()
+end
+
 function M.enabled(identifier)
-  local value = config()
-  if not value then return true end
+  local value, state = config()
+  if state == "missing" then return true end
+  if state == "invalid" then return false end
   return type(value.features) == "table" and value.features[identifier] == true
 end
 
 function M.language(identifier, role)
-  local value = config()
-  if not value then return true end
+  local value, state = config()
+  if state == "missing" then return true end
+  if state == "invalid" then return false end
   local languages = type(value.languages) == "table" and value.languages or {}
   local language = type(languages[identifier]) == "table" and languages[identifier] or {}
-  return language[role] == true
+  local setting = language[role]
+  if setting == nil then
+    local inherited = type(legacy_components[identifier]) == "table"
+      and legacy_components[identifier][role]
+    if inherited then setting = language[inherited] end
+  end
+  return setting == true
+end
+
+function M.has_component(filetype, role)
+  local data = catalog()
+  if not data then return false end
+  for _, language in ipairs(data.languages or {}) do
+    for _, value in ipairs(language.filetypes or {}) do
+      if value == filetype then
+        return type(language.components) == "table"
+          and language.components[role] ~= nil
+      end
+    end
+  end
+  return false
+end
+
+local function language_for(filetype)
+  local data = catalog()
+  if not data then return nil end
+  for _, language in ipairs(data.languages or {}) do
+    for _, value in ipairs(language.filetypes or {}) do
+      if value == filetype then return language end
+    end
+  end
+  return nil
+end
+
+function M.component_meta(filetype, role)
+  local language = language_for(filetype)
+  if not language then return {} end
+  return ((language.component_meta or {})[role]) or {}
+end
+
+-- A language component may exist for only some of the language's filetypes.
+-- BibTeX, for example, reuses TexLab for language services but is not a
+-- tex-fmt/ChkTeX target.
+function M.supports_component(filetype, role)
+  local language = language_for(filetype)
+  if not language or not (language.components or {})[role] then return false end
+  local supported = M.component_meta(filetype, role).filetypes
+  if supported == nil then return true end
+  for _, value in ipairs(supported) do
+    if value == filetype then return true end
+  end
+  return false
+end
+
+function M.component_backend(filetype, role)
+  return M.component_meta(filetype, role).backend or "cli"
+end
+
+function M.component_requires(filetype, role)
+  return M.component_meta(filetype, role).requires or {}
+end
+
+function M.component_filetypes(role, backend)
+  local data = catalog()
+  local result = {}
+  if not data then return result end
+  for _, language in ipairs(data.languages or {}) do
+    if (language.components or {})[role] ~= nil then
+      local meta = ((language.component_meta or {})[role]) or {}
+      if backend == nil or (meta.backend or "cli") == backend then
+        for _, filetype in ipairs(language.filetypes or {}) do
+          result[#result + 1] = filetype
+        end
+      end
+    end
+  end
+  return result
 end
 
 function M.component(filetype, role)
   local data = catalog()
   if not data then return true end
+  local _, state = config()
+  if state == "missing" then return true end
+  if state == "invalid" then return false end
   for _, language in ipairs(data.languages or {}) do
     for _, value in ipairs(language.filetypes or {}) do
       if value == filetype then
@@ -84,9 +198,11 @@ function M.component(filetype, role)
 end
 
 function M.lsp_servers()
-  local value = config()
+  local value, state = config()
+  if state == "invalid" then return {} end
   local data = catalog()
-  if not value or not data then return nil end
+  if not data then return nil end
+  if state == "missing" then return nil end
   local servers = {}
   local mason = data.mason or {}
   for _, feature in ipairs(data.features or {}) do

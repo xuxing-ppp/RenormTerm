@@ -17,3 +17,4 @@ libglib2.0-bin gio
 libutf8proc3 soname=libutf8proc.so.3
 tmux tmux
 systemd systemctl systemd-run
+chktex chktex

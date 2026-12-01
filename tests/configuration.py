@@ -125,6 +125,13 @@ class CatalogTests(unittest.TestCase):
         config["languages"]["typst"]["lsp"] = True
         self.assertIn("tinymist", self.catalog.component_tools(config))
         self.assertIn("tinymist", self.catalog.required_tools(config, "linux"))
+        # The formatter shares Tinymist with the language server and never
+        # adds a second package.
+        config["languages"]["typst"]["lsp"] = False
+        config["languages"]["typst"]["formatter"] = True
+        self.assertEqual(self.catalog.component_tools(config), {"tinymist"})
+        self.assertEqual(self.catalog.language_runtime(config), set())
+        self.assertFalse(self.catalog.component_available(config, "typst", "formatter"))
 
     def test_github_is_not_required_or_enabled_by_git_integration(self):
         config = self.catalog.preset_config("minimal")
@@ -141,19 +148,141 @@ class CatalogTests(unittest.TestCase):
         apt = {name for line in (ROOT / "deps/apt.txt").read_text().splitlines()
                if line and not line.startswith("#") for name in line.split()[1:]}
         release_names = {item["name"] for items in releases.values() for item in items}
-        mason = {line.split("@", 1)[0] for line in (ROOT / "deps/mason.txt").read_text().splitlines()}
+        mason = {line.split("@", 1)[0]
+                 for name in ("mason.txt", "mason-optional.txt")
+                 for line in (ROOT / "deps" / name).read_text().splitlines() if line}
         for feature in self.catalog.features.values():
             for tool in feature.get("tools", []):
                 self.assertTrue(tool in compatibility or tool in apt or tool in release_names
                                 or tool in mason, f"{feature['id']}: {tool}")
 
-    def test_language_components_reference_pinned_mason_tools(self):
-        pinned = {line.split("@", 1)[0] for line in (ROOT / "deps/mason.txt").read_text().splitlines()}
+    def test_toml_formatter_and_legacy_inheritance(self):
+        self.assertEqual(self.catalog.languages["toml"]["components"]["formatter"], ["taplo"])
+        normalized = self.catalog.normalized({
+            "version": 1,
+            "languages": {"toml": {"lsp": True}},
+        })
+        self.assertTrue(normalized["languages"]["toml"]["lsp"])
+        self.assertTrue(normalized["languages"]["toml"]["formatter"])
+
+        explicit = self.catalog.normalized({
+            "version": 1,
+            "languages": {"toml": {"lsp": True, "formatter": False}},
+        })
+        self.assertTrue(explicit["languages"]["toml"]["lsp"])
+        self.assertFalse(explicit["languages"]["toml"]["formatter"])
+
+        disabled = self.catalog.normalized({
+            "version": 1,
+            "languages": {"toml": {"lsp": False}},
+        })
+        self.assertFalse(disabled["languages"]["toml"]["formatter"])
+
+        config = self.catalog.preset_config("minimal")
+        self.assertFalse(config["languages"]["toml"]["formatter"])
+        config["languages"]["toml"]["formatter"] = True
+        self.assertIn("taplo", self.catalog.required_tools(config, "linux"))
+        self.assertNotIn("tinymist", self.catalog.required_tools(config, "linux"))
+
+    def test_lsp_formatter_metadata_and_legacy_inheritance(self):
+        for identifier, tool in (("c", "clangd"), ("json", "json-lsp"), ("typst", "tinymist")):
+            normalized = self.catalog.normalized({
+                "version": 1,
+                "languages": {identifier: {"lsp": True}},
+            })
+            self.assertTrue(normalized["languages"][identifier]["formatter"])
+            explicit = self.catalog.normalized({
+                "version": 1,
+                "languages": {identifier: {"lsp": True, "formatter": False}},
+            })
+            self.assertFalse(explicit["languages"][identifier]["formatter"])
+            self.assertEqual(self.catalog.component_backend(identifier, "formatter"), "lsp")
+            self.assertEqual(self.catalog.component_requires(identifier, "formatter"), ["lsp"])
+            self.assertEqual(self.catalog.languages[identifier]["components"]["formatter"], [tool])
+            enabled = self.catalog.default_config()
+            enabled["languages"][identifier]["lsp"] = True
+            enabled["languages"][identifier]["formatter"] = True
+            self.assertTrue(self.catalog.component_available(enabled, identifier, "formatter"))
+            enabled["languages"][identifier]["lsp"] = False
+            self.assertFalse(self.catalog.component_available(enabled, identifier, "formatter"))
+
+        config = self.catalog.normalized({
+            "version": 1,
+            "languages": {"c": {"lsp": True, "formatter": True}},
+        })
+        self.assertIn("formatter", config["languages"]["c"])
+        self.assertIn("lsp", config["languages"]["c"])
+        self.assertIn("chktex", self.catalog.tool_names())
+        self.assertNotIn("chktex", self.catalog.mason)
+        self.assertIn("texlab", self.catalog.mason)
+        self.assertIn("tex-fmt", self.catalog.mason)
+
+    def test_shared_component_tools_remain_required_until_all_uses_are_off(self):
+        config = self.catalog.preset_config("minimal")
+        config["languages"]["c"]["lsp"] = True
+        self.assertIn("clangd", self.catalog.required_tools(config, "linux"))
+        config["languages"]["c"]["lsp"] = False
+        config["languages"]["c"]["formatter"] = True
+        self.assertIn("clangd", self.catalog.required_tools(config, "linux"))
+        config["languages"]["c"]["formatter"] = False
+        self.assertNotIn("clangd", self.catalog.required_tools(config, "linux"))
+
+        config["languages"]["json"]["lsp"] = True
+        config["languages"]["json"]["formatter"] = True
+        self.assertIn("json-lsp", self.catalog.required_tools(config, "linux"))
+        config["languages"]["json"].update(lsp=False, formatter=False)
+        self.assertNotIn("json-lsp", self.catalog.required_tools(config, "linux"))
+
+        config["languages"]["typst"].update(lsp=True, formatter=True)
+        self.assertIn("tinymist", self.catalog.required_tools(config, "linux"))
+        config["languages"]["typst"].update(lsp=False, formatter=False)
+        self.assertNotIn("tinymist", self.catalog.required_tools(config, "linux"))
+
+        config["languages"]["latex"].update(lsp=True, formatter=True, linter=True)
+        required = self.catalog.required_tools(config, "linux")
+        self.assertTrue({"texlab", "tex-fmt", "chktex"} <= required)
+        config["languages"]["latex"].update(lsp=False)
+        required = self.catalog.required_tools(config, "linux")
+        self.assertNotIn("texlab", required)
+        self.assertTrue({"tex-fmt", "chktex"} <= required)
+        config["languages"]["latex"].update(formatter=False, linter=False)
+        required = self.catalog.required_tools(config, "linux")
+        self.assertFalse({"texlab", "tex-fmt", "chktex"} & required)
+
+    def test_latex_defaults_and_presets(self):
+        minimal = self.catalog.preset_config("minimal")
+        recommended = self.catalog.preset_config("recommended")
+        full = self.catalog.preset_config("full")
+        for config in (minimal, recommended):
+            self.assertEqual(config["languages"]["latex"],
+                             {"lsp": False, "formatter": False, "linter": False})
+        self.assertEqual(full["languages"]["latex"],
+                         {"lsp": True, "formatter": True, "linter": True})
+        self.assertEqual(self.catalog.component_backend("latex", "formatter"), "cli")
+        self.assertEqual(self.catalog.component_requires("latex", "formatter"), [])
+        self.assertEqual(self.catalog.languages["latex"]["filetypes"],
+                         ["tex", "plaintex", "bib"])
+
+        old = self.catalog.normalized({"version": 1, "languages": {}})
+        self.assertFalse(old["languages"]["latex"]["lsp"])
+        self.assertFalse(old["languages"]["latex"]["formatter"])
+        self.assertFalse(old["languages"]["latex"]["linter"])
+
+    def test_language_components_reference_known_tools(self):
+        pinned = {line.split("@", 1)[0]
+                  for name in ("mason.txt", "mason-optional.txt")
+                  for line in (ROOT / "deps" / name).read_text().splitlines() if line}
+        system = {name for line in (ROOT / "deps/apt.txt").read_text().splitlines()
+                  if line and not line.startswith("#")
+                  for name in line.split()[1:]}
         for language in self.catalog.languages.values():
             for tools in language.get("components", {}).values():
                 for tool in tools:
-                    self.assertIn(tool, pinned)
-                    self.assertIn(tool, self.catalog.mason)
+                    if tool in self.catalog.mason:
+                        self.assertIn(tool, pinned)
+                    else:
+                        self.assertIn(tool, system)
+                        self.assertIn(tool, self.catalog.tool_names())
 
     def test_macos_typst_release_is_pinned_to_the_same_version(self):
         releases = json.loads((ROOT / "deps/tools.json").read_text())

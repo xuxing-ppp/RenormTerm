@@ -1,6 +1,50 @@
 local lock = vim.json.decode(table.concat(vim.fn.readfile(vim.env.RENORM_CONFIG .. "/lazy-lock.json"), "\n"))
+local features = require("renorm.features")
 local function search_confirm(...)
   return require("renorm.files").search_confirm(...)
+end
+
+-- A disabled formatter must not fall back to an LSP formatter. Per-filetype
+-- format options let us return no formatter while explicitly disabling that
+-- fallback, without changing unrelated languages.
+local function formatters_for(filetype, names)
+  return function()
+    local spec = { lsp_format = "never" }
+    if features.component(filetype, "formatter") then
+      for index, name in ipairs(names) do spec[index] = name end
+    end
+    return spec
+  end
+end
+
+local function lsp_formatters_for(filetype)
+  return function()
+    if not features.component(filetype, "formatter") then
+      return { lsp_format = "never" }
+    end
+    for _, required in ipairs(features.component_requires(filetype, "formatter")) do
+      if not features.component(filetype, required) then
+        return { lsp_format = "never" }
+      end
+    end
+    return { lsp_format = "fallback" }
+  end
+end
+
+local formatters_by_ft = {
+  python = formatters_for("python", { "ruff_format" }),
+  markdown = formatters_for("markdown", { "markdownlint-cli2" }),
+  sh = formatters_for("sh", { "shfmt" }),
+  lua = formatters_for("lua", { "stylua" }),
+  toml = formatters_for("toml", { "taplo" }),
+  tex = formatters_for("tex", { "tex-fmt" }),
+  plaintex = formatters_for("plaintex", { "tex-fmt" }),
+  -- BibTeX remains LSP-only; never let TexLab formatting bypass the
+  -- LaTeX Formatter component when it is disabled.
+  bib = formatters_for("bib", {}),
+}
+for _, filetype in ipairs(features.component_filetypes("formatter", "lsp")) do
+  formatters_by_ft[filetype] = lsp_formatters_for(filetype)
 end
 
 local plugins = {
@@ -36,19 +80,26 @@ local plugins = {
         tmpfile_format = vim.fs.dirname(vim.fn.tempname()) .. "/.conform.$RANDOM.$FILENAME",
       },
     },
-    formatters_by_ft = {
-      python = { "ruff_format" }, markdown = { "markdownlint-cli2" },
-      sh = { "shfmt" }, lua = { "stylua" },
-    },
+    formatters_by_ft = formatters_by_ft,
     default_format_opts = { lsp_format = "fallback" },
   } },
-  { "mfussenegger/nvim-lint", ft = "markdown", config = function()
+  { "mfussenegger/nvim-lint", ft = { "markdown", "tex", "plaintex" }, config = function()
     local lint = require("lint")
-    lint.linters_by_ft.markdown = { "markdownlint-cli2" }
-    vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost" }, {
-      pattern = "*.md",
-      callback = function() lint.try_lint() end,
-    })
+    if features.language("markdown", "linter") then
+      lint.linters_by_ft.markdown = { "markdownlint-cli2" }
+      vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost" }, {
+        pattern = "*.md",
+        callback = function() lint.try_lint() end,
+      })
+    end
+    if features.language("latex", "linter") then
+      lint.linters_by_ft.tex = { "chktex" }
+      lint.linters_by_ft.plaintex = { "chktex" }
+      vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost" }, {
+        pattern = "*.tex",
+        callback = function() lint.try_lint() end,
+      })
+    end
   end },
   { "linux-cultist/venv-selector.nvim", ft = "python", opts = function()
     local opts = {

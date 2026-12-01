@@ -333,6 +333,27 @@ class DependencyTests(unittest.TestCase):
         self.assertIsNone(state["shared"])
         self.assertEqual(self.deps.mason_provider("pyright", "auto")["provider"], "mason")
 
+    def test_stable_mason_provider_keeps_private_and_reports_damage(self):
+        package = self.runtime / "mason/packages/pyright"
+        package.mkdir(parents=True)
+        (package / "mason-receipt.json").write_text(json.dumps({
+            "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
+        private = self.tool(self.runtime / "mason/bin/pyright-langserver", "private")
+        self.tool(self.runtime / "mason/bin/pyright", "private")
+        self.tool(self.public / "pyright-langserver", "pyright 9.9.9")
+        self.tool(self.public / "pyright", "pyright 9.9.9")
+        self.deps.base_path = [self.public]
+
+        stable = self.deps.mason_provider("pyright", "auto", stable=True)
+        self.assertEqual(stable["provider"], "private")
+        self.assertEqual(self.deps.mason_provider("pyright", "auto")["provider"], "shared")
+
+        private.unlink()
+        damaged = self.deps.mason_provider("pyright", "auto", stable=True)
+        self.assertEqual(damaged["provider"], "unavailable")
+        self.assertIn("repair", damaged["reason"])
+        self.assertTrue(self.deps.mason_state("pyright")["package"])
+
     def test_shared_policy_never_falls_back_to_a_private_release(self):
         with patch.object(self.deps, "policy_capabilities", return_value={
                 "auto": True, "shared": False, "private": True,
@@ -343,6 +364,27 @@ class DependencyTests(unittest.TestCase):
             method = app.dependency_backend(self.deps, "fzf", "fzf",
                                             self.deps.releases["fzf"], "shared", set())
         self.assertEqual(method, "manual")
+
+    def test_implicit_global_policy_falls_back_only_when_backend_is_missing(self):
+        fallback = {"auto": True, "shared": True, "private": False,
+                    "shared_backend": True, "private_backend": False,
+                    "shared_existing": True, "private_existing": False,
+                    "release": False, "brew": False, "apt": True, "mason": False,
+                    "brew_available": False, "apt_available": True}
+        config = {"dependencies": {"default": "private", "overrides": {}}}
+        with patch.object(self.deps, "policy_capabilities", return_value=fallback):
+            self.assertEqual(self.deps.effective_policy(config, "chktex"), "auto")
+            self.assertIn("Default Private is not supported",
+                          self.deps.policy_exception(config, "chktex"))
+            config["dependencies"]["overrides"]["chktex"] = "private"
+            self.assertEqual(self.deps.effective_policy(config, "chktex"), "private")
+            self.assertIsNone(self.deps.policy_exception(config, "chktex"))
+
+        capable = dict(fallback, private=True, private_backend=True)
+        config = {"dependencies": {"default": "private", "overrides": {}}}
+        with patch.object(self.deps, "policy_capabilities", return_value=capable):
+            self.assertEqual(self.deps.effective_policy(config, "chktex"), "private")
+            self.assertIsNone(self.deps.policy_exception(config, "chktex"))
 
     def test_policy_capabilities_match_private_and_shared_backends(self):
         capabilities = self.deps.policy_capabilities("nvim")

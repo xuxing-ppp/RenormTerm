@@ -20,10 +20,34 @@ local actions = {
   toggle_editor = function() require("renorm.workspace").toggle_editor() end,
   git = function() require("renorm.git").open() end,
   format = function()
-    if not require("renorm.features").component(vim.bo.filetype, "formatter") then
+    local features = require("renorm.features")
+    local filetype = vim.bo.filetype
+    if features.config_status() == "invalid" then
+      vim.notify("Formatting is unavailable: RenormTerm configuration is invalid.",
+        vim.log.levels.WARN)
+      return
+    end
+    -- Languages without a Formatter component keep their previous LSP
+    -- formatting fallback. Only a declared component can be disabled.
+    if features.has_component(filetype, "formatter")
+        and not features.supports_component(filetype, "formatter") then
+      vim.notify("No formatter is available for this filetype.", vim.log.levels.INFO)
+      return
+    end
+    if features.has_component(filetype, "formatter")
+        and not features.component(filetype, "formatter") then
       vim.notify("Formatting is disabled for this language. Enable it in RenormTerm Manager.",
         vim.log.levels.INFO)
       return
+    end
+    for _, required in ipairs(features.component_requires(filetype, "formatter")) do
+      if not features.component(filetype, required) then
+        local label = required == "lsp" and "Language Server" or required
+        vim.notify("Formatting requires the " .. label
+          .. " component for this language. Enable it in RenormTerm Manager.",
+          vim.log.levels.INFO)
+        return
+      end
     end
     require("conform").format()
   end,

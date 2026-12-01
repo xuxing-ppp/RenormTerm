@@ -79,7 +79,11 @@
       "name": "C/C++",
       "filetypes": ["c", "cpp", "cuda", "objc", "objcpp"],
       "components": {
-        "lsp": ["clangd"]
+        "lsp": ["clangd"],
+        "formatter": ["clangd"]
+      },
+      "component_meta": {
+        "formatter": {"backend": "lsp", "requires": ["lsp"]}
       }
     },
     {
@@ -106,7 +110,14 @@
       "name": "Typst",
       "filetypes": ["typst"],
       "components": {
-        "lsp": ["tinymist"]
+        "lsp": ["tinymist"],
+        "formatter": ["tinymist"]
+      },
+      "component_meta": {
+        "formatter": {
+          "backend": "lsp",
+          "requires": ["lsp"]
+        }
       }
     },
     {
@@ -123,7 +134,11 @@
       "name": "JSON",
       "filetypes": ["json", "jsonc"],
       "components": {
-        "lsp": ["json-lsp"]
+        "lsp": ["json-lsp"],
+        "formatter": ["json-lsp"]
+      },
+      "component_meta": {
+        "formatter": {"backend": "lsp", "requires": ["lsp"]}
       }
     },
     {
@@ -131,7 +146,27 @@
       "name": "TOML",
       "filetypes": ["toml"],
       "components": {
-        "lsp": ["taplo"]
+        "lsp": ["taplo"],
+        "formatter": ["taplo"]
+      }
+    },
+    {
+      "id": "latex",
+      "name": "LaTeX",
+      "filetypes": ["tex", "plaintex", "bib"],
+      "components": {
+        "lsp": ["texlab"],
+        "formatter": ["tex-fmt"],
+        "linter": ["chktex"]
+      },
+      "component_meta": {
+        "formatter": {
+          "backend": "cli",
+          "filetypes": ["tex", "plaintex"]
+        },
+        "linter": {
+          "filetypes": ["tex", "plaintex"]
+        }
       }
     }
   ],
@@ -197,6 +232,15 @@
       "label": "Tinymist",
       "executable": "tinymist",
       "lsp": "tinymist"
+    },
+    "texlab": {
+      "label": "TexLab",
+      "executable": "texlab",
+      "lsp": "texlab"
+    },
+    "tex-fmt": {
+      "label": "tex-fmt",
+      "executable": "tex-fmt"
     }
   },
   "presets": {

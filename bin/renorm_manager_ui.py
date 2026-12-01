@@ -65,6 +65,7 @@ class ManagerUI:
         self.status = None
         self.status_error = None
         self.status_time = 0
+        self._staged_status = {}
         self.sizes = None
         self.plan_cache = {}
         self._capability_cache = {}
@@ -222,6 +223,7 @@ class ManagerUI:
         except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
             self.status = None
             self.status_error = str(error)
+        self._staged_status.clear()
         self.sizes = None
         self.plan_cache.clear()
         self._capability_cache.clear()
@@ -229,10 +231,28 @@ class ManagerUI:
         if not initial:
             self._set_notice("Reloaded configuration and dependency state")
 
-    def _status(self):
-        if self.status is None and self.status_error is None:
-            self._refresh(initial=True)
-        return self.status
+    def _status(self, config=None):
+        if config is None or config == self.base_config:
+            if self.status is None and self.status_error is None:
+                self._refresh(initial=True)
+            return self.status
+        key = renorm_manager.canonical(config)
+        if key not in self._staged_status:
+            try:
+                self._staged_status[key] = (renorm_maintenance.status(self.app, config), None)
+            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+                self._staged_status[key] = (None, str(error))
+        return self._staged_status[key][0]
+
+    def _target_status(self):
+        """Status for the staged target, or the cached applied status when unchanged."""
+        return self._status(self.stage) if self.stage != self.base_config else self._status()
+
+    def _status_error(self, config=None):
+        if config is None or config == self.base_config:
+            return self.status_error
+        self._status(config)
+        return self._staged_status.get(renorm_manager.canonical(config), (None, None))[1]
 
     def _deps(self):
         if not hasattr(self, "_dependencies"):
@@ -241,7 +261,25 @@ class ManagerUI:
 
     def _effective_policy(self, config, name):
         policy = config.get("dependencies", {})
-        return policy.get("overrides", {}).get(name, policy.get("default", "auto"))
+        overrides = policy.get("overrides", {})
+        if name in overrides:
+            return overrides[name]
+        default = policy.get("default", "auto")
+        if default in ("shared", "private") and not self._policy_capabilities(name).get(default):
+            return "auto"
+        return default
+
+    def _policy_exception(self, config, name):
+        policy = config.get("dependencies", {})
+        if name in policy.get("overrides", {}):
+            return None
+        default = policy.get("default", "auto")
+        if default not in ("shared", "private"):
+            return None
+        if self._policy_capabilities(name).get(default):
+            return None
+        return (f"Default {default.title()} is not supported by {name}; "
+                f"Auto is used for this tool.")
 
     def _policy_capabilities(self, name):
         if name not in self._capability_cache:
@@ -284,10 +322,17 @@ class ManagerUI:
             return result
         names = getattr(deps, "names", set())
         mason = getattr(deps, "mason", {})
+        overrides = (config.get("dependencies") or {}).get("overrides") or {}
         for name in sorted(self._required(config)):
             if name not in names and name not in mason:
                 continue
-            policy = self._effective_policy(config, name)
+            # Only explicit per-tool policies are preserved and repaired here.
+            # A global default without a backend for this tool resolves to Auto
+            # during provider selection, so it is an explained exception rather
+            # than a blocking incompatibility.
+            if name not in overrides:
+                continue
+            policy = overrides[name]
             if policy not in ("shared", "private"):
                 continue
             if self._policy_capabilities(name)[policy]:
@@ -297,7 +342,7 @@ class ManagerUI:
         return result
 
     def _tool_entries(self, config):
-        data = self._status()
+        data = self._status(config)
         if not data:
             return {}, []
         entries = {item["name"]: dict(item, _source="tool") for item in data.get("tools", [])}
@@ -387,6 +432,7 @@ class ManagerUI:
             self.stage["preset"] = "custom"
         self._rows_cache.clear()
         self.plan_cache.clear()
+        self._staged_status.clear()
 
     def _set_feature(self, identifier, enabled):
         self.stage["features"][identifier] = enabled
@@ -917,10 +963,20 @@ class ManagerUI:
                     for role in roles:
                         tools = language["components"][role]
                         value = bool(self.stage["languages"].get(identifier, {}).get(role))
+                        detail = ", ".join(tools)
+                        if role == "formatter":
+                            backend = self.catalog.component_backend(identifier, role)
+                            detail += " (LSP)" if backend == "lsp" else " (CLI)"
+                        unmet = [required for required in
+                                 self.catalog.component_requires(identifier, role)
+                                 if not self.stage["languages"].get(identifier, {}).get(required)]
+                        if value and unmet:
+                            detail += " — requires " + ", ".join(
+                                self._role_name(required) for required in unmet)
                         blocks.append(self._block(
                             "check", state="on" if value else "off",
-                            label=self._role_name(role), detail=", ".join(tools),
-                            indent=2,
+                            label=self._role_name(role), detail=detail,
+                            indent=2, role="warning" if value and unmet else "body",
                             payload={"kind": "component", "id": identifier, "role": role},
                             staged=f"{language['name']} {role.upper()}" in staged_components))
         else:
@@ -964,17 +1020,27 @@ class ManagerUI:
                 ("Source", 12, 5), ("Version", 18, 5)]
 
     def _dependency_blocks(self):
-        status = self._status()
+        status = self._target_status()
         blocks = []
         suggestions = self._policy_suggestions(self.stage)
         if suggestions["items"]:
             blocks.append(self._block(
                 "action", label="Fix incompatible policies",
-                detail="Stage Auto for policies whose configured backend is unavailable.",
+                detail="Stage Auto for explicit per-tool policies whose backend is unavailable.",
                 action="fix-policies", right=f"{len(suggestions['items'])} item(s)"))
+        deps = self._deps()
+        applicable = set(getattr(deps, "names", [])) | set(getattr(deps, "mason", {}))
+        exceptions = [(name, note) for name in sorted(self._required(self.stage))
+                      if name in applicable
+                      and (note := self._policy_exception(self.stage, name))]
+        if exceptions:
+            blocks.append(self._block(
+                "note", text="Global policy exceptions: " + " ".join(note for _name, note in exceptions)
+                + " Select a tool and press Space to set a per-tool policy."))
         if not status:
             return blocks + [self._status_block(
-                "Dependency status unavailable: " + (self.status_error or "unknown"), "error")]
+                "Dependency status unavailable: " + (self._status_error(self.stage) or "unknown"),
+                "error")]
         sub = self.section[1]
         if sub is None:
             if not self._narrow_layout():
@@ -988,10 +1054,11 @@ class ManagerUI:
                                   "Features and installed but disabled tools."),
                                  ("language-tools", "Language Tools",
                                   "Language servers, formatters and retained Mason packages.")])
-        entries, _ = self._tool_entries(self.base_config)
-        required = self._required(self.base_config)
+        entries, _ = self._tool_entries(self.stage)
+        required = self._required(self.stage)
         available = set(self._deps().names)
         core = set(self.catalog.core)
+        component_required = self.catalog.component_tools(self.stage) - core
         python = status.get("python", {})
         effective = python.get("effective") or {}
         python_staged = ((self.stage.get("python") or {"mode": "auto"}) !=
@@ -1015,7 +1082,7 @@ class ManagerUI:
                 if entry is None:
                     entry = {"name": name, "label": name, "source": None,
                              "version": "unavailable", "installed": False,
-                             "used_by": self._usage(self.base_config).get(name, [])}
+                             "used_by": self._usage(self.stage).get(name, [])}
                 blocks.append(self._tool_row(name, entry))
             unsupported = sorted(core - available)
             if unsupported:
@@ -1024,7 +1091,8 @@ class ManagerUI:
             return blocks
         if sub == "optional":
             optional_names = [name for name in sorted(required)
-                              if name not in core and name in available]
+                              if name not in core and name not in component_required
+                              and name in available]
             unused = {item["name"]: item for item in status.get("unused_private", [])}
             for name in sorted(unused):
                 if name not in optional_names:
@@ -1046,7 +1114,7 @@ class ManagerUI:
                 if entry is None:
                     entry = {"name": name, "label": name, "source": None,
                              "version": "unavailable", "installed": False,
-                             "used_by": self._usage(self.base_config).get(name, [])}
+                             "used_by": self._usage(self.stage).get(name, [])}
                 blocks.append(self._tool_row(name, entry))
             if not optional_names:
                 blocks.append(self._block("note", text="No optional dependencies are selected."))
@@ -1054,7 +1122,8 @@ class ManagerUI:
         packages = {item["name"]: item for item in
                     status.get("mason", {}).get("managed_unused", [])
                     + status.get("mason", {}).get("manual", [])}
-        language_names = sorted(status.get("mason", {}).get("required", []))
+        language_names = sorted(set(status.get("mason", {}).get("required", []))
+                                | {name for name in component_required if name in available})
         for name in sorted(packages):
             if name not in language_names:
                 language_names.append(name)
@@ -1064,7 +1133,7 @@ class ManagerUI:
             if entry is None:
                 entry = {"name": name, "label": name, "source": None,
                          "version": "unavailable", "installed": False,
-                         "used_by": self._usage(self.base_config).get(name, [])}
+                         "used_by": self._usage(self.stage).get(name, [])}
             row = self._tool_row(name, entry)
             package = packages.get(name)
             if package is not None:
@@ -1127,49 +1196,12 @@ class ManagerUI:
         return "Unknown"
 
     def _refresh_reason(self, name, shared=False):
-        deps = self._deps()
-        release = deps.releases.get(name) or {}
-        target_pin = release.get("sha256")
-        if shared:
-            bundle = (deps.records.get("files") or {}).get(name) or {}
-            old_pin = bundle.get("sha256")
-        else:
-            old_pin = (deps.saved().get("releases") or {}).get(name)
-        installed = self._installed_version(name, shared)
-        target = self._release_version(name)
-        if not shared:
-            saved = deps.saved()
-            selected = (saved.get("selected") or {}).get(name)
-            verified = (saved.get("verified") or {}).get(name)
-            if selected and verified:
-                path = Path(selected)
-                if not path.is_absolute():
-                    path = self.app.RUNTIME_DATA / path
-                try:
-                    if path.is_file() and not renorm_deps.signature_matches(path, verified):
-                        return "Content changed: redeploy"
-                except OSError:
-                    pass
-        if not old_pin:
-            return "Missing pin: redeploy"
-        if old_pin != target_pin:
-            return "Archive pin changed"
-        if installed != "Unknown" and target != "Unknown" and installed != target:
-            return "Version change"
-        if installed == "Unknown":
-            return "Version unknown: redeploy"
-        return "Redeploy (same pin)"
+        return renorm_maintenance.update_reason(
+            self.app, name, shared, deps=self._deps(),
+            installed=self._installed_version(name, shared))
 
     def _change_label(self, name, shared=False):
-        reason = self._refresh_reason(name, shared)
-        return {
-            "Version change": "Version update",
-            "Archive pin changed": "Archive refresh",
-            "Missing pin: redeploy": "Redeploy",
-            "Redeploy (same pin)": "Redeploy",
-            "Content changed: redeploy": "Modified content",
-            "Version unknown: redeploy": "Version unknown",
-        }.get(reason, "Review")
+        return renorm_maintenance.update_change_label(self._refresh_reason(name, shared))
 
     def _maintenance_update_blocks(self):
         plan, error = self._maintenance_plan("update", lambda: renorm_maintenance.plan_update(self.app))
@@ -1222,6 +1254,10 @@ class ManagerUI:
             blocks.append(self._status_block(
                 "Mason tools not installed (run install to add): "
                 + ", ".join(plan["mason_install"]), "warning"))
+        for issue in plan.get("provider_issues", []):
+            blocks.append(self._status_block(
+                issue["name"] + ": " + issue["reason"] + " (policy " + issue["policy"] + ")",
+                "warning"))
         return blocks
 
     def _maintenance_diagnostics_blocks(self):
@@ -2538,6 +2574,9 @@ class ManagerUI:
             ("Size", human_size(entry.get("size"))),
         ]}]
         blocks.append(self._block("kv_grid", groups=groups))
+        exception = self._policy_exception(self.stage, name)
+        if exception:
+            blocks.append(self._block("note", text=exception))
         blocks.append(self._block("section", text="Path"))
         blocks.append(self._block("text", text=str(entry.get("path") or "—")))
         blocks.append(self._block("section", text="Used By"))
@@ -2786,10 +2825,13 @@ class ManagerUI:
         for value in options:
             suffix = " (current)" if value == current else ""
             labels.append((value, value.title() + suffix))
+        messages = ["Choose how RenormTerm should install this dependency.",
+                    "Auto prefers a compatible shared copy and falls back to a private release."]
+        exception = self._policy_exception(self.stage, name)
+        if exception:
+            messages.append(exception)
         value = self._modal(
-            "Change Install Policy",
-            ["Choose how RenormTerm should install this dependency.",
-             "Auto prefers a compatible shared copy and falls back to a private release."],
+            "Change Install Policy", messages,
             labels, default=current if current in options else "cancel",
             dangerous=False)
         if value is None or value == current:
@@ -2989,6 +3031,8 @@ class ManagerUI:
             if error:
                 self._set_notice("Install plan unavailable: " + error, "warning")
                 return
+            component_change = (self.stage["features"] != self.base_config["features"]
+                                or self.stage["languages"] != self.base_config["languages"])
             value = {
                 "version": renorm_manager.PLAN_VERSION,
                 "kind": "config",
@@ -3011,7 +3055,9 @@ class ManagerUI:
             if code == 0:
                 self._reload_config()
                 self._refresh(initial=True)
-                self._set_notice("Configuration applied", "title")
+                self._set_notice("Configuration applied"
+                                 + (". Reopen open workspaces to reload language tooling."
+                                    if component_change else ""), "title")
                 return
             self._set_notice(f"Configuration apply failed (exit {code})", "warning")
             self._show_last_output()
@@ -3081,8 +3127,9 @@ class ManagerUI:
             lines.append(("warning", "Configured policies without a supported backend: "
                                      + ", ".join(f"{name}={policy}" for name, policy, _suggest
                                                  in suggestions["items"])))
-            lines.append(("body", "Use Fix incompatible policies on Dependencies to stage Auto "
-                                  "for these entries, then review again."))
+            lines.append(("body", "Open Dependencies, choose Fix incompatible policies at the "
+                                  "top (or select the tool and press Space), stage Auto for these "
+                                  "entries, then review again."))
         if diff["python"]:
             before, after = diff["python"]
             lines.append(("section", "Python Runtime"))
@@ -3198,6 +3245,9 @@ class ManagerUI:
                 lines.append(("error", "Core missing: " + name))
             for name in plan.get("missing_optional", []):
                 lines.append(("hint", "Optional missing (kept missing): " + name))
+            for issue in plan.get("provider_issues", []):
+                lines.append(("warning", f"{issue['name']}: {issue['reason']} "
+                                         f"(policy {issue['policy']})"))
             for message in plan.get("blocked", []):
                 lines.append(("warning", "Blocked: " + message))
         elif kind in ("migration", "relocation", "mason-removal"):

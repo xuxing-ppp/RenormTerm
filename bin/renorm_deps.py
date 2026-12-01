@@ -175,6 +175,14 @@ class Dependencies:
     def public_path(self):
         paths = dict.fromkeys([*map(Path, os.environ.get("PATH", "").split(os.pathsep)),
                                self.app.ENTRY.parent, Path("/usr/local/bin"), Path("/usr/bin")])
+        texbin = Path("/Library/TeX/texbin")
+        try:
+            tex_available = host.DARWIN and texbin.is_dir()
+        except OSError:
+            tex_available = False
+        if tex_available:
+            # MacTeX's shared tools are commonly outside the login PATH.
+            paths[texbin] = None
         inherited = os.environ.get("RENORM_DATA")
         private = [self.app.RUNTIME_DATA.resolve()]
         if inherited:
@@ -195,6 +203,16 @@ class Dependencies:
         self.records = json.loads(json.dumps(records))
         self.owned_packages = None
         self.store()
+
+    def mason_selection(self):
+        """Return the active private Mason selection, or None for legacy runtimes."""
+        selected = self.app.RUNTIME_DATA / "mason-selected.txt"
+        try:
+            if selected.is_symlink() or not selected.is_file():
+                return None
+            return [line for line in selected.read_text().splitlines() if line]
+        except OSError:
+            return None
 
     def mason_receipts(self, with_size=False):
         """Return installed Mason packages with receipt content and ownership evidence."""
@@ -399,17 +417,71 @@ class Dependencies:
             "apt_available": apt_available,
         }
 
-    def mason_provider(self, name, policy):
-        """Resolve the actual provider for one Mason language tool."""
+    def effective_policy(self, config, name):
+        """Resolve the policy for one tool without executing unsupported defaults.
+
+        An explicit per-tool override is always preserved. A global default that
+        has no backend for this tool resolves to Auto so a newly added tool does
+        not start with an impossible installation plan. Auto still selects only
+        providers that are available for the tool.
+        """
+        policy = config.get("dependencies", {})
+        overrides = policy.get("overrides", {})
+        if name in overrides:
+            return overrides[name]
+        default = policy.get("default", "auto")
+        if default in ("shared", "private"):
+            capabilities = self.policy_capabilities(name)
+            if not capabilities.get(default):
+                return "auto"
+        return default
+
+    def policy_exception(self, config, name):
+        """Describe a global default that was not usable for this specific tool."""
+        policy = config.get("dependencies", {})
+        if name in policy.get("overrides", {}):
+            return None
+        default = policy.get("default", "auto")
+        if default not in ("shared", "private"):
+            return None
+        capabilities = self.policy_capabilities(name)
+        if capabilities.get(default):
+            return None
+        return (f"Default {default.title()} is not supported by {name}; "
+                f"Auto is used for this tool.")
+
+    def mason_provider(self, name, policy, stable=False):
+        """Resolve the provider for one Mason language tool.
+
+        ``stable`` keeps an already installed provider across ordinary updates:
+        Auto does not switch a working private package to a newly appeared
+        shared candidate. A missing or damaged provider is reported instead of
+        being silently replaced.
+        """
         state = self.mason_state(name)
         private = state["private"]
         shared = state["shared"]
-        if policy == "private":
+        installed = bool(state.get("package"))
+        reason = ""
+        if stable and installed and not private and policy != "shared":
+            provider = "unavailable"
+            reason = "private Mason executable is missing or not executable; run renorm install to repair"
+        elif stable and private and policy != "shared":
+            provider = "private"
+        elif policy == "private":
             provider = "private" if private else "mason"
         elif policy == "shared":
             provider = "shared" if shared else "unavailable"
+            if not shared:
+                reason = "configured shared Mason provider is missing or incompatible"
         elif policy == "manual":
             provider = "shared" if shared else "private" if private else "unavailable"
+            if provider == "unavailable":
+                reason = "no compatible shared or private Mason provider is installed"
+        elif stable and installed:
+            provider = "private" if private else "unavailable"
+            if not private:
+                reason = "private Mason executable is missing or not executable; run renorm install to repair"
         else:
             provider = "shared" if shared else "private" if private else "mason"
         return {
@@ -421,6 +493,7 @@ class Dependencies:
             "install": provider == "mason",
             "version": state.get("version"),
             "label": state.get("label", name),
+            "reason": reason,
         }
 
     def private_tools(self, with_size=False):
@@ -725,12 +798,14 @@ class Dependencies:
             version = self.mason_version(name, shared, private=False)
         else:
             version = "unavailable"
+        package_dir = self.app.RUNTIME_DATA / "mason/packages" / name
         return {
             "name": name,
             "label": info.get("label", name),
             "executable": executable,
             "private": private,
             "shared": shared,
+            "package": package_dir.is_dir() and not package_dir.is_symlink(),
             "version": version,
             "runtime": list(info.get("runtime", [])),
         }

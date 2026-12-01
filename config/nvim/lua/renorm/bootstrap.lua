@@ -20,6 +20,20 @@ local function check_plugins()
   end
 end
 
+local function pinned_tools()
+  local pinned = {}
+  for _, file in ipairs({ "deps/mason.txt", "deps/mason-optional.txt" }) do
+    local path = vim.env.RENORM_ROOT .. "/" .. file
+    if vim.fn.filereadable(path) == 1 then
+      for _, item in ipairs(vim.fn.readfile(path)) do
+        local name, version = item:match("^(.+)@([^@]+)$")
+        if name then pinned[name] = version end
+      end
+    end
+  end
+  return pinned
+end
+
 local function wanted_tools()
   local selected = vim.env.RENORM_DATA .. "/mason-selected.txt"
   if vim.fn.filereadable(selected) == 1 then
@@ -50,11 +64,7 @@ function M.sync()
       max_concurrent_installers = darwin and 8 or 4 })
     local registry = require("mason-registry")
     local wanted, pending, errors = {}, 0, {}
-    local pinned = {}
-    for _, item in ipairs(vim.fn.readfile(vim.env.RENORM_ROOT .. "/deps/mason.txt")) do
-      local name, version = item:match("^(.+)@([^@]+)$")
-      pinned[name] = version
-    end
+    local pinned = pinned_tools()
     for name in pairs(selected) do
       local version = pinned[name]
       if version then
