@@ -543,8 +543,17 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
     catalog = deps.catalog
     platform = "darwin" if host.DARWIN else "linux"
     required = catalog.required_tools(config, platform)
-    required_names = {name for name in required if name in deps.names}
-    mason_names = sorted(name for name in required if name in deps.mason)
+    repair_names = set(getattr(options, "repair", None) or ())
+    known_tools = set(catalog.tool_names()) | set(deps.libraries)
+    unknown_repairs = repair_names - known_tools
+    if unknown_repairs:
+        raise RuntimeError("Unknown repair targets: " + ", ".join(sorted(unknown_repairs)))
+    # Explicit repair is scoped to the reviewed package. It must not enable a
+    # component, create retention, or expand into a language toolset.
+    required_names = ({name for name in required if name in deps.names}
+                      | {name for name in repair_names if name in deps.names})
+    mason_names = sorted({name for name in required if name in deps.mason}
+                         | {name for name in repair_names if name in deps.mason})
 
     saved = deps.saved()
     policy = config.get("dependencies", {})

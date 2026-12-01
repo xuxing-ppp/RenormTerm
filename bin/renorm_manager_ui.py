@@ -3537,7 +3537,19 @@ class ManagerUI:
                 "request": dict(request, expect=renorm_manager.plan_digest(plan)),
                 "expect": renorm_manager.plan_digest(plan),
             }
-            code, _output = self._run_plan(value, title)
+            before = renorm_config.snapshot(self.app)
+            try:
+                code, _output = self._run_plan(value, title)
+            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+                code, _output = 1, str(error)
+            # Configuration-changing operations may have committed even when the
+            # wrapper exits non-zero. Reload the actual disk state instead of
+            # reusing a now-stale base/stage snapshot.
+            try:
+                if renorm_config.snapshot(self.app) != before:
+                    self._reload_config()
+            except (OSError, RuntimeError, ValueError) as error:
+                self._set_notice("Configuration reload failed: " + str(error), "warning")
             if code == renorm_manager.PLAN_CHANGED:
                 self._set_notice("The operation plan changed; review it again", "warning")
                 continue
@@ -3545,6 +3557,7 @@ class ManagerUI:
                 self._refresh(initial=True)
                 self._set_notice("Completed: " + title, "title")
                 return
+            self._refresh(initial=True)
             self._set_notice(f"{title} failed (exit {code})", "warning")
             self._show_last_output()
             return
@@ -3687,6 +3700,16 @@ class ManagerUI:
                      for item in removals],
                     table_width)
                 lines.extend(("pre", line) for line in table)
+            if plan.get("plan_providers"):
+                lines.append(("section", "Target Providers"))
+                table = self._plain_table(
+                    [("Package", 24, 5), ("Provider", 16, 3)],
+                    [[name, provider] for name, provider in
+                     sorted(plan["plan_providers"].items())], table_width)
+                lines.extend(("pre", line) for line in table)
+            if plan.get("plan_output"):
+                lines.append(("section", "Target Dependency Plan"))
+                lines.extend(("pre", line) for line in plan["plan_output"].splitlines())
             if plan.get("retained"):
                 lines.append(("section", "Retention"))
                 lines.append(("body", "Released: " + ", ".join(plan["retained"])))

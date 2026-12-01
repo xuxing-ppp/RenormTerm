@@ -687,6 +687,24 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(link.resolve().is_file())
         self.assertIn("typst", subprocess.check_output([str(link)], text=True))
 
+    def test_shared_bundle_cleanup_is_retryable_after_partial_deletion(self):
+        self.save_config()
+        self.selection({})
+        deps = self.deps()
+
+        def unpack(instance, name, target, archive=None):
+            target.mkdir()
+            return fake_tool(target / name)
+
+        with patch.object(renorm_deps.Dependencies, "unpack", unpack):
+            link = deps.publish("typst")
+        directory = deps.shared_destination("typst")
+        (directory / "typst").unlink()
+        deps.remove_shared_bundle("typst")
+        self.assertFalse(directory.exists())
+        self.assertFalse(link.is_symlink())
+        self.assertNotIn("typst", deps.records.get("files", {}))
+
     def test_uninstall_requires_explicit_manual_mason_confirmation(self):
         self.save_config()
         self.selection({})
@@ -1749,6 +1767,14 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(plan["affected"]["components"][0]["label"], "Markdown LSP")
 
     def test_taplo_uninstall_can_switch_to_existing_shared_provider(self):
+        original_init = renorm_config.Catalog.__init__
+
+        def core_fzf(instance, root):
+            original_init(instance, root)
+            instance.core = [name for name in instance.core if name == "fzf"]
+
+        self.fake_fzf()
+        self.selection({"fzf": "tools/fzf/fzf"}, releases={})
         config = self.save_config()
         config["languages"]["toml"] = {"lsp": True, "formatter": True}
         config["preset"] = "custom"
@@ -1759,8 +1785,9 @@ class MaintenanceTests(unittest.TestCase):
         shared.write_text("#!/bin/sh\nprintf 'taplo 0.10.0\\n'\n")
         shared.chmod(0o755)
 
-        plan = maintenance.plan_package_uninstall(
-            self.app, "taplo", config=config, switch="shared")
+        with patch.object(renorm_config.Catalog, "__init__", core_fzf):
+            plan = maintenance.plan_package_uninstall(
+                self.app, "taplo", config=config, switch="shared")
         self.assertFalse(plan["errors"])
         self.assertEqual(plan["action"], "switch")
         self.assertEqual(plan["config"]["dependencies"]["overrides"]["taplo"], "shared")
@@ -1773,12 +1800,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(providers.get("taplo"), "shared")
         self.assertTrue(shared.is_file())
 
-        def fake_plan(options, refresh=(), refresh_shared=()):
-            options.mason_selection = []
-            return self.deps(), {}, {}, {"default": "private",
-                                         "overrides": {"taplo": "shared"}}
-
-        with patch.object(self.app, "dependency_plan", fake_plan), \
+        with patch.object(renorm_config.Catalog, "__init__", core_fzf), \
                 patch.object(self.app, "install_lazy", lambda runtime: None), \
                 patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
             maintenance.apply_package_uninstall(self.app, plan)
@@ -1788,6 +1810,80 @@ class MaintenanceTests(unittest.TestCase):
                          {"lsp": True, "formatter": True})
         self.assertFalse(package.exists())
         self.assertTrue(shared.is_file())
+        saved = self.deps().saved()
+        self.assertEqual(saved["selected"]["taplo"], str(shared))
+        self.assertIn("taplo 0.10.0", subprocess.check_output(
+            [saved["selected"]["taplo"]], text=True,
+            env={**os.environ, "PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}))
+        self.assertNotIn("taplo", self.deps().mason_selection() or [])
+        self.assertNotIn("taplo", self.deps().records.get("mason") or {})
+
+    def test_private_release_switch_to_shared_keeps_new_provider_records(self):
+        original_init = renorm_config.Catalog.__init__
+
+        def core_fzf(instance, root):
+            original_init(instance, root)
+            instance.core = [name for name in instance.core if name == "fzf"]
+
+        self.fake_fzf()
+        self.selection({"fzf": "tools/fzf/fzf"}, releases={})
+        config = self.catalog.default_config()
+        config["retain"] = ["typst"]
+        config["dependencies"]["overrides"]["typst"] = "private"
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        archives, _deps = self.release_archive("typst")
+        options = maintenance._install_options(
+            config, archives=archives, pilot=True)
+        options.full_scan = False
+        with patch.object(renorm_config.Catalog, "__init__", core_fzf), \
+                patch.object(self.app, "install_lazy", lambda runtime: None), \
+                patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
+            self.app.install(options)
+        private = self.app.RUNTIME_DATA / "tools/typst/typst"
+        self.assertTrue(private.is_file())
+        shared = self.app.ENTRY.parent / "typst"
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        shared.write_text("#!/bin/sh\n"
+                          "case \"$1\" in\n"
+                          "  compile)\n"
+                          "    if [ \"$2\" = \"--help\" ]; then printf '%s\\n' '--root'; else\n"
+                          "      out=\"$5\"; [ -n \"$out\" ] && printf '%%PDF-1.4\\n' > \"$out\"\n"
+                          "    fi ;;\n"
+                          "  --version) printf '%s\\n' 'typst 0.15.1' ;;\n"
+                          "  *) printf '%s\\n' 'typst 0.15.1' ;;\n"
+                          "esac\n")
+        shared.chmod(0o755)
+
+        path = f"{self.app.ENTRY.parent}:/usr/bin:/bin"
+        with patch.dict(os.environ, {"PATH": path}), \
+                patch.object(renorm_config.Catalog, "__init__", core_fzf):
+            plan = maintenance.plan_package_uninstall(
+                self.app, "typst", config=renorm_config.load(self.app, self.catalog),
+                switch="shared")
+        self.assertFalse(plan["errors"], plan["errors"])
+        self.assertFalse(plan["blockers"], plan["blockers"] + [plan.get("plan_output", "")])
+        self.assertEqual(plan["action"], "switch")
+        self.assertEqual([(item["kind"], item["name"]) for item in plan["remove"]],
+                         [("private", "typst")])
+        with patch.dict(os.environ, {"PATH": path}), \
+                patch.object(renorm_config.Catalog, "__init__", core_fzf), \
+                patch.object(self.app, "install_lazy", lambda runtime: None), \
+                patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
+            maintenance.apply_package_uninstall(self.app, plan)
+        saved = self.deps().saved()
+        self.assertEqual(saved["selected"]["typst"], str(shared))
+        self.assertIn("typst 0.15.1", subprocess.check_output(
+            [saved["selected"]["typst"], "--version"], text=True,
+            env={**os.environ, "PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}))
+        self.assertNotIn("typst", saved["releases"])
+        self.assertFalse(private.exists())
+        self.assertTrue(shared.is_file())
+        loaded = renorm_config.load(self.app, self.catalog)
+        self.assertEqual(loaded["dependencies"]["overrides"]["typst"], "shared")
+        self.assertEqual(loaded["retain"], ["typst"])
+        self.assertFalse(loaded["features"]["typst_preview"])
+        self.assertTrue(maintenance.inventory(self.app)["by_name"]["typst"]["policy_satisfied"])
 
     def test_optional_runtime_uninstall_cascades_to_real_dependents(self):
         config = self.save_config()
@@ -1845,6 +1941,221 @@ class MaintenanceTests(unittest.TestCase):
                 maintenance.apply_package_uninstall(self.app, plan)
         self.assertFalse(node.exists())
         self.assertFalse(package.exists())
+
+    def package_uninstall_fixture(self):
+        config = self.save_config()
+        config["languages"]["toml"] = {"lsp": True, "formatter": True}
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        package = self.owned_mason("taplo")
+        plan = maintenance.plan_package_uninstall(self.app, "taplo", config=config)
+        self.assertFalse(plan["errors"])
+        base = maintenance._config_digest_value(renorm_config.snapshot(self.app))
+        target_config = renorm_config.Catalog(self.app.ROOT).normalized(plan["config"])
+        target = hashlib.sha256(
+            (json.dumps(target_config, indent=2) + "\n").encode()).hexdigest()
+        return config, package, plan, base, target
+
+    def stage_taplo_removal(self, plan, base, target):
+        removals = plan["remove"]
+        return maintenance._stage_package_removals(
+            self.app, removals, base=base, target=target,
+            shared=[], private=[], mason=["taplo"])
+
+    def test_partial_stage_failure_restores_what_was_moved(self):
+        _config, package, plan, base, target = self.package_uninstall_fixture()
+        real_rename = Path.rename
+        moved = {"count": 0}
+
+        def flaky(self, destination):
+            destination = Path(destination)
+            if destination.parent.name.startswith(maintenance.PACKAGE_TRANSACTION_PREFIX):
+                moved["count"] += 1
+                if moved["count"] == 2:
+                    raise OSError("injected staging failure")
+            return real_rename(self, destination)
+
+        with patch.object(Path, "rename", flaky):
+            with self.assertRaisesRegex(OSError, "injected staging failure"):
+                self.stage_taplo_removal(plan, base, target)
+        self.assertTrue(package.is_dir())
+        self.assertTrue((self.app.RUNTIME_DATA / "mason/bin/taplo").is_symlink())
+        self.assertFalse(maintenance._package_journal(self.app).exists())
+        self.assertEqual(list(self.app.DATA.glob(maintenance.PACKAGE_TRANSACTION_PREFIX + "*")), [])
+
+    def test_restore_rename_failure_keeps_backup_and_journal(self):
+        _config, package, plan, base, target = self.package_uninstall_fixture()
+        data = self.stage_taplo_removal(plan, base, target)
+        journal = maintenance._package_journal(self.app)
+        root = Path(data["root"])
+        backup = Path(data["entries"][-1]["backup"])
+        self.assertTrue(backup.exists() or backup.is_symlink())
+
+        real_rename = Path.rename
+        calls = {"count": 0}
+
+        def flaky(self, destination):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise OSError("injected restore failure")
+            return real_rename(self, destination)
+
+        with patch.object(Path, "rename", flaky):
+            with self.assertRaisesRegex(RuntimeError, "backups and the journal were preserved"):
+                maintenance._restore_package_entries(self.app, data)
+        self.assertTrue(journal.is_file())
+        self.assertTrue(root.is_dir())
+        self.assertTrue(backup.exists() or backup.is_symlink())
+        self.assertFalse(package.exists())
+
+        maintenance._recover_package_transaction(self.app)
+        self.assertTrue(package.is_dir())
+        self.assertFalse(journal.exists())
+
+    def test_interrupted_before_and_after_install_commit(self):
+        _config, package, plan, base, target = self.package_uninstall_fixture()
+        self.stage_taplo_removal(plan, base, target)
+        maintenance._recover_package_transaction(self.app)
+        self.assertTrue(package.is_dir())
+        self.assertFalse(maintenance._package_journal(self.app).exists())
+
+        data = self.stage_taplo_removal(plan, base, target)
+        renorm_config.save(self.app, plan["config"])
+        data["state"] = "installing"
+        maintenance._write_package_journal(self.app, data)
+        maintenance._recover_package_transaction(self.app)
+        self.assertFalse(package.exists())
+        self.assertFalse(maintenance._package_journal(self.app).exists())
+
+    def test_corrupt_or_unfinished_journal_blocks_other_maintenance(self):
+        journal = maintenance._package_journal(self.app)
+        journal.write_text("{not valid json")
+        with self.assertRaisesRegex(RuntimeError, "unreadable"):
+            with maintenance.locked(self.app):
+                pass
+        self.assertTrue(journal.is_file())
+        self.assertEqual(journal.read_text(), "{not valid json")
+
+    def test_shared_cleanup_failure_is_retryable_and_not_rolled_back(self):
+        config = self.save_config()
+        base = maintenance._config_digest_value(renorm_config.snapshot(self.app))
+        root = self.app.DATA / f"{maintenance.PACKAGE_TRANSACTION_PREFIX}shared-test"
+        root.mkdir(parents=True)
+        data = {
+            "version": maintenance.PACKAGE_JOURNAL_VERSION,
+            "state": "installed",
+            "root": str(root), "base": base, "target": base,
+            "entries": [], "shared": ["typst"], "private": [], "mason": [],
+        }
+        maintenance._write_package_journal(self.app, data)
+        with patch.object(renorm_deps.Dependencies, "remove_shared_bundle",
+                          side_effect=RuntimeError("injected shared cleanup failure")):
+            with self.assertRaisesRegex(RuntimeError, "partially completed"):
+                maintenance._recover_package_transaction(self.app)
+        saved = json.loads(maintenance._package_journal(self.app).read_text())
+        self.assertEqual(saved["state"], "cleanup")
+        self.assertTrue(root.is_dir())
+        self.assertIn("injected shared cleanup failure", saved["errors"][0])
+
+        with patch.object(renorm_deps.Dependencies, "remove_shared_bundle",
+                          return_value=None):
+            maintenance._recover_package_transaction(self.app)
+        self.assertFalse(maintenance._package_journal(self.app).exists())
+        self.assertFalse(root.exists())
+        self.assertTrue(renorm_config.load(self.app, self.catalog)["features"]["typst_preview"]
+                        is False)
+
+    def test_package_uninstall_rejects_config_changed_after_review(self):
+        config, package, plan, _base, _target = self.package_uninstall_fixture()
+        changed = renorm_config.load(self.app, self.catalog)
+        changed["retain"] = ["typst"]
+        renorm_config.save(self.app, changed)
+        with self.assertRaisesRegex(RuntimeError, "Configuration changed"):
+            maintenance.apply_package_uninstall(self.app, plan)
+        self.assertTrue(package.is_dir())
+        self.assertFalse(maintenance._package_journal(self.app).exists())
+
+    def test_package_removal_rejects_symlinked_parents_and_outside_journal_paths(self):
+        runtime = self.runtime()
+        (runtime / "tools/typst").mkdir(parents=True)
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "typst").write_text("#!/bin/sh\n")
+        (runtime / "commands").symlink_to(outside)
+        with self.assertRaisesRegex(RuntimeError, "symlink|escapes the runtime"):
+            maintenance._validate_package_removals(
+                self.app, [{"name": "typst", "kind": "private"}])
+
+        root = self.app.DATA / f"{maintenance.PACKAGE_TRANSACTION_PREFIX}outside-test"
+        root.mkdir()
+        backup = root / "0-typst"
+        backup.write_text("#!/bin/sh\n")
+        data = {
+            "version": maintenance.PACKAGE_JOURNAL_VERSION,
+            "state": "staged", "root": str(root),
+            "base": None, "target": None,
+            "entries": [{"path": str(outside / "typst"), "backup": str(backup),
+                         "name": "typst", "kind": "private"}],
+            "shared": [], "private": ["typst"], "mason": [],
+        }
+        maintenance._write_package_journal(self.app, data)
+        with self.assertRaisesRegex(RuntimeError, "escapes the runtime|Unsafe package path"):
+            maintenance._recover_package_transaction(self.app)
+        self.assertTrue(maintenance._package_journal(self.app).is_file())
+        self.assertTrue(root.is_dir())
+
+    def test_unused_installed_release_can_be_repaired_without_enabling_it(self):
+        original_init = renorm_config.Catalog.__init__
+
+        def core_fzf(instance, root):
+            original_init(instance, root)
+            instance.core = [name for name in instance.core if name == "fzf"]
+
+        self.fake_fzf()
+        self.selection({"fzf": "tools/fzf/fzf"}, releases={})
+        config = self.catalog.default_config()
+        config["retain"] = ["typst"]
+        config["dependencies"]["overrides"]["typst"] = "private"
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        archives, _deps = self.release_archive("typst")
+        options = maintenance._install_options(
+            config, archives=archives, pilot=True)
+        options.full_scan = False
+        with patch.object(renorm_config.Catalog, "__init__", core_fzf), \
+                patch.object(self.app, "install_lazy", lambda runtime: None), \
+                patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
+            self.app.install(options)
+
+        released = renorm_config.load(self.app, self.catalog)
+        released["retain"] = []
+        renorm_config.save(self.app, released)
+        saved = self.deps().saved()
+        saved["releases"].pop("typst")
+        (self.app.RUNTIME_DATA / "dependencies.json").write_text(
+            json.dumps(saved, indent=2) + "\n")
+        private = self.app.RUNTIME_DATA / "tools/typst/typst"
+        private.write_text("#!/bin/sh\nexit 1\n")
+        record = maintenance.inventory(self.app)["by_name"]["typst"]
+        self.assertTrue(record["damaged"], record)
+
+        with patch.object(renorm_config.Catalog, "__init__", core_fzf):
+            plan = maintenance.plan_package_repair(
+                self.app, ["typst"], config=released)
+        self.assertFalse(plan["errors"], plan["errors"])
+        self.assertFalse(plan["blockers"], plan["blockers"])
+        self.assertEqual(plan["items"][0]["action"], "private-redeploy")
+        with patch.object(renorm_config.Catalog, "__init__", core_fzf), \
+                patch.object(self.app, "install_lazy", lambda runtime: None), \
+                patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
+            maintenance.apply_package_repair(self.app, plan)
+        loaded = renorm_config.load(self.app, self.catalog)
+        self.assertEqual(loaded["retain"], [])
+        self.assertFalse(loaded["features"]["typst_preview"])
+        saved = self.deps().saved()
+        self.assertEqual(saved["selected"]["typst"], "tools/typst/typst")
+        self.assertIn("typst", saved["releases"])
+        self.assertNotIn("typst", self.deps().release_refresh_names(saved["selected"]))
 
     def test_package_repair_plan_distinguishes_redeploy_and_mason_repair(self):
         self.save_config()

@@ -29,6 +29,11 @@ import renorm_python
 DEFAULT_REMOVE = {"links", "runtime", "cache", "state"}
 CATEGORIES = {"links", "runtime", "cache", "state", "recovery", "config", "ownership",
               "manual-mason"}
+PACKAGE_JOURNAL = "package-transaction.json"
+PACKAGE_JOURNAL_VERSION = 1
+PACKAGE_TRANSACTION_PREFIX = ".package-txn-"
+PACKAGE_STATES = {"staging", "staged", "installing", "installed", "cleanup", "committed"}
+PACKAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._+-]*$")
 
 
 @contextmanager
@@ -40,6 +45,10 @@ def locked(app):
     fd = os.open(app.STATE, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        # A killed package removal must be resolved before any other writer
+        # continues.  Recovery is deliberately conservative: if it cannot
+        # prove that a path was restored, it keeps the backups and journal.
+        _recover_package_transaction(app)
         yield
     finally:
         os.close(fd)
@@ -1472,14 +1481,15 @@ def _config_digest_value(snapshot):
 
 
 def _install_options(config, *, update=False, local=False, dry_run=False,
-                     expected_config=None, prune=False, archives=None, pilot=False):
+                     expected_config=None, prune=False, archives=None, pilot=False,
+                     repair=()):
     """Build the same option shape used by the CLI and Manager installs."""
     options = SimpleNamespace(
         config_data=_config_copy(config), update=update, local=local,
         dry_run=dry_run, archives=archives, mode=None, dep=[],
         preset=config.get("preset", "custom"), feature=[], language=[],
         component=[], pilot=pilot, prune_unused_private=bool(prune),
-        full_scan=True,
+        full_scan=True, repair=sorted(set(repair or ())),
     )
     if expected_config is not None:
         options.expected_config = expected_config
@@ -1751,6 +1761,22 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False):
         notes.insert(0, f"{name} is provided outside RenormTerm and will not be deleted. "
                         "The affected RenormTerm components will be disabled instead.")
 
+    plan_output, plan_digest, plan_providers, plan_actions = "", None, {}, {}
+    plan_blockers = []
+    if not errors:
+        options = _install_options(normalized, dry_run=True)
+        try:
+            plan_output = _capture_install(app, options)
+            plan_digest = hashlib.sha256(plan_output.encode()).hexdigest()
+            plan_providers = _plan_providers(options)
+            plan_actions = dict(getattr(options, "plan_actions", None) or {})
+            plan_blockers = list(getattr(options, "plan_blockers", None) or [])
+        except (OSError, RuntimeError, sp.SubprocessError) as error:
+            errors.append("Could not plan the post-removal dependency state: " + str(error))
+    for message in plan_blockers:
+        if message not in blockers:
+            blockers.append(message)
+
     return _json({
         "kind": "package-uninstall",
         "name": name,
@@ -1764,6 +1790,10 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False):
         "external_name": external_name,
         "dependents": dependents,
         "retained": retained,
+        "plan_output": plan_output,
+        "plan_digest": plan_digest,
+        "plan_providers": plan_providers,
+        "plan_actions": plan_actions,
         "affected": {
             "features": sorted(affected_features.values(), key=lambda item: item["name"]),
             "components": sorted(affected_components.values(),
@@ -1783,12 +1813,92 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False):
     })
 
 
+def _lexists(path):
+    return os.path.lexists(os.fspath(path))
+
+
+def _safe_package_name(name):
+    if not isinstance(name, str) or not PACKAGE_NAME.fullmatch(name):
+        raise RuntimeError(f"Unsafe package name in removal transaction: {name!r}")
+
+
+def _safe_runtime_parent(app, path):
+    runtime = Path(app.RUNTIME_DATA)
+    path = Path(path)
+    if runtime.is_symlink():
+        raise RuntimeError(f"Unsafe runtime symlink: {runtime}")
+    if not path.is_absolute() or not path.is_relative_to(runtime):
+        raise RuntimeError(f"Package path escapes the runtime: {path}")
+    try:
+        relative = path.parent.relative_to(runtime)
+    except ValueError as error:
+        raise RuntimeError(f"Package path escapes the runtime: {path}") from error
+    current = runtime
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise RuntimeError(f"Unsafe symlinked package parent: {current}")
+    try:
+        if not path.parent.resolve(strict=False).is_relative_to(runtime.resolve()):
+            raise RuntimeError(f"Package path escapes the runtime: {path}")
+    except OSError as error:
+        raise RuntimeError(f"Could not validate package path {path}: {error}") from error
+
+
+def _mason_link_target(app, item, link, origin=None):
+    runtime = Path(app.RUNTIME_DATA)
+    link = Path(link)
+    origin = Path(origin or link)
+    if not link.is_symlink():
+        raise RuntimeError(f"Unsafe Mason bin link: {link}")
+    try:
+        target = os.readlink(link)
+        resolved = (origin.parent / target).resolve(strict=False)
+        package = (runtime / "mason/packages" / item["name"]).resolve(strict=False)
+    except OSError as error:
+        raise RuntimeError(f"Could not validate Mason bin link {link}: {error}") from error
+    if not resolved.is_relative_to(package):
+        raise RuntimeError(f"Mason bin link points outside its package: {link}")
+    return link
+
+
+def _safe_package_original(app, item, path, link_source=None):
+    """Validate one exact runtime path that may be moved by a package removal."""
+    _safe_package_name(item.get("name"))
+    kind = item.get("kind")
+    runtime = Path(app.RUNTIME_DATA)
+    path = Path(path)
+    _safe_runtime_parent(app, path)
+    name = item["name"]
+    if kind == "private":
+        tools = runtime / "tools" / name
+        command = runtime / "commands" / name
+        if path == tools:
+            if _lexists(path) and (path.is_symlink() or not path.is_dir()):
+                raise RuntimeError(f"Unsafe private package path: {path}")
+            return path
+        if path == command:
+            if _lexists(path) and path.is_dir() and not path.is_symlink():
+                raise RuntimeError(f"Unsafe command wrapper path: {path}")
+            return path
+    elif kind == "mason":
+        package = runtime / "mason/packages" / name
+        staging = runtime / "mason/staging" / name
+        if path in (package, staging):
+            if _lexists(path) and (path.is_symlink() or not path.is_dir()):
+                raise RuntimeError(f"Unsafe Mason package path: {path}")
+            return path
+        if path.parent == runtime / "mason/bin":
+            return _mason_link_target(app, item, link_source or path, origin=path)
+    raise RuntimeError(f"Unexpected package removal path: {path}")
+
+
 def _package_removal_paths(app, item, deps):
     if item["kind"] == "private":
         root = app.RUNTIME_DATA / "tools" / item["name"]
         paths = [root]
         command = app.RUNTIME_DATA / "commands" / item["name"]
-        if command.exists() or command.is_symlink():
+        if _lexists(command):
             paths.append(command)
         return paths
     if item["kind"] == "mason":
@@ -1796,7 +1906,7 @@ def _package_removal_paths(app, item, deps):
         paths = list(deps._mason_bin_links(app.RUNTIME_DATA / "mason/bin", package, package))
         paths.append(package)
         staging = app.RUNTIME_DATA / "mason/staging" / item["name"]
-        if staging.exists() or staging.is_symlink():
+        if _lexists(staging):
             paths.append(staging)
         return paths
     return []
@@ -1808,14 +1918,12 @@ def _validate_package_removals(app, items):
     unknown = set(deps.mason_unknown())
     runtime = Path(app.RUNTIME_DATA)
     for item in items:
+        _safe_package_name(item.get("name"))
+        for path in _package_removal_paths(app, item, deps):
+            _safe_package_original(app, item, path)
         if item["kind"] == "private":
             directory = runtime / "tools" / item["name"]
-            try:
-                unsafe = (directory.is_symlink() or not directory.is_dir()
-                          or not directory.resolve().is_relative_to(runtime.resolve()))
-            except OSError as error:
-                raise RuntimeError(f"Unsafe package path: {directory}: {error}") from error
-            if unsafe:
+            if not directory.is_dir() or directory.is_symlink():
                 raise RuntimeError(f"Unsafe package path: {directory}")
         elif item["kind"] == "mason":
             package = runtime / "mason/packages" / item["name"]
@@ -1840,120 +1948,300 @@ def _validate_package_removals(app, items):
 
 
 def _package_journal(app):
-    return app.STATE / "package-transaction.json"
+    return app.STATE / PACKAGE_JOURNAL
+
+
+def _journal_digest(value, label):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise RuntimeError(f"Invalid {label} digest in package transaction journal")
+    return value
+
+
+def _write_package_journal(app, data):
+    app.Manager.write_file(_package_journal(app), json.dumps(data, indent=2) + "\n")
+
+
+def _validate_package_journal(app, data):
+    if not isinstance(data, dict):
+        raise RuntimeError("Package transaction journal is not an object")
+    if data.get("version") != PACKAGE_JOURNAL_VERSION:
+        raise RuntimeError("Unsupported package transaction journal version")
+    state = data.get("state")
+    if state not in PACKAGE_STATES:
+        raise RuntimeError(f"Unknown package transaction state: {state!r}")
+    root = Path(str(data.get("root", "")))
+    if not root.is_absolute() or root.parent != Path(app.DATA):
+        raise RuntimeError(f"Unsafe package transaction root: {root}")
+    if not root.name.startswith(PACKAGE_TRANSACTION_PREFIX) or root.is_symlink():
+        raise RuntimeError(f"Unsafe package transaction root: {root}")
+    if root.exists() and not root.is_dir():
+        raise RuntimeError(f"Package transaction root is not a directory: {root}")
+    data["root"] = str(root)
+    data["base"] = _journal_digest(data.get("base"), "base configuration")
+    data["target"] = _journal_digest(data.get("target"), "target configuration")
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        raise RuntimeError("Package transaction journal has no entry list")
+    seen_paths, seen_backups = set(), set()
+    checked = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise RuntimeError("Malformed package transaction entry")
+        name, kind = entry.get("name"), entry.get("kind")
+        _safe_package_name(name)
+        if kind not in ("private", "mason"):
+            raise RuntimeError(f"Unexpected package transaction kind: {kind!r}")
+        original, backup = Path(str(entry.get("path", ""))), Path(
+            str(entry.get("backup", "")))
+        if not original.is_absolute() or not backup.is_absolute():
+            raise RuntimeError("Package transaction paths must be absolute")
+        if original in seen_paths or backup in seen_backups:
+            raise RuntimeError("Duplicate package transaction path")
+        seen_paths.add(original)
+        seen_backups.add(backup)
+        if backup.parent != root or backup.name in (".", ".."):
+            raise RuntimeError(f"Unsafe package transaction backup: {backup}")
+        item = {"name": name, "kind": kind}
+        _safe_package_original(
+            app, item, original,
+            link_source=(backup if (not _lexists(original) and _lexists(backup)) else None))
+        if _lexists(backup) and backup.is_symlink() and kind == "mason":
+            if backup.parent != root:
+                raise RuntimeError(f"Unsafe Mason bin backup: {backup}")
+        checked.append(dict(entry, path=str(original), backup=str(backup)))
+    data["entries"] = checked
+    for key in ("shared", "private", "mason"):
+        names = data.get(key, [])
+        if not isinstance(names, list):
+            raise RuntimeError(f"Invalid {key} package list in transaction journal")
+        for name in names:
+            _safe_package_name(name)
+        data[key] = list(dict.fromkeys(names))
+    return data
+
+
+def _read_package_journal(app):
+    journal = _package_journal(app)
+    if journal.is_symlink():
+        raise RuntimeError(f"Unsafe package transaction journal: {journal}")
+    try:
+        data = json.loads(journal.read_text())
+    except (OSError, ValueError) as error:
+        raise RuntimeError(
+            f"Package transaction journal is unreadable; backups were preserved: "
+            f"{journal}: {error}") from error
+    return _validate_package_journal(app, data)
+
+
+def _discard_package_journal(app, data):
+    root = Path(data["root"])
+    if root.is_symlink():
+        raise RuntimeError(f"Refusing to follow package transaction root: {root}")
+    if root.exists():
+        try:
+            shutil.rmtree(root)
+        except OSError as error:
+            raise RuntimeError(
+                f"Could not remove package transaction backup directory {root}: {error}; "
+                "the journal was preserved") from error
+    journal = _package_journal(app)
+    try:
+        journal.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise RuntimeError(
+            f"Could not remove package transaction journal {journal}: {error}") from error
+
+
+def _restore_package_entries(app, data):
+    errors = []
+    for entry in reversed(data["entries"]):
+        original, backup = Path(entry["path"]), Path(entry["backup"])
+        has_original = _lexists(original)
+        has_backup = _lexists(backup)
+        if not has_backup:
+            if not has_original:
+                errors.append(f"missing both original and backup: {original}")
+            continue
+        if has_original:
+            errors.append(f"refusing to overwrite existing path: {original}")
+            continue
+        try:
+            item = {"name": entry["name"], "kind": entry["kind"]}
+            link_source = backup if backup.is_symlink() else None
+            _safe_package_original(app, item, original, link_source=link_source)
+            original.parent.mkdir(parents=True, exist_ok=True)
+            if _lexists(original):
+                raise RuntimeError(f"refusing to overwrite existing path: {original}")
+            backup.rename(original)
+        except (OSError, RuntimeError) as error:
+            errors.append(f"{original}: {error}")
+    if errors:
+        raise RuntimeError(
+            "Package transaction recovery could not restore every path; backups and the "
+            "journal were preserved. " + "; ".join(errors))
+
+
+def _finalize_package_cleanup(app, data):
+    data["state"] = "cleanup"
+    _write_package_journal(app, data)
+    deps = renorm_deps.Dependencies(app)
+    errors = []
+    for name in data.get("shared", []):
+        try:
+            deps.remove_shared_bundle(name)
+        except (OSError, RuntimeError, sp.SubprocessError) as error:
+            errors.append(f"{name}: {error}")
+    if errors:
+        data["errors"] = errors
+        _write_package_journal(app, data)
+        raise RuntimeError(
+            "Package removal partially completed: runtime and configuration were committed, "
+            "but shared-bundle cleanup is incomplete. Backups and the journal were preserved. "
+            + "; ".join(errors))
+    data["state"] = "committed"
+    _write_package_journal(app, data)
+    _discard_package_journal(app, data)
 
 
 def _recover_package_transaction(app):
     journal = _package_journal(app)
+    if not _lexists(journal):
+        return
+    data = _read_package_journal(app)
+    state = data["state"]
     try:
-        data = json.loads(journal.read_text())
-    except (FileNotFoundError, OSError, ValueError):
-        return
-    if not isinstance(data, dict):
-        journal.unlink(missing_ok=True)
-        return
-    root = Path(data.get("root", ""))
-    entries = data.get("entries") or []
-    if data.get("state") == "committed":
-        if root.is_dir() and not root.is_symlink():
-            shutil.rmtree(root, ignore_errors=True)
-        journal.unlink(missing_ok=True)
-        return
-    for entry in reversed(entries):
-        original, backup = Path(entry["path"]), Path(entry["backup"])
-        if not backup.exists() and not backup.is_symlink():
-            continue
-        if original.exists() or original.is_symlink():
-            raise RuntimeError(f"Cannot restore package path after interruption: {original}")
-        original.parent.mkdir(parents=True, exist_ok=True)
-        backup.rename(original)
-    if root.is_dir() and not root.is_symlink():
-        shutil.rmtree(root, ignore_errors=True)
-    journal.unlink(missing_ok=True)
-
-
-def _stage_package_removals(app, items):
-    deps = _validate_package_removals(app, items)
-    root = app.DATA / f".package-txn-{uuid.uuid4().hex}"
-    root.mkdir(mode=0o700)
-    journal = _package_journal(app)
-    entries = []
-    try:
-        for item in items:
-            for path in _package_removal_paths(app, item, deps):
-                if not path.exists() and not path.is_symlink():
-                    continue
-                backup = root / f"{len(entries)}-{path.name}"
-                entries.append({"path": str(path), "backup": str(backup),
-                                "name": item["name"], "kind": item["kind"]})
-        app.Manager.write_file(journal, json.dumps(
-            {"state": "staged", "root": str(root), "entries": entries}, indent=2) + "\n")
-        for entry in entries:
-            path, backup = Path(entry["path"]), Path(entry["backup"])
-            path.rename(backup)
-        return deps
-    except BaseException:
-        for entry in reversed(entries):
-            original, backup = Path(entry["path"]), Path(entry["backup"])
-            if (backup.exists() or backup.is_symlink()) and not (
-                    original.exists() or original.is_symlink()):
-                with suppress(OSError):
-                    backup.rename(original)
-        if root.is_dir() and not root.is_symlink():
-            shutil.rmtree(root, ignore_errors=True)
-        journal.unlink(missing_ok=True)
+        if state in ("staging", "staged"):
+            _restore_package_entries(app, data)
+            _discard_package_journal(app, data)
+            return
+        if state == "installing":
+            current = _config_digest_value(renorm_config.snapshot(app))
+            base, target = data.get("base"), data.get("target")
+            if target is not None and current == target and target != base:
+                _finalize_package_cleanup(app, data)
+            elif (base is None and current is None) or (base is not None and current == base):
+                _restore_package_entries(app, data)
+                _discard_package_journal(app, data)
+            else:
+                raise RuntimeError(
+                    "Cannot determine whether the interrupted install committed; "
+                    "the package journal and backups were preserved")
+            return
+        if state in ("installed", "cleanup"):
+            current = _config_digest_value(renorm_config.snapshot(app))
+            if data.get("target") is not None and current != data["target"]:
+                raise RuntimeError(
+                    "Installed package transaction no longer matches the committed "
+                    "configuration; the journal and backups were preserved")
+            _finalize_package_cleanup(app, data)
+            return
+        if state == "committed":
+            _discard_package_journal(app, data)
+    except RuntimeError:
         raise
+    except (OSError, ValueError) as error:
+        raise RuntimeError(
+            f"Package transaction recovery failed; backups and journal were preserved: {error}"
+        ) from error
 
 
-def _commit_package_removals(app):
-    journal = _package_journal(app)
+def _stage_package_removals(app, items, *, base, target, shared, private, mason):
+    deps = _validate_package_removals(app, items)
+    entries = []
+    for item in items:
+        for path in _package_removal_paths(app, item, deps):
+            if not _lexists(path):
+                continue
+            _safe_package_original(app, item, path)
+            entries.append({"path": str(path), "name": item["name"],
+                            "kind": item["kind"]})
+    if app.DATA.is_symlink():
+        raise RuntimeError(f"Unsafe symlinked data directory: {app.DATA}")
+    root = app.DATA / f"{PACKAGE_TRANSACTION_PREFIX}{uuid.uuid4().hex}"
+    root.mkdir(mode=0o700)
+    data = {
+        "version": PACKAGE_JOURNAL_VERSION,
+        "state": "staging",
+        "root": str(root),
+        "base": base,
+        "target": target,
+        "entries": [],
+        "shared": sorted(shared),
+        "private": sorted(private),
+        "mason": sorted(mason),
+    }
+    for index, entry in enumerate(entries):
+        entry["backup"] = str(root / f"{index}-{Path(entry['path']).name}")
+    data["entries"] = entries
+    _write_package_journal(app, data)
     try:
-        data = json.loads(journal.read_text())
-    except (FileNotFoundError, OSError, ValueError):
-        return
-    root = Path(data.get("root", ""))
-    data["state"] = "committed"
-    app.Manager.write_file(journal, json.dumps(data, indent=2) + "\n")
-    if root.is_dir() and not root.is_symlink():
-        shutil.rmtree(root, ignore_errors=True)
-    journal.unlink(missing_ok=True)
+        for entry in entries:
+            original, backup = Path(entry["path"]), Path(entry["backup"])
+            if not _lexists(original):
+                raise RuntimeError(f"Package path disappeared during staging: {original}")
+            if _lexists(backup):
+                raise RuntimeError(f"Package backup already exists: {backup}")
+            _safe_package_original(app, entry, original)
+            original.rename(backup)
+        data["state"] = "staged"
+        _write_package_journal(app, data)
+        return data
+    except BaseException as error:
+        try:
+            _restore_package_entries(app, data)
+            _discard_package_journal(app, data)
+        except BaseException as recovery:
+            data["state"] = "staged"
+            data["errors"] = [str(recovery)]
+            try:
+                _write_package_journal(app, data)
+            except OSError:
+                pass
+            raise RuntimeError(
+                f"Package staging failed ({error}); automatic rollback also failed and "
+                f"backups were preserved: {recovery}") from error
+        raise
 
 
 def apply_package_uninstall(app, plan):
     """Apply a reviewed package removal with the install transaction as rollback."""
-    if plan.get("errors"):
-        raise RuntimeError("; ".join(plan["errors"]))
-    if plan.get("blockers"):
-        raise RuntimeError("; ".join(plan["blockers"]))
+    for key in ("errors", "conflicts", "blockers", "blocked"):
+        if plan.get(key):
+            raise RuntimeError("; ".join(str(item) for item in plan[key]))
     _recover_package_transaction(app)
     current = renorm_config.snapshot(app)
     if plan.get("base") != _config_digest_value(current):
         raise RuntimeError("Configuration changed in another session; reload before applying")
     catalog = renorm_config.Catalog(app.ROOT)
     config = catalog.normalized(plan["config"])
+    target_data = (json.dumps(config, indent=2) + "\n").encode()
+    target = hashlib.sha256(target_data).hexdigest()
     removals = list(plan.get("remove") or [])
-    _stage_package_removals(app, removals)
+    shared = [item["name"] for item in removals if item["kind"] == "shared"]
+    private = [item["name"] for item in removals if item["kind"] == "private"]
+    mason = [item["name"] for item in removals if item["kind"] == "mason"]
+    data = _stage_package_removals(
+        app, removals, base=_config_digest_value(current), target=target,
+        shared=shared, private=private, mason=mason)
+    data["state"] = "installing"
+    _write_package_journal(app, data)
     try:
         options = _install_options(config, expected_config=current, pilot=True)
         app.install(options)
     except BaseException:
         _recover_package_transaction(app)
         raise
-    _commit_package_removals(app)
-    deps = renorm_deps.Dependencies(app)
-    shared = [item["name"] for item in removals if item["kind"] == "shared"]
-    for name in shared:
-        deps.remove_shared_bundle(name)
-    private = [item["name"] for item in removals if item["kind"] == "private"]
-    if private:
-        _drop_runtime_records(app, private)
-    mason = [item["name"] for item in removals if item["kind"] == "mason"]
-    if mason:
-        records = deps.records.setdefault("mason", {})
-        for name in mason:
-            records.pop(name, None)
-        deps.store()
-        _drop_mason_selection(app, mason)
+    data["state"] = "installed"
+    _write_package_journal(app, data)
+    if _config_digest_value(renorm_config.snapshot(app)) != target:
+        raise RuntimeError(
+            "Install completed but the committed configuration does not match the reviewed "
+            "target; the package journal was preserved")
+    _finalize_package_cleanup(app, data)
     return plan
 
 
@@ -1995,7 +2283,12 @@ def plan_package_repair(app, names, config=None):
                 refresh_shared.append(name)
                 action = "shared-refresh"
             else:
-                refresh_private.append(name)
+                # A damaged but still pinned release can be reinstalled through
+                # the repair target itself.  Only a content/pin refresh needs
+                # the refresh list; requiring it for a damaged executable made
+                # an otherwise valid repair fail as "not installed privately".
+                if record.get("needs_update"):
+                    refresh_private.append(name)
                 action = "private-redeploy"
             items.append({"name": name, "action": action,
                           "reason": reason or ("damaged installation" if not installed
@@ -2004,7 +2297,7 @@ def plan_package_repair(app, names, config=None):
             errors.append(f"{name}: this package has no supported automatic repair")
     options = _install_options(context.config,
                                update=bool(refresh_private or refresh_shared),
-                               dry_run=True)
+                               dry_run=True, repair=names)
     output = ""
     if not errors:
         try:
@@ -2042,8 +2335,9 @@ def apply_package_repair(app, plan):
         raise RuntimeError("Configuration changed in another session; reload before applying")
     catalog = renorm_config.Catalog(app.ROOT)
     config = catalog.normalized(plan["config"])
-    options = _install_options(config, update=bool(plan.get("update")),
-                               expected_config=current)
+    options = _install_options(
+        config, update=bool(plan.get("update")), expected_config=current,
+        pilot=True, repair=[item["name"] for item in plan.get("items") or []])
     app.install(options, refresh=list(plan.get("refresh_private") or []),
                 refresh_shared=list(plan.get("refresh_shared") or []))
     return plan

@@ -1558,6 +1558,40 @@ Keep manually installed Mason packages: ruff
         review.assert_called_once()
         self.assertEqual(review.call_args[0][0]["switch"], "shared")
 
+    def test_operation_review_reloads_committed_config_and_keeps_unchanged_stage(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.stage["retain"] = ["texlab"]
+        changed = renorm_config.load(self.app, self.catalog)
+        changed["retain"] = ["typst"]
+
+        def commit(_value, _title):
+            renorm_config.save(self.app, changed)
+            return 0, "ok"
+
+        with patch.object(renorm_manager, "build_operation_plan",
+                          return_value={"kind": "update"}), \
+                patch.object(ui, "_review", return_value=False), \
+                patch.object(ui, "_run_plan", side_effect=commit), \
+                patch.object(ui, "_refresh"), \
+                patch.object(ui, "_set_notice"):
+            ui._operation_review({"kind": "update"}, "Update")
+        self.assertEqual(ui.base_config["retain"], ["typst"])
+        self.assertEqual(ui.stage["retain"], ["typst"])
+        self.assertFalse(ui._dirty())
+
+        ui.stage["retain"] = ["texlab"]
+        with patch.object(renorm_manager, "build_operation_plan",
+                          return_value={"kind": "update"}), \
+                patch.object(ui, "_review", return_value=False), \
+                patch.object(ui, "_run_plan", return_value=(0, "ok")), \
+                patch.object(ui, "_refresh"), \
+                patch.object(ui, "_set_notice"):
+            ui._operation_review({"kind": "update"}, "Update")
+        self.assertEqual(ui.stage["retain"], ["texlab"])
+        self.assertTrue(ui._dirty())
+
     def test_package_uninstall_and_repair_review_lines_show_impact(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)

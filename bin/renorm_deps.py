@@ -653,14 +653,51 @@ class Dependencies:
         return link
 
     def remove_shared_bundle(self, name):
-        if not self.bundle_unchanged(name):
-            raise RuntimeError(f"Shared {name} changed outside RenormTerm; refusing to remove it")
-        bundle = self.records["files"][name]
+        """Remove one recorded shared bundle, resuming a partially finished removal.
+
+        Only paths recorded as part of the owned bundle may be removed.  A
+        missing directory/link is a valid finalization state after interruption,
+        but an unknown path or changed identity still blocks removal.
+        """
+        bundle = (self.records.get("files") or {}).get(name)
+        if not bundle:
+            raise RuntimeError(f"Shared {name} has no RenormTerm ownership record")
         directory = Path(bundle["directory"])
+        allowed_directories = {self.shared_destination(name), self.legacy_shared_destination(name)}
+        if directory not in allowed_directories:
+            raise RuntimeError(f"Shared {name} is outside the managed shared directory; "
+                               "refusing to remove it")
+        for parent in (self.app.HOME / ".local", self.app.HOME / ".local/opt",
+                       self.app.HOME / ".local/opt/renormterm", directory.parent):
+            if parent.is_symlink():
+                raise RuntimeError(f"Shared {name} has a symlinked parent; refusing to remove it")
         link = self.app.ENTRY.parent / name
-        if link.is_symlink() and link.resolve().is_relative_to(directory.resolve()):
+        if link.parent.is_symlink():
+            raise RuntimeError(f"Shared {name} command parent is a symlink; refusing to remove it")
+        recorded = set(bundle.get("files") or {})
+        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+            raise RuntimeError(f"Shared {name} directory changed; refusing to remove it")
+        current = set(map(str, path_list(directory))) if directory.is_dir() else set()
+        allowed = recorded - {str(link)}
+        if not current.issubset(allowed):
+            raise RuntimeError(f"Shared {name} has unrecorded files; refusing to remove it")
+        for path in current:
+            if identity(Path(path)) != bundle["files"].get(path):
+                raise RuntimeError(f"Shared {name} changed outside RenormTerm; refusing to "
+                                   "remove it")
+        if link.is_symlink():
+            try:
+                target = link.resolve(strict=False)
+            except OSError as error:
+                raise RuntimeError(f"Could not validate shared link {link}: {error}") from error
+            if not target.is_relative_to(directory.resolve(strict=False)):
+                raise RuntimeError(f"Shared {name} link points outside its bundle; refusing "
+                                   "to remove it")
             link.unlink()
-        shutil.rmtree(directory)
+        elif link.exists():
+            raise RuntimeError(f"Shared {name} command link was replaced; refusing to remove it")
+        if directory.exists():
+            shutil.rmtree(directory)
         self.records["files"].pop(name, None)
         self.store()
 

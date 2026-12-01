@@ -507,7 +507,23 @@ def update_options(app):
                            pilot=pilot, prune_unused_private=False)
 
 
+def _operation_problems(plan):
+    problems = []
+    for key in ("errors", "conflicts", "blockers", "blocked"):
+        values = plan.get(key) or []
+        if isinstance(values, str):
+            values = [values]
+        for value in values:
+            text = str(value)
+            if text and text not in problems:
+                problems.append(text)
+    return problems
+
+
 def apply_operation(app, request, plan):
+    problems = _operation_problems(plan)
+    if problems:
+        raise RuntimeError("; ".join(problems))
     kind = request.get("kind")
     if kind == "update":
         blockers = renorm_maintenance.locked_update_blockers(app)
@@ -616,12 +632,16 @@ def apply_request(app, value):
     actual = plan_digest(plan)
     if expected != actual:
         raise PlanChanged("The operation plan changed. Review it again before applying.")
-    if plan.get("errors"):
-        raise RuntimeError("; ".join(plan["errors"]))
+    problems = _operation_problems(plan)
+    if problems:
+        raise RuntimeError("; ".join(problems))
     with renorm_maintenance.locked(app):
         locked_plan = build_operation_plan(app, request)
         if plan_digest(locked_plan) != actual:
             raise PlanChanged("The operation plan changed. Review it again before applying.")
+        problems = _operation_problems(locked_plan)
+        if problems:
+            raise RuntimeError("; ".join(problems))
         apply_operation(app, request, locked_plan)
 
 
