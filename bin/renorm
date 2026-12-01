@@ -1125,6 +1125,17 @@ def replace_file(path, data, mode):
             temporary.unlink(missing_ok=True)
 
 
+def restore_file(path, data, mode=0o600):
+    if data is None:
+        path.unlink(missing_ok=True)
+    else:
+        replace_file(path, data, mode)
+
+
+def install_token_write(path, data):
+    replace_file(path, (json.dumps(data, indent=2) + "\n").encode(), 0o600)
+
+
 def install_bash_hook(rollback):
     path = (HOME / ".bashrc").resolve()
     existed = path.exists()
@@ -1204,6 +1215,22 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     for name in drop:
         selected.pop(name, None)
     with ExitStack() as rollback:
+        token = getattr(options, "install_token", None)
+        token_path = token_data = None
+        if token:
+            token_path = Path(token["path"])
+            if token_path.parent.is_symlink() or token_path.is_symlink():
+                raise RuntimeError(f"Unsafe package transaction token: {token_path}")
+            token_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            previous_token = (token_path.read_bytes()
+                              if token_path.exists() else None)
+            if previous_token != token.get("previous"):
+                raise RuntimeError("Package transaction token changed; reload before applying")
+            token_data = {"version": 1, "state": "installing",
+                          "base": token.get("base"), "target": token.get("target"),
+                          "manifest": None}
+            install_token_write(token_path, token_data)
+            rollback.callback(restore_file, token_path, previous_token)
         temp = setup_runtime(deps, selected, actions, policy, options.local, options.archives, rollback,
                              mason_selection=getattr(options, "mason_selection", None),
                              mason_update_only=bool(getattr(options, "update", False)),
@@ -1252,7 +1279,19 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
             control = manager()
             if control.store.exists():
                 control.migrate()
-        replace_file(MANIFEST, (json.dumps(info, indent=2) + "\n").encode(), 0o600)
+        manifest_data = (json.dumps(info, indent=2) + "\n").encode()
+        if token_data:
+            token_data["manifest"] = hashlib.sha256(manifest_data).hexdigest()
+            install_token_write(token_path, token_data)
+        if MANIFEST.is_symlink():
+            raise RuntimeError(f"Unsafe manifest path: {MANIFEST}")
+        previous_manifest = MANIFEST.read_bytes() if MANIFEST.exists() else None
+        previous_mode = MANIFEST.stat().st_mode & 0o777 if previous_manifest is not None else 0o600
+        rollback.callback(restore_file, MANIFEST, previous_manifest, previous_mode)
+        replace_file(MANIFEST, manifest_data, 0o600)
+        if token_data:
+            token_data["state"] = "committed"
+            install_token_write(token_path, token_data)
         rollback.pop_all()
     if temp is not None:
         try:

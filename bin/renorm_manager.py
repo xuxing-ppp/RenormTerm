@@ -469,6 +469,12 @@ def build_operation_plan(app, request):
         names = sorted(set(request.get("names") or []))
         return renorm_maintenance.plan_mason_removal(app, names)
     if kind == "package-uninstall":
+        if "base" in request:
+            current = renorm_maintenance._config_digest_value(
+                renorm_config.snapshot(app))
+            if current != request.get("base"):
+                raise RuntimeError("Configuration changed in another session; "
+                                   "reload before uninstalling")
         return renorm_maintenance.plan_package_uninstall(
             app, request.get("name"), config=request.get("config"),
             switch=request.get("switch"), resolve=bool(request.get("resolve")))

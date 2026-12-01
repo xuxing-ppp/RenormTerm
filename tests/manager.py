@@ -233,6 +233,18 @@ class ManagerTests(unittest.TestCase):
             with self.assertRaises(renorm_manager.PlanChanged):
                 renorm_manager.apply_config_plan(self.app, plan)
 
+    def test_package_uninstall_rejects_a_stale_base_before_review(self):
+        config = self.catalog.default_config()
+        renorm_config.save(self.app, config)
+        base = renorm_maintenance._config_digest_value(renorm_config.snapshot(self.app))
+        changed = self.catalog.default_config()
+        changed["features"]["git"] = True
+        renorm_config.save(self.app, changed)
+        with self.assertRaisesRegex(RuntimeError, "Configuration changed"):
+            renorm_manager.build_operation_plan(self.app, {
+                "kind": "package-uninstall", "name": "texlab",
+                "config": config, "base": base})
+
     def test_config_apply_passes_snapshot_and_prune_to_install(self):
         config = self.catalog.default_config()
         config["features"]["git"] = True
@@ -1528,6 +1540,8 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(request["kind"], "package-uninstall")
         self.assertTrue(request["resolve"])
         self.assertEqual(request["config"], ui.stage)
+        self.assertEqual(request["base"], renorm_maintenance._config_digest_value(
+            ui.base_snapshot))
         self.assertIn("TexLab", title)
 
     def test_uninstall_package_can_switch_provider_instead_of_disabling(self):

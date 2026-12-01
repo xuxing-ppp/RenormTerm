@@ -30,6 +30,7 @@ DEFAULT_REMOVE = {"links", "runtime", "cache", "state"}
 CATEGORIES = {"links", "runtime", "cache", "state", "recovery", "config", "ownership",
               "manual-mason"}
 PACKAGE_JOURNAL = "package-transaction.json"
+PACKAGE_TOKEN = "package-install.json"
 PACKAGE_JOURNAL_VERSION = 1
 PACKAGE_TRANSACTION_PREFIX = ".package-txn-"
 PACKAGE_STATES = {"staging", "staged", "installing", "installed", "cleanup", "committed"}
@@ -1482,7 +1483,7 @@ def _config_digest_value(snapshot):
 
 def _install_options(config, *, update=False, local=False, dry_run=False,
                      expected_config=None, prune=False, archives=None, pilot=False,
-                     repair=()):
+                     repair=(), install_token=None):
     """Build the same option shape used by the CLI and Manager installs."""
     options = SimpleNamespace(
         config_data=_config_copy(config), update=update, local=local,
@@ -1490,6 +1491,7 @@ def _install_options(config, *, update=False, local=False, dry_run=False,
         preset=config.get("preset", "custom"), feature=[], language=[],
         component=[], pilot=pilot, prune_unused_private=bool(prune),
         full_scan=True, repair=sorted(set(repair or ())),
+        install_token=install_token,
     )
     if expected_config is not None:
         options.expected_config = expected_config
@@ -1762,7 +1764,7 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False):
                         "The affected RenormTerm components will be disabled instead.")
 
     plan_output, plan_digest, plan_providers, plan_actions = "", None, {}, {}
-    plan_blockers = []
+    plan_blockers, install_signature = [], None
     if not errors:
         options = _install_options(normalized, dry_run=True)
         try:
@@ -1771,6 +1773,11 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False):
             plan_providers = _plan_providers(options)
             plan_actions = dict(getattr(options, "plan_actions", None) or {})
             plan_blockers = list(getattr(options, "plan_blockers", None) or [])
+            install_signature = {
+                "providers": plan_providers,
+                "actions": plan_actions,
+                "blockers": plan_blockers,
+            }
         except (OSError, RuntimeError, sp.SubprocessError) as error:
             errors.append("Could not plan the post-removal dependency state: " + str(error))
     for message in plan_blockers:
@@ -1794,6 +1801,7 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False):
         "plan_digest": plan_digest,
         "plan_providers": plan_providers,
         "plan_actions": plan_actions,
+        "install_signature": install_signature,
         "affected": {
             "features": sorted(affected_features.values(), key=lambda item: item["name"]),
             "components": sorted(affected_components.values(),
@@ -1862,7 +1870,7 @@ def _mason_link_target(app, item, link, origin=None):
     return link
 
 
-def _safe_package_original(app, item, path, link_source=None):
+def _safe_package_original(app, item, path, link_source=None, check_link=True):
     """Validate one exact runtime path that may be moved by a package removal."""
     _safe_package_name(item.get("name"))
     kind = item.get("kind")
@@ -1889,6 +1897,8 @@ def _safe_package_original(app, item, path, link_source=None):
                 raise RuntimeError(f"Unsafe Mason package path: {path}")
             return path
         if path.parent == runtime / "mason/bin":
+            if not check_link:
+                return path
             return _mason_link_target(app, item, link_source or path, origin=path)
     raise RuntimeError(f"Unexpected package removal path: {path}")
 
@@ -1951,6 +1961,58 @@ def _package_journal(app):
     return app.STATE / PACKAGE_JOURNAL
 
 
+def _package_token(app):
+    return app.STATE / PACKAGE_TOKEN
+
+
+def _validate_package_token(data):
+    if not isinstance(data, dict):
+        raise RuntimeError("Package install token is not an object")
+    if data.get("version") != PACKAGE_JOURNAL_VERSION:
+        raise RuntimeError("Unsupported package install token version")
+    if data.get("state") not in ("installing", "committed"):
+        raise RuntimeError(f"Unknown package install token state: {data.get('state')!r}")
+    _journal_digest(data.get("base"), "base configuration")
+    _journal_digest(data.get("target"), "target configuration")
+    manifest = data.get("manifest")
+    if manifest is not None and (not isinstance(manifest, str)
+                                 or not re.fullmatch(r"[0-9a-f]{64}", manifest)):
+        raise RuntimeError("Invalid manifest digest in package install token")
+    return data
+
+
+def _read_package_token(app):
+    token = _package_token(app)
+    if token.is_symlink():
+        raise RuntimeError(f"Unsafe package install token: {token}")
+    if not _lexists(token):
+        return None
+    try:
+        data = json.loads(token.read_text())
+    except (OSError, ValueError) as error:
+        raise RuntimeError(
+            f"Package install token is unreadable; backups were preserved: {token}: {error}"
+        ) from error
+    return _validate_package_token(data)
+
+
+def _write_package_token(app, data):
+    app.Manager.write_file(_package_token(app), json.dumps(data, indent=2) + "\n")
+
+
+def _remove_package_token(app):
+    token = _package_token(app)
+    if token.is_symlink():
+        raise RuntimeError(f"Refusing to remove symlinked package install token: {token}")
+    try:
+        token.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise RuntimeError(
+            f"Could not remove package install token {token}: {error}") from error
+
+
 def _journal_digest(value, label):
     if value is None:
         return None
@@ -2004,9 +2066,14 @@ def _validate_package_journal(app, data):
         if backup.parent != root or backup.name in (".", ".."):
             raise RuntimeError(f"Unsafe package transaction backup: {backup}")
         item = {"name": name, "kind": kind}
+        both_missing = not _lexists(original) and not _lexists(backup)
         _safe_package_original(
             app, item, original,
-            link_source=(backup if (not _lexists(original) and _lexists(backup)) else None))
+            link_source=(backup if (not _lexists(original) and _lexists(backup)) else None),
+            # A committed transaction has already deleted both the original
+            # and its staged backup.  Its path shape is still checked, but a
+            # Mason bin symlink no longer has a target to inspect.
+            check_link=not (state == "committed" and both_missing))
         if _lexists(backup) and backup.is_symlink() and kind == "mason":
             if backup.parent != root:
                 raise RuntimeError(f"Unsafe Mason bin backup: {backup}")
@@ -2019,6 +2086,28 @@ def _validate_package_journal(app, data):
         for name in names:
             _safe_package_name(name)
         data[key] = list(dict.fromkeys(names))
+    shared_done = data.get("shared_done", [])
+    if not isinstance(shared_done, list):
+        raise RuntimeError("Invalid shared completion list in transaction journal")
+    for name in shared_done:
+        _safe_package_name(name)
+        if name not in data["shared"]:
+            raise RuntimeError(f"Shared completion for an unknown bundle: {name}")
+    data["shared_done"] = list(dict.fromkeys(shared_done))
+    references = data.get("shared_refs", {})
+    if not isinstance(references, dict):
+        raise RuntimeError("Invalid shared reference map in transaction journal")
+    for name, reference in references.items():
+        _safe_package_name(name)
+        if name not in data["shared"] or not isinstance(reference, dict):
+            raise RuntimeError(f"Invalid shared reference: {name}")
+        directory = Path(str(reference.get("directory", "")))
+        link = Path(str(reference.get("link", "")))
+        if not directory.is_absolute() or not link.is_absolute():
+            raise RuntimeError(f"Unsafe shared reference: {name}")
+        if not isinstance(reference.get("files", []), list):
+            raise RuntimeError(f"Invalid shared file list: {name}")
+    data["shared_refs"] = references
     return data
 
 
@@ -2046,6 +2135,9 @@ def _discard_package_journal(app, data):
             raise RuntimeError(
                 f"Could not remove package transaction backup directory {root}: {error}; "
                 "the journal was preserved") from error
+    # The token is only removed after the backup root is gone.  Keeping the
+    # journal until token removal succeeds makes this final step repeatable.
+    _remove_package_token(app)
     journal = _package_journal(app)
     try:
         journal.unlink()
@@ -2085,16 +2177,58 @@ def _restore_package_entries(app, data):
             "journal were preserved. " + "; ".join(errors))
 
 
+def _shared_references(app, deps, names):
+    references = {}
+    for name in names:
+        bundle = (deps.records.get("files") or {}).get(name)
+        if not bundle:
+            raise RuntimeError(f"Shared {name} has no RenormTerm ownership record")
+        directory = Path(bundle.get("directory", ""))
+        if not directory.is_absolute() or directory.is_symlink():
+            raise RuntimeError(f"Unsafe shared bundle path: {directory}")
+        references[name] = {
+            "directory": str(directory),
+            "link": str(app.ENTRY.parent / name),
+            "files": sorted(bundle.get("files") or {}),
+        }
+    return references
+
+
+def _shared_completed(app, data, name):
+    reference = (data.get("shared_refs") or {}).get(name)
+    if not isinstance(reference, dict):
+        return False
+    directory = Path(str(reference.get("directory", "")))
+    link = Path(str(reference.get("link", "")))
+    return not _lexists(directory) and not _lexists(link)
+
+
 def _finalize_package_cleanup(app, data):
     data["state"] = "cleanup"
     _write_package_journal(app, data)
     deps = renorm_deps.Dependencies(app)
     errors = []
+    done = set(data.get("shared_done") or [])
     for name in data.get("shared", []):
-        try:
-            deps.remove_shared_bundle(name)
-        except (OSError, RuntimeError, sp.SubprocessError) as error:
-            errors.append(f"{name}: {error}")
+        if name in done:
+            continue
+        bundle = (deps.records.get("files") or {}).get(name)
+        if bundle:
+            try:
+                deps.remove_shared_bundle(name)
+            except (OSError, RuntimeError, sp.SubprocessError) as error:
+                errors.append(f"{name}: {error}")
+                continue
+        elif not _shared_completed(app, data, name):
+            errors.append(
+                f"{name}: ownership record is gone but the owned bundle or command link "
+                "still exists; cleanup cannot be verified")
+            continue
+        # Persist each completed bundle immediately.  A later interruption
+        # then resumes only the remaining bundles.
+        done.add(name)
+        data["shared_done"] = sorted(done)
+        _write_package_journal(app, data)
     if errors:
         data["errors"] = errors
         _write_package_journal(app, data)
@@ -2119,24 +2253,24 @@ def _recover_package_transaction(app):
             _discard_package_journal(app, data)
             return
         if state == "installing":
-            current = _config_digest_value(renorm_config.snapshot(app))
-            base, target = data.get("base"), data.get("target")
-            if target is not None and current == target and target != base:
-                _finalize_package_cleanup(app, data)
-            elif (base is None and current is None) or (base is not None and current == base):
+            token = _read_package_token(app)
+            if token is None:
+                # The installer writes its token before touching the runtime.
+                # No token therefore proves it never started; a caught install
+                # failure also removes the token before recovery is retried.
                 _restore_package_entries(app, data)
                 _discard_package_journal(app, data)
-            else:
+                return
+            # Only the post-manifest state is durable proof that the installer
+            # completed.  A pending token is ambiguous: the manifest content
+            # can legitimately be unchanged by a package-only removal.
+            if token.get("state") != "committed":
                 raise RuntimeError(
-                    "Cannot determine whether the interrupted install committed; "
-                    "the package journal and backups were preserved")
+                    "Cannot prove whether the interrupted package install committed; "
+                    "the install token, journal and backups were preserved")
+            _finalize_package_cleanup(app, data)
             return
         if state in ("installed", "cleanup"):
-            current = _config_digest_value(renorm_config.snapshot(app))
-            if data.get("target") is not None and current != data["target"]:
-                raise RuntimeError(
-                    "Installed package transaction no longer matches the committed "
-                    "configuration; the journal and backups were preserved")
             _finalize_package_cleanup(app, data)
             return
         if state == "committed":
@@ -2173,6 +2307,8 @@ def _stage_package_removals(app, items, *, base, target, shared, private, mason)
         "shared": sorted(shared),
         "private": sorted(private),
         "mason": sorted(mason),
+        "shared_refs": _shared_references(app, deps, sorted(shared)),
+        "shared_done": [],
     }
     for index, entry in enumerate(entries):
         entry["backup"] = str(root / f"{index}-{Path(entry['path']).name}")
@@ -2207,14 +2343,38 @@ def _stage_package_removals(app, items, *, base, target, shared, private, mason)
         raise
 
 
+def _package_install_signature(app, config):
+    options = _install_options(config, dry_run=True)
+    _capture_install(app, options)
+    return {
+        "providers": _plan_providers(options),
+        "actions": dict(getattr(options, "plan_actions", None) or {}),
+        "blockers": list(getattr(options, "plan_blockers", None) or []),
+    }
+
+
+def _restore_reviewed_stage(app, data):
+    try:
+        _restore_package_entries(app, data)
+        _discard_package_journal(app, data)
+    except (OSError, RuntimeError) as error:
+        raise RuntimeError(
+            "The installation plan changed before execution and the staged package files "
+            f"could not be fully restored; backups and the journal were preserved: {error}"
+        ) from error
+
+
 def apply_package_uninstall(app, plan):
     """Apply a reviewed package removal with the install transaction as rollback."""
     for key in ("errors", "conflicts", "blockers", "blocked"):
         if plan.get(key):
             raise RuntimeError("; ".join(str(item) for item in plan[key]))
     _recover_package_transaction(app)
+    # A token without a journal is stale: the journal is always written first.
+    _remove_package_token(app)
     current = renorm_config.snapshot(app)
-    if plan.get("base") != _config_digest_value(current):
+    base = _config_digest_value(current)
+    if plan.get("base") != base:
         raise RuntimeError("Configuration changed in another session; reload before applying")
     catalog = renorm_config.Catalog(app.ROOT)
     config = catalog.normalized(plan["config"])
@@ -2225,16 +2385,40 @@ def apply_package_uninstall(app, plan):
     private = [item["name"] for item in removals if item["kind"] == "private"]
     mason = [item["name"] for item in removals if item["kind"] == "mason"]
     data = _stage_package_removals(
-        app, removals, base=_config_digest_value(current), target=target,
+        app, removals, base=base, target=target,
         shared=shared, private=private, mason=mason)
+    try:
+        signature = _package_install_signature(app, config)
+    except (OSError, RuntimeError, sp.SubprocessError) as error:
+        _restore_reviewed_stage(app, data)
+        raise RuntimeError(
+            "The installation plan could not be revalidated after staging; the staged "
+            f"package files were restored: {error}") from error
+    expected_signature = plan.get("install_signature")
+    if expected_signature is not None and signature != expected_signature:
+        _restore_reviewed_stage(app, data)
+        raise RuntimeError(
+            "The installation plan changed after Review; the staged package files were "
+            "restored. Review the operation again before applying")
     data["state"] = "installing"
     _write_package_journal(app, data)
     try:
-        options = _install_options(config, expected_config=current, pilot=True)
+        options = _install_options(
+            config, expected_config=current, pilot=True,
+            install_token={
+                "path": str(_package_token(app)), "previous": None,
+                "base": base, "target": target,
+            })
         app.install(options)
     except BaseException:
+        _remove_package_token(app)
         _recover_package_transaction(app)
         raise
+    token = _read_package_token(app)
+    if token is None or token.get("state") != "committed":
+        raise RuntimeError(
+            "The installer returned without durable commit evidence; the package journal, "
+            "install token and backups were preserved")
     data["state"] = "installed"
     _write_package_journal(app, data)
     if _config_digest_value(renorm_config.snapshot(app)) != target:

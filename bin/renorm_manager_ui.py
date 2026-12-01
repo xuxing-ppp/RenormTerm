@@ -2719,8 +2719,11 @@ class ManagerUI:
             self._set_notice(f"{name} is a core package and cannot be uninstalled from Packages",
                              "warning")
             return
-        request = {"kind": "package-uninstall", "name": name,
-                   "config": json.loads(json.dumps(self.stage))}
+        request = {
+            "kind": "package-uninstall", "name": name,
+            "config": json.loads(json.dumps(self.stage)),
+            "base": renorm_maintenance._config_digest_value(self.base_snapshot),
+        }
         try:
             plan = renorm_manager.build_operation_plan(self.app, request)
         except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
