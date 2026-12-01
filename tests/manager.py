@@ -469,7 +469,7 @@ Keep manually installed Mason packages: ruff
         with patch.object(curses, "getmouse", return_value=(0, 4, 5, 0, curses.BUTTON1_PRESSED)):
             ui._mouse()
         self.assertEqual(ui.section, ("packages", "all"))
-        self.assertEqual(ui.focus, "nav")
+        self.assertEqual(ui.focus, "content")
         ui.section = ("packages", "all")
         ui._row_positions = {10: 1}
         ui.views[("packages", "all")] = {"index": 0, "offset": 0}
@@ -725,7 +725,7 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(ui.section, ("features", "language"))
         ui._switch_tab(1)
         self.assertEqual(ui.section, ("features", "preview"))
-        self.assertEqual(ui.focus, "tabs")
+        self.assertEqual(ui.focus, "content")
         ui.stage["languages"]["python"]["lsp"] = not ui.base_config["languages"]["python"]["lsp"]
         self.assertTrue(ui._nav_staged(("features", "language")))
         self.assertTrue(ui._page_staged("features"))
@@ -805,32 +805,120 @@ Keep manually installed Mason packages: ruff
         ui._handle("s")
         self.assertEqual(ui._package_status, "installed")
 
-    def test_secondary_tab_focus_cycle_and_overview_skips_tabs(self):
+    def test_secondary_tabs_switch_only_in_content_and_esc_returns_nav(self):
         import curses
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
         ui._screen = SimpleNamespace(getmaxyx=lambda: (35, 120))
+        self.assertEqual(ui.focus, "nav")
         ui._open_page("packages")
         self.assertEqual(ui.focus, "content")
-        ui._cycle_focus(1)
-        self.assertEqual(ui.focus, "nav")
-        ui._cycle_focus(1)
-        self.assertEqual(ui.focus, "tabs")
-        ui._cycle_focus(1)
-        self.assertEqual(ui.focus, "content")
-        ui.focus = "tabs"
-        ui._handle(curses.KEY_RIGHT)
-        self.assertEqual(ui.section, ("packages", "core"))
         ui._handle("\t")
+        self.assertEqual(ui.section, ("packages", "core"))
+        ui._handle(curses.KEY_BTAB)
+        self.assertEqual(ui.section, ("packages", "all"))
+        ui.section = ("packages", "all")
+        ui._open_detail({"kind": "package", "name": "taplo"})
+        self.assertIsNotNone(ui.detail)
+        ui._handle("\t")
+        self.assertEqual(ui.section, ("packages", "all"))
+        self.assertIsNotNone(ui.detail)
+        ui._handle("\x1b")
+        self.assertIsNone(ui.detail)
         self.assertEqual(ui.focus, "content")
-        ui._open_page("overview")
-        self.assertEqual(ui.section, ("overview", None))
-        ui.focus = "content"
-        ui._cycle_focus(1)
+        ui._handle("\x1b")
         self.assertEqual(ui.focus, "nav")
-        ui._cycle_focus(1)
-        self.assertEqual(ui.focus, "content")
+        ui._open_page("overview")
+        ui.focus = "content"
+        ui._handle("\t")
+        self.assertEqual(ui.section, ("overview", None))
+        ui.section = ("packages", "all")
+        ui._handle(curses.KEY_RIGHT)
+        self.assertEqual(ui.section, ("packages", "all"))
+
+    def test_primary_navigation_focus_uses_full_row_selection(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.focus = "nav"
+        ui.section = ("features", "language")
+        ui.nav_index = 1
+        fills, puts = [], []
+        ui._fill = lambda y, x, width, role: fills.append((y, x, width, role))
+        ui._put = lambda y, x, text, role="body": puts.append((y, x, text, role))
+        ui._draw_nav(4, 1, 20, 10)
+        self.assertIn((5, 1, 20, "selected"), fills)
+        self.assertTrue(any(text == "Features" and role == "selected_title"
+                            for _y, _x, text, role in puts))
+        fills.clear()
+        puts.clear()
+        ui.focus = "content"
+        ui._draw_nav(4, 1, 20, 10)
+        self.assertEqual(fills, [])
+        self.assertTrue(any(text == "Features" and role == "title"
+                            for _y, _x, text, role in puts))
+
+    def test_all_visible_maintenance_tabs_are_clickable(self):
+        import curses
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._screen = SimpleNamespace(getmaxyx=lambda: (35, 120))
+        ui._put = lambda *args, **kwargs: None
+        ui.section = ("maintenance", "update")
+        ui.focus = "content"
+        ui._draw_secondary_tabs(4, 23, 95, "maintenance")
+        hits = ui._tab_hits[4]
+        self.assertEqual([sub for _start, _end, sub in hits],
+                         ["update", "diagnostics", "duplicates",
+                          "relocate", "clean", "uninstall"])
+        for start, end, sub in hits:
+            ui.section = ("maintenance", "update")
+            with patch.object(curses, "getmouse",
+                              return_value=(0, (start + end - 1) // 2, 4, 0,
+                                            curses.BUTTON1_CLICKED)):
+                ui._mouse()
+            self.assertEqual(ui.section, ("maintenance", sub))
+        ui._screen = SimpleNamespace(getmaxyx=lambda: (30, 100))
+        ui.section = ("maintenance", "uninstall")
+        ui._draw_secondary_tabs(4, 23, 75, "maintenance")
+        hits = ui._tab_hits[4]
+        self.assertEqual(hits[-1][2], "uninstall")
+        self.assertTrue(hits[0][1] <= hits[1][0])
+        for start, end, sub in hits:
+            self.assertLessEqual(start, end)
+
+    def test_cleanup_blocker_renders_project_paths(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        project = self.app.HOME / "Data/project"
+        plan = {"items": [], "notices": [], "blocked": "workspaces: x",
+                "running": {"workspaces": [
+                    {"session": "renormterm-x", "path": str(project),
+                     "current": True}]}}
+        ui._maintenance_plan = lambda key, builder: (plan, None)
+        blocks = ui._maintenance_clean_blocks()
+        text = "\n".join(block.get("text", "") or "" for block in blocks)
+        self.assertIn("Cleanup blocked by active workspaces", text)
+        self.assertIn("~/Data/project (Current)", text)
+        self.assertIn("Close the affected workspaces", text)
+
+    def test_package_search_and_status_filters_are_adjacent(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._screen = SimpleNamespace(getmaxyx=lambda: (35, 120))
+        ui.section = ("packages", "all")
+        ui._put = lambda *args, **kwargs: None
+        ui._line = lambda *args, **kwargs: None
+        ui._draw_package_filters(5, 23, 95)
+        self.assertIsNotNone(ui._search_hit)
+        self.assertIsNotNone(ui._status_hit)
+        self.assertEqual(ui._search_hit[2], 5)
+        self.assertEqual(ui._status_hit[2], 5)
+        self.assertLessEqual(ui._status_hit[0] - ui._search_hit[1], 4)
 
     def test_package_detail_shows_relations_providers_and_existing_actions(self):
         from renorm_manager_ui import ManagerUI
@@ -844,6 +932,10 @@ Keep manually installed Mason packages: ruff
             "backend": "Mason", "ownership": "renormterm", "path": "/runtime/taplo",
             "version": "0.10.0", "size": 2048, "status": "installed",
             "status_label": "Installed", "retained_manual": False,
+            "actual_provider": "private", "provider_active": True,
+            "planned_provider": "shared",
+            "needs_update": True, "refresh_label": "Redeploy",
+            "refresh_reason": "Missing pin: redeploy",
             "policy": {"configured": "private", "effective": "private", "explicit": True,
                        "exception": None, "capabilities": {}},
             "used_by": ["TOML LSP", "TOML FORMATTER"],
@@ -853,9 +945,11 @@ Keep manually installed Mason packages: ruff
             "runtime_dependencies": [], "dependents": [],
             "candidates": [
                 {"source": "private", "backend": "Mason", "ownership": "renormterm",
-                 "version": "0.10.0", "path": "/runtime/taplo"},
+                 "version": "0.10.0", "path": "/runtime/taplo", "ready": True,
+                 "active": True},
                 {"source": "shared", "backend": "External", "ownership": "user",
-                 "version": "0.9.0", "path": "/shared/taplo"}],
+                 "version": "0.9.0", "path": "/shared/taplo", "ready": True,
+                 "active": False}],
             "policy_incompatible": False, "damaged": False, "error": "",
         }
         ui._inventory = lambda: {"by_name": {"taplo": record}, "packages": [record]}
@@ -867,6 +961,11 @@ Keep manually installed Mason packages: ruff
                 text.append(block["text"])
             if block.get("type") == "table_row":
                 text.extend(str(cell) for cell in block.get("cells", []))
+            if block.get("type") == "kv_grid":
+                for group in block.get("groups", []):
+                    text.append(group.get("title", ""))
+                    for key, value in group.get("pairs", []):
+                        text.extend((str(key), str(value)))
             if block.get("type") == "action":
                 text.append(block.get("label", ""))
         rendered = "\n".join(text)
@@ -875,6 +974,10 @@ Keep manually installed Mason packages: ruff
         self.assertIn("Providers", rendered)
         self.assertIn("Change Policy", rendered)
         self.assertIn("/runtime/taplo", rendered)
+        self.assertIn("Actual Provider", rendered)
+        self.assertIn("Planned Provider", rendered)
+        self.assertIn("Missing pin: redeploy", rendered)
+        self.assertIn(ui._glyph("●", "*"), rendered)
         for unavailable in ("Install Package", "Uninstall", "Retain", "Repair"):
             self.assertNotIn(unavailable, rendered)
 

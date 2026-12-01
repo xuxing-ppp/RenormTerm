@@ -194,6 +194,7 @@ class ManagerUI:
             except curses.error:
                 self.styles[name] = {
                     "selected": curses.A_REVERSE,
+                    "selected_title": curses.A_REVERSE | curses.A_BOLD,
                     "title": curses.A_BOLD,
                     "warning": curses.A_BOLD,
                     "selected_warning": curses.A_REVERSE | curses.A_BOLD,
@@ -214,6 +215,12 @@ class ManagerUI:
                     self.styles[name] = curses.color_pair(len(palette) + offset)
                 except curses.error:
                     self.styles[name] = self.styles["warning" if name == "error" else "title"]
+            try:
+                curses.init_pair(len(palette) + 3, palette["title"][0],
+                                 palette["selected"][1])
+                self.styles["selected_title"] = curses.color_pair(len(palette) + 3)
+            except curses.error:
+                self.styles["selected_title"] = self.styles["selected"]
 
     # -- notifications and data -------------------------------------------
 
@@ -1365,8 +1372,25 @@ class ManagerUI:
             if notice not in manual:
                 blocks.append(self._block("note", text=notice))
         if plan.get("blocked"):
-            blocks.append(self._status_block("Live components block private and Mason removal: "
-                                             + plan["blocked"], "warning"))
+            running = plan.get("running") or {}
+            workspaces = running.get("workspaces") or []
+            if workspaces:
+                blocks.append(self._status_block(
+                    "Cleanup blocked by active workspaces", "warning"))
+                for workspace in workspaces:
+                    path = workspace.get("path")
+                    if not path:
+                        continue
+                    label = renorm_maintenance._display_project_path(self.app, path)
+                    if workspace.get("current"):
+                        label += " (Current)"
+                    blocks.append(self._block("text", text="  " + label))
+                blocks.append(self._block(
+                    "note", text="Close the affected workspaces before proceeding."))
+            else:
+                blocks.append(self._status_block(
+                    "Live components block private and Mason removal: "
+                    + plan["blocked"], "warning"))
         if not plan["items"]:
             blocks.append(self._block("note", text="Nothing cleanable was found."))
         return blocks
@@ -1819,7 +1843,7 @@ class ManagerUI:
         for identifier, label in labels:
             if x + display_width(label) + 2 > width:
                 break
-            role = ("selected" if self.focus == "nav" and page == identifier
+            role = ("selected_title" if self.focus == "nav" and page == identifier
                     else "title" if page == identifier else "hint")
             self._put(y, x, " " + label + " ", role)
             hits.append((x, x + display_width(label) + 2, identifier))
@@ -1844,8 +1868,7 @@ class ManagerUI:
             if position + display_width(text) > x + width and index > 0:
                 break
             shown = clip(text, max(1, x + width - position))
-            focused = sub == active and self.focus == "tabs"
-            role = "selected" if focused else ("title" if sub == active else "hint")
+            role = "title" if sub == active else "hint"
             self._put(y, position, shown, role)
             if sub == active:
                 self._put(y + 1, position, self._glyph("─", "-") * display_width(shown), "title")
@@ -1870,9 +1893,7 @@ class ManagerUI:
         self._put(y, x + display_width(prefix), content, role)
         search_end = x + display_width(prefix) + display_width(content)
         self._search_hit = (x, min(search_end, x + width), y)
-        status_x = x + width - display_width(status_label)
-        if status_x < search_end + 2:
-            status_x = search_end + 2
+        status_x = search_end + 4
         shown_status = clip(status_label, max(1, x + width - status_x))
         self._put(y, status_x, shown_status, "hint")
         self._status_hit = (status_x, status_x + display_width(shown_status), y)
@@ -1891,10 +1912,11 @@ class ManagerUI:
             y = top + line
             active = item["page"] == page
             focused = active and self.focus == "nav"
-            role = "title" if active else "body"
-            self._put(y, x, " ", "body")
-            self._put(y, x + 1, self._glyph("▌", ">") if active else " ",
-                      "selected" if focused else role)
+            if focused:
+                self._fill(y, x, width, "selected")
+            role = "selected_title" if focused else ("title" if active else "body")
+            self._put(y, x, " ", role)
+            self._put(y, x + 1, self._glyph("▌", ">") if active else " ", role)
             label = clip(item["label"], max(1, width - 3))
             self._put(y, x + 3, label, role)
             if self._page_staged(item["page"]):
@@ -1965,37 +1987,38 @@ class ManagerUI:
         if self._package_editing:
             hints = "Type to filter   Backspace Delete   Enter/Esc Done   s Status"
         elif self.focus == "nav":
-            hints = "Tab Focus   ↑↓ Move   Enter Open   / Search   q Close"
-        elif self.focus == "tabs":
-            hints = "Tab Focus   ←→ Switch   Enter Open   / Search   q Close"
+            hints = "↑↓ Move   Enter Open   q Close"
         elif self.detail is not None:
             hints = "↑↓ Move   Enter Select   Esc Back   q Close"
         elif page == "overview":
-            hints = "↑↓ Move   Enter Details   Tab Focus   / Search   q Close"
+            hints = "↑↓ Move   Enter Details   Esc Nav   / Search   q Close"
         elif page == "features":
-            hints = "↑↓ Move   Enter Expand   Space Toggle   a Review   q Close"
+            hints = ("↑↓ Move   Enter Expand   Space Toggle   Tab/Shift-Tab Section   "
+                     "Esc Nav   a Review   q Close")
         elif page == "packages":
-            hints = ("↑↓ Move   Enter Details   / Search   s Status   "
-                     "Space Policy   a Review   q Close")
+            hints = ("↑↓ Move   Enter Details   Tab/Shift-Tab Section   / Search   "
+                     "s Status   Space Policy   Esc Nav   q Close")
         elif self.section[1] == "diagnostics":
-            hints = "↑↓ Move   Enter Select   r Run Again   Esc Back   q Close"
+            hints = ("↑↓ Move   Enter Select   Tab/Shift-Tab Section   r Run Again   "
+                     "Esc Nav   q Close")
         else:
-            hints = "↑↓ Move   Space Select   Enter Review   Esc Back   q Close"
+            hints = ("↑↓ Move   Space Select   Enter Review   Tab/Shift-Tab Section   "
+                     "Esc Nav   q Close")
         if self.focus == "content" and not any(row.get("payload") for row in self._rows()):
-            hints = "↑↓ Scroll   " + ("Esc Back   " if self.detail is not None else "") + "q Close"
+            hints = "↑↓ Scroll   " + ("Esc Back   " if self.detail is not None else "Esc Nav   ") + "q Close"
         if not self._wide(width):
             short = {
-                "overview": "↑↓ Move  Enter  q Close",
-                "features": "↑↓ Move  Space  a Review  q",
-                "packages": "↑↓ Move  Enter  / Search  s Status  q",
-                "maintenance": "↑↓ Move  Enter  q Close",
-            }.get(page, "↑↓ Move  Enter  Esc  q")
+                "overview": "↑↓ Move  Enter  Esc Nav  q",
+                "features": "↑↓ Space  Tab  a Review  Esc  q",
+                "packages": "↑↓ Enter  Tab  / Search  s Status  Esc  q",
+                "maintenance": "↑↓ Space  Enter  Tab  Esc  q",
+            }.get(page, "↑↓ Move  Enter  Tab  Esc  q")
             if self._package_editing:
                 short = "Type to filter  Enter/Esc  s Status"
+            elif self.focus == "nav":
+                short = "↑↓ Move  Enter Open  q"
             elif self.detail is not None:
                 short = "↑↓ Move  Enter  Esc  q"
-            elif self.focus == "tabs":
-                short = "←→ Switch  Enter  / Search  q"
             hints = short
         self._put(y, 2, clip(hints, width - 4), "hint")
 
@@ -2035,20 +2058,17 @@ class ManagerUI:
                 self.detail = None
                 self.focus = "content"
                 return False
-            if self.focus in ("nav", "tabs"):
-                self.focus = "content"
-                return False
-            if page == "overview":
-                return self._quit_flow()
-            if self._secondary_tabs(page):
-                self.focus = "tabs"
+            if self.focus == "content":
+                self.focus = "nav"
                 return False
             return self._quit_flow()
         if key == "\t":
-            self._cycle_focus(1)
+            if self.detail is None and self.focus == "content":
+                self._switch_tab(1)
             return False
         if key == curses.KEY_BTAB:
-            self._cycle_focus(-1)
+            if self.detail is None and self.focus == "content":
+                self._switch_tab(-1)
             return False
         if key == "a":
             return self._apply_key()
@@ -2096,29 +2116,10 @@ class ManagerUI:
             self._cycle_package_status()
             return False
         if key in (curses.KEY_UP, "k"):
-            if self.focus == "tabs":
-                return False
             self._move(-1)
             return False
         if key in (curses.KEY_DOWN, "j"):
-            if self.focus == "tabs":
-                return False
             self._move(1)
-            return False
-        if key in (curses.KEY_LEFT, "h"):
-            if self.focus == "tabs":
-                self._switch_tab(-1)
-            elif self.focus == "content":
-                if self._secondary_tabs(page) and self.detail is None:
-                    self.focus = "tabs"
-                else:
-                    self.focus = "nav"
-            return False
-        if key in (curses.KEY_RIGHT, "l"):
-            if self.focus == "tabs":
-                self._switch_tab(1)
-            elif self.focus == "nav":
-                self.focus = "tabs" if self._secondary_tabs(page) else "content"
             return False
         if key in (curses.KEY_PPAGE,):
             self._move(-self._page())
@@ -2145,18 +2146,9 @@ class ManagerUI:
             self._handle_package_key(key)
         return False
 
-    def _cycle_focus(self, direction):
-        regions = ["nav"]
-        if self.detail is None and self._secondary_tabs(self._top_page()):
-            regions.append("tabs")
-        regions.append("content")
-        if self.focus not in regions:
-            self.focus = regions[0]
-            return
-        index = regions.index(self.focus)
-        self.focus = regions[(index + direction) % len(regions)]
-
     def _switch_tab(self, delta):
+        if self.detail is not None:
+            return
         tabs = [sub for sub, _label in self._secondary_tabs(self._top_page())]
         if not tabs:
             return
@@ -2164,8 +2156,7 @@ class ManagerUI:
         index = tabs.index(current) if current in tabs else 0
         self.section = (self._top_page(), tabs[(index + delta) % len(tabs)])
         self._remember_section(self.section)
-        self.detail = None
-        self.focus = "tabs"
+        self.focus = "content"
         self._rows_cache.clear()
         self._set_notice("")
 
@@ -2236,9 +2227,6 @@ class ManagerUI:
             self.detail = None
             self.focus = "content"
             return
-        if self.focus == "tabs":
-            self.focus = "content"
-            return
         rows = self._rows()
         state = self._current_state()
         if not rows or state.get("index", 0) >= len(rows):
@@ -2282,7 +2270,7 @@ class ManagerUI:
             return
 
     def _toggle_current(self):
-        if self.focus in ("nav", "tabs"):
+        if self.focus == "nav":
             return
         rows = self._rows()
         state = self._current_state()
@@ -2510,7 +2498,7 @@ class ManagerUI:
         if not (event & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED)):
             return
         hit = self._review_action_hit
-        if (hit and y == hit[2] and hit[0] <= x <= hit[1]
+        if (hit and y == hit[2] and hit[0] <= x < hit[1]
                 and event & curses.BUTTON1_CLICKED):
             self._config_review()
             return
@@ -2519,36 +2507,34 @@ class ManagerUI:
             if index is None:
                 return
             item = self._nav()[index]
-            self.detail = None
-            self.focus = "nav"
-            if self.nav_index == index and event & curses.BUTTON1_CLICKED:
-                self._activate_current()
-                return
             self.nav_index = index
             self.section = item["section"]
             self._remember_section(self.section)
+            self.detail = None
+            self.focus = "content"
+            self._rows_cache.clear()
             return
         for start, end, identifier in self._primary_hits.get(y, []):
-            if start <= x <= end:
+            if start <= x < end:
                 self._open_page(identifier)
                 return
         for start, end, sub in self._tab_hits.get(y, []):
-            if start <= x <= end:
+            if start <= x < end:
                 self.detail = None
-                self.focus = "tabs"
+                self.focus = "content"
                 self.section = (self._top_page(), sub)
                 self._remember_section(self.section)
                 self._rows_cache.clear()
                 return
         if self._search_hit:
             start, end, row = self._search_hit
-            if row == y and start <= x <= end and self._top_page() == "packages":
+            if row == y and start <= x < end and self._top_page() == "packages":
                 self.focus = "content"
                 self._package_editing = True
                 return
         if self._status_hit:
             start, end, row = self._status_hit
-            if row == y and start <= x <= end and self._top_page() == "packages":
+            if row == y and start <= x < end and self._top_page() == "packages":
                 self._cycle_package_status()
                 return
         index = self._row_positions.get(y)
@@ -2673,6 +2659,16 @@ class ManagerUI:
                  ("Ownership", str(record.get("ownership") or "unknown").title())]
         if configured != effective:
             pairs.insert(2, ("Configured Policy", configured))
+        actual = record.get("actual_provider")
+        if record.get("staged_required"):
+            pairs.append(("Actual Provider", str(actual).title() if actual else "—"))
+            planned = record.get("planned_provider")
+            if planned:
+                pairs.append(("Planned Provider", str(planned).title()))
+        if record.get("needs_update"):
+            pairs.append(("Refresh", record.get("refresh_label") or "Refresh needed"))
+            if record.get("refresh_reason"):
+                pairs.append(("Reason", record.get("refresh_reason")))
         if record.get("size") is not None:
             pairs.append(("Size", human_size(record["size"])))
         blocks.append(self._block("kv_grid", groups=[{"title": "Summary", "pairs": pairs}]))
@@ -2720,24 +2716,25 @@ class ManagerUI:
         candidates = record.get("candidates") or []
         if candidates:
             blocks.append(self._block("section", text="Providers",
-                                      note="The active provider is marked with a dot."))
+                                      note="A dot marks the active provider; a warning "
+                                           "marks an installation that is not ready."))
             columns = [("", 2, 2), ("Source", 10, 5), ("Backend", 16, 4),
                        ("Ownership", 12, 3), ("Version", 14, 2), ("Path", 34, 1)]
             blocks.append(self._block("table_header", columns=columns))
-            active = (record.get("source"),
-                      str(record.get("path")) if record.get("path") else None)
             for candidate in candidates:
-                chosen = ((candidate.get("source") == active[0])
-                          and (active[1] is None or candidate.get("path") == active[1]))
+                chosen = bool(candidate.get("active"))
+                ready = bool(candidate.get("ready"))
+                marker = (self._glyph("●", "*") if chosen else
+                          "!" if not ready else "")
                 blocks.append(self._block(
                     "table_row", columns=columns,
-                    cells=[self._glyph("●", "*") if chosen else "",
+                    cells=[marker,
                            str(candidate.get("source") or "").title(),
                            str(candidate.get("backend") or ""),
                            str(candidate.get("ownership") or "").title(),
                            self._short_version(candidate.get("version")),
                            str(candidate.get("path") or "")],
-                    role="body" if chosen else "hint"))
+                    role="body" if ready or chosen else "warning"))
         blocks.append(self._block("section", text="Actions"))
         if self._package_action_policy(record):
             blocks.append(self._block("action", label="Change Policy", button=True,
@@ -3728,18 +3725,17 @@ class ManagerUI:
             ("title", "RenormTerm Manager keys"),
             ("body", "1–4       switch primary page"),
             ("body", "↑↓ / jk   move selection"),
-            ("body", "←→ / hl   move between navigation and content"),
-            ("body", "Tab       switch focus"),
-            ("body", "Enter     open, expand, or activate"),
+            ("body", "Enter     enter content, or activate the selected item"),
             ("body", "Space     toggle selection or staged feature"),
             ("body", "a         review staged changes or selected maintenance work"),
             ("body", "i         show details for the selected item"),
             ("body", "r         reload configuration and dependency state"),
-            ("body", "←→        switch secondary tabs when the tab bar is focused"),
+            ("body", "Tab       next secondary tab (content only)"),
+            ("body", "Shift-Tab previous secondary tab (content only)"),
             ("body", "/         search packages or the current list"),
             ("body", "s         cycle the package status filter"),
             ("body", "o         show output from the last operation"),
-            ("body", "Esc       go back one level"),
+            ("body", "Esc       back one level; content returns to primary navigation"),
             ("body", "q         close Manager"),
             ("section", "Packages"),
             ("body", "p         change Auto / Shared / Private policy"),

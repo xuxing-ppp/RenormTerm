@@ -210,6 +210,11 @@ class MaintenanceTests(unittest.TestCase):
         manual, _ = self.receipt("marksman", "2026-02-08")
         unknown = self.app.RUNTIME_DATA / "mason/packages/mystery"
         unknown.mkdir(parents=True)
+        for directory, executable in ((package, "ruff"), (manual, "marksman"),
+                                      (unknown, "mystery")):
+            path = directory / executable
+            path.write_text("#!/bin/sh\nexit 0\n")
+            path.chmod(0o755)
         deps = self.deps()
         meta = deps.mason_receipts()["ruff"]
         deps.records["mason"] = {"ruff": {key: meta[key] for key in
@@ -226,6 +231,10 @@ class MaintenanceTests(unittest.TestCase):
                          {"private", "shared"})
         self.assertTrue(typst["applied_required"])
         self.assertIn("Typst Preview", typst["used_by"])
+        self.assertTrue(typst["needs_update"])
+        self.assertEqual(typst["refresh_reason"], "Missing pin: redeploy")
+        self.assertEqual(typst["refresh_label"], "Redeploy")
+        self.assertEqual(typst["status_label"], "Refresh needed")
 
         taplo = report["by_name"]["taplo"]
         self.assertEqual(taplo["category"], "language-tools")
@@ -289,6 +298,165 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn("systemctl", report["by_name"])
         self.assertNotIn("timg", report["staged_required"])
         self.assertNotIn("gio", report["staged_required"])
+
+    def test_inventory_actual_provider_is_independent_of_staged_policy(self):
+        config = self.save_config()
+        config["languages"]["python"]["lsp"] = True
+        config["dependencies"] = {"default": "private",
+                                  "overrides": {"pyright": "private"}}
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        runtime = self.runtime()
+        package = runtime / "mason/packages/pyright"
+        package.mkdir(parents=True)
+        (package / "mason-receipt.json").write_text(json.dumps({
+            "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
+        for name, version in (("pyright", "pyright 1.1.414"),
+                              ("pyright-langserver", "pyright 1.1.414")):
+            path = package / name
+            path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{version}'\n")
+            path.chmod(0o755)
+        (runtime / "mason/bin").mkdir(parents=True)
+        (runtime / "mason/bin/pyright-langserver").symlink_to(
+            "../packages/pyright/pyright-langserver")
+        (runtime / "mason-selected.txt").write_text("pyright\n")
+        shared = fake_tool(self.app.ENTRY.parent / "pyright-langserver",
+                           version="pyright 9.9.9")
+        deps = self.deps()
+        deps.sync_mason_records(["pyright"], before={})
+        staged = json.loads(json.dumps(config))
+        staged["dependencies"]["overrides"]["pyright"] = "shared"
+
+        report = maintenance.inventory(self.app, staged, config)
+        record = report["by_name"]["pyright"]
+        self.assertEqual(record["source"], "private")
+        self.assertEqual(record["version"], "1.1.414")
+        self.assertEqual(record["ownership"], "renormterm")
+        self.assertEqual(record["actual_provider"], "private")
+        self.assertTrue(record["provider_active"])
+        self.assertEqual(record["planned_provider"], "shared")
+        candidates = {item["source"]: item for item in record["candidates"]}
+        self.assertEqual(candidates["private"]["version"], "1.1.414")
+        self.assertEqual(candidates["private"]["ownership"], "renormterm")
+        self.assertTrue(candidates["private"]["active"])
+        self.assertEqual(candidates["shared"]["version"], "pyright 9.9.9")
+        self.assertEqual(candidates["shared"]["ownership"], "user")
+        self.assertFalse(candidates["shared"]["active"])
+        self.assertTrue(shared.is_file())
+
+    def test_damaged_installations_are_not_hidden_by_unused_or_missing(self):
+        runtime = self.runtime()
+        (runtime / "tools/pandoc").mkdir(parents=True)
+        termpdf = runtime / "tools/termpdf/termpdf"
+        termpdf.parent.mkdir(parents=True)
+        termpdf.write_text("#!/bin/sh\nexit 0\n")
+        termpdf.chmod(0o644)
+        (runtime / "tools/typst").mkdir(parents=True)
+        (runtime / "tools/typst/typst").symlink_to("missing")
+        ruff = runtime / "mason/packages/ruff"
+        ruff.mkdir(parents=True)
+        (ruff / "mason-receipt.json").write_text(json.dumps({
+            "source": {"id": "pkg:github/example/ruff@0.17.6"}}))
+        mystery = runtime / "mason/packages/mystery"
+        mystery.mkdir(parents=True)
+        executable = mystery / "mystery"
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+
+        report = maintenance.inventory(self.app)
+        self.assertEqual(report["by_name"]["pandoc"]["status"], "damaged")
+        self.assertEqual(report["by_name"]["termpdf"]["status"], "damaged")
+        self.assertEqual(report["by_name"]["typst"]["status"], "damaged")
+        self.assertEqual(report["by_name"]["ruff"]["status"], "damaged")
+        self.assertTrue(report["by_name"]["pandoc"]["needs_attention"])
+        mystery_record = report["by_name"]["mystery"]
+        self.assertTrue(mystery_record["installed"])
+        self.assertFalse(mystery_record["damaged"])
+        self.assertEqual(mystery_record["ownership"], "unknown")
+        self.assertEqual(mystery_record["status_label"], "Manual / unverified")
+
+    def test_inventory_keeps_observed_tools_after_staged_component_removal(self):
+        config = self.save_config("pdf_preview")
+        config["features"]["typst_preview"] = True
+        config["languages"]["python"]["lsp"] = True
+        config["dependencies"] = {"default": "shared", "overrides": {}}
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        shared = fake_tool(self.app.ENTRY.parent / "typst", version="typst 0.15.1")
+        private = self.app.RUNTIME_DATA / "tools/termpdf/termpdf"
+        private.parent.mkdir(parents=True)
+        private.write_text("#!/bin/sh\n"
+                           "case \"$1\" in\n"
+                           "  --version) printf '%s\\n' 'termpdf 0.5.0' ;;\n"
+                           "  --help) printf '%s\\n' '--watch --force-kitty' ;;\n"
+                           "esac\n")
+        private.chmod(0o755)
+        self.selection({"typst": str(shared), "termpdf": "tools/termpdf/termpdf"})
+        runtime = self.runtime()
+        package = runtime / "mason/packages/pyright"
+        package.mkdir(parents=True)
+        (package / "mason-receipt.json").write_text(json.dumps({
+            "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
+        for name in ("pyright", "pyright-langserver"):
+            path = package / name
+            path.write_text("#!/bin/sh\nprintf '%s\\n' 'pyright 1.1.414'\n")
+            path.chmod(0o755)
+        (runtime / "mason/bin").mkdir(parents=True)
+        (runtime / "mason/bin/pyright-langserver").symlink_to(
+            "../packages/pyright/pyright-langserver")
+        (runtime / "mason-selected.txt").write_text("pyright\n")
+        staged = json.loads(json.dumps(config))
+        staged["features"] = {name: False for name in staged["features"]}
+        staged["languages"]["python"] = {"lsp": False, "formatter": False, "linter": False}
+        staged["preset"] = "custom"
+
+        report = maintenance.inventory(self.app, staged, config)
+        for name, source in (("typst", "shared"), ("termpdf", "private"),
+                             ("pyright", "private")):
+            record = report["by_name"][name]
+            self.assertFalse(record["staged_required"])
+            self.assertTrue(record["installed"], name)
+            self.assertFalse(record["missing"], name)
+            self.assertTrue(record["unused"], name)
+            self.assertEqual(record["status"], "unused", name)
+            self.assertEqual(record["source"], source, name)
+        self.assertTrue(shared.is_file() and private.is_file())
+
+    def test_candidate_paths_only_merge_for_the_same_installation(self):
+        runtime = self.runtime()
+        self.assertTrue(maintenance._same_install(
+            runtime, "taplo", runtime / "mason/packages/taplo",
+            runtime / "mason/bin/taplo"))
+        self.assertFalse(maintenance._same_install(
+            runtime, "taplo", self.base / "shared/a/taplo",
+            self.base / "shared/b/taplo"))
+
+    def test_activity_blockers_show_project_paths(self):
+        current = "renormterm-current"
+        other = "renormterm-other"
+        unresolved = "renormterm-unresolved"
+        self.manager.origin = lambda: current
+        self.manager.zellij_sessions = lambda **options: {
+            current: True, other: True, unresolved: True}
+        self.manager.socket.parent.mkdir(parents=True)
+        self.manager.store.mkdir(parents=True)
+        current_path = self.app.HOME / "Data/project"
+        other_path = self.base / "other-project"
+        current_path.mkdir(parents=True)
+        other_path.mkdir(parents=True)
+        (self.manager.store / "index.json").write_text(json.dumps({
+            "version": 2,
+            "workspaces": {current: {"path": str(current_path)},
+                           other: {"path": str(other_path)}},
+            "terminals": {}}))
+        report = maintenance.activity(self.app)
+        self.assertIn(current, report["sessions"])
+        self.assertIn(other, report["sessions"])
+        message = maintenance._activity_message(report)
+        self.assertIn("~/Data/project (Current)", message)
+        self.assertIn(str(other_path), message)
+        self.assertIn(unresolved, message)
+
 
     def test_prune_plan_only_selects_owned_private_and_managed_mason(self):
         self.runtime()
