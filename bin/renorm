@@ -14,7 +14,6 @@ import stat
 import subprocess as sp
 import sys
 import tempfile
-import urllib.parse
 
 # The installed entry point runs from the checkout.
 sys.dont_write_bytecode = True
@@ -378,14 +377,58 @@ def verify_macos_helper(runtime):
             raise RuntimeError("The macOS runtime helper did not render a valid scaled PNG")
 
 
-def verify_lua_cache_path(runtime):
-    """Fail clearly when Neovim's percent-encoded module cache exceeds NAME_MAX.
+_NEOVIM_URI_SAFE = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
 
-    Neovim stores compiled Lua modules as a single encoded filename under
-    XDG_CACHE_HOME. Extremely long XDG paths otherwise surface as a misleading
-    "loop or previous error loading module" message from Neovim.
+
+def _nvim_uri_encode(value):
+    """Encode a path exactly like Neovim's ``uri_encode(value, 'rfc2396')``."""
+    try:
+        raw = os.fsencode(str(value))
+    except UnicodeEncodeError:
+        return None
+    return "".join(chr(byte) if byte in _NEOVIM_URI_SAFE else f"%{byte:02x}"
+                   for byte in raw)
+
+
+def lua_cache_filename(cache, sample):
+    """Return the file Neovim uses for a compiled Lua module, or None."""
+    encoded = _nvim_uri_encode(sample)
+    if encoded is None:
+        return None
+    # vim.loader appends 'c' to '<name>.lua' and '.luac' otherwise.
+    suffix = "c" if encoded.endswith(".lua") else ".luac"
+    return Path(cache) / (encoded + suffix)
+
+
+def _path_limit(path, name, default):
+    probe = Path(path)
+    while True:
+        try:
+            if probe.exists():
+                break
+        except OSError:
+            pass
+        if probe == probe.parent:
+            break
+        probe = probe.parent
+    try:
+        return os.pathconf(probe, name)
+    except (OSError, ValueError):
+        return default
+
+
+def verify_lua_cache_path(runtime):
+    """Diagnose Neovim Lua cache limits using its real filename rule.
+
+    Neovim stores each compiled Lua module as one percent-encoded filename
+    below ``stdpath('cache')/luac``.  The *filename* is limited by NAME_MAX;
+    the complete path is limited by PATH_MAX.  Checking the complete path
+    against NAME_MAX rejects valid long XDG cache roots.
     """
     cache = CACHE / "nvim/luac"
+    name_max = _path_limit(cache, "PC_NAME_MAX", 255)
+    path_max = _path_limit(cache, "PC_PATH_MAX", 4096)
     nvim_tree = "nvim-macos-arm64" if host.DARWIN else "nvim-linux-x86_64"
     samples = (
         runtime / "tools/nvim" / nvim_tree / "share/nvim/runtime/lua/vim/treesitter/languagetree.lua",
@@ -393,16 +436,21 @@ def verify_lua_cache_path(runtime):
         ROOT / "config/nvim/lua/renorm/bootstrap.lua",
     )
     for sample in samples:
-        encoded = urllib.parse.quote(str(sample), safe="")
-        try:
-            length = len(os.fsencode(str(cache / encoded)))
-        except UnicodeEncodeError:
+        filename = lua_cache_filename(cache, sample)
+        if filename is None:
             continue
-        if length > 255:
+        name_length = len(os.fsencode(filename.name))
+        if name_length > name_max:
             raise RuntimeError(
-                "Neovim cannot cache compiled Lua modules because the cache path is too long "
-                f"({length} bytes; limit 255). Use a shorter HOME or XDG_CACHE_HOME. "
-                f"Current cache: {cache}")
+                "Neovim cannot cache compiled Lua modules because the encoded cache "
+                f"filename is too long ({name_length} bytes; NAME_MAX is {name_max}). "
+                f"Use a shorter HOME or XDG_CACHE_HOME. Current cache: {cache}")
+        path_length = len(os.fsencode(str(filename)))
+        if path_length > path_max:
+            raise RuntimeError(
+                "Neovim cannot cache compiled Lua modules because the full cache path "
+                f"is too long ({path_length} bytes; PATH_MAX is {path_max}). "
+                f"Use a shorter HOME or XDG_CACHE_HOME. Current cache: {cache}")
 
 
 def editor_check(runtime, sync=False, mason_update_only=False):
@@ -858,6 +906,11 @@ def dependency_backend(deps, name, package, release, mode, conflicts):
     return "manual"
 
 
+def mason_executable_ready(path):
+    """An owned Mason executable is ready only when present and executable."""
+    return path.is_file() and os.access(path, os.X_OK)
+
+
 def setup_runtime(deps, selected, actions, policy, local, archives=None, rollback=None,
                   mason_selection=None, mason_update_only=False, drop=(), refresh=(),
                   prune_mason=()):
@@ -872,8 +925,9 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
     mason_selection = [name for name in mason_selection if name not in prune_mason]
     stamp = RUNTIME_DATA / ".locks"
     digest = lock_hash(mason_selection)
-    ready = all((RUNTIME_DATA / "mason/bin" / deps.mason.get(name, {}).get("executable", "")).is_file()
-                for name in mason_selection)
+    ready = all(mason_executable_ready(
+        RUNTIME_DATA / "mason/bin" / deps.mason.get(name, {}).get("executable", ""))
+        for name in mason_selection)
     sync = not local and (not stamp.is_file() or stamp.read_text() != digest
                           or (not mason_update_only and not ready))
     choices = {name: deps.encode(path) for name, path in selected.items() if path is not None}
@@ -938,7 +992,7 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
                 package = stage / "mason/packages" / name
                 executable = stage / "mason/bin" / info["executable"]
                 if (package.is_dir() and not package.is_symlink()
-                        and (not executable.is_file() or not os.access(executable, os.X_OK))):
+                        and not mason_executable_ready(executable)):
                     shutil.rmtree(package)
                     bin_dir = stage / "mason/bin"
                     if bin_dir.is_dir():

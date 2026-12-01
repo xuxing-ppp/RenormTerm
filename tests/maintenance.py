@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -584,10 +585,83 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn("Refresh typst:", output)
         self.assertIn("Blocked: Commit local changes", output)
 
-    def test_long_lua_cache_path_is_reported_clearly(self):
-        self.app.CACHE = Path("/private/tmp") / ("cache-" + "x" * 300)
-        with self.assertRaisesRegex(RuntimeError, "cache path is too long"):
+    def test_lua_cache_filename_matches_neovim_uri_encoding(self):
+        self.assertEqual(
+            self.app.lua_cache_filename(Path("/cache"), Path("/a/b.lua")),
+            Path("/cache/%2fa%2fb.luac"))
+        self.assertEqual(
+            self.app.lua_cache_filename(Path("/cache"), Path("/a/b.txt")),
+            Path("/cache/%2fa%2fb.txt.luac"))
+
+    def test_long_cache_root_uses_name_max_not_path_max(self):
+        # A valid long XDG cache root may push the complete cache path beyond
+        # 255 bytes while the encoded cache filename stays within NAME_MAX.
+        self.app.CACHE = self.base / ("cache-" + "x" * 100) / ("nested-" + "y" * 100)
+        self.assertGreater(len(str(self.app.CACHE)), 255)
+        self.app.verify_lua_cache_path(self.app.RUNTIME_DATA)
+
+    def test_overlong_encoded_cache_filename_is_reported(self):
+        self.app.ROOT = Path("/private/tmp") / ("root-" + "x" * 200) / ("nested-" + "y" * 60)
+        with self.assertRaisesRegex(RuntimeError, "encoded cache filename is too long"):
             self.app.verify_lua_cache_path(self.app.RUNTIME_DATA)
+
+    def test_overlong_full_cache_path_is_reported(self):
+        self.app.CACHE = Path("/private/tmp") / "/".join("c" * 200 for _ in range(6))
+        with self.assertRaisesRegex(RuntimeError, "full cache path is too long"):
+            self.app.verify_lua_cache_path(self.app.RUNTIME_DATA)
+
+    def mason_runtime_case(self, state):
+        shutil.rmtree(self.app.RUNTIME_DATA, ignore_errors=True)
+        try:
+            (self.app.STATE / "dependencies.json").unlink()
+        except FileNotFoundError:
+            pass
+        runtime = self.runtime()
+        package, _receipt = self.receipt("ruff")
+        target = package / "ruff"
+        target.write_text("#!/bin/sh\nexit 0\n")
+        target.chmod(0o755)
+        deps = self.deps()
+        deps.sync_mason_records(["ruff"], before={})
+        self.selection({})
+        (runtime / "mason-selected.txt").write_text("ruff\n")
+        (runtime / ".locks").write_text(self.app.lock_hash(["ruff"]))
+        executable = runtime / "mason/bin/ruff"
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        if state == "normal":
+            executable.symlink_to("../packages/ruff/ruff")
+        elif state == "non-executable":
+            target.chmod(0o644)
+            executable.symlink_to("../packages/ruff/ruff")
+        elif state == "broken":
+            executable.symlink_to("../packages/ruff/missing")
+        return deps, package, runtime
+
+    def test_mason_executable_readiness_prevents_false_early_return(self):
+        cases = {"normal": True, "missing": False, "broken": False,
+                 "non-executable": False}
+        for state, package_exists in cases.items():
+            with self.subTest(state=state):
+                deps, package, runtime = self.mason_runtime_case(state)
+                checked = []
+                with patch.object(self.app, "editor_check",
+                                  lambda path, **kwargs: checked.append(path)):
+                    self.app.setup_runtime(
+                        deps, {}, {}, {"default": "private", "overrides": {}}, False,
+                        mason_selection=["ruff"])
+                self.assertEqual(package.exists(), package_exists)
+                self.assertEqual(checked[-1] == runtime, package_exists)
+
+    def test_update_does_not_restore_missing_optional_mason_tool(self):
+        deps, package, runtime = self.mason_runtime_case("missing")
+        checked = []
+        with patch.object(self.app, "editor_check",
+                          lambda path, **kwargs: checked.append(path)):
+            self.app.setup_runtime(
+                deps, {}, {}, {"default": "private", "overrides": {}}, False,
+                mason_selection=["ruff"], mason_update_only=True)
+        self.assertTrue(package.exists())
+        self.assertEqual(checked[-1], runtime)
 
     def test_runtime_transaction_drops_private_tools_and_managed_mason_in_one_swap(self):
         self.save_config()
