@@ -60,6 +60,13 @@ class Context:
         self.saved = self.deps.saved()
         self.choices = dict(self.saved.get("selected", {}) or {})
         self._inventory = None
+        self._policies = {}
+
+    def policy(self, name):
+        """Resolve Configured/Effective policy through the dependency service."""
+        if name not in self._policies:
+            self._policies[name] = self.deps.policy_resolution(self.config, name)
+        return self._policies[name]
 
     def inventory(self):
         if self._inventory is None:
@@ -255,14 +262,462 @@ def _used_by(context, name):
     return list(context.usage.get(name, []))
 
 
-def status(app, config=None):
+def _package_category(catalog, name):
+    if name in catalog.core:
+        return "core"
+    if name in catalog.mason:
+        return "language-tools"
+    for language in catalog.languages.values():
+        for tools in language.get("components", {}).values():
+            if name in tools:
+                return "language-tools"
+    return "optional"
+
+
+def _package_relations(catalog, config, platform):
+    """Map packages to features, language components and runtime relationships."""
+    usage = catalog.tool_usage(config)
+    features, components = {}, {}
+    for identifier in catalog.enabled_features(config):
+        feature = catalog.features[identifier]
+        if not catalog.feature_applies(feature, platform):
+            continue
+        for tool in feature.get("tools", []):
+            features.setdefault(tool, []).append(
+                {"id": identifier, "name": feature["name"]})
+    for identifier, roles in catalog.enabled_components(config).items():
+        language = catalog.languages[identifier]
+        for role in sorted(roles):
+            for tool in language.get("components", {}).get(role, []):
+                components.setdefault(tool, []).append({
+                    "language": identifier, "language_name": language["name"],
+                    "role": role, "label": f"{language['name']} {role.upper()}",
+                })
+    return {"usage": usage, "features": features, "components": components}
+
+
+def _catalog_relations(catalog, platform):
+    """Static Catalog associations used for impact analysis and search."""
+    features, components = {}, {}
+    for feature in catalog.features.values():
+        if not catalog.feature_applies(feature, platform):
+            continue
+        for tool in feature.get("tools", []):
+            features.setdefault(tool, []).append(
+                {"id": feature["id"], "name": feature["name"]})
+    for identifier, language in catalog.languages.items():
+        for role, tools in language.get("components", {}).items():
+            for tool in tools:
+                components.setdefault(tool, []).append({
+                    "language": identifier, "language_name": language["name"],
+                    "role": role, "label": f"{language['name']} {role.upper()}",
+                })
+    return {"features": features, "components": components}
+
+
+def _runtime_links(catalog, name):
+    return list(catalog.mason.get(name, {}).get("runtime", []))
+
+
+def _dependent_packages(catalog, name):
+    result = []
+    for package, info in catalog.mason.items():
+        if name in info.get("runtime", []) and package not in result:
+            result.append(package)
+    return sorted(result)
+
+
+def inventory(app, config=None, base_config=None, context=None):
+    """Return one logical record per supported, installed or retained package.
+
+    Installation evidence always comes from the real environment. Applied and
+    staged requirements only decide whether a package is Missing, Unused or
+    Not Installed; they never make a package look installed.
+    """
+    context = context or Context(app, config)
+    active = context.config
+    if base_config is None:
+        try:
+            base_config, _source = renorm_config.load_or_migrate(
+                app, context.catalog, context.platform)
+        except (OSError, RuntimeError, AttributeError):
+            base_config = active
+    platform = context.platform
+    catalog = context.catalog
+    deps = context.deps
+    report = status(app, active, context=context)
+    applied_required = catalog.required_tools(base_config, platform)
+    staged_required = catalog.required_tools(active, platform)
+    applied_links = _package_relations(catalog, base_config, platform)
+    staged_links = _package_relations(catalog, active, platform)
+    catalog_links = _catalog_relations(catalog, platform)
+
+    supported_names = (set(deps.names) | set(deps.mason) | set(deps.releases)
+                       | set(deps.libraries))
+    applied_required = {name for name in applied_required if name in supported_names}
+    staged_required = {name for name in staged_required if name in supported_names}
+    tool_states = {item["name"]: item for item in report.get("tools", [])}
+    mason_required = {item["name"]: item for item in
+                      report.get("mason", {}).get("required_detail", [])}
+    unused_private = {item["name"]: item for item in report.get("unused_private", [])}
+    unused_mason = {item["name"]: item for item in
+                    report.get("mason", {}).get("managed_unused", [])
+                    + report.get("mason", {}).get("manual", [])}
+    shared_records = {item["name"]: item for item in report.get("shared", [])}
+    private_tools = deps.private_tools(with_size=True)
+    mason_packages = deps.mason_receipts(with_size=True)
+    unknown_mason = set(deps.mason_unknown())
+    duplicate_names = {item["name"] for item in report.get("duplicates", [])}
+    refresh_names = (set(report.get("update", {}).get("refresh_private", []))
+                     | set(report.get("update", {}).get("refresh_shared", [])))
+
+    records = {}
+
+    def ensure(name):
+        if name in records:
+            return records[name]
+        resolution = context.policy(name)
+        record = {
+            "name": name,
+            "label": deps.mason.get(name, {}).get("label", name),
+            "category": _package_category(catalog, name),
+            "supported": name in supported_names,
+            "applied_required": bool(name in applied_required and name in supported_names),
+            "staged_required": bool(name in staged_required and name in supported_names),
+            "installed": False,
+            "compatible": True,
+            "evidence": False,
+            "source": None,
+            "backend": None,
+            "ownership": None,
+            "path": None,
+            "version": None,
+            "size": None,
+            "error": "",
+            "policy": resolution,
+            "candidates": [],
+            "runtime_dependencies": _runtime_links(catalog, name),
+            "dependents": _dependent_packages(catalog, name),
+            "features": [],
+            "components": [],
+            "catalog_features": list(catalog_links["features"].get(name, [])),
+            "catalog_components": list(catalog_links["components"].get(name, [])),
+            "used_by": [],
+            "used_by_applied": list(applied_links["usage"].get(name, [])),
+            "used_by_staged": list(staged_links["usage"].get(name, [])),
+            "missing": False,
+            "unused": False,
+            "damaged": False,
+            "policy_incompatible": False,
+            "needs_update": name in refresh_names,
+            "duplicate": name in duplicate_names,
+            "needs_attention": False,
+        }
+        records[name] = record
+        return record
+
+    for name in sorted(set(catalog.tool_names()) | set(catalog.mason)):
+        if name in supported_names:
+            ensure(name)
+    for name in sorted(private_tools):
+        ensure(name)
+    for name in sorted(mason_packages):
+        ensure(name)
+    for name in sorted(unknown_mason):
+        ensure(name)
+    for name in sorted(shared_records):
+        ensure(name)
+    for name in sorted(set(tool_states) | set(mason_required) | set(unused_private)
+                       | set(unused_mason)):
+        if name in applied_required or name in staged_required or name in supported_names:
+            ensure(name)
+
+    def add_candidate(record, source, backend, ownership, version, path, **extra):
+        if not path:
+            return
+        candidate = {"source": source, "backend": backend, "ownership": ownership,
+                     "version": version, "path": str(path)}
+        candidate.update(extra)
+        key = (candidate["source"], candidate["path"])
+        identity = (candidate["source"], candidate["backend"], candidate["ownership"])
+        for item in record["candidates"]:
+            if (item["source"], item["path"]) == key:
+                if candidate["version"] is not None:
+                    item["version"] = candidate["version"]
+                return
+            if (item["source"], item["backend"], item["ownership"]) == identity:
+                # The same provider can expose both a package root and its
+                # executable. Keep one row and prefer executable/version evidence.
+                item["path"] = candidate["path"]
+                if candidate["version"] is not None:
+                    item["version"] = candidate["version"]
+                return
+        record["candidates"].append(candidate)
+
+    for name, item in private_tools.items():
+        record = ensure(name)
+        record["evidence"] = True
+        record["size"] = item.get("size")
+        add_candidate(record, "private", "Official Release", "renormterm",
+                      None, item.get("path"))
+    for name, item in mason_packages.items():
+        record = ensure(name)
+        record["evidence"] = True
+        owned = deps.mason_owned(name, mason_packages)
+        record["ownership"] = "renormterm" if owned else "user"
+        record["size"] = item.get("size")
+        record["version"] = item.get("version")
+        add_candidate(record, "private", "Mason",
+                      "renormterm" if owned else "user",
+                      item.get("version"), item.get("path"))
+    for name in unknown_mason:
+        record = ensure(name)
+        record["evidence"] = True
+        record["ownership"] = "unknown"
+        record["version"] = "unverified"
+        record["size"] = _size(deps.app.RUNTIME_DATA / "mason/packages" / name)
+    for name, item in shared_records.items():
+        record = ensure(name)
+        record["evidence"] = True
+        record["size"] = item.get("size")
+        add_candidate(record, "shared", item.get("backend") or "Official Release",
+                      item.get("ownership") or "renormterm", None, item.get("directory"))
+
+    for name, entry in tool_states.items():
+        record = ensure(name)
+        record["used_by"] = list(applied_links["usage"].get(name, []))
+        for candidate in entry.get("candidates", []):
+            add_candidate(record, candidate.get("source"), candidate.get("backend"),
+                          candidate.get("ownership"), candidate.get("version"),
+                          candidate.get("path"))
+        if entry.get("installed") and entry.get("source"):
+            record["evidence"] = True
+            record["installed"] = True
+            record["source"] = entry.get("source")
+            record["backend"] = entry.get("backend")
+            record["ownership"] = entry.get("ownership")
+            record["path"] = entry.get("path")
+            record["version"] = entry.get("version")
+            record["compatible"] = bool(entry.get("compatible", True))
+            record["error"] = entry.get("error") or ""
+            if entry.get("size") is not None:
+                record["size"] = entry.get("size")
+            add_candidate(record, entry.get("source"), entry.get("backend"),
+                          entry.get("ownership"), entry.get("version"), entry.get("path"))
+
+    for name, entry in mason_required.items():
+        record = ensure(name)
+        provider = deps.mason_provider(name, record["policy"]["effective"], stable=False)
+        if provider["provider"] in ("private", "shared"):
+            record["evidence"] = True
+            record["installed"] = True
+            record["source"] = provider["provider"]
+            record["backend"] = "Mason" if provider["provider"] == "private" else "External"
+            record["path"] = provider.get(provider["provider"])
+            record["version"] = provider.get("version")
+            record["compatible"] = True
+            if provider["provider"] == "private":
+                record["ownership"] = ("renormterm"
+                                       if deps.mason_owned(name, mason_packages) else "user")
+            else:
+                record["ownership"] = "user"
+            add_candidate(record, provider["provider"], record["backend"],
+                          record["ownership"], provider.get("version"),
+                          provider.get(provider["provider"]))
+        elif entry.get("installed"):
+            record["evidence"] = True
+            record["installed"] = True
+            record["source"] = entry.get("source")
+            record["backend"] = entry.get("backend")
+            record["path"] = entry.get("path")
+            record["version"] = entry.get("version")
+        else:
+            record["version"] = entry.get("version")
+            record["compatible"] = False
+            record["error"] = "installed package has no executable provider"
+        if record["source"] and record["source"] == "private":
+            record["ownership"] = ("renormterm"
+                                   if deps.mason_owned(name, mason_packages) else "user")
+        if entry.get("size") is not None:
+            record["size"] = entry.get("size")
+
+    for name, item in unused_private.items():
+        record = ensure(name)
+        record["evidence"] = True
+        record["installed"] = True
+        record["source"] = item.get("source") or "private"
+        record["backend"] = item.get("backend") or "Official Release"
+        record["ownership"] = item.get("ownership") or "renormterm"
+        record["path"] = item.get("path")
+        record["version"] = record["version"] or item.get("version")
+        record["size"] = item.get("size")
+        add_candidate(record, record["source"], record["backend"],
+                      record["ownership"], record["version"], record["path"])
+
+    for name, item in unused_mason.items():
+        record = ensure(name)
+        record["evidence"] = True
+        record["installed"] = True
+        record["source"] = item.get("source") or "private"
+        record["backend"] = item.get("backend") or "Mason"
+        record["ownership"] = item.get("ownership") or "unknown"
+        record["path"] = item.get("path")
+        record["version"] = item.get("version") or record["version"]
+        record["size"] = item.get("size")
+        add_candidate(record, record["source"], record["backend"],
+                      record["ownership"], record["version"], record["path"])
+
+    # Optional or disabled tools are not part of the required-tool scan. Use
+    # the existing dependency discovery helpers once per inventory refresh so a
+    # real external installation is never reported as "Not Installed".
+    for name, record in list(records.items()):
+        if (not record["supported"] or name in applied_required
+                or name in staged_required or name in deps.libraries):
+            continue
+        if name in deps.mason:
+            state = deps.mason_state(name)
+            for source, path in (("private", state["private"]),
+                                 ("shared", state["shared"])):
+                if not path:
+                    continue
+                owned = source == "private" and deps.mason_owned(name, mason_packages)
+                record["evidence"] = True
+                record["installed"] = True
+                record["compatible"] = True
+                if not record["source"]:
+                    record["source"] = source
+                    record["backend"] = "Mason" if source == "private" else "External"
+                    record["path"] = str(path)
+                    record["version"] = state["version"]
+                    record["ownership"] = ("renormterm" if owned
+                                           else "user")
+                add_candidate(record, source,
+                              "Mason" if source == "private" else "External",
+                              "renormterm" if owned else "user",
+                              state["version"], path)
+        else:
+            for candidate in deps.candidate_states(name):
+                record["evidence"] = True
+                record["installed"] = True
+                record["compatible"] = True
+                if not record["source"]:
+                    record["source"] = candidate.get("source")
+                    record["backend"] = candidate.get("backend")
+                    record["ownership"] = candidate.get("ownership")
+                    record["path"] = candidate.get("path")
+                    record["version"] = candidate.get("version")
+                    if candidate.get("size") is not None:
+                        record["size"] = candidate.get("size")
+                add_candidate(record, candidate.get("source"),
+                              candidate.get("backend"),
+                              candidate.get("ownership"),
+                              candidate.get("version"),
+                              candidate.get("path"))
+
+    for record in records.values():
+        name = record["name"]
+        resolution = record["policy"]
+        record["applied_required"] = bool(name in applied_required and record["supported"])
+        record["staged_required"] = bool(name in staged_required and record["supported"])
+        required = record["applied_required"] or record["staged_required"]
+        record["missing"] = bool(record["staged_required"] and not record["evidence"])
+        if record["evidence"] and not record["installed"]:
+            record["compatible"] = False
+        record["damaged"] = bool(record["evidence"] and not record["compatible"])
+        record["unused"] = bool(record["installed"] and not record["staged_required"])
+        record["policy_incompatible"] = bool(
+            resolution["explicit"] and resolution["configured"] in ("shared", "private")
+            and not resolution["capabilities"].get(resolution["configured"]))
+        if record["missing"]:
+            record["installed"] = False
+        record["needs_attention"] = bool(record["missing"] or record["damaged"]
+                                         or record["policy_incompatible"]
+                                         or record["needs_update"])
+        record["features"] = _merge_links(applied_links["features"].get(name, []),
+                                          staged_links["features"].get(name, []))
+        record["components"] = _merge_links(applied_links["components"].get(name, []),
+                                            staged_links["components"].get(name, []))
+        usage = list(record["used_by_staged"])
+        usage.extend(label + " (current)" for label in record["used_by_applied"]
+                     if label not in record["used_by_staged"])
+        usage = [label + (" (staged)" if label not in record["used_by_applied"]
+                          and label in record["used_by_staged"] else "")
+                 for label in usage]
+        record["used_by"] = usage
+        record["usage"] = {"applied": record["used_by_applied"],
+                           "staged": record["used_by_staged"]}
+        if not record["installed"] and not required:
+            record["status"] = "not-installed"
+        elif record["damaged"]:
+            record["status"] = "damaged"
+        elif record["missing"]:
+            record["status"] = "missing"
+        elif record["policy_incompatible"]:
+            record["status"] = "policy"
+        elif record["needs_update"]:
+            record["status"] = "update"
+        elif record["unused"]:
+            record["status"] = "unused"
+        else:
+            record["status"] = "installed"
+        record["status_label"] = {
+            "not-installed": "Not Installed", "damaged": "Damaged",
+            "missing": "Missing", "policy": "Policy issue", "update": "Needs update",
+            "unused": "Unused", "installed": "Installed",
+        }[record["status"]]
+        record["retained_manual"] = bool(
+            record["installed"] and record["backend"] == "Mason"
+            and record["ownership"] in ("user", "unknown") and not required)
+        if record["retained_manual"] and not required:
+            record["status_label"] = "Manual / unverified"
+        record["search_text"] = " ".join([
+            name, record["label"], record["category"], record["status_label"],
+            record["policy"]["effective"], record["policy"]["configured"],
+            record["source"] or "", record["backend"] or "",
+            *record["used_by"],
+            *(feature["name"] for feature in record["features"]),
+            *(component["label"] for component in record["components"]),
+            *(feature["name"] for feature in record["catalog_features"]),
+            *(component["label"] for component in record["catalog_components"]),
+            *record["runtime_dependencies"], *record["dependents"],
+        ]).lower()
+
+    packages = sorted(records.values(), key=lambda item: (item["label"].lower(), item["name"]))
+    return {
+        "platform": platform,
+        "packages": packages,
+        "by_name": records,
+        "summary": {
+            "total": len(packages),
+            "installed": sum(1 for item in packages if item["installed"]),
+            "missing": sum(1 for item in packages if item["missing"]),
+            "not_installed": sum(1 for item in packages
+                                 if item["status"] == "not-installed"),
+            "unused": sum(1 for item in packages if item["unused"]),
+            "attention": sum(1 for item in packages if item["needs_attention"]),
+        },
+        "applied_required": sorted(applied_required),
+        "staged_required": sorted(staged_required),
+    }
+
+
+def _merge_links(applied, staged):
+    applied_keys = {item.get("id") or item.get("label") for item in applied}
+    result = [dict(item, staged=False) for item in applied]
+    result.extend(dict(item, staged=True) for item in staged
+                  if (item.get("id") or item.get("label")) not in applied_keys)
+    return result
+
+
+
+def status(app, config=None, context=None):
     """Return the dependency inventory shared by ``renorm deps`` and the Manager.
 
     ``config`` may be a staged target configuration. Runtime installation and
     ownership evidence still comes from the real environment; only the set of
     tools that are planned to be required is taken from the staged config.
     """
-    context = Context(app, config)
+    context = context or Context(app, config)
     selected, _ = context.deps.scan(context.choices, quiet=True,
                                     names=sorted(context.required_names),
                                     policies=context.selection_policies())
@@ -278,8 +733,7 @@ def status(app, config=None):
             "name": name,
             "label": context.deps.mason.get(name, {}).get("label", name),
             "required": True,
-            "policy": context.config.get("dependencies", {}).get("overrides", {}).get(
-                name, context.config.get("dependencies", {}).get("default", "auto")),
+            "policy": context.policy(name)["effective"],
             "used_by": _used_by(context, name),
             "installed": name in installed and state is not None,
             "duplicate": name in duplicate_names,
@@ -363,8 +817,7 @@ def status(app, config=None):
             missing_mason.append(name)
         required_mason.append({
             "name": name, "label": state["label"],
-            "policy": context.config.get("dependencies", {}).get("overrides", {}).get(
-                name, context.config.get("dependencies", {}).get("default", "auto")),
+            "policy": context.policy(name)["effective"],
             "installed": private or shared_state,
             "source": "private" if private else "shared" if shared_state else None,
             "backend": "Mason" if private else "External" if shared_state else None,
@@ -374,7 +827,8 @@ def status(app, config=None):
             "version": state["version"],
             "compatible": private or shared_state,
             "used_by": _used_by(context, name),
-            "size": _size(state["private"]) if private and state["private"] else None,
+            "size": (_size(context.deps.app.RUNTIME_DATA / "mason/packages" / name)
+                     if private else None),
         })
 
     return _json({

@@ -417,38 +417,51 @@ class Dependencies:
             "apt_available": apt_available,
         }
 
-    def effective_policy(self, config, name):
-        """Resolve the policy for one tool without executing unsupported defaults.
+    def policy_resolution(self, config, name, capabilities=None):
+        """Resolve Configured and Effective policy for one tool.
 
-        An explicit per-tool override is always preserved. A global default that
-        has no backend for this tool resolves to Auto so a newly added tool does
-        not start with an impossible installation plan. Auto still selects only
-        providers that are available for the tool.
+        This is the single policy rule shared by the CLI, the Manager and the
+        maintenance reports. An explicit per-tool override is always preserved.
+        A global default that has no backend for this tool resolves to Auto so a
+        newly added tool does not start with an impossible installation plan.
+        Auto still selects only providers that are available for the tool.
         """
-        policy = config.get("dependencies", {})
-        overrides = policy.get("overrides", {})
-        if name in overrides:
-            return overrides[name]
+        capabilities = capabilities if capabilities is not None else self.policy_capabilities(name)
+        policy = config.get("dependencies", {}) or {}
+        overrides = policy.get("overrides", {}) or {}
         default = policy.get("default", "auto")
-        if default in ("shared", "private"):
-            capabilities = self.policy_capabilities(name)
-            if not capabilities.get(default):
-                return "auto"
-        return default
+        explicit = name in overrides
+        configured = overrides[name] if explicit else default
+        effective = configured
+        supported = capabilities.get(configured)
+        exception = None
+        if not explicit and configured in ("shared", "private") and not supported:
+            effective = "auto"
+            exception = (f"Default {configured.title()} is not supported by {name}; "
+                         f"Auto is used for this tool.")
+        options = ["auto"]
+        for candidate in ("shared", "private"):
+            if capabilities.get(candidate):
+                options.append(candidate)
+        return {
+            "name": name,
+            "configured": configured,
+            "effective": effective,
+            "explicit": explicit,
+            "default": default,
+            "supported": bool(supported) if configured in ("shared", "private") else True,
+            "exception": exception,
+            "options": options,
+            "capabilities": capabilities,
+        }
+
+    def effective_policy(self, config, name):
+        """Return only the Effective Policy for compatibility with existing callers."""
+        return self.policy_resolution(config, name)["effective"]
 
     def policy_exception(self, config, name):
         """Describe a global default that was not usable for this specific tool."""
-        policy = config.get("dependencies", {})
-        if name in policy.get("overrides", {}):
-            return None
-        default = policy.get("default", "auto")
-        if default not in ("shared", "private"):
-            return None
-        capabilities = self.policy_capabilities(name)
-        if capabilities.get(default):
-            return None
-        return (f"Default {default.title()} is not supported by {name}; "
-                f"Auto is used for this tool.")
+        return self.policy_resolution(config, name)["exception"]
 
     def mason_provider(self, name, policy, stable=False):
         """Resolve the provider for one Mason language tool.

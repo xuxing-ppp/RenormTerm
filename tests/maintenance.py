@@ -198,6 +198,98 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(private.is_file() and shared.is_file())
         self.assertTrue(package.is_dir() and manual.is_dir())
 
+    def test_inventory_deduplicates_packages_and_exposes_relations(self):
+        config = self.save_config("typst_preview")
+        config["languages"]["toml"] = {"lsp": True, "formatter": True}
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        private = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
+        shared = fake_tool(self.app.ENTRY.parent / "typst")
+        self.selection({"typst": "tools/typst/typst"})
+        package, _ = self.receipt("ruff")
+        manual, _ = self.receipt("marksman", "2026-02-08")
+        unknown = self.app.RUNTIME_DATA / "mason/packages/mystery"
+        unknown.mkdir(parents=True)
+        deps = self.deps()
+        meta = deps.mason_receipts()["ruff"]
+        deps.records["mason"] = {"ruff": {key: meta[key] for key in
+                                          ("source", "version", "receipt_sha256")}}
+        deps.store()
+
+        report = maintenance.inventory(self.app)
+        names = [item["name"] for item in report["packages"]]
+        self.assertEqual(len(names), len(set(names)))
+        typst = report["by_name"]["typst"]
+        self.assertEqual(typst["category"], "optional")
+        self.assertEqual(typst["source"], "private")
+        self.assertEqual({item["source"] for item in typst["candidates"]},
+                         {"private", "shared"})
+        self.assertTrue(typst["applied_required"])
+        self.assertIn("Typst Preview", typst["used_by"])
+
+        taplo = report["by_name"]["taplo"]
+        self.assertEqual(taplo["category"], "language-tools")
+        self.assertIn("TOML LSP", taplo["used_by"])
+        self.assertIn("TOML FORMATTER", taplo["used_by"])
+        self.assertIn("node", report["by_name"])
+        self.assertIn("pyright", report["by_name"]["node"]["dependents"])
+
+        self.assertTrue(report["by_name"]["termpdf"]["missing"])
+        self.assertTrue(report["by_name"]["tinymist"]["missing"])
+        self.assertEqual(report["by_name"]["ruff"]["status"], "unused")
+        self.assertTrue(report["by_name"]["ruff"]["retained_manual"] is False)
+        self.assertTrue(report["by_name"]["marksman"]["retained_manual"])
+        self.assertEqual(report["by_name"]["mystery"]["ownership"], "unknown")
+        self.assertTrue(report["by_name"]["mystery"]["retained_manual"])
+        self.assertTrue(report["by_name"]["mystery"]["installed"])
+        self.assertTrue(private.is_file() and shared.is_file()
+                        and package.is_dir() and manual.is_dir())
+
+    def test_inventory_separates_applied_and_staged_requirements(self):
+        base = self.save_config("pdf_preview")
+        staged = json.loads(json.dumps(base))
+        staged["languages"]["latex"] = {"lsp": True, "formatter": True, "linter": True}
+        staged["features"]["pdf_preview"] = False
+        staged["preset"] = "custom"
+        report = maintenance.inventory(self.app, staged, base_config=base)
+        texlab = report["by_name"]["texlab"]
+        self.assertFalse(texlab["applied_required"])
+        self.assertTrue(texlab["staged_required"])
+        self.assertTrue(texlab["missing"])
+        self.assertIn("LaTeX LSP (staged)", texlab["used_by"])
+        termpdf = report["by_name"]["termpdf"]
+        self.assertTrue(termpdf["applied_required"])
+        self.assertFalse(termpdf["staged_required"])
+
+    def test_status_and_inventory_use_the_dependency_policy_resolution(self):
+        config = self.save_config()
+        config["languages"]["python"]["lsp"] = True
+        config["dependencies"]["default"] = "private"
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        deps = renorm_deps.Dependencies(self.app)
+        resolution = deps.policy_resolution(config, "node")
+        self.assertEqual(resolution["configured"], "private")
+        self.assertEqual(resolution["effective"], "auto")
+        self.assertFalse(resolution["explicit"])
+        report = maintenance.status(self.app)
+        node = next(item for item in report["tools"] if item["name"] == "node")
+        self.assertEqual(node["policy"], resolution["effective"])
+        inventory = maintenance.inventory(self.app)
+        self.assertEqual(inventory["by_name"]["node"]["policy"]["effective"],
+                         resolution["effective"])
+
+    def test_inventory_omits_tools_unsupported_on_the_current_platform(self):
+        config = self.save_config("image_preview")
+        with patch.object(self.app.host, "DARWIN", True), \
+                patch.object(self.app.host, "LINUX", False):
+            report = maintenance.inventory(self.app, config)
+        self.assertNotIn("timg", report["by_name"])
+        self.assertNotIn("gio", report["by_name"])
+        self.assertNotIn("systemctl", report["by_name"])
+        self.assertNotIn("timg", report["staged_required"])
+        self.assertNotIn("gio", report["staged_required"])
+
     def test_prune_plan_only_selects_owned_private_and_managed_mason(self):
         self.runtime()
         fake_tool(self.app.RUNTIME_DATA / "tools/pandoc/pandoc")
@@ -593,21 +685,35 @@ class MaintenanceTests(unittest.TestCase):
             self.app.lua_cache_filename(Path("/cache"), Path("/a/b.txt")),
             Path("/cache/%2fa%2fb.txt.luac"))
 
+    def path_limits(self, name_max=255, path_max=4096):
+        """Use fixed filesystem limits so the test does not depend on the host OS."""
+        def pathconf(_path, name):
+            return {"PC_NAME_MAX": name_max, "PC_PATH_MAX": path_max}[name]
+        return patch.object(self.app.os, "pathconf", side_effect=pathconf)
+
     def test_long_cache_root_uses_name_max_not_path_max(self):
         # A valid long XDG cache root may push the complete cache path beyond
         # 255 bytes while the encoded cache filename stays within NAME_MAX.
         self.app.CACHE = self.base / ("cache-" + "x" * 100) / ("nested-" + "y" * 100)
         self.assertGreater(len(str(self.app.CACHE)), 255)
-        self.app.verify_lua_cache_path(self.app.RUNTIME_DATA)
+        with self.path_limits():
+            self.app.verify_lua_cache_path(self.app.RUNTIME_DATA)
 
     def test_overlong_encoded_cache_filename_is_reported(self):
         self.app.ROOT = Path("/private/tmp") / ("root-" + "x" * 200) / ("nested-" + "y" * 60)
-        with self.assertRaisesRegex(RuntimeError, "encoded cache filename is too long"):
-            self.app.verify_lua_cache_path(self.app.RUNTIME_DATA)
+        with self.path_limits():
+            with self.assertRaisesRegex(RuntimeError, "encoded cache filename is too long"):
+                self.app.verify_lua_cache_path(self.app.RUNTIME_DATA)
 
     def test_overlong_full_cache_path_is_reported(self):
-        self.app.CACHE = Path("/private/tmp") / "/".join("c" * 200 for _ in range(6))
-        with self.assertRaisesRegex(RuntimeError, "full cache path is too long"):
+        self.app.CACHE = Path("/cache") / ("c" * 200)
+        with self.path_limits(path_max=300):
+            with self.assertRaisesRegex(RuntimeError, "full cache path is too long"):
+                self.app.verify_lua_cache_path(self.app.RUNTIME_DATA)
+
+    def test_indeterminate_pathconf_limits_use_safe_defaults(self):
+        self.app.CACHE = Path("/cache")
+        with patch.object(self.app.os, "pathconf", return_value=-1):
             self.app.verify_lua_cache_path(self.app.RUNTIME_DATA)
 
     def mason_runtime_case(self, state):
@@ -1072,6 +1178,8 @@ class MaintenanceTests(unittest.TestCase):
             mason_owned=lambda name, packages=None: name == "ruff",
             mason_unknown=lambda: [],
             duplicates=lambda names: [],
+            policy_resolution=lambda config, name, capabilities=None: {
+                "effective": "auto"},
         )
         options = SimpleNamespace(config_data=config, update=False, local=False, dry_run=True,
                                   mode=None, dep=[], preset=None, feature=[], language=[],

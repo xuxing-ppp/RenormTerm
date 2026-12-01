@@ -468,15 +468,15 @@ Keep manually installed Mason packages: ruff
         ui._nav_positions = {5: 2}
         with patch.object(curses, "getmouse", return_value=(0, 4, 5, 0, curses.BUTTON1_PRESSED)):
             ui._mouse()
-        self.assertEqual(ui.section, ("dependencies", None))
+        self.assertEqual(ui.section, ("packages", "all"))
         self.assertEqual(ui.focus, "nav")
-        ui.section = ("dependencies", "core")
+        ui.section = ("packages", "all")
         ui._row_positions = {10: 1}
-        ui.views[("dependencies", "core")] = {"index": 0, "offset": 0}
+        ui.views[("packages", "all")] = {"index": 0, "offset": 0}
         with patch.object(curses, "getmouse", return_value=(0, 30, 10, 0, curses.BUTTON1_PRESSED)):
             ui._mouse()
         self.assertEqual(ui.focus, "content")
-        self.assertEqual(ui.views[("dependencies", "core")]["index"], 1)
+        self.assertEqual(ui.views[("packages", "all")]["index"], 1)
         ui.focus = "content"
         ui._row_positions = {8: 1}
         with patch.object(curses, "getmouse", return_value=(0, 4, 8, 0, curses.BUTTON4_PRESSED)):
@@ -578,15 +578,32 @@ Keep manually installed Mason packages: ruff
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
+        capabilities = {
+            "auto": True, "shared": True, "private": False,
+            "shared_backend": True, "private_backend": False,
+            "shared_existing": True, "private_existing": False, "release": False,
+            "brew": False, "apt": True, "mason": False,
+            "brew_available": False, "apt_available": True}
+
+        def policy_resolution(config, name, capabilities=None):
+            policy = config.get("dependencies", {}) or {}
+            overrides = policy.get("overrides", {}) or {}
+            default = policy.get("default", "auto")
+            explicit = name in overrides
+            configured = overrides[name] if explicit else default
+            effective = configured
+            if (not explicit and configured in ("shared", "private")
+                    and not capabilities.get(configured)):
+                effective = "auto"
+            return {"configured": configured, "effective": effective,
+                    "explicit": explicit, "capabilities": capabilities,
+                    "exception": None}
+
         ui._required = lambda config: {"node"}
         ui._deps = lambda: SimpleNamespace(
             names={"node"}, mason={},
-            policy_capabilities=lambda name: {
-                "auto": True, "shared": True, "private": False,
-                "shared_backend": True, "private_backend": False,
-                "shared_existing": True, "private_existing": False, "release": False,
-                "brew": False, "apt": True, "mason": False,
-                "brew_available": False, "apt_available": True})
+            policy_capabilities=lambda name: capabilities,
+            policy_resolution=policy_resolution)
         ui.stage["dependencies"]["default"] = "private"
         # A shared-only tool with no explicit override resolves to Auto instead
         # of producing an impossible default. The global default is unchanged.
@@ -624,80 +641,66 @@ Keep manually installed Mason packages: ruff
                          {"lsp": True, "formatter": True, "linter": True})
         self.assertNotEqual(ui.stage["features"]["git"], ui.base_config["features"]["git"])
 
-    def test_dependencies_show_staged_latex_tools_before_apply(self):
+    def test_packages_show_staged_latex_tools_before_apply(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
         ui.stage["languages"]["latex"] = {"lsp": True, "formatter": True, "linter": True}
-        ui.section = ("dependencies", "language-tools")
-        blocks = ui._dependency_blocks()
-        rows = {(row.get("payload") or {}).get("name"): row for row in blocks
-                if row.get("type") == "table_row"}
+        ui.section = ("packages", "language-tools")
+        records = {record["name"]: record for record in ui._filtered_packages()}
         for name in ("texlab", "tex-fmt", "chktex"):
-            self.assertIn(name, rows)
+            self.assertIn(name, records)
+            self.assertTrue(records[name]["staged_required"])
         for name in ("texlab", "tex-fmt"):
-            self.assertFalse(rows[name]["payload"]["entry"]["installed"])
-            self.assertEqual(rows[name]["cells"][2], "Missing")
-            self.assertEqual(rows[name]["cells"][3], "Missing")
+            self.assertFalse(records[name]["installed"])
+            self.assertTrue(records[name]["missing"])
+            self.assertEqual(records[name]["status_label"], "Missing")
         # ChkTeX reflects the real shared MacTeX installation when present.
-        chktex = rows["chktex"]["payload"]["entry"]
-        self.assertEqual(chktex["used_by"], ["LaTeX LINTER"])
+        chktex = records["chktex"]
+        self.assertTrue(any(label.startswith("LaTeX LINTER") for label in chktex["used_by"]))
         if chktex["installed"]:
             self.assertEqual(chktex["source"], "shared")
         else:
-            self.assertEqual(rows["chktex"]["cells"][2], "Missing")
+            self.assertEqual(chktex["status_label"], "Missing")
         self.assertEqual(ui._config_diff()["components"],
                          [("LaTeX LSP", True), ("LaTeX FORMATTER", True),
                           ("LaTeX LINTER", True)])
-        ui.section = ("dependencies", "optional")
-        optional = [row["cells"][0] for row in ui._dependency_blocks()
-                    if row.get("type") == "table_row"]
+        ui.section = ("packages", "optional")
+        optional = {record["name"] for record in ui._filtered_packages()}
         self.assertNotIn("chktex", optional)
 
-    def test_dependencies_show_enabled_mason_and_disabled_private_tools(self):
+    def test_packages_filter_by_category_status_and_search(self):
         from renorm_manager_ui import ManagerUI
+
+        def record(name, label, category, status="not-installed", installed=False,
+                   unused=False, text=""):
+            return {"name": name, "label": label, "category": category,
+                    "status": status, "status_label": status.replace("-", " ").title(),
+                    "installed": installed, "unused": unused, "needs_attention": False,
+                    "search_text": f"{name} {label} {text}".lower()}
+
         ui = ManagerUI(self.app)
         ui.session = None
-        status = {
-            "python": {"effective": {"source": "uv", "version": "3.12.16",
-                                     "backend": "External", "ownership": "user"},
-                       "configuration": {"mode": "auto"}},
-            "tools": [{"name": "nvim", "label": "Neovim", "source": "private",
-                       "backend": "Official Release", "ownership": "renormterm",
-                       "version": "NVIM v0.12.6", "installed": True,
-                       "used_by": ["Core editor"]}],
-            "mason": {
-                "required": ["pyright"],
-                "required_detail": [{"name": "pyright", "label": "Pyright",
-                                     "source": "shared", "backend": "External",
-                                     "ownership": "user", "path": "/shared/pyright-langserver",
-                                     "version": "1.1.414", "installed": True,
-                                     "compatible": True, "used_by": ["Python LSP"],
-                                     "size": 10}],
-                "managed_unused": [], "manual": [],
-            },
-            "unused_private": [{"name": "pandoc", "path": "/runtime/tools/pandoc/pandoc",
-                                "size": 100, "source": "private",
-                                "backend": "Official Release", "ownership": "renormterm"}],
-            "shared": [], "duplicates": [],
-        }
-        ui._status = lambda: status
-        ui._deps = lambda: SimpleNamespace(names={"nvim"}, releases={})
-        ui._tool_entries = lambda config: ({"nvim": status["tools"][0],
-                                            "pyright": status["mason"]["required_detail"][0]},
-                                           ["nvim", "pyright"])
-        ui._required = lambda config: {"nvim", "pyright"}
-        ui._usage = lambda config: {"nvim": ["Core editor"], "pyright": ["Python LSP"]}
-        ui.section = ("dependencies", "optional")
-        optional = ui._dependency_blocks()
-        labels = [row.get("cells", [""])[0] for row in optional
-                  if row.get("type") == "table_row"]
-        self.assertTrue(any("pandoc" in label for label in labels))
-        ui.section = ("dependencies", "language-tools")
-        language = ui._dependency_blocks()
-        labels = [row.get("cells", [""])[0] for row in language
-                  if row.get("type") == "table_row"]
-        self.assertTrue(any("pyright" in label.lower() for label in labels))
+        ui._package_records = lambda: [
+            record("pandoc", "Pandoc", "optional", "unused", True, unused=True,
+                   text="Document Preview"),
+            record("pyright", "Pyright", "language-tools", "installed", installed=True,
+                   text="Python Language Server"),
+            record("feroxbuster", "Feroxbuster", "optional"),
+        ]
+        ui.section = ("packages", "optional")
+        self.assertEqual([item["name"] for item in ui._filtered_packages()],
+                         ["pandoc", "feroxbuster"])
+        ui.section = ("packages", "language-tools")
+        self.assertEqual([item["name"] for item in ui._filtered_packages()], ["pyright"])
+        ui.section = ("packages", "all")
+        ui._package_search = "python server"
+        self.assertEqual([item["name"] for item in ui._filtered_packages()], ["pyright"])
+        ui._package_search = ""
+        ui._package_status = "unused"
+        self.assertEqual([item["name"] for item in ui._filtered_packages()], ["pandoc"])
+        ui._package_status = "not-installed"
+        self.assertEqual([item["name"] for item in ui._filtered_packages()], ["feroxbuster"])
 
     def test_policy_options_follow_unified_backend_capabilities(self):
         from renorm_manager_ui import ManagerUI
@@ -712,36 +715,51 @@ Keep manually installed Mason packages: ruff
         self.assertIn("private", ui._policy_options("pyright"))
         self.assertNotIn("shared", ui._policy_options("pyright"))
 
-    def test_tree_navigation_expands_groups_and_keeps_staged_state(self):
+    def test_primary_navigation_remembers_secondary_tabs(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
         self.assertEqual([item["label"] for item in ui._nav()],
-                         ["Overview", "Features", "Dependencies", "Maintenance"])
+                         ["Overview", "Features", "Packages", "Maintenance"])
         ui._open_page("features")
         self.assertEqual(ui.section, ("features", "language"))
-        self.assertIn("features", ui.nav_expanded)
-        self.assertIn("Language Support", [item["label"] for item in ui._nav()])
+        ui._switch_tab(1)
+        self.assertEqual(ui.section, ("features", "preview"))
+        self.assertEqual(ui.focus, "tabs")
         ui.stage["languages"]["python"]["lsp"] = not ui.base_config["languages"]["python"]["lsp"]
         self.assertTrue(ui._nav_staged(("features", "language")))
-        self.assertTrue(ui._nav_staged(("features", None)))
+        self.assertTrue(ui._page_staged("features"))
+        self.assertFalse(ui._page_staged("packages"))
+        ui._open_page("packages")
+        self.assertEqual(ui.section, ("packages", "all"))
+        ui._switch_tab(3)
+        self.assertEqual(ui.section, ("packages", "language-tools"))
+        ui._open_page("features")
+        self.assertEqual(ui.section, ("features", "preview"))
+        ui._open_page("packages")
+        self.assertEqual(ui.section, ("packages", "language-tools"))
         ui.focus = "nav"
         ui.nav_index = next(index for index, item in enumerate(ui._nav())
-                            if item["label"] == "Features")
+                            if item["label"] == "Maintenance")
         ui._activate_current()
-        self.assertNotIn("features", ui.nav_expanded)
-        self.assertEqual(ui.section, ("features", None))
-        self.assertTrue(ui._nav_staged(("features", None)))
+        self.assertEqual(ui.section, ("maintenance", "update"))
+        self.assertEqual(ui.focus, "content")
 
     def test_tool_policy_marker_is_rendered_next_to_policy(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
         ui.stage["dependencies"]["overrides"]["nvim"] = "shared"
-        entry = {"label": "Neovim", "source": "private", "version": "0.12.6",
-                 "installed": True, "backend": "Official Release",
-                 "ownership": "renormterm", "used_by": ["Core editor"]}
-        row = ui._tool_row("nvim", entry)
+        record = {
+            "name": "nvim", "label": "Neovim", "kind": "package", "category": "core",
+            "supported": True, "applied_required": True, "staged_required": True,
+            "installed": True, "source": "private", "backend": "Official Release",
+            "ownership": "renormterm", "version": "0.12.6", "status": "installed",
+            "status_label": "Installed", "retained_manual": False,
+            "policy": {"configured": "shared", "effective": "shared", "explicit": True,
+                       "exception": None, "capabilities": {}},
+        }
+        row = ui._package_row(record)
         lines = ui._display_block(row, 120, False)
         segments = lines[0][0]
         text = "".join(part for part, _role in segments)
@@ -750,6 +768,156 @@ Keep manually installed Mason packages: ruff
         self.assertTrue(any(role == "warning" and ui._glyph("●", "*") in part
                             for part, role in segments))
         self.assertNotIn("Neovim " + ui._glyph("●", "*"), text)
+
+    def test_manager_matches_dependency_policy_resolution(self):
+        from renorm_manager_ui import ManagerUI
+        config = self.catalog.default_config()
+        config["languages"]["python"]["lsp"] = True
+        config["dependencies"]["default"] = "private"
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        ui = ManagerUI(self.app)
+        ui.session = None
+        deps = renorm_deps.Dependencies(self.app)
+        resolution = deps.policy_resolution(config, "node")
+        self.assertEqual(ui._effective_policy(ui.stage, "node"), resolution["effective"])
+        self.assertEqual(ui._policy_exception(ui.stage, "node"), resolution["exception"])
+        report = renorm_maintenance.status(self.app, config)
+        node = next(item for item in report["tools"] if item["name"] == "node")
+        self.assertEqual(node["policy"], resolution["effective"])
+        self.assertEqual(ui.stage["dependencies"]["default"], "private")
+
+    def test_package_search_input_does_not_trigger_global_shortcuts(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._screen = SimpleNamespace(getmaxyx=lambda: (35, 120))
+        ui._open_page("packages")
+        self.assertFalse(ui._handle("/"))
+        self.assertTrue(ui._package_editing)
+        for key in ("t", "a", "p", "l", "o", "q"):
+            ui._handle(key)
+        self.assertEqual(ui._package_search, "taploq")
+        self.assertTrue(ui._handle("\x7f") is False)
+        self.assertEqual(ui._package_search, "taplo")
+        ui._handle("\x1b")
+        self.assertFalse(ui._package_editing)
+        ui._handle("s")
+        self.assertEqual(ui._package_status, "installed")
+
+    def test_secondary_tab_focus_cycle_and_overview_skips_tabs(self):
+        import curses
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._screen = SimpleNamespace(getmaxyx=lambda: (35, 120))
+        ui._open_page("packages")
+        self.assertEqual(ui.focus, "content")
+        ui._cycle_focus(1)
+        self.assertEqual(ui.focus, "nav")
+        ui._cycle_focus(1)
+        self.assertEqual(ui.focus, "tabs")
+        ui._cycle_focus(1)
+        self.assertEqual(ui.focus, "content")
+        ui.focus = "tabs"
+        ui._handle(curses.KEY_RIGHT)
+        self.assertEqual(ui.section, ("packages", "core"))
+        ui._handle("\t")
+        self.assertEqual(ui.focus, "content")
+        ui._open_page("overview")
+        self.assertEqual(ui.section, ("overview", None))
+        ui.focus = "content"
+        ui._cycle_focus(1)
+        self.assertEqual(ui.focus, "nav")
+        ui._cycle_focus(1)
+        self.assertEqual(ui.focus, "content")
+
+    def test_package_detail_shows_relations_providers_and_existing_actions(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        record = {
+            "name": "taplo", "label": "Taplo", "kind": "package",
+            "category": "language-tools", "supported": True,
+            "applied_required": True, "staged_required": True,
+            "installed": True, "compatible": True, "source": "private",
+            "backend": "Mason", "ownership": "renormterm", "path": "/runtime/taplo",
+            "version": "0.10.0", "size": 2048, "status": "installed",
+            "status_label": "Installed", "retained_manual": False,
+            "policy": {"configured": "private", "effective": "private", "explicit": True,
+                       "exception": None, "capabilities": {}},
+            "used_by": ["TOML LSP", "TOML FORMATTER"],
+            "features": [], "components": [
+                {"label": "TOML LSP", "staged": False},
+                {"label": "TOML FORMATTER", "staged": False}],
+            "runtime_dependencies": [], "dependents": [],
+            "candidates": [
+                {"source": "private", "backend": "Mason", "ownership": "renormterm",
+                 "version": "0.10.0", "path": "/runtime/taplo"},
+                {"source": "shared", "backend": "External", "ownership": "user",
+                 "version": "0.9.0", "path": "/shared/taplo"}],
+            "policy_incompatible": False, "damaged": False, "error": "",
+        }
+        ui._inventory = lambda: {"by_name": {"taplo": record}, "packages": [record]}
+        ui.detail = {"kind": "package", "name": "taplo"}
+        blocks = ui._detail_blocks()
+        text = []
+        for block in blocks:
+            if block.get("text"):
+                text.append(block["text"])
+            if block.get("type") == "table_row":
+                text.extend(str(cell) for cell in block.get("cells", []))
+            if block.get("type") == "action":
+                text.append(block.get("label", ""))
+        rendered = "\n".join(text)
+        self.assertIn("TOML LSP", rendered)
+        self.assertIn("TOML FORMATTER", rendered)
+        self.assertIn("Providers", rendered)
+        self.assertIn("Change Policy", rendered)
+        self.assertIn("/runtime/taplo", rendered)
+        for unavailable in ("Install Package", "Uninstall", "Retain", "Repair"):
+            self.assertNotIn(unavailable, rendered)
+
+    def test_package_search_and_selection_survive_detail_round_trip(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._screen = SimpleNamespace(getmaxyx=lambda: (35, 120))
+        records = [
+            {"name": "taplo", "label": "Taplo", "category": "language-tools",
+             "status": "installed", "status_label": "Installed", "installed": True,
+             "unused": False, "needs_attention": False, "source": "private",
+             "version": "0.10.0", "retained_manual": False,
+             "policy": {"effective": "private", "configured": "private",
+                        "capabilities": {}},
+             "applied_required": True, "staged_required": True,
+             "search_text": "taplo toml language server"},
+            {"name": "texlab", "label": "TexLab", "category": "language-tools",
+             "status": "not-installed", "status_label": "Not Installed",
+             "installed": False, "unused": False, "needs_attention": False,
+             "source": None, "version": None, "retained_manual": False,
+             "policy": {"effective": "private", "configured": "private",
+                        "capabilities": {}},
+             "applied_required": False, "staged_required": False,
+             "search_text": "texlab latex language server"},
+        ]
+        ui._package_records = lambda: records
+        ui._open_page("packages")
+        ui._package_search = "taplo"
+        ui._package_status = "installed"
+        rows = ui._rows()
+        index = next(index for index, row in enumerate(rows)
+                     if (row.get("payload") or {}).get("name") == "taplo")
+        view = ("packages", "all")
+        ui.views[view] = {"index": index, "offset": 0, "id": ("package", "taplo")}
+        ui._open_detail({"kind": "package", "name": "taplo"})
+        self.assertIsNotNone(ui.detail)
+        ui._handle("\x1b")
+        self.assertIsNone(ui.detail)
+        self.assertEqual(ui._package_search, "taplo")
+        self.assertEqual(ui._package_status, "installed")
+        self.assertEqual(ui.views[view]["id"], ("package", "taplo"))
+        self.assertEqual([item["name"] for item in ui._filtered_packages()], ["taplo"])
 
     def test_system_uses_module_endwin_and_restores_the_screen(self):
         import curses
@@ -782,7 +950,7 @@ Keep manually installed Mason packages: ruff
         restore.assert_called_once()
         self.assertEqual(cleared, ["clear", "refresh"])
 
-    def test_branch_expansion_restores_last_child_and_hides_wide_group_links(self):
+    def test_secondary_tabs_remember_pages_and_work_on_narrow_screens(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
@@ -791,25 +959,21 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(ui.section, ("maintenance", "update"))
         ui._open_page("features")
         self.assertEqual(ui.section, ("features", "language"))
-        ui.focus = "nav"
-        ui.nav_index = next(index for index, item in enumerate(ui._nav())
-                            if item["section"] == ("features", "preview"))
-        ui._activate_current()
+        ui._switch_tab(1)
         self.assertEqual(ui.section, ("features", "preview"))
-        ui.focus = "nav"
-        ui.nav_index = next(index for index, item in enumerate(ui._nav())
-                            if item["label"] == "Features")
-        ui._activate_current()
-        self.assertEqual(ui.section, ("features", None))
-        ui._activate_current()
+        ui._open_page("maintenance")
+        self.assertEqual(ui.section, ("maintenance", "update"))
+        ui._open_page("features")
         self.assertEqual(ui.section, ("features", "preview"))
-        ui.section = ("features", None)
+        ui.section = ("features", "language")
         wide = ui._feature_blocks()
         self.assertFalse(any((block.get("payload") or {}).get("action") == "open-section"
                              for block in wide))
         ui._screen = SimpleNamespace(getmaxyx=lambda: (24, 80))
         narrow = ui._feature_blocks()
-        self.assertTrue(any((block.get("payload") or {}).get("action") == "open-section"
+        self.assertFalse(any((block.get("payload") or {}).get("action") == "open-section"
+                             for block in narrow))
+        self.assertTrue(any((block.get("payload") or {}).get("kind") == "language"
                             for block in narrow))
 
     def test_fixed_review_action_tracks_pending_and_derived_state(self):
@@ -832,12 +996,11 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(calls[-1][3], "warning")
         self.assertIn("Save configuration", calls[-1][2])
 
-    def test_tree_nav_markers_use_warning_style(self):
+    def test_nav_markers_use_warning_style(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
         ui.stage["languages"]["python"]["lsp"] = not ui.base_config["languages"]["python"]["lsp"]
-        ui.nav_expanded.add("features")
         calls = []
         ui._put = lambda y, x, text, role="body": calls.append((y, x, text, role))
         ui._draw_nav(3, 1, 30, 12)
@@ -939,7 +1102,7 @@ Keep manually installed Mason packages: ruff
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        ui.section = ("dependencies", "core")
+        ui.section = ("packages", "core")
         ui.focus = "content"
         ui.styles = {name: 0 for name in (
             "body", "selected", "title", "border", "hint", "key", "warning",
@@ -962,46 +1125,56 @@ Keep manually installed Mason packages: ruff
 
         screen = Screen()
         ui._screen = screen
-        columns = ui._dependency_columns()
+        columns = ui._package_columns()
 
         def row(name):
-            return ui._block("table_row", columns=columns, cells=[name, "Auto", "Shared",
-                                                                 "1.0"],
-                             payload={"kind": "tool", "name": name})
+            return ui._block("table_row", columns=columns,
+                             cells=[name, "Auto", "Shared", "1.0", "Installed"],
+                             payload={"kind": "package", "name": name})
 
-        view = ("dependencies", "core")
-        ui.views[view] = {"index": 1, "offset": 0, "id": ("tool", "tmux")}
+        view = ("packages", "core")
+        ui.views[view] = {"index": 1, "offset": 0, "id": ("package", "tmux")}
         ui._draw_blocks(3, 25, 90, 36, [row("git"), row("tmux"), row("fzf")])
-        self.assertEqual(ui.views[view]["id"], ("tool", "tmux"))
+        self.assertEqual(ui.views[view]["id"], ("package", "tmux"))
         self.assertEqual(ui.views[view]["index"], 1)
         ui._draw_blocks(3, 25, 90, 36, [row("new"), row("git"), row("tmux"), row("fzf")])
-        self.assertEqual(ui.views[view]["id"], ("tool", "tmux"))
+        self.assertEqual(ui.views[view]["id"], ("package", "tmux"))
         self.assertEqual(ui.views[view]["index"], 2)
         screen.size = [24, 80]
         ui._draw_blocks(3, 25, 70, 20, [row("new"), row("git"), row("tmux"), row("fzf")])
-        self.assertEqual(ui.views[view]["id"], ("tool", "tmux"))
+        self.assertEqual(ui.views[view]["id"], ("package", "tmux"))
         ui._draw_blocks(3, 25, 70, 20, [row("new"), row("git"), row("fzf")])
         self.assertIn(ui.views[view]["id"],
-                      {("tool", "new"), ("tool", "git"), ("tool", "fzf")})
+                      {("package", "new"), ("package", "git"), ("package", "fzf")})
         self.assertIn(ui.views[view]["index"], (0, 1, 2))
 
     def test_staged_policy_and_pending_count_follow_stage_and_revert(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        entry = {"label": "Neovim", "source": "private", "version": "0.12.6",
-                 "installed": True, "backend": "Official Release",
-                 "ownership": "renormterm", "used_by": ["Core editor"]}
-        before = ui._tool_row("nvim", entry)
+        record = {
+            "name": "nvim", "label": "Neovim", "kind": "package", "category": "core",
+            "supported": True, "applied_required": True, "staged_required": True,
+            "installed": True, "source": "private", "backend": "Official Release",
+            "ownership": "renormterm", "version": "0.12.6", "status": "installed",
+            "status_label": "Installed", "retained_manual": False,
+            "policy": {"configured": "auto", "effective": "auto", "explicit": False,
+                       "exception": None, "capabilities": {}},
+        }
+        before = ui._package_row(record)
         self.assertFalse(before.get("staged"))
         ui.stage["dependencies"]["overrides"]["nvim"] = "shared"
-        after = ui._tool_row("nvim", entry)
+        record["policy"] = {"configured": "shared", "effective": "shared", "explicit": True,
+                            "exception": None, "capabilities": {}}
+        after = ui._package_row(record)
         self.assertTrue(after.get("staged"))
         self.assertEqual(after["cells"][1], "Shared")
         lines = ui._config_review_lines(False, [], [], [], 80)
         self.assertIn("pending change(s)", "\n".join(value for _role, value in lines))
         ui.stage["dependencies"]["overrides"].pop("nvim")
-        reverted = ui._tool_row("nvim", entry)
+        record["policy"] = {"configured": "auto", "effective": "auto", "explicit": False,
+                            "exception": None, "capabilities": {}}
+        reverted = ui._package_row(record)
         self.assertFalse(reverted.get("staged"))
         self.assertEqual(reverted["cells"][1], "Auto")
 

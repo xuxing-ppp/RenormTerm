@@ -413,9 +413,11 @@ def _path_limit(path, name, default):
             break
         probe = probe.parent
     try:
-        return os.pathconf(probe, name)
+        value = os.pathconf(probe, name)
     except (OSError, ValueError):
         return default
+    # POSIX permits -1 for an indeterminate limit when errno is unchanged.
+    return value if isinstance(value, int) and value > 0 else default
 
 
 def verify_lua_cache_path(runtime):
@@ -559,20 +561,14 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
 
     def tool_policy(name):
         # An explicit --shared/--private/--manual run is authoritative for
-        # every tool. Otherwise a global default without a backend for this
-        # tool resolves to Auto; explicit per-tool overrides are preserved.
+        # every tool. Otherwise the dependency service resolves the configured
+        # policy, including the Auto fallback for a global default without a
+        # backend for this tool. Explicit per-tool overrides are preserved.
         if name in overrides:
             return overrides[name]
         if cli_default:
             return cli_default
-        if hasattr(deps, "effective_policy"):
-            return deps.effective_policy(config, name)
-        if hasattr(deps, "policy_capabilities"):
-            default = policy.get("default", "auto")
-            if default in ("shared", "private") and not deps.policy_capabilities(
-                    name).get(default):
-                return "auto"
-        return policy.get("default", "auto")
+        return deps.policy_resolution(config, name)["effective"]
 
     providers = {name: deps.mason_provider(name, tool_policy(name), stable=stable)
                  for name in mason_names}
