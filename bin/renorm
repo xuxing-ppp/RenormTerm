@@ -28,7 +28,7 @@ import renorm_manager
 import renorm_test
 import renorm_platform as host
 from renorm_python import select_python
-from renorm_manage import Manager
+from renorm_manage import Manager, menu_theme
 from renorm_macos import DarwinManager, needs_lua_launcher_repair, repair_lua_launcher
 from renorm_reclaim import status as reclaim_status
 
@@ -239,6 +239,25 @@ def zellij_env(make_runtime=True):
     return env
 
 
+def name_workspace_pane():
+    """Give the editor pane a stable native Zellij title."""
+    pane = os.environ.get("ZELLIJ_PANE_ID")
+    if not pane:
+        return
+    env = dict(os.environ)
+    executable = shutil.which("zellij", path=env.get("PATH"))
+    if not executable:
+        candidate = DATA / "runtime/tools/zellij/zellij"
+        executable = str(candidate) if candidate.is_file() else None
+    if not executable:
+        return
+    pane_id = pane if pane.startswith("terminal_") else f"terminal_{pane}"
+    with suppress(OSError, sp.SubprocessError):
+        sp.run([executable, "action", "rename-pane", "--pane-id", pane_id, "Workspace"],
+               env=env, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+               timeout=2, check=False)
+
+
 def undo_zellij_env():
     for key in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
         original = os.environ.pop("RENORM_ORIGINAL_" + key, None)
@@ -262,6 +281,10 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
         Manager.private(config)
         target = config / "config.kdl"
         contents = (source / "config.kdl").read_text()
+        # Zellij otherwise follows the host terminal's light/dark report.
+        # RenormTerm already owns the palette choice, so pin the matching
+        # native frame theme before the first render.
+        contents += f'\nexplicit_theme_hue "{menu_theme(CONFIG)}"\n'
         contents += "\n" + renorm_keys.bindings(shortcuts, str(ROOT / "bin/renorm"),
                                                 quit_graphics=layout == "graphics")
         plugin = source / "popup/renorm-popup.wasm"
@@ -1809,6 +1832,8 @@ Recovery data, user configuration and ownership records are kept by default.""")
         return view(*args)
     if action in ("_edit", "_browse"):
         env = nvim_env()
+        if action == "_edit":
+            name_workspace_pane()
         if action == "_browse":
             env["RENORM_BROWSE_RESULT"], env["RENORM_BROWSE_START"] = args[:2]
             env["RENORM_BROWSE_MODE"] = args[2] if len(args) > 2 else "shell"

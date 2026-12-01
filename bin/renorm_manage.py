@@ -37,6 +37,17 @@ def command(args, **kwargs):
     return sp.run(args, text=True, errors="replace", capture_output=True, timeout=15, **kwargs)
 
 
+def menu_theme(config):
+    """Return the palette also used by Zellij pane frames and prompts."""
+    theme = os.environ.get("RENORM_MENU_THEME")
+    if not theme:
+        try:
+            theme = (config / "menu-theme").read_text().strip()
+        except (OSError, UnicodeError):
+            pass
+    return theme if theme in renorm_prompt.PALETTES else "dark"
+
+
 class Manager:
     from renorm_linux import (reap_service, scope, scope_info, scope_snapshot, scoped,
                               stop_scope, systemctl, unit, worker, worker_args, workspace_instance)
@@ -649,8 +660,9 @@ class Manager:
                 else:
                     raise RuntimeError(f"Project UI did not initialize: {name}")
             elif not any(self.is_editor(pane) for pane in panes):
-                result = self.zellij("--session", name, "action", "new-pane", "--close-on-exit",
-                                     "--cwd", record["path"], "--", self.entry, "_edit")
+                result = self.zellij("--session", name, "action", "new-pane", "--name", "Workspace",
+                                     "--close-on-exit", "--cwd", record["path"], "--",
+                                     self.entry, "_edit")
                 if result.returncode:
                     raise RuntimeError(result.stderr.strip() or "Could not reopen the editor")
             record["closed"] = False
@@ -912,13 +924,7 @@ class Manager:
         return groups
 
     def menu_theme(self):
-        theme = os.environ.get("RENORM_MENU_THEME")
-        if not theme:
-            try:
-                theme = (self.app.CONFIG / "menu-theme").read_text().strip()
-            except (OSError, UnicodeError):
-                pass
-        return theme if theme in renorm_prompt.PALETTES else "dark"
+        return menu_theme(self.app.CONFIG)
 
     def pick(self, title, items, default=None, dangerous=()):
         if getattr(self, "menu_tty", False) and sys.stdin.isatty():

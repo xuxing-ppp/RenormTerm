@@ -2268,6 +2268,16 @@ def _shared_completed(app, data, name):
 
 
 def _finalize_package_cleanup(app, data):
+    # A recovery may enter here from an installed/cleanup journal before
+    # _discard_package_journal() gets a chance to inspect the token.  Prove
+    # the token belongs to this transaction before touching shared bundles.
+    token = _read_package_token(app)
+    if token is not None:
+        _package_transaction_identity(data, token)
+        if token.get("state") != "committed":
+            raise RuntimeError(
+                "Cannot prove the package transaction committed; the install token, "
+                "journal and backups were preserved")
     data["state"] = "cleanup"
     _write_package_journal(app, data)
     deps = renorm_deps.Dependencies(app)

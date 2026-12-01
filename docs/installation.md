@@ -119,7 +119,9 @@ vim.g.renorm_typst_save_only = true
 If you set `XDG_CONFIG_HOME`, use its `renormterm` directory instead.
 Dialogs use a dark palette by default. Set `RENORM_MENU_THEME=light` or
 put `light` in `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/menu-theme`
-for a light palette.
+for a light palette. The same setting pins the native Zellij pane-frame
+palette so focused and inactive borders match the rest of RenormTerm.
+Reopen an existing workspace after changing it.
 
 ## Update, move and roll back
 

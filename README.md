@@ -173,9 +173,12 @@ or **Open in Split** from the tab menu to show a file in both.
 
 Zellij draws a native frame around every tiled pane: the focused pane uses
 the RenormTerm cyan accent and inactive panes use a low-contrast gray. The
-same cue applies to terminals, the Neovim workspace, and preview panes.
+same cue applies to terminals, the Neovim workspace, and preview panes. The
+frame palette follows the `menu-theme` setting instead of guessing from the
+host terminal; reopen an existing workspace after changing that setting.
 Zellij 0.46 cannot hide the frame when only one pane is open, so a single
-pane keeps its border as well.
+pane keeps its border as well. The Neovim pane is titled **Workspace**;
+preview and terminal panes keep their document or terminal names.
 
 Use `b s` to save the current file or `b a` to save all modified files,
 including hidden buffers. An unnamed file prompts for a path. Use `b x` to

@@ -2148,6 +2148,50 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(maintenance._package_token(self.app).exists())
         self.assertTrue(Path(data["root"]).is_dir())
 
+    def test_recovery_validates_identity_before_shared_cleanup(self):
+        for state in ("installed", "cleanup"):
+            with self.subTest(state=state):
+                self.save_config()
+                self.selection({})
+                deps = self.deps()
+
+                def unpack(instance, name, target, archive=None):
+                    target.mkdir()
+                    return fake_tool(target / name)
+
+                with patch.object(renorm_deps.Dependencies, "unpack", unpack):
+                    link = deps.publish("typst")
+                base = maintenance._config_digest_value(renorm_config.snapshot(self.app))
+                txid = ("a" if state == "installed" else "b") * 32
+                root = self.app.DATA / f"{maintenance.PACKAGE_TRANSACTION_PREFIX}{txid}"
+                root.mkdir(parents=True)
+                data = {
+                    "version": maintenance.PACKAGE_JOURNAL_VERSION, "state": state,
+                    "txid": txid, "root": str(root), "base": base, "target": base,
+                    "entries": [], "shared": ["typst"], "private": [], "mason": [],
+                    "shared_refs": maintenance._shared_references(
+                        self.app, renorm_deps.Dependencies(self.app), ["typst"]),
+                    "shared_done": [],
+                }
+                maintenance._write_package_journal(self.app, data)
+                maintenance._write_package_token(self.app, {
+                    "version": 1, "state": "committed", "base": base,
+                    "target": base, "txid": "c" * 32, "manifest": None})
+                with patch.object(renorm_deps.Dependencies, "remove_shared_bundle",
+                                  side_effect=AssertionError("cleanup ran before identity validation")):
+                    with self.assertRaisesRegex(RuntimeError, "does not belong"):
+                        maintenance._recover_package_transaction(self.app)
+                self.assertTrue(link.is_symlink())
+                self.assertIn("typst", self.deps().records.get("files", {}))
+                self.assertEqual(json.loads(
+                    maintenance._package_journal(self.app).read_text())["state"], state)
+                self.assertTrue(maintenance._package_token(self.app).exists())
+                self.assertTrue(root.is_dir())
+                maintenance._remove_package_token(self.app)
+                maintenance._package_journal(self.app).unlink()
+                self.deps().remove_shared_bundle("typst")
+                root.rmdir()
+
     def test_shared_cleanup_refuses_a_replaced_bundle(self):
         self.save_config()
         self.selection({})

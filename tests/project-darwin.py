@@ -139,6 +139,8 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False):
              manager.bootstrap_pane(pane) for pane in manager.panes(first_name) or []))
     panes = manager.panes(first_name)
     assert len({pane["tab_id"] for pane in panes}) == 1, panes
+    editor = next(pane for pane in panes if manager.is_editor(pane))
+    assert editor.get("title") == "Workspace", panes
     assert sum(manager.is_editor(pane) for pane in panes) == 1, panes
     identifier = command("_terminal_new", first_name)
     pid = manager.live()[identifier][2]
