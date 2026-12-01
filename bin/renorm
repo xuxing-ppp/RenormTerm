@@ -38,6 +38,29 @@ if host.DARWIN and (outer_home := os.environ.pop("RENORM_OUTER_HOME", None)):
     os.environ["HOME"] = outer_home
 HOME = Path.home()
 ENTRY = HOME / ".local/bin/renorm"
+
+
+class RollbackStack(ExitStack):
+    """Track whether any rollback callback failed during unwinding.
+
+    ExitStack keeps running later callbacks after an earlier one raises.  A
+    failed rollback therefore leaves partial state even though the exception
+    observed by the caller may only describe the first failure.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.failed = False
+
+    def callback(self, callback, *args, **kwargs):
+        def tracked(*values, **options):
+            try:
+                return callback(*values, **options)
+            except BaseException:
+                self.failed = True
+                raise
+        super().callback(tracked, *args, **kwargs)
+        return callback
 APP = "renormterm"
 
 def manager():
@@ -1214,7 +1237,7 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     prune_mason = set(prune_mason or ()) | set(getattr(options, "prune_mason", []) or [])
     for name in drop:
         selected.pop(name, None)
-    with ExitStack() as rollback:
+    with RollbackStack() as rollback:
         token = getattr(options, "install_token", None)
         token_path = token_data = None
         if token:
@@ -1228,9 +1251,19 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
                 raise RuntimeError("Package transaction token changed; reload before applying")
             token_data = {"version": 1, "state": "installing",
                           "base": token.get("base"), "target": token.get("target"),
-                          "manifest": None}
+                          "txid": token.get("txid"), "manifest": None}
             install_token_write(token_path, token_data)
-            rollback.callback(restore_file, token_path, previous_token)
+            # The token is rollback evidence, not disposable state.  On a
+            # fully successful rollback it is removed; if any earlier
+            # rollback step failed it is marked and preserved so the
+            # maintenance layer stops instead of deleting the journal.
+            def settle_token(path=token_path, previous=previous_token):
+                if rollback.failed:
+                    token_data["state"] = "rollback-failed"
+                    install_token_write(path, token_data)
+                else:
+                    restore_file(path, previous)
+            rollback.callback(settle_token)
         temp = setup_runtime(deps, selected, actions, policy, options.local, options.archives, rollback,
                              mason_selection=getattr(options, "mason_selection", None),
                              mason_update_only=bool(getattr(options, "update", False)),

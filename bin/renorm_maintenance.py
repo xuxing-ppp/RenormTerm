@@ -1965,15 +1965,38 @@ def _package_token(app):
     return app.STATE / PACKAGE_TOKEN
 
 
+def _package_transaction_identity(journal, token):
+    """Require durable proof that this token belongs to this journal."""
+    journal_id = journal.get("txid")
+    token_id = token.get("txid") if isinstance(token, dict) else None
+    if journal_id is None or token_id is None:
+        raise RuntimeError(
+            "Cannot verify that the install token belongs to this package transaction; "
+            "the token, journal and backups were preserved")
+    if journal_id != token_id:
+        raise RuntimeError(
+            "The install token does not belong to this package transaction; "
+            "the token, journal and backups were preserved")
+    for key in ("base", "target"):
+        if token.get(key) != journal.get(key):
+            raise RuntimeError(
+                f"The install token {key} does not match this package transaction; "
+                "the token, journal and backups were preserved")
+
+
 def _validate_package_token(data):
     if not isinstance(data, dict):
         raise RuntimeError("Package install token is not an object")
     if data.get("version") != PACKAGE_JOURNAL_VERSION:
         raise RuntimeError("Unsupported package install token version")
-    if data.get("state") not in ("installing", "committed"):
+    if data.get("state") not in ("installing", "committed", "rollback-failed"):
         raise RuntimeError(f"Unknown package install token state: {data.get('state')!r}")
     _journal_digest(data.get("base"), "base configuration")
     _journal_digest(data.get("target"), "target configuration")
+    txid = data.get("txid")
+    if txid is not None and (not isinstance(txid, str)
+                             or not re.fullmatch(r"[0-9a-f]{32}", txid)):
+        raise RuntimeError("Invalid transaction id in package install token")
     manifest = data.get("manifest")
     if manifest is not None and (not isinstance(manifest, str)
                                  or not re.fullmatch(r"[0-9a-f]{64}", manifest)):
@@ -2033,11 +2056,17 @@ def _validate_package_journal(app, data):
     state = data.get("state")
     if state not in PACKAGE_STATES:
         raise RuntimeError(f"Unknown package transaction state: {state!r}")
+    txid = data.get("txid")
+    if txid is not None and (not isinstance(txid, str)
+                             or not re.fullmatch(r"[0-9a-f]{32}", txid)):
+        raise RuntimeError("Invalid package transaction id")
     root = Path(str(data.get("root", "")))
     if not root.is_absolute() or root.parent != Path(app.DATA):
         raise RuntimeError(f"Unsafe package transaction root: {root}")
     if not root.name.startswith(PACKAGE_TRANSACTION_PREFIX) or root.is_symlink():
         raise RuntimeError(f"Unsafe package transaction root: {root}")
+    if txid is not None and root.name != PACKAGE_TRANSACTION_PREFIX + txid:
+        raise RuntimeError(f"Package transaction root does not match its identity: {root}")
     if root.exists() and not root.is_dir():
         raise RuntimeError(f"Package transaction root is not a directory: {root}")
     data["root"] = str(root)
@@ -2107,6 +2136,10 @@ def _validate_package_journal(app, data):
             raise RuntimeError(f"Unsafe shared reference: {name}")
         if not isinstance(reference.get("files", []), list):
             raise RuntimeError(f"Invalid shared file list: {name}")
+        if reference.get("sha256") is not None and not isinstance(reference["sha256"], str):
+            raise RuntimeError(f"Invalid shared release identity: {name}")
+        if reference.get("identity") is not None and not isinstance(reference["identity"], dict):
+            raise RuntimeError(f"Invalid shared file identity: {name}")
     data["shared_refs"] = references
     return data
 
@@ -2125,6 +2158,11 @@ def _read_package_journal(app):
 
 
 def _discard_package_journal(app, data):
+    # Finalization may no longer need the token as commit evidence, but it
+    # must never delete evidence belonging to a different transaction.
+    token = _read_package_token(app)
+    if token is not None:
+        _package_transaction_identity(data, token)
     root = Path(data["root"])
     if root.is_symlink():
         raise RuntimeError(f"Refusing to follow package transaction root: {root}")
@@ -2190,8 +2228,34 @@ def _shared_references(app, deps, names):
             "directory": str(directory),
             "link": str(app.ENTRY.parent / name),
             "files": sorted(bundle.get("files") or {}),
+            "identity": bundle.get("files") or {},
+            "sha256": bundle.get("sha256"),
         }
     return references
+
+
+def _shared_reviewed_identity(app, data, name, bundle):
+    """Return an error when ownership no longer describes the reviewed bundle."""
+    reference = (data.get("shared_refs") or {}).get(name)
+    if not isinstance(reference, dict):
+        return "the reviewed ownership snapshot is missing"
+    directory = Path(str(reference.get("directory", "")))
+    link = Path(str(reference.get("link", "")))
+    if Path(str(bundle.get("directory", ""))) != directory:
+        return "the owned directory changed after Review"
+    if app.ENTRY.parent / name != link:
+        return "the command link changed after Review"
+    if set(bundle.get("files") or {}) != set(reference.get("files") or []):
+        return "the owned files changed after Review"
+    reviewed_identity = reference.get("identity")
+    if reviewed_identity is None:
+        return "the reviewed ownership snapshot has no content identity"
+    if bundle.get("files") != reviewed_identity:
+        return "the owned files were replaced after Review"
+    reviewed_sha = reference.get("sha256")
+    if reviewed_sha is not None and bundle.get("sha256") != reviewed_sha:
+        return "the owned release changed after Review"
+    return None
 
 
 def _shared_completed(app, data, name):
@@ -2214,6 +2278,12 @@ def _finalize_package_cleanup(app, data):
             continue
         bundle = (deps.records.get("files") or {}).get(name)
         if bundle:
+            changed = _shared_reviewed_identity(app, data, name, bundle)
+            if changed:
+                errors.append(
+                    f"{name}: the shared ownership record no longer matches the reviewed "
+                    f"bundle ({changed}); refusing to remove it")
+                continue
             try:
                 deps.remove_shared_bundle(name)
             except (OSError, RuntimeError, sp.SubprocessError) as error:
@@ -2264,6 +2334,7 @@ def _recover_package_transaction(app):
             # Only the post-manifest state is durable proof that the installer
             # completed.  A pending token is ambiguous: the manifest content
             # can legitimately be unchanged by a package-only removal.
+            _package_transaction_identity(data, token)
             if token.get("state") != "committed":
                 raise RuntimeError(
                     "Cannot prove whether the interrupted package install committed; "
@@ -2283,6 +2354,29 @@ def _recover_package_transaction(app):
         ) from error
 
 
+def package_transaction_evidence(app):
+    """Describe unfinished package evidence without attempting recovery."""
+    journal = _package_journal(app)
+    token = _package_token(app)
+    if not _lexists(journal) and not _lexists(token):
+        return None
+    evidence = {
+        "journal": str(journal) if _lexists(journal) else None,
+        "token": str(token) if _lexists(token) else None,
+        "root": None,
+        "state": None,
+        "error": None,
+    }
+    if _lexists(journal):
+        try:
+            data = _read_package_journal(app)
+            evidence["state"] = data["state"]
+            evidence["root"] = data["root"]
+        except (OSError, RuntimeError, ValueError) as error:
+            evidence["error"] = str(error)
+    return evidence
+
+
 def _stage_package_removals(app, items, *, base, target, shared, private, mason):
     deps = _validate_package_removals(app, items)
     entries = []
@@ -2295,11 +2389,13 @@ def _stage_package_removals(app, items, *, base, target, shared, private, mason)
                             "kind": item["kind"]})
     if app.DATA.is_symlink():
         raise RuntimeError(f"Unsafe symlinked data directory: {app.DATA}")
-    root = app.DATA / f"{PACKAGE_TRANSACTION_PREFIX}{uuid.uuid4().hex}"
+    txid = uuid.uuid4().hex
+    root = app.DATA / f"{PACKAGE_TRANSACTION_PREFIX}{txid}"
     root.mkdir(mode=0o700)
     data = {
         "version": PACKAGE_JOURNAL_VERSION,
         "state": "staging",
+        "txid": txid,
         "root": str(root),
         "base": base,
         "target": target,
@@ -2407,12 +2503,20 @@ def apply_package_uninstall(app, plan):
             config, expected_config=current, pilot=True,
             install_token={
                 "path": str(_package_token(app)), "previous": None,
-                "base": base, "target": target,
+                "base": base, "target": target, "txid": data["txid"],
             })
         app.install(options)
-    except BaseException:
-        _remove_package_token(app)
-        _recover_package_transaction(app)
+    except BaseException as error:
+        # Never assume the installer rolled back.  Recovery reads the token,
+        # journal state and transaction identity.  A committed token completes
+        # cleanup; a proven rollback restores staging; anything ambiguous is
+        # preserved and reported instead of deleting the evidence.
+        try:
+            _recover_package_transaction(app)
+        except BaseException as recovery:
+            raise RuntimeError(
+                f"Package transaction failed ({error}); automatic recovery was blocked and "
+                f"the token, journal and backups were preserved: {recovery}") from error
         raise
     token = _read_package_token(app)
     if token is None or token.get("state") != "committed":

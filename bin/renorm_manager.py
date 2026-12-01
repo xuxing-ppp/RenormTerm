@@ -465,9 +465,6 @@ def build_operation_plan(app, request):
         names = sorted(set(request.get("names") or []))
         plan = renorm_maintenance.plan_shared_relocation(app, names)
         return plan
-    if kind == "mason-removal":
-        names = sorted(set(request.get("names") or []))
-        return renorm_maintenance.plan_mason_removal(app, names)
     if kind == "package-uninstall":
         if "base" in request:
             current = renorm_maintenance._config_digest_value(
@@ -549,12 +546,6 @@ def apply_operation(app, request, plan):
             raise RuntimeError("; ".join(plan["errors"]))
         renorm_maintenance.print_shared_relocation(plan)
         renorm_maintenance.apply_shared_relocation(app, plan)
-        return
-    if kind == "mason-removal":
-        if plan.get("errors"):
-            raise RuntimeError("; ".join(plan["errors"]))
-        renorm_maintenance.print_mason_removal(plan)
-        renorm_maintenance.apply_mason_removal(app, plan)
         return
     if kind == "package-uninstall":
         renorm_maintenance.print_package_uninstall(plan)

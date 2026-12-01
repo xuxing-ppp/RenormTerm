@@ -129,8 +129,12 @@ opens in a floating Zellij pane; `Space m` and `Ctrl-r m` are equivalent
 entries. `renorm manage --direct` keeps the curses interface in the current
 terminal. The Manager stages configuration changes, shows the real dry-run
 install plan, and applies it only if the configuration snapshot and plan still
-match. It does not bypass the CLI safety checks. `renorm update --only NAME`
-and `renorm clean --select PATH` expose the reviewed subsets from a script.
+match. It does not bypass the CLI safety checks. Features configure language
+and document integrations, Packages handles individual installs, removals,
+retention and provider changes, and Maintenance owns environment-wide update,
+diagnostic, duplicate, relocation, cleanup and self-uninstall operations.
+`renorm update --only NAME` and `renorm clean --select PATH` expose the
+reviewed subsets from a script.
 
 `renorm update` requires a clean checkout. It refreshes only enabled
 components that are already installed, reuses the saved dependency strategy,

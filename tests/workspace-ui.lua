@@ -168,6 +168,34 @@ local function tab_drag_feedback(terminals)
   event("<LeftRelease>", column(moved, labels[2]))
   wait("rightward drop restores the original order", function() return vim.deep_equal(snapshot(), baseline) end)
   vim.fn.getmousepos = mouse
+
+  local function press(keys)
+    api.nvim_feedkeys(api.nvim_replace_termcodes(keys, true, false, true), "mxt", false)
+  end
+  local function order()
+    return vim.tbl_map(function(tab)
+      return vim.fn.fnamemodify(api.nvim_buf_get_name(tab.id), ":t")
+    end, state.visible_components)
+  end
+  api.nvim_set_current_buf(entries[2])
+  press(" bp")
+  wait("b p moves the current tab left", function()
+    return vim.deep_equal(order(), { "drag-b.txt", "drag-a.txt", "drag-c.txt" })
+  end)
+  api.nvim_set_current_buf(entries[1])
+  press(" bn")
+  wait("b n moves the current tab right", function()
+    return vim.deep_equal(order(), { "drag-b.txt", "drag-c.txt", "drag-a.txt" })
+  end)
+  press(" bn")
+  vim.wait(100)
+  assert(vim.deep_equal(order(), { "drag-b.txt", "drag-c.txt", "drag-a.txt" }),
+    "b n must not move the last tab past the end")
+  api.nvim_set_current_buf(entries[2])
+  press(" bp")
+  vim.wait(100)
+  assert(vim.deep_equal(order(), { "drag-b.txt", "drag-c.txt", "drag-a.txt" }),
+    "b p must not move the first tab past the start")
 end
 
 local function test()
@@ -1148,7 +1176,7 @@ local function test()
   local errors, notify = {}, vim.notify
   vim.notify = function(message) errors[#errors + 1] = message end
   api.nvim_set_current_win(work)
-  input(" bn")
+  input(" bl")
   assert(api.nvim_get_current_win() == work and api.nvim_buf_get_name(0) == markdown)
   assert(api.nvim_win_get_buf(split) == other_buf)
   api.nvim_set_current_win(split)
@@ -1160,9 +1188,9 @@ local function test()
   assert(api.nvim_get_current_win() == work and not api.nvim_win_is_valid(split) and wrote == 1)
   assert(vim.fn.readfile(other)[1] == "renorm write" and vim.bo[other_buf].buflisted)
 
-  input(" bn")
+  input(" bl")
   assert(api.nvim_get_current_win() == work and api.nvim_get_current_buf() == other_buf)
-  input(" bp")
+  input(" bh")
   assert(api.nvim_get_current_win() == work and api.nvim_buf_get_name(0) == markdown)
   local markdown_buf = api.nvim_get_current_buf()
   api.nvim_buf_set_lines(markdown_buf, 0, -1, false, { "readonly changes" })

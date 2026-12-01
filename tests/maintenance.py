@@ -2035,7 +2035,7 @@ class MaintenanceTests(unittest.TestCase):
         data["state"] = "installing"
         maintenance._write_package_journal(self.app, data)
         token = {"version": 1, "state": "installing", "base": base,
-                 "target": target, "manifest": None}
+                 "target": target, "txid": data["txid"], "manifest": None}
         maintenance._write_package_token(self.app, token)
         with self.assertRaisesRegex(RuntimeError, "Cannot prove"):
             maintenance._recover_package_transaction(self.app)
@@ -2058,6 +2058,160 @@ class MaintenanceTests(unittest.TestCase):
                 pass
         self.assertTrue(journal.is_file())
         self.assertEqual(journal.read_text(), "{not valid json")
+
+    def test_installer_committed_then_interrupted_finalizes_from_evidence(self):
+        _config, package, plan, base, target = self.package_uninstall_fixture()
+        data = self.stage_taplo_removal(plan, base, target)
+        data["state"] = "installing"
+        maintenance._write_package_journal(self.app, data)
+
+        def committed_then_interrupt(options):
+            journal = maintenance._read_package_journal(self.app)
+            maintenance._write_package_token(self.app, {
+                "version": 1, "state": "committed", "base": base,
+                "target": target, "txid": journal["txid"], "manifest": None})
+            raise KeyboardInterrupt("injected interruption after commit")
+
+        with patch.object(maintenance, "_package_install_signature",
+                          return_value=plan.get("install_signature")), \
+                patch.object(self.app, "install", committed_then_interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                maintenance.apply_package_uninstall(self.app, plan)
+        self.assertFalse(package.exists())
+        self.assertFalse(maintenance._package_journal(self.app).exists())
+        self.assertFalse(maintenance._package_token(self.app).exists())
+        self.assertFalse(Path(data["root"]).exists())
+
+    def test_installer_rollback_failure_preserves_token_and_journal(self):
+        original_init = renorm_config.Catalog.__init__
+
+        def core_fzf(instance, root):
+            original_init(instance, root)
+            instance.core = [name for name in instance.core if name == "fzf"]
+
+        self.fake_fzf()
+        self.selection({"fzf": "tools/fzf/fzf"}, releases={})
+        config = self.save_config()
+        config["languages"]["toml"] = {"lsp": True, "formatter": True}
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        package = self.owned_mason("taplo")
+        with patch.object(renorm_config.Catalog, "__init__", core_fzf):
+            plan = maintenance.plan_package_uninstall(self.app, "taplo", config=config)
+        self.assertFalse(plan["errors"], plan["errors"])
+
+        with patch.object(renorm_deps.Dependencies, "sync_mason_records",
+                          side_effect=RuntimeError("injected commit failure")), \
+                patch.object(renorm_config, "restore",
+                             side_effect=RuntimeError("injected rollback failure")), \
+                patch.object(renorm_config.Catalog, "__init__", core_fzf), \
+                patch.object(self.app, "install_lazy", lambda runtime: None), \
+                patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
+            with self.assertRaisesRegex(RuntimeError, "automatic recovery was blocked"):
+                maintenance.apply_package_uninstall(self.app, plan)
+        self.assertFalse(package.exists())
+        journal = maintenance._package_journal(self.app)
+        token = maintenance._package_token(self.app)
+        self.assertTrue(journal.is_file())
+        self.assertTrue(token.is_file())
+        self.assertEqual(json.loads(token.read_text())["state"], "rollback-failed")
+        self.assertEqual(json.loads(journal.read_text())["state"], "installing")
+        self.assertTrue(Path(json.loads(journal.read_text())["root"]).is_dir())
+
+    def test_install_token_from_another_transaction_blocks_recovery(self):
+        _config, package, plan, base, target = self.package_uninstall_fixture()
+        data = self.stage_taplo_removal(plan, base, target)
+        data["state"] = "installing"
+        maintenance._write_package_journal(self.app, data)
+        maintenance._write_package_token(self.app, {
+            "version": 1, "state": "committed", "base": base,
+            "target": target, "txid": "0" * 32, "manifest": None})
+        with self.assertRaisesRegex(RuntimeError, "does not belong"):
+            maintenance._recover_package_transaction(self.app)
+        self.assertFalse(package.exists())
+        self.assertTrue(maintenance._package_journal(self.app).exists())
+        self.assertTrue(maintenance._package_token(self.app).exists())
+        self.assertTrue(Path(data["root"]).is_dir())
+
+    def test_installed_journal_refuses_a_foreign_token_during_discard(self):
+        _config, package, plan, base, target = self.package_uninstall_fixture()
+        data = self.stage_taplo_removal(plan, base, target)
+        data["state"] = "installed"
+        maintenance._write_package_journal(self.app, data)
+        maintenance._write_package_token(self.app, {
+            "version": 1, "state": "committed", "base": base,
+            "target": target, "txid": "0" * 32, "manifest": None})
+        with self.assertRaisesRegex(RuntimeError, "does not belong"):
+            maintenance._recover_package_transaction(self.app)
+        self.assertFalse(package.exists())
+        self.assertTrue(maintenance._package_journal(self.app).exists())
+        self.assertTrue(maintenance._package_token(self.app).exists())
+        self.assertTrue(Path(data["root"]).is_dir())
+
+    def test_shared_cleanup_refuses_a_replaced_bundle(self):
+        self.save_config()
+        self.selection({})
+        deps = self.deps()
+
+        def unpack(instance, name, target, archive=None):
+            target.mkdir()
+            return fake_tool(target / name)
+
+        with patch.object(renorm_deps.Dependencies, "unpack", unpack):
+            link = deps.publish("typst")
+        base = maintenance._config_digest_value(renorm_config.snapshot(self.app))
+        root = self.app.DATA / f"{maintenance.PACKAGE_TRANSACTION_PREFIX}shared-changed"
+        root.mkdir(parents=True)
+        data = {
+            "version": maintenance.PACKAGE_JOURNAL_VERSION,
+            "state": "installed", "root": str(root), "base": base, "target": base,
+            "entries": [], "shared": ["typst"], "private": [], "mason": [],
+            "shared_refs": maintenance._shared_references(
+                self.app, renorm_deps.Dependencies(self.app), ["typst"]),
+            "shared_done": [],
+        }
+        maintenance._write_package_journal(self.app, data)
+        deps.remove_shared_bundle("typst")
+        with patch.object(renorm_deps.Dependencies, "unpack", unpack):
+            replacement = deps.publish("typst")
+        self.assertTrue(replacement.is_symlink())
+
+        with self.assertRaisesRegex(RuntimeError, "no longer matches the reviewed bundle"):
+            maintenance._recover_package_transaction(self.app)
+        self.assertTrue(replacement.is_symlink())
+        self.assertTrue(maintenance._package_journal(self.app).exists())
+        self.assertIn("typst", self.deps().records.get("files", {}))
+
+    def test_legacy_shared_cleanup_without_identity_is_preserved(self):
+        self.save_config()
+        self.selection({})
+        deps = self.deps()
+
+        def unpack(instance, name, target, archive=None):
+            target.mkdir()
+            return fake_tool(target / name)
+
+        with patch.object(renorm_deps.Dependencies, "unpack", unpack):
+            deps.publish("typst")
+        base = maintenance._config_digest_value(renorm_config.snapshot(self.app))
+        root = self.app.DATA / f"{maintenance.PACKAGE_TRANSACTION_PREFIX}legacy-shared"
+        root.mkdir(parents=True)
+        reference = maintenance._shared_references(
+            self.app, renorm_deps.Dependencies(self.app), ["typst"])["typst"]
+        reference.pop("identity")
+        data = {
+            "version": maintenance.PACKAGE_JOURNAL_VERSION,
+            "state": "installed", "root": str(root), "base": base, "target": base,
+            "entries": [], "shared": ["typst"], "private": [], "mason": [],
+            "shared_refs": {"typst": reference}, "shared_done": [],
+        }
+        maintenance._write_package_journal(self.app, data)
+
+        with self.assertRaisesRegex(RuntimeError, "no content identity"):
+            maintenance._recover_package_transaction(self.app)
+        self.assertIn("typst", self.deps().records.get("files", {}))
+        self.assertTrue((self.app.ENTRY.parent / "typst").is_symlink())
+        self.assertTrue(maintenance._package_journal(self.app).exists())
 
     def test_shared_cleanup_failure_is_retryable_and_not_rolled_back(self):
         self.save_config()
@@ -2112,7 +2266,7 @@ class MaintenanceTests(unittest.TestCase):
         maintenance._write_package_journal(self.app, data)
         maintenance._write_package_token(self.app, {
             "version": 1, "state": "installing", "base": plan["base"],
-            "target": target, "manifest": None})
+            "target": target, "txid": data["txid"], "manifest": None})
         with self.assertRaisesRegex(RuntimeError, "Cannot prove"):
             maintenance._recover_package_transaction(self.app)
         self.assertFalse(package.exists())

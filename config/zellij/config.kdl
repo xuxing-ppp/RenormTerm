@@ -1,5 +1,9 @@
 simplified_ui true
-pane_frames false
+// Native frame colors provide the focus cue for every tiled pane. "full"
+// draws complete borders; Zellij 0.46 has no per-pane-count frame control,
+// so a single pane keeps its frame too.
+pane_frames true
+pane_frame_style "full"
 ui {
     pane_frames { border_style "heavy"; }
 }

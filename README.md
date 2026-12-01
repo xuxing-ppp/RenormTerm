@@ -93,13 +93,25 @@ The Manager has four pages:
   Language rows are collapsed by default and use three-state checkboxes;
   Enter expands one, Space enables or disables the whole language, and expanded
   Language Server, Formatter and Linter rows can be changed independently.
-- **Dependencies** uses a properly aligned table with Tool, Install Policy,
+- **Packages** uses a properly aligned table with Tool, Install Policy,
   Source and Version. Open an item for backend, ownership, path, compatibility,
-  size, candidates and Used By. Python Runtime has its own Auto/Explicit
-  selection and is not mixed with shared/private install policies.
-- **Maintenance** is a concise menu. Diagnostics shows structured health
-  checks, while updates, duplicates, relocation, cleanup and uninstall use
-  aligned selectable lists and explicit Review actions.
+  size, candidates and Used By. This is the single place to install or uninstall
+  an individual package, change its provider or retention, and run per-package
+  update, refresh and repair. Python Runtime has its own Auto/Explicit selection
+  and is not mixed with shared/private install policies.
+- **Maintenance** is a concise menu for environment-wide work. Runtime Changes
+  coordinates bulk updates, release pins and plugin/Mason lock synchronization;
+  Diagnostics reports runtime, ownership, dependency and unfinished-transaction
+  problems; Find Duplicates, Relocate Shared, and Clean Up use reviewed global
+  operations; Uninstall removes RenormTerm itself. Cleanup protects active
+  packages, retained packages and their runtime dependencies, manual/unknown
+  Mason packages, and external shared tools.
+
+Disabling a feature or language component stops managing its tools but does not
+delete their packages. Use Packages to uninstall or retain a package explicitly.
+Package transactions with unclear evidence stay blocked and remain visible in
+Diagnostics with their journal, token and backup paths; the Manager does not
+offer an unverified automatic recovery.
 
 Configuration changes are staged. Use the visible **Review & Apply** action or
 press `a` to inspect a structured summary of enabled/disabled features, policy
@@ -150,7 +162,7 @@ in reverse order and preserves anything already at the original path.
 ## Tabs and splits
 
 File and terminal tabs share a tab bar. Use `b b` to search open tabs,
-including background terminals, and `b n` or `b p` to cycle tabs in the
+including background terminals, and `b h` or `b l` to cycle tabs in the
 focused split. Drag tabs horizontally to reorder them. The order is restored
 when you reopen the project.
 
@@ -158,6 +170,12 @@ Use `l s` to split side by side or `l v` to split top to bottom. Use
 `l` followed by an arrow key to move focus. Focus moves within Neovim
 first, then across outer panes. Use `b m` to move a tab to another split
 or **Open in Split** from the tab menu to show a file in both.
+
+Zellij draws a native frame around every tiled pane: the focused pane uses
+the RenormTerm cyan accent and inactive panes use a low-contrast gray. The
+same cue applies to terminals, the Neovim workspace, and preview panes.
+Zellij 0.46 cannot hide the frame when only one pane is open, so a single
+pane keeps its border as well.
 
 Use `b s` to save the current file or `b a` to save all modified files,
 including hidden buffers. An unnamed file prompts for a path. Use `b x` to
@@ -351,10 +369,10 @@ F8 as a prefix, with double-F8 passthrough.
 | `l c` | Close split and move its tabs | Focused main split |
 | `l o` | Keep only this split and merge tabs | Focused main split |
 | `b b` | Switch Tab | Neovim workspace |
-| `b n` | Next tab | Neovim workspace |
-| `b p` | Previous tab | Neovim workspace |
-| `b h` / `b Left` | Move tab left |  |
-| `b l` / `b Right` | Move tab right |  |
+| `b h` / `b Left` | Previous tab | Neovim workspace |
+| `b l` / `b Right` | Next tab | Neovim workspace |
+| `b p` | Move tab left |  |
+| `b n` | Move tab right |  |
 | `b m` | Move tab to split | File or terminal tab |
 | `b r` | Rename terminal tab | Focused terminal |
 | `b s` | Save current file | File buffer |

@@ -855,6 +855,11 @@ class ManagerUI:
                     items.append(("note", f"Legacy shared release: {item['name']}"))
         elif self.status_error:
             items.append(("error", "Dependency status unavailable: " + self.status_error))
+        evidence = renorm_maintenance.package_transaction_evidence(self.app)
+        if evidence:
+            state = evidence.get("state") or "unreadable"
+            items.append(("error", f"Unfinished package transaction ({state}); "
+                                  "maintenance is blocked until it is resolved"))
         return items
 
     def _attention_blocks(self):
@@ -1297,6 +1302,25 @@ class ManagerUI:
                                       ("warning", "error", "hint") else "body"))
         blocks.append(self._block("blank"))
         blocks.extend(self._attention_blocks())
+        evidence = renorm_maintenance.package_transaction_evidence(self.app)
+        if evidence:
+            blocks.append(self._block("blank"))
+            blocks.append(self._status_block(
+                "Unfinished package transaction: "
+                + (evidence.get("state") or "unreadable"), "error"))
+            for label, key in (("Journal", "journal"), ("Install token", "token"),
+                               ("Backups", "root")):
+                if evidence.get(key):
+                    blocks.append(self._block("text", text=f"{label}: {evidence[key]}"))
+            if evidence.get("error"):
+                blocks.append(self._block("text", text="Error: " + evidence["error"]))
+            blocks.append(self._block(
+                "note", text="Inspect the preserved evidence before retrying. "
+                             "Manager does not offer an unverified automatic recovery."))
+        blocks.append(self._block("blank"))
+        blocks.append(self._block(
+            "note", text="Use Packages to inspect, repair or uninstall an individual "
+                         "tool; maintenance operations only act across the environment."))
         blocks.append(self._block("blank"))
         blocks.append(self._block("action", label="View Full Output",
                                   action="diagnostics-output", button=True))
@@ -2392,8 +2416,6 @@ class ManagerUI:
             self._fix_policies()
         elif action == "migrate":
             self._migrate_tool(payload["name"])
-        elif action == "remove-mason":
-            self._mason_remove(payload["name"])
         elif action == "install-package":
             self._install_package(payload["name"])
         elif action == "uninstall-package":
@@ -3242,13 +3264,6 @@ class ManagerUI:
         self._operation_review({"kind": "migration", "targets": {name: target}},
                                "Migrate " + name)
 
-    def _mason_remove(self, name):
-        if self._dirty():
-            self._set_notice("Apply or discard staged configuration changes first", "warning")
-            return
-        self._operation_review({"kind": "mason-removal", "names": [name]},
-                               "Remove Mason package " + name)
-
     def _maintenance_action(self, action):
         if action == "update":
             selected = sorted(getattr(self, "_update_selected", set()))
@@ -3604,22 +3619,17 @@ class ManagerUI:
                                          f"(policy {issue['policy']})"))
             for message in plan.get("blocked", []):
                 lines.append(("warning", "Blocked: " + message))
-        elif kind in ("migration", "relocation", "mason-removal"):
+        elif kind in ("migration", "relocation"):
             lines.append(("section", "Reviewed items"))
             columns = ([("Tool", 20, 5), ("From", 14, 3), ("To", 14, 3)]
                        if kind == "migration" else
-                       [("Tool", 20, 5), ("Location", 38, 3), ("State", 16, 2)]
-                       if kind == "relocation" else
-                       [("Package", 20, 5), ("Version", 14, 3), ("Ownership", 14, 2)])
+                       [("Tool", 20, 5), ("Location", 38, 3), ("State", 16, 2)])
             rows = []
             for item in plan.get("items", []):
                 if kind == "migration":
                     rows.append([item["name"], item["current_source"], item["target"]])
-                elif kind == "relocation":
-                    rows.append([item["name"], item["legacy"], "Relocate"])
                 else:
-                    rows.append([item["name"], self._short_version(item.get("version")),
-                                 item.get("ownership", "")])
+                    rows.append([item["name"], item["legacy"], "Relocate"])
             table = self._plain_table(columns, rows, table_width)
             lines.extend(("pre", line) for line in table)
             for item in plan.get("items", []):
