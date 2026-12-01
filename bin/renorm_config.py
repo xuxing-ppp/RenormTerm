@@ -141,9 +141,30 @@ class Catalog:
             tools.update(self.mason.get(identifier, {}).get("runtime", []))
         return tools
 
+    def retained_tools(self, config):
+        """Return packages the user explicitly asked RenormTerm to keep."""
+        return set((config or {}).get("retain") or ())
+
+    def retention_runtime(self, config):
+        """Runtime dependencies needed by retained packages, including transitively.
+
+        Retention is independent of feature or language enablement. The same
+        declared runtime links used by components protect these dependencies
+        from automatic cleanup.
+        """
+        tools, pending = set(), list(self.retained_tools(config))
+        while pending:
+            name = pending.pop()
+            for runtime in self.mason.get(name, {}).get("runtime", []):
+                if runtime not in tools:
+                    tools.add(runtime)
+                    pending.append(runtime)
+        return tools
+
     def required_tools(self, config, platform):
         return (set(self.core) | self.feature_tools(config, platform)
-                | self.component_tools(config) | self.language_runtime(config))
+                | self.component_tools(config) | self.language_runtime(config)
+                | self.retained_tools(config) | self.retention_runtime(config))
 
     def preset_config(self, name):
         if name not in self.presets:
@@ -161,7 +182,7 @@ class Catalog:
             languages[identifier] = {role: role in roles for role in language.get("components", {})}
         return {"version": 1, "preset": name, "features": features, "languages": languages,
                 "dependencies": {"default": "auto", "overrides": {}},
-                "python": {"mode": "auto", "path": None}}
+                "retain": [], "python": {"mode": "auto", "path": None}}
 
     def default_config(self):
         return self.preset_config("minimal")
@@ -217,11 +238,21 @@ class Catalog:
                 raise RuntimeError("An explicit Python runtime requires an absolute path")
         else:
             python_path = None
+        retention = data.get("retain", [])
+        if not isinstance(retention, list):
+            raise RuntimeError("Retained packages must be a JSON list")
+        retained = []
+        for name in retention:
+            if not isinstance(name, str) or name not in known:
+                raise RuntimeError(f"Unknown retained package: {name}")
+            if name not in retained:
+                retained.append(name)
         chosen = data.get("preset", preset)
         if chosen not in PRESETS:
             raise RuntimeError(f"Unknown preset: {chosen}")
         return {"version": 1, "preset": chosen, "features": features, "languages": languages,
                 "dependencies": {"default": default, "overrides": dict(overrides)},
+                "retain": sorted(retained),
                 "python": {"mode": python_mode, "path": python_path}}
 
     CORE_USAGE = {
@@ -256,6 +287,11 @@ class Catalog:
                     add(tool, f"{self.languages[identifier]['name']} {role.upper()}")
                     for runtime in self.mason.get(tool, {}).get("runtime", []):
                         add(runtime, f"{self.languages[identifier]['name']} {role.upper()} runtime")
+        for name in sorted(self.retained_tools(config)):
+            add(name, "Retained package")
+            label = self.mason.get(name, {}).get("label", name)
+            for runtime in self.mason.get(name, {}).get("runtime", []):
+                add(runtime, f"Retained package runtime ({label})")
         return usage
 
 
@@ -399,6 +435,7 @@ def migrate(app, catalog, platform):
             "default": default,
             "overrides": overrides,
         },
+        "retain": [],
     }
     try:
         return catalog.normalized(config), "migrated"

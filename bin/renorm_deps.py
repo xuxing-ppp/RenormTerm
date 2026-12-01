@@ -389,6 +389,16 @@ class Dependencies:
                     shared_existing = True
         except (OSError, RuntimeError):
             pass
+        if mason:
+            # Mason tools have a declared executable that can differ from the
+            # logical package name (for example pyright-langserver). Use the
+            # existing Mason state probe instead of the generic name scan.
+            try:
+                state = self.mason_state(name)
+            except (OSError, RuntimeError, sp.SubprocessError):
+                state = {"private": None, "shared": None}
+            private_existing = bool(state.get("private"))
+            shared_existing = bool(state.get("shared"))
         release_install = bool(release and not os.path.lexists(self.shared_destination(name))
                                and not os.path.lexists(self.app.ENTRY.parent / name))
         brew_available = bool(brew and host.DARWIN and renorm_brew.available())

@@ -969,17 +969,20 @@ Keep manually installed Mason packages: ruff
             if block.get("type") == "action":
                 text.append(block.get("label", ""))
         rendered = "\n".join(text)
+        actions = [block.get("label") for block in blocks
+                   if block.get("type") == "action"]
         self.assertIn("TOML LSP", rendered)
         self.assertIn("TOML FORMATTER", rendered)
         self.assertIn("Providers", rendered)
         self.assertIn("Change Policy", rendered)
         self.assertIn("/runtime/taplo", rendered)
-        self.assertIn("Actual Provider", rendered)
-        self.assertIn("Planned Provider", rendered)
+        self.assertNotIn("Actual Provider", rendered)
         self.assertIn("Missing pin: redeploy", rendered)
         self.assertIn(ui._glyph("●", "*"), rendered)
-        for unavailable in ("Install Package", "Uninstall", "Retain", "Repair"):
-            self.assertNotIn(unavailable, rendered)
+        self.assertIn("Uninstall", actions)
+        self.assertIn("Keep Package", actions)
+        self.assertNotIn("Install", actions)
+        self.assertNotIn("Repair", actions)
 
     def test_package_search_and_selection_survive_detail_round_trip(self):
         from renorm_manager_ui import ManagerUI
@@ -1381,6 +1384,235 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(latex["right"], "0/3 enabled")
 
 
+    def package_record(self, name="texlab", **values):
+        record = {
+            "name": name, "label": "TexLab", "kind": "package",
+            "category": "language-tools", "supported": True,
+            "applied_required": False, "staged_required": False,
+            "installed": False, "compatible": False, "evidence": False,
+            "source": None, "backend": None, "ownership": None,
+            "path": None, "version": None, "size": None, "status": "not-installed",
+            "status_label": "Not Installed", "retained": False,
+            "retained_applied": False, "retained_manual": False,
+            "unverified": False, "policy_satisfied": False,
+            "policy_pending": False, "provider_active": False,
+            "actual_provider": None, "planned_provider": None,
+            "needs_update": False, "refresh_label": None, "refresh_reason": None,
+            "damaged": False, "missing": False, "unused": False,
+            "needs_attention": False, "duplicate": False, "error": "",
+            "policy": {"configured": "auto", "effective": "auto", "explicit": False,
+                       "exception": None, "capabilities": {}, "options": ["auto"]},
+            "candidates": [], "runtime_dependencies": [], "dependents": [],
+            "features": [], "components": [], "catalog_features": [],
+            "catalog_components": [], "used_by": [], "used_by_applied": [],
+            "used_by_staged": [],
+        }
+        record.update(values)
+        return record
+
+    def test_package_detail_suppresses_redundant_single_provider_and_uses_home_path(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        path = self.base / "home/runtime/texlab"
+        record = self.package_record(
+            installed=True, compatible=True, evidence=True, source="private",
+            backend="Mason", ownership="renormterm", path=str(path),
+            version="5.26.0", status="installed", status_label="Installed",
+            candidates=[{"source": "private", "backend": "Mason",
+                         "ownership": "renormterm", "version": "5.26.0",
+                         "path": str(path), "ready": True, "active": True}])
+        ui._inventory = lambda: {"by_name": {"texlab": record}, "packages": [record]}
+        ui._planned_provider_for = lambda name: None
+        ui.detail = {"kind": "package", "name": "texlab"}
+        blocks = ui._detail_blocks()
+        rendered = "\n".join(block.get("text", "") for block in blocks)
+        rendered += "\n".join(str(cell) for block in blocks
+                              if block.get("type") == "table_row"
+                              for cell in block.get("cells", []))
+        self.assertNotIn("Providers", rendered)
+        self.assertIn("~/runtime/texlab", rendered)
+        actions = [block.get("label") for block in blocks
+                   if block.get("type") == "action"]
+        self.assertIn("Uninstall", actions)
+        self.assertIn("Keep Package", actions)
+        self.assertNotIn("Install", actions)
+
+    def test_package_actions_follow_install_retention_and_repair_state(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._planned_provider_for = lambda name: None
+        ui._policy_capabilities = lambda name: {
+            "shared": True, "private": True, "shared_backend": True,
+            "private_backend": True, "shared_existing": False,
+            "private_existing": False, "release": False, "brew": False,
+            "apt": True, "mason": True, "brew_available": False, "apt_available": True}
+        not_installed = self.package_record()
+        ui._inventory = lambda: {"by_name": {"texlab": not_installed},
+                                 "packages": [not_installed]}
+        ui.detail = {"kind": "package", "name": "texlab"}
+        labels = [block.get("label") for block in ui._detail_blocks()
+                  if block.get("type") == "action"]
+        self.assertIn("Install", labels)
+
+        retained = self.package_record(
+            installed=True, compatible=True, evidence=True, source="private",
+            backend="Mason", ownership="renormterm", path=str(self.base / "p"),
+            version="1.0", status="installed", status_label="Installed",
+            retained=True, policy_satisfied=True)
+        ui._inventory = lambda: {"by_name": {"texlab": retained},
+                                 "packages": [retained]}
+        labels = [block.get("label") for block in ui._detail_blocks()
+                  if block.get("type") == "action"]
+        self.assertIn("Uninstall", labels)
+        self.assertIn("Release Retention", labels)
+
+        damaged = dict(retained, damaged=True, status="damaged",
+                       status_label="Damaged", error="declared executable missing")
+        ui._inventory = lambda: {"by_name": {"texlab": damaged},
+                                 "packages": [damaged]}
+        labels = [block.get("label") for block in ui._detail_blocks()
+                  if block.get("type") == "action"]
+        self.assertIn("Repair", labels)
+
+    def test_install_package_stages_explicit_retention_then_opens_review(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._policy_capabilities = lambda name: {
+            "shared": False, "private": True, "shared_backend": False,
+            "private_backend": True, "mason": True, "release": False,
+            "brew": False, "apt": False}
+        with patch.object(ui, "_config_review") as review:
+            ui._install_package("texlab")
+        review.assert_called_once_with()
+        self.assertIn("texlab", ui.stage["retain"])
+        self.assertTrue(ui._package_retained("texlab"))
+
+    def test_uninstall_package_requires_confirmation_and_resolves_staged_conflicts(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        record = self.package_record(
+            installed=True, compatible=True, evidence=True, source="private",
+            backend="Mason", ownership="renormterm", path=str(self.base / "p"),
+            version="0.10.0", status="installed", status_label="Installed",
+            candidates=[{"source": "private", "ready": True, "active": True},
+                        {"source": "shared", "ready": True, "active": False}])
+        ui._inventory = lambda: {"by_name": {"texlab": record},
+                                 "packages": [record]}
+        base_plan = {
+            "kind": "package-uninstall", "name": "texlab", "label": "TexLab",
+            "action": "remove", "record": {"source": "private",
+                                           "backend": "Mason",
+                                           "ownership": "renormterm",
+                                           "version": "0.10.0"},
+            "affected": {"features": [], "components": [
+                {"label": "LaTeX LSP"}]},
+            "changes": {"features": [], "components": [
+                {"language": "latex", "role": "lsp", "before": True,
+                 "after": False, "label": "LaTeX LSP"}],
+                "retention": [], "policies": []},
+            "remove": [], "dependents": [], "retained": [], "notes": [],
+            "blockers": [], "errors": [], "conflicts": ["LaTeX LSP"],
+        }
+        with patch.object(renorm_manager, "build_operation_plan",
+                          return_value=base_plan), \
+                patch.object(ui, "_modal", return_value="remove"), \
+                patch.object(ui, "_confirm", return_value="resolve"), \
+                patch.object(ui, "_operation_review") as review:
+            ui._uninstall_package("texlab")
+        review.assert_called_once()
+        request, title = review.call_args[0]
+        self.assertEqual(request["kind"], "package-uninstall")
+        self.assertTrue(request["resolve"])
+        self.assertEqual(request["config"], ui.stage)
+        self.assertIn("TexLab", title)
+
+    def test_uninstall_package_can_switch_provider_instead_of_disabling(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        record = self.package_record(
+            installed=True, compatible=True, evidence=True, source="private",
+            backend="External", ownership="renormterm", path=str(self.base / "p"),
+            version="1.0", status="installed", status_label="Installed",
+            candidates=[{"source": "private", "ready": True, "active": True},
+                        {"source": "shared", "ready": True, "active": False}])
+        ui._inventory = lambda: {"by_name": {"texlab": record},
+                                 "packages": [record]}
+        plan = {"kind": "package-uninstall", "name": "texlab", "label": "TexLab",
+                "action": "switch", "record": {}, "affected": {"features": [],
+                                                               "components": []},
+                "changes": {"features": [], "components": [],
+                            "retention": [], "policies": []},
+                "remove": [], "dependents": [], "retained": [], "notes": [],
+                "blockers": [], "errors": [], "conflicts": []}
+        with patch.object(renorm_manager, "build_operation_plan",
+                          return_value=plan), \
+                patch.object(ui, "_modal", return_value="switch:shared"), \
+                patch.object(ui, "_confirm", return_value="cancel"), \
+                patch.object(ui, "_operation_review") as review:
+            ui._uninstall_package("texlab")
+        review.assert_called_once()
+        self.assertEqual(review.call_args[0][0]["switch"], "shared")
+
+    def test_package_uninstall_and_repair_review_lines_show_impact(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        uninstall = maintenance_plan = {
+            "kind": "package-uninstall", "name": "taplo", "label": "Taplo",
+            "action": "remove",
+            "record": {"source": "private", "backend": "Mason",
+                       "ownership": "renormterm", "version": "0.10.0"},
+            "affected": {"features": [], "components": [
+                {"label": "TOML LSP"}, {"label": "TOML FORMATTER"}]},
+            "changes": {"features": [], "components": [
+                {"language": "toml", "role": "lsp", "before": True,
+                 "after": False, "label": "TOML LSP"},
+                {"language": "toml", "role": "formatter", "before": True,
+                 "after": False, "label": "TOML FORMATTER"}],
+                "retention": [], "policies": []},
+            "remove": [{"kind": "mason", "name": "taplo",
+                        "ownership": "renormterm", "path": "/runtime/taplo"}],
+            "dependents": [], "retained": [], "notes": [],
+            "blockers": [], "errors": [], "conflicts": [],
+        }
+        text = "\n".join(line for _role, line in
+                         ui._operation_lines({"kind": "package-uninstall"},
+                                             uninstall, 100))
+        self.assertIn("Affected Components", text)
+        self.assertIn("TOML LSP", text)
+        self.assertIn("Planned Changes", text)
+        self.assertIn("Remove", text)
+        self.assertIn("mason", text)
+        repair = {"kind": "repair", "items": [
+            {"name": "taplo", "action": "mason-reinstall",
+             "reason": "Mason executable is not ready"}],
+            "output": "Plan taplo: private Mason package", "blockers": [], "errors": []}
+        text = "\n".join(line for _role, line in
+                         ui._operation_lines({"kind": "repair"}, repair, 100))
+        self.assertIn("mason-reinstall", text)
+        self.assertIn("Plan taplo", text)
+
+    def test_retention_is_part_of_pending_staged_changes(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.stage["retain"] = ["texlab"]
+        ui._after_edit()
+        self.assertEqual(ui._pending_changes(), 1)
+        self.assertTrue(ui._nav_staged(("packages", "all")))
+        with patch.object(ui, "_config_plan", return_value=({"output": "",
+                                                             "blockers": []}, None)):
+            lines = ui._config_review_lines(False, [], [], [], 100)
+        text = "\n".join(line for _role, line in lines)
+        self.assertIn("Package Retention", text)
+        self.assertIn("Keep texlab", text)
+
+
 class ManagerPTYTests(unittest.TestCase):
     @staticmethod
     def isolated_environment(base):
@@ -1446,6 +1678,45 @@ class ManagerPTYTests(unittest.TestCase):
         self.assertEqual(client.status, 0)
 
     @unittest.skipUnless(sys.version_info >= (3, 11), "launcher requires Python 3.11+")
+    def test_package_detail_actions_fit_an_80x24_terminal(self):
+        from renorm_test import Frontend
+        import fcntl
+        import signal
+        import struct
+        import termios
+        import time
+
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        base = Path(directory.name)
+        env = self.isolated_environment(base)
+        client = Frontend([sys.executable, "-B", str(ROOT / "bin/renorm"),
+                           "manage", "--direct"], env)
+        self.addCleanup(client.cleanup)
+        self.assertTrue(self.wait_for(client, b"Storage"))
+        fcntl.ioctl(client.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        os.kill(client.pid, signal.SIGWINCH)
+        time.sleep(0.5)
+        client.drain()
+        os.write(client.fd, b"3")
+        self.assertTrue(self.wait_for(client, b"Search:"))
+        os.write(client.fd, b"\n")
+        self.assertTrue(self.wait_for(client, b"Summary"))
+        os.write(client.fd, b"\x1b[6~")
+        self.assertTrue(self.wait_for(client, b"Actions"))
+        self.assertIn(b"[ Install ]", client.output)
+        self.assertIn(b"[ Back ]", client.output)
+        os.write(client.fd, b"\x1b")
+        time.sleep(0.2)
+        os.write(client.fd, b"q")
+        deadline = time.monotonic() + 5
+        while not client.exited() and time.monotonic() < deadline:
+            time.sleep(0.05)
+            client.drain()
+        self.assertTrue(client.exited())
+        self.assertEqual(client.status, 0)
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "launcher requires Python 3.11+")
     def test_unsaved_exit_can_discard_staged_changes(self):
         from renorm_test import Frontend
         import time
@@ -1475,7 +1746,6 @@ class ManagerPTYTests(unittest.TestCase):
         self.assertTrue(client.exited())
         self.assertEqual(client.status, 0)
         self.assertFalse((base / "config/renormterm/config.json").exists())
-
 
 if __name__ == "__main__":
     unittest.main()

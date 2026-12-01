@@ -434,6 +434,7 @@ def config_plan(app, config, prune_unused_private=False):
     output = capture_install(app, options)
     return {"kind": "config", "output": output, "digest": hashlib.sha256(
         output.encode()).hexdigest(), "prune_unused_private": bool(prune_unused_private),
+        "providers": renorm_maintenance._plan_providers(options),
         "blockers": list(getattr(options, "plan_blockers", []) or [])}
 
 
@@ -467,6 +468,14 @@ def build_operation_plan(app, request):
     if kind == "mason-removal":
         names = sorted(set(request.get("names") or []))
         return renorm_maintenance.plan_mason_removal(app, names)
+    if kind == "package-uninstall":
+        return renorm_maintenance.plan_package_uninstall(
+            app, request.get("name"), config=request.get("config"),
+            switch=request.get("switch"), resolve=bool(request.get("resolve")))
+    if kind == "repair":
+        names = sorted(set(request.get("names") or []))
+        return renorm_maintenance.plan_package_repair(
+            app, names, config=request.get("config"))
     if kind == "clean":
         paths = sorted(set(request.get("paths") or []))
         plan = renorm_maintenance.plan_clean(app)
@@ -524,6 +533,14 @@ def apply_operation(app, request, plan):
             raise RuntimeError("; ".join(plan["errors"]))
         renorm_maintenance.print_mason_removal(plan)
         renorm_maintenance.apply_mason_removal(app, plan)
+        return
+    if kind == "package-uninstall":
+        renorm_maintenance.print_package_uninstall(plan)
+        renorm_maintenance.apply_package_uninstall(app, plan)
+        return
+    if kind == "repair":
+        renorm_maintenance.print_package_repair(plan)
+        renorm_maintenance.apply_package_repair(app, plan)
         return
     if kind == "clean":
         renorm_maintenance.apply_clean(app, plan)

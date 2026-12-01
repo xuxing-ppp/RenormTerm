@@ -616,6 +616,9 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
     print(f"Configuration: {config.get('preset', 'custom')}"
           + (f" | Features: {', '.join(features)}" if features else " | No optional features")
           + (f" | Components: {', '.join(components)}" if components else ""))
+    retained = sorted(config.get("retain") or ())
+    if retained:
+        print("Retained packages: " + ", ".join(retained))
     reused = sorted(name for name, path in selected.items()
                     if path is not None and not path.is_relative_to(RUNTIME_DATA))
     if reused:
@@ -762,6 +765,18 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
     for duplicate in duplicates:
         print(f"Duplicate {duplicate['name']}: private and shared copies are installed. "
               f"Choose one with renorm deps --migrate {duplicate['name']}=shared|private")
+
+    # Expose the provider decisions of this real plan so the Manager can show
+    # the same target instead of predicting it with a parallel rule.
+    options.plan_actions = {name: method for name, (method, _package) in actions.items()}
+    options.plan_selected = {}
+    for name, path in selected.items():
+        if path is None:
+            continue
+        try:
+            options.plan_selected[name] = str(Path(path).relative_to(RUNTIME_DATA))
+        except ValueError:
+            options.plan_selected[name] = str(path)
 
     if actions:
         print("Install size: unknown for release, Homebrew and Mason additions"

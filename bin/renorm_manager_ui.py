@@ -401,7 +401,8 @@ class ManagerUI:
     def _pending_changes(self):
         diff = self._config_diff()
         return (len(diff["features"]) + len(diff["components"])
-                + len(diff["policies"]) + (1 if diff["default"] else 0)
+                + len(diff["policies"]) + len(diff["retention"])
+                + (1 if diff["default"] else 0)
                 + (1 if diff["python"] else 0))
 
     def _config_digest(self):
@@ -493,8 +494,8 @@ class ManagerUI:
                          "(staged)", "warning")
 
     def _config_diff(self):
-        result = {"features": [], "components": [], "policies": [], "python": None,
-                  "default": None}
+        result = {"features": [], "components": [], "policies": [], "retention": [],
+                  "python": None, "default": None}
         for identifier, feature in self.catalog.features.items():
             before = bool(self.base_config["features"].get(identifier))
             after = bool(self.stage["features"].get(identifier))
@@ -506,6 +507,11 @@ class ManagerUI:
                 after = bool(self.stage["languages"].get(identifier, {}).get(role))
                 if before != after:
                     result["components"].append((f"{language['name']} {role.upper()}", after))
+        before_retained = self.catalog.retained_tools(self.base_config)
+        after_retained = self.catalog.retained_tools(self.stage)
+        for name in sorted(before_retained | after_retained):
+            if (name in before_retained) != (name in after_retained):
+                result["retention"].append((name, name in after_retained))
         base_default = self.base_config["dependencies"].get("default", "auto")
         stage_default = self.stage["dependencies"].get("default", "auto")
         if base_default != stage_default:
@@ -535,17 +541,19 @@ class ManagerUI:
             return bool(names)
         if page == "packages":
             policy_names = {name for name, _before, _after in diff["policies"]}
+            retained_names = {name for name, _retained in diff["retention"]}
             if sub == "all":
-                return bool(diff["policies"] or diff["default"] or diff["python"])
+                return bool(diff["policies"] or diff["default"] or diff["python"]
+                            or diff["retention"])
             if sub == "core":
                 return bool(diff["python"] or diff["default"]
                             or (policy_names & set(self.catalog.core)))
             if sub == "optional":
                 return any(self._package_category(name) == "optional"
-                           for name in policy_names)
+                           for name in policy_names | retained_names)
             if sub == "language-tools":
                 return any(self._package_category(name) == "language-tools"
-                           for name in policy_names)
+                           for name in policy_names | retained_names)
         return False
 
     def _package_category(self, name):
@@ -1094,7 +1102,8 @@ class ManagerUI:
                 staged = True
                 staged_field = 0
         status = record["status"]
-        role = ("warning" if status in ("missing", "damaged", "policy", "update")
+        role = ("warning" if status in ("missing", "damaged", "policy", "update",
+                                        "unverified")
                 else "hint" if status == "not-installed"
                 else "body")
         version = (self._short_version(record.get("version"))
@@ -2385,6 +2394,18 @@ class ManagerUI:
             self._migrate_tool(payload["name"])
         elif action == "remove-mason":
             self._mason_remove(payload["name"])
+        elif action == "install-package":
+            self._install_package(payload["name"])
+        elif action == "uninstall-package":
+            self._uninstall_package(payload["name"])
+        elif action == "retain-package":
+            self._set_retention(payload["name"], True)
+        elif action == "release-retention":
+            self._set_retention(payload["name"], False)
+        elif action == "redeploy-package":
+            self._redeploy_package(payload["name"])
+        elif action == "repair-package":
+            self._repair_package(payload["name"])
         elif action == "select-python":
             self._python_picker()
         elif action == "back":
@@ -2621,9 +2642,21 @@ class ManagerUI:
             return self._language_detail_blocks(detail["id"])
         return self._package_detail_blocks(detail.get("name"))
 
+    def _display_path(self, value):
+        try:
+            path = Path(value).expanduser().resolve()
+            home = Path(self.app.HOME).expanduser().resolve()
+        except (OSError, RuntimeError, TypeError):
+            return str(value)
+        if path == home:
+            return "~"
+        if path.is_relative_to(home):
+            return "~/" + str(path.relative_to(home))
+        return str(path)
+
     def _package_action_policy(self, record):
         name = record["name"]
-        if record.get("kind") == "python" or record.get("retained_manual"):
+        if record.get("kind") == "python":
             return False
         deps = self._deps()
         if name not in (set(getattr(deps, "names", [])) | set(getattr(deps, "mason", {}))
@@ -2631,6 +2664,160 @@ class ManagerUI:
             return False
         options = self._policy_options(name)
         return len(options) > 1 or record["policy"]["effective"] != options[0]
+
+    def _package_retained(self, name):
+        return name in self.catalog.retained_tools(self.stage)
+
+    def _set_retention(self, name, retained):
+        values = list(self.stage.get("retain") or [])
+        if retained and name not in values:
+            values.append(name)
+        elif not retained:
+            values = [value for value in values if value != name]
+        self.stage["retain"] = sorted(set(values))
+        self._after_edit()
+        self._rows_cache.clear()
+        self._set_notice(f"{name}: {'retained' if retained else 'retention released'} "
+                         "(staged)")
+
+    def _install_package(self, name):
+        if name in self.catalog.core:
+            self._set_notice(f"{name} is a core package; review the installation plan instead",
+                             "warning")
+            return
+        capabilities = self._policy_capabilities(name)
+        if not (capabilities.get("private") or capabilities.get("shared")):
+            self._set_notice(f"No installation backend is available for {name}", "warning")
+            return
+        self._set_retention(name, True)
+        self._config_review()
+
+    def _planned_provider_for(self, name):
+        plan, error = self._config_plan(False)
+        if error or not plan:
+            return None
+        return (plan.get("providers") or {}).get(name)
+
+    def _redeploy_package(self, name):
+        if self._dirty():
+            self._set_notice("Apply or discard staged changes before redeploying a package",
+                             "warning")
+            return
+        self._operation_review({"kind": "update", "only": [name]},
+                               "Refresh " + name)
+
+    def _repair_package(self, name):
+        if self._dirty():
+            self._set_notice("Apply or discard staged changes before repairing a package",
+                             "warning")
+            return
+        self._operation_review({"kind": "repair", "names": [name]},
+                               "Repair " + name)
+
+    def _uninstall_package(self, name):
+        if name in self.catalog.core:
+            self._set_notice(f"{name} is a core package and cannot be uninstalled from Packages",
+                             "warning")
+            return
+        request = {"kind": "package-uninstall", "name": name,
+                   "config": json.loads(json.dumps(self.stage))}
+        try:
+            plan = renorm_manager.build_operation_plan(self.app, request)
+        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+            self._text_view("Uninstall " + name, [("warning", str(error))])
+            return
+        if plan.get("errors"):
+            self._text_view("Uninstall " + name,
+                            [("warning", error) for error in plan["errors"]])
+            return
+        data = self._inventory()
+        record = ((data or {}).get("by_name") or {}).get(name) or {}
+        body = [f"{str(record.get('source') or 'unknown').title()} · "
+                f"{record.get('backend') or 'unknown'} · "
+                f"{str(record.get('ownership') or 'unknown').title()}",
+                "Version: " + self._short_version(record.get("version"))]
+        affected = plan.get("affected", {})
+        if affected.get("features") or affected.get("components"):
+            body.append("Affected components:")
+            for item in affected.get("features", []):
+                body.append("  " + item["name"])
+            for item in affected.get("components", []):
+                body.append("  " + item["label"])
+        if plan.get("dependents"):
+            body.append("Affected packages: " + ", ".join(plan["dependents"]))
+        if plan.get("retained"):
+            body.append("Retention released: " + ", ".join(plan["retained"]))
+        changes = plan.get("changes", {})
+        planned = []
+        for item in changes.get("features", []):
+            planned.append(("Disable " if not item["after"] else "Enable ") + item["name"])
+        for item in changes.get("components", []):
+            planned.append(("Disable " if not item["after"] else "Enable ") + item["label"])
+        for item in changes.get("retention", []):
+            planned.append(("Release retention " if not item["after"] else "Retain ")
+                           + item["name"])
+        for item in changes.get("policies", []):
+            planned.append(f"Policy {item['name']}: {item['before'] or 'auto'} → "
+                           f"{item['after'] or 'auto'}")
+        for item in plan.get("remove", []):
+            target = item.get("path") or item.get("link")
+            if target:
+                target = self._display_path(target)
+                planned.append(f"Remove {item['kind']} package {item['name']} ({target})")
+            else:
+                planned.append(f"Remove {item['kind']} package {item['name']}")
+        if planned:
+            body.append("Planned changes:")
+            body.extend("  - " + line for line in planned)
+        for note in plan.get("notes", []):
+            body.append(note)
+        for blocker in plan.get("blockers", []):
+            body.append("Blocked: " + blocker)
+        manual = any(item.get("manual") for item in plan.get("remove", []))
+        if manual:
+            body.append("This Mason package is not RenormTerm-owned. It is removed only "
+                        "after this explicit confirmation.")
+        alternatives = [item for item in record.get("candidates", [])
+                        if item.get("ready") and item.get("source") != record.get("source")]
+        options, offered = [], set()
+        for candidate in alternatives:
+            source = candidate.get("source")
+            if source in ("shared", "private") and source not in offered:
+                offered.add(source)
+                options.append((f"switch:{source}", "Switch to " + source.title()))
+        if plan.get("action") == "disable":
+            remove_label = "Disable Components (keep external package)"
+        elif plan.get("action") == "switch":
+            remove_label = "Switch Provider"
+        else:
+            remove_label = "Disable Components and Uninstall"
+        options.append(("remove", remove_label))
+        options.append(("cancel", "Cancel"))
+        choice = self._modal("Uninstall " + (record.get("label") or name), body, options,
+                             default="cancel", dangerous=True)
+        if choice is None or choice == "cancel":
+            return
+        if choice.startswith("switch:"):
+            request["switch"] = choice.split(":", 1)[1]
+        request.pop("resolve", None)
+        try:
+            plan = renorm_manager.build_operation_plan(self.app, request)
+        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+            self._text_view("Uninstall " + name, [("warning", str(error))])
+            return
+        if plan.get("conflicts"):
+            choice = self._confirm(
+                "Staged changes conflict",
+                ["This uninstall would undo staged changes:",
+                 ", ".join(plan["conflicts"]),
+                 "Disable these staged changes and continue?"],
+                "Cancel", dangerous=True,
+                extra_options=[("resolve", "Disable and Continue"), ("cancel", "Cancel")],
+                default="cancel")
+            if choice != "resolve":
+                return
+            request["resolve"] = True
+        self._operation_review(request, "Uninstall " + (record.get("label") or name))
 
     def _package_detail_blocks(self, name):
         data = self._inventory()
@@ -2642,33 +2829,30 @@ class ManagerUI:
         status = record["status"]
         role = {"missing": "warning", "damaged": "error", "policy": "warning",
                 "update": "warning", "not-installed": "hint", "unused": "hint",
-                "installed": "ok"}.get(status, "hint")
+                "unverified": "warning", "installed": "ok"}.get(status, "hint")
         text = record["status_label"]
-        if record.get("retained_manual"):
-            text = "Manual / unverified"
         blocks = [self._status_block(text, role)]
         policy = record["policy"]
         configured = str(policy["configured"]).title()
         effective = str(policy["effective"]).title()
+        installed = bool(record.get("installed") or record.get("unverified"))
         pairs = [("Version", self._short_version(record.get("version"))
-                  if record.get("installed") else "—"),
-                 ("Policy", "Manual" if record.get("retained_manual") else effective),
-                 ("Source", str(record.get("source")).title()
-                  if record.get("source") else "—"),
-                 ("Backend", str(record.get("backend") or "—")),
-                 ("Ownership", str(record.get("ownership") or "unknown").title())]
+                  if installed else "—"),
+                 ("Policy", "Manual" if record.get("retained_manual") else effective)]
         if configured != effective:
-            pairs.insert(2, ("Configured Policy", configured))
-        actual = record.get("actual_provider")
-        if record.get("staged_required"):
-            pairs.append(("Actual Provider", str(actual).title() if actual else "—"))
-            planned = record.get("planned_provider")
-            if planned:
-                pairs.append(("Planned Provider", str(planned).title()))
-        if record.get("needs_update"):
-            pairs.append(("Refresh", record.get("refresh_label") or "Refresh needed"))
-            if record.get("refresh_reason"):
-                pairs.append(("Reason", record.get("refresh_reason")))
+            pairs.append(("Configured", configured))
+        if name not in self.catalog.core:
+            pairs.append(("Retention", "Retained" if record.get("retained") else "—"))
+        pairs.append(("Source", str(record.get("source")).title()
+                      if record.get("source") else "—"))
+        pairs.append(("Backend", str(record.get("backend") or "—")))
+        pairs.append(("Ownership", str(record.get("ownership") or "unknown").title()))
+        planned = self._planned_provider_for(name)
+        actual = record.get("actual_provider") or record.get("source")
+        if (planned and planned != actual
+                and (record.get("staged_required") or record.get("policy_pending")
+                     or record.get("missing") or record.get("damaged"))):
+            pairs.append(("Planned Provider", str(planned).title()))
         if record.get("size") is not None:
             pairs.append(("Size", human_size(record["size"])))
         blocks.append(self._block("kv_grid", groups=[{"title": "Summary", "pairs": pairs}]))
@@ -2678,15 +2862,31 @@ class ManagerUI:
             blocks.append(self._status_block(
                 "The configured policy has no supported backend. Use Fix incompatible "
                 "policies or change this package's policy.", "warning"))
+        elif record.get("policy_pending"):
+            blocks.append(self._status_block(
+                f"The installed provider does not satisfy the {effective} policy. "
+                "Repair or install the required provider.", "warning"))
         if record.get("damaged") and record.get("error"):
             blocks.append(self._status_block(record["error"], "warning"))
+        if record.get("unverified"):
+            blocks.append(self._status_block(
+                "This Mason package has no verifiable Catalog entry or receipt. "
+                "Its installation evidence is shown, but its entry point is unverified.",
+                "note"))
+        if record.get("needs_update"):
+            blocks.append(self._block("section", text="Maintenance"))
+            label = record.get("refresh_label") or "Refresh needed"
+            reason = record.get("refresh_reason") or ""
+            blocks.append(self._block("text", text="  " + label
+                                      + ((" — " + reason) if reason else "")))
         used_by = record.get("used_by") or []
         blocks.append(self._block("section", text="Used By"))
         if used_by:
             for label in used_by:
                 blocks.append(self._block("text", text="  " + label))
         else:
-            blocks.append(self._block("text", text="  Not used by the current or staged configuration."))
+            blocks.append(self._block("text",
+                                      text="  Not used by the current or staged configuration."))
         features = [item["name"] for item in
                     record.get("catalog_features", record.get("features", []))]
         components = [item["label"] for item in
@@ -2712,9 +2912,9 @@ class ManagerUI:
             blocks.append(self._block("text", text="  " + ", ".join(dependents)))
         if record.get("path"):
             blocks.append(self._block("section", text="Path"))
-            blocks.append(self._block("text", text=str(record["path"])))
+            blocks.append(self._block("text", text=self._display_path(record["path"])))
         candidates = record.get("candidates") or []
-        if candidates:
+        if len(candidates) > 1:
             blocks.append(self._block("section", text="Providers",
                                       note="A dot marks the active provider; a warning "
                                            "marks an installation that is not ready."))
@@ -2733,9 +2933,25 @@ class ManagerUI:
                            str(candidate.get("backend") or ""),
                            str(candidate.get("ownership") or "").title(),
                            self._short_version(candidate.get("version")),
-                           str(candidate.get("path") or "")],
+                           self._display_path(candidate.get("path") or "")],
                     role="body" if ready or chosen else "warning"))
+        core = name in self.catalog.core
+        external = (record.get("ownership") not in ("renormterm",)
+                    and record.get("source") in ("shared", "system"))
         blocks.append(self._block("section", text="Actions"))
+        if not installed and not core:
+            blocks.append(self._block("action", label="Install", button=True,
+                                      action="install-package", name=name))
+        if installed and not core:
+            blocks.append(self._block("action", label="Uninstall", button=True,
+                                      action="uninstall-package", name=name,
+                                      role="error"))
+            if record.get("retained"):
+                blocks.append(self._block("action", label="Release Retention", button=True,
+                                          action="release-retention", name=name))
+            else:
+                blocks.append(self._block("action", label="Keep Package", button=True,
+                                          action="retain-package", name=name))
         if self._package_action_policy(record):
             blocks.append(self._block("action", label="Change Policy", button=True,
                                       action="policy", name=name))
@@ -2743,10 +2959,30 @@ class ManagerUI:
                                           "source": record["source"]}):
             blocks.append(self._block("action", label="Migrate", button=True,
                                       action="migrate", name=name))
-        if (name in self.catalog.mason and record["installed"]
-                and name not in self._required(self.base_config)):
-            blocks.append(self._block("action", label="Remove Mason Package", button=True,
-                                      action="remove-mason", name=name, role="error"))
+        if (record.get("needs_update") and name in self._deps().releases
+                and not record.get("damaged")
+                and record.get("ownership") == "renormterm"):
+            label = record.get("refresh_label") or "Redeploy"
+            blocks.append(self._block("action", label=label, button=True,
+                                      action="redeploy-package", name=name))
+        if record.get("damaged"):
+            owned = (record.get("ownership") == "renormterm")
+            if owned:
+                blocks.append(self._block("action", label="Repair", button=True,
+                                          action="repair-package", name=name))
+            elif record.get("backend") == "Mason":
+                blocks.append(self._block(
+                    "note", text="This Mason package is not RenormTerm-owned. It can be "
+                                 "removed explicitly but cannot be repaired automatically."))
+        if external:
+            blocks.append(self._block(
+                "note", text="This package is managed outside RenormTerm. Uninstall disables "
+                             "the affected RenormTerm components; the external installation "
+                             "is not deleted."))
+        if core:
+            blocks.append(self._block(
+                "note", text="Core packages are required by RenormTerm and cannot be "
+                             "uninstalled independently."))
         blocks.append(self._block("action", label="Back", button=True, action="back"))
         return blocks
 
@@ -2898,13 +3134,18 @@ class ManagerUI:
         if not rows or state.get("index", 0) >= len(rows):
             return
         payload = rows[state["index"]].get("payload") or {}
-        if key == "p" and payload.get("kind") == "package":
-            self._policy_modal(payload["name"])
-        elif key == "m" and payload.get("kind") == "package":
-            self._migrate_tool(payload["name"])
-        elif key == "d" and payload.get("kind") == "package":
-            if payload["name"] in self.catalog.mason:
-                self._mason_remove(payload["name"])
+        name = payload.get("name") if payload.get("kind") == "package" else None
+        record = ((self._inventory() or {}).get("by_name") or {}).get(name) or {}
+        available = bool(record.get("installed") or record.get("unverified"))
+        if key == "p" and name:
+            self._policy_modal(name)
+        elif key == "m" and name:
+            self._migrate_tool(name)
+        elif key in ("d", "u") and name and available:
+            self._uninstall_package(name)
+        elif key == "k" and name and name not in self.catalog.core and (
+                available or record.get("retained")):
+            self._set_retention(name, not self._package_retained(name))
 
     def _policy_modal(self, name):
         options = self._policy_options(name)
@@ -3213,6 +3454,11 @@ class ManagerUI:
                 [("Tool", 22, 5), ("From", 12, 4), ("To", 12, 4)],
                 [[name, before, after] for name, before, after in diff["policies"]], table_width)
             lines.extend(("pre", line) for line in table)
+        if diff["retention"]:
+            lines.append(("section", "Package Retention"))
+            for name, retained in diff["retention"]:
+                lines.append((("success" if retained else "warning"),
+                              ("+ Keep " if retained else "- Release ") + name))
         suggestions = self._policy_suggestions(self.stage)
         if suggestions["items"]:
             lines.append(("section", "Policy Compatibility"))
@@ -3268,7 +3514,7 @@ class ManagerUI:
         for note in notes:
             lines.append(("warning", note))
         if not any((diff["features"], diff["components"], diff["default"],
-                    diff["policies"], diff["python"])):
+                    diff["policies"], diff["retention"], diff["python"])):
             lines.append(("hint", "No configuration changes are staged."))
         return lines
 
@@ -3281,7 +3527,7 @@ class ManagerUI:
                 return
             lines = lambda state, width: self._operation_lines(request, plan, width)
             blocked = (plan.get("errors") or plan.get("blockers")
-                       or plan.get("blocked"))
+                       or plan.get("blocked") or plan.get("conflicts"))
             result = self._review(title, lines, apply=not bool(blocked))
             if result is None:
                 return
@@ -3394,6 +3640,82 @@ class ManagerUI:
                 lines.append(("body", "Shared removal: " + ", ".join(plan["shared"])))
             for blocker in plan.get("blockers", []):
                 lines.append(("warning", "Blocked: " + blocker))
+        elif kind == "package-uninstall":
+            record = plan.get("record") or {}
+            lines.append(("section", "Package"))
+            lines.append(("body", f"{plan.get('label')} · "
+                                  f"{str(record.get('source') or 'unknown').title()} · "
+                                  f"{record.get('backend') or 'unknown'} · "
+                                  f"{str(record.get('ownership') or 'unknown').title()}"))
+            lines.append(("body", "Version: " + self._short_version(record.get("version"))
+                          + "   Action: " + plan.get("action", "remove").title()))
+            affected = plan.get("affected", {})
+            if affected.get("features") or affected.get("components"):
+                lines.append(("section", "Affected Components"))
+                for item in affected.get("features", []):
+                    lines.append(("warning", item["name"]))
+                for item in affected.get("components", []):
+                    lines.append(("warning", item["label"]))
+            if plan.get("dependents"):
+                lines.append(("section", "Affected Packages"))
+                lines.append(("body", ", ".join(plan["dependents"])))
+            changes = plan.get("changes", {})
+            planned = []
+            for item in changes.get("features", []):
+                planned.append(("Disable " if not item["after"] else "Enable ") + item["name"])
+            for item in changes.get("components", []):
+                planned.append(("Disable " if not item["after"] else "Enable ") + item["label"])
+            for item in changes.get("retention", []):
+                planned.append(("Release retention " if not item["after"] else "Retain ")
+                               + item["name"])
+            for item in changes.get("policies", []):
+                planned.append(f"Policy {item['name']}: {item['before'] or 'auto'} -> "
+                               f"{item['after'] or 'auto'}")
+            if planned:
+                lines.append(("section", "Planned Changes"))
+                for line in planned:
+                    lines.append(("warning" if line.startswith(("Disable", "Release"))
+                                  else "body", line))
+            removals = plan.get("remove", [])
+            if removals:
+                lines.append(("section", "Remove"))
+                table = self._plain_table(
+                    [("Kind", 10, 4), ("Package", 18, 5), ("Ownership", 14, 3),
+                     ("Path", 40, 2)],
+                    [[item["kind"], item["name"], item.get("ownership", ""),
+                      self._display_path(item.get("path") or item.get("link") or "")]
+                     for item in removals],
+                    table_width)
+                lines.extend(("pre", line) for line in table)
+            if plan.get("retained"):
+                lines.append(("section", "Retention"))
+                lines.append(("body", "Released: " + ", ".join(plan["retained"])))
+            if plan.get("notes"):
+                lines.append(("section", "Notes"))
+                for note in plan["notes"]:
+                    lines.append(("hint", note))
+            if plan.get("conflicts"):
+                lines.append(("section", "Needs Confirmation"))
+                for conflict in plan["conflicts"]:
+                    lines.append(("warning", "Staged change would be undone: " + conflict))
+            for blocker in plan.get("blockers", []):
+                lines.append(("warning", "Blocked: " + blocker))
+            for error in plan.get("errors", []):
+                lines.append(("error", "Cannot apply: " + error))
+        elif kind == "repair":
+            lines.append(("section", "Repair"))
+            table = self._plain_table(
+                [("Package", 22, 5), ("Action", 20, 3), ("Reason", 40, 2)],
+                [[item["name"], item["action"], item["reason"]]
+                 for item in plan.get("items", [])], table_width)
+            lines.extend(("pre", line) for line in table)
+            if plan.get("output"):
+                lines.append(("section", "Install Plan"))
+                lines.extend(("pre", line) for line in plan["output"].splitlines())
+            for blocker in plan.get("blockers", []):
+                lines.append(("warning", "Blocked: " + blocker))
+            for error in plan.get("errors", []):
+                lines.append(("error", "Cannot repair: " + error))
         return lines
 
     def _run_plan(self, value, title):
@@ -3740,7 +4062,9 @@ class ManagerUI:
             ("section", "Packages"),
             ("body", "p         change Auto / Shared / Private policy"),
             ("body", "m         migrate a release-backed tool Shared ↔ Private"),
-            ("body", "d         remove an unused Mason package explicitly"),
-            ("hint", "Targets, ownership, paths and running state are rechecked before execution."),
+            ("body", "u / d     review an explicit package uninstall"),
+            ("body", "k         keep or release package retention"),
+            ("hint", "Independent installs and retention use Review & Apply. Targets, "
+                     "ownership, paths and running state are rechecked before execution."),
         ]
         self._text_view("Help", lines)

@@ -96,6 +96,18 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(all(role for language in full["languages"].values()
                             for role in language.values()))
 
+    def test_retention_is_independent_of_components_and_validated(self):
+        config = self.catalog.default_config()
+        config["retain"] = ["pyright", "texlab", "pyright"]
+        normalized = self.catalog.normalized(config)
+        self.assertEqual(normalized["retain"], ["pyright", "texlab"])
+        self.assertFalse(normalized["languages"]["python"]["lsp"])
+        required = self.catalog.required_tools(normalized, "linux")
+        self.assertTrue({"pyright", "texlab", "node", "npm"} <= required)
+        self.assertIn("Retained package", self.catalog.tool_usage(normalized)["texlab"])
+        with self.assertRaises(RuntimeError):
+            self.catalog.normalized({"version": 1, "retain": ["not-a-package"]})
+
     def test_required_tools_follow_enabled_features(self):
         minimal = self.catalog.default_config()
         required = self.catalog.required_tools(minimal, "darwin")
