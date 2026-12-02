@@ -1336,9 +1336,15 @@ Keep manually installed Mason packages: ruff
         ui.session = None
         ui.stage["features"]["pdf_preview"] = True
         ui.stage["preset"] = "custom"
-        # The fixture has no host dependencies; keep the developer machine's
-        # PATH (and any compatible shared tools on it) out of the plan.
-        with patch.dict(os.environ, {"PATH": str(self.base / "empty-bin")}):
+        # The fixture pretends to be Linux, but its isolated PATH must still
+        # answer the Linux package probes with "nothing installed" instead of
+        # depending on tools from the developer machine.
+        empty_bin = self.base / "empty-bin"
+        empty_bin.mkdir()
+        for name in ("dpkg-query", "apt-cache"):
+            (empty_bin / name).write_text("#!/bin/sh\nexit 1\n")
+            (empty_bin / name).chmod(0o755)
+        with patch.dict(os.environ, {"PATH": str(empty_bin)}):
             lines = ui._config_review_lines(False, [], [], [], 40)
         text = "\n".join(value for _role, value in lines)
         self.assertIn("Install Dependencies", text)
