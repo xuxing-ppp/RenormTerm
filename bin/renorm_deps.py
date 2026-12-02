@@ -1,6 +1,6 @@
 """Discover, verify and record the tools used by a RenormTerm deployment."""
 
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import ctypes
 import gzip
 import hashlib
@@ -171,6 +171,35 @@ class Dependencies:
         self.base_path = self.public_path()
         self.env = dict(os.environ, PATH=os.pathsep.join(map(str, self.base_path)), LC_ALL="C")
         self.owned_packages = None
+        self._observation = None
+
+    @contextmanager
+    def observation(self):
+        """Reuse evidence on a fresh instance until the outer display query exits."""
+        if self._observation is not None:
+            yield
+            return
+        self._observation = {}
+        try:
+            yield
+        finally:
+            self._observation = None
+
+    def _observe(self, key, read, *args):
+        if self._observation is None:
+            return read(*args)
+        if key not in self._observation:
+            self._observation[key] = read(*args)
+        return self._observation[key]
+
+    def _observe_probe(self, mode, name, path, env, read, *args):
+        if self._observation is None:
+            return read(*args)
+        key = (mode, name, os.fspath(path), tuple(sorted(env.items())), os.getcwd())
+        return self._observe(key, read, *args)
+
+    def observed_size(self, path):
+        return self._observe(("size", path), path_size, path)
 
     def public_path(self):
         paths = dict.fromkeys([*map(Path, os.environ.get("PATH", "").split(os.pathsep)),
@@ -191,7 +220,8 @@ class Dependencies:
             p.resolve().is_relative_to(root) for root in private)]
 
     def saved(self):
-        return self.app.Manager.read_json(self.app.RUNTIME_DATA / "dependencies.json") or {}
+        path = self.app.RUNTIME_DATA / "dependencies.json"
+        return self._observe(("selection", path), self.app.Manager.read_json, path) or {}
 
     def store(self):
         self.app.Manager.write_file(self.receipt, json.dumps(self.records, indent=2) + "\n")
@@ -216,22 +246,31 @@ class Dependencies:
 
     def mason_receipts(self, with_size=False):
         """Return installed Mason packages with receipt content and ownership evidence."""
-        result = {}
-        root = self.app.RUNTIME_DATA / "mason/packages"
+        packages = self._observe("mason receipts", self._mason_receipts)
+        if with_size:
+            return {name: dict(item, size=self.observed_size(Path(item["path"])))
+                    for name, item in packages.items()}
+        return packages
+
+    def _mason_package_dirs(self):
         try:
-            entries = sorted(root.iterdir())
+            return sorted((self.app.RUNTIME_DATA / "mason/packages").iterdir())
         except OSError:
-            return result
+            return []
+
+    def _mason_receipts(self):
+        result = {}
+        entries = self._observe("mason package directories", self._mason_package_dirs)
         for package in entries:
             receipt = package / "mason-receipt.json"
             if package.is_symlink() or not package.is_dir() or receipt.is_symlink() or not receipt.is_file():
                 continue
+            data = self.mason_receipt(package.name)
+            if not isinstance(data, dict):
+                continue
             try:
-                data = json.loads(receipt.read_text())
                 digest = file_digest(receipt)
             except (OSError, ValueError):
-                continue
-            if not isinstance(data, dict):
                 continue
             source = data.get("source")
             identifier = source.get("id") if isinstance(source, dict) else None
@@ -243,30 +282,19 @@ class Dependencies:
                 "version": version,
                 "receipt_sha256": digest,
             }
-            if with_size:
-                item["size"] = path_size(package)
             result[package.name] = item
         return result
 
     def mason_unknown(self):
         """Packages whose ownership cannot be established are retained by default."""
         result = []
-        root = self.app.RUNTIME_DATA / "mason/packages"
-        try:
-            entries = sorted(root.iterdir())
-        except OSError:
-            return result
+        entries = self._observe("mason package directories", self._mason_package_dirs)
         for package in entries:
             receipt = package / "mason-receipt.json"
             if package.is_symlink() or not package.is_dir() or receipt.is_symlink() or not receipt.is_file():
                 result.append(package.name)
                 continue
-            try:
-                data = json.loads(receipt.read_text())
-            except (OSError, ValueError):
-                result.append(package.name)
-                continue
-            if not isinstance(data, dict):
+            if not isinstance(self.mason_receipt(package.name), dict):
                 result.append(package.name)
         return result
 
@@ -500,6 +528,13 @@ class Dependencies:
 
     def private_tools(self, with_size=False):
         """Return release tools stored in the active private runtime."""
+        tools = self._observe("private tools", self._private_tools)
+        if with_size:
+            return {name: dict(item, size=self.observed_size(Path(item["directory"])))
+                    for name, item in tools.items()}
+        return tools
+
+    def _private_tools(self):
         result = {}
         root = self.app.RUNTIME_DATA / "tools"
         try:
@@ -515,8 +550,6 @@ class Dependencies:
                 "directory": str(directory),
                 "path": str(entry if entry.exists() else directory),
             }
-            if with_size:
-                item["size"] = path_size(directory)
             result[directory.name] = item
         return result
 
@@ -554,6 +587,9 @@ class Dependencies:
         return refresh
 
     def bundle_unchanged(self, name):
+        return self._observe(("bundle identity", name), self._bundle_unchanged, name)
+
+    def _bundle_unchanged(self, name):
         bundle = (self.records.get("files") or {}).get(name)
         if not bundle:
             return False
@@ -704,11 +740,14 @@ class Dependencies:
         return "existing shared"
 
     def check(self, name, path, env=None):
-        spec = self.requirements.get(name, {})
         env = self.env if env is None else env
         if name == "gh":
             # Even version and help probes can create a telemetry device ID.
             env = dict(env, GH_TELEMETRY="0")
+        return self._observe_probe("compatibility", name, path, env, self._check, name, path, env)
+
+    def _check(self, name, path, env):
+        spec = self.requirements.get(name, {})
         version = "unavailable"
         try:
             result = probe([path, spec.get("version", "--version")], env)
@@ -739,12 +778,26 @@ class Dependencies:
                     >= tuple(map(int, floor.split("."))))
 
     def apt_available(self, name, package):
+        return self._observe_probe("apt candidate", name, package, self.env,
+                                   self._apt_available, name, package)
+
+    def _apt_available(self, name, package):
         result = probe(["apt-cache", "policy", package], self.env)
         version = re.search(r"^\s*Candidate:\s*(\S+)", result.stdout, re.MULTILINE)
         return bool(not result.returncode and version and version[1] != "(none)"
                     and self.accepts_version(name, version[1]))
 
+    def brew_formula_version(self, formula):
+        return self._observe_probe("brew formula", formula, host.homebrew(), os.environ,
+                                   renorm_brew.formula_version, formula)
+
     def candidates(self, name, saved):
+        if self._observation is None:
+            return self._candidate_paths(name, saved)
+        key = ("candidates", name, saved, tuple(self.base_path), self.app.RUNTIME_DATA)
+        return iter(self._observe(key, lambda: tuple(self._candidate_paths(name, saved))))
+
+    def _candidate_paths(self, name, saved):
         aliases = (name, *self.requirements.get(name, {}).get("aliases", []))
         if saved:
             path = Path(saved)
@@ -758,6 +811,9 @@ class Dependencies:
 
     def mason_receipt(self, name):
         path = self.app.RUNTIME_DATA / "mason/packages" / name / "mason-receipt.json"
+        return self._observe(("mason receipt", path), self._read_mason_receipt, path)
+
+    def _read_mason_receipt(self, path):
         try:
             if path.is_symlink():
                 return None
@@ -777,6 +833,10 @@ class Dependencies:
     def _mason_probe(self, name, path):
         """Return a version and whether the executable starts successfully."""
         binary = self._mason_binary(name, path)
+        return self._observe_probe("mason start", (name, os.fspath(path)), binary,
+                                   self.env, self._probe_mason_binary, binary)
+
+    def _probe_mason_binary(self, binary):
         try:
             result = probe([binary, "--version"], self.env, timeout=8)
         except (OSError, sp.TimeoutExpired):
@@ -806,6 +866,10 @@ class Dependencies:
         return version
 
     def mason_state(self, name, full_path=None):
+        return self._observe_probe("mason state", (name, tuple(self.base_path)),
+                                   full_path or "", self.env, self._mason_state, name, full_path)
+
+    def _mason_state(self, name, full_path):
         info = self.mason.get(name)
         if not info:
             raise RuntimeError(f"Unknown Mason tool: {name}")
@@ -906,7 +970,7 @@ class Dependencies:
         if path.is_relative_to(self.app.RUNTIME_DATA / "tools"):
             parts = path.relative_to(self.app.RUNTIME_DATA / "tools").parts
             if parts and parts[0] in self.releases:
-                state["size"] = path_size(self.app.RUNTIME_DATA / "tools" / parts[0])
+                state["size"] = self.observed_size(self.app.RUNTIME_DATA / "tools" / parts[0])
         return state
 
     def candidate_states(self, name, saved=None):
@@ -954,6 +1018,13 @@ class Dependencies:
         return duplicates
 
     def selected_state(self, choices):
+        if self._observation is not None:
+            key = ("selected states", tuple((choices or {}).items()),
+                   tuple(sorted(self.env.items())), os.getcwd())
+            return self._observe(key, self._selected_state, choices)
+        return self._selected_state(choices)
+
+    def _selected_state(self, choices):
         states = {}
         for name, path in (choices or {}).items():
             if path is None:

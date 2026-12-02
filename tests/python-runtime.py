@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import venv
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,6 +71,53 @@ JSON""")
         self.assertTrue(current["compatible"])
         self.assertIn(current["source"], ("uv", "system", "homebrew", "conda", "path",
                                           "current", "environment"))
+
+    def test_status_reuses_exact_probes_and_keeps_equivalent_aliases_collapsed(self):
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            interpreter = getattr(sys, "_base_executable", sys.executable)
+            alias = base / "python3"
+            alias.symlink_to(interpreter)
+            app = SimpleNamespace(CONFIG=base, manifest=lambda: {"python": interpreter})
+            config = Catalog(ROOT).default_config()
+            paths = [(interpreter, "uv"), (interpreter, "current"), (str(alias), "path")]
+            with patch.object(sys, "executable", interpreter), \
+                    patch.dict(os.environ, {"RENORM_PYTHON": ""}), \
+                    patch.object(renorm_python, "_candidate_paths", return_value=paths), \
+                    patch.object(renorm_python, "probe_python", wraps=renorm_python.probe_python) as probe:
+                report = renorm_maintenance.python_status(app, config)
+            self.assertEqual([str(call.args[0]) for call in probe.call_args_list],
+                             [interpreter, str(alias)])
+            self.assertEqual([entry["path"] for entry in report["candidates"]], [interpreter])
+            self.assertEqual(report["effective"]["path"], interpreter)
+
+    def test_status_reports_effective_venv_evidence_from_the_selected_entry(self):
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            first, second = (base / name / "bin/python3" for name in ("first", "second"))
+            for path in (first, second):
+                venv.EnvBuilder(symlinks=True, with_pip=False).create(path.parent.parent)
+            self.assertEqual(first.resolve(), second.resolve())
+
+            app = SimpleNamespace(CONFIG=base, manifest=lambda: {"python": sys.executable})
+            config = Catalog(ROOT).default_config()
+            config["python"] = {"mode": "explicit", "path": str(second)}
+            renorm_config.config_path(app).write_text(json.dumps(config))
+            paths = [(sys.executable, "current"), (str(first), "path"), (str(second), "path")]
+            staged = Catalog(ROOT).default_config()
+            with patch.dict(os.environ, {"RENORM_PYTHON": ""}), \
+                    patch.object(renorm_python, "_candidate_paths", return_value=paths):
+                report = renorm_maintenance.python_status(app, staged)
+            entries = {entry["path"]: entry for entry in report["candidates"]}
+            self.assertTrue(entries[sys.executable]["current"])
+            for path in (first, second):
+                self.assertTrue(entries[str(path)]["venv"])
+                self.assertFalse(entries[str(path)]["current"])
+            self.assertEqual(report["configuration"]["mode"], "auto")
+            self.assertEqual(report["effective"]["path"], str(second))
+            self.assertEqual(report["effective"]["source"], "config")
+            self.assertTrue(report["effective"]["compatible"])
+            self.assertFalse(report["effective"]["stable"])
 
     def test_environment_override_and_auto_ignore(self):
         env = dict(os.environ, RENORM_PYTHON=sys.executable)

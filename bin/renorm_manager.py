@@ -429,8 +429,9 @@ def capture_install(app, options):
 
 
 def config_plan(app, config, prune_unused_private=False):
-    """Return the real dry-run plan used for review and for plan comparison."""
+    """Return the real dry-run plan for display in Review."""
     options = config_install_options(app, config, prune_unused_private, True)
+    options.review_observation = True
     output = capture_install(app, options)
     return {"kind": "config", "output": output, "digest": hashlib.sha256(
         output.encode()).hexdigest(), "prune_unused_private": bool(prune_unused_private),

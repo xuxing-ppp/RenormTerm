@@ -582,6 +582,14 @@ def relocate_links(stage):
 
 def dependency_plan(options, refresh=(), refresh_shared=()):
     deps = renorm_deps.Dependencies(sys.modules[__name__])
+    if options.dry_run and getattr(options, "review_observation", False):
+        with deps.observation():
+            return _dependency_plan(deps, options, refresh, refresh_shared,
+                                    formula_version=deps.brew_formula_version)
+    return _dependency_plan(deps, options, refresh, refresh_shared)
+
+
+def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=None):
     config = getattr(options, "config_data", None)
     if config is None:
         config = renorm_config.from_options(sys.modules[__name__], options)
@@ -697,7 +705,8 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
         if options.update or options.local or mode == "manual":
             method = "manual"
         else:
-            method = dependency_backend(deps, name, package, release, mode, conflicts)
+            method = dependency_backend(deps, name, package, release, mode, conflicts,
+                                        formula_version=formula_version)
         if options.update and method == "manual":
             # Updating never restores a tool the user removed or declined.
             if name in catalog.core:
@@ -912,7 +921,7 @@ def installed_package(package):
     return result.stdout == "installed"
 
 
-def dependency_backend(deps, name, package, release, mode, conflicts):
+def dependency_backend(deps, name, package, release, mode, conflicts, *, formula_version=None):
     """Choose Shared/Auto installation backends without upgrading user tools."""
     if mode == "manual":
         return "manual"
@@ -938,7 +947,7 @@ def dependency_backend(deps, name, package, release, mode, conflicts):
         except (OSError, RuntimeError, sp.SubprocessError):
             brew_present = True
         if not brew_present:
-            version = renorm_brew.formula_version(deps.brew[name])
+            version = (formula_version or renorm_brew.formula_version)(deps.brew[name])
             brew_ok = bool(version and deps.accepts_version(name, version))
     shared_slot = bool(release and name not in conflicts
                        and not os.path.lexists(deps.shared_destination(name))
@@ -1357,14 +1366,19 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
 
 
 def doctor(full=False):
+    app = sys.modules[__name__]
+    deps = renorm_deps.Dependencies(app)
+    with deps.observation():
+        return _doctor(renorm_maintenance.Context(app, deps=deps), full)
+
+
+def _doctor(context, full):
     env = editor_env()
-    deps = renorm_deps.Dependencies(sys.modules[__name__])
-    config, source = renorm_config.load_or_migrate(sys.modules[__name__], deps.catalog)
-    required = deps.catalog.required_tools(config, "darwin" if host.DARWIN else "linux")
-    required_names = {name for name in required if name in deps.names}
-    mason_names = sorted(name for name in required if name in deps.mason)
-    saved = deps.saved()
-    configured = {name: path for name, path in saved.get("selected", {}).items()
+    deps = context.deps
+    config, source = context.config, context.config_source
+    required_names = context.required_names
+    mason_names = sorted(context.required_mason)
+    configured = {name: path for name, path in context.choices.items()
                   if name in required_names or name in deps.libraries}
     if not configured and manifest():
         configured = {name: deps.encode(Path(path)) for name in required_names
@@ -1377,7 +1391,7 @@ def doctor(full=False):
             missing.add(name)
     print("Configuration:", renorm_config.config_path(sys.modules[__name__]),
           f"| preset {config.get('preset', 'custom')} | {source}")
-    runtime = renorm_maintenance.python_status(sys.modules[__name__], config)
+    runtime = renorm_maintenance.python_status(context.app, config)
     if runtime.get("effective"):
         effective = runtime["effective"]
         print("Python runtime:", effective["path"], f"| {effective['version']}",
@@ -1446,7 +1460,7 @@ def doctor(full=False):
         print("macOS preview and Trash helper: missing")
         missing.add("macOS helper")
     try:
-        report = renorm_maintenance.status(sys.modules[__name__])
+        report = renorm_maintenance._status(context, include_python=False)
     except (OSError, RuntimeError) as error:
         print("Dependency inventory: unavailable: " + str(error))
     else:

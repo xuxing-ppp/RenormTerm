@@ -198,6 +198,49 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(private.is_file() and shared.is_file())
         self.assertTrue(package.is_dir() and manual.is_dir())
 
+    def test_display_inventory_reuses_observations_and_reads_changes_next_time(self):
+        config = self.save_config("typst_preview")
+        private = fake_tool(self.runtime() / "tools/typst/typst")
+        self.selection({"typst": "tools/typst/typst"})
+        _, receipt = self.receipt("ruff")
+        deps = self.deps()
+        deps.sync_mason_records(["ruff"], before={})
+        with patch.object(deps, "unpack", side_effect=lambda name, folder: fake_tool(folder / name)):
+            shared = deps.publish("typst")
+
+        with patch.object(renorm_deps.Dependencies, "public_path",
+                          return_value=[self.app.ENTRY.parent]), \
+                patch.object(renorm_deps, "probe", wraps=renorm_deps.probe) as probe, \
+                patch.object(renorm_deps, "path_size", wraps=renorm_deps.path_size) as size:
+            observed = maintenance.inventory(self.app, config, config, observe=True)
+            commands = [call.args[0] for call in probe.call_args_list]
+            for path in (private, shared):
+                self.assertEqual(commands.count([path, "--version"]), 1)
+                self.assertEqual(commands.count([path, "compile", "--help"]), 1)
+            self.assertEqual([call.args[0] for call in size.call_args_list].count(private.parent), 1)
+            self.assertEqual(observed, maintenance.inventory(self.app, config, config))
+            self.assertEqual(observed["by_name"]["ruff"]["ownership"], "renormterm")
+
+            receipt.write_text(json.dumps({"source": {"id": "pkg:github/example/ruff@9.0"}}))
+            fake_tool(shared.resolve(), version="typst 0.16.0")
+            private.unlink()
+            self.selection({"typst": str(shared)})
+            updated = maintenance.inventory(self.app, config, config, observe=True)["by_name"]
+            self.assertEqual(updated["typst"]["version"], "typst 0.16.0")
+            self.assertEqual(updated["typst"]["actual_provider"], "shared")
+            self.assertEqual(updated["typst"]["ownership"], "unknown")
+            self.assertFalse(updated["typst"]["damaged"])
+            self.assertEqual(updated["ruff"]["ownership"], "user")
+            self.assertEqual(updated["ruff"]["version"], "9.0")
+
+            self.selection({"typst": "tools/typst/typst"})
+            broken = maintenance.inventory(self.app, config, config, observe=True)["by_name"]
+            self.assertTrue(broken["typst"]["damaged"])
+            fake_tool(private, version="typst 0.17.0")
+            fixed = maintenance.inventory(self.app, config, config, observe=True)["by_name"]
+            self.assertFalse(fixed["typst"]["damaged"])
+            self.assertEqual(fixed["typst"]["version"], "typst 0.17.0")
+
     def test_inventory_deduplicates_packages_and_exposes_relations(self):
         config = self.save_config("typst_preview")
         config["languages"]["toml"] = {"lsp": True, "formatter": True}

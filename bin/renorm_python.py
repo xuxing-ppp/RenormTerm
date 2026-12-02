@@ -205,27 +205,42 @@ def _candidate_paths(recorded, environ, home):
     return candidates
 
 
-def discover(recorded=None, environ=None, home=None):
+def _discovery_key(info, distinct_venvs):
+    if distinct_venvs and info["venv"]:
+        return info["resolved"], info["prefix"], info["base_prefix"]
+    return info["resolved"]
+
+
+def discover(recorded=None, environ=None, home=None, *, probe=None, distinct_venvs=False):
     """Return every discovered interpreter with source, version and compatibility."""
     environ = dict(os.environ if environ is None else environ)
+    probe = probe if probe is not None else probe_python
     entries, seen = [], {}
     explicit = environ.get("RENORM_PYTHON")
+
+    def entry_key(path):
+        return (_discovery_key(probe(path), distinct_venvs)
+                if distinct_venvs else _path_key(path))
+
+    current_key = entry_key(sys.executable)
+    recorded_key = entry_key(recorded) if recorded else None
     if explicit:
-        info = probe_python(explicit)
+        info = probe(explicit)
+        key = _discovery_key(info, distinct_venvs)
         info["source"] = "environment"
         info["environment"] = True
         info["recorded"] = False
-        info["current"] = _path_key(explicit) == _path_key(sys.executable)
+        info["current"] = key == current_key
         entries.append(info)
-        seen[info["resolved"]] = info
+        seen[key] = info
     for path, source in _candidate_paths(recorded, environ, home):
-        key = _path_key(path)
-        info = probe_python(path)
+        info = probe(path)
+        key = _discovery_key(info, distinct_venvs)
         info.update({
             "source": source,
             "environment": False,
-            "recorded": bool(recorded and key == _path_key(recorded)),
-            "current": key == _path_key(sys.executable),
+            "recorded": bool(recorded and key == recorded_key),
+            "current": key == current_key,
         })
         if key in seen:
             existing = seen[key]
@@ -283,9 +298,10 @@ def auto_python(recorded=None, environ=None, home=None):
     return _stable_candidate(discover(recorded, environ, home))
 
 
-def resolve_python(recorded=None, config_path=None, environ=None, home=None):
+def resolve_python(recorded=None, config_path=None, environ=None, home=None, *, probe=None):
     """Resolve the interpreter, including config fallback and stability rules."""
     environ = dict(os.environ if environ is None else environ)
+    verify = probe if probe is not None else probe_python
     mode, configured_path = _config_selection(config_path)
     result = {
         "path": None,
@@ -298,14 +314,14 @@ def resolve_python(recorded=None, config_path=None, environ=None, home=None):
     }
     explicit = environ.get("RENORM_PYTHON")
     if explicit:
-        info = probe_python(explicit)
+        info = verify(explicit)
         if not info["compatible"]:
             raise RuntimeError(f"RENORM_PYTHON must point to {REQUIREMENT}: {info['error']}")
         result.update(path=str(Path(explicit).absolute()), source="environment")
         return result
 
     if mode == "explicit" and configured_path:
-        info = probe_python(configured_path)
+        info = verify(configured_path)
         if info["compatible"]:
             result.update(path=str(Path(configured_path).absolute()), source="config")
             return result
@@ -317,12 +333,12 @@ def resolve_python(recorded=None, config_path=None, environ=None, home=None):
     for candidate, fallback in ((recorded, "recorded"), (sys.executable, "current")):
         if not candidate:
             continue
-        info = probe_python(candidate)
+        info = verify(candidate)
         if info["compatible"] and info["stable"]:
             result.update(path=str(candidate), source=_infer_source(candidate, fallback, uv, brew))
             return result
 
-    candidates = discover(recorded, environ, home)
+    candidates = discover(recorded, environ, home, probe=probe)
     preferred = _stable_candidate(candidates)
     result.update(path=preferred["path"], source=preferred["source"])
     return result

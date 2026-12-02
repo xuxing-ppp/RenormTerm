@@ -48,6 +48,45 @@ class DependencyTests(unittest.TestCase):
         path.chmod(0o755)
         return path
 
+    def test_observation_reuses_only_equivalent_probes_and_expires(self):
+        path = self.tool(self.public / "fixture", "unused")
+        alias = self.public / "alias"
+        alias.symlink_to(path)
+        env = self.deps.env.copy()
+        other_env = dict(env, FIXTURE="second")
+        result = SimpleNamespace(returncode=0, stdout="first\n")
+        with patch("renorm_deps.probe", return_value=result) as probe:
+            with self.assertRaisesRegex(RuntimeError, "exit observation"):
+                with self.deps.observation():
+                    self.assertEqual(self.deps.check("fixture", path, env), ("first", ""))
+                    with self.deps.observation():
+                        self.deps.check("fixture", path, dict(reversed(list(env.items()))))
+                    self.deps.check("fixture", path, env)
+                    self.assertEqual(probe.call_count, 1)
+                    self.deps.check("fixture", path, other_env)
+                    self.deps.check("fixture", alias, env)
+                    self.deps.check("other", path, env)
+                    with patch("renorm_deps.os.getcwd", return_value=str(self.home)):
+                        self.deps.check("fixture", path, env)
+                    self.deps._mason_probe("fixture", path)
+                    self.assertEqual(probe.call_count, 6)
+                    raise RuntimeError("exit observation")
+            result.stdout = "second\n"
+            self.assertEqual(self.deps.check("fixture", path, env), ("second", ""))
+            self.deps.check("fixture", path, env)
+            self.assertEqual(probe.call_count, 8)
+
+    def test_observation_does_not_reuse_full_verification(self):
+        path = self.tool(self.public / "fixture", "fixture 1.0")
+        self.deps.base_path = [self.public]
+        self.deps.libraries = {}
+        with patch.object(self.deps, "verify") as verify, self.deps.observation():
+            for full in (False, True, True):
+                selected, _ = self.deps.scan(names=["fixture"], quiet=True, full=full)
+                self.assertEqual(selected["fixture"], path)
+        self.assertEqual([call.args for call in verify.call_args_list],
+                         [("fixture", path), ("fixture", path)])
+
     def test_reuse_compatible_candidate_and_preserve_update_selection(self):
         old = self.tool(self.public / "nvim", "NVIM v0.10.0")
         shared = self.tool(self.home / "other/nvim", "NVIM v0.12.0")

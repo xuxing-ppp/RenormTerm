@@ -24,13 +24,8 @@ def available():
     return executable.is_file() and os.access(executable, os.X_OK)
 
 
-_formula_versions = {}
-
-
 def formula_version(formula):
     """Return the candidate formula version, or None when it cannot be verified."""
-    if formula in _formula_versions:
-        return _formula_versions[formula]
     if not available():
         return None
     try:
@@ -46,7 +41,6 @@ def formula_version(formula):
             version = (formulae[0].get("versions") or {}).get("stable") or None
         except (ValueError, IndexError, AttributeError):
             version = None
-    _formula_versions[formula] = version
     return version
 
 

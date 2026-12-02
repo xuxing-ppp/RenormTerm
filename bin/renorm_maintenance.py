@@ -56,9 +56,9 @@ def locked(app):
 
 
 class Context:
-    def __init__(self, app, config=None):
+    def __init__(self, app, config=None, *, deps=None):
         self.app = app
-        self.deps = renorm_deps.Dependencies(app)
+        self.deps = deps if deps is not None else renorm_deps.Dependencies(app)
         self.catalog = self.deps.catalog
         self.platform = "darwin" if app.host.DARWIN else "linux"
         if config is None:
@@ -147,9 +147,19 @@ def python_status(app, config=None):
         except (OSError, RuntimeError, AttributeError):
             config = None
     selection = (config or {}).get("python", {"mode": "auto", "path": None})
-    candidates = renorm_python.discover(recorded)
+    probes = {}
+
+    def probe(path):
+        # Python inherits the process environment even when discovery uses an
+        # explicit search path. Keep the invoked entry so venv prefixes survive.
+        key = (str(Path(path)), tuple(sorted(os.environ.items())), os.getcwd())
+        if key not in probes:
+            probes[key] = renorm_python.probe_python(path)
+        return dict(probes[key])
+
+    candidates = renorm_python.discover(recorded, probe=probe, distinct_venvs=True)
     try:
-        resolved = renorm_python.resolve_python(recorded, config_path)
+        resolved = renorm_python.resolve_python(recorded, config_path, probe=probe)
         error = None
     except (OSError, RuntimeError) as failure:
         resolved = {"path": None, "source": None, "configured_error": None,
@@ -157,12 +167,7 @@ def python_status(app, config=None):
         error = str(failure)
     effective = None
     if resolved["path"]:
-        key = os.path.realpath(resolved["path"])
-        detail = next((entry for entry in candidates
-                       if entry["resolved"] == key), None)
-        if detail is None:
-            detail = renorm_python.probe_python(resolved["path"])
-            detail["source"] = resolved["source"]
+        detail = probe(resolved["path"])
         origin = renorm_python.path_source(resolved["path"])
         effective = {
             "path": resolved["path"],
@@ -436,14 +441,22 @@ def _planned_provider(deps, name, resolution):
     return None
 
 
-def inventory(app, config=None, base_config=None, context=None):
+def inventory(app, config=None, base_config=None, context=None, *, observe=False):
     """Return one logical record per supported, installed or retained package.
 
     Actual installation, provider, version and ownership are observed from the
     runtime selection and installed artefacts. Applied and staged requirements
     only decide usage and the target provider; they never rewrite observation.
     """
-    context = context or Context(app, config)
+    if context is not None or not observe:
+        return _inventory(context or Context(app, config), base_config)
+    deps = renorm_deps.Dependencies(app)
+    with deps.observation():
+        return _inventory(Context(app, config, deps=deps), base_config)
+
+
+def _inventory(context, base_config):
+    app = context.app
     active_config = context.config
     if base_config is None:
         try:
@@ -455,7 +468,7 @@ def inventory(app, config=None, base_config=None, context=None):
     catalog = context.catalog
     deps = context.deps
     runtime = Path(app.RUNTIME_DATA)
-    report = status(app, active_config, context=context)
+    report = _status(context, include_python=False)
     applied_required = catalog.required_tools(base_config, platform)
     staged_required = catalog.required_tools(active_config, platform)
     applied_links = _package_relations(catalog, base_config, platform)
@@ -474,8 +487,7 @@ def inventory(app, config=None, base_config=None, context=None):
     mason_packages = deps.mason_receipts(with_size=True)
     unknown_mason = set(deps.mason_unknown())
     shared_records = {item["name"]: item for item in report.get("shared", [])}
-    saved = deps.saved()
-    choices = dict(saved.get("selected") or {})
+    choices = dict(deps.saved().get("selected") or {})
     actual_states = deps.selected_state(choices)
     mason_selection = set(deps.mason_selection() or [])
     mason_states = {}
@@ -617,7 +629,7 @@ def inventory(app, config=None, base_config=None, context=None):
         # verified. Keep the installation evidence but do not claim readiness.
         add_candidate(record, "private", "Mason", "unknown", "unverified",
                       directory, ready=False, unverified=True,
-                      size=_size(directory),
+                      size=deps.observed_size(directory),
                       error="Mason package entry is unverified")
 
     # Observed RenormTerm-owned shared releases.
@@ -625,7 +637,7 @@ def inventory(app, config=None, base_config=None, context=None):
         record = ensure(name)
         directory = Path(item["directory"]) if item.get("directory") else None
         link = app.ENTRY.parent / name
-        owned = bool(item.get("owned", deps.bundle_unchanged(name)))
+        owned = bool(item["owned"] if "owned" in item else deps.bundle_unchanged(name))
         ownership = "renormterm" if owned else "unknown"
         version, error, ready = None, "", False
         if link.is_file() and os.access(link, os.X_OK):
@@ -910,7 +922,15 @@ def status(app, config=None, context=None):
     ownership evidence still comes from the real environment; only the set of
     tools that are planned to be required is taken from the staged config.
     """
-    context = context or Context(app, config)
+    if context is not None:
+        return _status(context)
+    deps = renorm_deps.Dependencies(app)
+    with deps.observation():
+        return _status(Context(app, config, deps=deps))
+
+
+def _status(context, *, include_python=True):
+    app = context.app
     selected, _ = context.deps.scan(context.choices, quiet=True,
                                     names=sorted(context.required_names),
                                     policies=context.selection_policies())
@@ -938,8 +958,8 @@ def status(app, config=None, context=None):
             if "size" not in entry:
                 path = Path(entry["path"])
                 if path.is_relative_to(app.RUNTIME_DATA / "tools"):
-                    entry["size"] = _size(app.RUNTIME_DATA / "tools" / path.relative_to(
-                        app.RUNTIME_DATA / "tools").parts[0])
+                    entry["size"] = context.deps.observed_size(
+                        app.RUNTIME_DATA / "tools" / path.relative_to(app.RUNTIME_DATA / "tools").parts[0])
         tools.append(entry)
 
     unused_private = []
@@ -967,9 +987,9 @@ def status(app, config=None, context=None):
     for name in context.deps.mason_unknown():
         if name in context.required_mason:
             continue
-        path = context.app.RUNTIME_DATA / "mason/packages" / name
+        path = app.RUNTIME_DATA / "mason/packages" / name
         manual.append({"name": name, "path": str(path), "version": "unverified",
-                       "size": _size(path), "source": "private", "backend": "Mason",
+                       "size": context.deps.observed_size(path), "source": "private", "backend": "Mason",
                        "ownership": "unknown", "package_source": None})
 
     shared = []
@@ -977,18 +997,18 @@ def status(app, config=None, context=None):
         bundle = context.deps.records["files"][name]
         directory = Path(bundle["directory"]) if bundle.get("directory") else None
         legacy = bool(directory and directory == context.deps.legacy_shared_destination(name))
+        owned = context.deps.bundle_unchanged(name)
         shared.append({
             "name": name,
             "directory": str(directory) if directory else "",
             "target": str(context.deps.shared_destination(name)),
             "legacy": legacy,
-            "relocatable": bool(legacy and context.deps.bundle_unchanged(name)
-                                and name in context.deps.releases),
-            "size": _size(directory) if directory else 0,
+            "relocatable": bool(legacy and owned and name in context.deps.releases),
+            "size": context.deps.observed_size(directory) if directory else 0,
             "source": "shared",
             "backend": "Official Release",
             "ownership": "renormterm",
-            "owned": context.deps.bundle_unchanged(name),
+            "owned": owned,
             "pin": bundle.get("sha256"),
             "pin_current": context.deps.releases.get(name, {}).get("sha256"),
         })
@@ -1020,11 +1040,11 @@ def status(app, config=None, context=None):
             "version": state["version"],
             "compatible": private or shared_state,
             "used_by": _used_by(context, name),
-            "size": (_size(context.deps.app.RUNTIME_DATA / "mason/packages" / name)
+            "size": (context.deps.observed_size(app.RUNTIME_DATA / "mason/packages" / name)
                      if private else None),
         })
 
-    return _json({
+    report = {
         "configuration": {
             "path": str(renorm_config.config_path(app)),
             "source": context.config_source,
@@ -1044,15 +1064,15 @@ def status(app, config=None, context=None):
                   "required_detail": required_mason,
                   "managed_unused": managed_unused, "manual": manual},
         "shared": shared,
-        "python": python_status(app, context.config),
-        "update": {
-            "refresh_private": sorted(name for name in
-                                      context.deps.release_refresh_names(context.choices)
-                                      if name in context.required_names),
-            "refresh_shared": sorted(context.deps.shared_refresh_names(
-                context.required_names, context.choices)),
-        },
-    })
+    }
+    if include_python:
+        report["python"] = python_status(app, context.config)
+    report["update"] = {
+        "refresh_private": sorted(name for name in context.deps.release_refresh_names(context.choices)
+                                  if name in context.required_names),
+        "refresh_shared": sorted(context.deps.shared_refresh_names(context.required_names, context.choices)),
+    }
+    return _json(report)
 
 
 def _workspace_registry(manager):

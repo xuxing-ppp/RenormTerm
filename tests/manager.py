@@ -294,6 +294,52 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(captured["options"].config_data["dependencies"]["overrides"],
                          {"node": "shared", "npm": "shared"})
 
+    def test_review_reuses_formula_version_but_apply_checks_again(self):
+        config = self.catalog.default_config()
+        config["languages"]["python"]["lsp"] = True
+        config["dependencies"]["overrides"].update({"node": "shared", "npm": "shared"})
+        renorm_config.save(self.app, config)
+        version = "24.0.0"
+        dependencies = renorm_deps.Dependencies
+
+        def fixture(app):
+            deps = dependencies(app)
+            deps.names = ["node", "npm"]
+            deps.requirements = {"node": {"minimum": "20.0.0"}}
+            deps.brew = {"node": "node", "npm": "node"}
+            deps.packages = deps.releases = deps.libraries = deps.mason = {}
+            deps.base_path = []
+            return deps
+
+        def formula_info(*args, **kwargs):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "formulae": [{"versions": {"stable": version}}]}))
+
+        brew = self.app.renorm_brew
+        with patch.object(self.app.host, "DARWIN", True), \
+                patch.object(self.app.host, "LINUX", False), \
+                patch.object(renorm_deps.host, "DARWIN", True), \
+                patch.object(renorm_deps, "Dependencies", side_effect=fixture), \
+                patch.object(brew, "available", return_value=True), \
+                patch.object(brew, "state", return_value={}), \
+                patch.object(brew, "run", side_effect=formula_info) as run:
+            review = renorm_manager.config_plan(self.app, config)
+            self.assertEqual(run.call_count, 1)
+            options = renorm_manager.config_install_options(self.app, config, False, True)
+            self.assertEqual(renorm_manager.capture_install(self.app, options), review["output"])
+            self.assertEqual(renorm_maintenance._plan_providers(options), review["providers"])
+            self.assertEqual(options.plan_blockers, review["blockers"])
+            self.assertEqual(review["providers"], {"node": "shared", "npm": "shared"})
+
+            value = dict(review, config=config, base=renorm_manager.snapshot_digest(
+                renorm_config.snapshot(self.app)))
+            self.assertEqual(renorm_manager.apply_config_plan(self.app, value, dry_run=True), 0)
+            self.assertEqual(run.call_count, 5)
+            version = "18.0.0"
+            with self.assertRaises(renorm_manager.PlanChanged):
+                renorm_manager.apply_config_plan(self.app, value, dry_run=True)
+            self.assertEqual(run.call_count, 7)
+
     def test_manager_config_apply_rolls_back_after_manifest_failure(self):
         config = self.catalog.default_config()
         config["preset"] = "custom"
@@ -652,6 +698,47 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(ui.stage["languages"]["latex"],
                          {"lsp": True, "formatter": True, "linter": True})
         self.assertNotEqual(ui.stage["features"]["git"], ui.base_config["features"]["git"])
+
+    def test_refresh_reloads_dependencies_and_package_observations(self):
+        search_path = patch.object(renorm_deps.Dependencies, "public_path",
+                                   return_value=[self.app.ENTRY.parent])
+        search_path.start()
+        self.addCleanup(search_path.stop)
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        deps = ui._deps()
+        before = ui._inventory()
+        self.assertFalse(before["by_name"]["typst"]["installed"])
+        self.assertIs(ui._inventory(), before)
+
+        path = self.app.RUNTIME_DATA / "tools/typst/typst"
+        path.parent.mkdir(parents=True)
+        path.write_text("#!/bin/sh\nprintf '%s\\n' 'typst 0.16.0 --root'\n")
+        path.chmod(0o755)
+        (self.app.RUNTIME_DATA / "dependencies.json").write_text(
+            json.dumps({"selected": {"typst": "tools/typst/typst"}}))
+        new_records = dict(deps.records, brew={"typst": "0.16.0"})
+        deps.receipt.write_text(json.dumps(new_records))
+
+        ui._refresh()
+        self.assertIsNot(ui._deps(), deps)
+        self.assertEqual(ui._deps().records["brew"], new_records["brew"])
+        item = ui._inventory()["by_name"]["typst"]
+        self.assertTrue(item["installed"])
+        self.assertEqual(item["actual_provider"], "private")
+        self.assertEqual(item["version"], "typst 0.16.0 --root")
+
+    def test_python_package_uses_applied_status_when_another_path_is_staged(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        applied = {"mode": "explicit", "path": sys.executable}
+        ui.base_config["python"] = applied
+        ui.stage["python"] = {"mode": "explicit", "path": "/staged/python"}
+        report = {"python": {"effective": {"path": sys.executable, "compatible": True}}}
+        with patch.object(ui, "_status", return_value=report) as status:
+            item = ui._python_package_record()
+        status.assert_called_once_with()
+        self.assertTrue(item["staged_python"])
+        self.assertEqual(item["path"], sys.executable)
+        self.assertTrue(item["installed"])
 
     def test_packages_show_staged_latex_tools_before_apply(self):
         from renorm_manager_ui import ManagerUI
@@ -1775,6 +1862,9 @@ class ManagerPTYTests(unittest.TestCase):
         client.drain()
         os.write(client.fd, b"3")
         self.assertTrue(self.wait_for(client, b"Search:"))
+        client.output = b""
+        os.write(client.fd, b"r")
+        self.assertTrue(self.wait_for(client, b"Reloaded"))
         os.write(client.fd, b"\n")
         self.assertTrue(self.wait_for(client, b"Summary"))
         os.write(client.fd, b"\x1b[6~")

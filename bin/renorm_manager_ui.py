@@ -68,6 +68,7 @@ class ManagerUI:
         self.sizes = None
         self.plan_cache = {}
         self._capability_cache = {}
+        self._dependencies = None
         self.last_output = None
         self.revision = renorm_manager.revision(app)
         self.branch = renorm_manager.branch(app)
@@ -228,6 +229,7 @@ class ManagerUI:
         self.notice_role = role
 
     def _refresh(self, initial=False):
+        self._dependencies = None
         if self.session:
             self.session = self._session() or self.session
         try:
@@ -260,7 +262,7 @@ class ManagerUI:
         return self._staged_status[key][0]
 
     def _deps(self):
-        if not hasattr(self, "_dependencies"):
+        if self._dependencies is None:
             self._dependencies = renorm_deps.Dependencies(self.app)
         return self._dependencies
 
@@ -368,7 +370,9 @@ class ManagerUI:
             if directory.name in set(self.catalog.core) or directory.is_symlink():
                 continue
             optional += size(directory)
-        core = max(0, size(runtime) - size(lazy) - size(mason) - optional)
+        plugins_size = size(lazy)
+        mason_size = size(mason)
+        core = max(0, size(runtime) - plugins_size - mason_size - optional)
         shared = 0
         seen = set()
         status = self._status()
@@ -377,12 +381,12 @@ class ManagerUI:
             if not directory or directory in seen:
                 continue
             seen.add(directory)
-            shared += size(Path(directory))
+            shared += item["size"] if "size" in item else size(Path(directory))
         cache = size(self.app.CACHE)
         totals = {
             "core": core,
-            "plugins": size(lazy),
-            "mason": size(mason),
+            "plugins": plugins_size,
+            "mason": mason_size,
             "optional": optional,
             "shared": shared,
             "cache": cache,
@@ -571,7 +575,7 @@ class ManagerUI:
 
     def _prune_items(self, config):
         try:
-            deps = self._deps()
+            deps = renorm_deps.Dependencies(self.app)
             required = self._required(config)
             required_mason = {name for name in required if name in deps.mason}
             return renorm_maintenance.prune_plan(deps, required, required_mason)
@@ -987,7 +991,7 @@ class ManagerUI:
         if self._inventory_cache is None or self._inventory_key != key:
             try:
                 self._inventory_cache = renorm_maintenance.inventory(
-                    self.app, self.stage, self.base_config)
+                    self.app, self.stage, self.base_config, observe=True)
                 self._inventory_error = None
             except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
                 self._inventory_cache = None
@@ -996,11 +1000,13 @@ class ManagerUI:
         return self._inventory_cache
 
     def _python_package_record(self):
-        status = self._status(self.stage) or {}
+        status = self._status() or {}
         report = status.get("python") or {}
         effective = report.get("effective") or {}
-        configured = (self.base_config.get("python") or {"mode": "auto"}).get("mode", "auto")
-        pending = (self.stage.get("python") or {"mode": "auto"}).get("mode", "auto")
+        configured_selection = self.base_config.get("python") or {}
+        staged_selection = self.stage.get("python") or {}
+        configured = configured_selection.get("mode", "auto")
+        pending = staged_selection.get("mode", "auto")
         installed = bool(effective and effective.get("compatible"))
         policy = "Explicit" if pending == "explicit" else "Auto"
         status_name = "installed" if installed else "missing"
@@ -1027,7 +1033,7 @@ class ManagerUI:
                                      str(effective.get("source") or ""),
                                      str(effective.get("version") or ""),
                                      configured, pending]).lower(),
-            "staged_python": pending != configured,
+            "staged_python": staged_selection != configured_selection,
         }
 
     def _package_records(self):
@@ -2114,7 +2120,7 @@ class ManagerUI:
                 self._draw("Running diagnostics…")
                 self._screen.refresh()
                 self._run_diagnostics()
-                self._rows_cache.clear()
+                self._refresh(initial=True)
                 self._set_notice("Diagnostics rerun")
             else:
                 self._refresh()
