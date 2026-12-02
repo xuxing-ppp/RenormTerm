@@ -296,33 +296,33 @@ def terminal_tabs(manager, project, client, terminal, file):
     col = tab_column(manager, project, label)
     file_col = tab_column(manager, project, file.name)
     original_order = col < file_col
-    client.drag(col + 1, 2, file_col + 1, 4)
+    client.drag(col + 1, 3, file_col + 1, 5)
     eventually("dragging outside the tabline cancels and keeps the file",
                lambda: manager.editor(project, "expand('%:t')") == file.name)
     assert (tab_column(manager, project, label) < tab_column(manager, project, file.name)) == original_order
-    client.drag(col + 1, 2, file_col + 1, 2)
+    client.drag(col + 1, 3, file_col + 1, 3)
     eventually("drag sorts a non-current terminal tab without switching to it",
                lambda: ((tab_column(manager, project, label) < tab_column(manager, project, file.name))
                         != original_order) and manager.editor(project, "expand('%:t')") == file.name)
     col = tab_column(manager, project, label)
-    client.drag(col + 1, 2, col + 2, 2)
+    client.drag(col + 1, 3, col + 2, 3)
     eventually("one-cell movement still activates the terminal", lambda: mode() == "t")
-    client.keys(b"\x12b" + (b"h" if original_order else b"l"))
+    client.keys(b"\x12b" + (b"p" if original_order else b"n"))
     eventually("the keyboard uses the same tab order and preserves input",
                lambda: ((tab_column(manager, project, label) < tab_column(manager, project, file.name))
                         == original_order) and mode() == "t")
     client.keys(b"printf 'tab-%s\\n' input\r")
     eventually("first input reached the shell after the mouse switch",
                lambda: "\ntab-input\n" in manager.capture(terminal))
-    for key in (b"\x12bn", b"\x12bp"):
+    for key in (b"\x12bl", b"\x12bh"):
         client.keys(key)
         if key.endswith(b"n"):
             eventually("keyboard cycled to the file tab", lambda: manager.editor(project, "expand('%:t')") == file.name)
     eventually("keyboard cycled back into terminal input", lambda: mode() == "t")
     file_col = tab_column(manager, project, file.name)
-    client.click(0, file_col, 2)
+    client.click(0, file_col, 3)
     eventually("mouse selects file tab", lambda: manager.editor(project, "expand('%:t')") == file.name)
-    client.click(0, tab_column(manager, project, label), 2)
+    client.click(0, tab_column(manager, project, label), 3)
     eventually("coalesced press and release enters terminal input", lambda: mode() == "t")
 
     def menu_click(label):
@@ -344,7 +344,7 @@ def terminal_tabs(manager, project, client, terminal, file):
     eventually("terminal keyboard menu opens", lambda: manager.editor(project, "&filetype") == "renorm_context_menu")
     client.keys(b"\x1b")
     eventually("closing menu restores terminal input", lambda: mode() == "t")
-    client.click(2, tab_column(manager, project, label), 2)
+    client.click(2, tab_column(manager, project, label), 3)
     eventually("terminal right-click opens the same actions",
                lambda: manager.editor(project, "&filetype") == "renorm_context_menu")
     menu_click("Move to Split")
@@ -434,14 +434,13 @@ def lifecycle(manager, source, destination):
     first.keys(b"\x1b")
     eventually("Esc leaves the prefix and preserves the sidebar",
                lambda: b" NORMAL " in first.output and manager.editor(project, tree_windows) == "1")
-    # The delayed hint popup is a floating Zellij pane. On Ubuntu 0.46.1 it
-    # can retain input focus briefly after the prefix closes, eating the first
-    # passthrough keystroke. Dismiss it before exercising the key binding.
-    first.keys(b"\x1b")
-    time.sleep(0.3)
-    edit = ("luaeval(\"(function(p) local e = require('renorm.terminals').editor_window();"
-            " if e then vim.api.nvim_set_current_win(e) end;"
-            " vim.cmd.edit(vim.fn.fnameescape(p)); vim.fn.setreg('a', 'pass'); return 1 end)(_A)\","
+    # Return focus to the editor with a real click before typing: restoring the
+    # sidebar intentionally leaves the tree focused.
+    first.click(0, 70, 12)
+    eventually("click returns focus from the tree to the editor",
+               lambda: manager.editor(project, "&filetype") == "text")
+    edit = ("luaeval(\"(function(p) vim.cmd.edit(vim.fn.fnameescape(p));"
+            " vim.fn.setreg('a', 'pass'); return 1 end)(_A)\","
             + json.dumps(str(file)) + ")")
     assert manager.editor(project, edit) == "1"
     first.keys(b"iabc ")
@@ -453,11 +452,8 @@ def lifecycle(manager, source, destination):
     first.keys(b"\x1b")
     eventually("back in Normal mode", lambda: manager.editor(project, "mode()") == "n")
     assert manager.editor(project, "execute('edit!')") is not None
-    # Reopen the tree without another prefix hint: a delayed hint popup can
-    # remain over the tree briefly on Ubuntu 0.46.1 and eat the first click.
-    assert manager.editor(
-        project, "luaeval(\"(function() require('renorm.files').toggle(''); return 1 end)()\")") == "1"
-    eventually("tree ready for mouse", lambda: manager.editor(project, tree_windows) == "1")
+    first.keys(b" e")
+    eventually("tree opened again from Normal mode", lambda: manager.editor(project, tree_windows) == "1")
     tree_position = (
         "luaeval(\"(function() local w = Snacks.picker.get({ source = 'explorer' })[1].list.win.win;"
         " local c = vim.api.nvim_win_get_cursor(w); local p = vim.fn.screenpos(w, c[1], 1);"
@@ -549,9 +545,11 @@ def lifecycle(manager, source, destination):
     second.keys(b"switch-destination")
     eventually("recent projects filtered to the target",
                lambda: b"switch-destination" in second.output and b"No matches" not in second.output)
-    # Enter is only valid after the filtered list has rendered its selection.
-    eventually("filtered project is selected",
-               lambda: b"\xe2\x80\xba" in second.output)
+    # Enter is only valid after the filtered list has rendered the target's
+    # selected row, not merely any old selection marker.
+    eventually("filtered project result is rendered",
+               lambda: b"switch-destination | Stopped" in second.output
+               and b"No matches" not in second.output)
     second.keys(b"\r")
     eventually("switching kept the same front-end and opened the target",
                lambda: manager.client_count(other) == 1 and not second.exited())

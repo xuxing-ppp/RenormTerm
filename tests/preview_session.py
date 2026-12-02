@@ -4,6 +4,7 @@ import base64
 import hashlib
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
 from tempfile import TemporaryDirectory
@@ -54,6 +55,7 @@ def write_xlsx(path):
 
 def pdf_text(path):
     """Extract settled PDF text; an in-progress export may still be unreadable."""
+    assert shutil.which("pdftotext"), "pdftotext (Poppler) is required for Typst PDF content checks"
     try:
         result = subprocess.run(["pdftotext", str(path), "-"], capture_output=True, text=True,
                                 timeout=10)
