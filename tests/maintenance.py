@@ -1508,9 +1508,33 @@ class MaintenanceTests(unittest.TestCase):
             bundle.add(source, arcname=name)
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         release = dict(deps.releases[name])
-        release.update(url=f"https://example.invalid/{name}-test.tar.gz",
-                       sha256=digest, members=[name])
+        release.update(url=archive.as_uri(), sha256=digest, members=[name])
         deps.releases[name] = release
+        # The installer constructs its own Dependencies instance, so inject the
+        # test release into every later instance instead of only this one.
+        original_init = renorm_deps.Dependencies.__init__
+
+        def test_release_init(instance, app):
+            original_init(instance, app)
+            instance.releases[name] = dict(release)
+
+        init_patch = patch.object(renorm_deps.Dependencies, "__init__", test_release_init)
+        init_patch.start()
+        self.addCleanup(init_patch.stop)
+        # Installs with --archives read the local file directly.  Repairs have
+        # no archive option, so allow the local file URL but reject real network
+        # fallbacks immediately.
+        urlopen = renorm_deps.urllib.request.urlopen
+
+        def local_only(request, *args, **kwargs):
+            url = request.full_url if hasattr(request, "full_url") else str(request)
+            if url.startswith(("http://", "https://")):
+                raise AssertionError(f"{name} release fixture attempted a real download")
+            return urlopen(request, *args, **kwargs)
+
+        offline = patch.object(renorm_deps.urllib.request, "urlopen", local_only)
+        offline.start()
+        self.addCleanup(offline.stop)
         return archive_dir, deps
 
     def owned_mason(self, name, version="0.10.0", executable=True):
