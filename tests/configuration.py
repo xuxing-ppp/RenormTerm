@@ -4,6 +4,8 @@
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 from contextlib import redirect_stdout
 from tempfile import TemporaryDirectory
@@ -228,6 +230,42 @@ class CatalogTests(unittest.TestCase):
         self.assertNotIn("chktex", self.catalog.mason)
         self.assertIn("texlab", self.catalog.mason)
         self.assertIn("tex-fmt", self.catalog.mason)
+
+    def test_catalog_unavailable(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaises(FileNotFoundError):
+                Catalog(root)
+            (root / "deps").mkdir()
+            (root / "deps/catalog.json").write_text("{ invalid")
+            with self.assertRaises(json.JSONDecodeError):
+                Catalog(root)
+
+    def test_legacy_component_defaults_match_neovim(self):
+        nvim = shutil.which("nvim")
+        if nvim is None:
+            self.skipTest("Neovim is required for the cross-language smoke test")
+        languages = ("c", "json", "toml", "typst")
+        cases = []
+        for settings in ({}, {"lsp": True}, {"lsp": False},
+                         {"lsp": True, "formatter": False},
+                         {"lsp": False, "formatter": True}):
+            config = {"version": 1, "languages": {name: settings for name in languages}}
+            config["languages"]["markdown"] = {"linter": True}
+            cases.append({"config": config,
+                          "expected": self.catalog.normalized(config)["languages"]})
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            (base / "cases.json").write_text(json.dumps(cases))
+            env = dict(os.environ, RENORM_ROOT=str(ROOT), NVIM_APPNAME="renormterm/nvim",
+                       NVIM_LOG_FILE=str(base / "nvim.log"), XDG_RUNTIME_DIR=directory)
+            for name in ("CONFIG", "DATA", "STATE", "CACHE"):
+                env[f"XDG_{name}_HOME"] = directory
+            result = subprocess.run(
+                [nvim, "--headless", "-i", "NONE", "-n", "-u", "NONE",
+                 "-l", str(ROOT / "tests/features-inheritance.lua"), directory],
+                env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_shared_component_tools_remain_required_until_all_uses_are_off(self):
         config = self.catalog.preset_config("minimal")

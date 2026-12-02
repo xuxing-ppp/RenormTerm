@@ -15,15 +15,6 @@ local names = {
   github = "GitHub Integration",
 }
 
--- New components inherit an existing component when old configuration files
--- predate them. Explicit false values remain false.
-local legacy_components = {
-  toml = { formatter = "lsp" },
-  c = { formatter = "lsp" },
-  json = { formatter = "lsp" },
-  typst = { formatter = "lsp" },
-}
-
 -- RenormTerm sets NVIM_APPNAME=renormterm/nvim, so stdpath("config") is the
 -- authoritative XDG configuration. RENORM_CONFIG remains the checkout config
 -- directory used for lazy-lock.json, shortcuts.json and plugin assets.
@@ -101,14 +92,20 @@ function M.language(identifier, role)
   if state == "missing" then return true end
   if state == "invalid" then return false end
   local languages = type(value.languages) == "table" and value.languages or {}
-  local language = type(languages[identifier]) == "table" and languages[identifier] or {}
-  local setting = language[role]
-  if setting == nil then
-    local inherited = type(legacy_components[identifier]) == "table"
-      and legacy_components[identifier][role]
-    if inherited then setting = language[inherited] end
+  local language = languages[identifier]
+  if type(language) ~= "table" then return false end
+  if language[role] ~= nil then return language[role] == true end
+
+  local data = catalog()
+  if not data or type(data.languages) ~= "table" then return false end
+  for _, entry in ipairs(data.languages) do
+    if type(entry) == "table" and entry.id == identifier then
+      local meta = type(entry.component_meta) == "table" and entry.component_meta[role]
+      local inherited = type(meta) == "table" and meta.legacy_inherit
+      return type(inherited) == "string" and language[inherited] == true
+    end
   end
-  return setting == true
+  return false
 end
 
 function M.has_component(filetype, role)

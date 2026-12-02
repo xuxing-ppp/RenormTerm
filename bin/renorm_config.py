@@ -11,16 +11,6 @@ POLICIES = ("auto", "shared", "private", "manual")
 PRESETS = ("minimal", "recommended", "full", "custom")
 ROLES = ("lsp", "formatter", "linter", "debugger")
 
-# Components added after the first published configuration inherit the
-# component that previously provided the same behaviour. Explicit false values
-# written by a newer Manager are preserved.
-LEGACY_COMPONENT_DEFAULTS = {
-    ("toml", "formatter"): "lsp",
-    ("c", "formatter"): "lsp",
-    ("json", "formatter"): "lsp",
-    ("typst", "formatter"): "lsp",
-}
-
 
 def _read_json(path):
     try:
@@ -209,7 +199,8 @@ class Catalog:
                 if role in values:
                     value = values[role]
                 else:
-                    inherited = LEGACY_COMPONENT_DEFAULTS.get((identifier, role))
+                    # Legacy defaults apply only to omitted settings.
+                    inherited = self.component_meta(identifier, role).get("legacy_inherit")
                     value = bool(values.get(inherited, False)) if inherited else False
                 if not isinstance(value, bool):
                     raise RuntimeError(f"Language component {identifier}.{role} is invalid")
