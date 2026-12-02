@@ -169,7 +169,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(deps.mason_record("ruff"))
 
     def test_status_reports_duplicates_and_protects_manual_mason(self):
-        self.save_config("typst_preview")
+        self.save_config("document_preview")
         private = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
         shared = fake_tool(self.app.ENTRY.parent / "typst")
         self.selection({"typst": "tools/typst/typst"})
@@ -200,7 +200,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(package.is_dir() and manual.is_dir())
 
     def test_display_inventory_reuses_observations_and_reads_changes_next_time(self):
-        config = self.save_config("typst_preview")
+        config = self.save_config("document_preview")
         private = fake_tool(self.runtime() / "tools/typst/typst")
         self.selection({"typst": "tools/typst/typst"})
         _, receipt = self.receipt("ruff")
@@ -245,7 +245,8 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(fixed["typst"]["version"], "typst 0.17.0")
 
     def test_inventory_deduplicates_packages_and_exposes_relations(self):
-        config = self.save_config("typst_preview")
+        config = self.save_config("document_preview")
+        config["features"]["typst_preview"] = True
         config["languages"]["toml"] = {"lsp": True, "formatter": True}
         config["preset"] = "custom"
         renorm_config.save(self.app, config)
@@ -279,7 +280,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual({item["source"] for item in typst["candidates"]},
                          {"private", "shared"})
         self.assertTrue(typst["applied_required"])
-        self.assertIn("Typst Preview", typst["used_by"])
+        self.assertIn("Extended Document Preview", typst["used_by"])
         self.assertTrue(typst["needs_update"])
         self.assertEqual(typst["refresh_reason"], "Missing pin: redeploy")
         self.assertEqual(typst["refresh_label"], "Redeploy")
@@ -446,7 +447,7 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_inventory_keeps_observed_tools_after_staged_component_removal(self):
         config = self.save_config("pdf_preview")
-        config["features"]["typst_preview"] = True
+        config["features"]["document_preview"] = True
         config["languages"]["python"]["lsp"] = True
         config["dependencies"] = {"default": "shared", "overrides": {}}
         config["preset"] = "custom"
@@ -543,7 +544,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(manual_names, ["marksman"])
 
     def test_private_to_shared_migration_verifies_then_switches_and_removes_private_copy(self):
-        self.save_config("typst_preview")
+        self.save_config("document_preview")
         self.selection({"typst": "tools/typst/typst"})
         fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
         shared = fake_tool(self.app.ENTRY.parent / "typst")
@@ -562,7 +563,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn("typst", saved.get("releases", {}))
 
     def test_shared_to_private_migration_installs_and_keeps_user_shared_copy(self):
-        self.save_config("typst_preview")
+        self.save_config("document_preview")
         shared = fake_tool(self.app.ENTRY.parent / "typst")
         self.selection({"typst": str(shared)},
                        {"default": "shared", "overrides": {"typst": "shared"}})
@@ -587,7 +588,7 @@ class MaintenanceTests(unittest.TestCase):
                          "tools/typst/typst")
 
     def test_failed_config_commit_restores_the_previous_runtime(self):
-        self.save_config("typst_preview")
+        self.save_config("document_preview")
         self.selection({"typst": "tools/typst/typst"})
         fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
         fake_tool(self.app.ENTRY.parent / "typst")
@@ -1196,7 +1197,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertFalse(renorm_config.config_path(self.app).exists())
 
     def test_update_plan_skips_missing_optional_but_fails_for_missing_core(self):
-        self.save_config("typst_preview")
+        self.save_config("document_preview")
         self.selection({})
         with patch.object(maintenance.Context, "installed",
                           lambda context: (context.required - {"typst"}, {})):
@@ -1209,7 +1210,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertIn("nvim", plan["missing_core"])
 
     def test_policy_only_change_keeps_an_existing_provider_without_reinstall(self):
-        config = self.save_config("typst_preview")
+        config = self.save_config("document_preview")
         config["dependencies"]["overrides"]["typst"] = "auto"
         self.selection({"typst": "tools/typst/typst"},
                        {"default": "auto", "overrides": {}})
@@ -1230,7 +1231,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertNotIn("typst", actions)
 
     def test_update_does_not_switch_a_missing_private_tool_to_shared(self):
-        config = self.save_config("typst_preview")
+        config = self.save_config("document_preview")
         self.selection({"typst": "tools/typst/typst"})
         fake_tool(self.app.ENTRY.parent / "typst", "typst", "0.15.1")
         options = SimpleNamespace(config_data=config, update=True, local=False,
@@ -1618,7 +1619,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertIn("typst", self.deps().release_refresh_names(saved["selected"]))
 
     def test_private_release_refresh_records_the_new_pin(self):
-        self.save_config("typst_preview")
+        self.save_config("document_preview")
         pin = self.deps().releases["typst"]["sha256"]
         self.selection({"typst": "tools/typst/typst"}, releases={})
         fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
@@ -1661,7 +1662,6 @@ with patch.object(Path, "rename", interrupted):
             {"typst": "tools/typst/typst"}))
 
     def test_selective_release_refresh_preserves_other_archive_pins(self):
-        self.save_config("typst_preview")
         self.save_config("document_preview")
         pin_typst = self.deps().releases["typst"]["sha256"]
         old_pandoc = "0" * 64
@@ -1698,7 +1698,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertNotIn("typst", refresh)
 
     def test_missing_release_pin_is_not_invented_for_untouched_tools(self):
-        self.save_config("typst_preview")
+        self.save_config("document_preview")
         self.selection({"typst": "tools/typst/typst"}, releases={})
         fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
 
@@ -1869,7 +1869,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertEqual(after.returncode, 0, after.stderr)
 
     def test_running_workspace_blocks_migration_away_from_a_private_copy(self):
-        self.save_config("typst_preview")
+        self.save_config("document_preview")
         self.selection({"typst": "tools/typst/typst"})
         fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
         fake_tool(self.app.ENTRY.parent / "typst")
@@ -1885,7 +1885,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertTrue((self.app.RUNTIME_DATA / "tools/typst/typst").is_file())
 
     def test_migration_dry_run_does_not_change_the_deployment(self):
-        self.save_config("typst_preview")
+        self.save_config("document_preview")
         self.selection({"typst": "tools/typst/typst"})
         fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
         fake_tool(self.app.ENTRY.parent / "typst")
@@ -2035,7 +2035,7 @@ with patch.object(Path, "rename", interrupted):
         saved = self.deps().saved()
         self.assertEqual(saved["selected"]["typst"], "tools/typst/typst")
         self.assertIn("typst", saved["releases"])
-        self.assertFalse(renorm_config.load(self.app, self.catalog)["features"]["typst_preview"])
+        self.assertFalse(renorm_config.load(self.app, self.catalog)["features"]["document_preview"])
         record = maintenance.inventory(self.app)["by_name"]["typst"]
         self.assertTrue(record["retained"] and record["installed"])
 
@@ -2079,7 +2079,7 @@ with patch.object(Path, "rename", interrupted):
         config["retain"] = ["typst"]
         config["preset"] = "custom"
         renorm_config.save(self.app, config)
-        self.assertFalse(config["features"]["typst_preview"])
+        self.assertFalse(config["features"]["document_preview"])
         self.assertFalse(config["languages"]["typst"]["lsp"])
         self.assertIn("typst", self.catalog.required_tools(config, "linux"))
         self.assertIn("Retained package", self.catalog.tool_usage(config)["typst"])
@@ -2100,7 +2100,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertEqual(record["source"], "private")
         # No feature or component was enabled by the independent install.
         loaded = renorm_config.load(self.app, self.catalog)
-        self.assertFalse(loaded["features"]["typst_preview"])
+        self.assertFalse(loaded["features"]["document_preview"])
         self.assertFalse(loaded["languages"]["typst"]["lsp"])
 
         clean = maintenance.plan_clean(self.app)
@@ -2149,7 +2149,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertFalse(record["damaged"])
 
     def test_missing_release_pin_is_repaired_by_redeploy(self):
-        self.save_config("typst_preview")
+        self.save_config("document_preview")
         self.selection({"typst": "tools/typst/typst"}, releases={})
         fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
 
@@ -2367,7 +2367,7 @@ with patch.object(Path, "rename", interrupted):
         loaded = renorm_config.load(self.app, self.catalog)
         self.assertEqual(loaded["dependencies"]["overrides"]["typst"], "shared")
         self.assertEqual(loaded["retain"], ["typst"])
-        self.assertFalse(loaded["features"]["typst_preview"])
+        self.assertFalse(loaded["features"]["document_preview"])
         self.assertTrue(maintenance.inventory(self.app)["by_name"]["typst"]["policy_satisfied"])
 
     def test_optional_runtime_uninstall_cascades_to_real_dependents(self):
@@ -3097,7 +3097,7 @@ with patch.object(Path, "rename", interrupted):
             maintenance.apply_package_repair(self.app, plan)
         loaded = renorm_config.load(self.app, self.catalog)
         self.assertEqual(loaded["retain"], [])
-        self.assertFalse(loaded["features"]["typst_preview"])
+        self.assertFalse(loaded["features"]["document_preview"])
         saved = self.deps().saved()
         self.assertEqual(saved["selected"]["typst"], "tools/typst/typst")
         self.assertIn("typst", saved["releases"])

@@ -34,7 +34,7 @@
       "group": "preview",
       "name": "Typst Preview",
       "description": "Compile Typst documents and follow their PDF preview.",
-      "tools": ["typst", "termpdf", "tinymist"],
+      "tools": ["termpdf", "tinymist"],
       "platforms": ["linux", "darwin"]
     },
     {

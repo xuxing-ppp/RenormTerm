@@ -103,6 +103,10 @@ Pandoc-readable text formats. The installer uses the pinned 3.14 release
 It adds about 162 MiB on Ubuntu and 188 MiB on macOS, plus the usual checksum
 verification and license notice.
 
+Live Typst preview uses Tinymist and TermPDF. The standalone Typst CLI is
+required for Extended Document Preview, which uses it to compile converted PDF
+documents.
+
 Neovim plugins, parsers, Mason language tools and the bundled Zellij popup
 stay private. Manage project environments, repositories and GPU tools
 separately.

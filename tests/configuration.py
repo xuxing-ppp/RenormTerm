@@ -135,7 +135,13 @@ class CatalogTests(unittest.TestCase):
         config = self.catalog.preset_config("minimal")
         config["features"]["typst_preview"] = True
         self.assertEqual(self.catalog.component_tools(config), set())
-        self.assertIn("tinymist", self.catalog.required_tools(config, "linux"))
+        for platform in ("darwin", "linux"):
+            self.assertEqual(self.catalog.feature_tools(config, platform), {"tinymist", "termpdf"})
+        config["features"]["document_preview"] = True
+        for platform in ("darwin", "linux"):
+            self.assertEqual(self.catalog.feature_tools(config, platform),
+                             {"tinymist", "termpdf", "pandoc", "typst"})
+        config["features"]["document_preview"] = False
         config["languages"]["typst"]["lsp"] = True
         self.assertIn("tinymist", self.catalog.component_tools(config))
         self.assertIn("tinymist", self.catalog.required_tools(config, "linux"))
