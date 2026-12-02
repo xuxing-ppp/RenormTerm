@@ -633,8 +633,11 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
             return cli_default
         return deps.policy_resolution(config, name)["effective"]
 
-    providers = {name: deps.mason_provider(name, tool_policy(name), stable=stable)
-                 for name in mason_names}
+    providers = {}
+    if mason_names:
+        with deps.observation():
+            providers = {name: deps.mason_provider(name, tool_policy(name), stable=stable)
+                         for name in mason_names}
     options.mason_selection = sorted(
         name for name, provider in providers.items()
         if provider["provider"] == "private"
@@ -667,6 +670,13 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
     for name, provider in providers.items():
         if provider["provider"] == "shared" and provider["shared"]:
             selected[name] = Path(provider["shared"])
+    options.plan_clangd = None
+    if "clangd" in selected:
+        path = selected["clangd"]
+        options.plan_clangd = renorm_deps.clangd_identity(path)
+        print(f"clangd external: {path} | {providers['clangd']['version']}")
+    if hasattr(options, "reviewed_clangd") and options.reviewed_clangd != options.plan_clangd:
+        raise RuntimeError("The reviewed clangd executable changed; review dependencies again")
 
     if stable:
         for name in sorted(providers):
@@ -768,7 +778,7 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
 
     for name in mason_names:
         provider = providers[name]
-        mode = tool_policy(name)
+        mode = provider["policy"]
         if provider["provider"] == "shared":
             continue
         if provider["provider"] == "private":
@@ -782,6 +792,8 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
             print(f"Plan {name}: private Mason package")
             continue
         if provider["provider"] == "unavailable":
+            if name == "clangd" and (mode == "shared" or (stable and saved.get("selected", {}).get(name))):
+                blockers.append(f"clangd: {provider['reason']}")
             if options.update or options.local:
                 print(f"Not updated: {name}. " + (provider.get("reason") or
                                                   "no compatible provider is available"))
@@ -1006,6 +1018,10 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
     sync = not local and (not stamp.is_file() or stamp.read_text() != digest
                           or (not mason_update_only and not ready))
     choices = {name: deps.encode(path) for name, path in selected.items() if path is not None}
+    clangd_command = choices.get("clangd")
+    if not clangd_command and "clangd" in mason_selection:
+        # Keep the private selection if its executable disappears from Mason's bin.
+        clangd_command = "mason/bin/clangd"
     private = sorted({name for name, (method, _) in actions.items() if method == "private"} | set(refresh))
     saved = deps.saved()
     saved_verified = saved.get("verified", {}) if isinstance(saved.get("verified"), dict) else {}
@@ -1043,6 +1059,8 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
             releases[name] = saved_releases[name]
     unchanged = (saved.get("policy") == policy and saved.get("selected") == choices
                  and saved.get("verified") == verified and saved.get("releases") == releases)
+    if clangd_command:
+        unchanged = unchanged and renorm_deps.command_matches(RUNTIME_DATA, "clangd", clangd_command)
     if (stamp.is_file() and stamp.read_text() == digest and not private and not drop and not prune_mason
             and not repair and not native_stale and unchanged and not sync):
         editor_check(RUNTIME_DATA)
@@ -1099,7 +1117,7 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
         for name, target in choices.items():
             if not Path(target).is_absolute() and name in changed:
                 verified[name] = renorm_deps.signature(stage / target)
-        aliases = {}
+        aliases = {"clangd": clangd_command} if clangd_command else {}
         for name in choices:
             if name not in deps.mason:
                 continue
@@ -1409,8 +1427,32 @@ def _doctor(context, full):
         print("RENORM_PYTHON override:", runtime["environment"])
     enabled = sorted(deps.catalog.enabled_features(config))
     print("Enabled features:", ", ".join(enabled) or "none")
+    selection = deps.mason_selection()
     for name in mason_names:
+        if name == "clangd" and (path := context.choices.get(name)):
+            version, ready = deps.external_mason_probe(name, path)
+            if ready and renorm_deps.command_matches(RUNTIME_DATA, name, path):
+                print(f"clangd: {path} | {version}")
+            else:
+                print(f"clangd: selected executable or command wrapper is unavailable ({path})")
+                missing.add(name)
+            continue
         state = deps.mason_state(name)
+        if name == "clangd":
+            policy = deps.effective_policy(config, name)
+            if policy == "shared":
+                print("clangd: no external command is selected; run renorm install")
+                missing.add(name)
+                continue
+            if policy == "private" or name in (selection or ()):
+                command = shutil.which(name, path=env["PATH"])
+                private = state["private"]
+                uses_private = private and (command == str(private) or renorm_deps.command_matches(
+                    RUNTIME_DATA, name, "mason/bin/clangd"))
+                if not uses_private or not deps._mason_probe(name, private)[1]:
+                    print("clangd: selected private Mason executable is missing or incompatible")
+                    missing.add(name)
+                continue
         if not (state["private"] or state["shared"]):
             print(f"{name}: no compatible shared or private Mason tool")
             missing.add(name)
@@ -1426,7 +1468,6 @@ def _doctor(context, full):
     if host.DARWIN:
         print("Python:", sys.executable)
     print(f"TERM: {os.environ.get('TERM', 'unset')}")
-    selection = deps.mason_selection()
     stamp = RUNTIME_DATA / ".locks"
     print("Runtime lock:", "matches checkout"
           if stamp.is_file() and stamp.read_text() == lock_hash(selection)

@@ -436,7 +436,8 @@ def config_plan(app, config, prune_unused_private=False):
     return {"kind": "config", "output": output, "digest": hashlib.sha256(
         output.encode()).hexdigest(), "prune_unused_private": bool(prune_unused_private),
         "providers": renorm_maintenance._plan_providers(options),
-        "blockers": list(getattr(options, "plan_blockers", []) or [])}
+        "blockers": list(getattr(options, "plan_blockers", []) or []),
+        "clangd": getattr(options, "plan_clangd", None)}
 
 
 def build_operation_plan(app, request):
@@ -589,6 +590,9 @@ def apply_config_plan(app, plan, dry_run=False):
         actual_digest = hashlib.sha256(actual.encode()).hexdigest()
         if reviewed_digest != actual_digest:
             raise PlanChanged(changed_output(reviewed or "", actual))
+        clangd = getattr(options, "plan_clangd", None)
+        if plan.get("clangd") != clangd:
+            raise PlanChanged("The reviewed clangd executable changed. Review it again before applying.")
         blockers = list(getattr(options, "plan_blockers", []) or [])
         if blockers:
             raise RuntimeError("Dependencies need attention: " + "; ".join(blockers))
@@ -610,6 +614,7 @@ def apply_config_plan(app, plan, dry_run=False):
         options = config_install_options(app, config, prune, False)
         options.expected_config = current
         options.python_record = python_record
+        options.reviewed_clangd = clangd
         renorm_maintenance.install(app, options)
         return 0
 

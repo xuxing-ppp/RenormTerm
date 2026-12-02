@@ -3391,6 +3391,7 @@ class ManagerUI:
                 "prune_unused_private": bool(prune),
                 "output": plan["output"],
                 "digest": plan["digest"],
+                "clangd": plan.get("clangd"),
             }
             code, _output = self._run_plan(value, "Applying configuration")
             if code == renorm_manager.PLAN_CHANGED:

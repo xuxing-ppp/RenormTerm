@@ -25,6 +25,8 @@ import renorm_platform as host
 from renorm_config import Catalog
 from renorm_test import Frontend
 
+CLANGD_MINIMUM_MAJOR = 21
+
 
 def probe(argv, env=None, timeout=8, cwd=None):
     return sp.run(argv, env=env, cwd=cwd, stdin=sp.DEVNULL, stdout=sp.PIPE,
@@ -34,6 +36,12 @@ def probe(argv, env=None, timeout=8, cwd=None):
 def file_metadata(path):
     info = path.lstat()
     return [info.st_dev, info.st_ino, info.st_mode, info.st_ctime_ns]
+
+
+def clangd_identity(path):
+    """Identify the reviewed invocation and its target without hashing the binary."""
+    target = path.resolve(strict=True)
+    return [str(path), str(target), file_metadata(path), file_metadata(target)]
 
 
 def file_digest(source):
@@ -380,7 +388,7 @@ class Dependencies:
         shared_existing = False
         private_existing = False
         try:
-            for path in self.candidates(name, None):
+            for path in (() if name == "clangd" else self.candidates(name, None)):
                 try:
                     if not path.is_file() or not os.access(path, os.X_OK):
                         continue
@@ -488,12 +496,19 @@ class Dependencies:
         shared candidate. A missing or damaged provider is reported instead of
         being silently replaced.
         """
-        state = self.mason_state(name)
+        saved = (self.saved().get("selected") or {}).get(name) if name == "clangd" and stable else None
+        if saved and (not Path(saved).is_absolute() or policy == "private"):
+            saved = None
+        state = self.mason_state(name, saved) if saved else self.mason_state(name)
         private = state["private"]
         shared = state["shared"]
         installed = bool(state.get("package"))
         reason = ""
-        if stable and installed and not private and policy != "shared":
+        if saved:
+            provider = "shared" if shared else "unavailable"
+            if not shared:
+                reason = f"selected clangd is missing or incompatible ({saved}); review dependencies"
+        elif stable and installed and not private and policy != "shared":
             provider = "unavailable"
             reason = "private Mason executable is missing or not executable; run renorm install to repair"
         elif stable and private and policy != "shared":
@@ -521,7 +536,8 @@ class Dependencies:
             "private": str(private) if private else None,
             "shared": str(shared) if shared else None,
             "install": provider == "mason",
-            "version": state.get("version"),
+            "version": (state.get("shared_version") if name == "clangd" and provider == "shared"
+                        else state.get("version")),
             "label": state.get("label", name),
             "reason": reason,
         }
@@ -852,6 +868,84 @@ class Dependencies:
             return version, True
         return version, False
 
+    def _xcode_clangd(self):
+        try:
+            result = probe(["/usr/bin/xcrun", "--find", "clangd"], self.env, timeout=2)
+            path = Path(result.stdout.strip())
+            if result.returncode == 0 and path.is_absolute():
+                return path
+        except (OSError, sp.TimeoutExpired):
+            pass
+        return None
+
+    def _clangd_paths(self, paths):
+        shim = Path("/usr/bin/clangd")
+        tried_xcode = False
+        for path in paths:
+            if host.DARWIN and path == shim:
+                tried_xcode = True
+                if xcode := self._xcode_clangd():
+                    yield xcode
+            else:
+                yield path
+        if host.DARWIN:
+            if not tried_xcode and (xcode := self._xcode_clangd()):
+                yield xcode
+            brew = Path(host.homebrew())
+            yield brew.parent.parent / "opt/llvm/bin/clangd"
+        elif host.LINUX:
+            versioned = []
+            for path in Path("/usr/bin").glob("clangd-*"):
+                if ((major := path.name.removeprefix("clangd-")).isdigit()
+                        and int(major) >= CLANGD_MINIMUM_MAJOR):
+                    versioned.append((int(major), path))
+            yield from (path for _, path in sorted(versioned, reverse=True))
+
+    def external_mason_probe(self, name, path):
+        if name != "clangd":
+            return self._mason_probe(name, path)
+        path = Path(path)
+        return self._observe_probe("external clangd", name, path, self.env, self._check_clangd, path)
+
+    def _check_clangd(self, path):
+        version = "unavailable"
+        if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+            return version, False
+        try:
+            runtime = self.app.RUNTIME_DATA.resolve()
+            if path.is_relative_to(self.app.RUNTIME_DATA) or path.resolve().is_relative_to(runtime):
+                return version, False
+            result = probe([path, "--version"], self.env, timeout=2)
+            version = next(iter(result.stdout.splitlines()), version)
+            match = re.match(r"(?:(?:Apple|Ubuntu|Debian) )?clangd version (\d+)\.\d+\.\d+\b", version)
+            if result.returncode or not match or int(match[1]) < CLANGD_MINIMUM_MAJOR:
+                return version, False
+            with tempfile.TemporaryDirectory(prefix="renorm-clangd-") as folder:
+                root = Path(folder)
+                env = dict(self.env, HOME=folder, XDG_CACHE_HOME=folder, XDG_CONFIG_HOME=folder)
+                fixtures = (
+                    ("check.c", "cc", "c17", "#include <stddef.h>\nsize_t size(void) { return 1; }\n"),
+                    ("check.cpp", "c++", "c++17", "#include <cstddef>\nstd::size_t size() { return 1; }\n"),
+                )
+                commands = []
+                for filename, compiler, standard, source in fixtures:
+                    driver = shutil.which(compiler, path=env["PATH"])
+                    if not driver:
+                        return version, False
+                    entry = root / filename
+                    entry.write_text(source)
+                    commands.append({"directory": folder, "file": str(entry),
+                                     "arguments": [driver, f"-std={standard}", "-c", str(entry)]})
+                (root / "compile_commands.json").write_text(json.dumps(commands))
+                for command in commands:
+                    result = probe([path, f"--check={command['file']}", "--log=info"],
+                                   env, timeout=2, cwd=root)
+                    if result.returncode or "All checks completed, 0 errors" not in result.stdout:
+                        return version, False
+        except (OSError, RuntimeError, sp.TimeoutExpired):
+            return version, False
+        return version, True
+
     def mason_version(self, name, path, private=None):
         path = Path(path)
         if private is None:
@@ -862,7 +956,8 @@ class Dependencies:
             identifier = source.get("id") if isinstance(source, dict) else None
             if isinstance(identifier, str) and "@" in identifier:
                 return identifier.rsplit("@", 1)[1]
-        version, _compatible = self._mason_probe(name, path)
+        version, _compatible = (self._mason_probe(name, path) if private
+                                else self.external_mason_probe(name, path))
         return version
 
     def mason_state(self, name, full_path=None):
@@ -877,30 +972,41 @@ class Dependencies:
         private = self.app.RUNTIME_DATA / "mason/bin" / executable
         private = private if private.is_file() and os.access(private, os.X_OK) else None
         shared = None
-        for directory in self.base_path:
-            path = directory / executable
-            if not path.is_file() or not os.access(path, os.X_OK):
-                continue
+        runtime = self.app.RUNTIME_DATA.resolve()
+        paths = (directory / executable for directory in self.base_path)
+        if name == "clangd":
+            paths = self._clangd_paths(paths)
+        if full_path:
+            explicit = Path(full_path)
+            if not explicit.is_absolute():
+                explicit = self.app.RUNTIME_DATA / explicit
             try:
-                if path.resolve().is_relative_to(self.app.RUNTIME_DATA.resolve()):
+                resolved = explicit.resolve()
+                if explicit.is_relative_to(self.app.RUNTIME_DATA) or resolved.is_relative_to(runtime):
+                    private = (explicit if resolved.is_relative_to(runtime)
+                               and explicit.is_file() and os.access(explicit, os.X_OK) else None)
+                    paths = ()
+                else:
+                    paths = (explicit,)
+            except (OSError, RuntimeError):
+                private, paths = None, ()
+        seen = set()
+        version = "unavailable"
+        for path in paths:
+            try:
+                if not path.is_file() or not os.access(path, os.X_OK):
                     continue
-                _version, compatible = self._mason_probe(name, path)
+                resolved = path.resolve()
+                if path.is_relative_to(self.app.RUNTIME_DATA) or resolved.is_relative_to(runtime) or resolved in seen:
+                    continue
+                seen.add(resolved)
+                candidate_version, compatible = self.external_mason_probe(name, path)
             except (OSError, RuntimeError, sp.SubprocessError):
                 continue
             if compatible:
                 shared = path
+                version = candidate_version
                 break
-        if full_path:
-            if Path(full_path).resolve().is_relative_to(self.app.RUNTIME_DATA.resolve()):
-                private = Path(full_path)
-            else:
-                shared = Path(full_path)
-        if private:
-            version = self.mason_version(name, private, private=True)
-        elif shared:
-            version = self.mason_version(name, shared, private=False)
-        else:
-            version = "unavailable"
         package_dir = self.app.RUNTIME_DATA / "mason/packages" / name
         return {
             "name": name,
@@ -909,7 +1015,8 @@ class Dependencies:
             "private": private,
             "shared": shared,
             "package": package_dir.is_dir() and not package_dir.is_symlink(),
-            "version": version,
+            "version": self.mason_version(name, private, private=True) if private else version,
+            "shared_version": version,
             "runtime": list(info.get("runtime", [])),
         }
 
@@ -998,7 +1105,8 @@ class Dependencies:
                     if path:
                         entries.append({
                             "name": name, "label": state["label"], "path": str(path),
-                            "version": state["version"], "compatible": True, "error": "",
+                            "version": state["shared_version"] if source == "shared" else state["version"],
+                            "compatible": True, "error": "",
                             "source": source, "backend": "Mason" if source == "private" else "External",
                             "origin": "private" if source == "private" else "existing shared",
                             "ownership": "renormterm" if source == "private" else "user",
@@ -1030,11 +1138,16 @@ class Dependencies:
             if path is None:
                 continue
             candidate = Path(path)
+            external = candidate.is_absolute() and not candidate.is_relative_to(self.app.RUNTIME_DATA)
             if not candidate.is_absolute():
                 candidate = self.app.RUNTIME_DATA / candidate
             try:
                 origin = self.origin(name, candidate)
-                version, error = self.check(name, candidate)
+                if name == "clangd" and external:
+                    version, ready = self.external_mason_probe(name, candidate)
+                    error = "" if ready else "selected external clangd is missing or incompatible"
+                else:
+                    version, error = self.check(name, candidate)
             except (OSError, ValueError):
                 continue
             states[name] = self.tool_state(name, candidate, version, error, origin, selected=True)
@@ -1458,6 +1571,24 @@ def signature_matches(path, saved):
     return False
 
 
+def command_script(name, target):
+    shell = (shlex.quote(target) if Path(target).is_absolute()
+             else '"${0%/*}/../"' + shlex.quote(target))
+    return (f'#!/bin/sh\ntarget={shell}\n'
+            f'if [ ! -x "$target" ]; then\n'
+            f'    printf "%s\\n" "RenormTerm: selected {name} is unavailable: $target. Run renorm doctor." >&2\n'
+            f'    exit 127\nfi\nexec "$target" "$@"\n')
+
+
+def command_matches(runtime, name, target):
+    script = runtime / "commands" / name
+    try:
+        return (not script.is_symlink() and script.is_file() and os.access(script, os.X_OK)
+                and script.read_text() == command_script(name, target))
+    except (OSError, UnicodeError):
+        return False
+
+
 def write_selection(stage, choices, policy, metadata=None, aliases=None):
     commands = stage / "commands"
     if commands.exists():
@@ -1468,13 +1599,8 @@ def write_selection(stage, choices, policy, metadata=None, aliases=None):
         if alias and target:
             entries[alias] = target
     for name, target in entries.items():
-        path = Path(target)
-        shell = shlex.quote(target) if path.is_absolute() else '"${0%/*}/../"' + shlex.quote(target)
         script = commands / name
-        script.write_text(f'#!/bin/sh\ntarget={shell}\n'
-                          f'if [ ! -x "$target" ]; then\n'
-                          f'    printf "%s\\n" "RenormTerm: selected {name} is unavailable: $target. Run renorm doctor." >&2\n'
-                          f'    exit 127\nfi\nexec "$target" "$@"\n')
+        script.write_text(command_script(name, target))
         script.chmod(0o755)
     payload = dict(policy)
     if metadata:

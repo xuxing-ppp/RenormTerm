@@ -2303,6 +2303,81 @@ with patch.object(Path, "rename", interrupted):
         self.assertNotIn("taplo", self.deps().mason_selection() or [])
         self.assertNotIn("taplo", self.deps().records.get("mason") or {})
 
+    def test_clangd_switch_rechecks_the_reviewed_binary_and_restores_the_owned_package(self):
+        config = self.catalog.preset_config("minimal")
+        config["languages"]["c"] = {"lsp": True, "formatter": True}
+        renorm_config.save(self.app, config)
+        package = self.owned_mason("clangd", "23.1.0")
+        link = self.app.RUNTIME_DATA / "mason/bin/clangd"
+        receipt = package / "mason-receipt.json"
+        before = receipt.read_bytes()
+        owner = self.deps().mason_record("clangd")
+        external = self.base / "non path/clangd-22"
+
+        def write_external(version):
+            external.parent.mkdir(exist_ok=True)
+            external.write_text(
+                '#!/bin/sh\ncase "$1" in\n'
+                f' --version) echo "Ubuntu clangd version {version}" ;;\n'
+                ' --check=*) echo "All checks completed, 0 errors" ;;\n'
+                ' *) exit 1 ;;\nesac\n')
+            external.chmod(0o755)
+
+        write_external("22.1.0")
+        with patch.object(Catalog, "required_tools", return_value={"clangd"}), \
+                patch.object(renorm_deps.Dependencies, "_clangd_paths", return_value=[external]):
+            self.app.setup_runtime(self.deps(), {}, {}, config["dependencies"], True,
+                                   mason_selection=["clangd"])
+            wrapper = self.app.RUNTIME_DATA / "commands/clangd"
+            self.assertIn("23.1.0", subprocess.check_output([wrapper, "--version"], text=True))
+            backup = link.rename(link.with_name("clangd-fixture"))
+            try:
+                self.assertEqual(subprocess.run([wrapper, "--version"], capture_output=True).returncode, 127)
+            finally:
+                backup.rename(link)
+            review = lambda: maintenance.plan_package_uninstall(self.app, "clangd", config=config, switch="shared")
+            plan = review()
+            self.assertEqual(plan["errors"], [])
+            self.assertEqual(plan["blockers"], [])
+            self.assertEqual([item["name"] for item in plan["remove"]], ["clangd"])
+            self.assertEqual(plan["install_signature"]["clangd"][0], str(external))
+            write_external("22.2.0")
+            with self.assertRaisesRegex(RuntimeError, "changed after Review"):
+                maintenance.apply_package_uninstall(self.app, plan)
+            self.assertEqual(receipt.read_bytes(), before)
+            self.assertTrue(link.is_file())
+            self.assertEqual(self.deps().mason_record("clangd"), owner)
+
+            plan = review()
+            with patch.object(self.app, "editor_check", side_effect=RuntimeError("fixture failure")), \
+                    self.assertRaisesRegex(RuntimeError, "fixture failure"):
+                maintenance.apply_package_uninstall(self.app, plan)
+            self.assertEqual(receipt.read_bytes(), before)
+            self.assertEqual(self.deps().mason_record("clangd"), owner)
+
+            deps = self.deps()
+            del deps.records["mason"]["clangd"]
+            deps.store()
+            self.assertEqual(review()["remove"], [])
+            deps.records["mason"]["clangd"] = owner
+            deps.store()
+            maintenance.apply_package_uninstall(self.app, review())
+
+            self.assertFalse(package.exists())
+            self.assertIsNone(self.deps().mason_record("clangd"))
+            self.assertEqual(self.deps().saved()["selected"]["clangd"], str(external))
+            self.assertEqual(subprocess.check_output(
+                [self.app.RUNTIME_DATA / "commands/clangd", "--version"], text=True).strip(),
+                "Ubuntu clangd version 22.2.0")
+            self.assertTrue(external.is_file())
+
+            write_external("20.1.0")
+            self.assertEqual(self.deps().mason_provider("clangd", "auto", stable=True)["provider"],
+                             "unavailable")
+            options = maintenance._install_options(renorm_config.load(self.app, self.catalog), dry_run=True)
+            self.app.install(options)
+            self.assertTrue(any("missing or incompatible" in blocker for blocker in options.plan_blockers))
+
     def test_private_release_switch_to_shared_keeps_new_provider_records(self):
         original_init = renorm_config.Catalog.__init__
 

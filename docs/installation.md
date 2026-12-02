@@ -83,6 +83,12 @@ compatibility manifest. RenormTerm does not install Homebrew for you.
 Auto still prefers an existing shared tool and otherwise installs private
 releases when one is available.
 
+For C/C++ support, Auto can reuse an existing clangd 21 or newer after checking
+it against C and C++ compilation databases. This includes Xcode or Homebrew
+LLVM on macOS and versioned system executables on Ubuntu. Use **Switch
+Provider** in Manager Packages to review any removal of a RenormTerm-managed
+Mason copy. An explicit Private choice keeps clangd on the Mason backend.
+
 Official shared releases are installed under `~/.local/opt/<tool>/` and linked
 from `~/.local/bin/<tool>`. They do not depend on the RenormTerm checkout or
 private runtime, so they keep working when uninstall keeps shared tools. Older

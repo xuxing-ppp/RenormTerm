@@ -116,7 +116,15 @@ class Context:
             names.update(found)
         mason = {}
         for name in self.required_mason:
-            state = self.deps.mason_state(name)
+            path = self.choices.get(name) if name == "clangd" else None
+            state = self.deps.mason_state(name, path) if path else self.deps.mason_state(name)
+            if path:
+                # An existing command wrapper takes precedence over Mason's bin.
+                state = dict(state, private=None, version=state["shared_version"])
+                if not renorm_deps.command_matches(self.app.RUNTIME_DATA, name, path):
+                    state["shared"] = None
+                if not state["shared"]:
+                    names.discard(name)
             mason[name] = state
             if state["private"] or state["shared"]:
                 names.add(name)
@@ -727,8 +735,10 @@ def _inventory(context, base_config):
                 version = None
                 try:
                     if path.is_file() and os.access(path, os.X_OK):
-                        version, ready = deps._mason_probe(name, path)
+                        version, ready = deps.external_mason_probe(name, path)
                         error = "" if ready else "shared Mason executable is not compatible"
+                        if name == "clangd" and ready and not renorm_deps.command_matches(runtime, name, str(path)):
+                            ready, error = False, "selected clangd command wrapper is missing or changed"
                 except (OSError, RuntimeError, sp.SubprocessError) as failure:
                     error = str(failure)
                 record["selected"] = True
@@ -1669,7 +1679,7 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False):
         config = base
     staged = _config_copy(config)
     catalog, platform, deps = context.catalog, context.platform, context.deps
-    report = inventory(app, staged, base_config=base)
+    report = inventory(app, staged, base_config=base, observe=name == "clangd")
     record = report["by_name"].get(name)
     if record is None:
         raise RuntimeError(f"Unknown package: {name}")
@@ -1708,7 +1718,10 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False):
         target_item = by_name.get(name)
         removals, external = [], False
         if target_item and target_item["kind"] in ("private", "mason", "shared"):
-            removals.append(target_item)
+            if name == "clangd" and target_item.get("manual"):
+                notes.append("Keep the manual clangd package")
+            else:
+                removals.append(target_item)
         elif target_item and target_item["kind"] == "external":
             external = True
     else:
@@ -1793,6 +1806,7 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False):
     plan_blockers, install_signature = [], None
     if not errors:
         options = _install_options(normalized, dry_run=True)
+        options.review_observation = name == "clangd"
         try:
             plan_output = _capture_install(app, options)
             plan_digest = hashlib.sha256(plan_output.encode()).hexdigest()
@@ -1804,6 +1818,8 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False):
                 "actions": plan_actions,
                 "blockers": plan_blockers,
             }
+            if getattr(options, "plan_clangd", None):
+                install_signature["clangd"] = options.plan_clangd
         except (OSError, RuntimeError, sp.SubprocessError) as error:
             errors.append("Could not plan the post-removal dependency state: " + str(error))
     for message in plan_blockers:
@@ -2478,11 +2494,14 @@ def _stage_package_removals(app, items, *, base, target, shared, private, mason)
 def _package_install_signature(app, config):
     options = _install_options(config, dry_run=True)
     _capture_install(app, options)
-    return {
+    signature = {
         "providers": _plan_providers(options),
         "actions": dict(getattr(options, "plan_actions", None) or {}),
         "blockers": list(getattr(options, "plan_blockers", None) or []),
     }
+    if getattr(options, "plan_clangd", None):
+        signature["clangd"] = options.plan_clangd
+    return signature
 
 
 def _restore_reviewed_stage(app, data):
@@ -2541,6 +2560,8 @@ def apply_package_uninstall(app, plan):
                 "path": str(_package_token(app)), "previous": None,
                 "base": base, "target": target, "txid": data["txid"],
             })
+        if expected_signature and "clangd" in expected_signature:
+            options.reviewed_clangd = expected_signature["clangd"]
         app.install(options)
     except BaseException as error:
         # Never assume the installer rolled back.  Recovery reads the token,

@@ -393,6 +393,51 @@ class DependencyTests(unittest.TestCase):
         self.assertIn("repair", damaged["reason"])
         self.assertTrue(self.deps.mason_state("pyright")["package"])
 
+    def test_clangd_versioned_candidate_and_explicit_path_are_validated(self):
+        old = self.tool(self.public / "clangd", "clangd version 20.1.0")
+        good = self.tool(self.home / "system/clangd-22", "Ubuntu clangd version 22.1.0")
+        older = self.tool(self.home / "system/clangd-21", "clangd version 21.1.0")
+        private = self.tool(self.runtime / "mason/bin/clangd", "clangd version 23.1.0")
+        self.deps.base_path = [self.public]
+        calls = []
+
+        def run(argv, env, *, timeout, cwd=None):
+            binary, argument = argv[:2]
+            calls.append((binary, argument))
+            if argument == "--version":
+                return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+            entry = Path(argument.removeprefix("--check="))
+            commands = json.loads((cwd / "compile_commands.json").read_text())
+            self.assertEqual({Path(command["file"]).suffix for command in commands}, {".c", ".cpp"})
+            self.assertTrue(entry.is_file())
+            return SimpleNamespace(returncode=0, stdout="All checks completed, 0 errors")
+
+        with patch("renorm_deps.host.DARWIN", False), patch("renorm_deps.host.LINUX", True), \
+                patch.object(Path, "glob", return_value=[older, good]), \
+                patch("renorm_deps.probe", side_effect=run), self.deps.observation():
+            self.assertEqual(self.deps.mason_provider("clangd", "auto")["shared"], str(good))
+            self.assertEqual(self.deps.mason_provider("clangd", "private")["provider"], "private")
+            self.assertEqual(self.deps.mason_provider("clangd", "auto", stable=True)["provider"], "private")
+            self.assertEqual(self.deps.mason_state("clangd", good)["shared"], good)
+            self.assertIsNone(self.deps.mason_state("clangd", old)["shared"])
+            self.assertEqual(self.deps.mason_state("clangd", private)["private"], private)
+            self.assertIsNone(self.deps.mason_state("clangd", private.with_name("missing"))["private"])
+        self.assertEqual(sum(binary == good for binary, _ in calls), 3)
+        self.assertFalse(any(binary == older for binary, _ in calls))
+
+    def test_clangd_rejects_an_unproven_candidate_and_rechecks_next_request(self):
+        shared = self.tool(self.public / "clangd", "clangd version 22.1.0")
+        self.deps.base_path = [self.public]
+        version = SimpleNamespace(returncode=0, stdout="clangd version 22.1.0")
+        bogus = SimpleNamespace(returncode=0, stdout="clangd version 22.1.0")
+        timed_out = subprocess.TimeoutExpired(shared, 2)
+        with patch.object(self.deps, "_clangd_paths", side_effect=lambda paths: paths), \
+                patch("renorm_deps.probe", side_effect=[version, bogus, version, timed_out]):
+            with self.deps.observation():
+                self.assertEqual(self.deps.mason_provider("clangd", "auto")["provider"], "mason")
+                self.assertEqual(self.deps.mason_provider("clangd", "shared")["provider"], "unavailable")
+            self.assertIsNone(self.deps.mason_state("clangd", shared)["shared"])
+
     def test_shared_policy_never_falls_back_to_a_private_release(self):
         with patch.object(self.deps, "policy_capabilities", return_value={
                 "auto": True, "shared": False, "private": True,
