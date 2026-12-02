@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import json
 from pathlib import Path
 import re
 import shutil
@@ -257,8 +258,8 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
 
         # Tinymist must resolve a real import. Saving only the imported file
         # has to rebuild the main document's preview.
-        chapter = source / "preview-chapter.typ"
-        main = source / "preview-main.typ"
+        chapter = Path(folder) / "preview-chapter.typ"
+        main = Path(folder) / "preview-main.typ"
         chapter.write_text("Initial imported chapter\n")
         main.write_text('#include "preview-chapter.typ"\n')
         open_file(main)
@@ -420,6 +421,15 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
                                 ("PPTX PDF", resource(pptx_pane)), ("XLSX Markdown", resource(xlsx_pane))):
                 wait(f"{label} preview resources were removed ({path})", lambda path=path: not path.exists())
             wait("The editor is focused after document previews close", editor_focused)
+
+        # The temporary preview files must not leave tabs in the calling scenario.
+        cleanup = """(function(prefix)
+          for _, buf in ipairs(vim.fn.getbufinfo({ buflisted = 1 })) do
+            if vim.startswith(buf.name, prefix) then vim.cmd.bdelete(buf.bufnr) end
+          end
+          return 1
+        end)(_A)"""
+        assert manager.editor(project, "luaeval(" + json.dumps(cleanup) + "," + json.dumps(folder + "/") + ")") == "1"
 
     print("Preview coexistence, focus, fullscreen, hide and close checks passed.", flush=True)
 

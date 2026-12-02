@@ -105,13 +105,6 @@ class Frontend:
     def click(self, button, x, y):
         self.keys(f"\x1b[<{button};{x};{y}M\x1b[<{button};{x};{y}m".encode())
 
-    def drag(self, x, y, target_x, target_y):
-        # Neovim's TUI can coalesce positions in a single input batch.
-        for button, col, row, kind in ((0, x, y, "M"), (32, target_x, target_y, "M"),
-                                       (0, target_x, target_y, "m")):
-            self.keys(f"\x1b[<{button};{col};{row}{kind}".encode())
-            time.sleep(.08)
-
     def resize(self, rows, columns):
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
 
@@ -160,6 +153,38 @@ def popup_process(manager, project, action):
         except (FileNotFoundError, ProcessLookupError):
             continue
     return False
+
+
+def recent_screen(manager, project):
+    for pane in manager.panes(project) or ():
+        command = pane.get("terminal_command") or ""
+        if not pane["exited"] and " _manage recent " in command:
+            screen = manager.zellij("--session", project, "action", "dump-screen",
+                                    "--pane-id", f"terminal_{pane['id']}")
+            if screen.returncode == 0 and "Recent Projects" in screen.stdout:
+                return screen.stdout
+    return ""
+
+
+def switch_recent(manager, project, target, client, path, status):
+    client.drain()
+    client.output = b""
+    client.keys(b"\x12wp")
+    eventually("Recent Projects is displayed by the current helper",
+               lambda: recent_screen(manager, project) and b"Recent Projects" in client.output)
+    client.keys(os.fsencode(path.name))
+
+    def selected():
+        lines = recent_screen(manager, project).splitlines()
+        return (len(lines) > 2 and f"[ {path.name} " in lines[1]
+                and any(line.startswith(f"│ ›  {path} | {status}") for line in lines[2:]))
+
+    eventually(f"Recent Projects selected {path.name} ({status})", selected)
+    client.keys(b"\r")
+    eventually(f"same frontend switched to {path.name} and closed the source",
+               lambda: not client.exited() and manager.client_count(project) == 0
+               and manager.client_count(target) == 1 and manager.scope("workspace", project) == set()
+               and manager.editor(target, "1") == "1")
 
 
 def folder_browser_running(manager, project):
@@ -261,6 +286,11 @@ def terminal_apps(manager, project, client, terminal, source):
     sample.unlink()
 
 
+def editor_origin(manager, project):
+    pane = next(pane for pane in manager.panes(project) or () if manager.is_editor(pane))
+    return pane["pane_content_x"], pane["pane_content_y"]
+
+
 def tab_column(manager, project, label):
     code = """(function(label)
       local text = vim.api.nvim_eval_statusline(vim.o.tabline, { use_tabline = true }).str
@@ -293,19 +323,38 @@ def terminal_tabs(manager, project, client, terminal, file):
     eventually("terminal renamed", lambda: name() == label and tab_column(manager, project, label))
     assert manager.editor(project, "execute('edit ' . fnameescape(" + json.dumps(str(file)) + "))") is not None
     eventually("terminal's file tab becomes active", lambda: manager.editor(project, "expand('%:t')") == file.name)
+    origin_x, origin_y = editor_origin(manager, project)
+    tab_row = origin_y + 1
+
+    def drag(col, target_col, target_row):
+        def mouse_at(x, y):
+            return manager.editor(project, f"getmousepos().screencol == {x} && getmousepos().screenrow == {y}") == "1"
+
+        drag_highlight = """luaeval("require('renorm.terminals').tabline():find('%#RenormTabDrag#', 1, true) and 1 or 0")"""
+        client.keys(f"\x1b[<0;{col + origin_x};{tab_row}M".encode())
+        eventually("Neovim received the tab press", lambda: mouse_at(col, 1))
+        client.keys(f"\x1b[<32;{target_col + origin_x};{target_row}M".encode())
+        eventually("Neovim received the mouse movement", lambda: mouse_at(target_col, target_row - origin_y))
+        moved = target_row != tab_row or abs(target_col - col) >= 2
+        if moved:
+            eventually("the tabline shows the drag in progress", lambda: manager.editor(project, drag_highlight) == "1")
+        client.keys(f"\x1b[<0;{target_col + origin_x};{target_row}m".encode())
+        if moved:
+            eventually("the tabline cleared its drag state", lambda: manager.editor(project, drag_highlight) == "0")
+
     col = tab_column(manager, project, label)
     file_col = tab_column(manager, project, file.name)
     original_order = col < file_col
-    client.drag(col + 1, 3, file_col + 1, 5)
+    drag(col, file_col, tab_row + 2)
     eventually("dragging outside the tabline cancels and keeps the file",
                lambda: manager.editor(project, "expand('%:t')") == file.name)
     assert (tab_column(manager, project, label) < tab_column(manager, project, file.name)) == original_order
-    client.drag(col + 1, 3, file_col + 1, 3)
+    drag(col, file_col, tab_row)
     eventually("drag sorts a non-current terminal tab without switching to it",
                lambda: ((tab_column(manager, project, label) < tab_column(manager, project, file.name))
                         != original_order) and manager.editor(project, "expand('%:t')") == file.name)
     col = tab_column(manager, project, label)
-    client.drag(col + 1, 3, col + 2, 3)
+    drag(col, col + 1, tab_row)
     eventually("one-cell movement still activates the terminal", lambda: mode() == "t")
     client.keys(b"\x12b" + (b"p" if original_order else b"n"))
     eventually("the keyboard uses the same tab order and preserves input",
@@ -314,49 +363,54 @@ def terminal_tabs(manager, project, client, terminal, file):
     client.keys(b"printf 'tab-%s\\n' input\r")
     eventually("first input reached the shell after the mouse switch",
                lambda: "\ntab-input\n" in manager.capture(terminal))
-    for key in (b"\x12bl", b"\x12bh"):
-        client.keys(key)
-        if key.endswith(b"n"):
-            eventually("keyboard cycled to the file tab", lambda: manager.editor(project, "expand('%:t')") == file.name)
+    client.keys(b"\x12bl")
+    eventually("keyboard cycled to the file tab", lambda: manager.editor(project, "expand('%:t')") == file.name)
+    client.keys(b"\x12bh")
     eventually("keyboard cycled back into terminal input", lambda: mode() == "t")
     file_col = tab_column(manager, project, file.name)
-    client.click(0, file_col, 3)
+    client.click(0, file_col + origin_x, tab_row)
     eventually("mouse selects file tab", lambda: manager.editor(project, "expand('%:t')") == file.name)
-    client.click(0, tab_column(manager, project, label), 3)
+    client.click(0, tab_column(manager, project, label) + origin_x, tab_row)
     eventually("coalesced press and release enters terminal input", lambda: mode() == "t")
 
     def menu_click(label):
         code = """(function(label)
+          if vim.bo.filetype ~= 'renorm_context_menu' then return '' end
           for i, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
-            if vim.trim(line):find(label, 1, true) == 1 then
-              local pos = vim.fn.screenpos(0, i, 1)
-              return string.format('%d,%d', pos.col, pos.row + 1)
+            local first = line:find(label, 1, true)
+            if first and vim.trim(line):find(label, 1, true) == 1 then
+              local pos = vim.fn.screenpos(0, i, first)
+              if pos.row > 0 then return pos.col .. ',' .. pos.row end
             end
           end
           return ''
         end)(_A)"""
         expression = "luaeval(" + json.dumps(" ".join(code.splitlines())) + "," + json.dumps(label) + ")"
         point = eventually("menu row " + label, lambda: manager.editor(project, expression))
-        client.click(0, *map(int, point.split(",")))
+        x, y = map(int, point.split(","))
+        client.click(0, x + origin_x, y + origin_y)
 
     main_count = """luaeval("#vim.tbl_filter(require('renorm.terminals').is_main, vim.api.nvim_tabpage_list_wins(0))")"""
     client.keys(b"\x12b?")
     eventually("terminal keyboard menu opens", lambda: manager.editor(project, "&filetype") == "renorm_context_menu")
     client.keys(b"\x1b")
     eventually("closing menu restores terminal input", lambda: mode() == "t")
-    client.click(2, tab_column(manager, project, label), 3)
+    original_window = manager.editor(project, "win_getid()")
+    client.click(2, tab_column(manager, project, label) + origin_x, tab_row)
     eventually("terminal right-click opens the same actions",
                lambda: manager.editor(project, "&filetype") == "renorm_context_menu")
     menu_click("Move to Split")
     menu_click("New split right")
     eventually("mouse activates the submenu and moves the original terminal",
                lambda: manager.editor(project, main_count) == "2" and
+               manager.editor(project, "win_getid()") != original_window and
                manager.editor(project, "get(b:,'renorm_terminal_id','')") == terminal and mode() == "t")
     client.keys(b"\x12bm")
     eventually("direct Move to Split opens", lambda: manager.editor(project, "&filetype") == "renorm_context_menu")
     menu_click("Split 1")
     eventually("existing target receives the same terminal",
-               lambda: manager.editor(project, "get(b:,'renorm_terminal_id','')") == terminal and mode() == "t")
+               lambda: manager.editor(project, "win_getid()") == original_window
+               and manager.editor(project, "get(b:,'renorm_terminal_id','')") == terminal and mode() == "t")
     assert len(manager.terminals(project)) == 1
     client.keys(b"\x12lo")
     eventually("temporary split merged", lambda: manager.editor(project, main_count) == "1")
@@ -428,6 +482,8 @@ def lifecycle(manager, source, destination):
     eventually("F8 e hides the same sidebar", lambda: manager.editor(project, tree_windows) == "0")
     first.keys(b"\x1b[19~e")
     eventually("F8 e restores the sidebar", lambda: manager.editor(project, tree_windows) == "1")
+    first.drain()
+    first.output = b""
     first.keys(b"\x12")
     eventually("global prefix hint appears after a pause", lambda: b"Toggle file tree" in first.output)
     first.output = b""
@@ -436,13 +492,19 @@ def lifecycle(manager, source, destination):
                lambda: b" NORMAL " in first.output and manager.editor(project, tree_windows) == "1")
     # Return focus to the editor with a real click before typing: restoring the
     # sidebar intentionally leaves the tree focused.
-    first.click(0, 70, 12)
+    editor_window = """luaeval("require('renorm.terminals').editor_window()")"""
+    target = int(manager.editor(project, editor_window))
+    top, left = json.loads(manager.editor(project, f"json_encode(win_screenpos({target}))"))
+    origin_x, origin_y = editor_origin(manager, project)
+    # The first content line is safe to click on the welcome screen.
+    first.click(0, left + origin_x + 2, top + origin_y)
     eventually("click returns focus from the tree to the editor",
-               lambda: manager.editor(project, "&filetype") == "text")
+               lambda: manager.editor(project, "win_getid()") == str(target))
     edit = ("luaeval(\"(function(p) vim.cmd.edit(vim.fn.fnameescape(p));"
             " vim.fn.setreg('a', 'pass'); return 1 end)(_A)\","
             + json.dumps(str(file)) + ")")
     assert manager.editor(project, edit) == "1"
+    assert manager.editor(project, "&filetype") == "text"
     first.keys(b"iabc ")
     first.keys(b"\x12\x12a")
     eventually("double Ctrl-r passes the Insert-mode register command",
@@ -537,35 +599,11 @@ def lifecycle(manager, source, destination):
     second.keys(b"\x1b")
     eventually("folder browser cancellation kept the originating project",
                lambda: not popup_process(manager, project, "folder") and manager.client_count(project) == 1)
-    second.output = b""
-    second.keys(b"\x12wp")
-    eventually("recent projects reopened",
-               lambda: popup_process(manager, project, "recent") and b"Recent Projects" in second.output)
-    second.output = b""
-    second.keys(b"switch-destination")
-    eventually("recent projects filtered to the target",
-               lambda: b"switch-destination" in second.output and b"No matches" not in second.output)
-    # Enter is only valid after the filtered list has rendered the target's
-    # selected row, not merely any old selection marker.
-    eventually("filtered project result is rendered",
-               lambda: b"switch-destination | Stopped" in second.output
-               and b"No matches" not in second.output)
-    second.keys(b"\r")
-    eventually("switching kept the same front-end and opened the target",
-               lambda: manager.client_count(other) == 1 and not second.exited())
-    assert manager.client_count(project) == 0
+    switch_recent(manager, project, other, second, destination, "Stopped")
     eventually("destination editor and top bar are ready",
                lambda: manager.editor(other, "1") == "1"
                and b"Project  " + os.fsencode(destination) in second.output)
-    second.output = b""
-    second.keys(b"\x12wp")
-    eventually("switching back opened recent projects",
-               lambda: popup_process(manager, other, "recent") and b"Recent Projects" in second.output)
-    second.output = b""
-    second.keys(b"project-a")
-    eventually("original project is available for selection", lambda: b"project-a" in second.output)
-    second.keys(b"\r")
-    eventually("the original project reopened", lambda: manager.client_count(project) == 1)
+    switch_recent(manager, other, project, second, source, "Closed")
     eventually("original editor tree is ready", lambda: manager.editor(project, tree_windows) == "1")
     browse = "luaeval(\"(function(p) vim.cmd.IdeFiles(p); return 1 end)(_A)\"," + json.dumps(str(subdir)) + ")"
     assert manager.editor(project, browse) == "1"
@@ -599,23 +637,25 @@ def lifecycle(manager, source, destination):
     eventually("the UI displays Terminal mode", lambda: b"-- TERMINAL --" in third.output)
     terminal_apps(manager, project, third, terminal, source)
     terminal_tabs(manager, project, third, terminal, file)
-    third.click(0, 44, 11)
+    origin_x, origin_y = editor_origin(manager, project)
+    top, left = json.loads(manager.editor(project, "json_encode(win_screenpos(0))"))
+    click_x, click_y = left + 8, top + 7
+    third.click(0, click_x + origin_x, click_y + origin_y)
     third.keys(b"printf 'click-input\\n'\r")
     eventually("a terminal click preserves input", lambda: "\nclick-input\n" in manager.capture(terminal))
     third.keys(b"\x1c\x0e")
     eventually("native terminal Normal mode", lambda: manager.editor(project, "mode()") == "n")
-    third.click(0, 45, 11)
+    third.click(0, click_x + 1 + origin_x, click_y + origin_y)
     eventually("the click in Normal mode was processed",
-               lambda: manager.editor(project, "getmousepos().screencol") == "45")
+               lambda: manager.editor(project, "getmousepos().screencol") == str(click_x + 1))
     assert manager.editor(project, "mode()") == "n"
     third.keys(b"i")
     eventually("i restores terminal input", lambda: manager.editor(project, "mode()") == "t")
-    # Screen rows from Neovim start after Zellij's one-row project bar.
     find_output = """(function()
         for i, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
           if vim.trim(line) == 'click-input' then
             local pos = vim.fn.screenpos(0, i, 1)
-            if pos.row > 0 then return pos.col .. ',' .. (pos.row + 1) end
+            if pos.row > 0 then return pos.col .. ',' .. pos.row end
           end
         end
         return ''
@@ -623,6 +663,7 @@ def lifecycle(manager, source, destination):
     drag_position = "luaeval(" + json.dumps(find_output) + ")"
     cell = eventually("terminal output is visible for dragging", lambda: manager.editor(project, drag_position))
     x, y = map(int, cell.split(","))
+    x, y = x + origin_x, y + origin_y
     third.keys(f"\x1b[<0;{x};{y}M".encode())
     eventually("terminal drag press was processed", lambda: manager.editor(project, "mode()") == "n")
     third.keys(f"\x1b[<32;{x + 6};{y}M".encode())
@@ -637,13 +678,14 @@ def lifecycle(manager, source, destination):
     third.keys(b"for n in {1..70}; do echo old-terminal-line-$n; done\r")
     eventually("tmux retained older output", lambda: "\nold-terminal-line-70\n" in manager.capture(terminal))
     third.output = b""
-    third.keys(b"\x1b[<64;45;11M")
+    wheel = f"\x1b[<64;{click_x + origin_x};{click_y + origin_y}M".encode()
+    third.keys(wheel)
     eventually("terminal wheel opens persistent history", lambda: b"Terminal History" in third.output)
     assert manager.editor(project, "&filetype") == "renorm_history"
     assert manager.editor(project, "index(getline(1,'$'), 'old-terminal-line-1')") != "-1"
     third.keys(b"q")
     eventually("q restores Terminal mode after wheel history", lambda: manager.editor(project, "mode()") == "t")
-    for entry, close in ((b"\x12tu", b"q"), (b"\x12tu", b"\x1b"), (b"\x1b[<64;45;11M", b"\x1b")):
+    for entry, close in ((b"\x12tu", b"q"), (b"\x12tu", b"\x1b"), (wheel, b"\x1b")):
         third.output = b""
         third.keys(entry)
         eventually("entered history", lambda: b"Terminal History" in third.output)
@@ -652,7 +694,7 @@ def lifecycle(manager, source, destination):
     third.keys(b"\x1c\x0e")
     eventually("entered Normal mode deliberately", lambda: manager.editor(project, "mode()") == "n")
     third.output = b""
-    third.keys(b"\x1b[<64;45;11M")
+    third.keys(wheel)
     eventually("entered wheel history from Normal mode", lambda: b"Terminal History" in third.output)
     third.keys(b"q")
     eventually("leaving history retains Normal mode",
@@ -674,27 +716,32 @@ def lifecycle(manager, source, destination):
     eventually("entered Terminal-Normal before moving between splits", lambda: manager.editor(project, "mode()") == "n")
     assert manager.editor(project, "execute('wincmd p')") is not None
     eventually("the file split is focused", lambda: manager.editor(project, "expand('%:t')") == file.name)
-    label_col = tab_column(manager, project, "PTY terminal")
-    third.keys(f"\x1b[<0;{label_col};2M".encode())
+    label_col = tab_column(manager, project, "PTY terminal") + origin_x
+    tab_row = origin_y + 1
+    press = f"\x1b[<0;{label_col};{tab_row}M".encode()
+    release = f"\x1b[<0;{label_col};{tab_row}m".encode()
+    third.keys(press)
     assert manager.editor(project, "expand('%:t')") == file.name
-    third.keys(f"\x1b[<0;{label_col};2m".encode())
+    third.keys(release)
     eventually("clicking an already visible terminal focuses it and resumes input",
                lambda: manager.editor(project, "mode()") == "t" and
                manager.editor(project, "b:renorm_terminal_id") == terminal)
-    width = int(manager.tmux("display-message", "-p", "-t", "=" + terminal + ":", "#{pane_width}").stdout)
+    def pane_width():
+        return int(manager.tmux("display-message", "-p", "-t", "=" + terminal + ":", "#{pane_width}").stdout)
+
+    width = int(manager.editor(project, "winwidth(0) - getwininfo(win_getid())[0].textoff"))
+    eventually("the terminal PTY matches its split before zoom", lambda: pane_width() == width)
     third.keys(b"\x12lz")
-    eventually("local zoom widens the terminal PTY", lambda: int(manager.tmux(
-        "display-message", "-p", "-t", "=" + terminal + ":", "#{pane_width}").stdout) > width)
+    eventually("local zoom widens the terminal PTY", lambda: pane_width() > width)
     third.keys(b"\x12lz")
-    eventually("unzoom restores the terminal PTY width", lambda: int(manager.tmux(
-        "display-message", "-p", "-t", "=" + terminal + ":", "#{pane_width}").stdout) == width)
-    third.keys(f"\x1b[<0;{label_col};2M".encode())
+    eventually("unzoom restores the terminal PTY width", lambda: pane_width() == width)
+    third.keys(press)
     eventually("held terminal label is in Normal mode", lambda: manager.editor(project, "mode()") == "n")
     third.keys(b"\x12lc")
     active_file = "expand('%:t')"
     eventually("Ctrl-r closes the split without closing the terminal",
                lambda: manager.editor(project, active_file) == file.name)
-    third.keys(f"\x1b[<0;{label_col};2m".encode())
+    third.keys(release)
     assert manager.live()[terminal][2] == pid
     assert manager.editor(project, expression) == "1"
     eventually("split is ready for project Close", lambda: manager.editor(project, "mode()") == "t")
