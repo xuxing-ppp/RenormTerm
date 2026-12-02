@@ -210,6 +210,8 @@ class MaintenanceTests(unittest.TestCase):
 
         with patch.object(renorm_deps.Dependencies, "public_path",
                           return_value=[self.app.ENTRY.parent]), \
+                patch.object(renorm_deps.Dependencies, "apt_available",
+                             return_value=False), \
                 patch.object(renorm_deps, "probe", wraps=renorm_deps.probe) as probe, \
                 patch.object(renorm_deps, "path_size", wraps=renorm_deps.path_size) as size:
             observed = maintenance.inventory(self.app, config, config, observe=True)
