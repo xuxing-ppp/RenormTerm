@@ -64,7 +64,6 @@ class ManagerUI:
         self.notice_role = "hint"
         self.status = None
         self.status_error = None
-        self.status_time = 0
         self._staged_status = {}
         self.sizes = None
         self.plan_cache = {}
@@ -234,7 +233,6 @@ class ManagerUI:
         try:
             self.status = renorm_maintenance.status(self.app)
             self.status_error = None
-            self.status_time = time.monotonic()
         except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
             self.status = None
             self.status_error = str(error)
@@ -1589,14 +1587,6 @@ class ManagerUI:
             starts.append(used)
             used += size + 2
         return active, starts
-
-    def _table_row_text(self, columns, cells):
-        active, starts = self._table_layout(columns, 10 ** 6)
-        parts = []
-        for index, (_title, size, _priority) in enumerate(active):
-            cell = cells[index] if index < len(cells) else ""
-            parts.append(self._pad(cell, size))
-        return "  ".join(parts).rstrip()
 
     def _display_block(self, block, width, narrow):
         kind = block.get("type")

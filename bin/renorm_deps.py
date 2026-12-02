@@ -337,27 +337,6 @@ class Dependencies:
                 elif path.exists() or path.is_symlink():
                     path.unlink()
 
-    def remove_mason_packages(self, names):
-        """Remove managed packages from the active runtime after all running work has stopped."""
-        packages = self.mason_receipts()
-        removed = []
-        for name in names:
-            if not self.mason_owned(name, packages):
-                raise RuntimeError(f"Mason package ownership changed: {name}")
-            package = self.app.RUNTIME_DATA / "mason/packages" / name
-            for link in self._mason_bin_links(self.app.RUNTIME_DATA / "mason/bin", package, package):
-                link.unlink(missing_ok=True)
-            for path in (package, self.app.RUNTIME_DATA / "mason/staging" / name):
-                if path.is_dir() and not path.is_symlink():
-                    shutil.rmtree(path)
-                elif path.exists() or path.is_symlink():
-                    path.unlink()
-            removed.append(name)
-            self.records.get("mason", {}).pop(name, None)
-        if removed:
-            self.store()
-        return removed
-
     def policy_capabilities(self, name):
         """Return the install backends that are meaningful for one tool.
 
@@ -869,9 +848,6 @@ class Dependencies:
             "version": version,
             "runtime": list(info.get("runtime", [])),
         }
-
-    def masonry(self, names):
-        return {name: self.mason_state(name) for name in names if name in self.mason}
 
     def source(self, name, path, origin):
         if origin == "private":
