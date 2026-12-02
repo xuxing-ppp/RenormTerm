@@ -256,11 +256,12 @@ ownership records. Add
 `--remove recovery`, `--remove config` or `--remove ownership` to remove
 those categories explicitly. `--keep runtime`, `--keep cache` and
 `--keep state` retain individual categories. Scripts can use
-`--confirm-remove-recovery` to request removal of recovery data. For a
-registered deployment, manual or unverified Mason packages block runtime
-removal until `--remove manual-mason` explicitly authorizes their deletion.
-If the deployment manifest is missing, preserve the runtime and its Mason
-packages by leaving `--remove runtime` unset.
+`--confirm-remove-recovery` to request removal of recovery data. Manual or
+unverified Mason packages block runtime removal, whether or not a deployment
+manifest exists, until `--remove manual-mason` explicitly authorizes their
+deletion. Without a deployment manifest, only explicitly requested categories
+are removed. `--keep` takes precedence over `--remove`. Using `--keep links`
+also preserves the recorded Bash hook and deployment manifest.
 
 Remove any manually added shell integration yourself, including the zsh line
 above. Uninstall removes an unchanged Bash hook recorded by the installer.
