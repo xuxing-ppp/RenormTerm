@@ -42,11 +42,12 @@ def _evidence(selection, receipts, tool, detector=None):
         if tool in detector.mason:
             state = detector.mason_state(tool)
             return bool(state["private"] or state["shared"])
-        return any(not detector.check(tool, path)[1]
-                   for path in detector.candidates(tool, None)
-                   if path.is_file() and os.access(path, os.X_OK))
     except (OSError, RuntimeError):
         return False
+    # A tool that merely happens to exist on PATH is not evidence that this
+    # deployment owned or used it.  Migration may only infer non-Mason
+    # features from the recorded selection and receipts above.
+    return False
 
 
 class Catalog:

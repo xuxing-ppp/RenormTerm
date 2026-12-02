@@ -2148,7 +2148,10 @@ class ManagerUI:
         if key == "s" and page == "packages" and self.detail is None:
             self._cycle_package_status()
             return False
-        if key in (curses.KEY_UP, "k"):
+        # On the Packages page "k" is the documented retention action, so it
+        # must reach the package key handler instead of acting as vim-up.
+        if key == curses.KEY_UP or (key == "k"
+                                    and not (page == "packages" and self.focus == "content")):
             self._move(-1)
             return False
         if key in (curses.KEY_DOWN, "j"):

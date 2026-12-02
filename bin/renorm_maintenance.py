@@ -788,8 +788,13 @@ def inventory(app, config=None, base_config=None, context=None):
         if record["installed"] and not record["damaged"]:
             effective = resolution["effective"]
             if effective in ("shared", "private"):
+                # Shared policy accepts any compatible shared provider.  A
+                # distro package is reported as "system" for ownership, but it
+                # is still the shared tool the installer deliberately reused.
                 record["policy_satisfied"] = any(
-                    item["source"] == effective and item["ready"] and item["active"]
+                    (item["source"] == effective
+                     or (effective == "shared" and item["source"] == "system"))
+                    and item["ready"] and item["active"]
                     for item in candidates)
             elif effective == "manual":
                 record["policy_satisfied"] = True

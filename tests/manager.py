@@ -817,6 +817,24 @@ Keep manually installed Mason packages: ruff
         ui._handle("s")
         self.assertEqual(ui._package_status, "installed")
 
+    def test_package_k_stages_retention_instead_of_moving_up(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._screen = SimpleNamespace(getmaxyx=lambda: (35, 120))
+        ui._open_page("packages")
+        record = self.package_record(
+            installed=True, compatible=True, evidence=True, source="private",
+            backend="Mason", ownership="renormterm", path=str(self.base / "p"),
+            version="1.0", status="installed", status_label="Installed")
+        ui._inventory = lambda: {"by_name": {"texlab": record}, "packages": [record]}
+        ui._package_records = lambda: [record]
+        ui._rows_cache.clear()
+        ui.views[("packages", "all")] = {"index": 1, "offset": 0}
+        self.assertFalse(ui._handle("k"))
+        self.assertIn("texlab", ui.stage["retain"])
+        self.assertEqual(ui.views[("packages", "all")]["index"], 1)
+
     def test_secondary_tabs_switch_only_in_content_and_esc_returns_nav(self):
         import curses
         from renorm_manager_ui import ManagerUI
@@ -1318,7 +1336,10 @@ Keep manually installed Mason packages: ruff
         ui.session = None
         ui.stage["features"]["pdf_preview"] = True
         ui.stage["preset"] = "custom"
-        lines = ui._config_review_lines(False, [], [], [], 40)
+        # The fixture has no host dependencies; keep the developer machine's
+        # PATH (and any compatible shared tools on it) out of the plan.
+        with patch.dict(os.environ, {"PATH": str(self.base / "empty-bin")}):
+            lines = ui._config_review_lines(False, [], [], [], 40)
         text = "\n".join(value for _role, value in lines)
         self.assertIn("Install Dependencies", text)
         self.assertNotIn("Plan" + " " * 40, text)

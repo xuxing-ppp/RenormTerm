@@ -221,7 +221,10 @@ class MaintenanceTests(unittest.TestCase):
                                           ("source", "version", "receipt_sha256")}}
         deps.store()
 
-        report = maintenance.inventory(self.app)
+        # Keep host-installed tools out of this fixture so "missing" reflects
+        # the isolated runtime rather than the developer machine's PATH.
+        with patch.dict(os.environ, {"PATH": str(self.base / "empty-bin")}):
+            report = maintenance.inventory(self.app)
         names = [item["name"] for item in report["packages"]]
         self.assertEqual(len(names), len(set(names)))
         typst = report["by_name"]["typst"]
@@ -290,10 +293,22 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(inventory["by_name"]["node"]["policy"]["effective"],
                          resolution["effective"])
 
+    def test_system_shared_tool_satisfies_shared_policy(self):
+        self.save_config()
+        shared = fake_tool(self.app.ENTRY.parent / "git", version="git version 2.53.0")
+        self.selection({"git": str(shared)})
+        record = maintenance.inventory(self.app)["by_name"]["git"]
+        self.assertEqual(record["source"], "system")
+        self.assertTrue(record["installed"])
+        self.assertTrue(record["policy_satisfied"], record)
+        self.assertFalse(record["policy_pending"])
+
     def test_inventory_omits_tools_unsupported_on_the_current_platform(self):
         config = self.save_config("image_preview")
         with patch.object(self.app.host, "DARWIN", True), \
-                patch.object(self.app.host, "LINUX", False):
+                patch.object(self.app.host, "LINUX", False), \
+                patch.object(renorm_deps.host, "DARWIN", True), \
+                patch.object(renorm_deps.host, "LINUX", False):
             report = maintenance.inventory(self.app, config)
         self.assertNotIn("timg", report["by_name"])
         self.assertNotIn("gio", report["by_name"])
@@ -888,7 +903,7 @@ class MaintenanceTests(unittest.TestCase):
     def test_long_cache_root_uses_name_max_not_path_max(self):
         # A valid long XDG cache root may push the complete cache path beyond
         # 255 bytes while the encoded cache filename stays within NAME_MAX.
-        self.app.CACHE = self.base / ("cache-" + "x" * 100) / ("nested-" + "y" * 100)
+        self.app.CACHE = self.base / ("cache-" + "x" * 140) / ("nested-" + "y" * 140)
         self.assertGreater(len(str(self.app.CACHE)), 255)
         with self.path_limits():
             self.app.verify_lua_cache_path(self.app.RUNTIME_DATA)

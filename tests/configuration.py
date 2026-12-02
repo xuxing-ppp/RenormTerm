@@ -509,7 +509,7 @@ class OptionalDependencyTests(unittest.TestCase):
     def test_shared_and_private_policies_do_not_cross_sources(self):
         shared = self.base / "home/.local/bin/nvim"
         shared.parent.mkdir(parents=True, exist_ok=True)
-        private = self.app.RUNTIME_DATA / "tools/nvim/nvim-macos-arm64/bin/nvim"
+        private = self.app.RUNTIME_DATA / "tools/nvim" / self.deps.release_entry("nvim")
         for path in (shared, private):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("#!/bin/sh\nprintf '%s\\n' 'NVIM v0.12.0'\n")
