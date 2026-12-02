@@ -225,7 +225,15 @@ local function conversion_failed(current, result)
   local detail = conversion_message(result)
   local name = vim.fn.fnamemodify(current.path, ":t")
   dispose(current)
-  notify("Preview conversion failed for " .. name .. ": " .. detail, vim.log.levels.WARN)
+  -- Conversion errors can be longer than the command line. Keep the warning
+  -- on one line and defer it out of the job callback so it cannot raise
+  -- Neovim's hit-enter prompt and block editing.
+  local message = "Preview conversion failed for " .. name .. ": " .. detail
+  local width = math.max(20, (vim.o.columns or 80) - 12)
+  if vim.fn.strdisplaywidth(message) > width then
+    message = vim.fn.strcharpart(message, 0, width - 3) .. "..."
+  end
+  vim.schedule(function() notify(message, vim.log.levels.WARN) end)
 end
 
 local function conversion_remaining(current)
@@ -431,12 +439,12 @@ function M.open(path, mode, record)
   vim.fn.bufload(current.source)
   local events = { "BufWritePost" }
   if not vim.g.renorm_typst_save_only then vim.list_extend(events, { "TextChanged", "TextChangedI" }) end
-  -- A document can import another Typst file.
   vim.api.nvim_create_autocmd(events, { group = current.group, pattern = "*.typ",
     callback = function(event)
-      if event.buf == current.source or vim.fs.relpath(current.root, vim.api.nvim_buf_get_name(event.buf)) then
-        schedule(current)
-      end
+      -- Only this preview's source should rebuild it. Treating every .typ file
+      -- below the project root as an import refreshed unrelated same-root
+      -- previews whenever any Typst document was saved.
+      if event.buf == current.source then schedule(current) end
     end })
   schedule(current)
   return current

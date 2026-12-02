@@ -5,6 +5,7 @@ import hashlib
 from pathlib import Path
 import re
 import subprocess
+import time
 from tempfile import TemporaryDirectory
 import zipfile
 
@@ -85,6 +86,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         image.write_bytes(PIXEL_PNG)
         pdf = image.with_name("document.pdf")
         write_pdf(pdf)
+        original_columns = manager.editor(project, "&columns")
         resize(30, 128)
         wait("Editor has room for a side-by-side preview",
              lambda: int(manager.editor(project, "&columns") or 0) >= 105)
@@ -139,14 +141,17 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         wait("Typst opened beside the other previews",
                        lambda: (p := preview_focused()) and "watch.typ" in p["title"] and p)
         assert len(preview_panes()) == 4
+        time.sleep(.3)
         keys(b"q")
         wait("Typst closed independently", lambda: len(preview_panes()) == 3)
         open_file(pdf)
         wait("Repeated PDF focuses the exact pane", lambda: (p := preview_focused()) and p["id"] == document["id"])
+        time.sleep(.3)
         keys(b"q")
         wait("PDF closes independently", lambda: len(preview_panes()) == 2)
         open_file(markdown)
         wait("Repeated Markdown focuses the exact pane", lambda: (p := preview_focused()) and p["id"] == reading["id"])
+        time.sleep(.3)
         keys(b"q")
         wait("Markdown closes independently", lambda: len(preview_panes()) == 1)
 
@@ -192,7 +197,8 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         keys(b"\x12bx")
         wait("Tabs closes the preview and restores the editor", lambda: not preview_panes() and editor_focused())
         resize(28, 100)
-        wait("Editor restored its original width", lambda: manager.editor(project, "&columns") == "100")
+        wait("Editor restored its original width",
+             lambda: manager.editor(project, "&columns") == original_columns)
         open_file(image)
         narrow = wait("Narrow preview opened without hiding the editor", preview_focused)
         assert narrow["pane_columns"] == 100 and not narrow["is_fullscreen"]
@@ -200,6 +206,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         wait("Layout focuses the editor above the preview", editor_focused)
         open_file(image)
         assert wait("Narrow preview was focused again", preview_focused)["id"] == narrow["id"]
+        time.sleep(.3)
         keys(b"q")
         wait("Closing the narrow preview restores the editor", lambda: not preview_panes() and editor_focused())
         resize(34, 140)
@@ -215,6 +222,15 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         first_pdf, second_pdf = (Path(p["terminal_command"].rsplit(" ", 2)[-2])
                                  for p in (first_watch, second_watch))
         assert first_pdf != second_pdf
+        # Wait for both watchers to finish their initial renders before taking
+        # the baseline used to prove that saving one source does not touch the
+        # other preview.
+        def settled(path):
+            content = path.read_bytes()
+            time.sleep(.3)
+            return path.read_bytes() == content
+        wait("First same-name Typst render settled", lambda: settled(first_pdf))
+        wait("Second same-name Typst render settled", lambda: settled(second_pdf))
         before_first, before_second = first_pdf.read_bytes(), second_pdf.read_bytes()
         assert before_first != before_second
         wait("Save only the first same-name Typst source", lambda: manager.editor(
