@@ -4102,8 +4102,10 @@ class ManagerUI:
             ("body", "p         change Auto / Shared / Private policy"),
             ("body", "m         migrate a release-backed tool Shared ↔ Private"),
             ("body", "u / d     review an explicit package uninstall"),
-            ("body", "k         keep or release package retention"),
-            ("hint", "Independent installs and retention use Review & Apply. Targets, "
-                     "ownership, paths and running state are rechecked before execution."),
+            ("body", "k         retain or release a package (Packages content only)"),
+            ("hint", "Outside the Packages content area, j and k keep their normal "
+                     "navigation meaning. Independent installs and retention use Review "
+                     "& Apply. Targets, ownership, paths and running state are rechecked "
+                     "before execution."),
         ]
         self._text_view("Help", lines)

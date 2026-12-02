@@ -230,14 +230,14 @@ def terminal_apps(manager, project, client, terminal, source):
                     project, '''luaeval("(function() for row, line in ipairs(vim.fn.getline(1, '$')) do
                       if vim.trim(line) == 'line04' then
                         local p = vim.fn.screenpos(0, row, 1)
-                        if p.row > 0 then return p.col .. ',' .. (p.row + 1) end
+                        if p.row > 0 then return (p.col + 1) .. ',' .. (p.row + 2) end
                       end
                     end return '' end)()")'''.replace("\n", " ")))
                 client.click(0, *map(int, cell.split(",")))
                 client.keys(f':call writefile([string(line(".")),string(&columns)],"{result.name}")\r'.encode())
                 eventually("inner Neovim received click and resize", result.exists)
                 row, width = map(int, result.read_text().splitlines())
-                assert row == 4 and width > 75
+                assert row == 4 and width > 75, (row, width)
                 client.resize(28, 100)
             client.keys(b":q!\r")
             eventually(f"{marker} returned to the original shell", lambda: f"\nterminal-{marker}\n" in capture())
@@ -296,16 +296,16 @@ def terminal_tabs(manager, project, client, terminal, file):
     col = tab_column(manager, project, label)
     file_col = tab_column(manager, project, file.name)
     original_order = col < file_col
-    client.drag(col, 2, file_col, 4)
+    client.drag(col + 1, 2, file_col + 1, 4)
     eventually("dragging outside the tabline cancels and keeps the file",
                lambda: manager.editor(project, "expand('%:t')") == file.name)
     assert (tab_column(manager, project, label) < tab_column(manager, project, file.name)) == original_order
-    client.drag(col, 2, file_col, 2)
+    client.drag(col + 1, 2, file_col + 1, 2)
     eventually("drag sorts a non-current terminal tab without switching to it",
                lambda: ((tab_column(manager, project, label) < tab_column(manager, project, file.name))
                         != original_order) and manager.editor(project, "expand('%:t')") == file.name)
     col = tab_column(manager, project, label)
-    client.drag(col, 2, col + 1, 2)
+    client.drag(col + 1, 2, col + 2, 2)
     eventually("one-cell movement still activates the terminal", lambda: mode() == "t")
     client.keys(b"\x12b" + (b"h" if original_order else b"l"))
     eventually("the keyboard uses the same tab order and preserves input",
@@ -547,7 +547,11 @@ def lifecycle(manager, source, destination):
                lambda: popup_process(manager, project, "recent") and b"Recent Projects" in second.output)
     second.output = b""
     second.keys(b"switch-destination")
-    eventually("recent projects filtered to the target", lambda: b"switch-destination" in second.output)
+    eventually("recent projects filtered to the target",
+               lambda: b"switch-destination" in second.output and b"No matches" not in second.output)
+    # Enter is only valid after the filtered list has rendered its selection.
+    eventually("filtered project is selected",
+               lambda: b"\xe2\x80\xba" in second.output)
     second.keys(b"\r")
     eventually("switching kept the same front-end and opened the target",
                lambda: manager.client_count(other) == 1 and not second.exited())

@@ -218,6 +218,17 @@ local function conversion_message(result)
   return text:match("[^\n]+") or ("exit code " .. tostring(result and result.code or "unknown"))
 end
 
+local function clip_display(text, width)
+  if vim.fn.strdisplaywidth(text) <= width then return text end
+  local limit, clipped = math.max(0, width - 3), ""
+  for index = 0, vim.fn.strchars(text) - 1 do
+    local character = vim.fn.strcharpart(text, index, 1)
+    if vim.fn.strdisplaywidth(clipped .. character) > limit then break end
+    clipped = clipped .. character
+  end
+  return clipped .. "..."
+end
+
 local function conversion_failed(current, result)
   if current.closed then return end
   current.job = nil
@@ -226,14 +237,11 @@ local function conversion_failed(current, result)
   local name = vim.fn.fnamemodify(current.path, ":t")
   dispose(current)
   -- Conversion errors can be longer than the command line. Keep the warning
-  -- on one line and defer it out of the job callback so it cannot raise
-  -- Neovim's hit-enter prompt and block editing.
+  -- on one line, measured in screen cells so wide filenames and messages do
+  -- not wrap into Neovim's blocking hit-enter prompt.
   local message = "Preview conversion failed for " .. name .. ": " .. detail
   local width = math.max(20, (vim.o.columns or 80) - 12)
-  if vim.fn.strdisplaywidth(message) > width then
-    message = vim.fn.strcharpart(message, 0, width - 3) .. "..."
-  end
-  vim.schedule(function() notify(message, vim.log.levels.WARN) end)
+  vim.schedule(function() notify(clip_display(message, width), vim.log.levels.WARN) end)
 end
 
 local function conversion_remaining(current)
@@ -441,10 +449,14 @@ function M.open(path, mode, record)
   if not vim.g.renorm_typst_save_only then vim.list_extend(events, { "TextChanged", "TextChangedI" }) end
   vim.api.nvim_create_autocmd(events, { group = current.group, pattern = "*.typ",
     callback = function(event)
-      -- Only this preview's source should rebuild it. Treating every .typ file
-      -- below the project root as an import refreshed unrelated same-root
-      -- previews whenever any Typst document was saved.
-      if event.buf == current.source then schedule(current) end
+      -- Tinymist resolves imports, but it only exports when asked. Refresh for
+      -- this source or any Typst file below the same project root so imported
+      -- chapters rebuild their document. The conservative root check may
+      -- rebuild unrelated previews, but each instance keeps its own PDF path
+      -- and export lock, so their rendered content cannot bleed together.
+      if event.buf == current.source or vim.fs.relpath(current.root, vim.api.nvim_buf_get_name(event.buf)) then
+        schedule(current)
+      end
     end })
   schedule(current)
   return current

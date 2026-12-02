@@ -52,6 +52,16 @@ def write_xlsx(path):
         archive.writestr("xl/worksheets/sheet1.xml", sheet)
 
 
+def pdf_text(path):
+    """Extract settled PDF text; an in-progress export may still be unreadable."""
+    try:
+        result = subprocess.run(["pdftotext", str(path), "-"], capture_output=True, text=True,
+                                timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout if result.returncode == 0 else ""
+
+
 def preview_shortcuts(manager, project, source, keys, resize, wait, attach_second=None):
     def preview_panes():
         return [pane for pane in manager.panes(project) or [] if manager.is_preview(pane)]
@@ -222,23 +232,18 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         first_pdf, second_pdf = (Path(p["terminal_command"].rsplit(" ", 2)[-2])
                                  for p in (first_watch, second_watch))
         assert first_pdf != second_pdf
-        # Wait for both watchers to finish their initial renders before taking
-        # the baseline used to prove that saving one source does not touch the
-        # other preview.
-        def settled(path):
-            content = path.read_bytes()
-            time.sleep(.3)
-            return path.read_bytes() == content
-        wait("First same-name Typst render settled", lambda: settled(first_pdf))
-        wait("Second same-name Typst render settled", lambda: settled(second_pdf))
-        before_first, before_second = first_pdf.read_bytes(), second_pdf.read_bytes()
-        assert before_first != before_second
+        # Rendering is complete when the PDF text matches each source, rather
+        # than relying on a byte-stability sleep.
+        wait("Both same-name Typst documents rendered their own content",
+             lambda: "Document 0" in pdf_text(first_pdf) and "Document 1" in pdf_text(second_pdf))
         wait("Save only the first same-name Typst source", lambda: manager.editor(
             project, f"execute('edit {same_name[0]}')") is not None)
         assert manager.editor(project, "setline(1, '= Updated first Typst source')") == "0"
         assert manager.editor(project, "execute('write')") is not None
-        wait("The first same-name preview refreshes", lambda: first_pdf.read_bytes() != before_first)
-        assert second_pdf.read_bytes() == before_second
+        wait("The first same-name preview rendered its update",
+             lambda: "Updated first Typst source" in pdf_text(first_pdf))
+        assert "Document 1" in pdf_text(second_pdf), pdf_text(second_pdf)
+        assert "Updated first Typst source" not in pdf_text(second_pdf)
         keys(b"q")
         wait("The second preview closes without removing the first PDF",
              lambda: len(preview_panes()) == 1 and first_pdf.is_file())
@@ -247,6 +252,26 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         keys(b"q")
         wait("Both same-name preview resources are cleaned",
              lambda: not preview_panes() and not first_pdf.parent.exists() and not second_pdf.parent.exists())
+
+        # Tinymist must resolve a real import. Saving only the imported file
+        # has to rebuild the main document's preview.
+        chapter = source / "preview-chapter.typ"
+        main = source / "preview-main.typ"
+        chapter.write_text("Initial imported chapter\n")
+        main.write_text('#include "preview-chapter.typ"\n')
+        open_file(main)
+        imported_watch = wait("The imported Typst document preview opened", preview_focused)
+        imported_pdf = Path(imported_watch["terminal_command"].rsplit(" ", 2)[-2])
+        wait("The imported Typst content rendered", lambda: "Initial imported chapter" in pdf_text(imported_pdf))
+        wait("Edit the imported Typst chapter", lambda: manager.editor(
+            project, f"execute('edit {chapter}')") is not None)
+        assert manager.editor(project, "setline(1, 'Updated imported chapter')") == "0"
+        assert manager.editor(project, "execute('write')") is not None
+        wait("Saving the import refreshed the main Typst preview",
+             lambda: "Updated imported chapter" in pdf_text(imported_pdf))
+        keys(b"q")
+        wait("The imported Typst preview closed",
+             lambda: not preview_panes() and not imported_pdf.parent.exists())
 
         if attach_second:
             resize(32, 140)
