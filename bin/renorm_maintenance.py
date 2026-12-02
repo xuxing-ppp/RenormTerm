@@ -3030,6 +3030,23 @@ def print_mason_removal(plan):
         print("Cannot remove: " + error)
 
 
+def _mason_clean_paths(app, deps, package, *, include_staging_symlinks):
+    if app.DATA.is_symlink():
+        raise RuntimeError(f"Unsafe symlinked data directory: {app.DATA}")
+    mason = app.RUNTIME_DATA / "mason"
+    bin_root = mason / "bin"
+    staging = mason / "staging" / package.name
+    for path in (package, bin_root / package.name, staging):
+        _safe_runtime_parent(app, path)
+    links = deps._mason_bin_links(bin_root, package, package)
+    for link in links:
+        _mason_link_target(app, {"name": package.name}, link)
+    if _lexists(staging) and (include_staging_symlinks or not staging.is_symlink()):
+        links.append(staging)
+    # Keep the package discoverable for retry until its associated paths have moved.
+    return [*links, package]
+
+
 def apply_mason_removal(app, plan):
     if plan.get("errors"):
         raise RuntimeError("; ".join(plan["errors"]))
@@ -3057,12 +3074,7 @@ def apply_mason_removal(app, plan):
             raise RuntimeError(f"Unsafe Mason package path: {package}: {error}") from error
         if unsafe:
             raise RuntimeError(f"Unsafe Mason package path: {package}")
-        link_root = app.RUNTIME_DATA / "mason/bin"
-        paths.extend(deps._mason_bin_links(link_root, package, package))
-        paths.append(package)
-        staging = app.RUNTIME_DATA / "mason/staging" / item["name"]
-        if staging.exists() and not staging.is_symlink():
-            paths.append(staging)
+        paths.extend(_mason_clean_paths(app, deps, package, include_staging_symlinks=False))
     _quarantine(app, paths)
     records = deps.records.setdefault("mason", {})
     for item in plan["items"]:
@@ -3347,20 +3359,17 @@ def apply_clean(app, plan):
             item["skipped"] = True
             continue
         if item["category"] == "mason":
-            if not deps.mason_owned(item["name"], packages):
+            name = item["name"]
+            package = app.RUNTIME_DATA / "mason/packages" / name
+            if path != package:
+                raise RuntimeError(f"Unexpected Mason package path: {path}")
+            if (not deps.mason_owned(name, packages)
+                    or package.is_symlink() or not package.is_dir()):
                 print(f"Keep {path}: Mason ownership changed")
                 item["skipped"] = True
                 continue
-            mason.append(item["name"])
-            for link in deps._mason_bin_links(app.RUNTIME_DATA / "mason/bin", path, path):
-                with suppress(OSError):
-                    link.unlink()
-            staging = app.RUNTIME_DATA / "mason/staging" / item["name"]
-            if staging.is_dir() and not staging.is_symlink():
-                shutil.rmtree(staging, ignore_errors=True)
-            elif staging.exists() or staging.is_symlink():
-                staging.unlink(missing_ok=True)
-            paths.append(path)
+            paths.extend(_mason_clean_paths(app, deps, package, include_staging_symlinks=True))
+            mason.append(name)
         elif item["category"] == "private" and item["kind"] == "path":
             private.add(item["name"])
             paths.append(path)
