@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess as sp
 import sys
 from types import SimpleNamespace
@@ -3178,22 +3179,128 @@ def _clean_journal(app):
     return app.STATE / "clean-journal.json"
 
 
-def _recover_clean(app):
+@contextmanager
+def _open_clean_directory(path):
+    # Darwin exposes the standard temporary-directory paths through system aliases.
+    parts = path.parts[1:]
+    if sys.platform == "darwin" and parts and parts[0] in ("tmp", "var"):
+        alias = Path("/") / parts[0]
+        if alias.is_symlink() and alias.readlink() == Path("private") / parts[0]:
+            parts = ("private", *parts)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        for part in parts:
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                yield None
+                return
+            except OSError as error:
+                raise OSError(f"unsafe or unreadable Clean parent {path}: {error}") from error
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _clean_recovery_allows_directory(app, path):
+    """Check the original path against the targets emitted by the Clean callers."""
+    runtime, cache, state = app.RUNTIME_DATA, app.CACHE, app.STATE
+    parent = path.parent
+    if (path in (app.DATA, cache)
+            or (parent == app.DATA and path.name.startswith(".candidate-"))
+            or parent in (runtime / "lazy", runtime / "tools",
+                          runtime / "mason/packages", runtime / "mason/staging")
+            or (parent == cache and path.name in ("nvim", "npm", "zellij-home", "zellij-runtime"))
+            or (parent == state and path.name in
+                ("nvim", "zellij", "lazygit", "termpdf", "multiplexer", "managed"))):
+        return True
+    if parent.name == "preview" and path.name.isdecimal():
+        workspace = parent.parent
+        if (workspace == cache or
+                (workspace.parent == cache / "workspaces" and workspace.name.startswith(app.APP + "-"))):
+            return True
+    if (parent in (runtime / "commands", runtime / "mason/bin")
+            or (parent == state / "nvim" and path.name.endswith(".1"))
+            or path == state / "dependencies.json"
+            or (path != app.CONFIG and path.is_relative_to(app.CONFIG))):
+        return False
+    if path == Path(app.zellij_env(False)["ZELLIJ_SOCKET_DIR"]):
+        return True
+    raise ValueError(f"original path is outside the Clean scope: {path}")
+
+
+def _clean_recovery_entries(app, entries):
+    if not isinstance(entries, list):
+        raise ValueError("expected a list of Clean entries")
+    paths = []
+    for entry in entries:
+        if (not isinstance(entry, dict) or entry.keys() != {"path", "quarantine"}
+                or not all(isinstance(value, str) and "\0" not in value for value in entry.values())):
+            raise ValueError("expected a Clean entry with path and quarantine strings")
+        original, quarantine = (Path(entry[key]) for key in ("path", "quarantine"))
+        for key, path in (("path", original), ("quarantine", quarantine)):
+            if path.anchor != "/" or not path.name or ".." in path.parts or str(path) != entry[key]:
+                raise ValueError(f"invalid {key}: {entry[key]!r}")
+        prefix = re.match(r"\.renorm-clean-[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}-", quarantine.name)
+        if (quarantine.parent != original.parent or prefix is None
+                or quarantine.name[prefix.end():] != original.name):
+            raise ValueError(f"quarantine path does not match original: {quarantine} for {original}")
+        paths.append((quarantine, _clean_recovery_allows_directory(app, original)))
+    return paths
+
+
+def _clean_recovery_mode(directory, quarantine, allow_directory):
+    if directory is None:
+        return None
+    try:
+        mode = os.stat(quarantine.name, dir_fd=directory, follow_symlinks=False).st_mode
+    except FileNotFoundError:
+        return None
+    if stat.S_ISDIR(mode) and not allow_directory:
+        raise ValueError(f"unexpected quarantine directory: {quarantine}")
+    return mode
+
+
+def _recover_clean(app, *, dry=False):
     journal = _clean_journal(app)
     try:
-        entries = json.loads(journal.read_text())
-    except (FileNotFoundError, OSError, ValueError):
-        return
-    for entry in entries:
-        value = entry.get("quarantine")
-        if not value:
-            continue
-        quarantine = Path(value)
-        if quarantine.is_dir() and not quarantine.is_symlink():
-            shutil.rmtree(quarantine, ignore_errors=True)
-        elif quarantine.is_file() or quarantine.is_symlink():
-            quarantine.unlink(missing_ok=True)
-    journal.unlink(missing_ok=True)
+        with _open_clean_directory(journal.parent) as state:
+            if state is None:
+                return []
+            try:
+                fd = os.open(journal.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state)
+            except FileNotFoundError:
+                return []
+            with os.fdopen(fd, encoding="utf-8") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError("expected a regular Clean journal")
+                entries = _clean_recovery_entries(app, json.load(stream))
+            pending = []
+            for quarantine, allow_directory in entries:
+                with _open_clean_directory(quarantine.parent) as directory:
+                    mode = _clean_recovery_mode(directory, quarantine, allow_directory)
+                    if mode is not None:
+                        pending.append((quarantine, allow_directory, mode))
+            if dry:
+                return [(path, mode) for path, _allow_directory, mode in pending]
+
+            # Reopen each parent without following symlinks and delete by name relative to it.
+            for quarantine, allow_directory, _mode in pending:
+                with _open_clean_directory(quarantine.parent) as directory:
+                    mode = _clean_recovery_mode(directory, quarantine, allow_directory)
+                    if mode is None:
+                        continue
+                    if stat.S_ISDIR(mode):
+                        shutil.rmtree(quarantine.name, dir_fd=directory)
+                    else:
+                        os.unlink(quarantine.name, dir_fd=directory)
+            os.unlink(journal.name, dir_fd=state)
+            return []
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f"Could not recover Clean journal {journal}: {error}") from error
 
 
 def plan_clean(app):
@@ -3248,19 +3355,10 @@ def plan_clean(app):
         for path in sorted(logs.glob("*.1")):
             if path.is_file() and not path.is_symlink():
                 items.append(_clean_item("logs", path, "Rotated Neovim log"))
-    journal = _clean_journal(app)
-    if journal.is_file():
-        try:
-            entries = json.loads(journal.read_text())
-        except (OSError, ValueError):
-            entries = []
-        for entry in entries:
-            value = entry.get("quarantine")
-            if not value:
-                continue
-            path = Path(value)
-            if path.exists() or path.is_symlink():
-                items.append(_clean_item("recovery", path, "Interrupted clean transaction"))
+    for path, mode in _recover_clean(app, dry=True):
+        item = _clean_item("recovery", None, "Interrupted clean transaction", name=path.name)
+        item.update(path=str(path), size=0 if stat.S_ISLNK(mode) else _size(path))
+        items.append(item)
     return _json({"kind": "clean", "items": items, "notices": notices,
                   "total": sum(item["size"] for item in items if not item["blocked"]),
                   "blocked": blocked, "running": running})
@@ -3271,6 +3369,12 @@ def _quarantine(app, paths):
                 "quarantine": str(path.with_name(f".renorm-clean-{uuid.uuid4().hex}-{path.name}"))}
                for path in paths]
     journal = _clean_journal(app)
+    try:
+        journal.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise RuntimeError(f"Recover the existing Clean journal before writing: {journal}")
     app.STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     app.Manager.write_file(journal, json.dumps(entries, indent=2) + "\n")
     moved = []
@@ -3353,6 +3457,8 @@ def apply_clean(app, plan):
         if item.get("blocked"):
             print(f"Keep {item['path']}: {item['blocked']}")
             continue
+        if item["category"] == "recovery":
+            continue  # Existing journal entries have already been handled by recovery.
         path = Path(item["path"])
         if item["category"] in ("private", "mason") and item.get("name") in required:
             print(f"Keep {path}: now required by enabled features")

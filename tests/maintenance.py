@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import uuid
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -891,18 +892,202 @@ with patch.object(Path, "rename", interrupted):
                 maintenance.apply_mason_removal(self.app, plan)
         self.assertTrue((self.app.RUNTIME_DATA / "mason/packages/marksman").is_dir())
 
+    def clean_recovery_entry(self, path):
+        quarantine = path.with_name(f".renorm-clean-{uuid.uuid4().hex}-{path.name}")
+        return {"path": str(path), "quarantine": str(quarantine)}
+
+    def write_clean_journal(self, entries):
+        journal = maintenance._clean_journal(self.app)
+        journal.write_text(json.dumps(entries))
+        return journal
+
     def test_clean_recovers_an_interrupted_quarantine(self):
         self.save_config()
-        quarantine = self.base / "state/renormterm/.renorm-clean-test-old"
+        entry = self.clean_recovery_entry(self.app.CACHE / "nvim")
+        quarantine = Path(entry["quarantine"])
+        quarantine.parent.mkdir(parents=True)
         quarantine.mkdir()
         (quarantine / "file").write_text("old")
-        journal = self.app.STATE / "clean-journal.json"
-        journal.write_text(json.dumps([{"path": str(self.base / "old"),
-                                        "quarantine": str(quarantine)}]))
+        journal = self.write_clean_journal([entry])
         maintenance.clean(self.app, True)
         self.assertTrue(quarantine.is_dir())
         maintenance.clean(self.app, False)
         self.assertFalse(quarantine.exists())
+        self.assertFalse(journal.exists())
+
+    def test_clean_recovery_preflights_a_parent_replaced_with_a_symlink(self):
+        cache = self.clean_recovery_entry(self.app.CACHE / "nvim")
+        cached = Path(cache["quarantine"])
+        cached.parent.mkdir(parents=True)
+        cached.mkdir()
+        _, staging, _ = self.mason_clean_fixture()
+        entry = self.clean_recovery_entry(staging)
+        original_quarantine = Path(entry["quarantine"])
+        staging.rename(original_quarantine)
+        backup = staging.parent.with_name("previous-staging")
+        staging.parent.rename(backup)
+        outside = self.base / "external"
+        outside.mkdir()
+        redirected = outside / original_quarantine.name
+        redirected.mkdir()
+        (redirected / "keep").write_text("outside")
+        staging.parent.symlink_to(outside, target_is_directory=True)
+        journal = self.write_clean_journal([cache, entry])
+        with self.assertRaisesRegex(RuntimeError, "unsafe or unreadable Clean parent"):
+            maintenance._recover_clean(self.app)
+        self.assertTrue(cached.is_dir())
+        self.assertEqual((redirected / "keep").read_text(), "outside")
+        self.assertEqual((backup / original_quarantine.name / "download").read_text(), "pending")
+        self.assertEqual(json.loads(journal.read_text()), [cache, entry])
+
+    def test_clean_recovery_rejects_bad_entries_and_does_not_replace_journal(self):
+        entry = self.clean_recovery_entry(self.app.STATE / "nvim" / ".1")
+        quarantine = Path(entry["quarantine"])
+        quarantine.parent.mkdir()
+        quarantine.write_text("quarantined log")
+        other = self.clean_recovery_entry(self.app.STATE / "nvim" / "log.1")
+        for invalid in (
+            None, {"quarantine": entry["quarantine"]},
+            dict(entry, path=other["path"]),
+            dict(entry, quarantine=str(quarantine.parent.parent / quarantine.name)),
+            dict(entry, quarantine=str(quarantine.with_name(".renorm-clean-not-a-uuid-.1"))),
+            dict(entry, path=str(quarantine.parent / ".." / "nvim" / ".1")),
+            dict(entry, quarantine=str(quarantine.parent / ".." / "nvim" / quarantine.name)),
+            dict(entry, path="./.1"),
+            self.clean_recovery_entry(self.app.STATE / "deployment.json"),
+            self.clean_recovery_entry(self.app.RUNTIME_DATA / "tools" / "a" / "b"),
+            self.clean_recovery_entry(self.base / "outside"),
+        ):
+            with self.subTest(invalid=invalid):
+                journal = self.write_clean_journal([entry, invalid])
+                with self.assertRaisesRegex(RuntimeError, "Could not recover Clean journal"):
+                    maintenance._recover_clean(self.app)
+                self.assertEqual(quarantine.read_text(), "quarantined log")
+                self.assertEqual(json.loads(journal.read_text()), [entry, invalid])
+
+        for data in ("{", "{}", "null"):
+            with self.subTest(data=data):
+                journal.write_text(data)
+                for recover in (maintenance._recover_clean, maintenance.plan_clean):
+                    with self.assertRaisesRegex(RuntimeError, "Could not recover Clean journal"):
+                        recover(self.app)
+                with self.assertRaisesRegex(RuntimeError, "existing Clean journal"):
+                    maintenance._quarantine(self.app, [Path(entry["path"])])
+                self.assertEqual(journal.read_text(), data)
+        journal = self.write_clean_journal([entry])
+        open_file = os.open
+
+        def unreadable(path, *args, **kwargs):
+            if path == journal.name:
+                raise PermissionError("injected journal read error")
+            return open_file(path, *args, **kwargs)
+
+        with patch.object(os, "open", unreadable):
+            with self.assertRaisesRegex(RuntimeError, "injected journal read error"):
+                maintenance._recover_clean(self.app)
+        self.assertEqual(json.loads(journal.read_text()), [entry])
+        self.assertEqual(quarantine.read_text(), "quarantined log")
+        journal.unlink()
+        journal.symlink_to(quarantine)
+        with self.assertRaisesRegex(RuntimeError, "Could not recover Clean journal"):
+            maintenance._recover_clean(self.app)
+        self.assertTrue(journal.is_symlink())
+        self.assertEqual(quarantine.read_text(), "quarantined log")
+
+    def test_clean_recovery_refuses_directories_in_file_only_scope(self):
+        self.save_config()
+        entry = self.clean_recovery_entry(self.app.CONFIG / "notes.txt")
+        quarantine = Path(entry["quarantine"])
+        quarantine.mkdir()
+        (quarantine / "keep").write_text("keep")
+        journal = self.write_clean_journal([entry])
+        with self.assertRaisesRegex(RuntimeError, "unexpected quarantine directory"):
+            maintenance._recover_clean(self.app)
+        self.assertTrue(journal.is_file())
+        self.assertEqual((quarantine / "keep").read_text(), "keep")
+
+    def test_clean_recovery_accepts_general_clean_runtime_cache_and_logs(self):
+        directories = (
+            self.app.DATA / ".candidate-test",
+            self.app.RUNTIME_DATA / "lazy" / "unused-plugin",
+            self.app.RUNTIME_DATA / "tools" / "pandoc",
+            self.app.CACHE / "preview" / "1234",
+            self.app.CACHE / "workspaces" / f"{self.app.APP}-test" / "preview" / "5678",
+        )
+        log = self.app.STATE / "nvim" / "log.1"
+        command = self.app.RUNTIME_DATA / "commands" / "pandoc"
+        entries = [self.clean_recovery_entry(path) for path in (*directories, log, command)]
+        for entry in entries:
+            path, quarantine = Path(entry["path"]), Path(entry["quarantine"])
+            quarantine.parent.mkdir(parents=True, exist_ok=True)
+            if path in directories:
+                quarantine.mkdir()
+            else:
+                quarantine.write_text("quarantined file")
+        journal = self.write_clean_journal(entries)
+        maintenance._recover_clean(self.app)
+        self.assertFalse(journal.exists())
+        self.assertTrue(all(not os.path.lexists(entry["quarantine"]) for entry in entries))
+
+    def test_clean_recovery_accepts_deployment_targets_and_unlinks_leaf_symlinks(self):
+        self.save_config()
+        config = self.app.CONFIG / "local" / "notes.txt"
+        config.parent.mkdir()
+        config.write_text("config")
+        data, cache, state = self.app.DATA, self.app.CACHE, self.app.STATE
+        socket = Path(self.app.zellij_env(False)["ZELLIJ_SOCKET_DIR"])
+        for directory in (data, cache, state / "nvim", state / "managed", socket):
+            directory.mkdir(parents=True)
+        (state / "dependencies.json").write_text("{}")
+        items = maintenance._category_paths(
+            self.app, {"runtime", "cache", "state", "recovery", "ownership", "config"})
+        originals = [Path(item["path"]) for item in items]
+        self.assertTrue({config, data, cache, state / "nvim", state / "managed",
+                         state / "dependencies.json", socket} <= set(originals))
+        outside = self.base / "external"
+        outside.mkdir()
+        (outside / "keep").write_text("keep")
+        entries = [self.clean_recovery_entry(original) for original in originals]
+        for entry in entries:
+            original = Path(entry["path"])
+            original.rename(entry["quarantine"])
+        for original in (self.app.RUNTIME_DATA / "mason/bin" / "ruff",
+                         self.app.RUNTIME_DATA / "mason/staging" / "ruff"):
+            original.parent.mkdir(parents=True)
+            entry = self.clean_recovery_entry(original)
+            Path(entry["quarantine"]).symlink_to(outside, target_is_directory=True)
+            entries.append(entry)
+        journal = self.write_clean_journal(entries)
+        maintenance._recover_clean(self.app)
+        maintenance._recover_clean(self.app)
+        self.assertFalse(journal.exists())
+        self.assertTrue(all(not os.path.lexists(entry["quarantine"]) for entry in entries))
+        self.assertEqual((outside / "keep").read_text(), "keep")
+
+    def test_clean_recovery_keeps_journal_until_all_deletions_succeed(self):
+        originals = [self.app.CACHE / name for name in ("nvim", "npm", "zellij-runtime")]
+        entries = [self.clean_recovery_entry(path) for path in originals]
+        first, second, missing = (Path(entry["quarantine"]) for entry in entries)
+        first.mkdir(parents=True)
+        second.mkdir()
+        journal = self.write_clean_journal(entries)
+        rmtree = shutil.rmtree
+
+        def fail_second(path, **kwargs):
+            if path == second.name:
+                raise PermissionError("injected recovery failure")
+            return rmtree(path, **kwargs)
+
+        with patch.object(shutil, "rmtree", fail_second):
+            with self.assertRaisesRegex(RuntimeError, "injected recovery failure"):
+                maintenance._recover_clean(self.app)
+        self.assertFalse(first.exists())
+        self.assertTrue(second.is_dir())
+        self.assertFalse(missing.exists())
+        self.assertEqual(json.loads(journal.read_text()), entries)
+        maintenance._recover_clean(self.app)
+        maintenance._recover_clean(self.app)
+        self.assertFalse(second.exists())
         self.assertFalse(journal.exists())
 
     def test_default_uninstall_keeps_recovery_configuration_and_ownership(self):
