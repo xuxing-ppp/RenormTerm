@@ -3632,47 +3632,46 @@ def _category_paths(app, selected):
     return items
 
 
+def _unowned_uninstall_mason(deps):
+    directory = deps.app.RUNTIME_DATA / "mason/packages"
+    try:
+        names = sorted(entry.name for entry in directory.iterdir())
+    except FileNotFoundError:
+        return []
+    packages = deps.mason_receipts()
+    return [name for name in names if not deps.mason_owned(name, packages)]
+
+
 def plan_uninstall(app, remove=(), keep=(), remove_shared=(), confirm_shared=False):
     remove = set(remove or ())
     keep = set(keep or ())
     unknown = (remove | keep) - CATEGORIES
     if unknown:
         raise RuntimeError("Unknown uninstall categories: " + ", ".join(sorted(unknown)))
-    selected = (DEFAULT_REMOVE | remove) - keep
     deps = renorm_deps.Dependencies(app)
     shared = sorted(set(remove_shared or ()))
     eligible = deps.shared_eligible_names()
     if not set(shared) <= eligible:
         raise RuntimeError("Shared removal is unavailable for: "
                            + ", ".join(sorted(set(shared) - eligible)))
-    private = sorted(deps.private_tools()) if "runtime" in selected else []
-    packages = deps.mason_receipts()
-    manual_mason = {name for name in packages if not deps.mason_owned(name, packages)}
-    manual_mason.update(deps.mason_unknown())
-    manual_mason = sorted(manual_mason)
     current = app.manifest() if hasattr(app, "manifest") else {}
-    if not current:
-        explicit = set(remove or ()) - {"links"}
-        items = _category_paths(app, explicit) if explicit else []
-        return _json({"kind": "uninstall", "registered": False, "items": items,
-                      "retained": sorted(CATEGORIES - selected), "remove": sorted(selected),
-                      "blockers": _uninstall_blockers(app) if items else [],
-                      "shared": shared, "eligible_shared": sorted(eligible),
-                      "private": private, "manual_mason": manual_mason})
-    if current.get("root") != str(app.ROOT):
+    if current and current.get("root") != str(app.ROOT):
         raise RuntimeError("Deployment points to a different checkout")
-    items = _category_paths(app, selected)
-    links = [path for path, target in app.paths().items()
-             if app.owned_link(path, current.get("links", {}))]
-    items.extend(_clean_item("links", path, "Deployment link") for path in links)
-    retained = sorted(CATEGORIES - selected)
-    blockers = _uninstall_blockers(app)
-    if "runtime" in selected and manual_mason and "manual-mason" not in remove:
+    selected = ((DEFAULT_REMOVE | remove) if current else (remove - {"links"})) - keep
+    items = _category_paths(app, selected) if selected else []
+    if "links" in selected:
+        links = [path for path in app.paths() if app.owned_link(path, current.get("links", {}))]
+        items.extend(_clean_item("links", path, "Deployment link") for path in links)
+    removing_runtime = any(item["category"] == "runtime" for item in items)
+    private = sorted(deps.private_tools()) if removing_runtime else []
+    manual_mason = _unowned_uninstall_mason(deps) if removing_runtime else []
+    blockers = _uninstall_blockers(app) if current or items else []
+    if manual_mason and "manual-mason" not in selected:
         blockers.append("Manual Mason packages would be removed with the runtime: "
                         + ", ".join(manual_mason) + ". Use --remove manual-mason to confirm")
     return _json({
-        "kind": "uninstall", "registered": True, "items": items,
-        "retained": retained, "remove": sorted(selected),
+        "kind": "uninstall", "registered": bool(current), "items": items,
+        "retained": sorted(CATEGORIES - selected), "remove": sorted(selected),
         "blockers": blockers,
         "shared": shared, "eligible_shared": sorted(eligible),
         "private": private, "manual_mason": manual_mason,
@@ -3703,18 +3702,26 @@ def apply_uninstall(app, plan, dry_run=False, confirm_shared=False):
     control = app.manager()
     if plan["blockers"]:
         raise RuntimeError("; ".join(plan["blockers"]))
-    if not dry_run:
-        _recover_clean(app)
+    removing_runtime = any(item["category"] == "runtime" for item in plan["items"])
 
     def verify():
         messages = _uninstall_blockers(app)
+        if removing_runtime:
+            manual_mason = _unowned_uninstall_mason(deps)
+            if manual_mason and "manual-mason" not in plan["remove"]:
+                messages.append("Manual Mason packages changed after review: "
+                                + ", ".join(manual_mason) + ". Use --remove manual-mason to confirm")
         if messages:
             raise RuntimeError("; ".join(messages))
 
+    if not dry_run:
+        if plan["registered"] or plan["items"] or plan["shared"]:
+            verify()
+        _recover_clean(app)
+    if plan["shared"]:
+        renorm_deps.shared_cleanup(deps, plan["shared"], dry_run, confirm_shared,
+                                   control.pick, verify)
     if not plan["registered"]:
-        if plan["shared"]:
-            renorm_deps.shared_cleanup(deps, plan["shared"], dry_run, confirm_shared,
-                                       control.pick, verify)
         if dry_run or not plan["items"]:
             return plan
         verify()
@@ -3724,21 +3731,10 @@ def apply_uninstall(app, plan, dry_run=False, confirm_shared=False):
             with suppress(OSError):
                 path.rmdir()
         return plan
-    if plan["shared"]:
-        renorm_deps.shared_cleanup(deps, plan["shared"], dry_run, confirm_shared,
-                                   control.pick, verify)
     if dry_run:
         _category_paths(app, set(plan["remove"]))
         return plan
     verify()
-    packages = deps.mason_receipts()
-    manual_mason = {name for name in packages if not deps.mason_owned(name, packages)}
-    manual_mason.update(deps.mason_unknown())
-    manual_mason = sorted(manual_mason)
-    if "runtime" in plan["remove"] and manual_mason and "manual-mason" not in plan["remove"]:
-        raise RuntimeError("Manual Mason packages changed after review: "
-                           + ", ".join(manual_mason)
-                           + ". Use --remove manual-mason to confirm")
     if app.host.MANAGED and control.store.exists():
         for suffix in (".timer", ".service"):
             unit = control.reaper + suffix
@@ -3746,13 +3742,14 @@ def apply_uninstall(app, plan, dry_run=False, confirm_shared=False):
                 result = control.systemctl("stop", unit)
                 if result.returncode:
                     raise RuntimeError(result.stderr.strip() or f"Could not stop {unit}")
-    for item in plan["items"]:
-        if item["category"] != "links":
-            continue
-        path = Path(item["path"])
-        if path.is_symlink():
-            print(f"Remove {path}")
-            path.unlink()
+    if "links" in plan["remove"]:
+        for item in plan["items"]:
+            if item["category"] != "links":
+                continue
+            path = Path(item["path"])
+            if path.is_symlink():
+                print(f"Remove {path}")
+                path.unlink()
     paths = [Path(item["path"]) for item in plan["items"]
              if item["category"] not in ("links", "config")]
     if paths:
@@ -3761,11 +3758,12 @@ def apply_uninstall(app, plan, dry_run=False, confirm_shared=False):
         paths = [Path(item["path"]) for item in plan["items"] if item["category"] == "config"]
         if paths:
             _quarantine(app, paths)
-    app.remove_bash_hook(plan.get("bash_hook"), False)
-    manifest = app.MANIFEST
-    if manifest.exists() or manifest.is_symlink():
-        print(f"Remove {manifest}")
-        manifest.unlink()
+    if "links" in plan["remove"]:
+        app.remove_bash_hook(plan.get("bash_hook"), False)
+        manifest = app.MANIFEST
+        if manifest.exists() or manifest.is_symlink():
+            print(f"Remove {manifest}")
+            manifest.unlink()
     for path in (app.CONFIG, app.STATE):
         with suppress(OSError):
             path.rmdir()

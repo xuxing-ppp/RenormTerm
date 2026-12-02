@@ -1544,12 +1544,16 @@ def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_
             raise RuntimeError(f"{name}: only a shared migration can run before uninstall")
         migration[name] = target
     if migration:
-        plan = renorm_maintenance.plan_migration(sys.modules[__name__], migration)
+        app = sys.modules[__name__]
+        plan = renorm_maintenance.plan_migration(app, migration)
         renorm_maintenance.print_migration(plan)
         if not dry_run:
             if plan["errors"]:
                 raise RuntimeError("; ".join(plan["errors"]))
-            renorm_maintenance.apply_migration(sys.modules[__name__], plan)
+            uninstall_plan = renorm_maintenance.plan_uninstall(app, remove=remove, keep=keep)
+            if uninstall_plan["blockers"]:
+                raise RuntimeError("; ".join(uninstall_plan["blockers"]))
+            renorm_maintenance.apply_migration(app, plan)
     return renorm_maintenance.uninstall(sys.modules[__name__], dry_run, remove=remove, keep=keep,
                                         remove_shared=remove_shared,
                                         confirm_shared=confirm_remove_shared)

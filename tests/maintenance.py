@@ -1110,9 +1110,12 @@ with patch.object(Path, "rename", interrupted):
         link.symlink_to(target)
         self.app.paths = lambda: {self.app.ENTRY: self.base / "checkout/bin/renorm",
                                   link: target}
+        bashrc = self.app.HOME / ".bashrc"
+        bashrc.parent.mkdir(parents=True)
+        bashrc.write_bytes(b"export KEEP_ME=1\n" + self.app.HOOK)
         self.app.MANIFEST.write_text(json.dumps({"root": str(ROOT), "links": {
             str(self.app.ENTRY): str(self.base / "checkout/bin/renorm"),
-            str(link): str(target)}}))
+            str(link): str(target)}, "bash_hook": {"path": str(bashrc.resolve())}}))
 
         plan = maintenance.uninstall(self.app, True)
         self.assertIn("recovery", plan["retained"])
@@ -1127,6 +1130,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertTrue(config_file.is_file())
         self.assertFalse(self.app.MANIFEST.exists())
         self.assertFalse(link.is_symlink())
+        self.assertEqual(bashrc.read_bytes(), b"export KEEP_ME=1\n")
 
     def test_uninstall_keeps_shared_release_independent_of_the_runtime(self):
         self.save_config()
@@ -1179,6 +1183,99 @@ with patch.object(Path, "rename", interrupted):
         self.assertFalse(any("Manual Mason" in message for message in plan["blockers"]))
         maintenance.apply_uninstall(self.app, plan)
         self.assertFalse(self.app.RUNTIME_DATA.exists())
+
+    def test_unregistered_runtime_removal_requires_manual_mason_authorization(self):
+        manual, _receipt = self.receipt("ruff")
+        unknown = manual.with_name("unknown")
+        unknown.mkdir()
+        default = maintenance.plan_uninstall(self.app)
+        self.assertEqual(default["items"], [])
+        self.assertFalse(default["blockers"])
+
+        for remove, keep in (({"runtime"}, set()),
+                             ({"runtime", "manual-mason"}, {"manual-mason"})):
+            with self.subTest(remove=remove, keep=keep):
+                plan = maintenance.plan_uninstall(self.app, remove=remove, keep=keep)
+                self.assertFalse(plan["registered"])
+                self.assertEqual(plan["manual_mason"], ["ruff", "unknown"])
+                with self.assertRaisesRegex(RuntimeError, "Manual Mason.*ruff, unknown"):
+                    maintenance.apply_uninstall(self.app, plan)
+                self.assertTrue(manual.is_dir())
+                self.assertTrue(unknown.is_dir())
+
+        plan = maintenance.plan_uninstall(self.app, remove={"runtime", "manual-mason"})
+        self.assertFalse(plan["blockers"])
+        maintenance.apply_uninstall(self.app, plan)
+        self.assertFalse(self.app.RUNTIME_DATA.exists())
+
+    def test_uninstall_rechecks_mason_before_recovery_and_shared_removal(self):
+        self.runtime()
+        with patch.object(renorm_deps.Dependencies, "shared_eligible_names", return_value={"typst"}):
+            for registered in (False, True):
+                with self.subTest(registered=registered):
+                    if registered:
+                        self.app.MANIFEST.write_text(json.dumps({"root": str(ROOT), "links": {}}))
+                    plan = maintenance.plan_uninstall(
+                        self.app, remove={"runtime"}, remove_shared={"typst"})
+                    self.assertFalse(plan["blockers"])
+                    self.assertEqual(plan["manual_mason"], [])
+                    manual, _receipt = self.receipt("ruff")
+                    with patch.object(maintenance, "_recover_clean") as recover, \
+                            patch.object(renorm_deps, "shared_cleanup") as cleanup:
+                        with self.assertRaisesRegex(RuntimeError, "Manual Mason.*ruff"):
+                            maintenance.apply_uninstall(self.app, plan)
+                        recover.assert_not_called()
+                        cleanup.assert_not_called()
+                    self.assertTrue(manual.is_dir())
+                    self.assertEqual(self.app.MANIFEST.exists(), registered)
+                    shutil.rmtree(manual)
+
+    def test_uninstall_checks_mason_before_migrating_a_private_release(self):
+        self.receipt("ruff")
+        with patch.object(maintenance, "plan_migration", return_value={"items": [], "errors": []}), \
+                patch.object(maintenance, "apply_migration") as migrate:
+            with self.assertRaisesRegex(RuntimeError, "Manual Mason.*ruff"):
+                self.app.uninstall(False, remove={"runtime"}, migrate=[("typst", "shared")])
+        migrate.assert_not_called()
+
+    def test_uninstall_keep_links_preserves_bash_hook_and_manifest(self):
+        manual, _receipt = self.receipt("ruff")
+        self.app.CACHE.mkdir(parents=True)
+        link = self.app.ENTRY
+        target = ROOT / "bin/renorm"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target)
+        self.app.paths = lambda: {link: target}
+        bashrc = self.app.HOME / ".bashrc"
+        bashrc.write_bytes(self.app.HOOK)
+        manifest = json.dumps({"root": str(ROOT), "links": {str(link): str(target)},
+                               "bash_hook": {"path": str(bashrc.resolve()), "created": True}})
+        self.app.MANIFEST.write_text(manifest)
+
+        plan = maintenance.plan_uninstall(self.app, keep={"links", "runtime"})
+        self.assertEqual([item["category"] for item in plan["items"]], ["cache"])
+        self.assertFalse(plan["manual_mason"])
+        self.assertFalse(plan["blockers"])
+        maintenance.apply_uninstall(self.app, plan)
+        self.assertFalse(self.app.CACHE.exists())
+        self.assertTrue(manual.is_dir())
+        self.assertEqual(link.readlink(), target)
+        self.assertEqual(bashrc.read_bytes(), self.app.HOOK)
+        self.assertEqual(self.app.MANIFEST.read_text(), manifest)
+
+    def test_unregistered_uninstall_keeps_explicitly_excluded_categories(self):
+        manual, _receipt = self.receipt("ruff")
+        self.save_config()
+        self.app.CACHE.mkdir(parents=True)
+        plan = maintenance.plan_uninstall(self.app, remove={"runtime", "config", "cache"},
+                                          keep={"runtime", "config"})
+        self.assertEqual(plan["remove"], ["cache"])
+        self.assertFalse(plan["manual_mason"])
+        self.assertFalse(plan["blockers"])
+        maintenance.apply_uninstall(self.app, plan)
+        self.assertFalse(self.app.CACHE.exists())
+        self.assertTrue(manual.is_dir())
+        self.assertTrue(renorm_config.config_path(self.app).is_file())
 
     def test_explicit_uninstall_categories_remove_recovery_and_configuration(self):
         self.save_config()
@@ -1635,7 +1732,7 @@ with patch.object(Path, "rename", interrupted):
                 patch.object(self.app, "install_lazy", lambda runtime: None), \
                 patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
             self.app.setup_runtime(
-                deps, {"typst": self.app.RUNTIME_DATA / "tools/typst/typst"}, {}, 
+                deps, {"typst": self.app.RUNTIME_DATA / "tools/typst/typst"}, {},
                 {"default": "private", "overrides": {"typst": "private"}}, False,
                 mason_selection=[], refresh={"typst"})
         saved = self.deps().saved()
