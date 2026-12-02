@@ -406,7 +406,7 @@ and [document previews](#document-previews) for their local keys.
 | `renorm update` | Refresh installed, enabled components for the checked-out revision. Missing optional tools are reported, not restored. Commit local changes first. Add `--only NAME` to refresh a reviewed subset. |
 | `renorm install --prune-unused-private` | Remove private dependencies no longer used after disabling features. The default keeps them. |
 | `renorm clean --dry-run` | Review disposable private tools, managed Mason packages, caches and logs with their sizes. Run `renorm clean` to remove them. Use `--select PATH` for a reviewed subset. |
-| `renorm clean --remove-mason NAME` | Explicitly remove one managed, manual or unverified Mason package after confirming it is not used by an enabled feature. |
+| `renorm clean --remove-mason NAME` | Explicitly remove one managed, manual or unverified Mason package after confirming it is not in the required or retained dependency closure. |
 | `renorm uninstall --dry-run` | Review removable categories. Recovery data, user configuration and ownership records are kept by default. Save work and stop projects first. |
 
 Rerun the installer if you move the checkout. See

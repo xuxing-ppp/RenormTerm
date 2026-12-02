@@ -20,7 +20,9 @@ python3 -B tests/platform-contract.py
 `tests/manager.py` includes a PTY smoke test for the curses entry, page
 switching and terminal resize. The launcher requires Python 3.11+ with
 `tarfile` extraction filters, so run it with the same interpreter used for the
-other tests. `tests/manager-zellij.py` starts an isolated real Zellij session,
+other tests. Run it once with `umask 022` and once with `umask 077` when
+changing installed paths or file permissions. `tests/manager-zellij.py` starts
+an isolated real Zellij session,
 reuses the installed private Zellij through a temporary runtime path, and
 checks Manager creation, duplicate focus, rendering and focus restoration. It
 is optional because it requires an existing private runtime:
@@ -28,6 +30,14 @@ is optional because it requires an existing private runtime:
 ```bash
 python3 -B tests/manager-zellij.py
 ```
+
+The platform workflow installs the native runtime dependency on each host:
+`libutf8proc3` on Ubuntu and the `utf8proc` Homebrew formula on macOS. The
+macOS host test, `tests/project-darwin.py`, also needs `pdftotext` from Poppler
+to check PDF preview content. `tests/project-host.py` uses the same helper for
+its preview checks. `pdftotext` is a test-only dependency for those PDF content
+assertions; it is not required to run RenormTerm. `bash tests/workspace-ui.sh`
+requires the installed editor runtime.
 
 ## Update the shortcut reference
 

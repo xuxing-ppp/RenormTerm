@@ -2,6 +2,59 @@
 
 [Back to README](../README.md)
 
+## Manager and dependency management
+
+The Manager UI is a view over the same maintenance code used by the CLI.
+`renorm_config` owns the user configuration and catalog, `renorm_deps` owns
+package policy and installed records, and `renorm_maintenance` combines them
+into a plan before any change. The Manager does not keep a separate model of
+what is installed.
+
+| Layer | Responsibility |
+| --- | --- |
+| Configuration | `config.json` under the XDG config directory records presets, enabled features and languages, dependency policy overrides, retained tools, and Python selection. It is validated and written atomically under a lock. |
+| Catalog | `deps/catalog.json` declares core tools, feature and language tools, Mason packages, presets and compatibility metadata. It expands a configuration into required tools, including retained tools and their runtime dependencies. |
+| Policy | Resolves the effective `auto`, `shared` or `private` provider per tool from the configuration default, explicit overrides, supported providers and existing candidates. An explicit choice is preserved; an unsupported global default falls back to Auto only for that tool. |
+| Inventory | Joins catalog requirements, runtime observations, package records and saved selections into the package list shown in the Manager. Requirements determine usage and the target provider; they do not rewrite what was observed on disk. |
+
+These records answer different questions and are deliberately separate:
+
+- **Runtime selection** (`runtime/dependencies.json` and
+  `runtime/mason-selected.txt` under the XDG data directory) records the
+  provider and version chosen for a tool, plus release pins and verified
+  candidates.
+- **Ownership records** (`dependencies.json` under the XDG state directory)
+  record which files, packages, libraries, transactions and Mason packages
+  RenormTerm installed. They are evidence for safe removal, not a selection.
+- **Deployment manifest** (`deployment.json` under the XDG state directory)
+  records the installed RenormTerm root, revision, linked entry points,
+  Python runtime and shell hook. A link is owned only while it still points
+  at the recorded target.
+
+### Review, apply, transactions and recovery
+
+A configuration change is staged, then reviewed. Review builds the real
+dry-run install plan and a digest of that plan. Apply takes the maintenance
+lock, rechecks the configuration snapshot and rebuilds the plan. If either
+the configuration or the plan digest changed, it stops and asks for another
+review instead of applying a different change. Package operations follow the
+same rule: the reviewed plan carries a digest that is checked again under the
+lock before the operation runs.
+
+Package removal uses a journal and a token. Original paths are renamed into a
+backup area before installation or removal continues. Recovery runs at the
+start of a writing maintenance operation and restores a transaction only when
+its journal, token and backup identity prove that restoration is safe.
+Ambiguous evidence is retained and reported in Diagnostics rather than
+guessed at.
+
+`renorm clean` and Manager Clean Up skip private tools and Mason packages in
+the required closure, including retained tools and the runtime dependencies
+they pull in. Manual Mason packages and shared tools with external ownership
+are kept with a notice. `renorm clean --remove-mason NAME` is an explicit
+removal request, but it still refuses a package in the required or retained
+closure until the feature that needs it is disabled.
+
 ## Workspace components
 
 | Component | Role |
