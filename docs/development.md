@@ -3,9 +3,9 @@
 [Back to README](../README.md)
 
 Run commands from the checkout. Use Python 3.11+ with `tarfile` extraction
-filters for the same dependency, project and platform tests that
-[CI](../.github/workflows/platform.yml) runs on Ubuntu x86-64 and Apple Silicon
-macOS. Python 3.12 is the recommended development interpreter.
+filters. [CI](../.github/workflows/platform.yml) runs the dependency, project
+unit and platform contract tests on Ubuntu x86-64 and Apple Silicon macOS.
+Python 3.12 is the recommended development interpreter.
 
 ```bash
 python3 -B tests/configuration.py
@@ -38,6 +38,101 @@ to check PDF preview content. `tests/project-host.py` uses the same helper for
 its preview checks. `pdftotext` is a test-only dependency for those PDF content
 assertions; it is not required to run RenormTerm. `bash tests/workspace-ui.sh`
 requires the installed editor runtime.
+
+## Feature Extension Guide
+
+### Declare the integration
+
+1. Add a stable ID to the [Catalog](../deps/catalog.json). A Feature has a
+   `group`, `name`, `description` and `tools`. Use `platforms` with
+   `linux` and/or `darwin` and use `builtin` when a host provides the
+   implementation without those tools. Update the applicable preset lists
+   deliberately. For an action that needs multiple Features, check each gate
+   at the action entry point with `renorm.features.require_features(...)`.
+2. For a Language Component, add a language with `filetypes` and map each
+   role in `components` to its tool IDs. Existing editor hooks cover `lsp`,
+   `formatter` and `linter`. Use `component_meta` for the role's `backend`
+   (CLI by default), narrower `filetypes` and sibling role `requires`. A
+   formatter that requires the LSP needs both roles enabled. Use
+   `legacy_inherit` only to preserve behavior when an older configuration
+   omits a role. Explicit `false` wins in both Python and Lua. Reuse
+   [renorm.features](../config/nvim/lua/renorm/features.lua) and wire the
+   action into the existing LSP, formatter, linter or preview entry point.
+   Platform filtering is available for Features. A platform-specific language
+   role requires extra support in component selection.
+3. For an ordinary runtime tool, reference its ID in the Catalog. Give it
+   an executable discovery entry in [compatibility.json](../deps/compatibility.json)
+   or a mapping in [apt.txt](../deps/apt.txt). Use `minimum`, `aliases`,
+   `version` and `interfaces` as needed for compatibility checks. Add a
+   release per supported target to [tools.json](../deps/tools.json) with its
+   pinned URL, SHA-256, archive members and any supplemental notice. For
+   supported Homebrew installation, add the formula mapping in
+   [renorm_deps.py](../bin/renorm_deps.py). Provider capabilities come from
+   these backends and verified installed candidates. Use a Feature's tool
+   list to declare all ordinary tools it needs.
+4. For a Mason package, add its registry ID under `mason` with `label` and
+   `executable`, plus `version_executable`, the Neovim `lsp` name and
+   `runtime` tool IDs where needed. Pin a new optional package as
+   `NAME@VERSION` in [mason-optional.txt](../deps/mason-optional.txt).
+   [mason.txt](../deps/mason.txt) also serves as the legacy selection when
+   there is no `mason-selected.txt`. Mason is a private install backend.
+   The policy resolver can reuse compatible external executables. The
+   catalog adds Mason `runtime` links for language roles and retained
+   packages. For a Feature that needs those runtime tools, also list them
+   in its `tools`.
+
+**Python Language Server.** The `python.lsp` role selects `pyright`.
+Its Mason entry supplies the `pyright-langserver` executable, probes
+`pyright` for the version and declares `node` and `npm` as runtime
+dependencies. `renorm.features.lsp_servers()` feeds the server name to
+[editor setup](../config/nvim/lua/renorm/editor.lua). Ruff remains a separate
+formatter and linter selection.
+
+**Extended Document Preview.** The `document_preview` Feature lists
+Pandoc, Typst and TermPDF. [preview.lua](../config/nvim/lua/renorm/preview.lua)
+checks that gate before conversion and uses the existing preview instance
+and cleanup paths. It shares TermPDF with PDF Preview. Live Typst preview
+uses its own gate and Tinymist, so it can run without the standalone Typst CLI.
+
+### Reuse the package lifecycle
+
+Catalog entries using existing tools and backends need the declaration and
+feature implementation. New tools on supported backends also need the
+registration and pins above. Extend the underlying mechanism when an
+integration needs behavior the current data cannot express, such as a new
+provider, an executable-specific functional probe, or additional editor
+support for a role. The external clangd probe in `renorm_deps.py` is an
+example of executable-specific validation.
+
+- Let Catalog compute required tools, `renorm_deps.Dependencies` resolve
+  Policy, and `renorm_maintenance.inventory()` provide the package view.
+  Manager stages changes through [renorm_manager.py](../bin/renorm_manager.py)
+  and uses the existing [Installer](../bin/renorm) and
+  [Maintenance](../bin/renorm_maintenance.py) plans.
+- Keep package Retention independent of feature state. An independent
+  install adds Retention and protects the package's runtime dependencies.
+  Disabling a feature or releasing Retention leaves installed files for
+  a later reviewed operation. Ownership is established by installation
+  records and verified identities, including Mason receipts.
+- Route writes through Review / Apply and the maintenance lock. Rebuild
+  the reviewed plan and recheck the configuration under the lock. Use the
+  runtime staging and removal transactions for rollback and recovery.
+  Recheck active use, ownership and path identities before removal.
+  Leave ambiguous transaction evidence for Diagnostics. See
+  [maintenance architecture](architecture.md#manager-and-dependency-management).
+
+### Minimum regression coverage
+
+- In [configuration tests](../tests/configuration.py), cover the enabled
+  and disabled tool closure, preset membership and any platform split or
+  legacy default. Exercise the real editor gate in
+  [workspace-ui.sh](../tests/workspace-ui.sh) for Lua changes.
+- If adding a tool, cover the supported provider, an incompatible or missing
+  candidate and any new probe in [dependency tests](../tests/dependencies.py).
+- For a changed lifecycle path, cover retention and shared usage, removal
+  ownership, stale Review / Apply and failure recovery as applicable in
+  [maintenance](../tests/maintenance.py) and [Manager](../tests/manager.py)
+  tests. Reuse the existing fixtures and dry-run plan assertions.
 
 ## Update the shortcut reference
 

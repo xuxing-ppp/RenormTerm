@@ -32,9 +32,13 @@ your platform.
 | Host | Install command |
 | --- | --- |
 | Ubuntu 26.04 (x86-64) | `./bin/renorm install --shared` |
-| macOS (Apple Silicon) | `./bin/renorm install --private` |
+| macOS (Apple Silicon) | `./bin/renorm install` |
 
-Add `--dry-run` to review the installation plan. Ubuntu needs a user systemd
+Add `--dry-run` to review the installation plan. A new installation starts
+with Minimal. Use `--preset recommended` for PDF and image previews and the
+Lazygit panel, or `--preset full` for all catalog features and language
+components. Select individual features or language components in Manager to
+build a Custom configuration. Ubuntu needs a user systemd
 manager and cgroup v2. After installing on Ubuntu, open a new Bash shell.
 On macOS, use Python 3.11.4 or later (with `tarfile` extraction filters) and
 follow the [zsh setup](docs/installation.md#macos) before launching.
@@ -93,22 +97,32 @@ The Manager has four pages:
   Language rows are collapsed by default and use three-state checkboxes;
   Enter expands one, Space enables or disables the whole language, and expanded
   Language Server, Formatter and Linter rows can be changed independently.
-- **Packages** uses a properly aligned table with Tool, Install Policy,
-  Source and Version. Open an item for backend, ownership, path, compatibility,
-  size, candidates and Used By. This is the single place to install or uninstall
-  an individual package, change its provider or retention, and run per-package
-  update, refresh and repair. Python Runtime has its own Auto/Explicit selection
-  and is not mixed with shared/private install policies.
+- **Packages** shows Package, Policy, Source, Status and Version. Open an item
+  for backend, ownership, path, compatibility, size, candidates and Used By.
+  Use its actions to install, uninstall or retain an optional package, change
+  policy, migrate providers, or refresh or repair a supported installation.
+  Python Runtime has its own Auto/Explicit selection.
 - **Maintenance** is a concise menu for environment-wide work. Runtime Changes
   coordinates bulk updates, release pins and plugin/Mason lock synchronization;
   Diagnostics reports runtime, ownership, dependency and unfinished-transaction
   problems; Find Duplicates, Relocate Shared, and Clean Up use reviewed global
-  operations; Uninstall removes RenormTerm itself. Cleanup protects active
+  operations; Uninstall reviews deployment removal. Run a full uninstall
+  from an external terminal. Cleanup protects active
   packages, retained packages and their runtime dependencies, manual/unknown
   Mason packages, and external shared tools.
 
-Disabling a feature or language component stops managing its tools but does not
-delete their packages. Use Packages to uninstall or retain a package explicitly.
+Disabling a feature or language component leaves its packages installed.
+**Install** in Packages retains the package without enabling a feature.
+**Keep Package** protects an installed optional package and its runtime
+dependencies from cleanup. **Release Retention** removes the keep request.
+Cleanup still protects any package required by an enabled feature or
+component.
+
+**Shared** uses compatible tools outside the private runtime, **Private**
+uses private releases or Mason, and **Auto** can reuse compatible shared tools
+or use a supported private backend. Available choices depend on the tool
+and host. See [dependency choices](docs/installation.md#dependency-choices).
+
 Package transactions with unclear evidence stay blocked and remain visible in
 Diagnostics with their journal, token and backup paths; the Manager does not
 offer an unverified automatic recovery.
@@ -121,13 +135,14 @@ the configuration snapshot and reconstructs the plan under the maintenance
 lock; if the plan changed, the Manager asks for review again instead of
 applying a different plan. Simple confirmations use a centered modal with a
 safe default. If the operation is long, the Manager temporarily leaves curses
-and shows the real command output.
+and shows the real command output. Reopen workspaces to load feature and
+language changes.
 
-Use arrow keys or `hjkl` to move, Enter to open or activate, Space to toggle,
-`1`–`4` for the primary pages, `i` for details, `r` to reload, `/` to search,
-`o` for the last operation output, and `q` or Esc to go back and close. Mouse
-clicks and the wheel work as well. The same operations remain available from
-the CLI; `renorm manage --direct` runs the UI in the current terminal.
+Use Up and Down to move, Enter to open or activate, and Space to toggle.
+Use `1`–`4` for the primary pages, `i` for details, `r` to reload, `/` to
+search, and `o` for the last operation output. In Packages, `k` stages a
+change to Retention. Esc goes back and `q` quits. Mouse clicks and the wheel
+also work. `renorm manage --direct` runs the UI in the current terminal.
 
 ## File operations
 
@@ -212,10 +227,12 @@ Stopping a project can interrupt work. For platform-specific behavior, see
 
 ## Document previews
 
-Editable text files always open in the editor with Enter, double-click or file
-search. Binary documents that support preview, such as DOCX, PPTX, ODT, EPUB,
-XLSX, HTML, RST, TeX, Org, RTF, CSV and Typst, follow Preview Settings. PDFs,
-images and directories keep their existing default behavior.
+Editable text files, including HTML, RST, TeX, Org, RTF, CSV and Typst, open
+for editing with Enter, double-click or file search. DOCX, PPTX, ODT, EPUB
+and XLSX follow Preview Settings. PDFs and images open in their viewer when
+the corresponding feature is enabled. Markdown preview works with the core
+editor. Enable **Typst Preview** for live Typst PDF output and **Extended
+Document Preview** for Pandoc conversions in Manager.
 
 Use `p s` to set only the default preview method. Search by extension or by
 name, for example `docx`, Word, PowerPoint, Excel or Typst, then choose PDF,
@@ -278,6 +295,9 @@ entry. Forget clears the project's saved layout. A conversion failure shows a
 notification and removes its temporary preview without opening a pane.
 
 ## Git and GitHub
+
+Enable **Git Integration** for Lazygit and **GitHub Integration** for
+GitHub actions in Manager.
 
 Open Lazygit with `g g`. Press uppercase `I` for **Apply Ignore Rules**.
 Choose **View** to review ignored files or **Untrack (N)** to remove matching
@@ -404,7 +424,7 @@ and [document previews](#document-previews) for their local keys.
 | `renorm deps --relocate-shared NAME` | Verify and reinstall a legacy shared release under `~/.local/opt/<tool>`. |
 | `renorm python` | Show discovered interpreters, compatibility, stability and the effective runtime. Use `--set auto\|PATH` to persist a selection. |
 | `renorm update` | Refresh installed, enabled components for the checked-out revision. Missing optional tools are reported, not restored. Commit local changes first. Add `--only NAME` to refresh a reviewed subset. |
-| `renorm install --prune-unused-private` | Remove private dependencies no longer used after disabling features. The default keeps them. |
+| `renorm install --prune-unused-private` | Prune unused private releases and unused RenormTerm-managed Mason packages. The default keeps them. |
 | `renorm clean --dry-run` | Review disposable private tools, managed Mason packages, caches and logs with their sizes. Run `renorm clean` to remove them. Use `--select PATH` for a reviewed subset. |
 | `renorm clean --remove-mason NAME` | Explicitly remove one managed, manual or unverified Mason package after confirming it is not in the required or retained dependency closure. |
 | `renorm uninstall --dry-run` | Review removable categories. Recovery data, user configuration and ownership records are kept by default. Save work and stop projects first. |
@@ -415,13 +435,13 @@ Rerun the installer if you move the checkout. See
 [Development](docs/development.md) for tests and shortcut maintenance, and
 [Troubleshooting](docs/troubleshooting.md) for common failures.
 
+## Acknowledgments
+
+Developed with AI assistance from OpenAI GPT and DeepSeek.
+
 ## License
 
 RenormTerm's own code and documentation are available under the [MIT License](LICENSE).
 See [Third-party notices](THIRD_PARTY_NOTICES.md) for the terms that apply to
-the bundled Zellij popup and the software installed separately.
-
-## Acknowledgements
-
-RenormTerm builds on Neovim, Zellij, tmux, and the work of the plugin and tool
-maintainers credited in the [third-party notices](THIRD_PARTY_NOTICES.md).
+the bundled Zellij popup and the software installed separately, including
+credits to the maintainers of the tools and plugins RenormTerm builds on.

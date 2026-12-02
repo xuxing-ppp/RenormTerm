@@ -16,8 +16,11 @@ or repair it.
 
 ## A document preview fails
 
-Run `renorm doctor` and confirm Pandoc 3.8.3 or newer is selected with the
-`docx`, `pptx`, `xlsx` and `typst` interfaces, and that Typst is available.
+Check the relevant feature in Manager. PDF Preview uses TermPDF, and
+live Typst Preview uses Tinymist and TermPDF. Extended Document Preview
+uses Pandoc 3.8.3 or newer with the `docx`, `pptx`, `xlsx` and `typst`
+readers. Converted PDF output also uses the Typst CLI and TermPDF.
+`renorm doctor` reports the selected tools and compatibility.
 A conversion failure notification removes the temporary preview; fix or
 re-save the source document and open it again. RenormTerm does not modify the
 source file. The same document can have PDF and Markdown previews, so close

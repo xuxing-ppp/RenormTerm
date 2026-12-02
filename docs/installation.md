@@ -6,6 +6,9 @@ Install from a Git checkout on the machine that will run the workspace.
 The installer shows the tools it found, their compatibility and proposed
 changes. Add `--dry-run` to review the plan before applying it.
 
+The launcher requires Python 3.11 or later with `tarfile` extraction filters
+(Python 3.11.4+).
+
 ## Ubuntu
 
 RenormTerm targets Ubuntu 26.04 on x86-64. Workspaces require a user systemd
@@ -30,8 +33,8 @@ shells still provide `rb`.
 
 ## macOS
 
-Use Apple Silicon with Python 3.11 or later, including `tarfile` extraction
-filters (Python 3.11.4+). The launcher discovers system, PATH, Homebrew, uv and
+Use Apple Silicon with the Xcode Command Line Tools for native builds.
+The launcher discovers system, PATH, Homebrew, uv and
 Conda/Miniforge interpreters. Auto reuses a stable compatible interpreter and
 avoids project virtual environments. Set `RENORM_PYTHON` to an absolute path
 for a one-run override, or choose a persistent interpreter with:
@@ -47,12 +50,12 @@ configuration if validation or writing fails. RenormTerm never installs or
 removes Python, uv, Homebrew or Conda environments.
 
 ```zsh
-./bin/renorm install --private --dry-run
-./bin/renorm install --private
+./bin/renorm install --dry-run
+./bin/renorm install
 ```
 
-RenormTerm keeps Zellij private and uses Homebrew for missing tmux or
-utf8proc in this install mode. It uses your existing zsh configuration.
+RenormTerm keeps Zellij private. With Auto, it can use Homebrew for missing
+tmux or utf8proc. It uses your existing zsh configuration.
 Add the following line to `~/.zshrc` and open a new shell to enable
 `renorm` and `rb`. To enable them immediately, run the line in the
 current zsh session.
@@ -63,51 +66,87 @@ current zsh session.
 
 ## Dependency choices
 
-| Install option | How the installer handles missing tools |
-| --- | --- |
-| `--shared` | Preferred interactive mode. On Ubuntu, uses APT or publishes an official release through `~/.local/bin`. |
-| `--private` | Installs supported portable tools in the private runtime. System tools such as tmux and timg on Ubuntu still use APT. |
-| `--manual` | Prints installation instructions. Rerun the installer after providing the tools. |
+### Presets
 
-Compatible user-installed tools and suitable existing private copies can
-be reused. Use `--dep NAME=shared|private|manual` to override the strategy
-for an individual tool. Repeat the option for multiple tools. For example,
+| Preset | Optional features and language components |
+| --- | --- |
+| Minimal | Core workspace, file operations, persistent terminals and Markdown preview. Default for a fresh install. |
+| Recommended | Adds PDF and image previews and the Lazygit panel. |
+| Full | Enables all catalog features and language components. The host and available providers determine which tools can be installed. |
+| Custom | Records individually selected features and language roles, or selections inferred from an older installation. |
+
+Pass `--preset minimal`, `--preset recommended` or `--preset full` to replace
+feature and language selections. Omit `--preset` to keep existing selections.
+For Custom, use Manager Features or pass individual overrides.
+
+```bash
+./bin/renorm install --feature typst_preview=on --component python:lsp=on --dry-run
+```
+
+Use `--language NAME=on|off` to toggle all roles for a language. The user
+configuration lives at `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/config.json`.
+
+### Install policies
+
+| Policy | How the installer handles dependencies |
+| --- | --- |
+| Auto | Fresh configuration default. Reuses compatible shared tools where allowed, then prefers a private release or Mason. An ordinary tool without a private release can use a supported system package manager. |
+| Shared | Reuses a compatible external tool, or installs through APT, Homebrew or a checksum-verified shared release where supported. |
+| Private | Uses a compatible private release or Mason package. APT and Homebrew are shared backends. |
+| Manual | Prints instructions for missing tools. Provide the tools, then rerun the installer. |
+
+Use `--shared`, `--private` or `--manual` to set the default and request it
+for the current install. Use `--dep NAME=auto|shared|private|manual` to override
+individual tools. Without a mode flag, a saved Shared or Private default
+falls back to Auto where unsupported. Per-tool overrides remain explicit.
+Use Auto for mixed system and private tools. For example,
 `./bin/renorm install --dep lazygit=shared` requests a shared Lazygit.
-Unattended installs that need to add dependencies require an explicit mode
-or a previously saved strategy.
+For an unattended install that adds dependencies, pass an explicit preset,
+mode or selection override.
 
 Shared policy prefers an existing compatible tool, then a supported system
 package manager, then a checksum-verified official release. Homebrew or APT is
-used only when it is already available and its version satisfies the
-compatibility manifest. RenormTerm does not install Homebrew for you.
-Auto still prefers an existing shared tool and otherwise installs private
-releases when one is available.
+used when available and the candidate meets the compatibility requirements.
+Install Homebrew separately if you want to use its formulas.
 
 For C/C++ support, Auto can reuse an existing clangd 21 or newer after checking
 it against C and C++ compilation databases. This includes Xcode or Homebrew
-LLVM on macOS and versioned system executables on Ubuntu. Use **Switch
-Provider** in Manager Packages to review any removal of a RenormTerm-managed
-Mason copy. An explicit Private choice keeps clangd on the Mason backend.
+LLVM on macOS and versioned system executables on Ubuntu. Use **Migrate**
+in Manager Packages to review a provider switch when available. An explicit
+Private choice keeps clangd on the Mason backend.
 
 Official shared releases are installed under `~/.local/opt/<tool>/` and linked
 from `~/.local/bin/<tool>`. They do not depend on the RenormTerm checkout or
 private runtime, so they keep working when uninstall keeps shared tools. Older
-`~/.local/opt/renormterm/<tool>/` installations remain usable. Verify and
-reinstall one at the new path with `renorm deps --relocate-shared NAME`;
-relocation refuses changed
-ownership, occupied targets or failed verification.
+`~/.local/opt/renormterm/<tool>/` installations remain usable. Use
+`renorm deps --relocate-shared NAME --dry-run` to review relocation to the
+new path. Relocation requires unchanged ownership, available destinations
+and a verified replacement.
 
 The [compatibility manifest](../deps/compatibility.json) lists required
 interfaces and minimum versions. The [release manifest](../deps/tools.json)
 records recommended downloads and SHA-256 digests. Pass `--archives DIR`
-to reuse matching release archives with the same checksum verification.
-Use `--local` with a pre-provisioned runtime for offline migration checks.
+to reuse matching private release archives with the same checksum verification.
+`--local` checks a pre-provisioned runtime without fetching missing dependencies.
+
+### Disk usage
+
+Installed size depends on the selected components, providers and tools
+already available on the host. Compatible shared tools can avoid a second
+private copy. Features can share dependencies, including TermPDF, and
+several language tools share Node.js and npm. Plugins, parsers and the
+bundled Zellij popup remain private. Manager Overview reports the storage
+it measures for the runtime, caches and shared releases. Each total describes
+the current installation. Install plans report reused tools and proposed
+additions and include APT's simulation when applicable. Release, Homebrew
+and Mason additions have no size estimate in the install plan.
 
 Pandoc powers document conversion for DOCX, PPTX, ODT, EPUB, XLSX and
 Pandoc-readable text formats. The installer uses the pinned 3.14 release
-(compatible with 3.8.3 or newer) rather than an older distribution package.
-It adds about 162 MiB on Ubuntu and 188 MiB on macOS, plus the usual checksum
-verification and license notice.
+when the plan needs a release. An existing installation can be reused if it
+is at least 3.8.3 and exposes the required conversion interfaces. A fresh
+copy of the pinned Pandoc binary uses about 162 MiB on Ubuntu and 188 MiB
+on macOS.
 
 Live Typst preview uses Tinymist and TermPDF. The standalone Typst CLI is
 required for Extended Document Preview, which uses it to compile converted PDF
@@ -138,7 +177,7 @@ Reopen an existing workspace after changing it.
 Run `renorm manage` for a reviewed interface over the same update, migration,
 cleanup and uninstall operations. Inside a RenormTerm workspace the Manager
 opens in a floating Zellij pane; `Space m` and `Ctrl-r m` are equivalent
-entries. `renorm manage --direct` keeps the curses interface in the current
+entries. `renorm manage --direct` keeps the interface in the current
 terminal. The Manager stages configuration changes, shows the real dry-run
 install plan, and applies it only if the configuration snapshot and plan still
 match. It does not bypass the CLI safety checks. Features configure language
@@ -147,6 +186,14 @@ retention and provider changes, and Maintenance owns environment-wide update,
 diagnostic, duplicate, relocation, cleanup and self-uninstall operations.
 `renorm update --only NAME` and `renorm clean --select PATH` expose the
 reviewed subsets from a script.
+
+To upgrade an older deployment, save your work, stop running workspaces and
+update the checkout to the intended revision. Review the plan with
+`./bin/renorm install --dry-run`, then run `./bin/renorm install` from that
+checkout. With no saved configuration, the installer infers a Custom
+selection from the old deployment and tool evidence. Leave `--preset` unset
+to use those selections. Reopen workspaces after changing features or
+language components.
 
 `renorm update` requires a clean checkout. It refreshes only enabled
 components that are already installed, reuses the saved dependency strategy,
@@ -183,31 +230,37 @@ for manual recovery when they cannot be imported as layout data.
 ## Cleanup
 
 Review disposable items and their sizes with `renorm clean --dry-run`. Clean
-removes private release tools that no enabled feature uses, Mason packages
-whose ownership record matches an unchanged receipt, incomplete runtime
+removes unused private release tools and unused Mason packages whose
+ownership record matches an unchanged receipt, along with incomplete runtime
 swaps, rebuildable caches and rotated logs. `renorm clean --select PATH`
 removes only items from a reviewed plan. Manual or unverified Mason
-packages, shared tools and user data are retained. Live Zellij sessions,
+packages, shared tools and user data are retained. Cleanup also protects
+packages required by enabled features or components, retained packages and
+their runtime dependencies. Live Zellij sessions,
 persistent terminals, private backends and previews block private and Mason
 removal. Interrupted clean transactions are recovered on the next run.
 Manual or unverified Mason packages can be inspected but are never removed by
 the general clean pass. Remove one explicitly after reviewing it with
 `renorm clean --remove-mason NAME --dry-run`; the normal command asks for
-confirmation, or use `--yes` in a reviewed script. A package required by an
-enabled feature is refused until that feature is disabled.
+confirmation, or use `--yes` in a reviewed script. A package required by a
+feature, component or retained package stays protected until that requirement
+is released.
 
 ## Uninstall
 
-Save work, stop projects and review `renorm uninstall --dry-run`. Then run
-`renorm uninstall`. Default uninstall removes deployment links, the private
-runtime, caches and transient state. It keeps saved project/terminal recovery
-data, user configuration and shared dependency ownership records. Add
+Save work, stop projects and review `renorm uninstall --dry-run` from an
+external terminal. Then run `renorm uninstall`. Default uninstall removes
+deployment links, the private runtime, caches and transient state. It keeps
+saved project/terminal recovery data, user configuration and shared dependency
+ownership records. Add
 `--remove recovery`, `--remove config` or `--remove ownership` to remove
 those categories explicitly. `--keep runtime`, `--keep cache` and
 `--keep state` retain individual categories. Scripts can use
-`--confirm-remove-recovery` instead of `--remove recovery`. Manual Mason
-packages block runtime removal until `--remove manual-mason` confirms that
-they may be deleted with the private runtime.
+`--confirm-remove-recovery` to request removal of recovery data. For a
+registered deployment, manual or unverified Mason packages block runtime
+removal until `--remove manual-mason` explicitly authorizes their deletion.
+If the deployment manifest is missing, preserve the runtime and its Mason
+packages by leaving `--remove runtime` unset.
 
 Remove any manually added shell integration yourself, including the zsh line
 above. Uninstall removes an unchanged Bash hook recorded by the installer.
@@ -226,5 +279,5 @@ Preview removal of recorded shared additions with
 for multiple tools. APT removals are simulated and checked for reverse
 dependencies. Scripts use `--confirm-remove-shared` to approve these
 removals. Recorded Homebrew additions stay installed and can be inspected
-with Homebrew. Uninstall never removes the checkout, project files, manual
-Mason packages or shared tools with unknown ownership.
+with Homebrew. Uninstall preserves the checkout, project files and shared
+tools with unknown ownership.

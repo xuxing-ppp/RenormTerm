@@ -76,8 +76,9 @@ Bash, C, C++, Diff, JSON, Lua, Markdown, Markdown inline, Python, TOML, and
 Typst. The upstream license files at these grammar revisions use MIT.
 [Locked parser registry](https://github.com/nvim-treesitter/nvim-treesitter/blob/7caec274fd19c12b55902a5b795100d21531391f/lua/nvim-treesitter/parsers.lua)
 
-Mason acquires the versions in [mason.txt](deps/mason.txt) on the user's
-machine. The npm and release sources below were identified from their
+Mason acquires the selected versions from [mason.txt](deps/mason.txt) and
+[mason-optional.txt](deps/mason-optional.txt) on the user's machine. The
+npm and release sources below were identified from their
 installation receipts. The terms describe the named upstream tool.
 
 | Tool | Version | Main upstream terms and source |
@@ -94,8 +95,8 @@ installation receipts. The terms describe the named upstream tool.
 | stylua | 2.6.0 | MPL-2.0. [License](https://github.com/JohnnyMorganz/StyLua/blob/v2.6.0/LICENSE.md) |
 | taplo | 0.10.0 | MIT. [License](https://github.com/tamasfe/taplo/blob/0.10.0/LICENSE) |
 | tinymist | 0.15.12 | Apache-2.0. [License](https://github.com/Myriad-Dreamin/tinymist/blob/v0.15.12/LICENSE) |
-| tex-fmt | 0.5.7 | MIT. [License](https://github.com/WGUNDERWOOD/tex-fmt/blob/v0.5.7/LICENSE) |
-| texlab | 5.26.0 | GPL-3.0-or-later. [License](https://github.com/latex-lsp/texlab/blob/v5.26.0/LICENSE) |
+| tex-fmt | 0.5.7 | MIT. [Release](https://github.com/WGUNDERWOOD/tex-fmt/releases/tag/v0.5.7) |
+| texlab | 5.26.0 | GPL v3. [License](https://github.com/latex-lsp/texlab/blob/v5.26.0/LICENSE) · [Cargo manifest](https://raw.githubusercontent.com/latex-lsp/texlab/v5.26.0/Cargo.toml) |
 
 ## System packages
 

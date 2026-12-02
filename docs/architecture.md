@@ -13,7 +13,7 @@ what is installed.
 | Layer | Responsibility |
 | --- | --- |
 | Configuration | `config.json` under the XDG config directory records presets, enabled features and languages, dependency policy overrides, retained tools, and Python selection. It is validated and written atomically under a lock. |
-| Catalog | `deps/catalog.json` declares core tools, feature and language tools, Mason packages, presets and compatibility metadata. It expands a configuration into required tools, including retained tools and their runtime dependencies. |
+| Catalog | `deps/catalog.json` declares core tools, feature and language tools, Mason packages and presets. It expands a configuration into required tools, including retained tools and their runtime dependencies. |
 | Policy | Resolves the effective `auto`, `shared` or `private` provider per tool from the configuration default, explicit overrides, supported providers and existing candidates. An explicit choice is preserved; an unsupported global default falls back to Auto only for that tool. |
 | Inventory | Joins catalog requirements, runtime observations, package records and saved selections into the package list shown in the Manager. Requirements determine usage and the target provider; they do not rewrite what was observed on disk. |
 
@@ -51,9 +51,9 @@ guessed at.
 `renorm clean` and Manager Clean Up skip private tools and Mason packages in
 the required closure, including retained tools and the runtime dependencies
 they pull in. Manual Mason packages and shared tools with external ownership
-are kept with a notice. `renorm clean --remove-mason NAME` is an explicit
-removal request, but it still refuses a package in the required or retained
-closure until the feature that needs it is disabled.
+are kept with a notice. `renorm clean --remove-mason NAME` explicitly requests
+removal. The package stays protected until its feature, component or
+retention requirement is released.
 
 ## Workspace components
 
