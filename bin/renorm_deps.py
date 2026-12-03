@@ -806,7 +806,10 @@ class Dependencies:
                                    self._apt_available, name, package)
 
     def _apt_available(self, name, package):
-        result = probe(["apt-cache", "policy", package], self.env)
+        try:
+            result = probe(["apt-cache", "policy", package], self.env)
+        except (OSError, sp.TimeoutExpired):
+            return False
         version = re.search(r"^\s*Candidate:\s*(\S+)", result.stdout, re.MULTILINE)
         return bool(not result.returncode and version and version[1] != "(none)"
                     and self.accepts_version(name, version[1]))

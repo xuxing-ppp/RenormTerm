@@ -261,6 +261,10 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual(self.deps.records["brew"], {"tmux": ["3.8"], "libevent": ["2.1.13"]})
         self.assertEqual(self.deps.records["transactions"][0]["result"], 0)
 
+    def test_apt_probe_missing_is_unavailable(self):
+        with patch("renorm_deps.probe", side_effect=FileNotFoundError):
+            self.assertFalse(self.deps._apt_available("tool", "tool"))
+
     def test_apt_collateral_removal_is_rejected(self):
         self.deps.records["apt"]["tool"] = ["installed", "2", False]
         result = SimpleNamespace(returncode=0, stdout="Reverse Depends:\n  user-package")
