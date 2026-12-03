@@ -482,15 +482,18 @@ def build_operation_plan(app, request):
         plan = renorm_maintenance.plan_shared_relocation(app, names)
         return plan
     if kind == "package-uninstall":
-        if "base" in request:
-            current = renorm_maintenance._config_digest_value(
-                renorm_config.snapshot(app))
-            if current != request.get("base"):
-                raise RuntimeError("Configuration changed in another session; "
-                                   "reload before uninstalling")
+        snapshot = renorm_config.snapshot(app)
+        if snapshot_digest(snapshot) != request.get("base"):
+            raise RuntimeError("Configuration changed in another session; reload before uninstalling")
+        if request.get("config") is not None:
+            catalog = renorm_config.Catalog(app.ROOT)
+            base, _source = renorm_config.load_or_migrate(app, catalog)
+            if catalog.normalized(request["config"]) != base:
+                raise RuntimeError("Apply or undo staged changes before removing packages")
+        if request.get("switch") and not request.get("installation"):
+            raise RuntimeError("Select the installation to remove before choosing a replacement")
         return renorm_maintenance.plan_package_uninstall(
-            app, request.get("name"), config=request.get("config"),
-            switch=request.get("switch"), resolve=bool(request.get("resolve")),
+            app, request.get("name"), switch=request.get("switch"),
             installation=request.get("installation"))
     if kind == "repair":
         names = sorted(set(request.get("names") or []))
@@ -513,9 +516,9 @@ def build_operation_plan(app, request):
 
 
 def plan_digest(plan):
-    if plan.get("kind") == "package-uninstall" and plan.get("reviewed_install"):
+    if plan.get("kind") == "package-uninstall" and plan.get("installation") and plan.get("install_signature"):
         return signature({key: value for key, value in plan.items()
-                          if key not in ("plan_output", "plan_digest")})
+                          if key != "plan_output"})
     return signature(plan)
 
 
@@ -587,7 +590,13 @@ def apply_operation(app, request, plan):
     raise RuntimeError(f"Unknown Manager operation: {kind}")
 
 
-def apply_config_plan(app, plan, dry_run=False):
+APPLY_CHECKING = "Checking reviewed configuration and dependencies…"
+APPLY_INSTALLING = "Installing or preparing dependency changes…"
+APPLY_STAGING = "Staging and verifying the runtime…"
+APPLY_MILESTONES = frozenset((APPLY_CHECKING, APPLY_INSTALLING, APPLY_STAGING))
+
+
+def apply_config_plan(app, plan, dry_run=False, *, progress=False):
     """Validate and apply a staged configuration with plan comparison."""
     catalog = renorm_config.Catalog(app.ROOT)
     config = catalog.normalized(plan.get("config"))
@@ -610,6 +619,8 @@ def apply_config_plan(app, plan, dry_run=False):
             if dry_run:
                 print("No configuration changes.")
             return 0
+        if progress and not dry_run:
+            print(APPLY_CHECKING, flush=True)
         actual = capture_install(app, options)
         execution = renorm_maintenance._install_signature(options)
         python = _config_python(app, old_config, config)
@@ -630,6 +641,7 @@ def apply_config_plan(app, plan, dry_run=False):
         options.python_record = python_record
         options.reviewed_clangd = clangd
         options.reviewed_signature = execution
+        options.manager_progress = progress
         renorm_maintenance.install(app, options)
         return 0
 

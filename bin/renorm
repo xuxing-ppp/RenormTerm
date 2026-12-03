@@ -619,28 +619,23 @@ def config_dependency_scope(deps, config, saved, mason_selection, extra=()):
     policy_names = old_overrides.keys() | new_overrides.keys()
     if old_policy["default"] != new_policy["default"]:
         policy_names |= required
-    scope.update(name for name in policy_names
-                 if old_overrides.get(name, old_policy["default"])
-                 != new_overrides.get(name, new_policy["default"]))
-    backends = ({name: package for name, package in deps.brew.items()} if host.DARWIN
-                else deps.packages)
+    scope.update(name for name in policy_names if
+                 (name in old_overrides, old_overrides.get(name, old_policy["default"]))
+                 != (name in new_overrides, new_overrides.get(name, new_policy["default"])))
+    backends = deps.brew if host.DARWIN else deps.packages
     runtime = {name: set(values.get("runtime", ())) for name, values in deps.mason.items()}
-    # Revalidate consumers of a potentially changed runtime, then include prerequisites.
-    changed = set(scope)
     while True:
-        affected = set(changed)
-        packages = {backends[name] for name in changed if backends.get(name)}
+        affected = set(scope)
+        packages = {backends[name] for name in scope if backends.get(name)}
         affected.update(name for name in after if backends.get(name) in packages)
-        affected.update(name for name in after & runtime.keys() if runtime[name] & changed)
-        if affected == changed:
-            break
-        changed = affected
-    scope.update(changed)
-    while True:
-        dependencies = set().union(*(runtime[name] for name in scope & after & runtime.keys()))
-        if dependencies <= scope:
+        for name in after & runtime.keys():
+            if runtime[name] & scope:
+                affected.add(name)
+            if name in scope:
+                affected.update(runtime[name])
+        if affected == scope:
             return scope
-        scope.update(dependencies)
+        scope = affected
 
 
 def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=None):
@@ -665,6 +660,7 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
 
     saved = deps.saved()
     installation = getattr(options, "installation_to_remove", None)
+    preserved = installation.get("preserve_provider") if installation else None
     scope = None
     prior_mason = None
     if getattr(options, "manager_apply", False):
@@ -702,8 +698,11 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
     providers = {}
     if mason_names:
         with deps.observation():
-            providers = {name: deps.mason_provider(name, tool_policy(name), stable=stable)
-                         for name in mason_names}
+            for name in mason_names:
+                preference = ({"prefer": preserved} if preserved and installation["name"] == name
+                              else {})
+                providers[name] = deps.mason_provider(name, tool_policy(name), stable=stable,
+                                                      **preference)
     options.mason_selection = sorted(
         name for name, provider in providers.items()
         if provider["provider"] == "private"
@@ -735,7 +734,9 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
     scan_options = {"libraries": deps.libraries.keys() & scope} if scope is not None else {}
     if installation:
         scan_options["exclude"] = lambda name, path: (
-            name == installation["name"] and renorm_maintenance._candidate_matches_path(installation, path))
+            name == installation["name"] and
+            (renorm_maintenance._candidate_matches_path(installation, path) or
+             (preserved and Path(preserved) != path)))
     selected, conflicts = deps.scan(previous, promote, full=not options.dry_run or
                                      bool(getattr(options, "full_scan", False)),
                                      signatures=saved.get("verified"),
@@ -888,8 +889,9 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
             print(f"Plan {name}: private Mason package")
             continue
         if provider["provider"] == "unavailable":
-            if name == "clangd" and (mode == "shared" or (stable and saved.get("selected", {}).get(name))):
-                blockers.append(f"clangd: {provider['reason']}")
+            if (scope is not None or name == "clangd" and
+                    (mode == "shared" or stable and saved.get("selected", {}).get(name))):
+                blockers.append(f"{name}: {provider['reason'] or 'no compatible provider is available'}")
             if options.update or options.local:
                 print(f"Not updated: {name}. " + (provider.get("reason") or
                                                   "no compatible provider is available"))
@@ -977,7 +979,8 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
             "policy": {"default": default, "overrides": overrides},
             "pins": review_pins(deps, actions, formula_version),
             "selection": saved,
-            "repair": runtime_repairs(scope),
+            "repair": runtime_repairs(
+                scope, removed_mason_names(getattr(options, "prune_mason", ()), installation)),
             "lock": lock_hash(options.mason_selection),
             "previous_lock": (RUNTIME_DATA / ".locks").read_text()
                               if (RUNTIME_DATA / ".locks").is_file()
@@ -986,10 +989,6 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
         reviewed = getattr(options, "reviewed_signature", None)
         if reviewed is not None and renorm_maintenance._install_signature(options) != reviewed:
             raise renorm_manager.PlanChanged("The install plan changed; review it again.")
-        removal = getattr(options, "reviewed_removal_selection", None)
-        if removal is not None and renorm_maintenance._package_selection_signature(options) != removal:
-            raise renorm_manager.PlanChanged("The replacement provider changed; review it again.")
-
     if scope is not None:
         selected.update({name: RUNTIME_DATA / value
                          for name, value in (saved.get("selected") or {}).items()
@@ -1007,6 +1006,8 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
         if input(f"Apply the {default} installation plan? [y/N] ").strip().lower() not in ("y", "yes"):
             raise RuntimeError("Installation cancelled")
     check_multiplexer_switch(saved, selected, actions)
+    if getattr(options, "manager_progress", False) and actions:
+        print(renorm_manager.APPLY_INSTALLING, flush=True)
     if apt:
         deps.install_apt(apt, operations)
     for name, (method, package) in actions.items():
@@ -1164,8 +1165,16 @@ def mason_executable_ready(path):
     return path.is_file() and os.access(path, os.X_OK)
 
 
-def runtime_repairs(scope):
+def removed_mason_names(pruned, installation):
+    names = set(pruned)
+    if installation and installation["backend"] == "Mason":
+        names.add(installation["name"])
+    return names
+
+
+def runtime_repairs(scope, removed_mason=()):
     lua = (host.DARWIN and (scope is None or "lua-language-server" in scope)
+           and "lua-language-server" not in removed_mason
            and needs_lua_launcher_repair(RUNTIME_DATA))
     native_digest = None
     if host.DARWIN and (scope is None or "nvim" in scope):
@@ -1179,7 +1188,8 @@ def runtime_repairs(scope):
 
 def setup_runtime(deps, selected, actions, policy, local, archives=None, rollback=None,
                   mason_selection=None, mason_update_only=False, drop=(), refresh=(),
-                  prune_mason=(), scope=None, prior_mason=None, mason_repairs=()):
+                  prune_mason=(), scope=None, prior_mason=None, mason_repairs=(),
+                  removed_mason=()):
     drop = set(drop)
     prune_mason = set(prune_mason)
     selection_file = RUNTIME_DATA / "mason-selected.txt"
@@ -1225,7 +1235,7 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
         elif name in saved_verified:
             # Keep pending verification state for untouched external content.
             verified[name] = saved_verified[name]
-    repairs = runtime_repairs(scope)
+    repairs = runtime_repairs(scope, removed_mason)
     repair, native_digest = repairs["lua_launcher"], repairs["native_source"]
     native_stale = native_digest is not None
     native_source = ROOT / "bin/renorm_macos.swift"
@@ -1242,7 +1252,7 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
             releases[name] = saved_releases[name]
     unchanged = (saved.get("policy") == policy and saved.get("selected") == choices
                  and saved.get("verified") == verified and saved.get("releases") == releases)
-    if clangd_command:
+    if clangd_command and (not scoped or "clangd" in scope):
         unchanged = unchanged and renorm_deps.command_matches(RUNTIME_DATA, "clangd", clangd_command)
     selection_unchanged = (sorted(prior_mason) == sorted(mason_selection) if scoped
                            else stamp.is_file() and stamp.read_text() == digest)
@@ -1272,9 +1282,13 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
                 executable = stage / "mason/bin" / info["executable"]
                 if (package.is_dir() and not package.is_symlink()
                         and (scoped or not mason_executable_ready(executable))):
-                    shutil.rmtree(package)
                     bin_dir = stage / "mason/bin"
-                    if bin_dir.is_dir():
+                    if scoped:
+                        for link in deps._mason_bin_links(bin_dir, package,
+                                RUNTIME_DATA / "mason/packages" / name):
+                            link.unlink()
+                    shutil.rmtree(package)
+                    if not scoped and bin_dir.is_dir():
                         for link in bin_dir.iterdir():
                             if link.is_symlink() and not link.exists():
                                 link.unlink()
@@ -1317,9 +1331,16 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
                 if sibling.is_file():
                     aliases[version_tool] = (str(sibling) if sibling.is_absolute()
                                              else str(sibling.relative_to(stage)))
+        affected_commands = None
+        if scoped:
+            affected_commands = scope | drop
+            for name in scope & deps.mason.keys():
+                info = deps.mason[name]
+                affected_commands.update(info[key] for key in ("executable", "version_executable")
+                                         if info.get(key))
         renorm_deps.write_selection(stage, choices, {"policy": policy, "selected": choices,
                                                      "verified": verified, "releases": releases},
-                                    aliases=aliases)
+                                    aliases=aliases, affected=affected_commands)
         (stage / "mason-selected.txt").write_text(
             "".join(name + "\n" for name in sorted(mason_selection)))
         if repaired and not scoped:
@@ -1497,10 +1518,7 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     mason_work = {name for name, (method, _) in actions.items() if method == "mason"}
     drop = set(drop) | set(getattr(options, "prune_private", []) or [])
     prune_mason = set(prune_mason or ()) | set(getattr(options, "prune_mason", []) or [])
-    removed_mason = set(prune_mason)
-    installation = getattr(options, "installation_to_remove", None)
-    if installation and installation["backend"] == "Mason":
-        removed_mason.add(installation["name"])
+    removed_mason = removed_mason_names(prune_mason, getattr(options, "installation_to_remove", None))
     track_mason = deps is not None and (scope is None or mason_work or removed_mason)
     before_packages = deps.mason_receipts() if track_mason else {}
     for name in drop:
@@ -1533,7 +1551,10 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
                     restore_file(path, previous)
             rollback.callback(settle_token)
         runtime_scope = ({"scope": scope, "prior_mason": options.prior_mason,
-                          "mason_repairs": options.mason_repairs} if scope is not None else {})
+                          "mason_repairs": options.mason_repairs,
+                          "removed_mason": removed_mason} if scope is not None else {})
+        if getattr(options, "manager_progress", False):
+            print(renorm_manager.APPLY_STAGING, flush=True)
         temp = setup_runtime(deps, selected, actions, policy, options.local, options.archives, rollback,
                              mason_selection=getattr(options, "mason_selection", None),
                              mason_update_only=bool(getattr(options, "update", False)),
@@ -1956,7 +1977,7 @@ Recovery data, user configuration and ownership records are kept by default.""")
         plan = renorm_manager.load_plan(app_module, args[0])
         try:
             if plan.get("kind") == "config":
-                return renorm_manager.apply_config_plan(app_module, plan)
+                return renorm_manager.apply_config_plan(app_module, plan, progress=True)
             return renorm_manager.apply_request(app_module, plan)
         except renorm_manager.ConfigChanged as error:
             print(str(error), file=sys.stderr)

@@ -130,8 +130,6 @@ class Context:
                 names.add(name)
         return names, mason
 
-    def duplicates(self):
-        return _inventory(self, self.config, names=self.required | set(self.deps.private_tools()))["duplicates"]
 
 
 def python_status(app, config=None):
@@ -1406,7 +1404,7 @@ def locked_update_blockers(app):
     """Return reasons a locked runtime update cannot proceed."""
     try:
         result = sp.run(["git", "--no-optional-locks", "-C", str(app.ROOT), "status", "--porcelain"],
-                        capture_output=True, text=True)
+                        capture_output=True, text=True, timeout=5)
     except (OSError, sp.SubprocessError) as error:
         return ["Cannot inspect the RenormTerm Git worktree: " + str(error)]
     if result.returncode:
@@ -1472,18 +1470,19 @@ def _plan_update(context, only):
             raise RuntimeError("Cannot update: " + ", ".join(sorted(unknown)))
         refresh_private = [name for name in refresh_private if name in chosen]
         refresh_shared = [name for name in refresh_shared if name in chosen]
-    duplicates = context.duplicates()
-    reasons = {
-        "private": {name: update_reason(app, name, deps=context.deps)
-                    for name in refresh_private},
-        "shared": {name: update_reason(app, name, shared=True, deps=context.deps)
-                   for name in refresh_shared},
-    }
+    versions, reasons = {}, {}
+    for source, names in (("private", refresh_private), ("shared", refresh_shared)):
+        shared = source == "shared"
+        versions[source] = {name: _installed_version(context.deps, app, name, shared)
+                            for name in names}
+        reasons[source] = {name: update_reason(app, name, shared, deps=context.deps,
+                                                installed=versions[source][name]) for name in names}
     return _json({
         "kind": "update",
         "refresh_private": refresh_private,
         "refresh_shared": refresh_shared,
         "reasons": reasons,
+        "versions": versions,
         "missing_core": missing_core,
         "missing_optional": missing_optional,
         "mason_selection": selection,
@@ -1491,7 +1490,6 @@ def _plan_update(context, only):
         "mason_shared": mason_shared,
         "provider_issues": provider_issues,
         "plugins_sync": plugins_sync,
-        "duplicates": duplicates,
         "blocked": blocked,
         "running": running,
         "selected": sorted(only) if only is not None else [],
@@ -1771,6 +1769,10 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False, i
                           if package_installation(item) == installation), None)
         if candidate is None:
             raise RuntimeError(f"The selected installation of {name} changed; reload Packages")
+    if candidate is not None and not candidate["active"] and switch is None:
+        active = record.get("active_candidate")
+        if active and active.get("path"):
+            candidate = dict(candidate, preserve_provider=active["path"])
     targets = [name] if switch or candidate else [name] + dependents
     target_items = []
     for target in targets:
@@ -1802,7 +1804,8 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False, i
             errors.append("Choose a replacement provider before removing the active installation")
         if switch is not None and not any(
                 item["source"] in (("shared", "system") if switch == "shared" else ("private",))
-                and item["ready"] and item is not candidate for item in record["candidates"]):
+                and item["ready"] and package_installation(item) != installation
+                for item in record["candidates"]):
             errors.append(f"No ready replacement {switch} provider is available for {name}")
     elif switch is not None:
         alternative = [item for item in record["candidates"]
@@ -1899,24 +1902,24 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False, i
         notes.insert(0, f"{name} is provided outside RenormTerm and will not be deleted. "
                         "The affected RenormTerm components will be disabled instead.")
 
-    plan_output, plan_digest, plan_providers, plan_actions = "", None, {}, {}
-    plan_blockers, install_signature, reviewed_install = [], None, None
+    plan_output, plan_providers, plan_actions = "", {}, {}
+    plan_blockers, install_signature = [], None
     if not errors:
         options = _package_install_options(normalized, name, candidate, dry_run=True)
         try:
             plan_output = _capture_install(app, options)
-            plan_digest = hashlib.sha256(plan_output.encode()).hexdigest()
-            plan_providers = _plan_providers(options)
-            plan_actions = dict(getattr(options, "plan_actions", None) or {})
-            plan_blockers = list(getattr(options, "plan_blockers", None) or [])
-            install_signature = _package_selection_signature(options)
+            install_signature = _install_signature(options)
+            plan_providers = install_signature["providers"]
+            plan_actions = install_signature["actions"]
+            plan_blockers = install_signature["blockers"]
             if candidate is not None:
-                reviewed_install = _install_signature(options)
                 replacement = install_signature["paths"].get(name)
                 replacement_path = Path(replacement) if replacement else None
                 if replacement_path is not None and not replacement_path.is_absolute():
                     replacement_path = app.RUNTIME_DATA / replacement_path
+                preserved = candidate.get("preserve_provider")
                 if (replacement_path and _candidate_matches_path(candidate, replacement_path)
+                        or preserved and replacement_path != Path(preserved)
                         or name in required_after and (not replacement_path or name in plan_actions)):
                     errors.append("The resolver cannot guarantee an existing replacement for "
                                   + name + "; review a provider switch first")
@@ -1943,11 +1946,9 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False, i
         "dependents": dependents,
         "retained": retained,
         "plan_output": plan_output,
-        "plan_digest": plan_digest,
         "plan_providers": plan_providers,
         "plan_actions": plan_actions,
         "install_signature": install_signature,
-        "reviewed_install": reviewed_install,
         "affected": {
             "features": sorted(affected_features.values(), key=lambda item: item["name"]),
             "components": sorted(affected_components.values(),
@@ -2621,23 +2622,10 @@ def _package_install_options(config, name, installation=None, **kwargs):
     return options
 
 
-def _package_selection_signature(options):
-    signature = _install_signature(options)
-    # Removal staging changes deployment evidence. The reviewed post-removal
-    # dependency choices must still match, including the replacement identity.
-    execution = signature.pop("execution", None)
-    signature.pop("deployment", None)
-    if execution:
-        signature["identities"] = execution["identities"]
-        signature["pinned_actions"] = execution["pins"]
-        signature["system_actions"] = execution["apt"]
-    return signature
-
-
 def _package_install_signature(app, config, name=None, installation=None):
     options = _package_install_options(config, name, installation, dry_run=True)
     _capture_install(app, options)
-    return _package_selection_signature(options)
+    return _install_signature(options)
 
 
 def _restore_reviewed_stage(app, data):
@@ -2703,7 +2691,7 @@ def apply_package_uninstall(app, plan):
         if expected_signature and "clangd" in expected_signature:
             options.reviewed_clangd = expected_signature["clangd"]
         if installation is not None:
-            options.reviewed_removal_selection = signature
+            options.reviewed_signature = signature
         app.install(options)
     except BaseException as error:
         # Never assume the installer rolled back.  Recovery reads the token,

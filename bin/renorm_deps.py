@@ -468,6 +468,7 @@ class Dependencies:
         for candidate in ("shared", "private"):
             if capabilities.get(candidate):
                 options.append(candidate)
+        options.append("manual")
         return {
             "name": name,
             "configured": configured,
@@ -488,7 +489,7 @@ class Dependencies:
         """Describe a global default that was not usable for this specific tool."""
         return self.policy_resolution(config, name)["exception"]
 
-    def mason_provider(self, name, policy, stable=False):
+    def mason_provider(self, name, policy, stable=False, *, prefer=None):
         """Resolve the provider for one Mason language tool.
 
         ``stable`` keeps an already installed provider across ordinary updates:
@@ -499,12 +500,19 @@ class Dependencies:
         saved = (self.saved().get("selected") or {}).get(name) if name == "clangd" and stable else None
         if saved and (not Path(saved).is_absolute() or policy == "private"):
             saved = None
-        state = self.mason_state(name, saved) if saved else self.mason_state(name)
+        selected = prefer or saved
+        state = self.mason_state(name, selected) if selected else self.mason_state(name)
         private = state["private"]
         shared = state["shared"]
         installed = bool(state.get("package"))
         reason = ""
-        if saved:
+        if prefer:
+            local = Path(prefer).is_relative_to(self.app.RUNTIME_DATA)
+            provider = ("private" if local and private and policy != "shared" else
+                        "shared" if not local and shared and policy != "private" else "unavailable")
+            if provider == "unavailable":
+                reason = f"The active provider is unavailable or conflicts with the policy ({prefer})"
+        elif saved:
             provider = "shared" if shared else "unavailable"
             if not shared:
                 reason = f"selected clangd is missing or incompatible ({saved}); review dependencies"
@@ -1599,16 +1607,25 @@ def command_matches(runtime, name, target):
         return False
 
 
-def write_selection(stage, choices, policy, metadata=None, aliases=None):
+def write_selection(stage, choices, policy, metadata=None, aliases=None, *, affected=None):
     commands = stage / "commands"
-    if commands.exists():
-        shutil.rmtree(commands)
-    commands.mkdir()
+    if commands.is_symlink():
+        raise RuntimeError(f"Unsafe commands directory: {commands}")
+    if affected is not None and commands.is_dir():
+        for name in sorted(affected):
+            (commands / name).unlink(missing_ok=True)
+    else:
+        if commands.exists():
+            shutil.rmtree(commands)
+        commands.mkdir()
+        affected = None
     entries = {name: target for name, target in choices.items() if target is not None}
     for alias, target in (aliases or {}).items():
         if alias and target:
             entries[alias] = target
     for name, target in entries.items():
+        if affected is not None and name not in affected:
+            continue
         script = commands / name
         script.write_text(command_script(name, target))
         script.chmod(0o755)

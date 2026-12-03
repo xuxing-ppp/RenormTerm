@@ -117,7 +117,10 @@ example of executable-specific validation.
 - Route writes through Review / Apply and the maintenance lock. Rebuild
   the reviewed plan and recheck the configuration under the lock. Use the
   runtime staging and removal transactions for rollback and recovery.
-  Recheck active use, ownership and path identities before removal.
+  Reject Manager removals with a staged configuration before planning. A
+  whole-package removal computes its own changes to components and Retention.
+  A copy removal rechecks active use, ownership and the reviewed replacement
+  after staging.
   Leave ambiguous transaction evidence for Diagnostics. See
   [maintenance architecture](architecture.md#manager-and-dependency-management).
 

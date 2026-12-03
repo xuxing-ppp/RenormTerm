@@ -21,7 +21,7 @@ import renorm_config
 import renorm_deps
 import renorm_maintenance
 import renorm_manager
-from renorm_display import clip, display_width, wrap
+from renorm_display import clip, display_width, graphemes, wrap
 from renorm_prompt import (ESCAPE, PALETTES, MouseInput, Prompt, clean, terminal_ui,
                            wheel_delta)
 
@@ -87,6 +87,7 @@ class ManagerUI:
         self._mouse_input = None
         self._query = None
         self._query_generation = 0
+        self._query_after = 0.0
         self._async_reads = False
         self._render_read = False
         self._prompt = None
@@ -185,15 +186,25 @@ class ManagerUI:
                         self._query = None
                     screen.refresh()
                 try:
-                    key = self._mouse_input.read(50 if self._query else -1)
+                    if self._query_after:
+                        timeout = max(1, int((self._query_after - time.monotonic()) * 1000))
+                    else:
+                        timeout = 50 if self._query else -1
+                    key = self._mouse_input.read(timeout)
                 except curses.error:
                     redraw = bool(self._query and self._query[2].done())
                     if redraw and self._query[0] != self._query_generation:
                         self._query = None
+                    if self._query_after and time.monotonic() >= self._query_after:
+                        self._query_after = 0
+                        redraw = True
                     continue
                 redraw = True
+                previous_view = self._view_key()
                 if self._handle(key):
                     break
+                if previous_view != self._view_key():
+                    self._query_after = time.monotonic() + 0.015
             except KeyboardInterrupt:
                 redraw = True
                 if self._quit_flow():
@@ -217,6 +228,9 @@ class ManagerUI:
             self._query = None
             if generation == self._query_generation and active_key == key:
                 return future.result()
+        if self._query_after > time.monotonic():
+            raise QueryPending
+        self._query_after = 0
         future = Future()
 
         def run():
@@ -336,13 +350,7 @@ class ManagerUI:
         return self._capability_cache[name]
 
     def _policy_options(self, name):
-        capabilities = self._policy_capabilities(name)
-        options = ["auto"]
-        if capabilities["shared"]:
-            options.append("shared")
-        if capabilities["private"]:
-            options.append("private")
-        return options
+        return self._policy_resolution(self.stage, name)["options"]
 
     def _migration_targets(self, name, entry=None):
         if name in self.catalog.mason:
@@ -820,7 +828,7 @@ class ManagerUI:
         result.update(values)
         if kind == "action" and "action" in values and "payload" not in values:
             payload = {"kind": "action"}
-            for key in ("action", "sub", "name", "id", "role", "installation"):
+            for key in ("action", "sub", "name", "id", "role", "installation", "path"):
                 if key in values:
                     payload[key] = values[key]
             result["payload"] = payload
@@ -930,6 +938,14 @@ class ManagerUI:
             self._block("status", text=text, status=role) for role, text in items]
 
     def _overview_blocks(self):
+        if self._render_read and self.status is None and self.status_error is None:
+            def read():
+                status = renorm_maintenance.status(self.app)
+                return status, self._measure_sizes(status)
+            try:
+                self.status, self.sizes = self._read_query("overview", read)
+            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+                self.status_error = str(error)
         status = self._status()
         python = (status or {}).get("python", {})
         effective = python.get("effective") or {}
@@ -1241,9 +1257,6 @@ class ManagerUI:
             self.app, name, shared, deps=self._deps(),
             installed=self._installed_version(name, shared))
 
-    def _change_label(self, name, shared=False):
-        return renorm_maintenance.update_change_label(self._refresh_reason(name, shared))
-
     def _maintenance_update_blocks(self):
         plan, error = self._maintenance_plan("update", lambda: renorm_maintenance.plan_update(self.app))
         if error:
@@ -1264,21 +1277,17 @@ class ManagerUI:
                                   action="maintenance-action", sub="update", button=True,
                                   right=f"{len(self._update_selected)} selected"))
         blocks.append(self._block("table_header", columns=columns))
-        for name in plan["refresh_private"]:
-            blocks.append(self._block(
-                "table_row", columns=columns,
-                cells=[self._checkbox("on" if name in self._update_selected else "off") + " " + name,
-                       self._change_label(name), self._installed_version(name),
-                       self._release_version(name)],
-                payload={"kind": "update", "name": name}))
-        for name in plan["refresh_shared"]:
-            blocks.append(self._block(
-                "table_row", columns=columns,
-                cells=[self._checkbox("on" if name in self._update_selected else "off") + " " + name,
-                       self._change_label(name, shared=True),
-                       self._installed_version(name, shared=True),
-                       self._release_version(name)],
-                payload={"kind": "update", "name": name}))
+        for source in ("private", "shared"):
+            versions = plan.get("versions", {}).get(source, {})
+            reasons = plan.get("reasons", {}).get(source, {})
+            for name in plan["refresh_" + source]:
+                blocks.append(self._block(
+                    "table_row", columns=columns,
+                    cells=[self._checkbox("on" if name in self._update_selected else "off") + " " + name,
+                           renorm_maintenance.update_change_label(reasons.get(name)),
+                           versions.get(name, "Unknown"), self._release_version(name)],
+                    payload={"kind": "update", "name": name,
+                             "shared": source == "shared"}))
         if not names:
             blocks.append(self._block("note", text="No installed components need a refresh."))
         for name in plan["missing_core"]:
@@ -1757,8 +1766,24 @@ class ManagerUI:
         if kind == "action":
             label = block.get("label", "")
             right = block.get("right") or ""
+            indent = " " * block.get("indent", 0)
+            if block.get("path"):
+                value = self._display_path(block["path"])
+                room = max(1, width - len(indent) - display_width("[ ]"))
+                if display_width(value) > room:
+                    tail = Path(value).name
+                    parent = str(Path(value).parent) + "/"
+                    if display_width(tail) + 2 <= room:
+                        head = clip(parent, room - display_width(tail) - 1).removesuffix("…")
+                        value = head + "…/" + tail
+                    else:
+                        head = clip(tail, max(0, room // 2)).removesuffix("…")
+                        end = "".join(reversed(tuple(graphemes(tail))))
+                        end = clip(end, max(0, room - display_width(head))).removesuffix("…")
+                        value = head + "…" + "".join(reversed(tuple(graphemes(end))))
+                return [(indent + "[" + value + "]", "hint")]
             if block.get("button"):
-                text = "[ " + label + " ]"
+                text = indent + "[ " + label + " ]"
                 if right:
                     text += "  " + right
                 return [(text, "title" if role == "body" else role)]
@@ -1889,7 +1914,7 @@ class ManagerUI:
                       self.notice_role if self.notice_role != "hint" else "hint")
         else:
             self._line(height - 2, 0, width)
-        self._draw_footer(height - 1, width)
+        self._draw_footer(height - 1, width, blocks)
 
     def _draw_review_action(self, y, width):
         pending = self._pending_changes()
@@ -1901,8 +1926,8 @@ class ManagerUI:
             label = "Review & Apply · Save configuration"
             role = "warning"
         else:
-            label = "Review & Apply"
-            role = "hint"
+            label = self._review_label()
+            role = "title"
         text = "[ " + label + " ]"
         self._put(y, 2, clip(text, width - 4), role)
         self._review_action_hit = (2, 2 + display_width(text), y)
@@ -2078,10 +2103,10 @@ class ManagerUI:
             y += len(lines)
             index += 1
 
-    def _draw_footer(self, y, width):
+    def _draw_footer(self, y, width, blocks):
         page = self._top_page()
         if self._package_editing:
-            hints = "Type to filter   Backspace Delete   Enter/Esc Done   s Status"
+            hints = "Type to filter   Backspace Delete   Enter/Esc Done"
         elif self.focus == "nav":
             hints = "↑↓ Move   Enter Open   q Close"
         elif self.detail is not None:
@@ -2090,7 +2115,7 @@ class ManagerUI:
             hints = "↑↓ Move   Enter Details   Esc Nav   / Search   q Close"
         elif page == "features":
             hints = ("↑↓ Move   Enter Expand   Space Toggle   Tab/Shift-Tab Section   "
-                     "Esc Nav   a Review   q Close")
+                     "Esc Nav   q Close")
         elif page == "packages":
             hints = ("↑↓ Move   Enter Details   Tab/Shift-Tab Section   / Search   "
                      "s Status   Space Policy   Esc Nav   q Close")
@@ -2100,22 +2125,27 @@ class ManagerUI:
         else:
             hints = ("↑↓ Move   Space Select   Enter Review   Tab/Shift-Tab Section   "
                      "Esc Nav   q Close")
-        if self.focus == "content" and not any(row.get("payload") for row in self._rows()):
+        if self.focus == "content" and not any(row.get("payload") for row in blocks):
             hints = "↑↓ Scroll   " + ("Esc Back   " if self.detail is not None else "Esc Nav   ") + "q Close"
         if not self._wide(width):
             short = {
                 "overview": "↑↓ Move  Enter  Esc Nav  q",
-                "features": "↑↓ Space  Tab  a Review  Esc  q",
+                "features": "↑↓ Space  Tab  Esc  q",
                 "packages": "↑↓ Enter  Tab  / Search  s Status  Esc  q",
                 "maintenance": "↑↓ Space  Enter  Tab  Esc  q",
             }.get(page, "↑↓ Move  Enter  Tab  Esc  q")
             if self._package_editing:
-                short = "Type to filter  Enter/Esc  s Status"
+                short = "Type to filter  Enter/Esc"
             elif self.focus == "nav":
                 short = "↑↓ Move  Enter Open  q"
             elif self.detail is not None:
                 short = "↑↓ Move  Enter  Esc  q"
             hints = short
+        if not self._package_editing:
+            label = self._review_label()
+            if width < 100:
+                label = "Review" if label == "Review Maintenance" else "Apply"
+            hints = f"a {label}   " + hints
         self._put(y, 2, clip(hints, width - 4), "hint")
 
     # -- navigation and input ---------------------------------------------
@@ -2479,8 +2509,6 @@ class ManagerUI:
             self._run_diagnostics()
             self._rows_cache.clear()
             self._set_notice("Diagnostics rerun")
-        elif action == "policy":
-            self._policy_modal(payload["name"])
         elif action == "fix-policies":
             self._fix_policies()
         elif action == "migrate":
@@ -2491,6 +2519,8 @@ class ManagerUI:
             self._uninstall_package(payload["name"])
         elif action == "select-provider":
             self._stage_policy(payload["name"], payload["id"])
+        elif action == "provider-path":
+            self._text_view("Installation path", [("body", payload["path"])])
         elif action == "remove-installation":
             self._remove_installation(payload["name"], payload["installation"])
         elif action == "retain-package":
@@ -2619,7 +2649,7 @@ class ManagerUI:
         if (hit and y == hit[2] and hit[0] <= x < hit[1]
                 and event & curses.BUTTON1_CLICKED):
             self._package_editing = False
-            self._config_review()
+            self._apply_key()
             return
         if wide and x < self._nav_width() + 2:
             index = self._nav_positions.get(y)
@@ -2696,9 +2726,9 @@ class ManagerUI:
             return ""
         kind = self.detail.get("kind")
         if kind == "package":
-            data = self._inventory()
-            record = ((data or {}).get("by_name") or {}).get(self.detail.get("name"))
-            return (record or {}).get("label") or self.detail.get("name") or "Package"
+            name = self.detail.get("name")
+            record = (self._inventory_cache or {}).get("by_name", {}).get(name, {})
+            return record.get("label") or self.catalog.mason.get(name, {}).get("label") or name or "Package"
         if kind == "python":
             return "Python Runtime"
         if kind == "feature":
@@ -2755,16 +2785,6 @@ class ManagerUI:
             return "~/" + str(path.relative_to(home))
         return str(path)
 
-    def _package_action_policy(self, record):
-        name = record["name"]
-        if record.get("kind") == "python":
-            return False
-        deps = self._deps()
-        if name not in (set(getattr(deps, "names", [])) | set(getattr(deps, "mason", {}))
-                        | set(getattr(deps, "releases", {}))):
-            return False
-        return True
-
     def _package_retained(self, name):
         return name in self.catalog.retained_tools(self.stage)
 
@@ -2808,94 +2828,25 @@ class ManagerUI:
         self._operation_review({"kind": "repair", "names": [name]},
                                "Repair " + name)
 
+    def _removal_request(self, name):
+        if self._dirty():
+            self._set_notice("Apply or undo staged changes before removing packages", "warning")
+            return None
+        return {"kind": "package-uninstall", "name": name,
+                "base": self._config_digest()}
+
     def _uninstall_package(self, name):
         if name in self.catalog.core:
-            self._set_notice(f"{name} is a core package and cannot be uninstalled from Packages",
-                             "warning")
+            self._set_notice("Core packages cannot be uninstalled independently", "warning")
             return
-        request = {
-            "kind": "package-uninstall", "name": name,
-            "config": json.loads(json.dumps(self.stage)),
-            "base": renorm_maintenance._config_digest_value(self.base_snapshot),
-        }
-        try:
-            plan = renorm_manager.build_operation_plan(self.app, request)
-        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-            self._text_view("Uninstall " + name, [("warning", str(error))])
-            return
-        if plan.get("errors"):
-            self._text_view("Uninstall " + name,
-                            [("warning", error) for error in plan["errors"]])
-            return
-        data = self._inventory()
-        record = ((data or {}).get("by_name") or {}).get(name) or {}
-        body = [f"{str(record.get('source') or 'unknown').title()} · "
-                f"{record.get('backend') or 'unknown'} · "
-                f"{str(record.get('ownership') or 'unknown').title()}",
-                "Version: " + self._short_version(record.get("version"))]
-        affected = plan.get("affected", {})
-        if affected.get("features") or affected.get("components"):
-            body.append("Affected components:")
-            for item in affected.get("features", []):
-                body.append("  " + item["name"])
-            for item in affected.get("components", []):
-                body.append("  " + item["label"])
-        if plan.get("dependents"):
-            body.append("Affected packages: " + ", ".join(plan["dependents"]))
-        if plan.get("retained"):
-            body.append("Retention released: " + ", ".join(plan["retained"]))
-        changes = plan.get("changes", {})
-        planned = []
-        for item in changes.get("features", []):
-            planned.append(("Disable " if not item["after"] else "Enable ") + item["name"])
-        for item in changes.get("components", []):
-            planned.append(("Disable " if not item["after"] else "Enable ") + item["label"])
-        for item in changes.get("retention", []):
-            planned.append(("Release retention " if not item["after"] else "Retain ")
-                           + item["name"])
-        for item in changes.get("policies", []):
-            planned.append(f"Policy {item['name']}: {item['before'] or 'auto'} → "
-                           f"{item['after'] or 'auto'}")
-        for item in plan.get("remove", []):
-            target = item.get("path") or item.get("link")
-            if target:
-                target = self._display_path(target)
-                planned.append(f"Remove {item['kind']} package {item['name']} ({target})")
-            else:
-                planned.append(f"Remove {item['kind']} package {item['name']}")
-        if planned:
-            body.append("Planned changes:")
-            body.extend("  - " + line for line in planned)
-        for note in plan.get("notes", []):
-            body.append(note)
-        for blocker in plan.get("blockers", []):
-            body.append("Blocked: " + blocker)
-        manual = any(item.get("manual") for item in plan.get("remove", []))
-        if manual:
-            body.append("This Mason package is not RenormTerm-owned. It is removed only "
-                        "after this explicit confirmation.")
-        remove_label = ("Disable Components (keep external package)"
-                        if plan.get("action") == "disable" else "Disable Components and Uninstall")
-        choice = self._modal("Uninstall " + (record.get("label") or name), body,
-                             [("remove", remove_label), ("cancel", "Cancel")],
-                             default="cancel", dangerous=True)
-        if choice != "remove":
-            return
-        if plan.get("conflicts"):
-            choice = self._confirm(
-                "Staged changes conflict",
-                ["This uninstall would undo staged changes:",
-                 ", ".join(plan["conflicts"]),
-                 "Disable these staged changes and continue?"],
-                "Cancel", dangerous=True,
-                extra_options=[("resolve", "Disable and Continue"), ("cancel", "Cancel")],
-                default="cancel")
-            if choice != "resolve":
-                return
-            request["resolve"] = True
-        self._operation_review(request, "Uninstall " + (record.get("label") or name))
+        request = self._removal_request(name)
+        if request:
+            self._operation_review(request, f"Uninstall {name} Package")
 
     def _remove_installation(self, name, installation):
+        request = self._removal_request(name)
+        if request is None:
+            return
         inventory = self._inventory() or {}
         record = (inventory.get("by_name") or {}).get(name) or {}
         candidates = record.get("candidates", [])
@@ -2904,7 +2855,7 @@ class ManagerUI:
         if selected is None:
             self._set_notice("The installation changed; refresh Packages", "warning")
             return
-        body = [self._display_path(selected["path"]),
+        body = [str(selected["path"]),
                 "Ownership: " + str(selected["ownership"]).title()]
         if selected["backend"] == "Mason" and selected["ownership"] != "renormterm":
             body.append("This is a manually installed Mason package.")
@@ -2912,10 +2863,10 @@ class ManagerUI:
         if selected["active"]:
             available = {("shared" if item["source"] == "system" else item["source"])
                          for item in candidates if item is not selected and item["ready"]}
-            alternatives = [(value, "Use " + value.title())
+            alternatives = [(value, "Review switch to " + value.title() + " and remove")
                             for value in record["policy"]["options"] if value in available]
             if not alternatives:
-                self._set_notice("No replacement provider is available. Review Uninstall to disable dependents.",
+                self._set_notice("No replacement provider is available. Review Uninstall Package to disable dependents.",
                                  "warning")
                 return
             body.append("Choose the replacement policy. Review shows the path the resolver selects.")
@@ -2924,13 +2875,7 @@ class ManagerUI:
                                  default="cancel", dangerous=True)
             if switch in (None, "cancel"):
                 return
-        elif self._confirm("Remove installation", body, "Remove", dangerous=True) != "remove":
-            return
-        request = {
-            "kind": "package-uninstall", "name": name, "installation": installation,
-            "switch": switch, "config": self.stage,
-            "base": renorm_maintenance._config_digest_value(self.base_snapshot),
-        }
+        request.update(installation=installation, switch=switch)
         self._operation_review(request, "Remove " + name + " installation")
 
     def _package_detail_blocks(self, name):
@@ -2951,47 +2896,54 @@ class ManagerUI:
         effective = str(policy["effective"]).title()
         installed = bool(record.get("installed") or record.get("unverified"))
         candidates = record.get("candidates") or []
-        active = next((item for item in candidates if item.get("active")), None)
-        pairs = [("Configured Policy", configured)]
-        if configured != effective:
-            pairs.append(("Effective Policy", effective))
         if name not in self.catalog.core:
-            pairs.append(("Retention", "Retained" if record.get("retained") else "—"))
-        pairs.append(("Active Provider", join(active["backend"],
-                      "Unavailable" if not active["ready"] else "") if active else "—"))
-        if active:
-            pairs.append(("Active Path", self._display_path(active["path"])))
-        blocks.append(self._block("kv_grid", groups=[{"title": "Summary", "pairs": pairs}]))
-        options = policy.get("options", ())
-        available = [value for value in options if value in ("shared", "private")]
-        if available:
-            blocks.append(self._block("section", text="Available Providers"))
-            if not record["staged_required"]:
-                blocks.append(self._block("note", text="This policy takes effect when the package is used or retained."))
-            for value in available:
+            blocks.append(self._block("text", text="Retention  " +
+                          ("Retained" if record.get("retained") else "Not retained"), role="hint"))
+        if record.get("supported", True):
+            blocks.append(self._block("section", text="Provider Policy"))
+            dependencies = self.base_config["dependencies"]
+            applied = dependencies["overrides"].get(name, dependencies["default"])
+            options = policy.get("options") or ("auto",)
+            for value in dict.fromkeys((*options, policy["configured"])):
                 label = ("Mason (Private)" if value == "private" and name in self.catalog.mason
-                         else "Shared / External" if value == "shared" and name in self.catalog.mason
                          else value.title())
-                blocks.append(self._block("action", label=label, button=True,
-                                          action="select-provider", name=name, id=value,
-                                          right="Configured" if policy["configured"] == value else ""))
+                current = value == policy["configured"]
+                state = ("Staged" if current and value != applied else
+                         "Configured" if value == applied else "")
+                unavailable = value not in options
+                if unavailable:
+                    blocks.append(self._block("text", text=f"[ {label} ]  {state} · Unavailable",
+                                              role="hint"))
+                else:
+                    blocks.append(self._block("action", label=label, button=True,
+                                              action="select-provider", name=name, id=value,
+                                              right=state))
         if candidates:
             blocks.append(self._block("section", text="Installed Providers"))
-            for candidate in candidates:
-                path = self._display_path(candidate["path"])
-                blocks.append(self._block("text", text=join(
-                    candidate.get("backend"), self._short_version(candidate.get("version")),
-                    str(candidate.get("ownership") or "unknown").title(),
-                    "Active" if candidate.get("active") else "",
-                    "Unavailable" if not candidate.get("ready") else "")))
-                blocks.append(self._block("text", text=path))
-                if (name not in self.catalog.core and (candidate.get("backend") == "Mason"
-                        or candidate.get("backend") == "Official Release"
-                        and candidate.get("ownership") == "renormterm")):
+            for index, candidate in enumerate(sorted(candidates, key=lambda item: not item.get("active"))):
+                if index:
+                    blocks.append(self._block("blank"))
+                backend = candidate.get("backend") or "Provider"
+                source = str(candidate.get("source") or "unknown").title()
+                title = join(backend, source,
+                             "Active" if candidate.get("active") else "",
+                             "Unavailable" if not candidate.get("ready") else "")
+                blocks.append(self._block("text", text=title, role="title"))
+                owner = candidate.get("ownership") or "unknown"
+                blocks.append(self._block("text", text="  " + join(
+                    self._short_version(candidate.get("version")),
+                    "Owner " + ("RenormTerm" if owner == "renormterm" else owner.title())), role="hint"))
+                if candidate.get("path"):
+                    blocks.append(self._block("action", action="provider-path",
+                                              id=candidate["path"], path=candidate["path"], indent=2))
+                if (name not in self.catalog.core and (backend == "Mason"
+                        or backend == "Official Release" and owner == "renormterm")):
                     blocks.append(self._block(
-                        "action", label="Remove this installation", button=True, role="error",
-                        action="remove-installation", name=name,
+                        "action", label=f"Remove {backend} Installation", button=True,
+                        role="error", indent=2, action="remove-installation", name=name,
                         installation=renorm_maintenance.package_installation(candidate)))
+        else:
+            blocks.append(self._block("note", text="No active provider"))
         if policy.get("exception"):
             blocks.append(self._block("note", text=policy["exception"]))
         if record.get("policy_incompatible"):
@@ -3049,12 +3001,12 @@ class ManagerUI:
         core = name in self.catalog.core
         external = (record.get("ownership") not in ("renormterm",)
                     and record.get("source") in ("shared", "system"))
-        blocks.append(self._block("section", text="Actions"))
+        blocks.append(self._block("section", text="Package Actions"))
         if not installed and not core:
             blocks.append(self._block("action", label="Install", button=True,
                                       action="install-package", name=name))
         if installed and not core:
-            blocks.append(self._block("action", label="Uninstall", button=True,
+            blocks.append(self._block("action", label="Uninstall Package", button=True,
                                       action="uninstall-package", name=name,
                                       role="error"))
             if record.get("retained"):
@@ -3063,9 +3015,6 @@ class ManagerUI:
             else:
                 blocks.append(self._block("action", label="Keep Package", button=True,
                                           action="retain-package", name=name))
-        if self._package_action_policy(record):
-            blocks.append(self._block("action", label="Change Policy", button=True,
-                                      action="policy", name=name))
         capabilities = record["policy"].get("capabilities", {})
         if (record["installed"] and name in self._deps().releases
                 and any(capabilities.get(target) and record["source"] != target
@@ -3251,7 +3200,12 @@ class ManagerUI:
         record = ((self._inventory() or {}).get("by_name") or {}).get(name) or {}
         available = bool(record.get("installed") or record.get("unverified"))
         if key == "p" and name:
-            self._policy_modal(name)
+            self._open_detail(payload)
+            rows = self._rows()
+            index = next((i for i, row in enumerate(rows)
+                          if (row.get("payload") or {}).get("action") == "select-provider"), None)
+            if index is not None:
+                self._current_state().update(index=index, id=self._block_id(rows[index]))
         elif key == "m" and name:
             self._migrate_tool(name)
         elif key in ("d", "u") and name and available:
@@ -3259,30 +3213,6 @@ class ManagerUI:
         elif key == "k" and name and name not in self.catalog.core and (
                 available or record.get("retained")):
             self._set_retention(name, not self._package_retained(name))
-
-    def _policy_modal(self, name):
-        options = self._policy_options(name)
-        current = self._effective_policy(self.stage, name)
-        if len(options) <= 1 and current in options:
-            self._set_notice("No alternative supported policy is available for this tool",
-                             "warning")
-            return
-        labels = []
-        for value in options:
-            suffix = " (current)" if value == current else ""
-            labels.append((value, value.title() + suffix))
-        messages = ["Choose how RenormTerm should install this dependency.",
-                    "Auto prefers a compatible shared copy and falls back to a private release."]
-        exception = self._policy_exception(self.stage, name)
-        if exception:
-            messages.append(exception)
-        value = self._modal(
-            "Change Install Policy", messages,
-            labels, default=current if current in options else "cancel",
-            dangerous=False)
-        if value is None or value == current:
-            return
-        self._stage_policy(name, value)
 
     def _python_picker(self):
         report = (self._status() or {}).get("python") or {}
@@ -3391,14 +3321,18 @@ class ManagerUI:
                                "Migrate " + name + " to Shared")
     # -- apply flows -------------------------------------------------------
 
+    def _review_label(self):
+        if (not self._dirty() and self.base_snapshot is not None and self.detail is None
+                and self.section in (("maintenance", "update"), ("maintenance", "clean"),
+                                     ("maintenance", "relocate"), ("maintenance", "uninstall"))):
+            return "Review Maintenance"
+        return "Review & Apply"
+
     def _apply_key(self):
-        if self._dirty():
+        if self._review_label() == "Review Maintenance":
+            self._maintenance_action(self.section[1])
+        else:
             self._config_review()
-            return False
-        if self._top_page() == "maintenance":
-            sub = self.section[1]
-            if sub in ("update", "clean", "relocate", "uninstall"):
-                self._maintenance_action(sub)
         return False
 
     def _config_plan(self, prune):
@@ -3614,13 +3548,14 @@ class ManagerUI:
             lines = lambda state, width: self._operation_lines(request, plan, width)
             blocked = (plan.get("errors") or plan.get("blockers")
                        or plan.get("blocked") or plan.get("conflicts"))
-            result = self._review(title, lines, apply=not bool(blocked))
+            result = self._review(title, lines, apply=not bool(blocked),
+                                  dangerous=request["kind"] == "package-uninstall")
             if result is None:
                 return
             value = {
                 "version": renorm_manager.PLAN_VERSION,
                 "kind": request["kind"],
-                "request": dict(request, expect=renorm_manager.plan_digest(plan)),
+                "request": request,
                 "expect": renorm_manager.plan_digest(plan),
             }
             before = renorm_config.snapshot(self.app)
@@ -3741,8 +3676,9 @@ class ManagerUI:
                                   f"{str(record.get('source') or 'unknown').title()} · "
                                   f"{record.get('backend') or 'unknown'} · "
                                   f"{str(record.get('ownership') or 'unknown').title()}"))
-            lines.append(("body", "Version: " + self._short_version(record.get("version"))
-                          + "   Action: " + plan.get("action", "remove").title()))
+            lines.append(("body", "Version " + self._short_version(record.get("version"))))
+            if record.get("path"):
+                lines.append(("body", str(record["path"])))
             affected = plan.get("affected", {})
             if affected.get("features") or affected.get("components"):
                 lines.append(("section", "Affected Components"))
@@ -3773,14 +3709,13 @@ class ManagerUI:
             removals = plan.get("remove", [])
             if removals:
                 lines.append(("section", "Remove"))
-                table = self._plain_table(
-                    [("Kind", 10, 4), ("Package", 18, 5), ("Ownership", 14, 3),
-                     ("Path", 40, 2)],
-                    [[item["kind"], item["name"], item.get("ownership", ""),
-                      self._display_path(item.get("path") or item.get("link") or "")]
-                     for item in removals],
-                    table_width)
-                lines.extend(("pre", line) for line in table)
+                for item in removals:
+                    lines.append(("warning", join(item["name"], item["kind"], item.get("ownership"))))
+                    if item.get("manual"):
+                        lines.append(("warning", "Explicit removal of a manual Mason installation"))
+                    path = item.get("path") or item.get("link")
+                    if path:
+                        lines.append(("body", str(path)))
             if plan.get("plan_providers"):
                 lines.append(("section", "Target Providers"))
                 table = self._plain_table(
@@ -3853,7 +3788,7 @@ class ManagerUI:
                 if process.stdout is not None:
                     for line in iter(process.stdout.readline, ""):
                         output.append(line)
-                        if not concise:
+                        if not concise or line.rstrip() in renorm_manager.APPLY_MILESTONES:
                             sys.stdout.write(line)
                             sys.stdout.flush()
                 code = process.wait()
@@ -3991,7 +3926,7 @@ class ManagerUI:
                             break
 
     def _review(self, title, lines, toggle=None, toggle_state=False, apply=True,
-                full_plan=None):
+                full_plan=None, dangerous=False):
         state = toggle_state
         scroll = 0
         selected = 0 if not apply else 1
@@ -4040,7 +3975,8 @@ class ManagerUI:
             hitboxes = []
             for index, (value, label) in enumerate(labels):
                 text = ("[" + label + "]") if index == selected else (" " + label + " ")
-                role = "selected" if index == selected else "body"
+                role = ("selected_warning" if index == selected else "error") if (
+                    dangerous and value == "apply") else ("selected" if index == selected else "body")
                 self._put(height - 1, x, text, role)
                 hitboxes.append((x, x + display_width(text), height - 1, index))
                 x += display_width(text) + 2

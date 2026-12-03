@@ -442,6 +442,21 @@ class ManagerTests(unittest.TestCase):
             with self.assertRaises(renorm_manager.PlanChanged):
                 renorm_manager.apply_config_plan(self.app, value, dry_run=True)
 
+    def test_scope_distinguishes_inherited_policy_and_closes_shared_backend(self):
+        base = {"dependencies": {"default": "shared", "overrides": {}},
+                "tools": {"node", "npm"}}
+        catalog = SimpleNamespace(required_tools=lambda config, platform: config["tools"])
+        deps = SimpleNamespace(app=self.app, catalog=catalog, brew={"node": "node", "npm": "node"},
+                               packages={"node": "node", "npm": "node"},
+                               mason={"lsp": {"runtime": ["node"]}})
+        with patch.object(renorm_config, "load", return_value=base):
+            explicit = dict(base, dependencies={"default": "shared", "overrides": {"node": "shared"}})
+            self.assertEqual(self.app.config_dependency_scope(deps, explicit, {"selected": {}}, []),
+                             {"node", "npm"})
+            added = dict(base, tools={"node", "npm", "lsp"})
+            self.assertEqual(self.app.config_dependency_scope(deps, added, {"selected": {}}, []),
+                             {"lsp", "node", "npm"})
+
     def test_scoped_clangd_switch_preserves_copies_and_skips_sync(self):
         from shutil import which
         if not all(which(tool) for tool in ("cc", "c++")):
@@ -471,6 +486,8 @@ class ManagerTests(unittest.TestCase):
                      "verified": {"rg": {"pending": True}}, "releases": {}}
         renorm_deps.write_selection(runtime, selection["selected"], selection,
                                     aliases={"clangd": "mason/bin/clangd"})
+        untouched_wrapper = runtime / "commands/rg"
+        untouched_wrapper.write_text("#!/bin/sh\nexit 13\n")
         (runtime / "mason-selected.txt").write_text("clangd\n")
         (runtime / ".locks").write_text(self.app.lock_hash(["clangd"]))
         target = json.loads(json.dumps(config))
@@ -493,15 +510,34 @@ class ManagerTests(unittest.TestCase):
         saved = json.loads((runtime / "dependencies.json").read_text())
         self.assertEqual(saved["selected"]["rg"], selection["selected"]["rg"])
         self.assertEqual(saved["verified"]["rg"], selection["verified"]["rg"])
+        self.assertEqual(untouched_wrapper.read_text(), "#!/bin/sh\nexit 13\n")
 
     def test_scoped_mason_install_keeps_unrelated_stale_lock(self):
+        self._scoped_mason_apply(repair=False)
+
+    def test_scoped_mason_repair_preserves_another_packages_dangling_link(self):
+        self._scoped_mason_apply(repair=True)
+
+    def _scoped_mason_apply(self, repair):
         config = self.catalog.default_config()
+        config["languages"]["c"]["lsp"] = repair
         renorm_config.save(self.app, config)
         runtime = self.app.RUNTIME_DATA
         runtime.mkdir(parents=True)
         renorm_deps.write_selection(runtime, {}, {"policy": config["dependencies"], "selected": {}})
         (runtime / "mason-selected.txt").write_text("")
         (runtime / ".locks").write_text("stale")
+        unrelated = runtime / "mason/bin/unrelated"
+        if repair:
+            (runtime / "mason-selected.txt").write_text("clangd\n")
+            package = runtime / "mason/packages/clangd"
+            package.mkdir(parents=True)
+            (package / "mason-receipt.json").write_text(
+                json.dumps({"source": {"id": "pkg:test/clangd@22.0.0"}}))
+            unrelated.parent.mkdir()
+            unrelated.symlink_to("../packages/unrelated/unrelated")
+            (unrelated.parent / "clangd").symlink_to("../packages/clangd/clangd")
+            renorm_deps.Dependencies(self.app).sync_mason_records(["clangd"])
         target = json.loads(json.dumps(config))
         target["languages"]["c"]["lsp"] = True
         target["dependencies"]["overrides"]["clangd"] = "private"
@@ -516,7 +552,7 @@ class ManagerTests(unittest.TestCase):
             binary.write_text("#!/bin/sh\necho clangd version 23.1.0\n")
             binary.chmod(0o755)
             links = stage / "mason/bin"
-            links.mkdir()
+            links.mkdir(exist_ok=True)
             (links / "clangd").symlink_to("../packages/clangd/clangd")
 
         with patch.object(self.app, "editor_check", side_effect=mason_install) as editor, \
@@ -531,6 +567,8 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual((runtime / ".locks").read_text(), "stale")
         self.assertEqual((runtime / "mason-selected.txt").read_text(), "clangd\n")
         self.assertTrue(renorm_deps.Dependencies(self.app).mason_owned("clangd"))
+        if repair:
+            self.assertTrue(unrelated.is_symlink())
 
     def test_reviewed_operation_digest_is_enforced(self):
         request = {"kind": "clean", "paths": ["/tmp/example"]}
@@ -680,9 +718,6 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(ui._refresh_reason("tool"), "Version change")
 
     def test_change_labels_use_review_reason_categories(self):
-        from renorm_manager_ui import ManagerUI
-        ui = ManagerUI(self.app)
-        ui.session = None
         cases = {
             "Version change": "Version update",
             "Archive pin changed": "Archive refresh",
@@ -691,8 +726,7 @@ Keep manually installed Mason packages: ruff
             "Version unknown: redeploy": "Version unknown",
         }
         for reason, label in cases.items():
-            ui._refresh_reason = lambda name, shared=False, reason=reason: reason
-            self.assertEqual(ui._change_label("tool"), label)
+            self.assertEqual(renorm_maintenance.update_change_label(reason), label)
 
     def test_update_page_lists_missing_core_and_optional_tools(self):
         from renorm_manager_ui import ManagerUI
@@ -1130,6 +1164,26 @@ Keep manually installed Mason packages: ruff
             self.assertNotIn(5, ui._row_positions)
             self.assertIn(13, ui._row_positions.values())
 
+    def test_failed_background_status_can_retry_after_refresh(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        ui.session = None
+        ui._render_read = True
+        pending = renorm_manager_ui.QueryPending
+        with patch.object(renorm_maintenance, "status",
+                          side_effect=[OSError("probe failed"), {"tools": []}]):
+            with self.assertRaises(pending):
+                ui._status()
+            with self.assertRaisesRegex(OSError, "probe failed"):
+                ui._query[2].result(timeout=2)
+            self.assertIsNone(ui._status())
+            self.assertEqual(ui.status_error, "probe failed")
+            ui._refresh(initial=True)
+            with self.assertRaises(pending):
+                ui._status()
+            ui._query[2].result(timeout=2)
+            self.assertEqual(ui._status(), {"tools": []})
+            self.assertIsNone(ui.status_error)
+
     def test_package_k_stages_retention_instead_of_moving_up(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
@@ -1317,13 +1371,12 @@ Keep manually installed Mason packages: ruff
         self.assertIn("TOML LSP", rendered)
         self.assertIn("TOML FORMATTER", rendered)
         self.assertIn("Providers", rendered)
-        self.assertIn("Change Policy", rendered)
-        self.assertIn("/runtime/taplo", rendered)
+        self.assertIn("Provider Policy", rendered)
+        self.assertIn("/runtime/taplo", [block.get("path") for block in blocks])
         self.assertNotIn("Actual Provider", rendered)
         self.assertIn("Missing pin: redeploy", rendered)
-        self.assertIn("Active Provider", rendered)
-        self.assertIn("Active Path", rendered)
-        self.assertIn("Uninstall", actions)
+        self.assertIn("Active", rendered)
+        self.assertIn("Uninstall Package", actions)
         self.assertIn("Keep Package", actions)
         self.assertNotIn("Install", actions)
         self.assertNotIn("Repair", actions)
@@ -1433,7 +1486,7 @@ Keep manually installed Mason packages: ruff
         calls = []
         ui._put = lambda y, x, text, role="body": calls.append((y, x, text, role))
         ui._draw_review_action(2, 120)
-        self.assertEqual(calls[-1][3], "hint")
+        self.assertEqual(calls[-1][3], "title")
         self.assertEqual(calls[-1][2], "[ Review & Apply ]")
         self.assertIsNotNone(ui._review_action_hit)
         ui.stage["features"]["pdf_preview"] = True
@@ -1784,10 +1837,11 @@ Keep manually installed Mason packages: ruff
                               if block.get("type") == "table_row"
                               for cell in block.get("cells", []))
         self.assertIn("Installed Providers", rendered)
-        self.assertIn("~/runtime/texlab", rendered)
+        path_block = next(block for block in blocks if block.get("path"))
+        self.assertIn("~/runtime/texlab", ui._display_block(path_block, 80, False)[0][0])
         actions = [block.get("label") for block in blocks
                    if block.get("type") == "action"]
-        self.assertIn("Uninstall", actions)
+        self.assertIn("Uninstall Package", actions)
         self.assertIn("Keep Package", actions)
         self.assertNotIn("Install", actions)
 
@@ -1818,7 +1872,7 @@ Keep manually installed Mason packages: ruff
                                  "packages": [retained]}
         labels = [block.get("label") for block in ui._detail_blocks()
                   if block.get("type") == "action"]
-        self.assertIn("Uninstall", labels)
+        self.assertIn("Uninstall Package", labels)
         self.assertIn("Release Retention", labels)
 
         damaged = dict(retained, damaged=True, status="damaged",
@@ -1843,47 +1897,43 @@ Keep manually installed Mason packages: ruff
         self.assertIn("texlab", ui.stage["retain"])
         self.assertTrue(ui._package_retained("texlab"))
 
-    def test_uninstall_package_requires_confirmation_and_resolves_staged_conflicts(self):
-        from renorm_manager_ui import ManagerUI
-        ui = ManagerUI(self.app)
-        ui.session = None
-        record = self.package_record(
-            installed=True, compatible=True, evidence=True, source="private",
-            backend="Mason", ownership="renormterm", path=str(self.base / "p"),
-            version="0.10.0", status="installed", status_label="Installed",
-            candidates=[{"source": "private", "ready": True, "active": True},
-                        {"source": "shared", "ready": True, "active": False}])
-        ui._inventory = lambda: {"by_name": {"texlab": record},
-                                 "packages": [record]}
-        base_plan = {
-            "kind": "package-uninstall", "name": "texlab", "label": "TexLab",
-            "action": "remove", "record": {"source": "private",
-                                           "backend": "Mason",
-                                           "ownership": "renormterm",
-                                           "version": "0.10.0"},
-            "affected": {"features": [], "components": [
-                {"label": "LaTeX LSP"}]},
-            "changes": {"features": [], "components": [
-                {"language": "latex", "role": "lsp", "before": True,
-                 "after": False, "label": "LaTeX LSP"}],
-                "retention": [], "policies": []},
-            "remove": [], "dependents": [], "retained": [], "notes": [],
-            "blockers": [], "errors": [], "conflicts": ["LaTeX LSP"],
-        }
-        with patch.object(renorm_manager, "build_operation_plan",
-                          return_value=base_plan), \
-                patch.object(ui, "_modal", return_value="remove"), \
-                patch.object(ui, "_confirm", return_value="resolve"), \
-                patch.object(ui, "_operation_review") as review:
+    def test_removal_requires_clean_stage_and_reviews_from_saved_config(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        installation = {"source": "private", "backend": "Mason", "installation": "/mason/texlab"}
+        with patch.object(ui, "_operation_review") as review:
+            ui.stage["retain"] = ["texlab"]
             ui._uninstall_package("texlab")
-        review.assert_called_once()
-        request, title = review.call_args[0]
-        self.assertEqual(request["kind"], "package-uninstall")
-        self.assertTrue(request["resolve"])
-        self.assertEqual(request["config"], ui.stage)
-        self.assertEqual(request["base"], renorm_maintenance._config_digest_value(
-            ui.base_snapshot))
-        self.assertIn("TexLab", title)
+            ui._remove_installation("texlab", installation)
+            review.assert_not_called()
+            self.assertIn("Apply or undo staged changes", ui.notice)
+            self.assertEqual(ui.stage["retain"], ["texlab"])
+            ui.stage["retain"] = []
+            ui._uninstall_package("texlab")
+        request, title = review.call_args.args
+        self.assertEqual(request, {"kind": "package-uninstall", "name": "texlab",
+                                   "base": ui._config_digest()})
+        self.assertIn("Uninstall", title)
+
+    def test_removal_request_rejects_staged_config_before_planning(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        ui.stage["retain"] = ["texlab"]
+        with patch.object(renorm_maintenance, "plan_package_uninstall") as planner:
+            with self.assertRaisesRegex(RuntimeError, "Apply or undo"):
+                renorm_manager.build_operation_plan(self.app, {
+                    "kind": "package-uninstall", "name": "texlab",
+                    "base": ui._config_digest(), "config": ui.stage})
+            planner.assert_not_called()
+
+    def test_path_action_preserves_filename_and_shows_full_path(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        path = "/very/long/parent/directory/for/renorm/clangd"
+        block = ui._block("action", action="provider-path", path=path, id=path, indent=2)
+        text, role = ui._display_block(block, 24, True)[0]
+        self.assertIn("…/clangd]", text)
+        self.assertEqual(role, "hint")
+        with patch.object(ui, "_text_view") as view:
+            ui._run_action(block["payload"])
+        view.assert_called_once_with("Installation path", [("body", path)])
 
     def test_provider_choice_stages_policy_and_does_not_uninstall(self):
         from renorm_manager_ui import ManagerUI
@@ -2011,6 +2061,36 @@ class ManagerPTYTests(unittest.TestCase):
             time.sleep(0.05)
         return False
 
+    def test_normal_manage_exits_while_read_only_query_is_pending(self):
+        from renorm_test import Frontend
+        with TemporaryDirectory() as directory:
+            env = self.isolated_environment(Path(directory))
+            env["PYTHONPATH"] = str(ROOT / "bin")
+            for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
+                env.pop(key, None)
+            code = """
+import runpy
+import sys
+from threading import Event
+import renorm_maintenance
+renorm_maintenance.status = lambda app: Event().wait(60)
+sys.argv = [sys.argv[1], 'manage']
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+            client = Frontend([sys.executable, "-B", "-c", code, str(ROOT / "bin/renorm")], env)
+            try:
+                self.assertTrue(self.wait_for(client, b"Loading"))
+                import time
+                os.write(client.fd, b"q")
+                deadline = time.monotonic() + 3
+                while not client.exited() and time.monotonic() < deadline:
+                    client.drain()
+                    time.sleep(0.02)
+                self.assertTrue(client.exited(), client.output[-2000:])
+                self.assertEqual(client.status, 0)
+            finally:
+                client.cleanup()
+
     def test_sgr_mouse_fallback_delivers_both_wheel_directions(self):
         import curses
         if hasattr(curses, "BUTTON5_PRESSED"):
@@ -2106,7 +2186,7 @@ print(curses.wrapper(check), flush=True)
         self.assertTrue(self.wait_for(client, b"Reloaded"))
         self.assertTrue(self.wait_for(client, b"Policy"))
         os.write(client.fd, b"\n")
-        self.assertTrue(self.wait_for(client, b"Summary"))
+        self.assertTrue(self.wait_for(client, b"Provider Policy"))
         os.write(client.fd, b"\x1b[F")
         self.assertTrue(self.wait_for(client, b"[ Back ]"), client.output)
         self.assertIn(b"[ Install ]", client.output)

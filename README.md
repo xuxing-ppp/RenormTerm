@@ -99,10 +99,10 @@ The Manager has four pages:
   Language Server, Formatter and Linter rows can be changed independently.
 - **Packages** shows Package, Policy, Source, Status and Version with a fixed
   table header. Open an item to see its configured policy, active provider,
-  installed copies, ownership and dependencies. Select a provider category to
-  stage a policy change. Review shows the expected executable path, and other
-  copies stay installed unless you explicitly remove them. Python Runtime
-  has its own Auto/Explicit selection.
+  installation copies, ownership and dependencies. Use Provider Policy to
+  stage a change and Review to see the expected executable path. Select a
+  bracketed path to view the full path. Python Runtime has its own
+  Auto/Explicit selection.
 - **Maintenance** is a concise menu for environment-wide work. Runtime Changes
   coordinates bulk updates, release pins and plugin/Mason lock synchronization;
   Diagnostics reports runtime, ownership, dependency and unfinished-transaction
@@ -120,10 +120,16 @@ dependencies from cleanup. **Release Retention** removes the keep request.
 Cleanup still protects any package required by an enabled feature or
 component.
 
+An action under an installed provider removes that specific copy. Removing an
+active copy requires a compatible replacement. **Uninstall Package** reviews
+the affected features, language components, Retention changes and files in one
+transaction. External package managers keep ownership of their installations.
+Apply or undo any staged changes before starting either removal.
+
 **Shared** uses compatible tools outside the private runtime, **Private**
 uses private releases or Mason, and **Auto** can reuse compatible shared tools
-or use a supported private backend. Available choices depend on the tool
-and host. See [dependency choices](docs/installation.md#dependency-choices).
+or use a supported private backend. **Manual** requires an existing compatible
+installation. Available choices depend on the tool and host. See [dependency choices](docs/installation.md#dependency-choices).
 
 Package transactions with unclear evidence stay blocked and remain visible in
 Diagnostics with their journal, token and backup paths; the Manager does not
@@ -143,8 +149,8 @@ and language changes.
 Use Up and Down to move, Enter to open or activate, and Space to toggle.
 Use `1`–`4` for the primary pages, `i` for details, `r` to reload, `/` to
 search, and `o` for the last operation output. Use Tab, Shift-Tab or the
-overflow arrows to reach secondary tabs. In Packages, `k` stages a change to
-Retention. Esc cancels local interactions or returns to navigation.
+overflow arrows to reach secondary tabs. In Packages, `p` opens Provider Policy
+and `k` stages a change to Retention. Esc cancels local interactions or returns to navigation.
 Use `q` to quit. Mouse clicks and the wheel also work.
 `renorm manage --direct` runs the UI in the current terminal.
 

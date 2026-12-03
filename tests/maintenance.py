@@ -253,6 +253,44 @@ class MaintenanceTests(unittest.TestCase):
             self.assertFalse(os.path.lexists(owned))
             self.assertEqual(renorm_config.load(self.app, self.catalog)["features"], config["features"])
 
+    def test_removing_inactive_mason_keeps_config_and_nonpreferred_external_path(self):
+        config = self.save_config()
+        config["languages"]["toml"] = {"lsp": True, "formatter": True}
+        config["retain"] = ["taplo"]
+        renorm_config.save(self.app, config)
+        preferred = fake_tool(self.base / "first/taplo", version="taplo 0.10.0")
+        active = fake_tool(self.base / "active/taplo", version="taplo 0.9.3")
+        runtime = self.selection({"taplo": str(active)}, policy=config["dependencies"])
+        (runtime / "mason-selected.txt").write_text("")
+        package, _ = self.receipt("taplo")
+        executable = fake_tool(package / "taplo", version="taplo 0.9.2")
+        link = runtime / "mason/bin/taplo"
+        link.parent.mkdir()
+        link.symlink_to(executable)
+        self.deps().sync_mason_records(["taplo"], before={})
+        dependencies = renorm_deps.Dependencies
+
+        def fixture(app):
+            deps = dependencies(app)
+            deps.names = []
+            deps.libraries = {}
+            deps.base_path = [preferred.parent, active.parent]
+            return deps
+
+        with patch.object(renorm_deps, "Dependencies", side_effect=fixture):
+            with maintenance.locked(self.app):
+                plan = maintenance.plan_package_uninstall(self.app, "taplo", installation={
+                    "source": "private", "backend": "Mason", "installation": str(package)})
+                self.assertEqual(plan["errors"], [])
+                self.assertEqual(plan["blockers"], [])
+                self.assertEqual(plan["install_signature"]["paths"]["taplo"], str(active))
+                self.assertEqual(plan["affected"], {"features": [], "components": []})
+                maintenance.apply_package_uninstall(self.app, plan)
+        self.assertEqual(renorm_config.load(self.app, self.catalog), config)
+        self.assertEqual(self.deps().saved()["selected"]["taplo"], str(active))
+        self.assertFalse(package.exists())
+        self.assertTrue(preferred.exists() and active.exists())
+
     def test_display_inventory_reuses_observations_and_reads_changes_next_time(self):
         config = self.save_config("document_preview")
         private = fake_tool(self.runtime() / "tools/typst/typst")
