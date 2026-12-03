@@ -1,0 +1,161 @@
+#!/bin/sh
+# Install an official RenormTerm release, or exercise the same path with a local archive.
+set -eu
+umask 077
+
+fail() { printf 'renorm install: %s\n' "$*" >&2; exit 1; }
+
+version=
+archive=
+interaction=auto
+dry=no
+remaining=$#
+while [ "$remaining" -gt 0 ]; do
+    option=$1
+    shift
+    remaining=$((remaining - 1))
+    case "$option" in
+        --version|--archive)
+            [ "$remaining" -gt 0 ] && [ -n "$1" ] || fail "$option requires a value"
+            case "$option" in
+                --version) version=$1 ;;
+                --archive) archive=$1 ;;
+            esac
+            shift
+            remaining=$((remaining - 1))
+            ;;
+        --yes|--non-interactive)
+            [ "$interaction" != interactive ] || fail "conflicting interaction options"
+            interaction=automatic
+            ;;
+        --interactive)
+            [ "$interaction" != automatic ] || fail "conflicting interaction options"
+            interaction=interactive
+            ;;
+        --dry-run)
+            dry=yes
+            set -- "$@" "$option"
+            ;;
+        --help|-h)
+            cat <<'HELP'
+Usage: install.sh [--version VERSION | --archive PATH] [--dry-run]
+                  [--interactive | --yes | --non-interactive] [installer options]
+
+Defaults to the latest stable GitHub Release. --archive requires a matching
+.tar.gz.sha256 file. Installer options include --preset, --shared, --private,
+--manual, --dep, --feature, --language, --component, --archives, --local and --pilot.
+HELP
+            exit 0
+            ;;
+        *) set -- "$@" "$option" ;;
+    esac
+done
+[ -z "$version" ] || [ -z "$archive" ] || fail "--version and --archive are mutually exclusive"
+[ "$(id -u)" -ne 0 ] || fail "install as the intended user, without sudo"
+case "$(uname -s)" in Darwin|Linux) ;; *) fail "unsupported operating system" ;; esac
+python=${RENORM_PYTHON:-}
+if [ -z "$python" ]; then
+    for candidate in python3 python3.15 python3.14 python3.13 python3.12 python3.11; do
+        if python=$(command -v "$candidate"); then break; fi
+    done
+fi
+[ -n "$python" ] || fail "Python is required. Install a compatible Python or set RENORM_PYTHON."
+"$python" -IB -c 'import gzip, hashlib, json, pathlib, tarfile' ||
+    fail "Python cannot run the bootstrap. Set RENORM_PYTHON to a compatible interpreter."
+
+# A piped installer must never read its confirmation from the script stream.
+if [ "$interaction" = automatic ]; then
+    set -- "$@" --yes
+    exec 3</dev/null
+elif [ "$dry" = yes ]; then
+    exec 3</dev/null
+elif ( : </dev/tty ) 2>/dev/null; then
+    exec 3</dev/tty
+else
+    fail "a terminal is required to confirm installation. Pass --yes for automation."
+fi
+
+temp=$(mktemp -d "${TMPDIR:-/tmp}/renorm-install.XXXXXXXX") || fail "could not create a temporary directory"
+trap 'rm -rf -- "$temp"' 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+expected_version=
+if [ -z "$archive" ]; then
+    command -v curl >/dev/null 2>&1 || fail "curl is required to download a release"
+    base=https://github.com/xuxing-ppp/RenormTerm/releases
+    fetch() { curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 "$@"; }
+    if [ -z "$version" ]; then
+        location=$(fetch -o /dev/null -w '%{url_effective}' "$base/latest") ||
+            fail "could not resolve the latest GitHub Release"
+        case "$location" in
+            "$base"/tag/*) tag=${location#"$base/tag/"} ;;
+            *) fail "the latest stable GitHub Release is unavailable" ;;
+        esac
+    else
+        case "$version" in v*) tag=$version ;; *) tag=v$version ;; esac
+    fi
+    expected_version=${tag#v}
+    "$python" -IB -c 'import re, sys; sys.exit(not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z]+(?:[.+-][0-9A-Za-z]+)*)?", sys.argv[1]))' "$expected_version" ||
+        fail "invalid release version"
+    if [ -z "$version" ]; then
+        case "${expected_version%%+*}" in *-*) fail "the latest release must be stable" ;; esac
+    fi
+    archive=$temp/renormterm-$expected_version.tar.gz
+    url=$base/download/$tag/${archive##*/}
+    fetch -o "$archive" "$url" || fail "could not download $url"
+    fetch -o "$archive.sha256" "$url.sha256" || fail "could not download the release checksum"
+fi
+
+# Verify before unpacking. Only regular files under the package prefix may be
+# written, and the same manifest will be checked by the managed deployment.
+"$python" -IB -c '
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import sys
+import tarfile
+
+archive, temp = map(Path, sys.argv[1:3])
+version = sys.argv[3]
+try:
+    data = archive.read_bytes()
+    checksum = Path(str(archive) + ".sha256").read_text()
+    if checksum != hashlib.sha256(data).hexdigest() + "  " + archive.name + "\n":
+        raise ValueError("archive SHA-256 does not match")
+    root = temp / "renormterm"
+    root.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        files = {}
+        for member in tar:
+            if member.type != tarfile.REGTYPE or not member.name.startswith("renormterm/"):
+                raise ValueError("unexpected archive member: " + member.name)
+            relative = member.name[len("renormterm/"):]
+            path = PurePosixPath(relative)
+            if (not path.parts or path.is_absolute() or path.as_posix() != relative
+                    or ".." in path.parts or chr(92) in relative or relative in files):
+                raise ValueError("unsafe or duplicate archive path: " + relative)
+            files[relative] = member
+        artifact = files.pop("artifact.json")
+        metadata = json.load(tar.extractfile(artifact))
+        if files.keys() != metadata["files"].keys() or "bin/renorm" not in files:
+            raise ValueError("archive members differ from artifact metadata")
+        if version and (metadata["provenance"] != "official" or metadata["version"] != version):
+            raise ValueError("unexpected release version or provenance")
+        files["artifact.json"] = artifact
+        for name, member in files.items():
+            mode = 0o755 if name == "bin/renorm" else 0o644
+            if member.mode != mode:
+                raise ValueError("unexpected archive permissions: " + name)
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as output:
+                output.write(tar.extractfile(member).read())
+            path.chmod(mode)
+except (AttributeError, KeyError, OSError, TypeError, ValueError, tarfile.TarError) as error:
+    raise SystemExit("renorm install: " + str(error))
+os.execv(sys.executable, [sys.executable, "-EB", str(root / "bin/renorm"),
+                         "manage", "deploy", *sys.argv[4:]])
+' "$archive" "$temp" "$expected_version" "$@" <&3

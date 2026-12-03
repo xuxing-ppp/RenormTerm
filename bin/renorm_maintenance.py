@@ -25,6 +25,7 @@ import uuid
 import renorm_config
 import renorm_deps
 import renorm_deployment
+import renorm_managed
 import renorm_python
 
 
@@ -40,15 +41,17 @@ PACKAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._+-]*$")
 
 
 @contextmanager
-def locked(app):
+def locked(app, *, deploying=False):
     """Serialize every operation that can change a deployment."""
     if app.STATE.is_symlink():
         raise RuntimeError(f"Unexpected symlink: {app.STATE}")
     app.STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(app.STATE, os.O_RDONLY | os.O_DIRECTORY)
+    fd = os.open(app.STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        if hasattr(app, "manifest"):
+        if hasattr(app, "MANIFEST"):
+            renorm_managed.recover(app)
+        if hasattr(app, "manifest") and not deploying:
             current = app.manifest()
             deployment = renorm_deployment.inspect(app, current)
             if deployment["artifact"] or current.get("artifact_id") or deployment["owner"] == "external":

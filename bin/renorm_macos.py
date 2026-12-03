@@ -14,6 +14,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 
+import renorm_managed
 from renorm_manage import Manager, command
 
 
@@ -449,7 +450,7 @@ class DarwinManager(Manager):
             os.close(fd)
 
     def ensure_ui(self, name):
-        with self.startup_lock(name):
+        with renorm_managed.workspace_start(self.app), self.startup_lock(name):
             with self.locked() as data:
                 record = data["workspaces"][name]
                 if record.get("operation"):

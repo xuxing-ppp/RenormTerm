@@ -16,6 +16,7 @@ bin/renorm_macos.py
 bin/renorm_macos.swift
 bin/renorm_maintenance.py
 bin/renorm_manage.py
+bin/renorm_managed.py
 bin/renorm_manager.py
 bin/renorm_manager_ui.py
 bin/renorm_platform.py

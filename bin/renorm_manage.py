@@ -20,6 +20,7 @@ import time
 import uuid
 
 from renorm_client import Client
+import renorm_managed
 import renorm_display as display
 import renorm_prompt
 import renorm_reclaim as reclaim
@@ -627,7 +628,7 @@ class Manager:
         return result.stdout.strip()
 
     def ensure_ui(self, name):
-        with self.locked() as data:
+        with renorm_managed.workspace_start(self.app), self.locked() as data:
             record = data["workspaces"].get(name)
             if not record:
                 raise RuntimeError(f"Unknown project: {name}")

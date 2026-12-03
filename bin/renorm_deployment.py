@@ -117,15 +117,26 @@ def registered(app, current):
 def inspect(app, current=None):
     root = app.ROOT
     artifact = artifact_metadata(read_json(root, ARTIFACT)) if os.path.lexists(root / ARTIFACT) else None
-    external = os.path.lexists(root / OWNER)
-    if external and read_json(root, OWNER) != {"owner": "external"}:
-        raise RuntimeError("Invalid application ownership marker")
+    marker = read_json(root, OWNER) if os.path.lexists(root / OWNER) else None
+    external = marker == {"owner": "external"}
+    managed = False
+    if marker is not None and not external:
+        import renorm_managed
+        managed = bool(artifact and renorm_managed.owned(app, root, artifact["artifact_id"]))
+        if not managed:
+            raise RuntimeError("Invalid application ownership marker")
     kind = "unknown"
     if artifact:
         kind = "artifact"
     elif not external and os.path.lexists(root / ".git"):
         kind = "checkout"
-    owner = "external" if external else "checkout" if kind == "checkout" else "user"
+    owner = "user"
+    if managed:
+        owner = "renormterm"
+    elif external:
+        owner = "external"
+    elif kind == "checkout":
+        owner = "checkout"
     if current is None:
         current = app.manifest() if hasattr(app, "manifest") else {}
     same_root = registered(app, current)

@@ -2,12 +2,46 @@
 
 [Back to README](../README.md)
 
-Install from a Git checkout on the machine that will run the workspace.
-The installer shows the tools it found, their compatibility and proposed
-changes. Add `--dry-run` to review the plan before applying it.
+Install on the machine that will run the workspace. The installer shows
+the tools it found, their compatibility and proposed changes.
+Add `--dry-run` to review the plan before applying it.
 
 The launcher requires Python 3.11 or later with `tarfile` extraction filters
 (Python 3.11.4+).
+
+## Managed release
+
+When GitHub Release assets are available, run the POSIX bootstrap from a
+trusted checkout of the script or pipe the published script to `sh -s --`.
+The bootstrap requires an existing Python and uses curl for remote downloads.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh | sh -s -- --dry-run
+sh install.sh --version 0.1.0 --preset minimal --yes
+sh install.sh --archive /path/to/renormterm-0.1.0.tar.gz --dry-run
+```
+
+Without `--version`, the bootstrap resolves the latest stable release.
+The versioned download uses tag `vVERSION` and the assets
+`renormterm-VERSION.tar.gz` and `renormterm-VERSION.tar.gz.sha256`.
+Keep the checksum sidecar beside a local archive. The bootstrap opens the
+controlling terminal for confirmation, including when the script arrives on
+stdin. Use `--yes` or `--non-interactive` for unattended installation.
+
+Managed application files live under
+`${XDG_DATA_HOME:-$HOME/.local/share}/renormterm-app/versions/<artifact-id>/`.
+The existing `deployment.json` records the active application. An installation
+made directly from a manually extracted archive leaves those application
+files under the user's ownership.
+
+For a registered checkout, run the bootstrap after closing workspaces and
+letting persistent tasks finish. Migration requires a compatible runtime and
+preserves the existing configuration and dependencies. If activation is
+interrupted, rerun the bootstrap with the same archive to recover before
+retrying. Recovery stops when it finds an unexpected change to a recorded link
+or manifest.
+
+The checkout installation commands below remain available for development.
 
 ## Ubuntu
 

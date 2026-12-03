@@ -25,6 +25,7 @@ import renorm_deployment
 import renorm_image
 import renorm_keys
 import renorm_maintenance
+import renorm_managed
 import renorm_manager
 import renorm_test
 import renorm_platform as host
@@ -109,10 +110,10 @@ def manifest():
     return json.loads(MANIFEST.read_text()) if MANIFEST.is_file() else {}
 
 
-def paths():
-    return {ENTRY: ROOT / "bin/renorm", **{
-        CONFIG / name: ROOT / "config" / name for name in ("nvim", "zellij", "lazygit", "shell")
-    }}
+def paths(root=None):
+    root = ROOT if root is None else root
+    return {CONFIG / name: root / "config" / name
+            for name in ("nvim", "zellij", "lazygit", "shell")} | {ENTRY: root / "bin/renorm"}
 
 
 def owned_link(path, recorded):
@@ -316,8 +317,16 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
         new_grant = f"{quoted_plugin} {{ {grant} MessageAndLaunchOtherPlugins; }}\n"
         if not permissions.exists():
             Manager.write_file(permissions, new_grant)
-        elif not permissions.is_symlink() and permissions.read_text() == previous_grant:
-            Manager.write_file(permissions, new_grant)
+        elif not permissions.is_symlink() and permissions.is_file():
+            grants = permissions.read_text()
+            if grants == previous_grant:
+                Manager.write_file(permissions, new_grant)
+            elif (quoted_plugin not in grants and permissions.stat().st_uid == os.getuid()
+                  and not permissions.stat().st_mode & 0o022
+                  and renorm_deployment.inspect(sys.modules[__name__], {})["owner"] == "renormterm"):
+                # A migrated installation keeps the existing private permission
+                # cache. Grant the bundled plugin at its new versioned path.
+                Manager.write_file(permissions, grants.rstrip("\n") + "\n" + new_grant)
         if target.is_symlink() or not target.is_file() or target.read_text() != contents:
             Manager.write_file(target, contents)
     command = ["zellij", "--config-dir", config, "--data-dir", DATA / "zellij"]
@@ -1037,12 +1046,12 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
         return deps, selected, actions, {"default": default, "overrides": overrides}
     if blockers:
         raise RuntimeError("Dependencies need attention: " + "; ".join(blockers))
-    explicit = bool(getattr(options, "mode", None) or getattr(options, "dep", None)
+    explicit = bool(getattr(options, "yes", False) or getattr(options, "mode", None) or getattr(options, "dep", None)
                     or getattr(options, "preset", None) or getattr(options, "feature", None)
                     or getattr(options, "language", None) or getattr(options, "component", None))
     if not options.update and actions and not sys.stdin.isatty() and not explicit:
         raise RuntimeError("Specify a preset, --shared, --private or --manual for unattended dependency installation")
-    if not options.local and not options.update and sys.stdin.isatty():
+    if not options.local and not options.update and sys.stdin.isatty() and not getattr(options, "yes", False):
         if input(f"Apply the {default} installation plan? [y/N] ").strip().lower() not in ("y", "yes"):
             raise RuntimeError("Installation cancelled")
     check_multiplexer_switch(saved, selected, actions)
@@ -1534,6 +1543,7 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
         sys.modules[__name__], deployment, strict=not options.dry_run, display=False)
     if deployment["artifact"] and not options.dry_run:
         renorm_deployment.verify_tree(ROOT, deployment["artifact"])
+    targets = getattr(options, "managed_targets", None) or paths()
     known = current.get("links", {})
     review = getattr(options, "manager_apply", False)
     if review:
@@ -1545,7 +1555,7 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
             "manifest": current, "links": {}, "root": deployment["root"],
             "artifact_id": deployment["artifact_id"], "revision": source["revision"],
         }
-    for path, target in paths().items():
+    for path, target in targets.items():
         if (path.exists() or path.is_symlink()) and not owned_link(path, known):
             raise RuntimeError(f"Conflicting unowned path: {path}")
         previous = str(path.readlink()) if path.is_symlink() else None
@@ -1559,7 +1569,7 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     info = {
         "root": deployment["root"], "revision": source["revision"],
         "application_owner": deployment["owner"],
-        "links": {str(path): str(target) for path, target in paths().items()},
+        "links": {str(path): str(target) for path, target in targets.items()},
     }
     if deployment["artifact"]:
         info["artifact_id"] = deployment["artifact_id"]
@@ -1611,14 +1621,6 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
                              mason_selection=getattr(options, "mason_selection", None),
                              mason_update_only=bool(getattr(options, "update", False)),
                              drop=drop, refresh=refresh, prune_mason=prune_mason, **runtime_scope)
-        for path, target in paths().items():
-            previous = path.readlink() if path.is_symlink() else None
-            if previous == target:
-                continue
-            if os.path.lexists(path) and not owned_link(path, known):
-                raise RuntimeError(f"Conflicting unowned path: {path}")
-            replace_deployment_link(path, target)
-            rollback.callback(replace_deployment_link, path, previous)
         config_data = getattr(options, "config_data", None)
         if config_data is not None:
             if hasattr(options, "expected_config"):
@@ -1662,16 +1664,15 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
         if token_data:
             token_data["manifest"] = hashlib.sha256(manifest_data).hexdigest()
             install_token_write(token_path, token_data)
-        if MANIFEST.is_symlink():
-            raise RuntimeError(f"Unsafe manifest path: {MANIFEST}")
-        previous_manifest = MANIFEST.read_bytes() if MANIFEST.exists() else None
-        previous_mode = MANIFEST.stat().st_mode & 0o777 if previous_manifest is not None else 0o600
-        rollback.callback(restore_file, MANIFEST, previous_manifest, previous_mode)
-        replace_file(MANIFEST, manifest_data, 0o600)
+        managed = deployment["owner"] == "renormterm"
+        renorm_managed.activate(sys.modules[__name__], current, targets, manifest_data, rollback,
+                                managed=managed)
         if token_data:
             token_data["state"] = "committed"
             install_token_write(token_path, token_data)
         rollback.pop_all()
+    if managed:
+        (STATE / renorm_managed.JOURNAL).unlink()
     if temp is not None:
         try:
             shutil.rmtree(temp)
@@ -1919,6 +1920,7 @@ Without a command, open the interactive Manager.
 
 Installation:
   install          Install or configure RenormTerm
+  deploy           Activate an unpacked release in managed storage
   update           Update managed components
   uninstall        Uninstall RenormTerm
 
@@ -1936,12 +1938,12 @@ Advanced diagnostics:
 
 Run renorm manage <command> --help for details."""
 
-MANAGE_COMMANDS = ("install", "update", "uninstall", "deps", "python", "doctor",
+MANAGE_COMMANDS = ("install", "deploy", "update", "uninstall", "deps", "python", "doctor",
                    "clean", "graphics-check", "test-reap")
 # Transitional forwarding only: keep for one release cycle so the previous
 # installer/update entry points can reach the new namespace. Remove once
 # upgrades from deployments before this change are no longer supported.
-LEGACY_MANAGE = set(MANAGE_COMMANDS)
+LEGACY_MANAGE = set(MANAGE_COMMANDS) - {"deploy"}
 
 
 def main():
@@ -2104,8 +2106,9 @@ def main():
         except renorm_manager.PlanChanged as error:
             print(str(error), file=sys.stderr)
             return renorm_manager.PLAN_CHANGED
-    if action in ("install", "update", "clean", "uninstall"):
+    if action in ("install", "deploy", "update", "clean", "uninstall"):
         descriptions = {
+            "deploy": "Deploy a verified unpacked application into managed storage.",
             "install": "Install or configure RenormTerm for this application.",
             "update": "Update installed, enabled RenormTerm components.",
             "clean": "Remove disposable RenormTerm resources.",
@@ -2145,7 +2148,9 @@ def main():
             parser.add_argument("--confirm-remove-shared", action="store_true")
             parser.add_argument("--confirm-remove-recovery", action="store_true",
                                 help="approve removing saved RenormTerm recovery data")
-        if action in ("install", "update"):
+        if action == "deploy":
+            parser.add_argument("--yes", action="store_true", help="approve deployment without prompting")
+        if action in ("install", "deploy", "update"):
             modes = parser.add_mutually_exclusive_group()
             for mode in ("shared", "private", "manual"):
                 modes.add_argument("--" + mode, dest="mode", action="store_const", const=mode)
@@ -2175,6 +2180,8 @@ def main():
         if action == "clean" and settings.remove_mason and settings.select:
             parser.error("Use either --remove-mason or --select for a single clean operation")
         app_module = sys.modules[__name__]
+        if action == "deploy":
+            return renorm_managed.deploy(app_module, settings)
         if settings.dry_run and action in ("install", "update"):
             if action == "update":
                 return renorm_maintenance.update(app_module, settings,
@@ -2326,9 +2333,12 @@ if __name__ == "__main__":
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
                     raise RuntimeError("Unsafe Python deployment record")
         try:
+            deploying = sys.argv[1:3] == ["manage", "deploy"]
             current = manifest()
+            if deploying and current:
+                renorm_managed.manifest_bytes(sys.modules[__name__])
             recorded_python = (current.get("python")
-                               if renorm_deployment.registered(sys.modules[__name__], current)
+                               if deploying or renorm_deployment.registered(sys.modules[__name__], current)
                                else None)
         except (OSError, ValueError):
             recorded_python = None

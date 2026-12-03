@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Release reproducibility and isolated application registration."""
 
+from contextlib import nullcontext
 import gzip
 import importlib.machinery
 import importlib.util
@@ -21,6 +22,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 import renorm_deployment as deployment
+import renorm_managed as managed
 
 
 class DistributionTests(unittest.TestCase):
@@ -206,6 +208,208 @@ class DistributionTests(unittest.TestCase):
             self.assertFalse(app.MANIFEST.exists())
             self.assertTrue((self.root / "bin/renorm").is_file())
             deployment.verify_tree(self.root, deployment.inspect(app)["artifact"])
+
+    def managed_options(self, **overrides):
+        return SimpleNamespace(**({
+            "dry_run": False, "yes": True, "local": False, "archives": None,
+            "pilot": True, "preset": None, "mode": None, "dep": [], "feature": [],
+            "language": [], "component": [], "update": False,
+        } | overrides))
+
+    def test_managed_first_deployment_and_repeat(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            app, "dependency_plan", return_value=(None, {}, {}, {})
+        ) as plan, patch.object(app, "setup_runtime", return_value=None) as runtime:
+            managed.deploy(app, self.managed_options())
+            recorded = app.MANIFEST.read_bytes()
+            target = Path(app.manifest()["root"])
+            self.assertEqual(target.parent, Path(env["XDG_DATA_HOME"]) / "renormterm-app/versions")
+            self.assertEqual(app.ENTRY.resolve(), target / "bin/renorm")
+            self.assertTrue(managed.owned(app, target, app.manifest()["artifact_id"]))
+            self.assertFalse(managed.pending(app))
+            with managed.using_root(app, target):
+                self.assertEqual(deployment.inspect(app)["owner"], "renormterm")
+            managed.deploy(app, self.managed_options())
+            self.assertEqual(app.MANIFEST.read_bytes(), recorded)
+            plan.assert_called_once()
+            runtime.assert_called_once()
+
+    def test_managed_refuses_unowned_links_and_version_directories(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True):
+            app.ENTRY.parent.mkdir(parents=True)
+            app.ENTRY.write_text("user executable")
+            with self.assertRaisesRegex(RuntimeError, "Conflicting unowned path"):
+                managed.deploy(app, self.managed_options())
+            self.assertEqual(app.ENTRY.read_text(), "user executable")
+            app.ENTRY.unlink()
+            artifact = deployment.inspect(app)["artifact"]
+            target = managed.version_path(app, artifact["artifact_id"])
+            managed.private_directory(managed.store(app), create=True)
+            managed.private_directory(target.parent, create=True)
+            target.mkdir(mode=0o700)
+            sentinel = target / "user data"
+            sentinel.touch()
+            with self.assertRaisesRegex(RuntimeError, "Conflicting unowned application directory"):
+                managed.deploy(app, self.managed_options())
+            self.assertTrue(sentinel.is_file())
+            self.assertFalse(app.MANIFEST.exists())
+
+    def checkout_fixture(self, app):
+        previous = app.paths(self.checkout.resolve())
+        for path, target in previous.items():
+            app.replace_deployment_link(path, target)
+        app.STATE.mkdir(mode=0o700)
+        app.RUNTIME_DATA.mkdir(parents=True)
+        stamp = app.RUNTIME_DATA / ".locks"
+        stamp.write_text(app.lock_hash())
+        app.MANIFEST.write_text(json.dumps({
+            "root": str(self.checkout.resolve()), "revision": self.revision,
+            "python": sys.executable, "links": {str(p): str(t) for p, t in previous.items()},
+        }))
+        app.MANIFEST.chmod(0o600)
+        for path in (app.CONFIG / "config.json", app.STATE / "dependencies.json"):
+            path.write_text('{"preserve": true}')
+        (app.STATE / "managed").mkdir(mode=0o700)
+        record = app.STATE / "managed/index.json"
+        record.write_text('{"version":2,"workspaces":{},"terminals":{}}')
+        return previous, (stamp, app.CONFIG / "config.json", app.STATE / "dependencies.json", record)
+
+    def test_checkout_migration_blocks_active_state_and_preserves_data(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        previous, paths = self.checkout_fixture(app)
+        original = {path: path.read_bytes() for path in (*paths, app.MANIFEST)}
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            app.renorm_maintenance, "_uninstall_blockers", return_value=["detached workspace"]
+        ) as blockers, patch.object(app, "runtime_repairs", return_value={}), patch.object(
+            app, "setup_runtime", side_effect=AssertionError("migration must reuse the runtime")
+        ), patch.object(app.Manager, "systemctl", return_value=SimpleNamespace(stdout="inactive")):
+            with self.assertRaisesRegex(RuntimeError, "detached workspace"):
+                managed.deploy(app, self.managed_options())
+            self.assertEqual(app.MANIFEST.read_bytes(), original[app.MANIFEST])
+            self.assertEqual(app.ENTRY.readlink(), previous[app.ENTRY])
+            blockers.return_value = []
+            managed.deploy(app, self.managed_options(dry_run=True))
+            self.assertFalse(managed.store(app).exists())
+            real_replace = app.replace_deployment_link
+
+            def fail_last(path, target):
+                if path == app.ENTRY and Path(target) != previous[app.ENTRY]:
+                    raise OSError("interrupted link switch")
+                real_replace(path, target)
+
+            with patch.object(app, "replace_deployment_link", side_effect=fail_last):
+                with self.assertRaisesRegex(OSError, "interrupted link switch"):
+                    managed.deploy(app, self.managed_options())
+            self.assertEqual(app.MANIFEST.read_bytes(), original[app.MANIFEST])
+            self.assertEqual({p: p.readlink() for p in previous}, previous)
+            self.assertFalse(managed.pending(app))
+            managed.deploy(app, self.managed_options())
+            self.assertNotEqual(app.ENTRY.readlink(), previous[app.ENTRY])
+            self.assertTrue(self.checkout.is_dir())
+            self.assertEqual(app.manifest()["python"], sys.executable)
+            for path in paths:
+                self.assertEqual(path.read_bytes(), original[path])
+
+    def test_linux_migration_checks_detached_and_unverified_scope(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        previous, _paths = self.checkout_fixture(app)
+        manager = SimpleNamespace(store=app.STATE / "managed", reaper="test-reaper")
+        manager.locked = lambda: nullcontext({"workspaces": {"isolated": {}}, "terminals": {}})
+        manager.systemctl = lambda *args: SimpleNamespace(stdout="inactive")
+        migration = SimpleNamespace(_uninstall_blockers=lambda app: [])
+        with patch.object(app, "host", SimpleNamespace(MANAGED=True)), patch.object(
+            app, "manager", return_value=manager
+        ):
+            for result in ({"12345"}, None):
+                manager.scope = lambda *args: result
+                with self.assertRaisesRegex(RuntimeError, "active or unverified"):
+                    managed.check_inactive(app, migration)
+        self.assertEqual(app.ENTRY.readlink(), previous[app.ENTRY])
+
+    def test_activation_recovery_uses_manifest_commit_point(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        previous, _paths = self.checkout_fixture(app)
+        metadata = deployment.inspect(app)["artifact"]
+        root = managed.stage(app, app.ROOT, metadata, dry_run=False)
+        targets = app.paths(root)
+        current = app.manifest()
+        target_record = dict(current, root=str(root), application_owner="renormterm",
+                             artifact_id=metadata["artifact_id"],
+                             links={str(p): str(t) for p, t in targets.items()})
+        record = deployment.canonical(target_record)
+        replace = app.replace_file
+
+        def interrupt_manifest(path, data, mode):
+            if path == app.MANIFEST:
+                raise OSError("manifest write interrupted")
+            replace(path, data, mode)
+
+        with patch.object(app, "replace_file", side_effect=interrupt_manifest):
+            # Simulate process death by leaving the undo callbacks unrun.
+            rollback = app.RollbackStack()
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                managed.activate(app, current, targets, record, rollback, managed=True)
+        self.assertTrue(managed.pending(app))
+        managed.recover(app)
+        self.assertEqual({p: p.readlink() for p in previous}, previous)
+        self.assertEqual(app.manifest(), current)
+        rollback = app.RollbackStack()
+        managed.activate(app, current, targets, record, rollback, managed=True)
+        self.assertTrue(managed.pending(app))
+        managed.recover(app)
+        self.assertEqual({p: p.readlink() for p in targets}, targets)
+        self.assertEqual(app.manifest(), target_record)
+        self.assertFalse(managed.pending(app))
+
+    @unittest.skipIf(os.getuid() == 0, "bootstrap requires a non-root account")
+    def test_shell_bootstrap_uses_tty_or_explicit_confirmation_and_verifies_download(self):
+        env = self.isolated()
+        user_bin = Path(env["HOME"]) / "bin"
+        user_bin.mkdir()
+        mock = user_bin / "curl"
+        mock.write_text("""#!/bin/sh
+if [ "${MOCK_DOWNLOAD_FAILURE:-}" ]; then exit 22; fi
+while [ "$#" -gt 1 ]; do
+    if [ "$1" = -o ]; then output=$2; shift; fi
+    shift
+done
+case "$1" in
+    */releases/latest) printf '%s' "https://github.com/xuxing-ppp/RenormTerm/releases/tag/v0.1.0" ;;
+    */v0.1.0/renormterm-0.1.0.tar.gz) cp "$MOCK_ARCHIVE" "$output" ;;
+    */v0.1.0/renormterm-0.1.0.tar.gz.sha256)
+        if [ "${MOCK_BAD_HASH:-}" ]; then echo invalid > "$output"
+        else cp "$MOCK_ARCHIVE.sha256" "$output"; fi ;;
+    *) exit 22 ;;
+esac
+""")
+        mock.chmod(0o700)
+        env.update(PATH=str(user_bin) + ":" + env["PATH"], MOCK_ARCHIVE=str(self.archive))
+        script = (ROOT / "install.sh").read_text()
+
+        def run(*args, **overrides):
+            return subprocess.run(["/bin/sh", "-s", "--", *args], input=script,
+                                  env=dict(env, **overrides), cwd=env["HOME"],
+                                  capture_output=True, text=True, start_new_session=True)
+
+        without_tty = run("--archive", str(self.archive))
+        self.assertIn("Pass --yes", without_tty.stderr)
+        for options in ([], ["--version", "0.1.0"], ["--archive", str(self.archive)]):
+            result = run("--preset", "minimal", *options, "--dry-run", "--manual", "--pilot")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("renormterm-app/versions/", result.stdout)
+        failed = run("--dry-run", MOCK_DOWNLOAD_FAILURE="1")
+        self.assertIn("could not resolve", failed.stderr)
+        bad = run("--version", "v0.1.0", "--yes", MOCK_BAD_HASH="1")
+        self.assertIn("SHA-256 does not match", bad.stderr)
+        self.assertFalse((Path(env["XDG_DATA_HOME"]) / "renormterm-app").exists())
+        self.assertFalse((Path(env["HOME"]) / ".local/bin/renorm").exists())
 
 
 if __name__ == "__main__":
