@@ -177,7 +177,9 @@ def switch_recent(manager, project, target, client, path, status):
     def selected():
         lines = recent_screen(manager, project).splitlines()
         return (len(lines) > 2 and f"[ {path.name} " in lines[1]
-                and any(line.startswith(f"│ ›  {path} | {status}") for line in lines[2:]))
+                and "PROJECT PATH" in lines[2] and "STATUS" in lines[2]
+                and any(line.startswith(f"│ ›  {path}") and status in line and " | " not in line
+                        for line in lines[3:]))
 
     eventually(f"Projects selected {path.name} ({status})", selected)
     client.keys(b"\r")

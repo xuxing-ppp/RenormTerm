@@ -6,7 +6,7 @@ import curses
 import os
 import sys
 
-from renorm_display import ANSI, CONTROLS, clip, display_width, graphemes, wrap
+from renorm_display import ANSI, CONTROLS, clip, display_width, graphemes, tail_clip, wrap
 
 
 PALETTES = {
@@ -18,6 +18,10 @@ PALETTES = {
         "cursor": (234, 255), "hint": (250, 234), "key": (153, 234),
         "match": (153, 234), "selected_match": (153, 238),
         "warning": (223, 234), "selected_warning": (223, 238),
+        "attached": (114, 234), "selected_attached": (114, 238),
+        "detached": (223, 234), "selected_detached": (223, 238),
+        "closed": (245, 234), "selected_closed": (245, 238),
+        "unknown": (245, 234), "selected_unknown": (245, 238),
     },
     "light": {
         "body": (233, 255), "selected": (233, 153), "search": (233, 254),
@@ -25,6 +29,10 @@ PALETTES = {
         "cursor": (255, 233), "hint": (239, 255), "key": (24, 255),
         "match": (24, 255), "selected_match": (24, 153),
         "warning": (88, 255), "selected_warning": (88, 153),
+        "attached": (28, 255), "selected_attached": (28, 153),
+        "detached": (136, 255), "selected_detached": (136, 153),
+        "closed": (240, 255), "selected_closed": (240, 153),
+        "unknown": (240, 255), "selected_unknown": (240, 153),
     },
 }
 HINTS = (("↑↓", " move"), ("Enter", " choose"), ("Esc", " cancel"))
@@ -326,7 +334,12 @@ class Prompt:
                     selected = offset + y - first
 
     def choose(self, title, items):
-        items = [(value, clean(label)) for value, label in items]
+        project = bool(items) and all(len(item) == 5 for item in items)
+        if project:
+            entries = [(value, clean(path), clean(status), clean(tasks), clean(full))
+                       for value, path, status, tasks, full in items]
+        else:
+            entries = [(value, clean(label), "", "", clean(label)) for value, label in items]
         query = Search()
         selected = offset = 0
         if self.mouse is None:
@@ -334,24 +347,66 @@ class Prompt:
         search_y, list_y = 1, 2
         while True:
             can_draw = self.frame(title)
-            visible = [(value, label, indices) for value, label in items
-                       if (indices := matches(query.text, label)) is not None]
-            page = max(1, self.height - list_y - 2)
+            visible = []
+            for entry in entries:
+                searchable = " ".join(filter(None, (entry[4], entry[1], entry[2], entry[3])))
+                if matches(query.text, searchable) is not None:
+                    visible.append(entry)
+            item_y = list_y + 1 if project else list_y
+            page = max(1, self.height - item_y - 2)
             selected = max(0, min(selected, len(visible) - 1))
             offset = max(0, min(selected, max(selected - page + 1, min(offset, len(visible) - page))))
             search_offset = 0
             if can_draw:
                 search_offset = self.search(search_y, query.text, query.cursor)
                 if not visible:
-                    self.put(list_y, 2, clip("No matches" if query.text else "Nothing to choose from",
+                    self.put(item_y, 2, clip("No matches" if query.text else "Nothing to choose from",
                                              max(1, self.width - 4)), "hint")
-                for y, (_, label, indices) in enumerate(visible[offset:offset + page], list_y):
-                    active = y - list_y + offset == selected
+                if project:
+                    status_width = max(max((display_width(entry[2]) for entry in entries), default=0),
+                                       display_width("STATUS"))
+                    status_width = min(status_width, max(0, self.width - 6))
+                    status_x = self.width - 1 - status_width
+                    path_width = max(0, status_x - 2 - 5)
+                    tasks_width = max((display_width(entry[3]) for entry in entries), default=0)
+                    show_tasks = bool(tasks_width) and path_width - tasks_width - 2 >= 16
+                    if show_tasks:
+                        path_width -= tasks_width + 2
+                    else:
+                        tasks_width = 0
+                    if path_width:
+                        self.put(list_y, 5, clip("PROJECT PATH", path_width), "hint")
+                    if status_width:
+                        heading = clip("STATUS", status_width)
+                        self.put(list_y, self.width - 1 - display_width(heading), heading, "hint")
+                for y, entry in enumerate(visible[offset:offset + page], item_y):
+                    active = y - item_y + offset == selected
                     normal = "selected" if active else "body"
                     accent = "selected_match" if active else "match"
                     self.put(y, 1, " " * (self.width - 2), normal)
                     self.put(y, 2, "›" if active else " ", normal)
-                    shown = clip(label, max(1, self.width - 6))
+                    if project:
+                        label = entry[1]
+                        shown = tail_clip(label, path_width)
+                        indices = matches(query.text, shown) or set()
+                        x, position = 5, 0
+                        for cluster in graphemes(shown):
+                            highlighted = position in indices
+                            self.put(y, x, cluster, accent if highlighted else normal)
+                            position += len(cluster)
+                            x += display_width(cluster)
+                        if tasks_width and entry[3]:
+                            tasks = clip(entry[3], tasks_width)
+                            self.put(y, status_x - 2 - tasks_width, tasks, normal)
+                        if status_width:
+                            status = clip(entry[2], status_width)
+                            base = {"Attached": "attached", "Detached": "detached",
+                                    "Closed": "closed", "Stopped": "closed"}.get(entry[2], "unknown")
+                            role = ("selected_" if active else "") + base
+                            self.put(y, self.width - 1 - display_width(status), status, role)
+                        continue
+                    shown = clip(entry[1], max(1, self.width - 6))
+                    indices = matches(query.text, shown) or set()
                     x = 5
                     position = 0
                     for cluster in graphemes(shown):
@@ -378,8 +433,8 @@ class Prompt:
                 except curses.error:
                     continue
                 if event & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
-                    if list_y <= y < min(self.height - 2, list_y + len(visible) - offset) and 1 <= x < self.width - 1:
-                        selected = offset + y - list_y
+                    if item_y <= y < min(self.height - 2, item_y + len(visible) - offset) and 1 <= x < self.width - 1:
+                        selected = offset + y - item_y
                     if y == search_y and 4 <= x < self.width - 2:
                         query.position(search_offset, x - 4)
                 else:

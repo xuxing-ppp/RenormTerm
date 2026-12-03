@@ -886,9 +886,12 @@ class Manager:
         with self.locked() as data:
             live = self.live()
             groups = self.workspace_tasks(data, live, all=all)
+            sessions = self.zellij_sessions()
             rows = []
             for name, record in data["workspaces"].items():
-                panes = self.panes(name)
+                # A known exited or absent session must not revive stale panes.
+                running = sessions is not None and sessions.get(name) is True
+                panes = [] if sessions is not None and not running else self.panes(name)
                 if panes is None:
                     status = "Unknown"
                 elif panes:
@@ -896,10 +899,14 @@ class Manager:
                     status = "Attached" if clients else "Detached" if clients == 0 else "Unknown"
                     if self.legacy_panes(panes):
                         groups.setdefault(name, []).append("Legacy pane UNKNOWN")
+                elif running:
+                    # The session is alive, so its UI may only be temporarily unreadable.
+                    status = "Unknown"
                 else:
                     status = "Closed" if record.get("closed") else "Stopped"
                 tasks = groups.get(name, [])
-                rows.append(dict(record, id=name, status=status, active=bool(tasks), tasks="; ".join(tasks)))
+                rows.append(dict(record, id=name, status=status, active=running or bool(panes) or bool(tasks),
+                                 tasks="; ".join(tasks)))
             return rows
 
     def workspace_tasks(self, data, live, *, all=False):
@@ -928,7 +935,7 @@ class Manager:
 
     def project_choices(self):
         rows = sorted(self.workspaces(), key=lambda row: (-row.get("opened", 0), row["path"]))
-        items = [(row["id"], " | ".join(filter(None, (row["path"], row["status"], row["tasks"]))))
+        items = [(row["id"], display.pretty_path(row["path"]), row["status"], row["tasks"], row["path"])
                  for row in rows]
         return rows, items
 
@@ -969,14 +976,15 @@ class Manager:
             return renorm_prompt.terminal_ui(draw)
         if not sys.stdin.isatty():
             raise PromptRequired("An interactive confirmation is required")
-        if [value for value, _ in items] == ["confirm", "cancel"]:
+        if [item[0] for item in items] == ["confirm", "cancel"]:
             keys = {"y": "confirm", "n": "cancel"}
             prompt = f"{title} [y/N] "
         else:
-            keys = {value[0]: value for value, _ in items}
+            keys = {item[0][0]: item[0] for item in items}
             choices = "/".join(key.upper() if value == default else key for key, value in keys.items())
             print(title, file=sys.stderr)
-            for key, (_, label) in zip(keys, items):
+            for key, item in zip(keys, items):
+                label = "  ".join(filter(None, item[1:])) if len(item) == 5 else item[1]
                 print(f"  {key}) {label}", file=sys.stderr)
             prompt = f"Choose an option [{choices}]: "
         while True:

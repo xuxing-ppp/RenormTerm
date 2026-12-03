@@ -113,8 +113,10 @@ Projects lists every retained project, ordered by most recent access.
 | Stopped | The project was stopped. |
 | Unknown | The UI or its clients could not be verified. |
 
-Project lists accept `--format table` or `--format tsv`. Terminal status
-describes observed local work. **IDLE** indicates a verified prompt,
+`renorm ls` lists projects with a live session or unverified terminal work;
+`--all` also lists retained inactive projects. Project lists accept
+`--format table` or `--format tsv`. Terminal status describes observed local
+work. **IDLE** indicates a verified prompt,
 **BUSY** indicates detected work, **UNKNOWN** indicates an unverified
 state and **Saved** indicates terminal recovery data.
 

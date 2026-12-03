@@ -17,7 +17,7 @@ for disconnected jobs to keep running. Check these conditions with
 `renorm manage doctor`.
 
 ```bash
-./bin/renorm manage install --shared
+./bin/renorm manage install
 ```
 
 APT changes require sudo authorization. The installer adds a Bash startup
@@ -66,6 +66,26 @@ current zsh session.
 ```zsh
 [[ -r "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.zsh" ]] && source "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.zsh"
 ```
+
+## Install strategies
+
+```bash
+# Automatic selection (default for fresh installations)
+./bin/renorm manage install
+
+# Prefer shared dependencies
+./bin/renorm manage install --shared
+
+# Use private dependencies
+./bin/renorm manage install --private
+```
+
+Auto is the default for a fresh installation. It reuses compatible shared
+tools where allowed, then prefers a private release or Mason; an ordinary
+tool without a private release can use a supported system package manager.
+Available providers depend on the platform and each tool's compatibility.
+Existing saved policies are retained, and Manager Packages can set a Policy
+for an individual tool.
 
 ## Dependency choices
 

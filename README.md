@@ -26,13 +26,30 @@ pick up live terminal jobs and get back to your layout.
 
 ## Quick install
 
-From the RenormTerm checkout on the host where you work, run the command for
-your platform.
+From the RenormTerm checkout on the host where you work, run:
 
 | Host | Install command |
 | --- | --- |
-| Ubuntu 26.04 (x86-64) | `./bin/renorm manage install --shared` |
+| Ubuntu 26.04 (x86-64) | `./bin/renorm manage install` |
 | macOS (Apple Silicon) | `./bin/renorm manage install` |
+
+```bash
+# Automatic selection (default for fresh installations)
+./bin/renorm manage install
+
+# Prefer shared dependencies
+./bin/renorm manage install --shared
+
+# Use private dependencies
+./bin/renorm manage install --private
+```
+
+Auto is the default for a fresh installation. It reuses compatible shared
+tools where allowed, then prefers a private release or Mason; an ordinary
+tool without a private release can use a supported system package manager.
+Available providers depend on the platform and each tool's compatibility.
+Existing saved policies are retained, and Manager Packages can set a Policy
+for an individual tool.
 
 Add `--dry-run` to review the installation plan. A new installation starts
 with Minimal. Use `--preset recommended` for PDF and image previews and the
@@ -339,7 +356,7 @@ Run `renorm projects` or `rp` from a shell for the same project picker, or
 | Command | Result |
 | --- | --- |
 | `renorm projects` / `rp` | Search and open a project. |
-| `renorm ls` | List projects with busy or unverified terminals. |
+| `renorm ls` | List projects with a live session or unverified terminal work. |
 | `renorm ls -a` | List all retained projects. |
 | `renorm close [path]` | Close this client, or close a project with no clients. The last explicit Close saves the layout. |
 | `renorm stop [path]` | Confirm a stop for all clients and stop terminals where supported. Keep the file layout. |

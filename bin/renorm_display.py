@@ -82,6 +82,25 @@ def clip(value, width):
     return "".join(result) + "…"
 
 
+def tail_clip(value, width):
+    """Keep the end of a value, which carries the project name."""
+    if width <= 0:
+        return ""
+    if display_width(value) <= width:
+        return value
+    if width == 1:
+        return "…"
+    result = []
+    remaining = width - 1
+    for cluster in reversed(list(graphemes(value))):
+        cells = cluster_width(cluster)
+        if cells > remaining:
+            break
+        result.append(cluster)
+        remaining -= cells
+    return "…" + "".join(reversed(result))
+
+
 def wrap(value, width):
     line = []
     used = 0

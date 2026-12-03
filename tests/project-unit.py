@@ -15,6 +15,7 @@ sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
+from renorm_display import display_width, tail_clip
 from renorm_manage import Manager
 from renorm_prompt import ESCAPE, PASTE_END, PASTE_START, Prompt
 import renorm_reclaim as reclaim
@@ -56,6 +57,22 @@ class ProjectPickerTests(unittest.TestCase):
         self.rows = [dict(id=f"p{index}", path=str(self.base / f"project-{index}"),
                           status="Stopped", tasks="", opened=index, active=False)
                      for index in range(15)]
+
+    def test_choices_keep_structured_columns_and_raw_path(self):
+        path = Path.home() / "rt-picker" / "project"
+        row = dict(self.rows[0], id="home", path=str(path), status="Detached", tasks="term BUSY")
+        with patch.object(self.manager, "workspaces", return_value=[row]):
+            rows, items = self.manager.project_choices()
+        self.assertEqual(rows, [row])
+        self.assertEqual(items, [("home", "~/rt-picker/project", "Detached", "term BUSY", str(path))])
+
+    def test_tail_clip_keeps_a_wide_project_name(self):
+        for value in ("~/projects/" + "very-long-" * 4 + "target", "~/项目/" + "长路径" * 5 + "名称",
+                      "~/tmp/👩🏽‍💻-project"):
+            clipped = tail_clip(value, 12)
+            self.assertLessEqual(display_width(clipped), 12)
+            self.assertTrue(clipped.startswith("…"))
+            self.assertTrue(clipped.endswith(value.rsplit("/", 1)[1][-2:]))
 
     def test_all_projects_are_listed_most_recent_first(self):
         with patch.object(self.manager, "workspaces", return_value=self.rows), \
@@ -107,6 +124,162 @@ class ProjectPickerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "outside this terminal multiplexer"):
                 self.manager.projects()
         frontend.assert_not_called()
+
+
+class DrawScreen:
+    def __init__(self, height, width, keys):
+        self.height = height
+        self.width = width
+        self.keys = iter(keys)
+        self.rows = [[] for _ in range(height)]
+
+    def getmaxyx(self):
+        return self.height, self.width
+
+    def bkgdset(self, *args):
+        pass
+
+    def erase(self):
+        self.rows = [[] for _ in range(self.height)]
+
+    def addstr(self, y, x, text, style):
+        self.rows[y].append((x, text, style))
+
+    def refresh(self):
+        pass
+
+    def get_wch(self):
+        return next(self.keys)
+
+
+class ProjectPromptTests(unittest.TestCase):
+    def draw(self, items, keys=(ESCAPE,), height=16, width=80):
+        screen = DrawScreen(height, width, keys)
+        with patch("curses.init_pair"), patch("curses.color_pair", side_effect=lambda number: number), \
+                patch("curses.curs_set"), patch("curses.mousemask"):
+            prompt = Prompt(screen, "dark")
+            prompt.choose("Projects", items)
+        return prompt, screen
+
+    @staticmethod
+    def row(screen, y):
+        return "".join(text for _, text, _ in sorted(screen.rows[y]) if text.strip())
+
+    def test_project_columns_headers_and_status_colors(self):
+        items = [("a", "~/projects/attached", "Attached", "", "/home/u/projects/attached"),
+                 ("b", "~/projects/detached", "Detached", "", "/home/u/projects/detached"),
+                 ("c", "~/projects/closed", "Closed", "", "/home/u/projects/closed"),
+                 ("d", "~/projects/stopped", "Stopped", "", "/home/u/projects/stopped"),
+                 ("e", "~/projects/unknown", "Unknown", "", "/home/u/projects/unknown")]
+        prompt, screen = self.draw(items)
+        header = {text: (x, style) for x, text, style in screen.rows[2] if text.strip()}
+        self.assertEqual(header["PROJECT PATH"][0], 5)
+        status_x, _ = header["STATUS"]
+        self.assertEqual(status_x + display_width("STATUS"), screen.width - 1)
+        self.assertNotIn("|", "".join(text for row in screen.rows for _, text, _ in row))
+        expected = ("selected_attached", "detached", "closed", "closed", "unknown")
+        for index, role in enumerate(expected):
+            text = items[index][2]
+            style = next(style for _, value, style in screen.rows[3 + index] if value == text)
+            self.assertEqual(style, prompt.styles[role])
+            self.assertIn(items[index][1], self.row(screen, 3 + index))
+
+    def test_two_column_choices_keep_their_existing_layout(self):
+        _, screen = self.draw([("a", "Alpha"), ("b", "Beta")])
+        self.assertIn("Alpha", self.row(screen, 2))
+        self.assertIn("Beta", self.row(screen, 3))
+        self.assertNotIn("PROJECT PATH", "".join(self.row(screen, y) for y in range(screen.height)))
+
+    def test_search_accepts_both_full_and_pretty_paths(self):
+        item = ("a", "~/projects/foo", "Detached", "", "/home/person/projects/foo")
+        for query in ("/home/person", "~/projects"):
+            with self.subTest(query=query):
+                _, screen = self.draw([item], list(query) + [ESCAPE])
+                self.assertIn("~/projects/foo", self.row(screen, 3))
+                self.assertNotIn("No matches", "".join(self.row(screen, y) for y in range(screen.height)))
+
+    def test_narrow_rows_keep_status_and_project_name_before_tasks(self):
+        path = "~/a/very/long/directory/project-name"
+        tasks = "terminal BUSY (python, node)"
+        item = ("a", path, "Detached", tasks, "/home/person/a/very/long/directory/project-name")
+        _, screen = self.draw([item], height=16, width=40)
+        rendered = self.row(screen, 3)
+        self.assertIn("project-name", rendered)
+        self.assertIn("Detached", rendered)
+        self.assertNotIn("BUSY", rendered)
+        status = next((x, text) for x, text, _ in screen.rows[3] if text == "Detached")
+        self.assertEqual(status[0] + display_width(status[1]), screen.width - 1)
+
+
+class WorkspaceRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="rt-runtime-", dir="/tmp")
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name).resolve()
+        app = SimpleNamespace(ROOT=ROOT, STATE=self.base / "state", CACHE=self.base / "cache",
+                              zellij_env=lambda _: {"ZELLIJ_SOCKET_DIR": str(self.base / "runtime")})
+        self.manager = Manager(app)
+        self.paths = {}
+        self.names = {}
+        with self.manager.locked(write=True) as data:
+            data["version"] = 2
+            for key in ("detached", "attached", "exited", "stopped", "unknown", "residual"):
+                path = self.base / key
+                self.paths[key] = path
+                self.names[key] = self.manager.workspace_name(str(path))
+                data["workspaces"][self.names[key]] = {
+                    "path": str(path), "closed": key == "exited"}
+
+    def rows(self, sessions, panes, clients=None, tasks=None):
+        calls = []
+        clients = clients or {}
+        with patch.object(self.manager, "migrate"), \
+                patch.object(self.manager, "discover"), \
+                patch.object(self.manager, "live", return_value={}), \
+                patch.object(self.manager, "workspace_tasks", return_value=tasks or {}), \
+                patch.object(self.manager, "zellij_sessions", return_value=sessions), \
+                patch.object(self.manager, "panes", side_effect=lambda name: (calls.append(name), panes.get(name))[1]), \
+                patch.object(self.manager, "client_count", side_effect=lambda name: clients.get(name)), \
+                patch.object(self.manager, "legacy_panes", return_value=[]):
+            rows = self.manager.workspaces(all=True)
+        return {row["id"]: row for row in rows}, calls
+
+    def test_live_sessions_are_active_without_tasks_and_stale_panes_are_ignored(self):
+        names = self.names
+        rows, calls = self.rows(
+            {names["detached"]: True, names["attached"]: True, names["exited"]: False},
+            {names["detached"]: [{"id": 1}], names["attached"]: [{"id": 2}],
+             names["exited"]: [{"id": 3}], names["stopped"]: [{"id": 4}]},
+            {names["detached"]: 0, names["attached"]: 2})
+        self.assertEqual((rows[names["detached"]]["status"], rows[names["detached"]]["active"]),
+                         ("Detached", True))
+        self.assertEqual((rows[names["attached"]]["status"], rows[names["attached"]]["active"]),
+                         ("Attached", True))
+        self.assertEqual((rows[names["exited"]]["status"], rows[names["exited"]]["active"]),
+                         ("Closed", False))
+        self.assertEqual((rows[names["stopped"]]["status"], rows[names["stopped"]]["active"]),
+                         ("Stopped", False))
+        self.assertNotIn(names["exited"], calls)
+        self.assertNotIn(names["stopped"], calls)
+
+    def test_live_but_unreadable_ui_stays_active_and_unknown(self):
+        name = self.names["unknown"]
+        rows, _ = self.rows({name: True}, {name: None})
+        self.assertEqual((rows[name]["status"], rows[name]["active"]), ("Unknown", True))
+
+    def test_query_failure_falls_back_to_panes_and_keeps_unknown(self):
+        attached = self.names["attached"]
+        unknown = self.names["unknown"]
+        rows, _ = self.rows(None, {attached: [{"id": 1}], unknown: None},
+                            {attached: 1, unknown: 0})
+        self.assertEqual((rows[attached]["status"], rows[attached]["active"]), ("Attached", True))
+        self.assertEqual((rows[unknown]["status"], rows[unknown]["active"]), ("Unknown", False))
+
+    def test_residual_tasks_keep_stopped_projects_visible(self):
+        name = self.names["residual"]
+        rows, _ = self.rows({}, {}, tasks={name: ["term BUSY"]})
+        self.assertEqual((rows[name]["status"], rows[name]["active"], rows[name]["tasks"]),
+                         ("Stopped", True, "term BUSY"))
 
 
 class CliTests(unittest.TestCase):
