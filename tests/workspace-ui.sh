@@ -121,7 +121,36 @@ SH
             source "$1" 2>/dev/null
             [[ $(rb) == user-rb ]]
         )
-    ' -- "$repo/config/shell/init.zsh" "$temp/project"
+        (
+            renorm() { command renorm projects "$@" }
+            rp() { command renorm projects "$@" }
+            rb() { command renorm browse "$@" }
+            source "$1" 2>/dev/null
+            [[ $functions[renorm] == *"command renorm projects"* ]]
+            [[ $functions[rp] == *"command renorm projects"* ]]
+            [[ $functions[rb] == *"command renorm browse"* ]]
+        )
+        (
+            unfunction rp
+            mkdir "$3"
+            printf "#!/bin/sh\nexit 0\n" >"$3/rp"
+            chmod 700 "$3/rp"
+            path=("$3" $path)
+            rehash
+            source "$1" 2>/dev/null
+            [[ -z ${functions[rp]} ]]
+            [[ $(whence -p rp) == "$3/rp" ]]
+        )
+        (
+            unfunction renorm rp rb 2>/dev/null || true
+            mkdir "$3/legacy"
+            printf "%s\n" "function rb { renorm _browse \"\$@\" }" >"$3/legacy/init.zsh"
+            source "$3/legacy/init.zsh"
+            command cp "$1" "$3/legacy/init.zsh"
+            source "$3/legacy/init.zsh" 2>/dev/null
+            [[ $functions[rb] == *"renorm browse"* ]]
+        )
+    ' -- "$repo/config/shell/init.zsh" "$temp/project" "$temp/zsh-external"
 else
 (
     # Model the installed shell link and reload it after replacing the old init.
@@ -194,6 +223,35 @@ SH
         rb() { printf user-rb; }
         source "$temp/installed-shell/init.bash" 2>/dev/null
         [[ $(rb) == user-rb ]]
+    )
+    (
+        renorm() { command renorm projects "$@"; }
+        rp() { command renorm projects "$@"; }
+        rb() { command renorm browse "$@"; }
+        source "$temp/installed-shell/init.bash" 2>/dev/null
+        [[ $(declare -f renorm) == *'command renorm projects "$@"'* ]]
+        [[ $(declare -f rp) == *'command renorm projects "$@"'* ]]
+        [[ $(declare -f rb) == *'command renorm browse "$@"'* ]]
+    )
+    (
+        unset -f rp
+        mkdir "$temp/bash-external"
+        printf '#!/bin/sh\nexit 0\n' >"$temp/bash-external/rp"
+        chmod 700 "$temp/bash-external/rp"
+        PATH="$temp/bash-external:$PATH"
+        hash -r
+        source "$temp/installed-shell/init.bash" 2>/dev/null
+        [[ -z $(declare -F rp) ]]
+        [[ $(command -v rp) == "$temp/bash-external/rp" ]]
+    )
+    (
+        unset -f renorm rp rb
+        mkdir "$temp/bash-legacy"
+        printf 'rb() { renorm _browse "$@"; }\n' >"$temp/bash-legacy/init.bash"
+        source "$temp/bash-legacy/init.bash"
+        cp "$temp/shell checkout/init.bash" "$temp/bash-legacy/init.bash"
+        source "$temp/bash-legacy/init.bash" 2>/dev/null
+        [[ $(declare -f rb) == *"renorm browse"* ]]
     )
 )
 fi

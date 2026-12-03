@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """RenormTerm Manager entry, reviewed plans and curses smoke tests."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -11,7 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -145,6 +145,35 @@ class ManagerTests(unittest.TestCase):
         self.app.STATE.mkdir(parents=True, exist_ok=True)
         self.catalog = renorm_config.Catalog(ROOT)
         renorm_config.save(self.app, self.catalog.default_config())
+
+    def test_projects_restores_linux_systemd_runtime(self):
+        self.manager.projects = Mock(return_value=0)
+        with patch.object(sys, "argv", ["renorm", "projects"]), patch.dict(
+                os.environ, {"RENORM_SYSTEMD_RUNTIME_DIR": "/run/user/1234",
+                             "XDG_RUNTIME_DIR": "/tmp/private"}):
+            self.assertEqual(self.app.main(), 0)
+            self.assertEqual(os.environ["XDG_RUNTIME_DIR"], "/run/user/1234")
+        self.manager.projects.assert_called_once_with()
+
+    def test_systemd_runtime_is_only_restored_from_workspace_shells(self):
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/tmp/private"}, clear=False):
+            os.environ.pop("RENORM_SYSTEMD_RUNTIME_DIR", None)
+            self.app.restore_systemd_runtime()
+            self.assertEqual(os.environ["XDG_RUNTIME_DIR"], "/tmp/private")
+
+    def test_browse_explains_how_to_load_shell_integration(self):
+        with TemporaryDirectory() as directory:
+            def fake_run(argv, **kwargs):
+                Path(argv[4]).write_bytes(b"cd\0" + os.fsencode(directory) + b"\0")
+                return SimpleNamespace(returncode=0)
+
+            output, error = io.StringIO(), io.StringIO()
+            with patch("os.isatty", return_value=True), \
+                    patch.object(self.app.sp, "run", side_effect=fake_run), \
+                    redirect_stdout(output), redirect_stderr(error):
+                self.assertEqual(self.app.browse(directory), 0)
+        self.assertEqual(output.getvalue().strip(), directory)
+        self.assertIn("load it to use 'rb'", error.getvalue())
 
     def test_manager_pane_requires_the_exact_internal_argument(self):
         panes = [

@@ -362,12 +362,18 @@ def browse(directory="."):
         action, path = parts[:2]
     if action == b"cd":
         print(os.fsdecode(path))
-        print("renorm: shell integration is not loaded; run 'rb' to change the calling shell.",
+        print("renorm: shell integration is not loaded; load it to use 'rb' for directory changes.",
               file=sys.stderr)
         return 0
     if action == b"open":
         return launch(os.fsdecode(path))
     raise RuntimeError("The file browser returned an unknown action")
+
+
+def restore_systemd_runtime():
+    # Workspace shells use a private XDG_RUNTIME_DIR; management needs the user bus.
+    if host.LINUX and (runtime := os.environ.get("RENORM_SYSTEMD_RUNTIME_DIR")):
+        os.environ["XDG_RUNTIME_DIR"] = runtime
 
 
 def graphics_check():
@@ -1942,6 +1948,7 @@ def main():
         parser = argparse.ArgumentParser(prog="renorm projects",
                                          description="Search and open a project.")
         parser.parse_args(args)
+        restore_systemd_runtime()
         return manager().projects()
     if action == "browse":
         parser = argparse.ArgumentParser(prog="renorm browse",
@@ -2206,8 +2213,7 @@ def main():
         if host.DARWIN and action in ("_schedule_reap", "_reap_terminals", "_thaw_terminal", "_thaw_explicit"):
             host.require_managed()
     if management or internal or (action == "doctor" and host.LINUX):
-        if host.LINUX and (systemd_runtime := os.environ.get("RENORM_SYSTEMD_RUNTIME_DIR")):
-            os.environ["XDG_RUNTIME_DIR"] = systemd_runtime
+        restore_systemd_runtime()
         if management:
             return manager().cli(action, args)
         if internal:

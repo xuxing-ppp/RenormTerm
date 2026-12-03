@@ -35,9 +35,12 @@ function __renorm_shell_browse {
 }
 
 function __renorm_function_ours {
-    local body
-    body=$(declare -f "$1" 2>/dev/null) || return 1
-    [[ $body == *"__renorm_shell_browse"* || $body == *"renorm _browse"* || $body == *"renorm browse"* || $body == *"renorm projects"* ]]
+    # Only functions defined by this init file are ours; user wrappers may
+    # legitimately call renorm browse or renorm projects.
+    local source
+    ( shopt -s extdebug
+      read -r _ _ source < <(declare -F "$1") || exit 1
+      [[ $source -ef ${BASH_SOURCE[0]} ]] )
 }
 
 function __renorm_can_define_renorm {

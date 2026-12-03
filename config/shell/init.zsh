@@ -28,8 +28,10 @@ function __renorm_shell_browse {
 }
 
 function __renorm_function_ours {
-    local body=${functions[$1]-}
-    [[ $body == *"__renorm_shell_browse"* || $body == *"renorm _browse"* || $body == *"renorm browse"* || $body == *"renorm projects"* ]]
+    # Only functions defined by this init file are ours; user wrappers may
+    # legitimately call renorm browse or renorm projects.
+    local source=${functions_source[$1]-}
+    [[ -n $source && $source -ef ${(%):-%x} ]]
 }
 
 function __renorm_can_define_renorm {
