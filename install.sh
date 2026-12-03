@@ -25,11 +25,11 @@ while [ "$remaining" -gt 0 ]; do
             remaining=$((remaining - 1))
             ;;
         --yes|--non-interactive)
-            [ "$interaction" != interactive ] || fail "conflicting interaction options"
+            [ "$interaction" = auto ] || fail "conflicting interaction options"
             interaction=automatic
             ;;
         --interactive)
-            [ "$interaction" != automatic ] || fail "conflicting interaction options"
+            [ "$interaction" = auto ] || fail "conflicting interaction options"
             interaction=interactive
             ;;
         --dry-run)

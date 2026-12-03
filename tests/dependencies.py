@@ -189,6 +189,7 @@ class DependencyTests(unittest.TestCase):
         marker.write_text("previous")
         manifest = self.home / "deployment.json"
         manifest.write_text("{}")
+        manifest.chmod(0o600)
         entry = self.public / "renorm"
         target = self.home / "checkout/bin/renorm"
         options = SimpleNamespace(dry_run=False, local=True, archives=None, pilot=True)

@@ -409,6 +409,9 @@ esac
 
         without_tty = run("--archive", str(self.archive))
         self.assertIn("Pass --yes", without_tty.stderr)
+        for flags in (("--yes", "--interactive"), ("--interactive", "--yes")):
+            conflict = run("--archive", str(self.archive), *flags)
+            self.assertIn("conflicting interaction options", conflict.stderr)
         for options in ([], ["--version", "0.1.0"], ["--archive", str(self.archive)]):
             result = run("--preset", "minimal", *options, "--dry-run", "--manual", "--pilot")
             self.assertEqual(result.returncode, 0, result.stderr)
