@@ -78,6 +78,13 @@ class DistributionTests(unittest.TestCase):
                     self.assertIs(meta["dirty"], expected)
                     self.assertEqual(meta["revision"], self.revision)
                     self.assertNotIn("renormterm/bin/not-for-release.py", tar.getnames())
+            allowlist = self.checkout / "scripts/release-files.txt"
+            original_allowlist = allowlist.read_bytes()
+            try:
+                allowlist.write_text("invalid local allowlist\n")
+                self.assertEqual(self.archive.read_bytes(), self.build("official", "pinned").read_bytes())
+            finally:
+                allowlist.write_bytes(original_allowlist)
         finally:
             overlay.write_bytes(original)
             secret.unlink(missing_ok=True)
@@ -181,11 +188,17 @@ class DistributionTests(unittest.TestCase):
             self.assertTrue(deployment.inspect(app)["registered"])
             self.assertEqual(app.renorm_maintenance.locked_update_blockers(app), [])
             current = app.manifest()
-            current["artifact_id"] = "0" * 64
-            app.MANIFEST.write_text(json.dumps(current))
+            app.MANIFEST.write_text(json.dumps(dict(current, artifact_id="0" * 64)))
             with self.assertRaisesRegex(RuntimeError, "different application or artifact"):
                 app.renorm_maintenance.install(app, options)
+            app.MANIFEST.write_text(json.dumps(current))
+            with patch.object(app.renorm_maintenance, "_uninstall_blockers", return_value=[]):
+                plan = app.renorm_maintenance.plan_uninstall(app)
+                app.renorm_maintenance.apply_uninstall(app, plan)
+            self.assertFalse(app.ENTRY.is_symlink())
+            self.assertFalse(app.MANIFEST.exists())
             self.assertTrue((self.root / "bin/renorm").is_file())
+            deployment.verify_tree(self.root, deployment.inspect(app)["artifact"])
 
 
 if __name__ == "__main__":

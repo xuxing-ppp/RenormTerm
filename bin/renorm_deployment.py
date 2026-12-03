@@ -74,14 +74,20 @@ def read_regular(root, name):
         return stream.read(), stat.S_IMODE(mode)
 
 
-def verify_file(name, record, data, mode):
-    if record["mode"] != mode or record["sha256"] != sha256(data):
+def verify_file(name, record, data, mode, *, extracted=False):
+    expected = record["mode"]
+    if extracted:
+        # An extractor may narrow permissions according to the user's umask.
+        mode_matches = not (mode & ~expected) and (mode & 0o100) == (expected & 0o100)
+    else:
+        mode_matches = mode == expected
+    if not mode_matches or record["sha256"] != sha256(data):
         raise RuntimeError(f"Artifact file failed verification: {name}")
 
 
 def verify_tree(root, metadata):
     for name, record in metadata["files"].items():
-        verify_file(name, record, *read_regular(root, name))
+        verify_file(name, record, *read_regular(root, name), extracted=True)
 
 
 def read_json(root, name):

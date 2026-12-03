@@ -54,7 +54,10 @@ def build(args):
         raise RuntimeError("Local builds use development and the current HEAD")
     revision = deployment.git(ROOT, "rev-parse", "--verify", "--end-of-options",
                               (args.revision or "HEAD") + "^{commit}").decode().strip()
-    allowlist = (ROOT / "scripts/release-files.txt").read_text().splitlines()
+    manifest = "scripts/release-files.txt"
+    manifest_data = (deployment.git(ROOT, "cat-file", "blob", f"{revision}:{manifest}")
+                     if args.official else (ROOT / manifest).read_bytes())
+    allowlist = manifest_data.decode().splitlines()
     if not allowlist or sorted(set(allowlist)) != allowlist:
         raise RuntimeError("Release allowlist must be sorted and unique")
     tracked = source_files(ROOT, revision, args.official)
@@ -87,7 +90,7 @@ def build(args):
     with tempfile.TemporaryDirectory(dir=args.output_dir) as temp:
         archive = Path(temp) / target.name
         with archive.open("wb") as output, gzip.GzipFile(
-            filename="", fileobj=output, mtime=0, compresslevel=9
+            filename="", mode="wb", fileobj=output, mtime=0, compresslevel=9
         ) as zipped, tarfile.open(fileobj=zipped, mode="w", format=tarfile.USTAR_FORMAT) as tar:
             for name, (data, mode) in sorted(files.items()):
                 member = tarfile.TarInfo(PREFIX + name)
