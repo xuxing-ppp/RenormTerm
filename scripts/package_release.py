@@ -113,10 +113,11 @@ def sidecar(path):
 
 
 def verify(path):
-    calculated = deployment.sha256(path.read_bytes())
+    data = path.read_bytes()
+    calculated = deployment.sha256(data)
     if sidecar(path).read_text() != f"{calculated}  {path.name}\n":
         raise RuntimeError("Archive SHA-256 does not match")
-    with tarfile.open(path, "r:gz") as tar:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
         members = {}
         for member in tar:
             if (member.type != tarfile.REGTYPE or not member.name.startswith(PREFIX)

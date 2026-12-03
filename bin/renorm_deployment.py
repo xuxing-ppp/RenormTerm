@@ -38,10 +38,12 @@ def artifact_metadata(value):
         raise RuntimeError("Unsupported artifact metadata")
     provenance = value["provenance"]
     version = value["version"]
+    revision = value["revision"]
     if (provenance not in ("official", "local") or type(value["dirty"]) is not bool
             or (provenance == "official" and value["dirty"])
             or not (version_valid(version) or (provenance == "local" and version == "development"))
-            or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", str(value["revision"]))):
+            or not isinstance(revision, str)
+            or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision)):
         raise RuntimeError("Invalid artifact source metadata")
     files = value["files"]
     if not isinstance(files, dict) or "bin/renorm" not in files:
