@@ -132,6 +132,13 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Configuration: minimal", result.stdout)
         self.assertFalse((Path(env["HOME"]) / ".local/bin/renorm").exists())
+        doctor = subprocess.run(
+            [sys.executable, "-B", self.root / "bin/renorm", "manage", "doctor"],
+            env=env, cwd=env["HOME"], capture_output=True, text=True,
+        )
+        self.assertIn("Application ownership: user", doctor.stdout)
+        self.assertIn("Deployment: unregistered", doctor.stdout)
+        self.assertNotIn("Traceback", doctor.stderr)
 
     def load_app(self, env):
         loader = importlib.machinery.SourceFileLoader("distribution_fixture", str(self.root / "bin/renorm"))

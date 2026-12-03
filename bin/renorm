@@ -1811,7 +1811,7 @@ def _doctor(context, full):
         print("macOS preview and Trash helper: missing")
         missing.add("macOS helper")
     try:
-        report = renorm_maintenance._status(context, include_python=False)
+        report = renorm_maintenance._status_with_duplicates(context, include_python=False)
     except (OSError, RuntimeError) as error:
         print("Dependency inventory: unavailable: " + str(error))
     else:

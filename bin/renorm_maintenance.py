@@ -974,8 +974,8 @@ def status(app, config=None, context=None):
         return _status_with_duplicates(Context(app, config, deps=deps))
 
 
-def _status_with_duplicates(context):
-    report = _status(context)
+def _status_with_duplicates(context, *, include_python=True):
+    report = _status(context, include_python=include_python)
     names = context.required | set(context.deps.private_tools())
     duplicates = _inventory(context, context.config, report, names=names)["duplicates"]
     report["duplicates"] = duplicates
