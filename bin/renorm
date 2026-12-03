@@ -14,6 +14,7 @@ import stat
 import subprocess as sp
 import sys
 import tempfile
+import uuid
 
 # The installed entry point runs directly from the application directory.
 sys.dont_write_bytecode = True
@@ -986,7 +987,7 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
                         or not renorm_deps.signature_matches(prior, signature)):
                     blockers.append(f"{name}: existing private release ownership is unverified")
         for name, (method, _package) in actions.items():
-            if method == "manual" and name in required_names:
+            if method == "manual" and name in required:
                 blockers.append(f"{name}: a compatible dependency must be prepared before switching the application")
     options.mason_repairs = mason_repairs
     prune_requested = getattr(options, "prune_unused_private", False)
@@ -1326,6 +1327,11 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
                  and saved.get("verified") == verified and saved.get("releases") == releases)
     if clangd_command and (not scoped or "clangd" in scope):
         unchanged = unchanged and renorm_deps.command_matches(RUNTIME_DATA, "clangd", clangd_command)
+    if prepare:
+        unchanged = unchanged and all(
+            renorm_deps.command_matches(RUNTIME_DATA, name, target)
+            for name, target in choices.items() if not scoped or name in scope
+        )
     selection_unchanged = (sorted(prior_mason) == sorted(mason_selection) if scoped
                            else stamp.is_file() and stamp.read_text() == digest)
     if (selection_unchanged and not private and not drop and not prune_mason and not mason_work
@@ -1510,7 +1516,7 @@ def install_token_write(path, data):
     replace_file(path, (json.dumps(data, indent=2) + "\n").encode(), 0o600)
 
 
-def install_bash_hook(rollback):
+def bash_hook_plan():
     path = (HOME / ".bashrc").resolve()
     existed = path.exists()
     data = path.read_bytes() if existed else b""
@@ -1518,12 +1524,21 @@ def install_bash_hook(rollback):
         return None
     mode = path.stat().st_mode & 0o777 if existed else 0o600
     separator = b"\n" if data and not data.endswith(b"\n") else b""
-    replace_file(path, data + separator + HOOK, mode)
-    if existed:
-        rollback.callback(replace_file, path, data, mode)
-    else:
+    record = {"path": str(path), "separator": bool(separator), "created": not existed}
+    return path, data, data + separator + HOOK, mode, record
+
+
+def install_bash_hook(rollback):
+    plan = bash_hook_plan()
+    if plan is None:
+        return None
+    path, data, updated, mode, record = plan
+    replace_file(path, updated, mode)
+    if record["created"]:
         rollback.callback(path.unlink)
-    return {"path": str(path), "separator": bool(separator), "created": not existed}
+    else:
+        rollback.callback(replace_file, path, data, mode)
+    return record
 
 
 def remove_bash_hook(record, dry_run):
@@ -1597,6 +1612,11 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
             options.plan_deployment["links"][str(path)] = [previous, str(target)]
         if not review or previous != str(target):
             print(f"{path} -> {target}")
+    application = sys.modules[__name__]
+    managed = deployment["owner"] == "renormterm"
+    before_config = renorm_config.snapshot(application) if managed else None
+    if managed and not options.dry_run and os.path.lexists(renorm_maintenance._clean_journal(application)):
+        raise RuntimeError("Recover the interrupted cleanup before installing")
     plan = dependency_plan(options, refresh, refresh_shared)
     if options.dry_run:
         return
@@ -1607,6 +1627,9 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     }
     if deployment["artifact"]:
         info["artifact_id"] = deployment["artifact_id"]
+    if managed:
+        # A runtime-only reinstallation can otherwise leave identical manifest bytes.
+        info["activation"] = uuid.uuid4().hex
     previous = current.get("previous_artifact_id")
     if deployment["owner"] == "renormterm" and renorm_deployment.digest(previous):
         info["previous_artifact_id"] = previous
@@ -1622,7 +1645,7 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     before_packages = deps.mason_receipts() if track_mason else {}
     for name in drop:
         selected.pop(name, None)
-    with RollbackStack() as rollback:
+    with ExitStack() as locks, RollbackStack() as rollback:
         token = getattr(options, "install_token", None)
         token_path = token_data = None
         if token:
@@ -1657,43 +1680,77 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
         temp = setup_runtime(deps, selected, actions, policy, options.local, options.archives, rollback,
                              mason_selection=getattr(options, "mason_selection", None),
                              mason_update_only=bool(getattr(options, "update", False)),
-                             drop=drop, refresh=refresh, prune_mason=prune_mason, **runtime_scope)
+                             drop=drop, refresh=refresh, prune_mason=prune_mason,
+                             **({"prepare": True} if managed else {}), **runtime_scope)
         config_data = getattr(options, "config_data", None)
+        files, runtime = {}, None
+        if managed:
+            if temp is not None:
+                def discard_candidate():
+                    if not renorm_managed.pending(application) and temp.exists():
+                        shutil.rmtree(temp)
+                rollback.callback(discard_candidate)
+            locks.enter_context(renorm_config.locked(application, create=config_data is not None, write=True))
+            if (renorm_config.snapshot(application) != before_config
+                    or getattr(options, "expected_config", before_config) != before_config):
+                raise RuntimeError("Configuration changed in another session; reload before applying")
         if config_data is not None:
-            if hasattr(options, "expected_config"):
-                if renorm_config.snapshot(sys.modules[__name__]) != options.expected_config:
+            if not managed and hasattr(options, "expected_config"):
+                if renorm_config.snapshot(application) != options.expected_config:
                     raise RuntimeError("Configuration changed in another session; reload before applying")
-            previous_config = renorm_config.snapshot(sys.modules[__name__])
+            previous_config = before_config if managed else renorm_config.snapshot(application)
             try:
                 previous_data = json.loads(previous_config) if previous_config else None
             except ValueError:
                 previous_data = None
-            renorm_config.save(sys.modules[__name__], config_data)
-            rollback.callback(renorm_config.restore, sys.modules[__name__], previous_config)
+            if managed:
+                contents = (json.dumps(config_data, indent=2) + "\n").encode()
+                if contents != previous_config:
+                    files["config"] = renorm_managed.activation_file(application, "config", contents)
+            else:
+                renorm_config.save(application, config_data)
+                rollback.callback(renorm_config.restore, application, previous_config)
             if (previous_data is None
                     or previous_data.get("features") != config_data.get("features")
                     or previous_data.get("languages") != config_data.get("languages")):
                 print("Feature and language component changes apply to newly opened workspaces.")
-        if track_mason:
+        names = (getattr(options, "mason_selection", []) or []) if scope is None else mason_work
+        removed = None if scope is None else removed_mason
+        if managed:
+            old_receipt = renorm_managed.dependency_receipt(application)
+            receipts = (old_receipt, old_receipt)
+            if track_mason:
+                receipts = renorm_managed.staged_receipts(application, deps, temp, names,
+                                                         before_packages, removed=removed)
+            if temp is not None:
+                runtime = renorm_managed.runtime_evidence(application, temp, receipts)
+            elif receipts[0] != receipts[1]:
+                files["dependencies"] = renorm_managed.activation_file(
+                    application, "dependencies", receipts[1].encode())
+        elif track_mason:
             previous_mason = json.loads(json.dumps(deps.records.get("mason", {})))
 
             def restore_mason(records):
                 deps.records["mason"] = json.loads(json.dumps(records))
                 deps.store()
 
-            if scope is None:
-                deps.sync_mason_records(getattr(options, "mason_selection", []) or [],
-                                        before=before_packages)
-            else:
-                deps.sync_mason_records(mason_work, before=before_packages, removed=removed_mason)
+            deps.sync_mason_records(names, before=before_packages, removed=removed)
             rollback.callback(restore_mason, previous_mason)
         if host.LINUX:
             hook = current.get("bash_hook")
             if scope is None and not options.pilot and not hook:
-                hook = install_bash_hook(rollback)
+                if managed:
+                    planned = bash_hook_plan()
+                    if planned:
+                        path, before, content, mode, hook = planned
+                        files["bash_hook"] = renorm_managed.activation_file(
+                            application, "bash_hook", content, mode,
+                            expected_path=path, expected_data=None if hook["created"] else before)
+                else:
+                    hook = install_bash_hook(rollback)
             if hook:
                 info["bash_hook"] = hook
-        if scope is None and host.MANAGED:
+        if not managed and scope is None and host.MANAGED:
             control = manager()
             if control.store.exists():
                 control.migrate()
@@ -1701,16 +1758,22 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
         if token_data:
             token_data["manifest"] = hashlib.sha256(manifest_data).hexdigest()
             install_token_write(token_path, token_data)
-        managed = deployment["owner"] == "renormterm"
-        renorm_managed.activate(sys.modules[__name__], current, targets, manifest_data, rollback,
-                                managed=managed)
+        renorm_managed.activate(application, current, targets, manifest_data, rollback,
+                                managed=managed, runtime=runtime, files=files)
         if token_data:
             token_data["state"] = "committed"
             install_token_write(token_path, token_data)
         rollback.pop_all()
     if managed:
-        (STATE / renorm_managed.JOURNAL).unlink()
-    if temp is not None:
+        renorm_managed.recover(application)
+        if scope is None and host.MANAGED:
+            control = manager()
+            if control.store.exists():
+                try:
+                    control.migrate()
+                except (OSError, RuntimeError) as error:
+                    print(f"Deployment completed. Project record migration deferred: {error}", file=sys.stderr)
+    elif temp is not None:
         try:
             shutil.rmtree(temp)
         except OSError as error:
@@ -1876,9 +1939,16 @@ def _doctor(context, full):
 
 
 def clean(dry_run, select=()):
-    if not renorm_deployment.inspect(sys.modules[__name__])["registered"]:
+    app = sys.modules[__name__]
+    if not renorm_deployment.inspect(app)["registered"]:
+        if not manifest() and not select and os.path.lexists(renorm_maintenance._clean_journal(app)):
+            pending = renorm_maintenance._recover_clean(app, dry=dry_run)
+            if dry_run:
+                for path, _mode in pending:
+                    print(f"Interrupted cleanup: {path}")
+            return
         raise RuntimeError("No deployment for this application is registered")
-    return renorm_maintenance.clean(sys.modules[__name__], dry_run, select)
+    return renorm_maintenance.clean(app, dry_run, select)
 
 
 def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_remove_shared=False,

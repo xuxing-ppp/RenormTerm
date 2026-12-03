@@ -3413,7 +3413,7 @@ def _clean_recovery_entries(app, entries):
         if (quarantine.parent != original.parent or prefix is None
                 or quarantine.name[prefix.end():] != original.name):
             raise ValueError(f"quarantine path does not match original: {quarantine} for {original}")
-        paths.append((quarantine, _clean_recovery_allows_directory(app, original)))
+        paths.append((original, quarantine, _clean_recovery_allows_directory(app, original)))
     return paths
 
 
@@ -3442,23 +3442,38 @@ def _recover_clean(app, *, dry=False):
             with os.fdopen(fd, encoding="utf-8") as stream:
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     raise ValueError("expected a regular Clean journal")
-                entries = _clean_recovery_entries(app, json.load(stream))
+                data = json.load(stream)
+            if isinstance(data, list):
+                phase, rows = "deleting", data  # Legacy deletion journal.
+            elif (isinstance(data, dict) and data.keys() == {"phase", "entries"}
+                  and data["phase"] in ("staging", "deleting")):
+                phase, rows = data["phase"], data["entries"]
+            else:
+                raise ValueError("invalid Clean journal")
+            entries = _clean_recovery_entries(app, rows)
             pending = []
-            for quarantine, allow_directory in entries:
+            for original, quarantine, allow_directory in entries:
                 with _open_clean_directory(quarantine.parent) as directory:
                     mode = _clean_recovery_mode(directory, quarantine, allow_directory)
                     if mode is not None:
-                        pending.append((quarantine, allow_directory, mode))
+                        if phase == "staging" and _clean_recovery_mode(directory, original, allow_directory) is not None:
+                            raise ValueError(f"Clean original path was replaced: {original}")
+                        pending.append((original, quarantine, allow_directory, mode))
             if dry:
-                return [(path, mode) for path, _allow_directory, mode in pending]
+                return [(path, mode) for _original, path, _allow_directory, mode in pending]
 
-            # Reopen each parent without following symlinks and delete by name relative to it.
-            for quarantine, allow_directory, _mode in pending:
+            if phase == "staging":
+                pending.reverse()
+            for original, quarantine, allow_directory, _mode in pending:
                 with _open_clean_directory(quarantine.parent) as directory:
                     mode = _clean_recovery_mode(directory, quarantine, allow_directory)
                     if mode is None:
                         continue
-                    if stat.S_ISDIR(mode):
+                    if phase == "staging":
+                        if _clean_recovery_mode(directory, original, allow_directory) is not None:
+                            raise ValueError(f"Clean original path was replaced: {original}")
+                        os.rename(quarantine.name, original.name, src_dir_fd=directory, dst_dir_fd=directory)
+                    elif stat.S_ISDIR(mode):
                         shutil.rmtree(quarantine.name, dir_fd=directory)
                     else:
                         os.unlink(quarantine.name, dir_fd=directory)
@@ -3546,37 +3561,25 @@ def _quarantine(app, paths):
     else:
         raise RuntimeError(f"Recover the existing Clean journal before writing: {journal}")
     app.STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-    app.Manager.write_file(journal, json.dumps(entries, indent=2) + "\n")
-    moved = []
+    def write(phase):
+        app.Manager.write_file(journal, json.dumps({"phase": phase, "entries": entries}, indent=2) + "\n")
+
+    write("staging")
     try:
         for entry in entries:
             path, quarantine = Path(entry["path"]), Path(entry["quarantine"])
-            if not path.exists() and not path.is_symlink():
+            if not os.path.lexists(path):
                 continue
-            if quarantine.exists() or quarantine.is_symlink():
+            if os.path.lexists(quarantine):
                 raise RuntimeError(f"Clean quarantine already exists: {quarantine}")
             path.rename(quarantine)
-            moved.append((path, quarantine))
+        write("deleting")
     except BaseException:
-        for path, quarantine in reversed(moved):
-            with suppress(OSError):
-                quarantine.rename(path)
-        journal.unlink(missing_ok=True)
+        # The journal is authoritative even if the phase write succeeded just
+        # before an error. Recovery preserves it on any uncertain restoration.
+        _recover_clean(app)
         raise
-    remaining = []
-    for path, quarantine in moved:
-        try:
-            if quarantine.is_dir() and not quarantine.is_symlink():
-                shutil.rmtree(quarantine)
-            else:
-                quarantine.unlink()
-        except OSError as error:
-            print(f"Could not remove {quarantine}: {error}", file=sys.stderr)
-            remaining.append({"path": str(path), "quarantine": str(quarantine)})
-    if remaining:
-        app.Manager.write_file(journal, json.dumps(remaining, indent=2) + "\n")
-    else:
-        journal.unlink(missing_ok=True)
+    _recover_clean(app)
 
 
 def _drop_mason_selection(app, names):
@@ -3818,9 +3821,13 @@ def plan_uninstall(app, remove=(), keep=(), remove_shared=(), confirm_shared=Fal
         raise RuntimeError("Deployment points to a different application or artifact")
     if deployment["owner"] == "external":
         raise RuntimeError("The application is externally managed")
+    retry_application = (not current and deployment["owner"] == "renormterm"
+                         and not any(os.path.lexists(path) for path in app.paths()))
     default = DEFAULT_REMOVE | ({"application"} if deployment["owner"] == "renormterm" else set())
     selected = ((default | remove) if current else (remove - {"links"})) - keep
-    if deployment["owner"] != "renormterm" or "links" not in selected:
+    if retry_application and "application" not in keep:
+        selected.add("application")
+    if deployment["owner"] != "renormterm" or ("links" not in selected and not retry_application):
         selected.discard("application")
     items = _category_paths(app, selected) if selected else []
     if "application" in selected:
@@ -3897,8 +3904,19 @@ def apply_uninstall(app, plan, dry_run=False, confirm_shared=False):
         if dry_run or not plan["items"]:
             return plan
         verify()
-        paths = [Path(item["path"]) for item in plan["items"]]
-        _quarantine(app, paths)
+        paths = [Path(item["path"]) for item in plan["items"] if item["category"] != "application"]
+        applications = [Path(item["path"]) for item in plan["items"] if item["category"] == "application"]
+        if applications:
+            deployment = renorm_deployment.inspect(app)
+            if (app.manifest() or deployment["owner"] != "renormterm"
+                    or any(os.path.lexists(path) for path in app.paths())
+                    or not set(applications) <= set(renorm_managed.cleanup_candidates(app, include_retained=True))):
+                raise RuntimeError("Managed application ownership changed after reviewing uninstall")
+            renorm_managed.check_inactive(app, sys.modules[__name__])
+        if paths:
+            _quarantine(app, paths)
+        if applications:
+            _quarantine(app, applications)
         for path in (app.CONFIG, app.STATE):
             with suppress(OSError):
                 path.rmdir()

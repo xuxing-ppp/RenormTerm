@@ -107,8 +107,8 @@ if [ -z "$archive" ]; then
     fetch -o "$archive.sha256" "$url.sha256" || fail "could not download the release checksum"
 fi
 
-# Verify before unpacking. Only regular files under the package prefix may be
-# written, and the same manifest will be checked by the managed deployment.
+# Verify the archive, identity, and payload with the standard library before
+# executing any packaged Python. Deployment verifies again at the copy boundary.
 "$python" -IB -c '
 import hashlib
 import io
@@ -140,6 +140,10 @@ try:
             files[relative] = member
         artifact = files.pop("artifact.json")
         metadata = json.load(tar.extractfile(artifact))
+        identity = metadata.pop("artifact_id")
+        canonical = (json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        if hashlib.sha256(canonical).hexdigest() != identity:
+            raise ValueError("artifact identity does not match its metadata")
         if files.keys() != metadata["files"].keys() or "bin/renorm" not in files:
             raise ValueError("archive members differ from artifact metadata")
         if version and (metadata["provenance"] != "official" or metadata["version"] != version):
@@ -149,10 +153,15 @@ try:
             mode = 0o755 if name == "bin/renorm" else 0o644
             if member.mode != mode:
                 raise ValueError("unexpected archive permissions: " + name)
+            content = tar.extractfile(member).read()
+            if name != "artifact.json":
+                record = metadata["files"][name]
+                if record["mode"] != mode or hashlib.sha256(content).hexdigest() != record["sha256"]:
+                    raise ValueError("artifact file failed verification: " + name)
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("xb") as output:
-                output.write(tar.extractfile(member).read())
+                output.write(content)
             path.chmod(mode)
 except (AttributeError, KeyError, OSError, TypeError, ValueError, tarfile.TarError) as error:
     raise SystemExit("renorm install: " + str(error))

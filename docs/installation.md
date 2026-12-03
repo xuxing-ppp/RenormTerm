@@ -38,8 +38,10 @@ For a registered checkout, run the bootstrap after closing workspaces and
 letting persistent tasks finish. Migration requires a compatible runtime and
 preserves the existing configuration and dependencies. If activation is
 interrupted, rerun the bootstrap with the same archive to recover before
-retrying. Recovery stops when it finds an unexpected change to a recorded link
-or manifest.
+retrying. Managed installs also record the private runtime and user-file changes
+before activating them. Recovery uses the manifest to decide whether to complete
+the operation or restore the previous state. Shared package-manager operations
+remain separate.
 
 For an active managed installation, review and apply application switches
 from outside RenormTerm workspaces:
@@ -63,7 +65,11 @@ transaction. Prepare any incompatible Shared dependency separately before
 upgrading. Rollback checks the current configuration and runtime against the
 previous application. Successful switches retain the active and previous
 versions. Uninstall from an external terminal to remove verified managed
-versions, or use `--keep application` to retain them.
+versions, or use `--keep application` to retain them. If the deployment link
+is already gone after an interrupted uninstall, run `manage clean` from a
+trusted checkout or another RenormTerm copy with the same HOME and XDG paths
+to recover the pending cleanup. If the owned application directory is still
+present, invoke its `bin/renorm manage uninstall` to retry the final removal.
 
 The checkout installation commands below remain available for development.
 

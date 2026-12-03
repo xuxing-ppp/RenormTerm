@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -420,6 +421,28 @@ esac
         self.assertIn("could not resolve", failed.stderr)
         bad = run("--version", "v0.1.0", "--yes", MOCK_BAD_HASH="1")
         self.assertIn("SHA-256 does not match", bad.stderr)
+        marker = Path(env["HOME"]) / "executed-unverified-launcher"
+        launcher = f"from pathlib import Path\nPath({str(marker)!r}).touch()\n".encode()
+        for preserve_member_hash in (True, False):
+            archive = Path(env["HOME"]) / "malformed.tar.gz"
+            with tarfile.open(self.archive) as source, tarfile.open(archive, "w:gz") as target:
+                for member in source:
+                    content = source.extractfile(member).read()
+                    if member.name == "renormterm/bin/renorm":
+                        content = launcher
+                    elif member.name == "renormterm/artifact.json" and not preserve_member_hash:
+                        metadata = json.loads(content)
+                        metadata["files"]["bin/renorm"]["sha256"] = deployment.sha256(launcher)
+                        content = deployment.canonical(metadata)
+                    member.size = len(content)
+                    target.addfile(member, io.BytesIO(content))
+            archive.with_name(archive.name + ".sha256").write_text(
+                f"{deployment.sha256(archive.read_bytes())}  {archive.name}\n")
+            result = run("--archive", str(archive), "--yes", "--dry-run")
+            self.assertNotEqual(result.returncode, 0)
+            expected = "file failed verification" if preserve_member_hash else "identity does not match"
+            self.assertIn(expected, result.stderr)
+            self.assertFalse(marker.exists())
         self.assertFalse((Path(env["XDG_DATA_HOME"]) / "renormterm-app").exists())
         self.assertFalse((Path(env["HOME"]) / ".local/bin/renorm").exists())
 
@@ -455,7 +478,9 @@ esac
                     for label in ("second", "third", "fourth")]
         with patch.dict(os.environ, env, clear=True), patch.object(
             managed, "check_inactive"
-        ) as activity, patch.object(app, "runtime_repairs", return_value={}):
+        ) as activity, patch.object(app, "runtime_repairs", return_value={}), patch.object(
+            managed, "runtime_compatible", return_value=True
+        ):
             initial = self.lifecycle_fixture(app)
             config = app.renorm_config.snapshot(app)
             runtime = app.RUNTIME_DATA.stat().st_ino
@@ -612,6 +637,157 @@ esac
                 self.assertEqual(managed.dependency_receipt(app), '{"mason": {}}' if committed else None)
                 self.assertFalse(stage.exists())
                 self.assertFalse(managed.pending(app))
+
+
+    def test_managed_reinstall_recovers_a_killed_runtime_config_and_receipt_commit(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True), patch.object(managed, "check_inactive"):
+            self.lifecycle_fixture(app)
+            config = app.renorm_config.Catalog(app.ROOT).default_config()
+            config["features"]["git"] = True
+            before_config = app.renorm_config.snapshot(app)
+            old_runtime = (app.RUNTIME_DATA / ".locks").read_bytes()
+            old_receipt = '{"mason": {"before": {}}}'
+            new_receipt = '{"mason": {"after": {}}}'
+            receipt = app.STATE / "dependencies.json"
+            receipt.write_text(old_receipt)
+            before_manifest = app.MANIFEST.read_bytes()
+            root = Path(app.manifest()["root"])
+            bashrc = app.HOME / ".bashrc"
+            initial_bash = b"# Preserve the raw Bash startup bytes \xff"
+            bashrc.write_bytes(initial_bash)
+            bashrc.chmod(0o640)
+            deps = SimpleNamespace(mason_receipts=dict)
+            write = app.replace_file
+
+            def prepare(*args, **kwargs):
+                self.assertTrue(kwargs["prepare"])
+                self.assertTrue(app.RUNTIME_DATA.is_dir())
+                stage = Path(mkdtemp(prefix=".candidate-", dir=app.DATA))
+                (stage / "runtime").mkdir()
+                (stage / "runtime/.locks").write_text("new runtime")
+                return stage
+
+            for commit in (False, True):
+                with self.subTest(commit=commit):
+                    stop = app.MANIFEST if commit else bashrc
+
+                    def kill_after(path, data, mode):
+                        write(path, data, mode)
+                        if path == stop:
+                            os.kill(os.getpid(), signal.SIGKILL)
+
+                    child = os.fork()
+                    if child == 0:
+                        try:
+                            with managed.using_root(app, root), patch.object(
+                                app, "dependency_plan", return_value=(deps, {}, {}, {})
+                            ), patch.object(app, "setup_runtime", side_effect=prepare), patch.object(
+                                managed, "staged_receipts", return_value=(old_receipt, new_receipt)
+                            ), patch.object(app, "replace_file", side_effect=kill_after), patch.object(
+                                app, "host", SimpleNamespace(LINUX=True, MANAGED=False)
+                            ):
+                                # The worker models the Linux Bash hook without accessing systemd.
+                                with app.renorm_maintenance.locked(app):
+                                    app.renorm_maintenance.install(
+                                        app, self.managed_options(config_data=config, pilot=False))
+                        except BaseException:
+                            import traceback
+                            traceback.print_exc()
+                        finally:
+                            os._exit(99)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+                    self.assertTrue(managed.pending(app))
+                    self.assertEqual(receipt.read_text(), new_receipt)
+                    self.assertEqual(bashrc.read_bytes(), initial_bash + b"\n" + app.HOOK)
+                    if not commit:
+                        self.assertEqual(app.MANIFEST.read_bytes(), before_manifest)
+                    with managed.using_root(app, root), app.renorm_maintenance.locked(app):
+                        self.assertFalse(managed.pending(app))
+                    self.assertEqual(receipt.read_text(), new_receipt if commit else old_receipt)
+                    self.assertEqual(bashrc.read_bytes(),
+                                     initial_bash + b"\n" + app.HOOK if commit else initial_bash)
+                    self.assertEqual(bashrc.stat().st_mode & 0o777, 0o640)
+                    self.assertEqual((app.RUNTIME_DATA / ".locks").read_bytes(),
+                                     b"new runtime" if commit else old_runtime)
+                    self.assertEqual(app.renorm_config.snapshot(app),
+                                     (json.dumps(config, indent=2) + "\n").encode() if commit else before_config)
+                    self.assertFalse(list(app.DATA.glob(".candidate-*")))
+
+    def test_runtime_reuse_checks_required_recorded_tools_without_discovery(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        import renorm_deps
+        app.RUNTIME_DATA.mkdir(parents=True)
+        tool = app.RUNTIME_DATA / "core-tool"
+        tool.touch(mode=0o700)
+        selection = {"selected": {"core": "core-tool", "disabled": "missing"}}
+        deps = SimpleNamespace(
+            catalog=SimpleNamespace(required_tools=lambda *args: {"core", "compiler"}),
+            names=["core", "disabled"], mason={"compiler": {"executable": "compiler"}},
+            libraries={}, observation=nullcontext, mason_selection=lambda: ["compiler"],
+            _mason_probe=lambda *args: ("valid", True),
+        )
+        with patch.object(renorm_deps, "Dependencies", return_value=deps):
+            deps.check = lambda *args: ("invalid", "requires a newer version")
+            self.assertFalse(managed.runtime_compatible(app, {}, selection))
+            deps.check = lambda name, path: ("compatible", "") if path == tool else self.fail(name)
+            self.assertFalse(managed.runtime_compatible(app, {}, {"selected": {}}))
+            self.assertFalse(managed.runtime_compatible(app, {}, selection))
+            wrapper = app.RUNTIME_DATA / "commands/core"
+            wrapper.parent.mkdir()
+            wrapper.write_text(renorm_deps.command_script("core", "core-tool"))
+            wrapper.chmod(0o700)
+            self.assertTrue(managed.runtime_compatible(app, {}, selection))
+            deps._mason_probe = lambda *args: ("missing", False)
+            self.assertFalse(managed.runtime_compatible(app, {}, selection))
+
+    def test_uninstall_quarantine_rollback_failure_preserves_evidence_and_can_retry(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True), patch.object(managed, "check_inactive"), patch.object(
+            app.renorm_maintenance, "_uninstall_blockers", return_value=[]
+        ):
+            self.lifecycle_fixture(app)
+            root = Path(app.manifest()["root"])
+            target = self.altered_artifact("uninstall-failure", "config/tmux.conf")
+            extra = managed.stage(app, target, deployment.read_json(target, deployment.ARTIFACT), dry_run=False)
+            with managed.using_root(app, root):
+                plan = app.renorm_maintenance.plan_uninstall(app, keep={"runtime", "cache", "state"})
+                journal = app.renorm_maintenance._clean_journal(app)
+                rename = Path.rename
+                renamed = []
+
+                def fail_second(source, destination):
+                    if source in {root, extra}:
+                        if renamed:
+                            raise OSError("second artifact rename failed")
+                        renamed.append(source)
+                    return rename(source, destination)
+
+                actual_rename = os.rename
+
+                def fail_restore(source, destination, **kwargs):
+                    if "src_dir_fd" in kwargs:
+                        raise OSError("rollback rename failed")
+                    return actual_rename(source, destination, **kwargs)
+
+                with patch.object(Path, "rename", fail_second), patch.object(os, "rename", fail_restore):
+                    with self.assertRaisesRegex(RuntimeError, "rollback rename failed"):
+                        app.renorm_maintenance.apply_uninstall(app, plan)
+                self.assertFalse(app.MANIFEST.exists())
+                self.assertFalse(app.ENTRY.is_symlink())
+                self.assertEqual(json.loads(journal.read_text())["phase"], "staging")
+                self.assertFalse(renamed[0].exists())
+                with managed.using_root(app, self.checkout.resolve()):
+                    app.clean(False)
+                self.assertTrue(root.exists() and extra.exists())
+                retry = app.renorm_maintenance.plan_uninstall(app)
+                app.renorm_maintenance.apply_uninstall(app, retry)
+                self.assertFalse(root.exists() or extra.exists() or journal.exists())
+                self.assertTrue(app.RUNTIME_DATA.is_dir())
 
 
 

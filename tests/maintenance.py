@@ -761,7 +761,14 @@ class MaintenanceTests(unittest.TestCase):
         self.save_config()
         link, staging, package = self.mason_clean_fixture()
         rename = Path.rename
+        rename_at = os.rename
         operations = []
+        restored = []
+
+        def restore_relative(source, destination, **kwargs):
+            if "src_dir_fd" in kwargs:
+                restored.append((source, destination))
+            return rename_at(source, destination, **kwargs)
 
         def fail_package(path, destination):
             operations.append((path, Path(destination)))
@@ -770,12 +777,11 @@ class MaintenanceTests(unittest.TestCase):
             return rename(path, destination)
 
         plan = maintenance.plan_clean(self.app)
-        with patch.object(Path, "rename", fail_package):
+        with patch.object(Path, "rename", fail_package), patch.object(os, "rename", restore_relative):
             with self.assertRaisesRegex(OSError, "package rename"):
                 maintenance.apply_clean(self.app, plan)
-        self.assertEqual([path for path, _ in operations[:3]], [link, staging, package])
-        self.assertEqual(operations[3:],
-                         [(operations[1][1], staging), (operations[0][1], link)])
+        self.assertEqual([path for path, _ in operations], [link, staging, package])
+        self.assertEqual(restored, [(operations[1][1].name, staging.name), (operations[0][1].name, link.name)])
         self.assertEqual(link.resolve(), (package / "ruff").resolve())
         self.assertEqual((staging / "download").read_text(), "pending")
         self.assertTrue(self.deps().mason_owned("ruff"))
@@ -822,7 +828,9 @@ with patch.object(Path, "rename", interrupted):
             with self.assertRaisesRegex(InterruptedError, "worker exited"):
                 maintenance.apply_clean(self.app, plan)
         journal = maintenance._clean_journal(self.app)
-        entries = json.loads(journal.read_text())
+        record = json.loads(journal.read_text())
+        self.assertEqual(record["phase"], "staging")
+        entries = record["entries"]
         self.assertEqual([Path(entry["path"]) for entry in entries], [link, staging, package])
         self.assertFalse(link.is_symlink())
         self.assertFalse(staging.exists())

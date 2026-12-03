@@ -1,6 +1,8 @@
 """Stage verified application versions and recover an interrupted activation."""
 
 from contextlib import contextmanager
+import base64
+import ctypes
 import fcntl
 import json
 import re
@@ -9,6 +11,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+import subprocess
 import tempfile
 
 import renorm_deployment as deployment
@@ -108,6 +111,74 @@ def directory_identity(path):
     return [info.st_dev, info.st_ino]
 
 
+def activation_paths(app):
+    return {
+        "config": app.CONFIG / "config.json",
+        "dependencies": app.STATE / "dependencies.json",
+        "bash_hook": (app.HOME / ".bashrc").resolve(),
+    }
+
+
+def file_state(path):
+    try:
+        data, mode = deployment.read_regular(path.parent, path.name)
+    except FileNotFoundError:
+        return None
+    return {"data": base64.b64encode(data).decode("ascii"), "mode": mode}
+
+
+def activation_file(app, name, data, mode=0o600, *, expected_path=None, expected_data=...):
+    path = activation_paths(app)[name]
+    before = file_state(path)
+    original = None if before is None else base64.b64decode(before["data"])
+    if (expected_path is not None and path != expected_path
+            or expected_data is not ... and original != expected_data):
+        raise RuntimeError(f"Application file changed after planning: {path}")
+    return {"path": str(path), "before": before,
+            "after": {"data": base64.b64encode(data).decode("ascii"), "mode": mode}}
+
+
+def activation_files(app, entries):
+    """Validate all file snapshots and their fixed destination paths before writing."""
+    if not isinstance(entries, dict):
+        raise RuntimeError("Invalid application file evidence")
+    paths = activation_paths(app)
+    validated = []
+    for name, entry in entries.items():
+        path = paths.get(name)
+        if (path is None or not isinstance(entry, dict) or entry.keys() != {"path", "before", "after"}
+                or entry["path"] != str(path)):
+            raise RuntimeError("Invalid application file evidence")
+        for state in (entry["before"], entry["after"]):
+            if state is None:
+                continue
+            if (not isinstance(state, dict) or state.keys() != {"data", "mode"}
+                    or type(state["mode"]) is not int or not 0 <= state["mode"] <= 0o777
+                    or not isinstance(state["data"], str)):
+                raise RuntimeError(f"Invalid application file snapshot: {path}")
+            try:
+                base64.b64decode(state["data"], validate=True)
+            except ValueError as error:
+                raise RuntimeError(f"Invalid application file data: {path}") from error
+        current = file_state(path)
+        if current not in (entry["before"], entry["after"]):
+            raise RuntimeError(f"Application file changed during activation: {path}")
+        validated.append((path, entry, current))
+    return validated
+
+
+def finish_files(app, entries, committed):
+    for path, entry, current in activation_files(app, entries):
+        expected = entry["after" if committed else "before"]
+        if current != expected:
+            if file_state(path) != current:
+                raise RuntimeError(f"Application file changed during activation: {path}")
+            if expected is None:
+                app.restore_file(path, None)
+            else:
+                app.restore_file(path, base64.b64decode(expected["data"]), expected["mode"])
+
+
 def dependency_receipt(app):
     path = app.STATE / "dependencies.json"
     if not os.path.lexists(path):
@@ -201,7 +272,8 @@ def recover(app):
         return
     record = deployment.read_json(app.STATE, JOURNAL)
     fields = {"artifact_id", "old_root", "old_manifest", "new_manifest", "previous"}
-    if not isinstance(record, dict) or set(record) not in (fields, fields | {"runtime"}):
+    if (not isinstance(record, dict) or not fields <= record.keys()
+            or record.keys() - fields - {"runtime", "files"}):
         raise RuntimeError("Invalid application activation journal")
     identity = record["artifact_id"]
     target = version_path(app, identity)
@@ -234,10 +306,18 @@ def recover(app):
     expected = {path: str(after) if committed else before[str(path)]
                 for path, after in targets.items()}
     runtime = record.get("runtime")
-    if (observed != expected or runtime and not committed) and old_root and old_root != str(target):
+    if (runtime and not committed) or (observed != expected and old_root and old_root != str(target)):
         import renorm_maintenance as maintenance
         check_inactive(app, maintenance)
-    if runtime is not None:
+    files = record.get("files")
+    if files is not None:
+        import renorm_config
+        with renorm_config.locked(app, write=True):
+            activation_files(app, files)
+            if runtime is not None:
+                finish_runtime(app, runtime, committed)
+            finish_files(app, files, committed)
+    elif runtime is not None:
         finish_runtime(app, runtime, committed)
     for path, value in expected.items():
         if observed[path] != value:
@@ -245,7 +325,7 @@ def recover(app):
     (app.STATE / JOURNAL).unlink()
 
 
-def activate(app, current, targets, data, rollback, *, managed=False, runtime=None):
+def activate(app, current, targets, data, rollback, *, managed=False, runtime=None, files=None):
     previous = manifest_bytes(app)
     links = {}
     for path, target in targets.items():
@@ -266,6 +346,10 @@ def activate(app, current, targets, data, rollback, *, managed=False, runtime=No
         }
         if runtime is not None:
             evidence["runtime"] = runtime
+        if files:
+            if any(entry["before"] != observed for _, entry, observed in activation_files(app, files)):
+                raise RuntimeError("Application files changed after staging")
+            evidence["files"] = files
         app.install_token_write(receipt, evidence)
 
         def settle():
@@ -282,6 +366,9 @@ def activate(app, current, targets, data, rollback, *, managed=False, runtime=No
         app.switch_runtime(app.DATA / runtime["name"])
         if old != new:
             app.restore_file(app.STATE / "dependencies.json", new.encode() if new is not None else None)
+    if files:
+        rollback.callback(finish_files, app, files, False)
+        finish_files(app, files, True)
     for path, target in targets.items():
         original = links[str(path)]
         if original != str(target):
@@ -553,11 +640,12 @@ def mason_before_upgrade(app, deps, names):
     return packages
 
 
-def staged_receipts(app, deps, temp, names, before):
+def staged_receipts(app, deps, temp, names, before, *, removed=()):
     old = dependency_receipt(app)
     live = app.RUNTIME_DATA
     try:
-        app.RUNTIME_DATA = temp / "runtime"
+        if temp is not None:
+            app.RUNTIME_DATA = temp / "runtime"
         after = deps.mason_receipts()
     finally:
         app.RUNTIME_DATA = live
@@ -565,13 +653,62 @@ def staged_receipts(app, deps, temp, names, before):
         if not deps.mason_owned(name, before):
             if after.get(name, {}).get("receipt_sha256") != package["receipt_sha256"]:
                 raise RuntimeError(f"The target would change the user-owned Mason package {name}")
-    changed = deps.sync_mason_records(names, before=before, removed=set(), packages=after, persist=False)
+    removed = None if removed is None else set(removed)
+    changed = deps.sync_mason_records(names, before=before, removed=removed, packages=after, persist=False)
     return old, json.dumps(deps.records, indent=2) + "\n" if changed else old
+
+
+def runtime_compatible(app, config, selection):
+    """Probe only the required, recorded tools on the reuse path."""
+    import renorm_deps
+
+    if not isinstance(selection, dict) or not isinstance(selection.get("selected"), dict):
+        return False
+    deps = renorm_deps.Dependencies(app)
+    required = deps.catalog.required_tools(config, "darwin" if app.host.DARWIN else "linux")
+    choices = selection["selected"]
+    try:
+        with deps.observation():
+            commands = app.RUNTIME_DATA / "commands"
+            if commands.is_symlink():
+                return False
+            for name in sorted(required & set(deps.names)):
+                value = choices.get(name)
+                if not isinstance(value, str):
+                    return False
+                path = app.RUNTIME_DATA / value
+                if not path.is_file() or not os.access(path, os.X_OK) or deps.check(name, path)[1]:
+                    return False
+                if not renorm_deps.command_matches(app.RUNTIME_DATA, name, value):
+                    return False
+            mason = set(deps.mason_selection() or ())
+            for name in sorted(required & deps.mason.keys()):
+                executable = deps.mason[name]["executable"]
+                value = choices.get(name)
+                if value is None and name in mason:
+                    value = "mason/bin/" + executable
+                value = value or shutil.which(executable, path=deps.env["PATH"])
+                if not value:
+                    return False
+                path = app.RUNTIME_DATA / value
+                probe = deps._mason_probe if path.is_relative_to(app.RUNTIME_DATA) else deps.external_mason_probe
+                if not probe(name, path)[1]:
+                    return False
+                if (os.path.lexists(commands / executable) or name == "clangd" and choices.get(name)):
+                    if not renorm_deps.command_matches(app.RUNTIME_DATA, executable, value):
+                        return False
+            for library in deps.libraries.values():
+                ctypes.CDLL(library)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return False
+    return True
 
 
 def change_version(app, current, source, metadata, options, maintenance, *, rollback_version=False):
     import renorm_config
 
+    if os.path.lexists(maintenance._clean_journal(app)):
+        raise RuntimeError("Recover the interrupted cleanup before switching the application")
     if any(path.is_symlink() for path in (app.CONFIG, app.DATA, app.STATE, app.CACHE, app.RUNTIME_DATA)):
         raise RuntimeError("An XDG RenormTerm directory is itself a symlink")
     active, old = active_version(app, current)
@@ -596,12 +733,9 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
     with using_root(app, source):
         stamp = app.RUNTIME_DATA / ".locks"
         selection = app.Manager.read_json(app.RUNTIME_DATA / "dependencies.json")
-        missing = (selection is None or any(
-            not isinstance(path, str) or not (app.RUNTIME_DATA / path).is_file()
-            for path in (selection.get("selected") or {}).values()
-        ))
-        if (drift or missing or not stamp.is_file() or stamp.is_symlink()
-                or stamp.read_text() != app.lock_hash() or any(app.runtime_repairs(None).values())):
+        if (drift or not stamp.is_file() or stamp.is_symlink()
+                or stamp.read_text() != app.lock_hash() or any(app.runtime_repairs(None).values())
+                or not runtime_compatible(app, config, selection)):
             if drift:
                 print("Changed runtime inputs: " + ", ".join(drift))
             settings = maintenance._install_options(
