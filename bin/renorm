@@ -830,7 +830,8 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
         release = deps.releases.get(name)
         mode = tool_policy(name)
         if (name in conflicts and release and mode == "shared" and name not in overrides
-                and not (options.update or options.local or options.dry_run) and sys.stdin.isatty()):
+                and not (options.update or options.local or options.dry_run
+                         or getattr(options, "yes", False)) and sys.stdin.isatty()):
             choice = input(f"{name} is incompatible. Use [p]rivate or [m]anual (m): ").strip().lower()
             mode = "private" if choice == "p" else "manual"
             overrides[name] = mode

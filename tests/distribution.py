@@ -222,6 +222,10 @@ class DistributionTests(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True), patch.object(
             app, "dependency_plan", return_value=(None, {}, {}, {})
         ) as plan, patch.object(app, "setup_runtime", return_value=None) as runtime:
+            with patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="n"):
+                with self.assertRaisesRegex(RuntimeError, "Deployment cancelled"):
+                    managed.deploy(app, self.managed_options(local=True, yes=False))
+            self.assertFalse(managed.store(app).exists())
             managed.deploy(app, self.managed_options())
             recorded = app.MANIFEST.read_bytes()
             target = Path(app.manifest()["root"])
@@ -357,7 +361,12 @@ class DistributionTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "interrupted"):
                 managed.activate(app, current, targets, record, rollback, managed=True)
         self.assertTrue(managed.pending(app))
-        managed.recover(app)
+        with patch.object(managed, "check_inactive", side_effect=RuntimeError("active workspace")):
+            with self.assertRaisesRegex(RuntimeError, "active workspace"):
+                managed.recover(app)
+        self.assertTrue(managed.pending(app))
+        with patch.object(managed, "check_inactive"):
+            managed.recover(app)
         self.assertEqual({p: p.readlink() for p in previous}, previous)
         self.assertEqual(app.manifest(), current)
         rollback = app.RollbackStack()

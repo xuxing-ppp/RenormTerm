@@ -151,10 +151,14 @@ def recover(app):
         if observed[path] not in (before[str(path)], str(after)):
             raise RuntimeError(f"Deployment link changed during activation: {path}")
     committed = digest == record["new_manifest"]
-    for path, after in targets.items():
-        expected = str(after) if committed else before[str(path)]
-        if observed[path] != expected:
-            replace_link(app, path, observed[path], expected)
+    expected = {path: str(after) if committed else before[str(path)]
+                for path, after in targets.items()}
+    if observed != expected and old_root and old_root != str(target):
+        import renorm_maintenance as maintenance
+        check_inactive(app, maintenance)
+    for path, value in expected.items():
+        if observed[path] != value:
+            replace_link(app, path, observed[path], value)
     (app.STATE / JOURNAL).unlink()
 
 
@@ -297,11 +301,12 @@ def deploy_locked(app, source, metadata, options, maintenance):
             raise RuntimeError("Registered application links are incomplete")
         print(f"Already deployed: {destination}")
         return 0
+    if current or app.RUNTIME_DATA.exists():
+        check_inactive(app, maintenance)
     if current:
         if (options.preset or options.mode or options.dep or options.feature
                 or options.language or options.component or options.archives or options.local):
             raise RuntimeError("Checkout migration preserves the existing configuration and dependencies")
-        check_inactive(app, maintenance)
         stamp = app.RUNTIME_DATA / ".locks"
         if (not stamp.is_file() or stamp.is_symlink() or stamp.read_text() != app.lock_hash()
                 or any(app.runtime_repairs(None).values())):
@@ -310,8 +315,9 @@ def deploy_locked(app, source, metadata, options, maintenance):
         for name in ("deps/catalog.json", "deps/compatibility.json", "deps/tools.json", "deps/apt.txt"):
             if (Path(old_root) / name).read_bytes() != (source / name).read_bytes():
                 raise RuntimeError(f"Runtime dependency contract changed: {name}")
-    if current and not options.dry_run and not options.yes:
-        if input(f"Migrate the checkout deployment to {destination}? [y/N] ").strip().lower() not in ("y", "yes"):
+    if not options.dry_run and not options.yes and (current or options.local):
+        action = "Migrate the checkout deployment" if current else "Deploy using the prepared runtime"
+        if input(f"{action} to {destination}? [y/N] ").strip().lower() not in ("y", "yes"):
             raise RuntimeError("Deployment cancelled")
     stage(app, source, metadata, dry_run=options.dry_run)
     if current:

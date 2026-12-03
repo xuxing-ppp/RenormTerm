@@ -84,7 +84,7 @@ expected_version=
 if [ -z "$archive" ]; then
     command -v curl >/dev/null 2>&1 || fail "curl is required to download a release"
     base=https://github.com/xuxing-ppp/RenormTerm/releases
-    fetch() { curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 "$@"; }
+    fetch() { curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 "$@"; }
     if [ -z "$version" ]; then
         location=$(fetch -o /dev/null -w '%{url_effective}' "$base/latest") ||
             fail "could not resolve the latest GitHub Release"
