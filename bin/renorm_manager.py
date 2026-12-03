@@ -24,6 +24,7 @@ import time
 from types import SimpleNamespace
 
 import renorm_config
+import renorm_deployment
 import renorm_deps
 import renorm_maintenance
 
@@ -173,27 +174,8 @@ def stale_record(app, session=None):
 
 
 def revision(app):
-    """Return the checked-out revision summary without failing outside git."""
-    try:
-        result = sp.run(["git", "-C", str(app.ROOT), "describe", "--tags", "--always", "--dirty"],
-                        capture_output=True, text=True, timeout=3)
-        if result.returncode == 0 and result.stdout.strip():
-            return result.stdout.strip()
-    except (OSError, sp.SubprocessError):
-        pass
-    try:
-        return app.manifest().get("revision", "unrecorded")[:12]
-    except (OSError, ValueError, RuntimeError, AttributeError):
-        return "unrecorded"
-
-
-def branch(app):
-    try:
-        result = sp.run(["git", "-C", str(app.ROOT), "branch", "--show-current"],
-                        capture_output=True, text=True, timeout=3)
-        return result.stdout.strip() or None
-    except (OSError, sp.SubprocessError):
-        return None
+    deployment = renorm_deployment.inspect(app)
+    return renorm_deployment.revision_info(app, deployment)["summary"]
 
 
 def terminal_parts(pane):

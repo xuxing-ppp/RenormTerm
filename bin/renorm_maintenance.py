@@ -24,6 +24,7 @@ import uuid
 
 import renorm_config
 import renorm_deps
+import renorm_deployment
 import renorm_python
 
 
@@ -47,6 +48,11 @@ def locked(app):
     fd = os.open(app.STATE, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        if hasattr(app, "manifest"):
+            current = app.manifest()
+            deployment = renorm_deployment.inspect(app, current)
+            if deployment["artifact"] or current.get("artifact_id") or deployment["owner"] == "external":
+                renorm_deployment.check_install(app, current, deployment)
         # A killed package removal must be resolved before any other writer
         # continues.  Recovery is deliberately conservative: if it cannot
         # prove that a path was restored, it keeps the backups and journal.
@@ -222,7 +228,7 @@ def set_python(app, value, dry_run=False):
         renorm_config.save(app, config)
         try:
             if (app.MANIFEST.is_file() and not app.MANIFEST.is_symlink()
-                    and app.manifest().get("root") == str(app.ROOT)):
+                    and renorm_deployment.inspect(app)["registered"]):
                 manifest = app.manifest()
                 manifest["python"] = info["path"]
                 app.Manager.write_file(app.MANIFEST, json.dumps(manifest, indent=2) + "\n")
@@ -1403,15 +1409,16 @@ def print_update_plan(app, plan):
 def locked_update_blockers(app):
     """Return reasons a locked runtime update cannot proceed."""
     try:
-        result = sp.run(["git", "--no-optional-locks", "-C", str(app.ROOT), "status", "--porcelain"],
-                        capture_output=True, text=True, timeout=5)
-    except (OSError, sp.SubprocessError) as error:
-        return ["Cannot inspect the RenormTerm Git worktree: " + str(error)]
-    if result.returncode:
-        return ["Cannot inspect the RenormTerm Git worktree: "
-                + (result.stderr.strip() or f"exit {result.returncode}")]
-    return (["Commit local changes before applying a locked update."]
-            if result.stdout.strip() else [])
+        current = app.manifest() if hasattr(app, "manifest") else {}
+        deployment = renorm_deployment.inspect(app, current)
+        renorm_deployment.check_install(app, current, deployment)
+        if deployment["kind"] == "artifact":
+            return []
+        renorm_deployment.revision_info(app, deployment, strict=True, display=False)
+        status = renorm_deployment.git(app.ROOT, "status", "--porcelain")
+    except (OSError, RuntimeError, sp.SubprocessError) as error:
+        return [str(error)]
+    return ["Commit local changes before applying a locked update."] if status.strip() else []
 
 
 def plan_update(app, only=None):
@@ -3787,13 +3794,21 @@ def plan_uninstall(app, remove=(), keep=(), remove_shared=(), confirm_shared=Fal
         raise RuntimeError("Shared removal is unavailable for: "
                            + ", ".join(sorted(set(shared) - eligible)))
     current = app.manifest() if hasattr(app, "manifest") else {}
-    if current and current.get("root") != str(app.ROOT):
-        raise RuntimeError("Deployment points to a different checkout")
+    deployment = renorm_deployment.inspect(app, current)
+    if current and not deployment["registered"]:
+        raise RuntimeError("Deployment points to a different application or artifact")
+    if deployment["owner"] == "external":
+        raise RuntimeError("The application is externally managed")
     selected = ((DEFAULT_REMOVE | remove) if current else (remove - {"links"})) - keep
     items = _category_paths(app, selected) if selected else []
     if "links" in selected:
         links = [path for path in app.paths() if app.owned_link(path, current.get("links", {}))]
         items.extend(_clean_item("links", path, "Deployment link") for path in links)
+    if deployment["artifact"] and any(
+        item["category"] != "links" and app.ROOT.is_relative_to(Path(item["path"]).resolve())
+        for item in items
+    ):
+        raise RuntimeError("Uninstall paths overlap the application directory")
     removing_runtime = any(item["category"] == "runtime" for item in items)
     private = sorted(deps.private_tools()) if removing_runtime else []
     manual_mason = _unowned_uninstall_mason(deps) if removing_runtime else []

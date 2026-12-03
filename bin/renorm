@@ -15,12 +15,13 @@ import subprocess as sp
 import sys
 import tempfile
 
-# The installed entry point runs from the checkout.
+# The installed entry point runs directly from the application directory.
 sys.dont_write_bytecode = True
 
 import renorm_brew
 import renorm_config
 import renorm_deps
+import renorm_deployment
 import renorm_image
 import renorm_keys
 import renorm_maintenance
@@ -1527,6 +1528,12 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     if MANIFEST.is_symlink():
         raise RuntimeError(f"Unsafe manifest path: {MANIFEST}")
     current = manifest()
+    deployment = renorm_deployment.inspect(sys.modules[__name__], current)
+    renorm_deployment.check_install(sys.modules[__name__], current, deployment)
+    source = renorm_deployment.revision_info(
+        sys.modules[__name__], deployment, strict=not options.dry_run, display=False)
+    if deployment["artifact"] and not options.dry_run:
+        renorm_deployment.verify_tree(ROOT, deployment["artifact"])
     known = current.get("links", {})
     review = getattr(options, "manager_apply", False)
     if review:
@@ -1534,7 +1541,10 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
             if (RUNTIME_DATA / filename).is_symlink():
                 raise RuntimeError(f"Unsafe runtime state file: {RUNTIME_DATA / filename}")
     if review:
-        options.plan_deployment = {"manifest": current, "links": {}}
+        options.plan_deployment = {
+            "manifest": current, "links": {}, "root": deployment["root"],
+            "artifact_id": deployment["artifact_id"], "revision": source["revision"],
+        }
     for path, target in paths().items():
         if (path.exists() or path.is_symlink()) and not owned_link(path, known):
             raise RuntimeError(f"Conflicting unowned path: {path}")
@@ -1546,10 +1556,13 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     plan = dependency_plan(options, refresh, refresh_shared)
     if options.dry_run:
         return
-    commit = run("git", "-C", ROOT, "rev-parse", "--verify", "HEAD", capture_output=True, text=True)
-    info = {"root": str(ROOT), "revision": commit.stdout.strip(), "links": {
-        str(path): str(target) for path, target in paths().items()
-    }}
+    info = {
+        "root": deployment["root"], "revision": source["revision"],
+        "application_owner": deployment["owner"],
+        "links": {str(path): str(target) for path, target in paths().items()},
+    }
+    if deployment["artifact"]:
+        info["artifact_id"] = deployment["artifact_id"]
     info["python"] = (getattr(options, "python_record", None)
                       or (current.get("python") if review else None) or sys.executable)
     deps, selected, actions, policy = plan
@@ -1675,6 +1688,19 @@ def doctor(full=False):
 
 def _doctor(context, full):
     env = editor_env()
+    deployment = renorm_deployment.inspect(context.app)
+    source = renorm_deployment.revision_info(context.app, deployment)
+    print("Application:", deployment["root"])
+    print("Application ownership:", deployment["owner"])
+    print("Deployment:", "registered" if deployment["registered"] else "unregistered")
+    print("Version:", source["version"])
+    print("Source revision:", source["revision"] or "unrecorded")
+    if deployment["artifact"]:
+        print("Artifact:", deployment["artifact_id"], "|", source["provenance"],
+              "|", "dirty" if source["dirty"] else "clean")
+        if full:
+            renorm_deployment.verify_tree(ROOT, deployment["artifact"])
+            print("Artifact integrity: verified")
     deps = context.deps
     config, source = context.config, context.config_source
     required_names = context.required_names
@@ -1752,9 +1778,9 @@ def _doctor(context, full):
         print("Python:", sys.executable)
     print(f"TERM: {os.environ.get('TERM', 'unset')}")
     stamp = RUNTIME_DATA / ".locks"
-    print("Runtime lock:", "matches checkout"
+    print("Runtime lock:", "matches application"
           if stamp.is_file() and stamp.read_text() == lock_hash(selection)
-          else "differs from checkout")
+          else "differs from application")
     expected_private = {name for name in mason_names
                         if deps.mason_provider(
                             name, deps.effective_policy(config, name),
@@ -1768,7 +1794,8 @@ def _doctor(context, full):
         if absent:
             print("Mason selection is missing required private tools: " + ", ".join(absent))
             missing.update(absent)
-    print("Last verified commit:", manifest().get("revision", "unrecorded"))
+    print("Registered source revision:",
+          (manifest().get("revision") or "unrecorded") if deployment["registered"] else "unrecorded")
     for name in ("lazy", "site") + (("mason",) if mason_expected else ()):
         path = RUNTIME_DATA / name
         print(f"{name}: {path} | private | {'present' if path.is_dir() else 'missing'}")
@@ -1811,8 +1838,8 @@ def _doctor(context, full):
 
 
 def clean(dry_run, select=()):
-    if manifest().get("root") != str(ROOT):
-        raise RuntimeError("No deployment for this checkout is registered")
+    if not renorm_deployment.inspect(sys.modules[__name__])["registered"]:
+        raise RuntimeError("No deployment for this application is registered")
     return renorm_maintenance.clean(sys.modules[__name__], dry_run, select)
 
 
@@ -2079,7 +2106,7 @@ def main():
             return renorm_manager.PLAN_CHANGED
     if action in ("install", "update", "clean", "uninstall"):
         descriptions = {
-            "install": "Install or configure RenormTerm for this checkout.",
+            "install": "Install or configure RenormTerm for this application.",
             "update": "Update installed, enabled RenormTerm components.",
             "clean": "Remove disposable RenormTerm resources.",
             "uninstall": "Remove RenormTerm deployment components.",
@@ -2170,8 +2197,6 @@ def main():
         with renorm_maintenance.locked(app_module):
             if action in ("install", "update"):
                 if action == "update":
-                    if run("git", "-C", ROOT, "status", "--porcelain", capture_output=True).stdout:
-                        raise RuntimeError("Commit local changes before applying a locked update.")
                     settings.pilot = not (HOME / ".bashrc").is_file() or HOOK not in (HOME / ".bashrc").read_bytes()
                     renorm_maintenance.update(app_module, settings, only=settings.only or None)
                 else:
@@ -2301,7 +2326,10 @@ if __name__ == "__main__":
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
                     raise RuntimeError("Unsafe Python deployment record")
         try:
-            recorded_python = manifest().get("python")
+            current = manifest()
+            recorded_python = (current.get("python")
+                               if renorm_deployment.registered(sys.modules[__name__], current)
+                               else None)
         except (OSError, ValueError):
             recorded_python = None
         python = select_python(recorded_python, CONFIG / "config.json")

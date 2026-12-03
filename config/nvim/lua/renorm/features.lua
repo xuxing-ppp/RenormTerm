@@ -16,7 +16,7 @@ local names = {
 }
 
 -- RenormTerm sets NVIM_APPNAME=renormterm/nvim, so stdpath("config") is the
--- authoritative XDG configuration. RENORM_CONFIG remains the checkout config
+-- authoritative XDG configuration. RENORM_CONFIG remains the application config
 -- directory used for lazy-lock.json, shortcuts.json and plugin assets.
 local function config_path()
   if config_file then return config_file end

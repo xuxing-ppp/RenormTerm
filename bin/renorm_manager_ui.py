@@ -18,6 +18,7 @@ from threading import Thread
 import traceback
 
 import renorm_config
+import renorm_deployment
 import renorm_deps
 import renorm_maintenance
 import renorm_manager
@@ -78,8 +79,10 @@ class ManagerUI:
         self._capability_cache = {}
         self._dependencies = None
         self.last_output = None
-        self.revision = renorm_manager.revision(app)
-        self.branch = renorm_manager.branch(app)
+        self.deployment = renorm_deployment.inspect(app)
+        self.source = renorm_deployment.revision_info(app, self.deployment)
+        self.revision = self.source["summary"]
+        self.branch = self.source["branch"]
         self.session = self._session()
         self.ascii = os.environ.get("RENORM_ASCII") == "1"
         self.instance_lock = None
@@ -854,15 +857,6 @@ class ManagerUI:
         return {"lsp": "Language Server", "formatter": "Formatter",
                 "linter": "Linter", "debugger": "Debugger"}.get(role, role.title())
 
-    def _full_revision(self):
-        if not hasattr(self, "_full_revision_value"):
-            try:
-                result = sp.run(["git", "-C", str(self.app.ROOT), "rev-parse", "HEAD"],
-                                capture_output=True, text=True, timeout=3)
-                self._full_revision_value = result.stdout.strip() if result.returncode == 0 else ""
-            except (OSError, sp.SubprocessError):
-                self._full_revision_value = ""
-        return self._full_revision_value
 
     def _short_version(self, value):
         text = str(value or "").strip()
@@ -972,7 +966,7 @@ class ManagerUI:
         policy = (self.stage.get("python") or {"mode": "auto"}).get("mode", "auto").title()
         groups = [
             {"title": "Installation", "pairs": [
-                ("Version", "development"),
+                ("Version", self.source["version"]),
                 ("Revision", self.revision),
                 ("Platform", platform),
                 ("Profile", preset.title()),
@@ -2482,7 +2476,14 @@ class ManagerUI:
             self._text_view("Installation details", [
                 ("title", "Installation details"),
                 ("body", "Revision: " + self.revision),
-                ("body", "Full revision: " + (self._full_revision() or "unavailable")),
+                ("body", "Full revision: " + (self.source["revision"] or "unavailable")),
+                ("body", "Application root: " + self.deployment["root"]),
+                ("body", "Application ownership: " + self.deployment["owner"]),
+                ("body", "Deployment: " + ("registered" if self.deployment["registered"] else "unregistered")),
+                *([("body", "Artifact: " + self.deployment["artifact_id"]),
+                   ("body", "Build: " + self.source["provenance"]
+                    + (" | dirty" if self.source["dirty"] else " | clean"))]
+                  if self.deployment["artifact_id"] else []),
                 ("body", "Branch: " + (self.branch or "unknown")),
                 ("body", "Configuration: " + str(renorm_config.config_path(self.app))),
                 ("body", "Configuration source: " + self.config_source),
