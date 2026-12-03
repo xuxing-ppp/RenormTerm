@@ -337,6 +337,39 @@ def launch(directory):
     return manager().open(directory)
 
 
+def browse(directory="."):
+    """Run the file browser outside the shell integration.
+
+    A child process cannot change its parent's directory, so this form prints
+    the selected directory. ``rb`` uses the shell integration to change it.
+    """
+    if not os.isatty(0):
+        raise RuntimeError("A terminal is required for the file browser.")
+    start = Path(directory).expanduser().resolve(strict=True)
+    if not start.is_dir():
+        raise RuntimeError(f"Not a directory: {start}")
+    with tempfile.TemporaryDirectory(prefix="renorm-browse-") as temporary:
+        selection = Path(temporary) / "selection"
+        result = sp.run([sys.executable, "-B", str(ROOT / "bin/renorm"), "_browse",
+                         str(selection), str(start)])
+        if result.returncode:
+            raise RuntimeError("The file browser did not exit cleanly")
+        if not selection.is_file():
+            return 0
+        parts = selection.read_bytes().split(b"\0")
+        if len(parts) != 3 or parts[2]:
+            raise RuntimeError("The file browser returned an invalid selection")
+        action, path = parts[:2]
+    if action == b"cd":
+        print(os.fsdecode(path))
+        print("renorm: shell integration is not loaded; run 'rb' to change the calling shell.",
+              file=sys.stderr)
+        return 0
+    if action == b"open":
+        return launch(os.fsdecode(path))
+    raise RuntimeError("The file browser returned an unknown action")
+
+
 def graphics_check():
     if not os.isatty(0) or os.environ.get("ZELLIJ"):
         raise RuntimeError("Run the graphics check from the SSH shell, outside Zellij.")
@@ -798,7 +831,7 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
                 core_missing.append(name)
             else:
                 print(f"Not installed: {name}. Update does not install optional tools; "
-                      "use renorm install to add it")
+                      "use renorm manage install to add it")
             continue
         if method == "brew":
             print(f"Plan {name}: shared Homebrew formula {package}")
@@ -883,7 +916,7 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
         if provider["provider"] == "mason":
             if options.update or options.local:
                 print(f"Not installed: {name}. Update does not restore optional Mason tools; "
-                      "use renorm install to add it")
+                      "use renorm manage install to add it")
                 continue
             actions[name] = ("mason", None)
             print(f"Plan {name}: private Mason package")
@@ -905,7 +938,7 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
             continue
         if options.update:
             print(f"Not installed: {name}. Update does not restore optional Mason tools; "
-                  "use renorm install to add it")
+                  "use renorm manage install to add it")
         else:
             if mode == "shared":
                 print(f"Plan {name}: a shared {catalog.mason[name]['label']} was not found; "
@@ -914,7 +947,7 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
 
     if core_missing and options.update:
         raise RuntimeError("Core dependencies are missing: " + ", ".join(sorted(core_missing))
-                           + ". Run renorm install to repair the runtime")
+                           + ". Run renorm manage install to repair the runtime")
 
     options.mason_repairs = mason_repairs
     prune_requested = getattr(options, "prune_unused_private", False)
@@ -932,10 +965,10 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
     else:
         if unused_private:
             print("Retained unused private tools: " + ", ".join(unused_private)
-                  + " (renorm install --prune-unused-private or renorm clean removes them)")
+                  + " (renorm manage install --prune-unused-private or renorm manage clean removes them)")
         if unused_mason:
             print("Retained unused managed Mason packages: " + ", ".join(unused_mason)
-                  + " (renorm clean removes them)")
+                  + " (renorm manage clean removes them)")
     if manual_mason:
         print("Keep manually installed Mason packages: " + ", ".join(manual_mason))
 
@@ -1666,7 +1699,7 @@ def _doctor(context, full):
     if runtime.get("recorded") and runtime.get("effective"):
         if os.path.realpath(runtime["recorded"]) != os.path.realpath(runtime["effective"]["path"]):
             print("Python deployment record differs from the effective interpreter; "
-                  "run renorm install to refresh the record")
+                  "run renorm manage install to refresh the record")
     if runtime.get("environment"):
         print("RENORM_PYTHON override:", runtime["environment"])
     enabled = sorted(deps.catalog.enabled_features(config))
@@ -1685,7 +1718,7 @@ def _doctor(context, full):
         if name == "clangd":
             policy = deps.effective_policy(config, name)
             if policy == "shared":
-                print("clangd: no external command is selected; run renorm install")
+                print("clangd: no external command is selected; run renorm manage install")
                 missing.add(name)
                 continue
             if policy == "private" or name in (selection or ()):
@@ -1751,14 +1784,14 @@ def _doctor(context, full):
     else:
         for duplicate in report["duplicates"]:
             print(f"Duplicate dependency: {duplicate['name']} has private and shared copies; "
-                  f"renorm deps --migrate {duplicate['name']}=shared|private")
+                  f"renorm manage deps --migrate {duplicate['name']}=shared|private")
         if report["unused_private"]:
             print("Unused private tools: " + ", ".join(
                 item["name"] for item in report["unused_private"])
-                + " (renorm clean)")
+                + " (renorm manage clean)")
         if report["mason"]["managed_unused"]:
             print("Unused managed Mason packages: " + ", ".join(
-                item["name"] for item in report["mason"]["managed_unused"]) + " (renorm clean)")
+                item["name"] for item in report["mason"]["managed_unused"]) + " (renorm manage clean)")
         if report["mason"]["manual"]:
             print("Manual Mason packages retained: " + ", ".join(
                 item["name"] for item in report["mason"]["manual"]))
@@ -1824,43 +1857,100 @@ def component_toggle(value):
     return identifier, role, state == "on"
 
 
+MAIN_HELP = """RenormTerm — Terminal IDE
+
+Usage: renorm [path | command]
+
+Workspace:
+  [path]          Open a project (default: current directory)
+  projects        Open the project picker
+  browse [path]   Open the standalone file browser
+  ls [-a]         List projects and sessions
+  close [path]    Close a project session
+  stop [path]     Stop a project session
+  forget [path]   Forget a project
+
+Management:
+  manage          Open the interactive Manager
+  manage --help   Show management commands
+
+Shell shortcuts:
+  rp              Equivalent to renorm projects
+  rb [path]       Equivalent to renorm browse [path]
+
+Run renorm <command> --help for details."""
+
+MANAGE_HELP = """Usage: renorm manage [command] [options]
+
+Without a command, open the interactive Manager.
+
+Installation:
+  install          Install or configure RenormTerm
+  update           Update managed components
+  uninstall        Uninstall RenormTerm
+
+Dependencies:
+  deps             Inspect and manage dependencies
+  python           Configure the Python runtime
+
+Maintenance:
+  doctor           Diagnose installation issues
+  clean            Clean unused resources
+
+Advanced diagnostics:
+  graphics-check   Check terminal graphics support
+  test-reap        Test session cleanup
+
+Run renorm manage <command> --help for details."""
+
+MANAGE_COMMANDS = ("install", "update", "uninstall", "deps", "python", "doctor",
+                   "clean", "graphics-check", "test-reap")
+# Transitional forwarding only: keep for one release cycle so the previous
+# installer/update entry points can reach the new namespace. Remove once
+# upgrades from deployments before this change are no longer supported.
+LEGACY_MANAGE = set(MANAGE_COMMANDS)
+
+
 def main():
     action = sys.argv[1] if len(sys.argv) > 1 else "."
     args = sys.argv[2:]
     if action in ("-h", "--help", "help"):
-        print("""Usage: renorm [path]
-       rb [path] (standalone file browser in Bash or zsh)
-       renorm ls [-a] | la
-       renorm close [path]
-       renorm stop [path]
-       renorm forget [path]
-       renorm manage [--direct]
-       renorm install [--preset minimal|recommended|full] [--shared | --private | --manual]
-                     [--feature NAME=on|off] [--language NAME=on|off]
-                     [--component LANGUAGE:ROLE=on|off] [--dep NAME=MODE]
-                     [--prune-unused-private]
-       renorm deps [--json] [--duplicates]
-       renorm deps --migrate NAME=shared|private [--dry-run] [--yes]
-       renorm deps --relocate-shared NAME|--relocate-shared-all [--dry-run] [--yes]
-       renorm python [--json] [--set auto|PATH] [--dry-run]
-       renorm update [--only NAME] | doctor [--full]
-       renorm clean [--remove-mason NAME] [--select PATH]
-       renorm uninstall [--remove CATEGORY] [--keep CATEGORY]
-                        [--migrate NAME=shared] [--remove-shared NAME]
-Install, update, deps migration/relocation, python changes, clean and uninstall accept --dry-run.
-Uninstall categories: links, runtime, cache, state, recovery, config, ownership, manual-mason.
-Recovery data, user configuration and ownership records are kept by default.""")
-        if host.DARWIN:
-            print("\nmacOS Close can exit idle, unpinned shells cooperatively. Pin keeps a shell running.\n"
-                  "Stop, Forget and terminal close can interrupt work in verified tmux panes.\n"
-                  "Detached processes can continue running. Background automatic reclamation is unavailable.")
-        else:
-            print("       renorm graphics-check | test-reap [--dry-run]\n\n"
-                  "Close can release confirmed idle shells on a verified host. Unsubmitted input may be lost.\n"
-                  "Use :IdeTerminalPin in a terminal tab to keep that shell.")
+        print(MAIN_HELP)
         return 0
+    if action in LEGACY_MANAGE and "--json" not in args:
+        print(f"renorm: '{action}' is transitional; use 'renorm manage {action}'.",
+              file=sys.stderr)
+    if action == "manage":
+        if not args:
+            return renorm_manager.run_manage(sys.modules[__name__])
+        if args[0] in ("-h", "--help", "help"):
+            print(MANAGE_HELP)
+            return 0
+        if args[0] == "--direct":
+            parser = argparse.ArgumentParser(prog="renorm manage")
+            parser.add_argument("--direct", action="store_true",
+                                help="run the Manager in this terminal instead of a floating pane")
+            return renorm_manager.run_manage(sys.modules[__name__],
+                                             parser.parse_args(args).direct)
+        if args[0] not in MANAGE_COMMANDS:
+            raise RuntimeError(f"Unknown management command: {args[0]}. See renorm manage --help.")
+        action, args = args[0], args[1:]
+    if action == "la":
+        print("renorm: 'la' is transitional; use 'renorm ls -a'.", file=sys.stderr)
+        action, args = "ls", ["-a", *args]
+    if action == "projects":
+        parser = argparse.ArgumentParser(prog="renorm projects",
+                                         description="Search and open a project.")
+        parser.parse_args(args)
+        return manager().projects()
+    if action == "browse":
+        parser = argparse.ArgumentParser(prog="renorm browse",
+                                         description="Browse directories and print the selection.")
+        parser.add_argument("path", nargs="?", default=".", help="directory to start in (default: .)")
+        return browse(parser.parse_args(args).path)
     if action == "deps":
-        parser = argparse.ArgumentParser(prog="renorm deps")
+        parser = argparse.ArgumentParser(prog="renorm manage deps",
+                                         description="Inspect shared/private dependency sources.")
         parser.add_argument("--json", action="store_true")
         parser.add_argument("--duplicates", action="store_true")
         parser.add_argument("--migrate", action="append", default=[], type=dependency_override,
@@ -1926,12 +2016,13 @@ Recovery data, user configuration and ownership records are kept by default.""")
                 print(f"{item['name']}: {sources}")
                 if (not any(entry["backend"] == "Mason" for entry in item["candidates"])
                         and {"private", "shared"} <= {entry["source"] for entry in item["candidates"]}):
-                    print(f"  renorm deps --migrate {item['name']}=shared|private")
+                    print(f"  renorm manage deps --migrate {item['name']}=shared|private")
         else:
             renorm_maintenance.print_status(report)
         return 0
     if action == "python":
-        parser = argparse.ArgumentParser(prog="renorm python")
+        parser = argparse.ArgumentParser(prog="renorm manage python",
+                                         description="Configure the Python runtime.")
         parser.add_argument("--json", action="store_true")
         parser.add_argument("--set", metavar="auto|PATH",
                             help="validate and save Auto or an explicit interpreter")
@@ -1960,12 +2051,6 @@ Recovery data, user configuration and ownership records are kept by default.""")
         else:
             renorm_maintenance.print_python(report)
         return int(bool(report.get("error")))
-    if action == "manage":
-        parser = argparse.ArgumentParser(prog="renorm manage")
-        parser.add_argument("--direct", action="store_true",
-                            help="run the Manager in this terminal instead of a floating pane")
-        settings = parser.parse_args(args)
-        return renorm_manager.run_manage(sys.modules[__name__], settings.direct)
     if action == "_manager":
         return renorm_manager.run_ui(sys.modules[__name__])
     if action == "_manager-open":
@@ -1986,8 +2071,25 @@ Recovery data, user configuration and ownership records are kept by default.""")
             print(str(error), file=sys.stderr)
             return renorm_manager.PLAN_CHANGED
     if action in ("install", "update", "clean", "uninstall"):
-        parser = argparse.ArgumentParser(prog=f"renorm {action}")
-        parser.add_argument("--dry-run", action="store_true")
+        descriptions = {
+            "install": "Install or configure RenormTerm for this checkout.",
+            "update": "Update installed, enabled RenormTerm components.",
+            "clean": "Remove disposable RenormTerm resources.",
+            "uninstall": "Remove RenormTerm deployment components.",
+        }
+        epilogs = {
+            "uninstall": (
+                "Categories: " + ", ".join(sorted(renorm_maintenance.CATEGORIES)) + ".\n"
+                "By default links, runtime, cache and state are removed. Recovery data, user\n"
+                "configuration and ownership records are kept unless explicitly selected.\n"
+                "Save work and stop projects before uninstalling."),
+        }
+        parser = argparse.ArgumentParser(prog=f"renorm manage {action}",
+                                         description=descriptions[action],
+                                         epilog=epilogs.get(action),
+                                         formatter_class=argparse.RawDescriptionHelpFormatter)
+        parser.add_argument("--dry-run", action="store_true",
+                            help="review the plan without changing the deployment")
         if action == "clean":
             parser.add_argument("--remove-mason", action="append", default=[], metavar="NAME",
                                 help="remove a named managed, manual or unverified Mason package")
@@ -2027,7 +2129,7 @@ Recovery data, user configuration and ownership records are kept by default.""")
             parser.add_argument("--local", action="store_true", help="Use already prepared dependencies")
             parser.add_argument("--archives", type=Path, metavar="DIR", help="Use matching, checksum-verified private release archives from DIR")
             parser.add_argument("--pilot", action="store_true",
-                                help="Leave Bash startup unchanged and provide rb in RenormTerm shells")
+                                help="Leave Bash startup unchanged and provide rp/rb in RenormTerm shells")
             if action == "install":
                 parser.add_argument("--prune-unused-private", action="store_true",
                                     help="remove private dependencies no longer used by enabled features")
@@ -2035,7 +2137,7 @@ Recovery data, user configuration and ownership records are kept by default.""")
         settings.update = action == "update"
         if settings.update and (settings.mode or settings.dep or settings.preset
                                 or settings.feature or settings.language or settings.component):
-            parser.error("Use renorm install to change features or dependency strategies")
+            parser.error("Use renorm manage install to change features or dependency strategies")
         if action == "clean" and settings.remove_mason and settings.select:
             parser.error("Use either --remove-mason or --select for a single clean operation")
         app_module = sys.modules[__name__]
@@ -2080,10 +2182,8 @@ Recovery data, user configuration and ownership records are kept by default.""")
                           settings.confirm_remove_shared, remove=settings.remove,
                           keep=settings.keep, migrate=settings.migrate)
         return 0
-    if host.DARWIN and (action == "graphics-check" or action.startswith("_graphics")):
+    if host.DARWIN and action.startswith("_graphics"):
         raise RuntimeError("The standalone graphics check is unavailable on macOS. Open a preview inside the workspace.")
-    if action == "test-reap":
-        host.require_managed()
     if action == "_workspace_bootstrap" and host.DARWIN:
         execute("/bin/sleep", "300")
     if action == "_zellij":
@@ -2099,7 +2199,7 @@ Recovery data, user configuration and ownership records are kept by default.""")
     if action == "_apply-ignore-rules":
         from renorm_ignore import main as apply_ignore_rules
         return apply_ignore_rules(*args)
-    management = action in ("ls", "la", "close", "stop", "forget")
+    management = action in ("ls", "close", "stop", "forget")
     internal = action.startswith("_terminal_") or action in (
         "_schedule_reap", "_reap_terminals", "_thaw_terminal", "_thaw_explicit", "_commit", "_manage")
     if management or internal:
@@ -2113,15 +2213,25 @@ Recovery data, user configuration and ownership records are kept by default.""")
         if internal:
             return manager().internal(action, args)
     if action == "doctor":
-        parser = argparse.ArgumentParser(prog="renorm doctor")
+        parser = argparse.ArgumentParser(prog="renorm manage doctor",
+                                         description="Diagnose installation issues.")
         parser.add_argument("--full", action="store_true", help="run isolated functional checks")
         return doctor(parser.parse_args(args).full)
     if action == "graphics-check":
+        parser = argparse.ArgumentParser(prog="renorm manage graphics-check",
+                                         description="Check terminal graphics support.")
+        parser.parse_args(args)
+        if host.DARWIN:
+            raise RuntimeError("The standalone graphics check is unavailable on macOS. "
+                               "Open a preview inside the workspace.")
         return graphics_check()
     if action == "test-reap":
-        parser = argparse.ArgumentParser(prog="renorm test-reap")
+        parser = argparse.ArgumentParser(prog="renorm manage test-reap",
+                                         description="Test session cleanup.")
         parser.add_argument("--dry-run", action="store_true")
-        return renorm_test.reap(parser.parse_args(args).dry_run)
+        settings = parser.parse_args(args)
+        host.require_managed()
+        return renorm_test.reap(settings.dry_run)
     if action == "_graphics-start":
         path = renorm_test.worker()
         execute(str(ROOT / "bin/renorm"), "_graphics-isolated",
@@ -2167,6 +2277,11 @@ Recovery data, user configuration and ownership records are kept by default.""")
         return launch(args[0])
     if action.startswith("-") or args:
         raise RuntimeError("Expected one project folder. See renorm --help.")
+    path = Path(action).expanduser()
+    if not path.exists() and not action.startswith((".", "/", "~")) and "/" not in action:
+        raise RuntimeError(f"Unknown command or project folder: {action}. "
+                           f"Use 'renorm ./{action}' to open a directory with that name, "
+                           "or see renorm --help.")
     return launch(action)
 
 

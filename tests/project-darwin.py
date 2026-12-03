@@ -59,7 +59,7 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False):
         return subprocess.check_output([str(ROOT / "bin/renorm"), *args], text=True, timeout=15).strip()
 
     def project_status(directory):
-        for line in command("la", "--format", "tsv").splitlines():
+        for line in command("ls", "-a", "--format", "tsv").splitlines():
             path, status = line.split("\t", 2)[:2]
             if path == str(directory):
                 return status

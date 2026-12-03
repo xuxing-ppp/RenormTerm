@@ -786,7 +786,7 @@ local function options(cwd, shell)
   end
   return {
     cwd = cwd,
-    title = not shell and tree_title(cwd, sidebar_width()) or (folder and "Open Folder" or "Files"),
+    title = not shell and tree_title(cwd, sidebar_width()) or (folder and "Browse" or "Files"),
     transform = folder and function(item) return item.dir == true end or nil,
     follow_file = false,
     diagnostics = not shell,

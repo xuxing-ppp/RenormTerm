@@ -279,7 +279,7 @@ def _stable_candidate(candidates):
         details = ", ".join(f"{entry['path']} ({entry['version_text']}: "
                             f"{entry['error'] or 'not stable'})" for entry in candidates)
         raise RuntimeError(f"{REQUIREMENT} is required. Set RENORM_PYTHON or "
-                           f"`renorm python --set PATH`. Detected: " + (details or "none"))
+                           f"`renorm manage python --set PATH`. Detected: " + (details or "none"))
     recorded = next((entry for entry in stable if entry["recorded"]), None)
     if recorded:
         return recorded

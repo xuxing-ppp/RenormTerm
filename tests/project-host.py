@@ -161,7 +161,7 @@ def recent_screen(manager, project):
         if not pane["exited"] and " _manage recent " in command:
             screen = manager.zellij("--session", project, "action", "dump-screen",
                                     "--pane-id", f"terminal_{pane['id']}")
-            if screen.returncode == 0 and "Recent Projects" in screen.stdout:
+            if screen.returncode == 0 and "Projects" in screen.stdout:
                 return screen.stdout
     return ""
 
@@ -170,8 +170,8 @@ def switch_recent(manager, project, target, client, path, status):
     client.drain()
     client.output = b""
     client.keys(b"\x12wp")
-    eventually("Recent Projects is displayed by the current helper",
-               lambda: recent_screen(manager, project) and b"Recent Projects" in client.output)
+    eventually("Projects is displayed by the current helper",
+               lambda: recent_screen(manager, project) and b"Projects" in client.output)
     client.keys(os.fsencode(path.name))
 
     def selected():
@@ -179,7 +179,7 @@ def switch_recent(manager, project, target, client, path, status):
         return (len(lines) > 2 and f"[ {path.name} " in lines[1]
                 and any(line.startswith(f"│ ›  {path} | {status}") for line in lines[2:]))
 
-    eventually(f"Recent Projects selected {path.name} ({status})", selected)
+    eventually(f"Projects selected {path.name} ({status})", selected)
     client.keys(b"\r")
     eventually(f"same frontend switched to {path.name} and closed the source",
                lambda: not client.exited() and manager.client_count(project) == 0
@@ -563,8 +563,8 @@ def lifecycle(manager, source, destination):
     eventually("the other client was retained", lambda: manager.client_count(project) == 1)
 
     second.keys(b"\x12wp")
-    eventually("recent projects opened", lambda: b"Recent Projects" in second.output)
-    eventually("Recent Projects is centered in the rendered grid",
+    eventually("recent projects opened", lambda: b"Projects" in second.output)
+    eventually("Projects is centered in the rendered grid",
                lambda: recent_centered(second.output, 28, 100))
     second.keys(b"\x1b[B\x1b[Aselected-by-search")
     eventually("search was entered", lambda: b"selected-by-search" in second.output)
@@ -579,7 +579,7 @@ def lifecycle(manager, source, destination):
     eventually("the new client shrinks the shared popup viewport",
                lambda: manager.client_count(project) == 2 and b"selected-by-search" in second.output
                and recent_centered(second.output, 21, 56))
-    assert b"Recent Projects" not in smaller.output
+    assert b"Projects" not in smaller.output
     second.output = b""
     smaller.disconnect()
     eventually("losing a client restores popup size and search",
@@ -592,7 +592,7 @@ def lifecycle(manager, source, destination):
     second.resize(28, 100)
     assert manager.client_count(project) == 1 and not second.exited()
     second.output = b""
-    second.keys(b"\x12wo")
+    second.keys(b"\x12wb")
     eventually("folder browser reused the directory tree",
                lambda: folder_browser_running(manager, project) and b"nested" in second.output)
     second.keys(b"\x1b[B\x1b[A")

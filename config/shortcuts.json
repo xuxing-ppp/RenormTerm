@@ -12,7 +12,7 @@
     ["c f","format","Format file","File buffer"],
     ["c v","python","Select Python interpreter","Python buffer"],
     ["x x","diagnostics","Show diagnostics","Main split"],
-    ["m","manager","RenormTerm Manager"],
+    ["m","manager","Manage"],
     ["?","help","Keyboard shortcuts"],
     ["t t","terminal","New terminal tab","Neovim workspace"],
     ["t r","terminal_right","New terminal to the right","Neovim workspace"],
@@ -41,8 +41,8 @@
     ["b a","save_all","Save all modified files","Neovim workspace"],
     ["b x","close_object","Close focused file, terminal, or preview"],
     ["b ?","tab_menu","Tab actions","File or terminal tab"],
-    ["w o","folder","Open Folder","RenormTerm project"],
-    ["w p","recent","Recent Projects","RenormTerm project"],
+    ["w b","folder","Browse","RenormTerm project"],
+    ["w p","recent","Projects","RenormTerm project"],
     ["w q","close","Close Project","RenormTerm project"],
     ["w s","stop","Stop Project","RenormTerm project"]
   ]

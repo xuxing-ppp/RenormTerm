@@ -88,7 +88,7 @@ class Client:
                         b"popup": b"\x1b[20~", b"left": b"\x1b[15~",
                         b"down": b"\x1b[17~", b"up": b"\x1b[18~",
                         b"right": b"\x1b[21~", b"zoom": b"\x1b[23~",
-                        b"folder": b"wo", b"recent": b"wp", b"close": b"wq", b"stop": b"ws",
+                        b"folder": b"wb", b"recent": b"wp", b"close": b"wq", b"stop": b"ws",
                     }.get(request)
                     if key is not None:
                         write_all(self.master, b"\x12" + key)

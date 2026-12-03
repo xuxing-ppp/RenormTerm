@@ -228,7 +228,7 @@ Ship both notice files with the WASM and run the multiplexer smoke test below.
 ## macOS host and SSH checks
 
 After installation, use the deployed Python 3.11+ interpreter for the following
-checks. `renorm python` shows the effective interpreter. The host test uses an independent runtime copy, private sockets and
+checks. `renorm manage python` shows the effective interpreter. The host test uses an independent runtime copy, private sockets and
 temporary projects.
 
 ```bash
@@ -282,7 +282,7 @@ a working user systemd manager and cgroup v2.
 python3 -B tests/project-unit.py
 bash tests/workspace-ui.sh
 python3 -B tests/project-host.py --record
-renorm doctor
+renorm manage doctor
 ```
 
 The host test creates isolated projects, sockets, PTYs and systemd scopes.
@@ -296,7 +296,7 @@ for the safety checks and fallback.
 ## Interactive acceptance
 
 - Use two real SSH clients on one project. Open via a symlink and verify
-  that both clients share the editor. Switch one client with Ctrl-r w o.
+  that both clients share the editor. Switch one client with Ctrl-r w b.
   Open Ctrl-r w p, use arrows and search, then cancel. Check that popup
   opening, resize, cancellation and disconnect leave the other client’s
   view intact. Reconnect with an unsaved buffer and try Ctrl-r w s in an

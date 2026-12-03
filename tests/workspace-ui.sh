@@ -80,22 +80,47 @@ case $1 in
         [ "$2" = "$BROWSER_TARGET" ] || exit 1
         touch "$BROWSER_TARGET/opened"
         ;;
+    projects) touch "$PROJECT_PICKED" ;;
+    browse) [ "$2" = --help ] || exit 1 ;;
     *) exit 1 ;;
 esac
 SH
     chmod 700 "$temp/shellhome/.local/bin/renorm"
-    HOME="$temp/shellhome" BROWSER_TARGET="$temp/browser target" /bin/zsh -fc '
+    HOME="$temp/shellhome" BROWSER_TARGET="$temp/browser target" \
+        PROJECT_PICKED="$temp/project-picked" /bin/zsh -fc '
         set -e
         source "$1"
         source "$1"
         [[ ${#${(M)path:#$HOME/.local/bin}} -eq 1 ]]
+        START=. ACTION= renorm browse
+        [[ $PWD == "$2" ]]
         START=. ACTION= rb
         [[ $PWD == "$2" ]]
+        START="$BROWSER_TARGET" ACTION=cd renorm browse "$BROWSER_TARGET"
+        [[ $PWD == "$BROWSER_TARGET" ]]
+        cd "$2"
         START="$BROWSER_TARGET" ACTION=cd rb "$BROWSER_TARGET"
+        [[ $PWD == "$BROWSER_TARGET" ]]
+        START="$BROWSER_TARGET" ACTION=cd renorm browse -- "$BROWSER_TARGET"
         [[ $PWD == "$BROWSER_TARGET" ]]
         START="$BROWSER_TARGET" ACTION=open rb "$BROWSER_TARGET"
         [[ -f "$BROWSER_TARGET/opened" ]]
+        rp
+        [[ -f "$PROJECT_PICKED" ]]
+        renorm browse --help
         [[ -z $(find "$XDG_RUNTIME_DIR" -name "renorm-rb.*" -print -quit) ]]
+        (
+            unfunction rp
+            alias rp="print user-rp"
+            source "$1" 2>/dev/null
+            [[ $(alias rp) == *"print user-rp"* ]]
+            [[ -z ${functions[rp]} ]]
+        )
+        (
+            rb() { print user-rb }
+            source "$1" 2>/dev/null
+            [[ $(rb) == user-rb ]]
+        )
     ' -- "$repo/config/shell/init.zsh" "$temp/project"
 else
 (
@@ -113,32 +138,63 @@ else
     source "$temp/installed-shell/init.bash"
     [[ $(y) == user-function ]]
 
-    mkdir "$temp/browser target"
-    renorm() {
-        case $1 in
-            _browse)
-                [[ $3 == "$start" ]] || return 1
-                if [[ -n $test_action ]]; then
-                    printf '%s\0%s\0' "$test_action" "$temp/browser target" >"$2"
-                fi
-                ;;
-            --)
-                [[ $2 == "$temp/browser target" ]] || return 1
-                opened=1
-                ;;
-            *) return 1 ;;
-        esac
-    }
-    start=. test_action=
-    rb
+    mkdir "$temp/browser target" "$temp/shellbin"
+    cat >"$temp/shellbin/renorm" <<'SH'
+#!/bin/sh
+case $1 in
+    _browse)
+        [ "$3" = "$START" ] || exit 1
+        [ -z "$ACTION" ] || printf '%s\0%s\0' "$ACTION" "$BROWSER_TARGET" >"$2"
+        ;;
+    --)
+        [ "$2" = "$BROWSER_TARGET" ] || exit 1
+        touch "$BROWSER_TARGET/opened"
+        ;;
+    projects) touch "$PROJECT_PICKED" ;;
+    browse) [ "$2" = --help ] || exit 1 ;;
+    *) exit 1 ;;
+esac
+SH
+    chmod 700 "$temp/shellbin/renorm"
+    mkdir -p "$temp/shellhome"
+    export HOME="$temp/shellhome"
+    PATH="$temp/shellbin:$PATH"
+    BROWSER_TARGET="$temp/browser target"
+    PROJECT_PICKED="$temp/project-picked"
+    export BROWSER_TARGET PROJECT_PICKED
+    START=. ACTION= renorm browse
     [[ $PWD == "$temp/project" ]]
-    start="$temp/browser target" test_action=cd
-    rb "$start"
-    [[ $PWD == "$start" ]]
-    test_action=open opened=0
-    rb "$start"
-    [[ $opened == 1 ]]
+    START=. ACTION= rb
+    [[ $PWD == "$temp/project" ]]
+    START="$BROWSER_TARGET" ACTION=cd renorm browse "$BROWSER_TARGET"
+    [[ $PWD == "$BROWSER_TARGET" ]]
+    cd "$temp/project"
+    START="$BROWSER_TARGET" ACTION=cd rb "$BROWSER_TARGET"
+    [[ $PWD == "$BROWSER_TARGET" ]]
+    START="$BROWSER_TARGET" ACTION=cd renorm browse -- "$BROWSER_TARGET"
+    [[ $PWD == "$BROWSER_TARGET" ]]
+    START="$BROWSER_TARGET" ACTION=open rb "$BROWSER_TARGET"
+    [[ -f "$BROWSER_TARGET/opened" ]]
+    rp
+    [[ -f "$PROJECT_PICKED" ]]
+    renorm browse --help
     [[ -z $(find "$XDG_RUNTIME_DIR" -name 'renorm-rb.*' -print -quit) ]]
+    source "$temp/installed-shell/init.bash"
+    START=. ACTION= rb
+    rp
+    [[ -z $(find "$XDG_RUNTIME_DIR" -name 'renorm-rb.*' -print -quit) ]]
+    (
+        unset -f rp
+        alias rp='printf user-rp'
+        source "$temp/installed-shell/init.bash" 2>/dev/null
+        [[ $(alias rp) == "alias rp='printf user-rp'" ]]
+        [[ -z $(declare -F rp) ]]
+    )
+    (
+        rb() { printf user-rb; }
+        source "$temp/installed-shell/init.bash" 2>/dev/null
+        [[ $(rb) == user-rb ]]
+    )
 )
 fi
 printf '[]\n' >"$temp/state/terminals.json"

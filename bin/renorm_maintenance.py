@@ -955,7 +955,7 @@ def _merge_links(applied, staged):
 
 
 def status(app, config=None, context=None):
-    """Return the dependency inventory shared by ``renorm deps`` and the Manager.
+    """Return the dependency inventory shared by ``renorm manage deps`` and the Manager.
 
     ``config`` may be a staged target configuration. Runtime installation and
     ownership evidence still comes from the real environment; only the set of
@@ -1506,7 +1506,7 @@ def update(app, options, plan=None, only=None):
         raise RuntimeError(plan["blocked"][0])
     if plan["missing_core"]:
         raise RuntimeError("Core dependencies are missing: " + ", ".join(plan["missing_core"])
-                           + ". Run renorm install to repair the runtime")
+                           + ". Run renorm manage install to repair the runtime")
     local = bool(getattr(options, "local", False))
     private = plan["refresh_private"]
     shared = plan["refresh_shared"]
@@ -2893,7 +2893,7 @@ def print_status(report):
         print(f"Duplicate {item['name']}: {sources}")
         if (not any(entry["backend"] == "Mason" for entry in item["candidates"])
                 and {"private", "shared"} <= {entry["source"] for entry in item["candidates"]}):
-            print(f"  renorm deps --migrate {item['name']}=shared|private")
+            print(f"  renorm manage deps --migrate {item['name']}=shared|private")
     for item in report["unused_private"]:
         print(f"Unused private {item['name']}: {item['path']} ({item['size']} bytes)")
     for item in report["mason"]["managed_unused"]:
@@ -2901,7 +2901,7 @@ def print_status(report):
     for item in report["mason"]["manual"]:
         print(f"Manual Mason package (retained) {item['name']}: {item['version']}")
     if report["mason"]["manual"]:
-        print("Remove a specific Mason package with: renorm clean --remove-mason NAME")
+        print("Remove a specific Mason package with: renorm manage clean --remove-mason NAME")
     for item in report["mason"]["required"]:
         print(f"Mason {item}: " + ("installed" if item not in report["missing_mason"] else "missing"))
     for item in report["shared"]:
@@ -2909,7 +2909,7 @@ def print_status(report):
         print(f"Shared release {item['name']}: {item['directory']} ({item['size']} bytes)"
               f" | {state}")
         if item.get("relocatable"):
-            print(f"  legacy location; use renorm deps --relocate-shared {item['name']}")
+            print(f"  legacy location; use renorm manage deps --relocate-shared {item['name']}")
     if report["missing"]:
         print("Missing tools: " + ", ".join(report["missing"]))
     if report["missing_mason"]:

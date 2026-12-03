@@ -48,10 +48,10 @@ its journal, token and backup identity prove that restoration is safe.
 Ambiguous evidence is retained and reported in Diagnostics rather than
 guessed at.
 
-`renorm clean` and Manager Clean Up skip private tools and Mason packages in
+`renorm manage clean` and Manager Clean Up skip private tools and Mason packages in
 the required closure, including retained tools and the runtime dependencies
 they pull in. Manual Mason packages and shared tools with external ownership
-are kept with a notice. `renorm clean --remove-mason NAME` explicitly requests
+are kept with a notice. `renorm manage clean --remove-mason NAME` explicitly requests
 removal. The package stays protected until its feature, component or
 retention requirement is released.
 
@@ -99,10 +99,9 @@ terminal and visual modes on the command line.
 
 Each client has its own view. When a Space action needs a target client,
 a shared Neovim session asks which connection to use. To switch projects
-from a specific client, use Ctrl-r followed by `w o` or `w p`. The
+from a specific client, use Ctrl-r followed by `w b` or `w p`. The
 switch closes the originating client and reuses the SSH connection.
-Recent Projects includes the ten most recent projects and additional
-projects with BUSY or UNKNOWN tasks.
+Projects lists every retained project, ordered by most recent access.
 
 ## Project status and recovery
 
@@ -144,7 +143,7 @@ choice letter executes that choice directly. Esc cancels.
 
 On Ubuntu, [host verification](development.md#verify-automatic-terminal-reclamation)
 enables automatic reclamation for the verified runtime. If verification
-fails or becomes stale, Close retains the shells and `renorm doctor`
+fails or becomes stale, Close retains the shells and `renorm manage doctor`
 reports why. An explicit Close can release a verified idle shell with
 text still in its Readline buffer. Pin keeps the live shell for unsubmitted
 input, temporary shell state or work tracked on an external host or scheduler.

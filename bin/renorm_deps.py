@@ -518,7 +518,7 @@ class Dependencies:
                 reason = f"selected clangd is missing or incompatible ({saved}); review dependencies"
         elif stable and installed and not private and policy != "shared":
             provider = "unavailable"
-            reason = "private Mason executable is missing or not executable; run renorm install to repair"
+            reason = "private Mason executable is missing or not executable; run renorm manage install to repair"
         elif stable and private and policy != "shared":
             provider = "private"
         elif policy == "private":
@@ -534,7 +534,7 @@ class Dependencies:
         elif stable and installed:
             provider = "private" if private else "unavailable"
             if not private:
-                reason = "private Mason executable is missing or not executable; run renorm install to repair"
+                reason = "private Mason executable is missing or not executable; run renorm manage install to repair"
         else:
             provider = "shared" if shared else "private" if private else "mason"
         return {
@@ -1594,7 +1594,7 @@ def command_script(name, target):
              else '"${0%/*}/../"' + shlex.quote(target))
     return (f'#!/bin/sh\ntarget={shell}\n'
             f'if [ ! -x "$target" ]; then\n'
-            f'    printf "%s\\n" "RenormTerm: selected {name} is unavailable: $target. Run renorm doctor." >&2\n'
+            f'    printf "%s\\n" "RenormTerm: selected {name} is unavailable: $target. Run renorm manage doctor." >&2\n'
             f'    exit 127\nfi\nexec "$target" "$@"\n')
 
 

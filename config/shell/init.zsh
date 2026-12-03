@@ -3,7 +3,7 @@ if (( ! ${path[(Ie)$HOME/.local/bin]} )); then
     path=("$HOME/.local/bin" "${path[@]}")
 fi
 
-function rb {
+function __renorm_shell_browse {
     local result selection action="" directory="" result_code=0 temp_dir=${XDG_RUNTIME_DIR:-}
     [[ $temp_dir == /* && -d $temp_dir ]] || temp_dir=${TMPDIR:-}
     [[ $temp_dir == /* && -d $temp_dir ]] || temp_dir=/tmp
@@ -26,3 +26,61 @@ function rb {
     fi
     return "$result_code"
 }
+
+function __renorm_function_ours {
+    local body=${functions[$1]-}
+    [[ $body == *"__renorm_shell_browse"* || $body == *"renorm _browse"* || $body == *"renorm browse"* || $body == *"renorm projects"* ]]
+}
+
+function __renorm_can_define_renorm {
+    (( $+aliases[renorm] )) && return 1
+    if (( $+functions[renorm] )); then __renorm_function_ours renorm; return; fi
+    return 0
+}
+
+function __renorm_can_define_shortcut {
+    local name=$1
+    (( $+aliases[$name] )) && return 1
+    if (( $+functions[$name] )); then __renorm_function_ours "$name"; return; fi
+    (( $+commands[$name] )) && return 1
+    return 0
+}
+
+if __renorm_can_define_renorm; then
+    function renorm {
+        if [[ ${1-} == browse ]]; then
+            if [[ $# -eq 1 ]]; then
+                shift
+                __renorm_shell_browse
+                return
+            fi
+            if [[ $# -eq 2 && ${2-} != -* ]]; then
+                shift
+                __renorm_shell_browse "$1"
+                return
+            fi
+            if [[ $# -eq 2 && ${2-} == -- ]]; then
+                __renorm_shell_browse
+                return
+            fi
+            if [[ $# -eq 3 && ${2-} == -- ]]; then
+                shift 2
+                __renorm_shell_browse "$1"
+                return
+            fi
+        fi
+        command renorm "$@"
+    }
+    if __renorm_can_define_shortcut rp; then
+        function rp { renorm projects "$@" }
+    else
+        print -u2 -- "RenormTerm: keeping the existing rp command; rp was not installed."
+    fi
+    if __renorm_can_define_shortcut rb; then
+        function rb { renorm browse "$@" }
+    else
+        print -u2 -- "RenormTerm: keeping the existing rb command; rb was not installed."
+    fi
+else
+    print -u2 -- "RenormTerm: keeping the existing renorm alias or function; rp/rb were not installed."
+fi

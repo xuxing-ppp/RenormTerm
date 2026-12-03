@@ -31,8 +31,8 @@ your platform.
 
 | Host | Install command |
 | --- | --- |
-| Ubuntu 26.04 (x86-64) | `./bin/renorm install --shared` |
-| macOS (Apple Silicon) | `./bin/renorm install` |
+| Ubuntu 26.04 (x86-64) | `./bin/renorm manage install --shared` |
+| macOS (Apple Silicon) | `./bin/renorm manage install` |
 
 Add `--dry-run` to review the installation plan. A new installation starts
 with Minimal. Use `--preset recommended` for PDF and image previews and the
@@ -42,7 +42,7 @@ build a Custom configuration. Ubuntu needs a user systemd
 manager and cgroup v2. After installing on Ubuntu, open a new Bash shell.
 On macOS, use Python 3.11.4 or later (with `tarfile` extraction filters) and
 follow the [zsh setup](docs/installation.md#macos) before launching.
-`renorm python` shows discovered interpreters and can persist an Auto or
+`renorm manage python` shows discovered interpreters and can persist an Auto or
 explicit selection.
 
 ```bash
@@ -329,16 +329,18 @@ target. The menu also has pull request actions, URLs and account controls.
 
 ## Project management
 
-Use `w o` (**Open Folder**) to browse directories. Press `.` to enter the
+Use `w b` (**Browse**) to browse directories. Press `.` to enter the
 highlighted directory and `o` to open the directory you are browsing.
-Use `w p` (**Recent Projects**) to search and switch with Enter. Esc
-cancels either picker. In Open Folder, `Q` also cancels. Switching uses
-the same SSH connection.
+Use `w p` (**Projects**) to search and switch with Enter. Esc cancels either
+picker. In Browse, `Q` also cancels. Switching uses the same SSH connection.
+Run `renorm projects` or `rp` from a shell for the same project picker, or
+`renorm browse [path]` / `rb [path]` for the file browser.
 
 | Command | Result |
 | --- | --- |
+| `renorm projects` / `rp` | Search and open a project. |
 | `renorm ls` | List projects with busy or unverified terminals. |
-| `renorm ls -a` / `renorm la` | List all retained projects. |
+| `renorm ls -a` | List all retained projects. |
 | `renorm close [path]` | Close this client, or close a project with no clients. The last explicit Close saves the layout. |
 | `renorm stop [path]` | Confirm a stop for all clients and stop terminals where supported. Keep the file layout. |
 | `renorm forget [path]` | Confirm a stop and remove project recovery data when it is safe to do so. |
@@ -351,11 +353,14 @@ for status labels and confirmation behavior.
 
 ## Renorm Browser
 
-Run `rb` in Bash or zsh to browse the shell’s current directory, or run
-`rb ~/projects` to start elsewhere. Use Enter to open or expand an item and
-`.` on a directory to browse inside it. Press `q` to return to the shell
-in the directory you are browsing, `o` to open it as a project, or `Q`
-or Esc to cancel.
+Run `renorm browse` in Bash or zsh to browse the current directory, or
+`renorm browse ~/projects` to start elsewhere. `rb` is the equivalent shell
+shortcut. With shell integration loaded, both change the calling shell’s
+directory. Without it, `renorm browse` prints the selected directory and
+explains that `rb` is needed to change directory. Use Enter to open or
+expand an item and `.` on a directory to browse inside it. Press `q` to
+return to the shell in the directory you are browsing, `o` to open it as a
+project, or `Q` or Esc to cancel.
 
 The browser shares the [file operations](#file-operations) for creating,
 moving, copying and trashing items. A new file is revealed in the browser.
@@ -383,7 +388,7 @@ F8 as a prefix, with double-F8 passthrough.
 | `c f` | Format file | File buffer |
 | `c v` | Select Python interpreter | Python buffer |
 | `x x` | Show diagnostics | Main split |
-| `m` | RenormTerm Manager |  |
+| `m` | Manage |  |
 | `?` | Keyboard shortcuts |  |
 | `t t` | New terminal tab | Neovim workspace |
 | `t r` | New terminal to the right | Neovim workspace |
@@ -412,8 +417,8 @@ F8 as a prefix, with double-F8 passthrough.
 | `b a` | Save all modified files | Neovim workspace |
 | `b x` | Close focused file, terminal, or preview |  |
 | `b ?` | Tab actions | File or terminal tab |
-| `w o` | Open Folder | RenormTerm project |
-| `w p` | Recent Projects | RenormTerm project |
+| `w b` | Browse | RenormTerm project |
+| `w p` | Projects | RenormTerm project |
 | `w q` | Close Project | RenormTerm project |
 | `w s` | Stop Project | RenormTerm project |
 <!-- shortcuts:end -->
@@ -428,16 +433,18 @@ and [document previews](#document-previews) for their local keys.
 | Command | Use it to |
 | --- | --- |
 | `renorm manage` | Open RenormTerm Manager. Use `--direct` to keep it in the current terminal. |
-| `renorm doctor` | Check tool paths, versions, ownership and compatibility. Add `--full` for isolated functional checks. |
-| `renorm deps` | Inspect shared/private sources, duplicates, unused private tools and Mason ownership. Add `--json` for scripts. |
-| `renorm deps --migrate NAME=shared\|private` | Verify a target copy, switch the policy, then remove the old private or owned shared copy. |
-| `renorm deps --relocate-shared NAME` | Verify and reinstall a legacy shared release under `~/.local/opt/<tool>`. |
-| `renorm python` | Show discovered interpreters, compatibility, stability and the effective runtime. Use `--set auto\|PATH` to persist a selection. |
-| `renorm update` | Refresh installed, enabled components for the checked-out revision. Missing optional tools are reported, not restored. Commit local changes first. Add `--only NAME` to refresh a reviewed subset. |
-| `renorm install --prune-unused-private` | Prune unused private releases and unused RenormTerm-managed Mason packages. The default keeps them. |
-| `renorm clean --dry-run` | Review disposable private tools, managed Mason packages, caches and logs with their sizes. Run `renorm clean` to remove them. Use `--select PATH` for a reviewed subset. |
-| `renorm clean --remove-mason NAME` | Explicitly remove one managed, manual or unverified Mason package after confirming it is not in the required or retained dependency closure. |
-| `renorm uninstall --dry-run` | Review removable categories. Recovery data, user configuration and ownership records are kept by default. Save work and stop projects first. |
+| `renorm manage doctor` | Check tool paths, versions, ownership and compatibility. Add `--full` for isolated functional checks. |
+| `renorm manage deps` | Inspect shared/private sources, duplicates, unused private tools and Mason ownership. Add `--json` for scripts. |
+| `renorm manage deps --migrate NAME=shared\|private` | Verify a target copy, switch the policy, then remove the old private or owned shared copy. |
+| `renorm manage deps --relocate-shared NAME` | Verify and reinstall a legacy shared release under `~/.local/opt/<tool>`. |
+| `renorm manage python` | Show discovered interpreters, compatibility, stability and the effective runtime. Use `--set auto\|PATH` to persist a selection. |
+| `renorm manage update` | Refresh installed, enabled components for the checked-out revision. Missing optional tools are reported, not restored. Commit local changes first. Add `--only NAME` to refresh a reviewed subset. |
+| `renorm manage install --prune-unused-private` | Prune unused private releases and unused RenormTerm-managed Mason packages. The default keeps them. |
+| `renorm manage clean --dry-run` | Review disposable private tools, managed Mason packages, caches and logs with their sizes. Run `renorm manage clean` to remove them. Use `--select PATH` for a reviewed subset. |
+| `renorm manage clean --remove-mason NAME` | Explicitly remove one managed, manual or unverified Mason package after confirming it is not in the required or retained dependency closure. |
+| `renorm manage uninstall --dry-run` | Review removable categories. Recovery data, user configuration and ownership records are kept by default. Save work and stop projects first. |
+| `renorm manage graphics-check` | Check terminal graphics support. On macOS, open a preview inside the workspace instead. |
+| `renorm manage test-reap` | Test session cleanup. Add `--dry-run` to review without removing sessions. |
 
 Rerun the installer if you move the checkout. See
 [Installation](docs/installation.md) for upgrades and removal,

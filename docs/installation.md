@@ -14,10 +14,10 @@ The launcher requires Python 3.11 or later with `tarfile` extraction filters
 RenormTerm targets Ubuntu 26.04 on x86-64. Workspaces require a user systemd
 manager and cgroup v2. The user manager must survive the last SSH logout
 for disconnected jobs to keep running. Check these conditions with
-`renorm doctor`.
+`renorm manage doctor`.
 
 ```bash
-./bin/renorm install --shared
+./bin/renorm manage install --shared
 ```
 
 APT changes require sudo authorization. The installer adds a Bash startup
@@ -28,8 +28,11 @@ source "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.bash"
 ```
 
 Reloading removes the old `y` function if it came from RenormTerm. Use
-`./bin/renorm install --pilot` to leave Bash startup unchanged. RenormTerm
-shells still provide `rb`.
+`./bin/renorm manage install --pilot` to leave Bash startup unchanged. RenormTerm
+shells still provide `rp` and `rb`. The integration reloads idempotently. It
+keeps an existing conflicting `renorm` alias or function, and an existing
+`rp` or `rb` alias, function or external command, instead of overwriting it;
+it warns when a shortcut was not installed.
 
 ## macOS
 
@@ -40,9 +43,9 @@ avoids project virtual environments. Set `RENORM_PYTHON` to an absolute path
 for a one-run override, or choose a persistent interpreter with:
 
 ```zsh
-renorm python
-renorm python --set auto
-renorm python --set /absolute/path/to/python3
+renorm manage python
+renorm manage python --set auto
+renorm manage python --set /absolute/path/to/python3
 ```
 
 Changing the selection validates the target first and keeps the previous
@@ -50,14 +53,14 @@ configuration if validation or writing fails. RenormTerm never installs or
 removes Python, uv, Homebrew or Conda environments.
 
 ```zsh
-./bin/renorm install --dry-run
-./bin/renorm install
+./bin/renorm manage install --dry-run
+./bin/renorm manage install
 ```
 
 RenormTerm keeps Zellij private. With Auto, it can use Homebrew for missing
 tmux or utf8proc. It uses your existing zsh configuration.
 Add the following line to `~/.zshrc` and open a new shell to enable
-`renorm` and `rb`. To enable them immediately, run the line in the
+`renorm`, `rp` and `rb`. To enable them immediately, run the line in the
 current zsh session.
 
 ```zsh
@@ -80,7 +83,7 @@ feature and language selections. Omit `--preset` to keep existing selections.
 For Custom, use Manager Features or pass individual overrides.
 
 ```bash
-./bin/renorm install --feature typst_preview=on --component python:lsp=on --dry-run
+./bin/renorm manage install --feature typst_preview=on --component python:lsp=on --dry-run
 ```
 
 Use `--language NAME=on|off` to toggle all roles for a language. The user
@@ -100,7 +103,7 @@ for the current install. Use `--dep NAME=auto|shared|private|manual` to override
 individual tools. Without a mode flag, a saved Shared or Private default
 falls back to Auto where unsupported. Per-tool overrides remain explicit.
 Use Auto for mixed system and private tools. For example,
-`./bin/renorm install --dep lazygit=shared` requests a shared Lazygit.
+`./bin/renorm manage install --dep lazygit=shared` requests a shared Lazygit.
 For an unattended install that adds dependencies, pass an explicit preset,
 mode or selection override.
 
@@ -119,7 +122,7 @@ Official shared releases are installed under `~/.local/opt/<tool>/` and linked
 from `~/.local/bin/<tool>`. They do not depend on the RenormTerm checkout or
 private runtime, so they keep working when uninstall keeps shared tools. Older
 `~/.local/opt/renormterm/<tool>/` installations remain usable. Use
-`renorm deps --relocate-shared NAME --dry-run` to review relocation to the
+`renorm manage deps --relocate-shared NAME --dry-run` to review relocation to the
 new path. Relocation requires unchanged ownership, available destinations
 and a verified replacement.
 
@@ -184,31 +187,39 @@ match. It does not bypass the CLI safety checks. Features configure language
 and document integrations, Packages handles individual installs, removals,
 retention and provider changes, and Maintenance owns environment-wide update,
 diagnostic, duplicate, relocation, cleanup and self-uninstall operations.
-`renorm update --only NAME` and `renorm clean --select PATH` expose the
+`renorm manage update --only NAME` and `renorm manage clean --select PATH` expose the
 reviewed subsets from a script.
 
 To upgrade an older deployment, save your work, stop running workspaces and
 update the checkout to the intended revision. Review the plan with
-`./bin/renorm install --dry-run`, then run `./bin/renorm install` from that
+`./bin/renorm manage install --dry-run`, then run `./bin/renorm manage install` from that
 checkout. With no saved configuration, the installer infers a Custom
 selection from the old deployment and tool evidence. Leave `--preset` unset
 to use those selections. Reopen workspaces after changing features or
 language components.
 
-`renorm update` requires a clean checkout. It refreshes only enabled
+Older top-level maintenance commands such as `renorm install` and
+`renorm la` are transitional. They forward to `renorm manage install` and
+`renorm ls -a`, print a migration hint on stderr (suppressed for `--json`),
+and remain for one release cycle so an older updater can finish upgrading.
+They are not part of the public command set. New scripts and documentation
+must use the `manage` namespace; the forwarding entries will be removed once
+direct upgrades from pre-`manage` releases are no longer supported.
+
+`renorm manage update` requires a clean checkout. It refreshes only enabled
 components that are already installed, reuses the saved dependency strategy,
 and verifies the private runtime before swapping it in. It does not install a
-missing optional tool; the output names it and points to `renorm install`.
+missing optional tool; the output names it and points to `renorm manage install`.
 Mason tools, plugin locks, parsers and private/shared release bundles are
 updated only when they are selected. System, APT and Homebrew tools are left
 to their own package managers. Manage Git revisions separately.
 
-`renorm deps` reports shared/private sources, ownership and duplicates.
+`renorm manage deps` reports shared/private sources, ownership and duplicates.
 When both copies exist, review the verified target and migrate explicitly:
 
 ```bash
-renorm deps --migrate typst=shared --dry-run
-renorm deps --migrate typst=shared
+renorm manage deps --migrate typst=shared --dry-run
+renorm manage deps --migrate typst=shared
 ```
 
 The policy changes only after the target is verified. The old private copy is
@@ -229,10 +240,10 @@ for manual recovery when they cannot be imported as layout data.
 
 ## Cleanup
 
-Review disposable items and their sizes with `renorm clean --dry-run`. Clean
+Review disposable items and their sizes with `renorm manage clean --dry-run`. Clean
 removes unused private release tools and unused Mason packages whose
 ownership record matches an unchanged receipt, along with incomplete runtime
-swaps, rebuildable caches and rotated logs. `renorm clean --select PATH`
+swaps, rebuildable caches and rotated logs. `renorm manage clean --select PATH`
 removes only items from a reviewed plan. Manual or unverified Mason
 packages, shared tools and user data are retained. Cleanup also protects
 packages required by enabled features or components, retained packages and
@@ -241,15 +252,15 @@ persistent terminals, private backends and previews block private and Mason
 removal. Interrupted clean transactions are recovered on the next run.
 Manual or unverified Mason packages can be inspected but are never removed by
 the general clean pass. Remove one explicitly after reviewing it with
-`renorm clean --remove-mason NAME --dry-run`; the normal command asks for
+`renorm manage clean --remove-mason NAME --dry-run`; the normal command asks for
 confirmation, or use `--yes` in a reviewed script. A package required by a
 feature, component or retained package stays protected until that requirement
 is released.
 
 ## Uninstall
 
-Save work, stop projects and review `renorm uninstall --dry-run` from an
-external terminal. Then run `renorm uninstall`. Default uninstall removes
+Save work, stop projects and review `renorm manage uninstall --dry-run` from an
+external terminal. Then run `renorm manage uninstall`. Default uninstall removes
 deployment links, the private runtime, caches and transient state. It keeps
 saved project/terminal recovery data, user configuration and shared dependency
 ownership records. Add
@@ -271,12 +282,12 @@ Before uninstalling, private releases can be migrated to verified shared
 copies in the same safe transaction:
 
 ```bash
-renorm uninstall --dry-run --migrate typst=shared
-renorm uninstall --migrate typst=shared
+renorm manage uninstall --dry-run --migrate typst=shared
+renorm manage uninstall --migrate typst=shared
 ```
 
 Preview removal of recorded shared additions with
-`renorm uninstall --dry-run --remove-shared NAME`. Repeat `--remove-shared`
+`renorm manage uninstall --dry-run --remove-shared NAME`. Repeat `--remove-shared`
 for multiple tools. APT removals are simulated and checked for reverse
 dependencies. Scripts use `--confirm-remove-shared` to approve these
 removals. Recorded Homebrew additions stay installed and can be inspected

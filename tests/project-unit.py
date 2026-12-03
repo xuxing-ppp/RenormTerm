@@ -45,6 +45,141 @@ class ShortcutTests(unittest.TestCase):
         self.assertEqual(documented.split("<!-- shortcuts:end -->")[0].strip(), renorm_keys.readme_table(data))
 
 
+class ProjectPickerTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="rt-picker-", dir="/tmp")
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name).resolve()
+        app = SimpleNamespace(ROOT=ROOT, STATE=self.base / "state", CACHE=self.base / "cache",
+                              zellij_env=lambda _: {"ZELLIJ_SOCKET_DIR": str(self.base / "runtime")})
+        self.manager = Manager(app)
+        self.rows = [dict(id=f"p{index}", path=str(self.base / f"project-{index}"),
+                          status="Stopped", tasks="", opened=index, active=False)
+                     for index in range(15)]
+
+    def test_all_projects_are_listed_most_recent_first(self):
+        with patch.object(self.manager, "workspaces", return_value=self.rows), \
+                patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(self.manager, "pick", return_value=None) as pick:
+            self.assertEqual(self.manager.projects(), 0)
+        items = pick.call_args.args[1]
+        self.assertEqual(len(items), 15)
+        self.assertEqual(items[0][0], "p14")
+
+    def test_cancel_returns_without_opening_anything(self):
+        with patch.object(self.manager, "workspaces", return_value=self.rows), \
+                patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(self.manager, "pick", return_value=None), \
+                patch.object(self.manager, "frontend") as frontend, \
+                patch.object(self.manager, "switch") as switch:
+            self.assertEqual(self.manager.projects(), 0)
+        frontend.assert_not_called()
+        switch.assert_not_called()
+
+    def test_selection_reuses_the_existing_session_or_opens_the_project(self):
+        row = self.rows[0]
+        Path(row["path"]).mkdir()
+        with patch.object(self.manager, "workspaces", return_value=[row]), \
+                patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(self.manager, "pick", return_value=row["id"]), \
+                patch.object(self.manager, "origin", return_value=None), \
+                patch.object(self.manager, "frontend", return_value=0) as frontend:
+            self.assertEqual(self.manager.projects(), 0)
+        frontend.assert_called_once_with(row["id"])
+
+    def test_missing_project_path_keeps_the_record(self):
+        row = self.rows[0]
+        with patch.object(self.manager, "workspaces", return_value=[row]), \
+                patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(self.manager, "pick", return_value=row["id"]):
+            with self.assertRaisesRegex(RuntimeError, "record was kept"):
+                self.manager.projects()
+
+    def test_opening_from_inside_a_multiplexer_uses_the_ssh_shell(self):
+        row = self.rows[0]
+        Path(row["path"]).mkdir()
+        with patch.dict(os.environ, {"ZELLIJ": "1"}), \
+                patch.object(self.manager, "workspaces", return_value=[row]), \
+                patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(self.manager, "pick", return_value=row["id"]), \
+                patch.object(self.manager, "origin", return_value=None), \
+                patch.object(self.manager, "frontend") as frontend:
+            with self.assertRaisesRegex(RuntimeError, "outside this terminal multiplexer"):
+                self.manager.projects()
+        frontend.assert_not_called()
+
+
+class CliTests(unittest.TestCase):
+    def run_cli(self, *args, cwd=None):
+        with tempfile.TemporaryDirectory(prefix="rt-cli-", dir="/tmp") as directory:
+            home = Path(directory)
+            env = os.environ.copy()
+            env.update(HOME=str(home))
+            env.pop("RENORM_PYTHON", None)
+            for name in ("CONFIG", "DATA", "STATE", "CACHE", "RUNTIME"):
+                env[f"XDG_{name}_HOME"] = str(home / name.lower())
+            env.pop("ZELLIJ", None)
+            env.pop("TMUX", None)
+            return subprocess.run([sys.executable, "-B", str(ROOT / "bin/renorm"), *args],
+                                  capture_output=True, text=True, env=env, timeout=60, cwd=cwd)
+
+    def test_main_help_is_hierarchical_and_side_effect_free(self):
+        with tempfile.TemporaryDirectory(prefix="rt-help-", dir="/tmp") as directory:
+            home = Path(directory)
+            env = os.environ.copy()
+            env.update(HOME=str(home))
+            env.pop("RENORM_PYTHON", None)
+            for name in ("CONFIG", "DATA", "STATE", "CACHE", "RUNTIME"):
+                env[f"XDG_{name}_HOME"] = str(home / name.lower())
+            result = subprocess.run([sys.executable, "-B", str(ROOT / "bin/renorm"), "--help"],
+                                    capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("Workspace:", result.stdout)
+            self.assertIn("manage --help", result.stdout)
+            self.assertNotIn("install", result.stdout)
+            self.assertEqual(list(home.iterdir()), [])
+
+    def test_manage_help_and_subcommand_help(self):
+        result = self.run_cli("manage", "--help")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("Installation:", result.stdout)
+        self.assertIn("graphics-check", result.stdout)
+        result = self.run_cli("manage", "test-reap", "--help")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("usage: renorm manage test-reap", result.stdout)
+        if sys.platform == "darwin":
+            result = self.run_cli("manage", "graphics-check", "--help")
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("usage: renorm manage graphics-check", result.stdout)
+
+    def test_daily_command_help_and_dotted_paths(self):
+        for command in ("projects", "browse"):
+            result = self.run_cli(command, "--help")
+            self.assertEqual(result.returncode, 0)
+            self.assertIn(f"usage: renorm {command}", result.stdout)
+        with tempfile.TemporaryDirectory(prefix="rt-path-", dir="/tmp") as directory:
+            result = self.run_cli("./projects", cwd=directory)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("terminal is required", result.stderr)
+        self.assertNotIn("Unknown command", result.stderr)
+
+    def test_legacy_commands_forward_with_a_transition_hint(self):
+        result = self.run_cli("install", "--help")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("usage: renorm manage install", result.stdout)
+        self.assertIn("transitional", result.stderr)
+        result = self.run_cli("deps", "--json", "--help")
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn("transitional", result.stderr)
+        result = self.run_cli("la", "--help")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("usage: renorm ls", result.stdout)
+        self.assertIn("transitional", result.stderr)
+        result = self.run_cli("manage", "bogus")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Unknown management command", result.stderr)
+
+
 class ProjectTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="rt-unit-", dir="/tmp")

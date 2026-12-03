@@ -13,13 +13,13 @@ if declare -F y >/dev/null && (
     unset -f y
 fi
 
-function rb {
+function __renorm_shell_browse {
     local result selection action="" directory="" status=0 temp_dir=${XDG_RUNTIME_DIR:-}
     [[ $temp_dir == /* && -d $temp_dir ]] || temp_dir=${TMPDIR:-}
     [[ $temp_dir == /* && -d $temp_dir ]] || temp_dir=/tmp
     result=$(mktemp -d "$temp_dir/renorm-rb.XXXXXX") || return
     selection=$result/selection
-    renorm _browse "$selection" "${1:-.}" || status=$?
+    command renorm _browse "$selection" "${1:-.}" || status=$?
     if [[ $status -eq 0 && -f $selection ]]; then
         { IFS= read -r -d '' action && IFS= read -r -d '' directory; } < "$selection" || status=1
     fi
@@ -28,11 +28,69 @@ function rb {
     if [[ $status -eq 0 ]]; then
         case $action in
             cd) builtin cd -- "$directory"; return ;;
-            open) renorm -- "$directory"; return ;;
+            open) command renorm -- "$directory"; return ;;
         esac
     fi
     return "$status"
 }
+
+function __renorm_function_ours {
+    local body
+    body=$(declare -f "$1" 2>/dev/null) || return 1
+    [[ $body == *"__renorm_shell_browse"* || $body == *"renorm _browse"* || $body == *"renorm browse"* || $body == *"renorm projects"* ]]
+}
+
+function __renorm_can_define_renorm {
+    alias renorm >/dev/null 2>&1 && return 1
+    if declare -F renorm >/dev/null; then __renorm_function_ours renorm; return; fi
+    return 0
+}
+
+function __renorm_can_define_shortcut {
+    local name=$1
+    alias "$name" >/dev/null 2>&1 && return 1
+    if declare -F "$name" >/dev/null; then __renorm_function_ours "$name"; return; fi
+    ! command -v "$name" >/dev/null 2>&1
+}
+
+if __renorm_can_define_renorm; then
+    function renorm {
+        if [[ ${1-} == browse ]]; then
+            if [[ $# -eq 1 ]]; then
+                shift
+                __renorm_shell_browse
+                return
+            fi
+            if [[ $# -eq 2 && ${2-} != -* ]]; then
+                shift
+                __renorm_shell_browse "$1"
+                return
+            fi
+            if [[ $# -eq 2 && ${2-} == -- ]]; then
+                __renorm_shell_browse
+                return
+            fi
+            if [[ $# -eq 3 && ${2-} == -- ]]; then
+                shift 2
+                __renorm_shell_browse "$1"
+                return
+            fi
+        fi
+        command renorm "$@"
+    }
+    if __renorm_can_define_shortcut rp; then
+        function rp { renorm projects "$@"; }
+    else
+        printf '%s\n' "RenormTerm: keeping the existing rp command; rp was not installed." >&2
+    fi
+    if __renorm_can_define_shortcut rb; then
+        function rb { renorm browse "$@"; }
+    else
+        printf '%s\n' "RenormTerm: keeping the existing rb command; rb was not installed." >&2
+    fi
+else
+    printf '%s\n' "RenormTerm: keeping the existing renorm alias or function; rp/rb were not installed." >&2
+fi
 
 if command -v zoxide >/dev/null && ! declare -F __zoxide_z >/dev/null; then
     eval "$(zoxide init bash)"

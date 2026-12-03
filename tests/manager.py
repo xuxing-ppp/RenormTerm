@@ -1720,7 +1720,7 @@ Keep manually installed Mason packages: ruff
     def test_shortcut_registry_exposes_manager_binding(self):
         import renorm_keys
         data = renorm_keys.registry(ROOT)
-        self.assertIn(["m", "manager", "RenormTerm Manager"], data["actions"])
+        self.assertIn(["m", "manager", "Manage"], data["actions"])
         bindings = renorm_keys.bindings(data, str(ROOT / "bin/renorm"), "session", "token")
         self.assertIn('"_manager-open"', bindings)
 

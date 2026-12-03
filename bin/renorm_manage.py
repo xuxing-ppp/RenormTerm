@@ -748,7 +748,7 @@ class Manager:
                 return provided
             if not provided and len(records) == 1 and self.client_count(name) == 1:
                 return next(iter(records))
-        raise RuntimeError("Cannot identify the originating client. Use Ctrl-r w o or Ctrl-r w p to switch, or Ctrl-r w q to close.")
+        raise RuntimeError("Cannot identify the originating client. Use Ctrl-r w b or Ctrl-r w p to switch, or Ctrl-r w q to close.")
 
     def open(self, directory):
         name = self.project_for(directory, opening=True)
@@ -925,6 +925,37 @@ class Manager:
 
     def menu_theme(self):
         return menu_theme(self.app.CONFIG)
+
+    def project_choices(self):
+        rows = sorted(self.workspaces(), key=lambda row: (-row.get("opened", 0), row["path"]))
+        items = [(row["id"], " | ".join(filter(None, (row["path"], row["status"], row["tasks"]))))
+                 for row in rows]
+        return rows, items
+
+    def projects(self):
+        if not sys.stdin.isatty():
+            raise RuntimeError("A terminal is required for the project picker")
+        self.menu_tty = True
+        rows, items = self.project_choices()
+        if not items:
+            print("No projects yet. Open one with 'renorm <path>'.")
+            return 0
+        destination = self.pick("Projects", items)
+        if not destination:
+            return 0
+        record = next(row for row in rows if row["id"] == destination)
+        try:
+            self.project_path(record["path"])
+        except (OSError, RuntimeError) as error:
+            raise RuntimeError(f"Project folder is unavailable: {record['path']} ({error}). "
+                               "The project record was kept.") from error
+        origin = self.origin()
+        if origin:
+            self.switch(origin, destination, self.identify_client(origin))
+            return 0
+        if os.environ.get("ZELLIJ") or os.environ.get("TMUX"):
+            raise RuntimeError("Open the project from the SSH shell outside this terminal multiplexer")
+        return self.frontend(destination)
 
     def pick(self, title, items, default=None, dangerous=()):
         if getattr(self, "menu_tty", False) and sys.stdin.isatty():
@@ -1409,10 +1440,8 @@ class Manager:
             self.prepare(action, origin, token=token)
             return
         if action == "recent":
-            rows = sorted(self.workspaces(), key=lambda row: (-row.get("opened", 0), row["path"]))
-            items = [(row["id"], " | ".join(filter(None, (row["path"], row["status"], row["tasks"]))))
-                     for index, row in enumerate(rows) if index < 10 or row["active"]]
-            destination = self.pick("Recent Projects", items) if items else None
+            _, items = self.project_choices()
+            destination = self.pick("Projects", items) if items else None
             if destination:
                 self.switch(origin, destination, token)
         elif action == "folder":
@@ -1472,14 +1501,32 @@ class Manager:
                     raise
 
     def cli(self, action, args):
-        parser = argparse.ArgumentParser(prog=f"renorm {action}")
-        if action in ("ls", "la"):
+        descriptions = {
+            "ls": "List projects and sessions.",
+            "close": "Close this project client, or a project with no clients.",
+            "stop": "Stop a project and remove its terminal recovery records.",
+            "forget": "Stop a project and delete its recovery records.",
+        }
+        safety = ""
+        darwin = bool(getattr(getattr(self.app, "host", None), "DARWIN", False))
+        if action in ("close", "stop", "forget"):
+            safety = (
+                "Close can exit idle, unpinned shells cooperatively; Pin keeps a shell running.\n"
+                "Stop, Forget and terminal close can interrupt work in verified tmux panes.\n"
+                "Detached processes can continue running. Background automatic reclamation is unavailable."
+                if darwin else
+                "Close can release confirmed idle shells on a verified host. Unsubmitted input may be lost.\n"
+                "Use :IdeTerminalPin in a terminal tab to keep that shell.")
+        parser = argparse.ArgumentParser(prog=f"renorm {action}",
+                                         description=descriptions[action], epilog=safety,
+                                         formatter_class=argparse.RawDescriptionHelpFormatter)
+        if action == "ls":
             display.listing(parser)
-            if action == "ls":
-                parser.add_argument("-a", "--all", action="store_true")
+            parser.add_argument("-a", "--all", action="store_true",
+                                help="list retained projects that are not active")
             options = parser.parse_args(args)
-            rows = [row for row in self.workspaces(all=action == "la" or options.all)
-                    if action == "la" or options.all or row["active"]]
+            rows = [row for row in self.workspaces(all=options.all)
+                    if options.all or row["active"]]
             col = display.Column
             columns = (col("path", "Project", minimum=9), col("status", "Status", status=True),
                        col("tasks", "Tasks", minimum=10))
@@ -1488,7 +1535,8 @@ class Manager:
             else:
                 display.tsv("PROJECT\tSTATUS\tTASKS", [column.key for column in columns], rows)
         else:
-            parser.add_argument("path", nargs="?", default=".")
+            parser.add_argument("path", nargs="?", default=".",
+                                help="project folder (default: current directory)")
             name = self.project_for(parser.parse_args(args).path)
             token = self.identify_client(name) if action == "close" and self.origin() == name else None
             return self.prepare(action, name, token=token)

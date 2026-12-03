@@ -215,7 +215,7 @@ JSON""")
                        PATH=f"{Path(sys.executable).parent}:/usr/bin:/bin",
                        **{f"XDG_{key}_HOME": str(base / key.lower())
                           for key in ("CONFIG", "DATA", "STATE", "CACHE")})
-            result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", "python", "--json"],
+            result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", "manage", "python", "--json"],
                                     env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(result.stdout)
