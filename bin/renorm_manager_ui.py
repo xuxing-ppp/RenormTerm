@@ -21,6 +21,7 @@ import renorm_config
 import renorm_deployment
 import renorm_deps
 import renorm_maintenance
+import renorm_managed
 import renorm_manager
 from renorm_display import clip, display_width, graphemes, wrap
 from renorm_prompt import (ESCAPE, PALETTES, MouseInput, Prompt, clean, terminal_ui,
@@ -984,6 +985,10 @@ class ManagerUI:
         blocks.append(self._block("blank"))
         blocks.extend(self._attention_blocks())
         blocks.append(self._block("blank"))
+        if self.deployment["owner"] == "renormterm":
+            previous = renorm_managed.previous_label(self.app, self.app.manifest())
+            if previous:
+                blocks.append(self._block("note", text="Previous application " + previous))
         blocks.append(self._block("action", label="View installation details",
                                   detail="Full paths, revision and configuration source.",
                                   action="overview-details"))
@@ -1261,6 +1266,14 @@ class ManagerUI:
             selected = set(names)
         self._update_selected = {name for name in selected if name in names}
         blocks = []
+        if self.deployment["owner"] == "renormterm":
+            blocks.extend([
+                self._block("action", label="Application Upgrade", action="application-lifecycle",
+                            detail="Review and apply from an external terminal."),
+                self._block("action", label="Application Rollback", action="application-lifecycle",
+                            detail="Restore the previous compatible application from an external terminal."),
+                self._block("section", text="Runtime Update"),
+            ])
         if plan["blocked"]:
             for message in plan["blocked"]:
                 blocks.append(self._status_block(message, "warning"))
@@ -1484,8 +1497,7 @@ class ManagerUI:
     def _uninstall_plan(self):
         selected = set(getattr(self, "_uninstall_selected", set()))
         shared = set(getattr(self, "_uninstall_shared", set()))
-        categories = ["links", "runtime", "cache", "state", "recovery", "config",
-                      "ownership", "manual-mason"]
+        categories = renorm_maintenance.CATEGORIES
         try:
             plan = self._read_query(("uninstall", frozenset(selected), frozenset(shared)),
                 lambda: renorm_maintenance.plan_uninstall(
@@ -1509,10 +1521,12 @@ class ManagerUI:
         if plan.get("blockers"):
             blocks.append(self._block("blank"))
         blocks.append(self._block("section", text="Categories",
-                                  note="Runtime and configuration require an external terminal."))
-        for name in ("links", "runtime", "cache", "state", "recovery", "config",
-                     "ownership", "manual-mason"):
-            external = name in ("runtime", "config")
+                                  note="Application, runtime and configuration require an external terminal."))
+        categories = ("links", "runtime", "cache", "state", "recovery", "config", "ownership", "manual-mason")
+        if self.deployment["owner"] == "renormterm":
+            categories = ("application", *categories)
+        for name in categories:
+            external = name in ("application", "runtime", "config")
             blocks.append(self._block(
                 "check", state="off" if external else ("on" if name in selected else "off"),
                 label=name.replace("-", " ").title(),
@@ -1555,6 +1569,7 @@ class ManagerUI:
     @staticmethod
     def _uninstall_description(name):
         return {
+            "application": "Remove owned application versions with the deployment links.",
             "links": "Deployment links",
             "runtime": "Private runtime; use an external terminal",
             "cache": "Caches and compiled Lua",
@@ -2441,7 +2456,7 @@ class ManagerUI:
             self._relocate_selected = selected
         elif kind == "uninstall-category":
             name = payload["name"]
-            if name in ("runtime", "config"):
+            if name in ("application", "runtime", "config"):
                 self._set_notice("Full uninstall must be run from an external terminal", "warning")
                 return
             selected = set(getattr(self, "_uninstall_selected", set()))
@@ -2502,6 +2517,13 @@ class ManagerUI:
                 self._run_diagnostics()
         elif action == "maintenance-action":
             self._maintenance_action(payload["sub"])
+        elif action == "application-lifecycle":
+            self._text_view("Application lifecycle", [
+                ("body", "Close RenormTerm workspaces and use an external terminal."),
+                ("body", "renorm manage upgrade --dry-run"),
+                ("body", "renorm manage rollback --dry-run"),
+                ("body", "Remove --dry-run to apply the reviewed switch."),
+            ])
         elif action == "diagnostics-output":
             self._show_diagnostics_output()
         elif action == "diagnostics-run":

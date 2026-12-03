@@ -316,13 +316,13 @@ class Dependencies:
         return bool(current and record and record.get("source") == current.get("source")
                     and record.get("receipt_sha256") == current.get("receipt_sha256"))
 
-    def sync_mason_records(self, selected, before=None, *, removed=None):
+    def sync_mason_records(self, selected, before=None, *, removed=None, packages=None, persist=True):
         """Track packages RenormTerm installed.
 
         A package that already existed with an unchanged receipt and has no
         ownership record is treated as a manual installation and is not claimed.
         """
-        packages = self.mason_receipts()
+        packages = self.mason_receipts() if packages is None else packages
         records = self.records.setdefault("mason", {})
         changed = False
         for name in (list(records) if removed is None else sorted(records.keys() & removed)):
@@ -333,14 +333,16 @@ class Dependencies:
             package = packages.get(name)
             if package is None:
                 continue
-            if name not in records and before is not None and before.get(name) == package:
-                continue
             wanted = {key: package[key] for key in ("source", "version", "receipt_sha256")}
+            prior = (before or {}).get(name)
+            if name not in records and prior and all(prior[key] == value for key, value in wanted.items()):
+                continue
             if records.get(name) != wanted:
                 records[name] = wanted
                 changed = True
-        if changed:
+        if changed and persist:
             self.store()
+        return changed
 
     def _mason_bin_links(self, bin_root, package, previous):
         if not bin_root.is_dir() or bin_root.is_symlink():

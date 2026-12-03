@@ -3,6 +3,8 @@
 from contextlib import contextmanager
 import fcntl
 import json
+import re
+import shutil
 import os
 from pathlib import Path
 import stat
@@ -96,6 +98,85 @@ def fingerprint(data):
     return deployment.sha256(data) if data is not None else None
 
 
+def directory_identity(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError(f"Unsafe runtime directory: {path}")
+    return [info.st_dev, info.st_ino]
+
+
+def dependency_receipt(app):
+    path = app.STATE / "dependencies.json"
+    if not os.path.lexists(path):
+        return None
+    return deployment.read_regular(app.STATE, path.name)[0].decode()
+
+
+def runtime_evidence(app, temp, receipts):
+    return {
+        "name": temp.name, "directory": directory_identity(temp),
+        "old": directory_identity(app.RUNTIME_DATA), "new": directory_identity(temp / "runtime"),
+        "receipts": list(receipts),
+    }
+
+
+def finish_runtime(app, evidence, committed):
+    """Reconcile the runtime swap and dependency receipt with the manifest."""
+    if (not isinstance(evidence, dict)
+            or set(evidence) != {"name", "directory", "old", "new", "receipts"}
+            or not isinstance(evidence["name"], str)
+            or not re.fullmatch(r"\.candidate-[a-z0-9_]+", evidence["name"])):
+        raise RuntimeError("Invalid runtime activation evidence")
+    for name in ("directory", "old", "new"):
+        value = evidence[name]
+        if value is None and name == "old":
+            continue
+        if not isinstance(value, list) or len(value) != 2 or any(type(part) is not int for part in value):
+            raise RuntimeError("Invalid runtime directory identity")
+    receipts = evidence["receipts"]
+    if (not isinstance(receipts, list) or len(receipts) != 2
+            or any(value is not None and not isinstance(value, str) for value in receipts)):
+        raise RuntimeError("Invalid dependency receipt evidence")
+    temp = app.DATA / evidence["name"]
+    live = app.RUNTIME_DATA
+    candidate = temp / "runtime"
+    backup = temp / "previous"
+    old, new = evidence["old"], evidence["new"]
+    temp_id = directory_identity(temp)
+    if temp_id is not None:
+        if temp_id != evidence["directory"]:
+            raise RuntimeError("Runtime staging directory changed during activation")
+        private_directory(temp)
+    observed = dependency_receipt(app)
+    if observed not in receipts:
+        raise RuntimeError("Dependency receipt changed during application activation")
+    current, staged, previous = (directory_identity(path) for path in (live, candidate, backup))
+    if committed:
+        if current != new or staged is not None or previous not in (None, old):
+            raise RuntimeError("Cannot verify the committed runtime")
+    else:
+        prior_state = (old, new, None)
+        halfway_state = (None, new, old)
+        switched_state = (new, None, old)
+        finished_state = (old, None, None)
+        if (current, staged, previous) not in (prior_state, halfway_state, switched_state, finished_state):
+            raise RuntimeError("Cannot verify the interrupted runtime swap")
+        if current == new:
+            live.rename(candidate)
+            current = None
+        if current is None and old is not None:
+            backup.rename(live)
+    intended = receipts[int(committed)]
+    if observed != intended:
+        app.restore_file(app.STATE / "dependencies.json",
+                         intended.encode() if intended is not None else None)
+    if temp_id is not None:
+        shutil.rmtree(temp)
+
+
 def link_value(path):
     if path.is_symlink():
         return str(path.readlink())
@@ -119,9 +200,8 @@ def recover(app):
     if not pending(app):
         return
     record = deployment.read_json(app.STATE, JOURNAL)
-    if not isinstance(record, dict) or set(record) != {
-        "artifact_id", "old_root", "old_manifest", "new_manifest", "previous",
-    }:
+    fields = {"artifact_id", "old_root", "old_manifest", "new_manifest", "previous"}
+    if not isinstance(record, dict) or set(record) not in (fields, fields | {"runtime"}):
         raise RuntimeError("Invalid application activation journal")
     identity = record["artifact_id"]
     target = version_path(app, identity)
@@ -153,16 +233,19 @@ def recover(app):
     committed = digest == record["new_manifest"]
     expected = {path: str(after) if committed else before[str(path)]
                 for path, after in targets.items()}
-    if observed != expected and old_root and old_root != str(target):
+    runtime = record.get("runtime")
+    if (observed != expected or runtime and not committed) and old_root and old_root != str(target):
         import renorm_maintenance as maintenance
         check_inactive(app, maintenance)
+    if runtime is not None:
+        finish_runtime(app, runtime, committed)
     for path, value in expected.items():
         if observed[path] != value:
             replace_link(app, path, observed[path], value)
     (app.STATE / JOURNAL).unlink()
 
 
-def activate(app, current, targets, data, rollback, *, managed=False):
+def activate(app, current, targets, data, rollback, *, managed=False, runtime=None):
     previous = manifest_bytes(app)
     links = {}
     for path, target in targets.items():
@@ -174,19 +257,31 @@ def activate(app, current, targets, data, rollback, *, managed=False):
         receipt = app.STATE / JOURNAL
         if pending(app):
             raise RuntimeError("Recover the interrupted application activation first")
-        app.install_token_write(receipt, {
+        evidence = {
             "artifact_id": json.loads(data)["artifact_id"],
             "old_root": current.get("root"),
             "old_manifest": fingerprint(previous),
             "new_manifest": fingerprint(data),
             "previous": links,
-        })
+        }
+        if runtime is not None:
+            evidence["runtime"] = runtime
+        app.install_token_write(receipt, evidence)
 
         def settle():
             if not rollback.failed:
                 receipt.unlink(missing_ok=True)
 
         rollback.callback(settle)
+    if runtime is not None:
+        old, new = runtime["receipts"]
+        if (dependency_receipt(app) != old or directory_identity(app.RUNTIME_DATA) != runtime["old"]
+                or directory_identity(app.DATA / runtime["name"] / "runtime") != runtime["new"]):
+            raise RuntimeError("Runtime or dependency receipt changed after staging")
+        rollback.callback(finish_runtime, app, runtime, False)
+        app.switch_runtime(app.DATA / runtime["name"])
+        if old != new:
+            app.restore_file(app.STATE / "dependencies.json", new.encode() if new is not None else None)
     for path, target in targets.items():
         original = links[str(path)]
         if original != str(target):
@@ -246,7 +341,7 @@ def check_inactive(app, maintenance):
     except (OSError, RuntimeError, ValueError) as error:
         raise RuntimeError("Cannot verify workspace activity") from error
     if blockers:
-        raise RuntimeError("Cannot migrate while tasks are active or unverified: " + "; ".join(blockers))
+        raise RuntimeError("Cannot switch the application while tasks are active or unverified: " + "; ".join(blockers))
 
 
 def deploy(app, options):
@@ -277,6 +372,14 @@ def deploy_locked(app, source, metadata, options, maintenance):
     targets = app.paths(destination)
     old_root = current.get("root")
     repeat = old_root == str(destination) and current.get("artifact_id") == metadata["artifact_id"]
+    upgrading = getattr(options, "upgrade", False)
+    if upgrading:
+        active_version(app, current)
+        if not repeat:
+            if (options.preset or options.mode or options.dep or options.feature
+                    or options.language or options.component or options.local):
+                raise RuntimeError("Application upgrades preserve existing configuration and dependency policy")
+            return change_version(app, current, source, metadata, options, maintenance)
     if current and not repeat:
         if (current.get("artifact_id") or current.get("application_owner") not in (None, "checkout")
                 or not isinstance(old_root, str) or not Path(old_root).is_absolute()
@@ -339,3 +442,241 @@ def deploy_locked(app, source, metadata, options, maintenance):
     with using_root(app, source if options.dry_run else destination):
         maintenance.install(app, options)
     return 0
+
+
+RUNTIME_INPUTS = (
+    "deps/apt.txt", "deps/catalog.json", "deps/compatibility.json", "deps/tools.json",
+    "deps/mason.txt", "deps/mason-optional.txt", "config/nvim/lazy-lock.json",
+    "config/nvim/lua/renorm/bootstrap.lua", "bin/renorm_macos.swift",
+)
+
+
+def recorded_version(app, identity):
+    root = version_path(app, identity)
+    if not owned(app, root, identity):
+        raise RuntimeError(f"Managed application ownership is unverified: {root}")
+    metadata = deployment.artifact_metadata(deployment.read_json(root, deployment.ARTIFACT))
+    if metadata["artifact_id"] != identity:
+        raise RuntimeError(f"Managed application identity changed: {root}")
+    return root, metadata
+
+
+def active_version(app, current):
+    if current.get("application_owner") != "renormterm" or not current.get("artifact_id"):
+        raise RuntimeError("Application lifecycle operations require a managed RenormTerm deployment")
+    root, metadata = recorded_version(app, current["artifact_id"])
+    if current.get("root") != str(root):
+        raise RuntimeError("The active managed application does not match the deployment record")
+    return root, metadata
+
+
+def previous_label(app, current):
+    identity = current.get("previous_artifact_id")
+    if current.get("application_owner") != "renormterm" or not identity:
+        return None
+    try:
+        _, metadata = recorded_version(app, identity)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return f'{metadata["version"]} ({identity[:12]})'
+
+
+def deletable_version(app, root):
+    """Delete only complete, pristine version directories with our receipt."""
+    try:
+        version, metadata = recorded_version(app, root.name)
+        if root != version:
+            return False
+        allowed = set(metadata["files"]) | {deployment.ARTIFACT, deployment.OWNER}
+        directories = {str(parent) for name in allowed for parent in Path(name).parents if parent != Path(".")}
+        for path in root.rglob("*"):
+            name = str(path.relative_to(root))
+            if path.is_symlink():
+                return False
+            if path.is_dir():
+                if name not in directories:
+                    return False
+            elif not path.is_file() or name not in allowed:
+                return False
+        deployment.verify_tree(root, metadata)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return True
+
+
+def cleanup_candidates(app, *, include_retained=False):
+    if pending(app):
+        return []
+    current = app.manifest()
+    versions = store(app) / "versions"
+    if not os.path.lexists(versions):
+        return []
+    private_directory(store(app))
+    private_directory(versions)
+    keep = set() if include_retained else {
+        current.get("artifact_id"), current.get("previous_artifact_id"),
+        app.ROOT.name if app.ROOT.parent == versions else None,
+    }
+    return [root for root in sorted(versions.iterdir())
+            if root.name not in keep and deletable_version(app, root)]
+
+
+def migrate_config(app, target, source):
+    """Prove that the target still expresses the enabled user configuration."""
+    import renorm_config
+
+    with using_root(app, source):
+        old, _ = renorm_config.load_or_migrate(app)
+    with using_root(app, target):
+        new = renorm_config.Catalog(target).normalized(old)
+    if (any(enabled and not new["features"].get(name) for name, enabled in old["features"].items())
+            or any(enabled and not new["languages"].get(name, {}).get(role)
+                   for name, roles in old["languages"].items() for role, enabled in roles.items())
+            or any(new[field] != old[field] for field in ("dependencies", "retain", "python", "preset"))):
+        raise RuntimeError("The target application cannot preserve the current configuration")
+    return new
+
+
+def mason_before_upgrade(app, deps, names):
+    pins = {}
+    for name in ("mason.txt", "mason-optional.txt"):
+        for line in (app.ROOT / "deps" / name).read_text().splitlines():
+            if "@" in line:
+                key, version = line.rsplit("@", 1)
+                pins[key] = version
+    packages = deps.mason_receipts()
+    for name in names:
+        existing = app.RUNTIME_DATA / "mason/packages" / name
+        if os.path.lexists(existing) and not deps.mason_owned(name, packages):
+            if not pins.get(name) or packages.get(name, {}).get("version") != pins[name]:
+                raise RuntimeError(f"Mason {name} is user-owned; prepare the compatible package before switching")
+    return packages
+
+
+def staged_receipts(app, deps, temp, names, before):
+    old = dependency_receipt(app)
+    live = app.RUNTIME_DATA
+    try:
+        app.RUNTIME_DATA = temp / "runtime"
+        after = deps.mason_receipts()
+    finally:
+        app.RUNTIME_DATA = live
+    for name, package in before.items():
+        if not deps.mason_owned(name, before):
+            if after.get(name, {}).get("receipt_sha256") != package["receipt_sha256"]:
+                raise RuntimeError(f"The target would change the user-owned Mason package {name}")
+    changed = deps.sync_mason_records(names, before=before, removed=set(), packages=after, persist=False)
+    return old, json.dumps(deps.records, indent=2) + "\n" if changed else old
+
+
+def change_version(app, current, source, metadata, options, maintenance, *, rollback_version=False):
+    import renorm_config
+
+    if any(path.is_symlink() for path in (app.CONFIG, app.DATA, app.STATE, app.CACHE, app.RUNTIME_DATA)):
+        raise RuntimeError("An XDG RenormTerm directory is itself a symlink")
+    active, old = active_version(app, current)
+    if old["artifact_id"] == metadata["artifact_id"]:
+        raise RuntimeError("The requested application version is already active")
+    check_inactive(app, maintenance)
+    destination = stage(app, source, metadata, dry_run=True)
+    deployment.verify_tree(active, old)
+    snapshot = renorm_config.snapshot(app)
+    config = migrate_config(app, source, active)
+    drift = [name for name in RUNTIME_INPUTS
+             if old["files"].get(name) != metadata["files"].get(name)]
+    targets = app.paths(destination)
+    expected = {str(path): str(target) for path, target in app.paths(active).items()}
+    if current.get("links") != expected or any(link_value(Path(path)) != target
+                                               for path, target in expected.items()):
+        raise RuntimeError("Active application links changed; repair them before switching")
+    verb = "Roll back" if rollback_version else "Upgrade"
+    print(f'{verb} application: {old["version"]} ({old["artifact_id"][:12]})'
+          f' -> {metadata["version"]} ({metadata["artifact_id"][:12]})')
+    runtime_plan = None
+    with using_root(app, source):
+        stamp = app.RUNTIME_DATA / ".locks"
+        if (drift or not stamp.is_file() or stamp.is_symlink()
+                or stamp.read_text() != app.lock_hash() or any(app.runtime_repairs(None).values())):
+            if drift:
+                print("Changed runtime inputs: " + ", ".join(drift))
+            settings = maintenance._install_options(
+                config, dry_run=True, archives=getattr(options, "archives", None), pilot=True)
+            settings.application_upgrade = True
+            settings.yes = True
+            # Probe and plan, then stage only the actions that can participate
+            # in the application/runtime transaction.
+            deps, selected, actions, policy = app.dependency_plan(settings)
+            if settings.plan_blockers:
+                raise RuntimeError("; ".join(settings.plan_blockers))
+            saved = deps.saved()
+            required = deps.catalog.required_tools(config, "darwin" if app.host.DARWIN else "linux")
+            for name, value in saved.get("selected", {}).items():
+                if name not in required and isinstance(value, str):
+                    selected.setdefault(name, app.RUNTIME_DATA / value)
+            before = mason_before_upgrade(app, deps, settings.mason_selection)
+            app.check_multiplexer_switch(saved, selected, actions)
+            runtime_plan = deps, selected, actions, policy, settings.mason_selection, before
+        else:
+            print("Reuse the current private runtime.")
+    if options.dry_run:
+        return 0
+    if not options.yes:
+        if not sys.stdin.isatty():
+            raise RuntimeError("Pass --yes for non-interactive application switching")
+        if input(f"{verb} the application and apply the reviewed runtime changes? [y/N] ").strip().lower() not in ("y", "yes"):
+            raise RuntimeError("Application switch cancelled")
+    stage(app, source, metadata, dry_run=False)
+    temp = None
+    try:
+        runtime = None
+        with using_root(app, destination):
+            if runtime_plan:
+                deps, selected, actions, policy, mason, before = runtime_plan
+                temp = app.setup_runtime(deps, selected, actions, policy, False,
+                                         archives=getattr(options, "archives", None),
+                                         mason_selection=mason, prepare=True)
+                if temp is not None:
+                    runtime = runtime_evidence(app, temp, staged_receipts(app, deps, temp, mason, before))
+        check_inactive(app, maintenance)
+        info = dict(current, root=str(destination), revision=metadata["revision"],
+                    artifact_id=metadata["artifact_id"], previous_artifact_id=old["artifact_id"],
+                    links={str(path): str(target) for path, target in targets.items()})
+        with renorm_config.locked(app):
+            if renorm_config.snapshot(app) != snapshot:
+                raise RuntimeError("Configuration changed during staging; review the application switch again")
+            with app.RollbackStack() as rollback:
+                activate(app, current, targets, deployment.canonical(info), rollback, managed=True, runtime=runtime)
+                rollback.pop_all()
+        recover(app)
+    finally:
+        if temp is not None and not pending(app) and temp.exists():
+            shutil.rmtree(temp)
+    try:
+        obsolete = cleanup_candidates(app)
+        if obsolete:
+            maintenance._quarantine(app, obsolete)
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"Application switched. Cleanup can be retried: {error}", file=sys.stderr)
+    return 0
+
+
+def rollback_version(app, options):
+    import renorm_maintenance as maintenance
+
+    def run():
+        current = app.manifest()
+        active, _ = active_version(app, current)
+        if active != app.ROOT:
+            raise RuntimeError("Run rollback from the active RenormTerm installation")
+        identity = current.get("previous_artifact_id")
+        if not identity:
+            raise RuntimeError("There is no previous successful application deployment")
+        root, metadata = recorded_version(app, identity)
+        return change_version(app, current, root, metadata, options, maintenance, rollback_version=True)
+
+    if options.dry_run:
+        if pending(app):
+            raise RuntimeError("Recover the interrupted application activation first")
+        return run()
+    with maintenance.locked(app):
+        return run()

@@ -730,6 +730,7 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
     if unknown:
         raise RuntimeError("Unknown dependencies: " + ", ".join(sorted(unknown)))
     promote = {name for name, mode in overrides.items() if mode == "shared"}
+    application_upgrade = getattr(options, "application_upgrade", False)
     stable = bool(options.update or options.local)
     cli_default = getattr(options, "mode", None)
 
@@ -765,14 +766,14 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
             # Ordinary updates keep the installed private Mason selection so a
             # newly available shared candidate cannot change the provider.
             options.mason_selection = sorted(active)
-    maintain = (scope is not None or options.update or options.local
+    maintain = (scope is not None or options.update or options.local or application_upgrade
                 or os.environ.get("ZELLIJ_SESSION_NAME"))
     previous = dict(saved.get("selected", {}))
     if not maintain:
         previous = {name: path for name, path in previous.items() if Path(path).is_absolute() or
                     tool_policy(name) == "private"}
     scan_policies = {name: tool_policy(name) for name in required_names}
-    if options.update or options.local:
+    if options.update or options.local or application_upgrade:
         for name, value in previous.items():
             if name not in required_names or value is None:
                 continue
@@ -887,6 +888,11 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
                                 + (f"; required by {used_by}" if used_by else ""))
     options.plan_blockers = blockers
 
+    if application_upgrade:
+        refresh = set(refresh) | (deps.release_refresh_names(previous) & required_names & selected.keys())
+        for name in actions:
+            if actions[name][0] not in ("private", "manual"):
+                blockers.append(f"{name}: prepare the compatible Shared dependency before switching the application")
     for name in sorted(set(refresh)):
         if name not in deps.releases or name not in required_names:
             raise RuntimeError(f"Cannot refresh unknown or disabled dependency: {name}")
@@ -966,6 +972,21 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
         raise RuntimeError("Core dependencies are missing: " + ", ".join(sorted(core_missing))
                            + ". Run renorm manage install to repair the runtime")
 
+    if application_upgrade:
+        for name, (method, _package) in actions.items():
+            private_root = RUNTIME_DATA / "tools" / name
+            if method == "private" and os.path.lexists(private_root):
+                saved_path = previous.get(name)
+                prior = RUNTIME_DATA / saved_path if saved_path else None
+                pin = (saved.get("releases") or {}).get(name)
+                signature = (saved.get("verified") or {}).get(name)
+                if (private_root.is_symlink() or not pin or not signature or prior is None
+                        or not prior.resolve().is_relative_to(private_root)
+                        or not renorm_deps.signature_matches(prior, signature)):
+                    blockers.append(f"{name}: existing private release ownership is unverified")
+        for name, (method, _package) in actions.items():
+            if method == "manual" and name in required_names:
+                blockers.append(f"{name}: a compatible dependency must be prepared before switching the application")
     options.mason_repairs = mason_repairs
     prune_requested = getattr(options, "prune_unused_private", False)
     unused_private, unused_mason, manual_mason = (), (), ()
@@ -1010,7 +1031,7 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
               if any(method in ("private", "shared", "brew", "mason")
                      for method, _ in actions.values()) else "Install size: see the APT plan above")
     apt = sorted({package for method, package in actions.values() if method == "apt"})
-    operations = renorm_deps.apt_plan("install", apt) if apt else []
+    operations = renorm_deps.apt_plan("install", apt) if apt and not application_upgrade else []
     if getattr(options, "manager_apply", False):
         identities = {}
         for name, path in options.plan_paths.items():
@@ -1239,7 +1260,7 @@ def runtime_repairs(scope, removed_mason=()):
 def setup_runtime(deps, selected, actions, policy, local, archives=None, rollback=None,
                   mason_selection=None, mason_update_only=False, drop=(), refresh=(),
                   prune_mason=(), scope=None, prior_mason=None, mason_repairs=(),
-                  removed_mason=()):
+                  removed_mason=(), prepare=False):
     drop = set(drop)
     prune_mason = set(prune_mason)
     selection_file = RUNTIME_DATA / "mason-selected.txt"
@@ -1420,15 +1441,11 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
         relocate_links(stage)
         if not scoped or stamp_current and not local and not selection_unchanged:
             (stage / ".locks").write_text(digest)
-        if RUNTIME_DATA.exists():
-            RUNTIME_DATA.rename(previous)
-        try:
-            stage.rename(RUNTIME_DATA)
-            switched = True
-        except OSError:
-            if previous.exists():
-                previous.rename(RUNTIME_DATA)
-            raise
+        if prepare:
+            retain = True
+            return temp
+        switch_runtime(temp)
+        switched = True
         if rollback is not None:
             rollback.callback(restore_runtime, temp)
             retain = True
@@ -1439,6 +1456,18 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
                 shutil.rmtree(temp)
             else:
                 print(f"Previous RenormTerm runtime retained for recovery: {previous}", file=sys.stderr)
+
+
+def switch_runtime(temp):
+    previous = temp / "previous"
+    if RUNTIME_DATA.exists():
+        RUNTIME_DATA.rename(previous)
+    try:
+        (temp / "runtime").rename(RUNTIME_DATA)
+    except OSError:
+        if previous.exists():
+            previous.rename(RUNTIME_DATA)
+        raise
 
 
 def restore_runtime(temp):
@@ -1908,6 +1937,7 @@ Workspace:
 Management:
   manage          Open the interactive Manager
   manage --help   Show management commands
+  --version       Show application version and revision
 
 Shell shortcuts:
   rp              Equivalent to renorm projects
@@ -1922,7 +1952,9 @@ Without a command, open the interactive Manager.
 Installation:
   install          Install or configure RenormTerm
   deploy           Activate an unpacked release in managed storage
-  update           Update managed components
+  upgrade          Upgrade the managed application
+  rollback         Restore the previous application deployment
+  update           Update runtime dependencies
   uninstall        Uninstall RenormTerm
 
 Dependencies:
@@ -1939,12 +1971,12 @@ Advanced diagnostics:
 
 Run renorm manage <command> --help for details."""
 
-MANAGE_COMMANDS = ("install", "deploy", "update", "uninstall", "deps", "python", "doctor",
+MANAGE_COMMANDS = ("install", "deploy", "upgrade", "rollback", "update", "uninstall", "deps", "python", "doctor",
                    "clean", "graphics-check", "test-reap")
 # Transitional forwarding only: keep for one release cycle so the previous
 # installer/update entry points can reach the new namespace. Remove once
 # upgrades from deployments before this change are no longer supported.
-LEGACY_MANAGE = set(MANAGE_COMMANDS) - {"deploy"}
+LEGACY_MANAGE = set(MANAGE_COMMANDS) - {"deploy", "upgrade", "rollback"}
 
 
 def main():
@@ -1952,6 +1984,15 @@ def main():
     args = sys.argv[2:]
     if action in ("-h", "--help", "help"):
         print(MAIN_HELP)
+        return 0
+    if action == "--version":
+        app = sys.modules[__name__]
+        deployment = renorm_deployment.inspect(app)
+        source = renorm_deployment.revision_info(app, deployment)
+        suffix = f' | {source["provenance"]} {deployment["artifact_id"]}' if deployment["artifact_id"] else ""
+        if deployment["artifact_id"] and source["dirty"]:
+            suffix += " | dirty"
+        print(f'RenormTerm {source["version"]} ({source["summary"]}){suffix}')
         return 0
     if action in LEGACY_MANAGE and "--json" not in args:
         print(f"renorm: '{action}' is transitional; use 'renorm manage {action}'.",
@@ -2107,6 +2148,27 @@ def main():
         except renorm_manager.PlanChanged as error:
             print(str(error), file=sys.stderr)
             return renorm_manager.PLAN_CHANGED
+    if action in ("upgrade", "rollback"):
+        parser = argparse.ArgumentParser(prog=f"renorm manage {action}")
+        parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--yes", action="store_true")
+        parser.add_argument("--archives", type=Path, metavar="DIR",
+                            help="use checksum-verified private dependency archives from DIR")
+        if action == "upgrade":
+            source = parser.add_mutually_exclusive_group()
+            source.add_argument("--archive", type=Path, help="use a local verified application archive")
+            source.add_argument("--version", help="download a specific release (default: latest stable)")
+            parser.add_argument("--interactive", action="store_true")
+        options = parser.parse_args(args)
+        app = sys.modules[__name__]
+        if action == "rollback":
+            return renorm_managed.rollback_version(app, options)
+        active, _ = renorm_managed.active_version(app, manifest())
+        if active != ROOT:
+            raise RuntimeError("Run upgrade from the active RenormTerm installation")
+        env = os.environ.copy()
+        env["RENORM_BOOTSTRAP_PYTHON"] = sys.executable
+        execute("/bin/sh", ROOT / "install.sh", "--upgrade", *args, env=env)
     if action in ("install", "deploy", "update", "clean", "uninstall"):
         descriptions = {
             "deploy": "Deploy a verified unpacked application into managed storage.",
@@ -2150,6 +2212,7 @@ def main():
             parser.add_argument("--confirm-remove-recovery", action="store_true",
                                 help="approve removing saved RenormTerm recovery data")
         if action == "deploy":
+            parser.add_argument("--upgrade", action="store_true", help="switch an existing managed application")
             parser.add_argument("--yes", action="store_true", help="approve deployment without prompting")
         if action in ("install", "deploy", "update"):
             modes = parser.add_mutually_exclusive_group()

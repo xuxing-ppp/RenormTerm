@@ -74,3 +74,4 @@ deps/mason.txt
 deps/pandoc-NOTICES.txt
 deps/termpdf-PDFIUM-NOTICES.txt
 deps/tools.json
+install.sh

@@ -487,10 +487,10 @@ def build_operation_plan(app, request):
         return renorm_maintenance.select_clean(plan, paths)
     if kind == "uninstall":
         remove = set(request.get("remove") or ())
-        if {"runtime", "config"} & remove:
+        if {"runtime", "config", "application"} & remove:
             raise RuntimeError("Run the full uninstall from an external terminal. "
-                               "RenormTerm Manager cannot remove the runtime or configuration "
-                               "it is currently using.")
+                               "RenormTerm Manager cannot remove the application, runtime or "
+                               "configuration it is currently using.")
         return renorm_maintenance.plan_uninstall(
             app, remove=remove, keep=set(request.get("keep") or ()),
             remove_shared=request.get("remove_shared") or (), confirm_shared=True)

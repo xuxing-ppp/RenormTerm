@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -422,6 +422,192 @@ esac
         self.assertIn("SHA-256 does not match", bad.stderr)
         self.assertFalse((Path(env["XDG_DATA_HOME"]) / "renormterm-app").exists())
         self.assertFalse((Path(env["HOME"]) / ".local/bin/renorm").exists())
+
+    def altered_artifact(self, label, member):
+        path = self.checkout / member
+        original = path.read_bytes()
+        try:
+            suffix = b"\n" if member.endswith(".json") else f"\n# {label}\n".encode()
+            path.write_bytes(original + suffix)
+            archive = self.build("local", label)
+        finally:
+            path.write_bytes(original)
+        with tarfile.open(archive) as tar:
+            tar.extractall(self.base / label, filter="data")
+        return (self.base / label / "renormterm").resolve()
+
+    def lifecycle_fixture(self, app):
+        options = self.managed_options()
+        with patch.object(app, "dependency_plan", return_value=(None, {}, {}, {})), patch.object(
+            app, "setup_runtime", return_value=None
+        ):
+            managed.deploy(app, options)
+        app.RUNTIME_DATA.mkdir(parents=True)
+        (app.RUNTIME_DATA / "dependencies.json").write_text('{"selected": {}}')
+        (app.RUNTIME_DATA / ".locks").write_text(app.lock_hash())
+        app.renorm_config.save(app, app.renorm_config.Catalog(app.ROOT).default_config())
+        return app.manifest()["artifact_id"]
+
+    def test_application_only_switch_rollback_retention_cleanup_and_uninstall(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        upgrades = [self.altered_artifact(label, "config/tmux.conf")
+                    for label in ("second", "third", "fourth")]
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            managed, "check_inactive"
+        ) as activity, patch.object(app, "runtime_repairs", return_value={}):
+            initial = self.lifecycle_fixture(app)
+            config = app.renorm_config.snapshot(app)
+            runtime = app.RUNTIME_DATA.stat().st_ino
+            with patch.object(app, "setup_runtime", side_effect=AssertionError("application-only switch copied runtime")):
+                with managed.using_root(app, upgrades[0]):
+                    activity.side_effect = RuntimeError("active or detached workspace")
+                    with self.assertRaisesRegex(RuntimeError, "detached"):
+                        managed.deploy(app, self.managed_options(upgrade=True))
+                    self.assertEqual(app.manifest()["artifact_id"], initial)
+                    activity.side_effect = None
+                    managed.deploy(app, self.managed_options(upgrade=True, dry_run=True))
+                    self.assertEqual(app.manifest()["artifact_id"], initial)
+                    managed.deploy(app, self.managed_options(upgrade=True))
+                second = app.manifest()["artifact_id"]
+                self.assertEqual(app.manifest()["previous_artifact_id"], initial)
+                with managed.using_root(app, Path(app.manifest()["root"])):
+                    managed.rollback_version(app, self.managed_options())
+                self.assertEqual(app.manifest()["artifact_id"], initial)
+                self.assertEqual(app.manifest()["previous_artifact_id"], second)
+                for target in upgrades[1:]:
+                    with managed.using_root(app, target):
+                        managed.deploy(app, self.managed_options(upgrade=True))
+            current = app.manifest()
+            self.assertEqual(app.RUNTIME_DATA.stat().st_ino, runtime)
+            self.assertEqual(app.renorm_config.snapshot(app), config)
+            versions = managed.store(app) / "versions"
+            self.assertEqual({path.name for path in versions.iterdir()},
+                             {current["artifact_id"], current["previous_artifact_id"]})
+            # Publish an inactive artifact to exercise Cleanup. A user file
+            # added under another version prevents automatic removal.
+            extra = managed.stage(app, self.root,
+                                  deployment.artifact_metadata(deployment.read_json(self.root, deployment.ARTIFACT)),
+                                  dry_run=False)
+            unowned = versions / ("0" * 64)
+            unowned.mkdir()
+            (unowned / "keep").touch()
+            with managed.using_root(app, Path(current["root"])), patch.object(
+                app.renorm_maintenance, "_uninstall_blockers", return_value=[]
+            ), patch.object(app.renorm_maintenance, "activity", return_value={
+                "sessions": [], "terminals": [], "previews": [], "unknown": False,
+            }):
+                clean = app.renorm_maintenance.plan_clean(app)
+                self.assertIn(str(extra), [item["path"] for item in clean["items"]])
+                selected = app.renorm_maintenance.select_clean(clean, [str(extra)])
+                app.renorm_maintenance.apply_clean(app, selected)
+                self.assertFalse(extra.exists())
+                self.assertTrue(unowned.exists())
+                plan = app.renorm_maintenance.plan_uninstall(app, keep={"runtime", "state"})
+                self.assertEqual(sum(item["category"] == "application" for item in plan["items"]), 2)
+                app.renorm_maintenance.apply_uninstall(app, plan)
+            self.assertFalse(app.MANIFEST.exists())
+            self.assertFalse(app.ENTRY.is_symlink())
+            self.assertTrue((unowned / "keep").is_file())
+            self.assertTrue(app.RUNTIME_DATA.exists())
+            self.assertTrue(self.checkout.is_dir())
+
+    def test_runtime_change_and_activation_failure_restore_both_generations(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        target = self.altered_artifact("changed-lock", "config/nvim/lazy-lock.json")
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            managed, "check_inactive"
+        ), patch.object(app, "runtime_repairs", return_value={}):
+            initial = self.lifecycle_fixture(app)
+            before = app.MANIFEST.read_bytes()
+            old_lock = (app.RUNTIME_DATA / ".locks").read_text()
+            deps = SimpleNamespace(
+                saved=lambda: {"selected": {}}, catalog=app.renorm_config.Catalog(target),
+                mason_receipts=lambda: {}, sync_mason_records=lambda *args, **kwargs: False,
+            )
+
+            def dependency_plan(options):
+                self.assertTrue(options.dry_run and options.application_upgrade)
+                options.plan_blockers = []
+                options.mason_selection = []
+                return deps, {}, {}, {}
+
+            def prepare(*args, **kwargs):
+                self.assertTrue(kwargs["prepare"])
+                stage = Path(mkdtemp(prefix=".candidate-", dir=app.DATA))
+                (stage / "runtime").mkdir()
+                (stage / "runtime/.locks").write_text(app.lock_hash())
+                return stage
+
+            replace = app.replace_file
+
+            def interrupted(path, data, mode):
+                if path == app.MANIFEST and data != before:
+                    raise OSError("manifest fault after runtime activation")
+                replace(path, data, mode)
+
+            with managed.using_root(app, target), patch.object(
+                app, "dependency_plan", side_effect=dependency_plan
+            ), patch.object(app, "check_multiplexer_switch"), patch.object(
+                app, "setup_runtime", side_effect=prepare
+            ) as runtime:
+                with patch.object(app, "replace_file", side_effect=interrupted):
+                    with self.assertRaisesRegex(OSError, "manifest fault"):
+                        managed.deploy(app, self.managed_options(upgrade=True))
+                self.assertEqual(app.MANIFEST.read_bytes(), before)
+                self.assertEqual((app.RUNTIME_DATA / ".locks").read_text(), old_lock)
+                self.assertFalse(managed.pending(app))
+                managed.deploy(app, self.managed_options(upgrade=True))
+                self.assertEqual(runtime.call_count, 2)
+            self.assertNotEqual((app.RUNTIME_DATA / ".locks").read_text(), old_lock)
+            self.assertEqual(app.manifest()["previous_artifact_id"], initial)
+            self.assertFalse(list(app.DATA.glob(".candidate-*")))
+
+    def test_interrupted_joint_activation_recovers_using_manifest_digest(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        target = self.altered_artifact("interrupted", "config/tmux.conf")
+        with patch.dict(os.environ, env, clear=True), patch.object(managed, "check_inactive"):
+            self.lifecycle_fixture(app)
+            current = app.manifest()
+            metadata = deployment.artifact_metadata(deployment.read_json(target, deployment.ARTIFACT))
+            root = managed.stage(app, target, metadata, dry_run=False)
+            targets = app.paths(root)
+            info = dict(current, root=str(root), artifact_id=metadata["artifact_id"],
+                        previous_artifact_id=current["artifact_id"],
+                        links={str(path): str(dest) for path, dest in targets.items()})
+            original = (app.RUNTIME_DATA / ".locks").read_bytes()
+            for committed in (False, True):
+                stage = Path(mkdtemp(prefix=".candidate-", dir=app.DATA))
+                (stage / "runtime").mkdir()
+                (stage / "runtime/.locks").write_text("staged runtime")
+                evidence = managed.runtime_evidence(app, stage, (None, '{"mason": {}}'))
+                undo = app.RollbackStack()
+                replace = app.replace_file
+
+                def interrupt(path, data, mode):
+                    if path == app.MANIFEST:
+                        raise OSError("process interrupted")
+                    replace(path, data, mode)
+
+                if committed:
+                    managed.activate(app, current, targets, deployment.canonical(info), undo,
+                                     managed=True, runtime=evidence)
+                else:
+                    with patch.object(app, "replace_file", side_effect=interrupt):
+                        with self.assertRaisesRegex(OSError, "process interrupted"):
+                            managed.activate(app, current, targets, deployment.canonical(info), undo,
+                                             managed=True, runtime=evidence)
+                self.assertTrue(managed.pending(app))
+                managed.recover(app)
+                self.assertEqual(app.manifest(), info if committed else current)
+                self.assertEqual((app.RUNTIME_DATA / ".locks").read_bytes(),
+                                 b"staged runtime" if committed else original)
+                self.assertEqual(managed.dependency_receipt(app), '{"mason": {}}' if committed else None)
+                self.assertFalse(stage.exists())
+                self.assertFalse(managed.pending(app))
+
 
 
 if __name__ == "__main__":

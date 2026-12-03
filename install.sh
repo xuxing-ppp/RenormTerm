@@ -38,7 +38,7 @@ while [ "$remaining" -gt 0 ]; do
             ;;
         --help|-h)
             cat <<'HELP'
-Usage: install.sh [--version VERSION | --archive PATH] [--dry-run]
+Usage: install.sh [--version VERSION | --archive PATH] [--dry-run] [--upgrade]
                   [--interactive | --yes | --non-interactive] [installer options]
 
 Defaults to the latest stable GitHub Release. --archive requires a matching
@@ -53,7 +53,7 @@ done
 [ -z "$version" ] || [ -z "$archive" ] || fail "--version and --archive are mutually exclusive"
 [ "$(id -u)" -ne 0 ] || fail "install as the intended user, without sudo"
 case "$(uname -s)" in Darwin|Linux) ;; *) fail "unsupported operating system" ;; esac
-python=${RENORM_PYTHON:-}
+python=${RENORM_PYTHON:-${RENORM_BOOTSTRAP_PYTHON:-}}
 if [ -z "$python" ]; then
     for candidate in python3 python3.15 python3.14 python3.13 python3.12 python3.11; do
         if python=$(command -v "$candidate"); then break; fi

@@ -41,6 +41,30 @@ interrupted, rerun the bootstrap with the same archive to recover before
 retrying. Recovery stops when it finds an unexpected change to a recorded link
 or manifest.
 
+For an active managed installation, review and apply application switches
+from outside RenormTerm workspaces:
+
+```sh
+renorm --version
+renorm manage upgrade --dry-run
+renorm manage upgrade --archive /path/to/renormterm.tar.gz --dry-run
+renorm manage rollback --dry-run
+```
+
+Use `--version VERSION` with `upgrade` to choose a release, or omit it to
+use the latest stable release. Remove `--dry-run` to apply the reviewed
+change, with `--yes` for unattended runs. To upgrade an installation from
+before these commands were bundled, use `sh install.sh --upgrade`. The
+`update` command still updates runtime dependencies.
+
+Application switching reuses the current runtime when compatible. Changed
+pins and locks can stage required Private runtime changes in the same
+transaction. Prepare any incompatible Shared dependency separately before
+upgrading. Rollback checks the current configuration and runtime against the
+previous application. Successful switches retain the active and previous
+versions. Uninstall from an external terminal to remove verified managed
+versions, or use `--keep application` to retain them.
+
 The checkout installation commands below remain available for development.
 
 ## Ubuntu

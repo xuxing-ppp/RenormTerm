@@ -30,7 +30,7 @@ import renorm_python
 
 
 DEFAULT_REMOVE = {"links", "runtime", "cache", "state"}
-CATEGORIES = {"links", "runtime", "cache", "state", "recovery", "config", "ownership",
+CATEGORIES = {"links", "application", "runtime", "cache", "state", "recovery", "config", "ownership",
               "manual-mason"}
 PACKAGE_JOURNAL = "package-transaction.json"
 PACKAGE_TOKEN = "package-install.json"
@@ -3372,6 +3372,8 @@ def _clean_recovery_allows_directory(app, path):
     """Check the original path against the targets emitted by the Clean callers."""
     runtime, cache, state = app.RUNTIME_DATA, app.CACHE, app.STATE
     parent = path.parent
+    if parent == renorm_managed.store(app) / "versions" and renorm_deployment.digest(path.name):
+        return True
     if (path in (app.DATA, cache)
             or (parent == app.DATA and path.name.startswith(".candidate-"))
             or parent in (runtime / "lazy", runtime / "tools",
@@ -3518,6 +3520,11 @@ def plan_clean(app):
         for path in sorted(logs.glob("*.1")):
             if path.is_file() and not path.is_symlink():
                 items.append(_clean_item("logs", path, "Rotated Neovim log"))
+    try:
+        items.extend(_clean_item("application", root, "Inactive owned application artifact")
+                     for root in renorm_managed.cleanup_candidates(app))
+    except (OSError, RuntimeError) as error:
+        notices.append(f"Application cleanup is unavailable: {error}")
     for path, mode in _recover_clean(app, dry=True):
         item = _clean_item("recovery", None, "Interrupted clean transaction", name=path.name)
         item.update(path=str(path), size=0 if stat.S_ISLNK(mode) else _size(path))
@@ -3616,6 +3623,7 @@ def apply_clean(app, plan):
     required = Context(app).required
     packages = deps.mason_receipts()
     paths, mason, private = [], [], set()
+    applications = None
     for item in plan["items"]:
         if item.get("blocked"):
             print(f"Keep {item['path']}: {item['blocked']}")
@@ -3626,6 +3634,14 @@ def apply_clean(app, plan):
         if item["category"] in ("private", "mason") and item.get("name") in required:
             print(f"Keep {path}: now required by enabled features")
             item["skipped"] = True
+            continue
+        if item["category"] == "application":
+            if applications is None:
+                applications = set(renorm_managed.cleanup_candidates(app))
+            if path not in applications:
+                item["skipped"] = True
+                continue
+            paths.append(path)
             continue
         if item["category"] == "mason":
             name = item["name"]
@@ -3802,13 +3818,19 @@ def plan_uninstall(app, remove=(), keep=(), remove_shared=(), confirm_shared=Fal
         raise RuntimeError("Deployment points to a different application or artifact")
     if deployment["owner"] == "external":
         raise RuntimeError("The application is externally managed")
-    selected = ((DEFAULT_REMOVE | remove) if current else (remove - {"links"})) - keep
+    default = DEFAULT_REMOVE | ({"application"} if deployment["owner"] == "renormterm" else set())
+    selected = ((default | remove) if current else (remove - {"links"})) - keep
+    if deployment["owner"] != "renormterm" or "links" not in selected:
+        selected.discard("application")
     items = _category_paths(app, selected) if selected else []
+    if "application" in selected:
+        items.extend(_clean_item("application", root, "Owned application artifact")
+                     for root in renorm_managed.cleanup_candidates(app, include_retained=True))
     if "links" in selected:
         links = [path for path in app.paths() if app.owned_link(path, current.get("links", {}))]
         items.extend(_clean_item("links", path, "Deployment link") for path in links)
     if deployment["artifact"] and any(
-        item["category"] != "links" and app.ROOT.is_relative_to(Path(item["path"]).resolve())
+        item["category"] not in ("links", "application") and app.ROOT.is_relative_to(Path(item["path"]).resolve())
         for item in items
     ):
         raise RuntimeError("Uninstall paths overlap the application directory")
@@ -3892,16 +3914,24 @@ def apply_uninstall(app, plan, dry_run=False, confirm_shared=False):
                 result = control.systemctl("stop", unit)
                 if result.returncode:
                     raise RuntimeError(result.stderr.strip() or f"Could not stop {unit}")
+    recorded = app.manifest() if hasattr(app, "manifest") else {}
+    applications = [Path(item["path"]) for item in plan["items"] if item["category"] == "application"]
+    if applications:
+        deployment = renorm_deployment.inspect(app, recorded)
+        if (not deployment["registered"] or deployment["owner"] != "renormterm"
+                or not set(applications) <= set(renorm_managed.cleanup_candidates(app, include_retained=True))):
+            raise RuntimeError("Managed application ownership changed after reviewing uninstall")
+        renorm_managed.check_inactive(app, sys.modules[__name__])
     if "links" in plan["remove"]:
         for item in plan["items"]:
             if item["category"] != "links":
                 continue
             path = Path(item["path"])
-            if path.is_symlink():
+            if app.owned_link(path, recorded.get("links", {})):
                 print(f"Remove {path}")
                 path.unlink()
     paths = [Path(item["path"]) for item in plan["items"]
-             if item["category"] not in ("links", "config")]
+             if item["category"] not in ("links", "config", "application")]
     if paths:
         _quarantine(app, paths)
     if "config" in plan["remove"]:
@@ -3914,6 +3944,12 @@ def apply_uninstall(app, plan, dry_run=False, confirm_shared=False):
         if manifest.exists() or manifest.is_symlink():
             print(f"Remove {manifest}")
             manifest.unlink()
+    if applications:
+        verified = [root for root in applications if renorm_managed.deletable_version(app, root)]
+        if verified:
+            _quarantine(app, verified)
+        for root in set(applications) - set(verified):
+            print(f"Retained {root}: application files changed")
     for path in (app.CONFIG, app.STATE):
         with suppress(OSError):
             path.rmdir()
