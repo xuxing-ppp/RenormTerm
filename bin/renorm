@@ -501,24 +501,31 @@ def verify_lua_cache_path(runtime):
                 f"Use a shorter HOME or XDG_CACHE_HOME. Current cache: {cache}")
 
 
-def editor_check(runtime, sync=False, mason_update_only=False):
+def editor_check(runtime, sync=False, mason_update_only=False, mason_names=None):
     verify_lua_cache_path(runtime)
     env = nvim_env(runtime)
     if host.DARWIN:
         verify_macos_helper(runtime)
-    if sync:
+    if sync or mason_names:
         env["npm_config_cache"] = str(CACHE / "npm")
         env["RENORM_BOOTSTRAP"] = "1"
+    if mason_names:
+        env["RENORM_MASON_NAMES"] = json.dumps(sorted(mason_names))
+    if sync:
         if mason_update_only:
             env["RENORM_MASON_UPDATE_ONLY"] = "1"
         lock = runtime / ".plugin-lock.json"
         shutil.copyfile(ROOT / "config/nvim/lazy-lock.json", lock)
         env["RENORM_PLUGIN_LOCK"] = str(lock)
     config = ROOT / "config/nvim/init.lua"
-    tasks = "require('renorm.bootstrap').sync(); " if sync else ""
+    bootstrap = "require('renorm.bootstrap')"
+    if mason_names:
+        tasks = bootstrap + ".sync_mason(vim.json.decode(vim.env.RENORM_MASON_NAMES))"
+    else:
+        tasks = (bootstrap + ".sync(); " if sync else "") + bootstrap + ".check()"
     cmd = (
         "lua local ok, err = xpcall(function() assert(vim.v.errmsg == '', vim.v.errmsg); "
-        + tasks + "require('renorm.bootstrap').check() end, debug.traceback); "
+        + tasks + " end, debug.traceback); "
         + "if not ok then io.stderr:write(err .. '\\n'); vim.cmd('cquit') end"
     )
     run("nvim", "-i", "NONE", "--headless", "-u", config, "-c", cmd, "-c", "qa", env=env)
@@ -527,7 +534,10 @@ def editor_check(runtime, sync=False, mason_update_only=False):
         if host.DARWIN:
             repair_lua_launcher(runtime)
         editor_check(runtime)
-    elif host.DARWIN and (runtime / "mason/bin/lua-language-server").is_file():
+    elif host.DARWIN and (not mason_names or "lua-language-server" in mason_names) and (
+            runtime / "mason/bin/lua-language-server").is_file():
+        if mason_names:
+            repair_lua_launcher(runtime)
         run(runtime / "mason/bin/lua-language-server", "--version", env=env,
             capture_output=True, timeout=10)
 
@@ -586,7 +596,51 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
         with deps.observation():
             return _dependency_plan(deps, options, refresh, refresh_shared,
                                     formula_version=deps.brew_formula_version)
+    if getattr(options, "manager_apply", False):
+        from functools import cache
+        return _dependency_plan(deps, options, refresh, refresh_shared,
+                                formula_version=cache(deps.brew_formula_version))
     return _dependency_plan(deps, options, refresh, refresh_shared)
+
+
+def config_dependency_scope(deps, config, saved, mason_selection, extra=()):
+    """Find affected dependencies of a change to an existing deployment."""
+    base = renorm_config.load(deps.app, deps.catalog)
+    if base is None or not saved or mason_selection is None:
+        return None
+    platform = "darwin" if host.DARWIN else "linux"
+    before = deps.catalog.required_tools(base, platform)
+    after = deps.catalog.required_tools(config, platform)
+    required = before | after
+    scope = (before ^ after) | set(extra)
+    old_policy = base["dependencies"]
+    new_policy = config["dependencies"]
+    old_overrides, new_overrides = old_policy["overrides"], new_policy["overrides"]
+    policy_names = old_overrides.keys() | new_overrides.keys()
+    if old_policy["default"] != new_policy["default"]:
+        policy_names |= required
+    scope.update(name for name in policy_names
+                 if old_overrides.get(name, old_policy["default"])
+                 != new_overrides.get(name, new_policy["default"]))
+    backends = ({name: package for name, package in deps.brew.items()} if host.DARWIN
+                else deps.packages)
+    runtime = {name: set(values.get("runtime", ())) for name, values in deps.mason.items()}
+    # Revalidate consumers of a potentially changed runtime, then include prerequisites.
+    changed = set(scope)
+    while True:
+        affected = set(changed)
+        packages = {backends[name] for name in changed if backends.get(name)}
+        affected.update(name for name in after if backends.get(name) in packages)
+        affected.update(name for name in after & runtime.keys() if runtime[name] & changed)
+        if affected == changed:
+            break
+        changed = affected
+    scope.update(changed)
+    while True:
+        dependencies = set().union(*(runtime[name] for name in scope & after & runtime.keys()))
+        if dependencies <= scope:
+            return scope
+        scope.update(dependencies)
 
 
 def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=None):
@@ -610,6 +664,18 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
                          | {name for name in repair_names if name in deps.mason})
 
     saved = deps.saved()
+    installation = getattr(options, "installation_to_remove", None)
+    scope = None
+    prior_mason = None
+    if getattr(options, "manager_apply", False):
+        prior_mason = deps.mason_selection()
+        extra = (installation["name"],) if installation else ()
+        scope = config_dependency_scope(deps, config, saved, prior_mason, extra=extra)
+        if scope is not None:
+            required_names &= scope
+            mason_names = [name for name in mason_names if name in scope]
+    options.scope = scope
+    options.prior_mason = prior_mason
     policy = config.get("dependencies", {})
     default = getattr(options, "mode", None) or policy.get("default", "auto")
     overrides = dict(policy.get("overrides", {}))
@@ -643,13 +709,16 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
         if provider["provider"] == "private"
         or (provider["provider"] == "mason"
             and not stable))
+    if scope is not None:
+        options.mason_selection = sorted(set(options.mason_selection) | (set(prior_mason) - scope))
     if stable:
         active = deps.mason_selection()
         if active is not None:
             # Ordinary updates keep the installed private Mason selection so a
             # newly available shared candidate cannot change the provider.
             options.mason_selection = sorted(active)
-    maintain = options.update or options.local or os.environ.get("ZELLIJ_SESSION_NAME")
+    maintain = (scope is not None or options.update or options.local
+                or os.environ.get("ZELLIJ_SESSION_NAME"))
     previous = dict(saved.get("selected", {}))
     if not maintain:
         previous = {name: path for name, path in previous.items() if Path(path).is_absolute() or
@@ -663,15 +732,20 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
             scan_policies[name] = ("private" if (not path.is_absolute()
                                                 or path.is_relative_to(RUNTIME_DATA))
                                    else "shared")
+    scan_options = {"libraries": deps.libraries.keys() & scope} if scope is not None else {}
+    if installation:
+        scan_options["exclude"] = lambda name, path: (
+            name == installation["name"] and renorm_maintenance._candidate_matches_path(installation, path))
     selected, conflicts = deps.scan(previous, promote, full=not options.dry_run or
                                      bool(getattr(options, "full_scan", False)),
                                      signatures=saved.get("verified"),
-                                     names=sorted(required_names), policies=scan_policies)
+                                     names=sorted(required_names), policies=scan_policies,
+                                     **scan_options)
     for name, provider in providers.items():
         if provider["provider"] == "shared" and provider["shared"]:
             selected[name] = Path(provider["shared"])
     options.plan_clangd = None
-    if "clangd" in selected:
+    if "clangd" in selected and "clangd" in providers:
         path = selected["clangd"]
         options.plan_clangd = renorm_deps.clangd_identity(path)
         print(f"clangd external: {path} | {providers['clangd']['version']}")
@@ -776,9 +850,31 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
         actions[name] = ("shared-refresh", None)
         print(f"Update {name}: replace the unchanged shared release with the pinned archive")
 
+    mason_repairs = set()
+    mason_receipts = None
     for name in mason_names:
         provider = providers[name]
         mode = provider["policy"]
+        if scope is not None and provider["provider"] in ("private", "mason"):
+            private = provider.get("private")
+            # Validate consumers with the newly planned runtime after staging.
+            runtime_changes = (set(deps.mason[name].get("runtime", ())) &
+                               (set(actions) | {tool for tool in required_names
+                                if tool in selected and deps.encode(selected[tool]) != previous.get(tool)}))
+            ready = bool(private and (runtime_changes or
+                         deps._mason_probe(name, Path(private), env=editor_env())[1]))
+            if not ready:
+                if mason_receipts is None:
+                    mason_receipts = deps.mason_receipts()
+                package = RUNTIME_DATA / "mason/packages" / name
+                if os.path.lexists(package):
+                    if not deps.mason_owned(name, mason_receipts):
+                        blockers.append(f"{name}: repair the manually installed Mason package first")
+                        continue
+                    mason_repairs.add(name)
+                actions[name] = ("mason", None)
+                print(f"Plan {name}: {'repair' if name in mason_repairs else 'install'} Mason package")
+                continue
         if provider["provider"] == "shared":
             continue
         if provider["provider"] == "private":
@@ -818,8 +914,12 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
         raise RuntimeError("Core dependencies are missing: " + ", ".join(sorted(core_missing))
                            + ". Run renorm install to repair the runtime")
 
-    unused_private, unused_mason, manual_mason = renorm_maintenance.prune_plan(
-        deps, required, set(mason_names))
+    options.mason_repairs = mason_repairs
+    prune_requested = getattr(options, "prune_unused_private", False)
+    unused_private, unused_mason, manual_mason = (), (), ()
+    if scope is None or prune_requested:
+        unused_private, unused_mason, manual_mason = renorm_maintenance.prune_plan(
+            deps, required, required & set(deps.mason))
     if getattr(options, "prune_unused_private", False) and not (options.update or options.local):
         options.prune_private = unused_private
         options.prune_mason = unused_mason
@@ -837,22 +937,21 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
     if manual_mason:
         print("Keep manually installed Mason packages: " + ", ".join(manual_mason))
 
-    duplicates = deps.duplicates(required_names)
-    for duplicate in duplicates:
-        print(f"Duplicate {duplicate['name']}: private and shared copies are installed. "
-              f"Choose one with renorm deps --migrate {duplicate['name']}=shared|private")
-
     # Expose the provider decisions of this real plan so the Manager can show
     # the same target instead of predicting it with a parallel rule.
     options.plan_actions = {name: method for name, (method, _package) in actions.items()}
-    options.plan_selected = {}
-    for name, path in selected.items():
-        if path is None:
-            continue
-        try:
-            options.plan_selected[name] = str(Path(path).relative_to(RUNTIME_DATA))
-        except ValueError:
-            options.plan_selected[name] = str(path)
+    options.plan_selected = {name: deps.encode(path) for name, path in selected.items()
+                             if path is not None}
+    options.plan_paths = dict(options.plan_selected)
+    for name, (method, _package) in actions.items():
+        if method == "private" and name in deps.releases:
+            options.plan_paths[name] = f"tools/{name}/{deps.release_entry(name)}"
+        elif method in ("shared", "shared-refresh"):
+            options.plan_paths[name] = str(ENTRY.parent / name)
+    for name in options.mason_selection:
+        if scope is None or name in scope:
+            executable = deps.mason[name]["executable"]
+            options.plan_paths[name] = f"mason/bin/{executable}"
 
     if actions:
         print("Install size: unknown for release, Homebrew and Mason additions"
@@ -860,6 +959,41 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
                      for method, _ in actions.values()) else "Install size: see the APT plan above")
     apt = sorted({package for method, package in actions.values() if method == "apt"})
     operations = renorm_deps.apt_plan("install", apt) if apt else []
+    if getattr(options, "manager_apply", False):
+        identities = {}
+        for name, path in options.plan_paths.items():
+            path = RUNTIME_DATA / path
+            if path.is_file() and name not in actions:
+                identities[name] = renorm_deps.signature(path)
+        options.plan_execution = {
+            "scope": sorted(scope) if scope is not None else None,
+            "actions": {name: [method, package] for name, (method, package) in actions.items()},
+            "apt": operations, "identities": identities,
+            "mason_previous": prior_mason, "mason_selection": options.mason_selection,
+            "mason_repairs": sorted(mason_repairs),
+            "prune_private": getattr(options, "prune_private", []),
+            "prune_mason": getattr(options, "prune_mason", []),
+            "prune_identity": prune_identities(deps, options),
+            "policy": {"default": default, "overrides": overrides},
+            "pins": review_pins(deps, actions, formula_version),
+            "selection": saved,
+            "repair": runtime_repairs(scope),
+            "lock": lock_hash(options.mason_selection),
+            "previous_lock": (RUNTIME_DATA / ".locks").read_text()
+                              if (RUNTIME_DATA / ".locks").is_file()
+                              and not (RUNTIME_DATA / ".locks").is_symlink() else None,
+        }
+        reviewed = getattr(options, "reviewed_signature", None)
+        if reviewed is not None and renorm_maintenance._install_signature(options) != reviewed:
+            raise renorm_manager.PlanChanged("The install plan changed; review it again.")
+        removal = getattr(options, "reviewed_removal_selection", None)
+        if removal is not None and renorm_maintenance._package_selection_signature(options) != removal:
+            raise renorm_manager.PlanChanged("The replacement provider changed; review it again.")
+
+    if scope is not None:
+        selected.update({name: RUNTIME_DATA / value
+                         for name, value in (saved.get("selected") or {}).items()
+                         if name not in scope and value is not None})
     if options.dry_run:
         return deps, selected, actions, {"default": default, "overrides": overrides}
     if blockers:
@@ -903,6 +1037,38 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
             ctypes.CDLL(library)
             selected.pop(package, None)
     return deps, selected, actions, {"default": default, "overrides": overrides}
+
+def prune_identities(deps, options):
+    result = {}
+    for name in getattr(options, "prune_private", []):
+        directory = RUNTIME_DATA / "tools" / name
+        result[name] = {str(path): renorm_deps.identity(path)
+                        for path in (directory, *renorm_deps.path_list(directory))}
+    if getattr(options, "prune_mason", []):
+        receipts = deps.mason_receipts()
+        for name in options.prune_mason:
+            item = receipts[name]
+            result[name] = {"receipt": item["receipt_sha256"],
+                            "identity": renorm_deps.identity(Path(item["path"]))}
+    return result
+
+
+def review_pins(deps, actions, formula_version):
+    result = {}
+    mason_pins = None
+    for name, (method, package) in actions.items():
+        if method in ("private", "shared", "shared-refresh"):
+            result[name] = deps.releases.get(name, {})
+        elif method == "brew":
+            result[name] = (formula_version or deps.brew_formula_version)(package)
+        elif method == "mason":
+            if mason_pins is None:
+                files = (ROOT / "deps/mason.txt", ROOT / "deps/mason-optional.txt")
+                mason_pins = dict(line.split("@", 1) for file in files if file.is_file()
+                                  for line in file.read_text().splitlines() if "@" in line)
+            result[name] = mason_pins.get(name)
+    return result
+
 
 def check_multiplexer_switch(saved, selected, actions):
     if not MANIFEST.is_file():
@@ -998,9 +1164,22 @@ def mason_executable_ready(path):
     return path.is_file() and os.access(path, os.X_OK)
 
 
+def runtime_repairs(scope):
+    lua = (host.DARWIN and (scope is None or "lua-language-server" in scope)
+           and needs_lua_launcher_repair(RUNTIME_DATA))
+    native_digest = None
+    if host.DARWIN and (scope is None or "nvim" in scope):
+        source = hashlib.sha256((ROOT / "bin/renorm_macos.swift").read_bytes()).hexdigest()
+        stamp = RUNTIME_DATA / "native/.source"
+        if (not os.access(RUNTIME_DATA / "native/renorm-macos", os.X_OK)
+                or not stamp.is_file() or stamp.read_text() != source):
+            native_digest = source
+    return {"lua_launcher": lua, "native_source": native_digest}
+
+
 def setup_runtime(deps, selected, actions, policy, local, archives=None, rollback=None,
                   mason_selection=None, mason_update_only=False, drop=(), refresh=(),
-                  prune_mason=()):
+                  prune_mason=(), scope=None, prior_mason=None, mason_repairs=()):
     drop = set(drop)
     prune_mason = set(prune_mason)
     selection_file = RUNTIME_DATA / "mason-selected.txt"
@@ -1012,11 +1191,19 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
     mason_selection = [name for name in mason_selection if name not in prune_mason]
     stamp = RUNTIME_DATA / ".locks"
     digest = lock_hash(mason_selection)
-    ready = all(mason_executable_ready(
-        RUNTIME_DATA / "mason/bin" / deps.mason.get(name, {}).get("executable", ""))
-        for name in mason_selection)
-    sync = not local and (not stamp.is_file() or stamp.read_text() != digest
-                          or (not mason_update_only and not ready))
+    scoped = scope is not None
+    mason_work = {name for name, (method, _) in actions.items() if method == "mason"}
+    if scoped:
+        sync = False
+        stamp_current = (not stamp.is_symlink() and stamp.is_file()
+                         and stamp.read_text() == lock_hash(prior_mason))
+    else:
+        ready = all(mason_executable_ready(
+            RUNTIME_DATA / "mason/bin" / deps.mason.get(name, {}).get("executable", ""))
+            for name in mason_selection)
+        sync = not local and (not stamp.is_file() or stamp.read_text() != digest
+                              or (not mason_update_only and not ready))
+        stamp_current = True
     choices = {name: deps.encode(path) for name, path in selected.items() if path is not None}
     clangd_command = choices.get("clangd")
     if not clangd_command and "clangd" in mason_selection:
@@ -1033,19 +1220,15 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
         if path is None:
             continue
         encoded = deps.encode(path)
-        if name in changed or saved_selected.get(name) != encoded:
+        if name in changed or saved_selected.get(name) != encoded or scoped and name in scope:
             verified[name] = renorm_deps.signature(path)
         elif name in saved_verified:
             # Keep pending verification state for untouched external content.
             verified[name] = saved_verified[name]
-    repair = host.DARWIN and needs_lua_launcher_repair(RUNTIME_DATA)
-    native_stale = False
-    if host.DARWIN:
-        native_source = ROOT / "bin/renorm_macos.swift"
-        native_digest = hashlib.sha256(native_source.read_bytes()).hexdigest()
-        native_stamp = RUNTIME_DATA / "native/.source"
-        native_stale = (not os.access(RUNTIME_DATA / "native/renorm-macos", os.X_OK)
-                        or not native_stamp.is_file() or native_stamp.read_text() != native_digest)
+    repairs = runtime_repairs(scope)
+    repair, native_digest = repairs["lua_launcher"], repairs["native_source"]
+    native_stale = native_digest is not None
+    native_source = ROOT / "bin/renorm_macos.swift"
     releases = {}
     saved_releases = saved.get("releases", {}) if isinstance(saved.get("releases"), dict) else {}
     for name in choices:
@@ -1061,9 +1244,12 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
                  and saved.get("verified") == verified and saved.get("releases") == releases)
     if clangd_command:
         unchanged = unchanged and renorm_deps.command_matches(RUNTIME_DATA, "clangd", clangd_command)
-    if (stamp.is_file() and stamp.read_text() == digest and not private and not drop and not prune_mason
+    selection_unchanged = (sorted(prior_mason) == sorted(mason_selection) if scoped
+                           else stamp.is_file() and stamp.read_text() == digest)
+    if (selection_unchanged and not private and not drop and not prune_mason and not mason_work
             and not repair and not native_stale and unchanged and not sync):
-        editor_check(RUNTIME_DATA)
+        if not scoped or "nvim" in scope:
+            editor_check(RUNTIME_DATA)
         return
     DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = Path(tempfile.mkdtemp(prefix=".candidate-", dir=DATA))
@@ -1076,16 +1262,16 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
         if RUNTIME_DATA.is_dir():
             host.copy_runtime(RUNTIME_DATA, stage)
         repaired = False
-        if not local and not mason_update_only:
+        if not local and not mason_update_only and (not scoped or mason_repairs):
             packages = deps.mason_receipts()
-            for name in mason_selection:
+            for name in sorted(mason_repairs) if scoped else mason_selection:
                 info = deps.mason.get(name)
                 if not info or not deps.mason_owned(name, packages):
                     continue
                 package = stage / "mason/packages" / name
                 executable = stage / "mason/bin" / info["executable"]
                 if (package.is_dir() and not package.is_symlink()
-                        and not mason_executable_ready(executable)):
+                        and (scoped or not mason_executable_ready(executable))):
                     shutil.rmtree(package)
                     bin_dir = stage / "mason/bin"
                     if bin_dir.is_dir():
@@ -1136,7 +1322,7 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
                                     aliases=aliases)
         (stage / "mason-selected.txt").write_text(
             "".join(name + "\n" for name in sorted(mason_selection)))
-        if repaired:
+        if repaired and not scoped:
             sync = True
         if native_stale:
             native = stage / "native"
@@ -1149,9 +1335,20 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
             install_lazy(stage)
         elif repair:
             repair_lua_launcher(stage)
-        editor_check(stage, sync=sync, mason_update_only=mason_update_only)
+        if scoped and mason_work:
+            editor_check(stage, mason_names=mason_work)
+        if not scoped or "nvim" in scope:
+            editor_check(stage, sync=sync, mason_update_only=mason_update_only)
+        if scoped:
+            stage_env = editor_env(stage)
+            for name in sorted(scope & set(mason_selection)):
+                executable = stage / "mason/bin" / deps.mason[name]["executable"]
+                if (not mason_executable_ready(executable)
+                        or not deps._mason_probe(name, executable, env=stage_env)[1]):
+                    raise RuntimeError(f"Mason executable is not ready after Apply: {name}")
         relocate_links(stage)
-        (stage / ".locks").write_text(digest)
+        if not scoped or stamp_current and not local and not selection_unchanged:
+            (stage / ".locks").write_text(digest)
         if RUNTIME_DATA.exists():
             RUNTIME_DATA.rename(previous)
         try:
@@ -1267,12 +1464,25 @@ def feature_enabled(identifier):
 def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     if any(path.is_symlink() for path in (CONFIG, DATA, CACHE, STATE, RUNTIME_DATA)):
         raise RuntimeError("An XDG RenormTerm directory is itself a symlink")
+    if MANIFEST.is_symlink():
+        raise RuntimeError(f"Unsafe manifest path: {MANIFEST}")
     current = manifest()
     known = current.get("links", {})
+    review = getattr(options, "manager_apply", False)
+    if review:
+        for filename in ("dependencies.json", "mason-selected.txt", ".locks"):
+            if (RUNTIME_DATA / filename).is_symlink():
+                raise RuntimeError(f"Unsafe runtime state file: {RUNTIME_DATA / filename}")
+    if review:
+        options.plan_deployment = {"manifest": current, "links": {}}
     for path, target in paths().items():
         if (path.exists() or path.is_symlink()) and not owned_link(path, known):
             raise RuntimeError(f"Conflicting unowned path: {path}")
-        print(f"{path} -> {target}")
+        previous = str(path.readlink()) if path.is_symlink() else None
+        if review:
+            options.plan_deployment["links"][str(path)] = [previous, str(target)]
+        if not review or previous != str(target):
+            print(f"{path} -> {target}")
     plan = dependency_plan(options, refresh, refresh_shared)
     if options.dry_run:
         return
@@ -1280,11 +1490,19 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     info = {"root": str(ROOT), "revision": commit.stdout.strip(), "links": {
         str(path): str(target) for path, target in paths().items()
     }}
-    info["python"] = getattr(options, "python_record", None) or sys.executable
+    info["python"] = (getattr(options, "python_record", None)
+                      or (current.get("python") if review else None) or sys.executable)
     deps, selected, actions, policy = plan
-    before_packages = deps.mason_receipts() if deps is not None else {}
+    scope = getattr(options, "scope", None)
+    mason_work = {name for name, (method, _) in actions.items() if method == "mason"}
     drop = set(drop) | set(getattr(options, "prune_private", []) or [])
     prune_mason = set(prune_mason or ()) | set(getattr(options, "prune_mason", []) or [])
+    removed_mason = set(prune_mason)
+    installation = getattr(options, "installation_to_remove", None)
+    if installation and installation["backend"] == "Mason":
+        removed_mason.add(installation["name"])
+    track_mason = deps is not None and (scope is None or mason_work or removed_mason)
+    before_packages = deps.mason_receipts() if track_mason else {}
     for name in drop:
         selected.pop(name, None)
     with RollbackStack() as rollback:
@@ -1314,10 +1532,12 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
                 else:
                     restore_file(path, previous)
             rollback.callback(settle_token)
+        runtime_scope = ({"scope": scope, "prior_mason": options.prior_mason,
+                          "mason_repairs": options.mason_repairs} if scope is not None else {})
         temp = setup_runtime(deps, selected, actions, policy, options.local, options.archives, rollback,
                              mason_selection=getattr(options, "mason_selection", None),
                              mason_update_only=bool(getattr(options, "update", False)),
-                             drop=drop, refresh=refresh, prune_mason=prune_mason)
+                             drop=drop, refresh=refresh, prune_mason=prune_mason, **runtime_scope)
         for path, target in paths().items():
             previous = path.readlink() if path.is_symlink() else None
             if previous == target:
@@ -1342,23 +1562,26 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
                     or previous_data.get("features") != config_data.get("features")
                     or previous_data.get("languages") != config_data.get("languages")):
                 print("Feature and language component changes apply to newly opened workspaces.")
-        if deps is not None:
+        if track_mason:
             previous_mason = json.loads(json.dumps(deps.records.get("mason", {})))
 
             def restore_mason(records):
                 deps.records["mason"] = json.loads(json.dumps(records))
                 deps.store()
 
-            deps.sync_mason_records(getattr(options, "mason_selection", []) or [],
-                                    before=before_packages)
+            if scope is None:
+                deps.sync_mason_records(getattr(options, "mason_selection", []) or [],
+                                        before=before_packages)
+            else:
+                deps.sync_mason_records(mason_work, before=before_packages, removed=removed_mason)
             rollback.callback(restore_mason, previous_mason)
         if host.LINUX:
             hook = current.get("bash_hook")
-            if not options.pilot and not hook:
+            if scope is None and not options.pilot and not hook:
                 hook = install_bash_hook(rollback)
             if hook:
                 info["bash_hook"] = hook
-        if host.MANAGED:
+        if scope is None and host.MANAGED:
             control = manager()
             if control.store.exists():
                 control.migrate()
@@ -1680,7 +1903,9 @@ Recovery data, user configuration and ownership records are kept by default.""")
             for item in report["duplicates"]:
                 sources = ", ".join(f"{entry['source']} {entry['path']}" for entry in item["candidates"])
                 print(f"{item['name']}: {sources}")
-                print(f"  renorm deps --migrate {item['name']}=shared|private")
+                if (not any(entry["backend"] == "Mason" for entry in item["candidates"])
+                        and {"private", "shared"} <= {entry["source"] for entry in item["candidates"]}):
+                    print(f"  renorm deps --migrate {item['name']}=shared|private")
         else:
             renorm_maintenance.print_status(report)
         return 0

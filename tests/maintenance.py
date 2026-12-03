@@ -181,7 +181,9 @@ class MaintenanceTests(unittest.TestCase):
                                           ("source", "version", "receipt_sha256")}}
         deps.store()
 
-        report = maintenance.status(self.app)
+        with patch.object(renorm_deps.Dependencies, "public_path",
+                          return_value=[self.app.ENTRY.parent]):
+            report = maintenance.status(self.app)
         self.assertIsInstance(report["shared"], list)
         self.assertEqual([item["name"] for item in report["duplicates"]], ["typst"])
         sources = {item["source"] for item in report["duplicates"][0]["candidates"]}
@@ -198,6 +200,58 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(report["python"]["configuration"]["mode"], "auto")
         self.assertTrue(private.is_file() and shared.is_file())
         self.assertTrue(package.is_dir() and manual.is_dir())
+
+    def test_duplicate_same_class_removal_keeps_selected_external_installation(self):
+        config = self.save_config("document_preview")
+        external = fake_tool(self.base / "external/typst")
+        alias = self.base / "alias/typst"
+        alias.parent.mkdir()
+        alias.symlink_to(external)
+        runtime = self.selection({"typst": str(external)})
+        selection = runtime / "dependencies.json"
+        (runtime / "mason-selected.txt").write_text("")
+        payload = json.loads(selection.read_text())
+        payload["verified"] = {"typst": renorm_deps.signature(external)}
+        selection.write_text(json.dumps(payload))
+        deps = self.deps()
+        with patch.object(deps, "unpack", side_effect=lambda name, folder: fake_tool(folder / name)):
+            owned = deps.publish("typst")
+        dependencies = renorm_deps.Dependencies
+
+        def fixture(app):
+            deps = dependencies(app)
+            deps.names = ["typst"]
+            deps.mason = deps.libraries = {}
+            deps.base_path = [external.parent, alias.parent, owned.parent]
+            return deps
+
+        with patch.object(renorm_deps, "Dependencies", side_effect=fixture):
+            data = maintenance.inventory(self.app, config, config, observe=True)
+            record = data["by_name"]["typst"]
+            installed = record["candidates"]
+            self.assertEqual(len(installed), 2)
+            self.assertEqual(data["duplicates"], [{"name": "typst", "candidates": installed}])
+            self.assertEqual(record["active_candidate"]["path"], str(external))
+            shared = next(item for item in installed if item["ownership"] == "renormterm")
+            plan = maintenance.plan_package_uninstall(
+                self.app, "typst", installation=maintenance.package_installation(shared))
+            self.assertEqual(plan["errors"], [])
+            self.assertEqual(plan["blockers"], [])
+            self.assertEqual(plan["install_signature"]["paths"]["typst"], str(external))
+            self.assertEqual([item["kind"] for item in plan["remove"]], ["shared"])
+            payload["selected"]["typst"] = str(owned)
+            selection.write_text(json.dumps(payload))
+            plan = maintenance.plan_package_uninstall(
+                self.app, "typst", switch="shared",
+                installation=maintenance.package_installation(shared))
+            self.assertEqual(plan["errors"], [])
+            self.assertEqual(plan["blockers"], [])
+            self.assertEqual(plan["install_signature"]["paths"]["typst"], str(external))
+            with maintenance.locked(self.app):
+                maintenance.apply_package_uninstall(self.app, plan)
+            self.assertTrue(external.exists() and alias.exists())
+            self.assertFalse(os.path.lexists(owned))
+            self.assertEqual(renorm_config.load(self.app, self.catalog)["features"], config["features"])
 
     def test_display_inventory_reuses_observations_and_reads_changes_next_time(self):
         config = self.save_config("document_preview")
@@ -494,12 +548,15 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_candidate_paths_only_merge_for_the_same_installation(self):
         runtime = self.runtime()
-        self.assertTrue(maintenance._same_install(
-            runtime, "taplo", runtime / "mason/packages/taplo",
-            runtime / "mason/bin/taplo"))
+        executable = fake_tool(runtime / "mason/packages/taplo/taplo")
+        link = runtime / "mason/bin/taplo"
+        link.parent.mkdir()
+        link.symlink_to(executable)
+        self.assertTrue(maintenance._same_install(executable, link))
+        self.assertEqual(maintenance._installation_path(runtime, "taplo", "Mason", link),
+                         str(executable.parent))
         self.assertFalse(maintenance._same_install(
-            runtime, "taplo", self.base / "shared/a/taplo",
-            self.base / "shared/b/taplo"))
+            self.base / "shared/a/taplo", self.base / "shared/b/taplo"))
 
     def test_activity_blockers_show_project_paths(self):
         current = "renormterm-current"
@@ -1927,7 +1984,7 @@ with patch.object(Path, "rename", interrupted):
                 "marksman": {"name": "marksman", "source": "marksman", "version": "1"}},
             mason_owned=lambda name, packages=None: name == "ruff",
             mason_unknown=lambda: [],
-            duplicates=lambda names: [],
+            encode=lambda path: str(path),
             policy_resolution=lambda config, name, capabilities=None: {
                 "effective": "auto"},
         )

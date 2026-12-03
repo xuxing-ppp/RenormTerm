@@ -21,6 +21,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 
 import renorm_config
+import renorm_maintenance
 from renorm_config import Catalog, config_path, from_options, load, migrate, save
 from renorm_deps import Dependencies
 from renorm_manage import Manager
@@ -542,7 +543,10 @@ class OptionalDependencyTests(unittest.TestCase):
         self.deps.base_path = [shared.parent]
         self.deps.names = ["fzf"]
         self.deps.libraries = {}
-        duplicates = self.deps.duplicates(["fzf"])
+        self.app.host = SimpleNamespace(DARWIN=False)
+        context = renorm_maintenance.Context(self.app, deps=self.deps)
+        duplicates = renorm_maintenance.inventory(self.app, context=context,
+                                                base_config=context.config)["duplicates"]
         self.assertEqual(len(duplicates), 1)
         self.assertEqual({item["source"] for item in duplicates[0]["candidates"]},
                          {"private", "shared"})

@@ -51,11 +51,12 @@ local function wanted_tools()
   return names
 end
 
-function M.sync()
-  require("lazy").install({ wait = true, show = false, lockfile = true })
-  require("lazy").restore({ wait = true, show = false })
-  check_plugins()
+function M.sync_mason(names)
   local selected = wanted_tools()
+  if names then
+    selected = {}
+    for _, name in ipairs(names) do selected[name] = true end
+  end
   local update_only = vim.env.RENORM_MASON_UPDATE_ONLY == "1"
   if next(selected) then
     local manager = require("mason")
@@ -67,6 +68,7 @@ function M.sync()
     local pinned = pinned_tools()
     for name in pairs(selected) do
       local version = pinned[name]
+      if names then assert(version, "No Mason pin for " .. name) end
       if version then
         local existing = receipt(name)
         local source = existing and (existing.source or existing.primary_source)
@@ -100,6 +102,13 @@ function M.sync()
       assert(#errors == 0, table.concat(errors, "\n"))
     end
   end
+end
+
+function M.sync()
+  require("lazy").install({ wait = true, show = false, lockfile = true })
+  require("lazy").restore({ wait = true, show = false })
+  check_plugins()
+  M.sync_mason()
   require("nvim-treesitter").install(parsers):wait(300000)
 end
 

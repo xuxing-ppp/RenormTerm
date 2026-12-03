@@ -316,7 +316,7 @@ class Dependencies:
         return bool(current and record and record.get("source") == current.get("source")
                     and record.get("receipt_sha256") == current.get("receipt_sha256"))
 
-    def sync_mason_records(self, selected, before=None):
+    def sync_mason_records(self, selected, before=None, *, removed=None):
         """Track packages RenormTerm installed.
 
         A package that already existed with an unchanged receipt and has no
@@ -325,7 +325,7 @@ class Dependencies:
         packages = self.mason_receipts()
         records = self.records.setdefault("mason", {})
         changed = False
-        for name in list(records):
+        for name in (list(records) if removed is None else sorted(records.keys() & removed)):
             if name not in packages:
                 del records[name]
                 changed = True
@@ -846,15 +846,16 @@ class Dependencies:
                 return binary
         return Path(path)
 
-    def _mason_probe(self, name, path):
+    def _mason_probe(self, name, path, env=None):
         """Return a version and whether the executable starts successfully."""
         binary = self._mason_binary(name, path)
+        env = self.env if env is None else env
         return self._observe_probe("mason start", (name, os.fspath(path)), binary,
-                                   self.env, self._probe_mason_binary, binary)
+                                   env, self._probe_mason_binary, binary, env)
 
-    def _probe_mason_binary(self, binary):
+    def _probe_mason_binary(self, binary, env):
         try:
-            result = probe([binary, "--version"], self.env, timeout=8)
+            result = probe([binary, "--version"], env, timeout=8)
         except (OSError, sp.TimeoutExpired):
             return "unavailable", False
         output = (result.stdout or "").strip()
@@ -990,23 +991,8 @@ class Dependencies:
                     paths = (explicit,)
             except (OSError, RuntimeError):
                 private, paths = None, ()
-        seen = set()
-        version = "unavailable"
-        for path in paths:
-            try:
-                if not path.is_file() or not os.access(path, os.X_OK):
-                    continue
-                resolved = path.resolve()
-                if path.is_relative_to(self.app.RUNTIME_DATA) or resolved.is_relative_to(runtime) or resolved in seen:
-                    continue
-                seen.add(resolved)
-                candidate_version, compatible = self.external_mason_probe(name, path)
-            except (OSError, RuntimeError, sp.SubprocessError):
-                continue
-            if compatible:
-                shared = path
-                version = candidate_version
-                break
+        shared, version = next(self._external_mason_candidates(name, paths),
+                               (None, "unavailable"))
         package_dir = self.app.RUNTIME_DATA / "mason/packages" / name
         return {
             "name": name,
@@ -1019,6 +1005,34 @@ class Dependencies:
             "shared_version": version,
             "runtime": list(info.get("runtime", [])),
         }
+
+    def mason_external_candidates(self, name):
+        return self._observe(("Mason external candidates", name),
+                             self._mason_external_candidates, name)
+
+    def _mason_external_candidates(self, name):
+        executable = self.mason[name]["executable"]
+        paths = (directory / executable for directory in self.base_path)
+        return list(self._external_mason_candidates(
+            name, self._clangd_paths(paths) if name == "clangd" else paths))
+
+    def _external_mason_candidates(self, name, paths):
+        runtime = self.app.RUNTIME_DATA.resolve()
+        seen = set()
+        for path in paths:
+            try:
+                if not path.is_file() or not os.access(path, os.X_OK):
+                    continue
+                resolved = path.resolve()
+                if (path.is_relative_to(self.app.RUNTIME_DATA)
+                        or resolved.is_relative_to(runtime) or resolved in seen):
+                    continue
+                seen.add(resolved)
+                version, compatible = self.external_mason_probe(name, path)
+            except (OSError, RuntimeError, sp.SubprocessError):
+                continue
+            if compatible:
+                yield path, version
 
     def source(self, name, path, origin):
         if origin == "private":
@@ -1117,14 +1131,6 @@ class Dependencies:
                 result[name] = {"mason": None, "candidates": self.candidate_states(name)}
         return result
 
-    def duplicates(self, names):
-        duplicates = []
-        for name, entry in self.inventory(names).items():
-            sources = {item["source"] for item in entry["candidates"]}
-            if {"private", "shared"} <= sources:
-                duplicates.append({"name": name, "candidates": entry["candidates"]})
-        return duplicates
-
     def selected_state(self, choices):
         if self._observation is not None:
             key = ("selected states", tuple((choices or {}).items()),
@@ -1154,7 +1160,7 @@ class Dependencies:
         return states
 
     def scan(self, choices=None, promote=(), full=False, signatures=None, names=None, quiet=False,
-             policies=None):
+             policies=None, libraries=None, exclude=None):
         choices = choices or {}
         signatures = signatures or {}
         policies = policies or {}
@@ -1162,6 +1168,8 @@ class Dependencies:
         for name in (self.names if names is None else names):
             attempted = set()
             for path in self.candidates(name, choices.get(name)):
+                if exclude is not None and exclude(name, path):
+                    continue
                 if (host.DARWIN and name == "zellij"
                         and not path.resolve().is_relative_to(self.app.RUNTIME_DATA.resolve())):
                     continue
@@ -1192,6 +1200,8 @@ class Dependencies:
             if name not in selected and not quiet:
                 print(f"{name}: no compatible {'shared ' if name in promote else ''}tool")
         for package, library in self.libraries.items():
+            if libraries is not None and package not in libraries:
+                continue
             try:
                 ctypes.CDLL(library)
                 if not quiet:

@@ -35,13 +35,18 @@ ESCAPE = 0x600
 PASTE_START, PASTE_END = 0x601, 0x602
 
 
-def configure_keys():
+def _define_key():
     # ncurses typically registers only the application-cursor sequences (SS3)
     # for xterm-256color. A multiplexer or SSH client can send CSI instead.
     # A built-in _curses exposes its linked ncurses symbols through the process.
     define_key = ctypes.CDLL(getattr(_curses, "__file__", None)).define_key
     define_key.argtypes = (ctypes.c_char_p, ctypes.c_int)
     define_key.restype = ctypes.c_int
+    return define_key
+
+
+def configure_keys():
+    define_key = _define_key()
     for suffix, key in zip(b"ABCD", (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_RIGHT, curses.KEY_LEFT)):
         for prefix in (b"\x1b[", b"\x1bO"):
             define_key(prefix + bytes([suffix]), key)
@@ -59,6 +64,95 @@ def configure_keys():
                                                curses.KEY_UP, curses.KEY_DOWN)):
         define_key(f"\x1b[{code}u".encode(), key)
 
+
+
+SGR_MOUSE = 0x603
+WHEEL_DOWN = getattr(curses, "BUTTON5_PRESSED", 1 << 40)
+
+
+def wheel_delta(event):
+    return int(bool(event & WHEEL_DOWN)) - int(bool(event & curses.BUTTON4_PRESSED))
+
+
+class MouseInput:
+    def __init__(self, screen):
+        self.screen = screen
+        self.sgr = not hasattr(curses, "BUTTON5_PRESSED")
+        self.event = None
+        self.press = None
+        if self.sgr:
+            _define_key()(b"\x1b[<", SGR_MOUSE)
+
+    def enable(self, enabled):
+        self.press = None
+        try:
+            curses.mousemask(curses.ALL_MOUSE_EVENTS if enabled and not self.sgr else 0)
+        except curses.error:
+            pass
+        if self.sgr:
+            modes = "\x1b[?1006h\x1b[?1000h" if enabled else "\x1b[?1000l\x1b[?1006l"
+            sys.stdout.write(modes)
+            sys.stdout.flush()
+
+    def read(self, timeout=-1):
+        self.screen.timeout(timeout)
+        while True:
+            key = self.screen.get_wch()
+            if key != SGR_MOUSE or not self.sgr:
+                return key
+            self.screen.timeout(100)
+            try:
+                event = self._sgr_event()
+            finally:
+                self.screen.timeout(timeout)
+            if event is not None:
+                self.event = event
+                return curses.KEY_MOUSE
+
+    def getmouse(self):
+        if not self.sgr:
+            return curses.getmouse()
+        event, self.event = self.event, None
+        if event is None:
+            raise curses.error("No mouse event")
+        return event
+
+    def _sgr_event(self):
+        fields = ""
+        try:
+            for _ in range(24):
+                char = self.screen.get_wch()
+                if not isinstance(char, str):
+                    curses.ungetch(char)
+                    return None
+                if char in "Mm":
+                    break
+                if char not in "0123456789;":
+                    curses.unget_wch(char)
+                    return None
+                fields += char
+            else:
+                return None
+            button, x, y = map(int, fields.split(";"))
+        except (curses.error, ValueError):
+            return None
+        if x < 1 or y < 1:
+            return None
+        x, y = x - 1, y - 1
+        button &= ~28  # Shift, Alt and Control are independent of the button.
+        if char == "M" and button in (64, 65):
+            mask = curses.BUTTON4_PRESSED if button == 64 else WHEEL_DOWN
+        elif button == 0 and char == "M":
+            self.press = (x, y)
+            return None
+        elif button == 0 and char == "m":
+            pressed, self.press = self.press, None
+            if pressed != (x, y):
+                return None
+            mask = curses.BUTTON1_CLICKED
+        else:
+            return None
+        return 0, x, y, 0, mask
 
 def read_paste(screen):
     parts = []
@@ -87,8 +181,9 @@ def matches(query, label):
 
 
 class Prompt:
-    def __init__(self, screen, theme):
+    def __init__(self, screen, theme, mouse=None):
         self.screen = screen
+        self.mouse = mouse
         self.styles = {}
         for index, (name, pair) in enumerate(PALETTES.get(theme, PALETTES["dark"]).items(), 1):
             curses.init_pair(index, *pair)
@@ -178,7 +273,8 @@ class Prompt:
             shortcuts = {"y": "confirm", "n": "cancel"}
         selected = next(index for index, (value, _) in enumerate(options) if value == default)
         detail = clean(title.removeprefix("Confirm: "))
-        curses.mousemask(curses.ALL_MOUSE_EVENTS)
+        if self.mouse is None:
+            curses.mousemask(curses.ALL_MOUSE_EVENTS)
         while True:
             self.height, self.width = self.screen.getmaxyx()
             self.screen.bkgdset(" ", self.styles["body"])
@@ -206,7 +302,7 @@ class Prompt:
                 self.put(first + index - offset, left, ("› " if active else "  ") + f"{label} [{hotkey}]", role)
             self.put(first + shown, left, "↑↓/Tab  Enter  Esc", "hint")
             self.screen.refresh()
-            key = self.screen.get_wch()
+            key = self.mouse.read() if self.mouse else self.screen.get_wch()
             if key == PASTE_START:
                 read_paste(self.screen)
                 continue
@@ -222,7 +318,7 @@ class Prompt:
                 selected = (selected - 1) % len(options)
             elif key == curses.KEY_MOUSE:
                 try:
-                    _, x, y, _, event = curses.getmouse()
+                    _, x, y, _, event = self.mouse.getmouse() if self.mouse else curses.getmouse()
                 except curses.error:
                     continue
                 if (event & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED)
@@ -233,7 +329,8 @@ class Prompt:
         items = [(value, clean(label)) for value, label in items]
         query = Search()
         selected = offset = 0
-        curses.mousemask(curses.ALL_MOUSE_EVENTS)
+        if self.mouse is None:
+            curses.mousemask(curses.ALL_MOUSE_EVENTS)
         search_y, list_y = 1, 2
         while True:
             can_draw = self.frame(title)
@@ -264,7 +361,7 @@ class Prompt:
                         x += display_width(cluster)
                 self.footer()
             self.screen.refresh()
-            key = self.screen.get_wch()
+            key = self.mouse.read() if self.mouse else self.screen.get_wch()
             if key == PASTE_START:
                 for char in read_paste(self.screen):
                     query.edit(char)
@@ -277,7 +374,7 @@ class Prompt:
             movement = {curses.KEY_UP: -1, curses.KEY_DOWN: 1, curses.KEY_PPAGE: -page, curses.KEY_NPAGE: page}
             if key == curses.KEY_MOUSE:
                 try:
-                    _, x, y, _, event = curses.getmouse()
+                    _, x, y, _, event = self.mouse.getmouse() if self.mouse else curses.getmouse()
                 except curses.error:
                     continue
                 if event & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
@@ -285,10 +382,8 @@ class Prompt:
                         selected = offset + y - list_y
                     if y == search_y and 4 <= x < self.width - 2:
                         query.position(search_offset, x - 4)
-                elif event & curses.BUTTON4_PRESSED:
-                    selected -= 1
-                elif event & getattr(curses, "BUTTON5_PRESSED", 0):
-                    selected += 1
+                else:
+                    selected += wheel_delta(event)
             elif key in movement:
                 selected += movement[key]
             elif query.edit(key):

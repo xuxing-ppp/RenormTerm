@@ -97,16 +97,18 @@ The Manager has four pages:
   Language rows are collapsed by default and use three-state checkboxes;
   Enter expands one, Space enables or disables the whole language, and expanded
   Language Server, Formatter and Linter rows can be changed independently.
-- **Packages** shows Package, Policy, Source, Status and Version. Open an item
-  for backend, ownership, path, compatibility, size, candidates and Used By.
-  Use its actions to install, uninstall or retain an optional package, change
-  policy, migrate providers, or refresh or repair a supported installation.
-  Python Runtime has its own Auto/Explicit selection.
+- **Packages** shows Package, Policy, Source, Status and Version with a fixed
+  table header. Open an item to see its configured policy, active provider,
+  installed copies, ownership and dependencies. Select a provider category to
+  stage a policy change. Review shows the expected executable path, and other
+  copies stay installed unless you explicitly remove them. Python Runtime
+  has its own Auto/Explicit selection.
 - **Maintenance** is a concise menu for environment-wide work. Runtime Changes
   coordinates bulk updates, release pins and plugin/Mason lock synchronization;
   Diagnostics reports runtime, ownership, dependency and unfinished-transaction
-  problems; Find Duplicates, Relocate Shared, and Clean Up use reviewed global
-  operations; Uninstall reviews deployment removal. Run a full uninstall
+  problems. Find Duplicates opens the same package details as Packages.
+  Relocate Shared and Clean Up review their affected paths, and Uninstall
+  reviews deployment removal. Run a full uninstall
   from an external terminal. Cleanup protects active
   packages, retained packages and their runtime dependencies, manual/unknown
   Mason packages, and external shared tools.
@@ -134,15 +136,17 @@ full install plan remains available from the review page. Applying rechecks
 the configuration snapshot and reconstructs the plan under the maintenance
 lock; if the plan changed, the Manager asks for review again instead of
 applying a different plan. Simple confirmations use a centered modal with a
-safe default. If the operation is long, the Manager temporarily leaves curses
-and shows the real command output. Reopen workspaces to load feature and
-language changes.
+safe default. Configuration Apply shows progress for the affected dependencies.
+Use `o` to see the full operation output. Reopen workspaces to load feature
+and language changes.
 
 Use Up and Down to move, Enter to open or activate, and Space to toggle.
 Use `1`–`4` for the primary pages, `i` for details, `r` to reload, `/` to
-search, and `o` for the last operation output. In Packages, `k` stages a
-change to Retention. Esc goes back and `q` quits. Mouse clicks and the wheel
-also work. `renorm manage --direct` runs the UI in the current terminal.
+search, and `o` for the last operation output. Use Tab, Shift-Tab or the
+overflow arrows to reach secondary tabs. In Packages, `k` stages a change to
+Retention. Esc cancels local interactions or returns to navigation.
+Use `q` to quit. Mouse clicks and the wheel also work.
+`renorm manage --direct` runs the UI in the current terminal.
 
 ## File operations
 

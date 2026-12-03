@@ -24,6 +24,7 @@ import time
 from types import SimpleNamespace
 
 import renorm_config
+import renorm_deps
 import renorm_maintenance
 
 MANAGER_TITLE = "RenormTerm Manager"
@@ -417,7 +418,7 @@ def config_install_options(app, config, prune_unused_private, dry_run, full_scan
         mode=None, dep=[], preset=config.get("preset", "custom"),
         feature=[], language=[], component=[], pilot=False,
         prune_unused_private=bool(prune_unused_private),
-        full_scan=full_scan,
+        full_scan=full_scan, manager_apply=True,
     )
 
 
@@ -428,17 +429,30 @@ def capture_install(app, options):
     return "\n".join(line.rstrip() for line in output.getvalue().splitlines()).strip()
 
 
+def _config_python(app, base, config):
+    selection = config.get("python", {"mode": "auto", "path": None})
+    if selection == (base or {}).get("python"):
+        return None
+    value = "auto" if selection.get("mode", "auto") == "auto" else selection["path"]
+    info = renorm_maintenance.set_python(app, value, dry_run=True)["interpreter"]
+    return {"interpreter": info, "identity": renorm_deps.signature(Path(info["path"]))}
+
+
 def config_plan(app, config, prune_unused_private=False):
     """Return the real dry-run plan for display in Review."""
     options = config_install_options(app, config, prune_unused_private, True)
     options.review_observation = True
-    output = capture_install(app, options)
-    return {"kind": "config", "output": output, "digest": hashlib.sha256(
-        output.encode()).hexdigest(), "prune_unused_private": bool(prune_unused_private),
-        "providers": renorm_maintenance._plan_providers(options),
-        "blockers": list(getattr(options, "plan_blockers", []) or []),
-        "clangd": getattr(options, "plan_clangd", None)}
-
+    base = renorm_config.load(app, renorm_config.Catalog(app.ROOT))
+    noop = base == config and not prune_unused_private
+    output = "No configuration changes." if noop else capture_install(app, options)
+    reviewed = renorm_maintenance._install_signature(options)
+    python = None if noop else _config_python(app, base, config)
+    return {"kind": "config", "output": output,
+            "digest": signature(dict(reviewed, noop=noop, python=python)),
+            "python": (python or {}).get("interpreter"),
+            "prune_unused_private": bool(prune_unused_private),
+            "providers": reviewed["providers"], "paths": reviewed["paths"],
+            "blockers": reviewed["blockers"], "clangd": reviewed.get("clangd")}
 
 def build_operation_plan(app, request):
     kind = request.get("kind")
@@ -476,7 +490,8 @@ def build_operation_plan(app, request):
                                    "reload before uninstalling")
         return renorm_maintenance.plan_package_uninstall(
             app, request.get("name"), config=request.get("config"),
-            switch=request.get("switch"), resolve=bool(request.get("resolve")))
+            switch=request.get("switch"), resolve=bool(request.get("resolve")),
+            installation=request.get("installation"))
     if kind == "repair":
         names = sorted(set(request.get("names") or []))
         return renorm_maintenance.plan_package_repair(
@@ -498,6 +513,9 @@ def build_operation_plan(app, request):
 
 
 def plan_digest(plan):
+    if plan.get("kind") == "package-uninstall" and plan.get("reviewed_install"):
+        return signature({key: value for key, value in plan.items()
+                          if key not in ("plan_output", "plan_digest")})
     return signature(plan)
 
 
@@ -586,35 +604,32 @@ def apply_config_plan(app, plan, dry_run=False):
         if not reviewed_digest:
             raise RuntimeError("Missing reviewed install plan")
         options = config_install_options(app, config, prune, True)
+        old_config = renorm_config.load(app, catalog)
+        noop = old_config == config and not prune
+        if noop:
+            if dry_run:
+                print("No configuration changes.")
+            return 0
         actual = capture_install(app, options)
-        actual_digest = hashlib.sha256(actual.encode()).hexdigest()
-        if reviewed_digest != actual_digest:
+        execution = renorm_maintenance._install_signature(options)
+        python = _config_python(app, old_config, config)
+        if reviewed_digest != signature(dict(execution, noop=False, python=python)):
             raise PlanChanged(changed_output(reviewed or "", actual))
-        clangd = getattr(options, "plan_clangd", None)
+        clangd = execution.get("clangd")
         if plan.get("clangd") != clangd:
             raise PlanChanged("The reviewed clangd executable changed. Review it again before applying.")
-        blockers = list(getattr(options, "plan_blockers", []) or [])
+        blockers = execution["blockers"]
         if blockers:
             raise RuntimeError("Dependencies need attention: " + "; ".join(blockers))
         if dry_run:
             print(actual)
             return 0
-        old_python = None
-        try:
-            old_python = (renorm_config.load(app, catalog) or {}).get("python")
-        except (OSError, RuntimeError):
-            pass
-        new_python = config.get("python", {"mode": "auto", "path": None})
-        python_value = ("auto" if new_python.get("mode", "auto") == "auto"
-                        else new_python.get("path"))
-        python_record = None
-        if old_python != new_python:
-            validated = renorm_maintenance.set_python(app, python_value, dry_run=True)
-            python_record = validated["interpreter"]["path"]
+        python_record = python["interpreter"]["path"] if python else None
         options = config_install_options(app, config, prune, False)
         options.expected_config = current
         options.python_record = python_record
         options.reviewed_clangd = clangd
+        options.reviewed_signature = execution
         renorm_maintenance.install(app, options)
         return 0
 
