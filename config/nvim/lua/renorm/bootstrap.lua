@@ -9,15 +9,24 @@ local function receipt(name)
   end
 end
 
-local function check_plugins()
+local function unavailable_plugins()
   local lock = vim.json.decode(table.concat(vim.fn.readfile(vim.env.RENORM_CONFIG .. "/lazy-lock.json"), "\n"))
+  local names = {}
   for name, spec in pairs(lock) do
     local result = vim.system({ "git", "-C", vim.env.RENORM_DATA .. "/lazy/" .. name, "rev-parse", "HEAD" },
       { text = true }):wait()
-    assert(result.code == 0 and vim.trim(result.stdout) == spec.commit
-      and vim.fn.filereadable(vim.env.RENORM_DATA .. "/lazy/" .. name .. ".cloning") == 0,
-      "Locked plugin not available: " .. name)
+    if result.code ~= 0 or vim.trim(result.stdout) ~= spec.commit
+      or vim.fn.filereadable(vim.env.RENORM_DATA .. "/lazy/" .. name .. ".cloning") ~= 0 then
+      names[#names + 1] = name
+    end
   end
+  table.sort(names)
+  return names
+end
+
+local function check_plugins()
+  local names = unavailable_plugins()
+  assert(#names == 0, "Locked plugins not available: " .. table.concat(names, ", "))
 end
 
 local function pinned_tools()
@@ -104,9 +113,15 @@ function M.sync_mason(names)
   end
 end
 
-function M.sync()
-  require("lazy").install({ wait = true, show = false, lockfile = true })
-  require("lazy").restore({ wait = true, show = false })
+function M.sync(reconcile)
+  local plugins = reconcile and unavailable_plugins() or nil
+  if not plugins or #plugins > 0 then
+    require("lazy").install({ wait = true, show = false, lockfile = true })
+    if plugins then plugins = unavailable_plugins() end
+    if not plugins or #plugins > 0 then
+      require("lazy").restore({ wait = true, show = false, plugins = plugins })
+    end
+  end
   check_plugins()
   M.sync_mason()
   require("nvim-treesitter").install(parsers):wait(300000)

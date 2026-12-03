@@ -550,7 +550,7 @@ def verify_lua_cache_path(runtime):
                 f"Use a shorter HOME or XDG_CACHE_HOME. Current cache: {cache}")
 
 
-def editor_check(runtime, sync=False, mason_update_only=False, mason_names=None):
+def editor_check(runtime, sync=False, mason_update_only=False, mason_names=None, reconcile=False):
     verify_lua_cache_path(runtime)
     env = nvim_env(runtime)
     if host.DARWIN:
@@ -571,7 +571,8 @@ def editor_check(runtime, sync=False, mason_update_only=False, mason_names=None)
     if mason_names:
         tasks = bootstrap + ".sync_mason(vim.json.decode(vim.env.RENORM_MASON_NAMES))"
     else:
-        tasks = (bootstrap + ".sync(); " if sync else "") + bootstrap + ".check()"
+        sync_call = ".sync(true); " if reconcile else ".sync(); "
+        tasks = (bootstrap + sync_call if sync else "") + bootstrap + ".check()"
     cmd = (
         "lua local ok, err = xpcall(function() assert(vim.v.errmsg == '', vim.v.errmsg); "
         + tasks + " end, debug.traceback); "
@@ -1430,7 +1431,10 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
         if scoped and mason_work:
             editor_check(stage, mason_names=mason_work)
         if not scoped or "nvim" in scope:
-            editor_check(stage, sync=sync, mason_update_only=mason_update_only)
+            if prepare and sync:
+                editor_check(stage, sync=True, mason_update_only=mason_update_only, reconcile=True)
+            else:
+                editor_check(stage, sync=sync, mason_update_only=mason_update_only)
         if scoped:
             stage_env = editor_env(stage)
             for name in sorted(scope & set(mason_selection)):
@@ -1603,6 +1607,9 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     }
     if deployment["artifact"]:
         info["artifact_id"] = deployment["artifact_id"]
+    previous = current.get("previous_artifact_id")
+    if deployment["owner"] == "renormterm" and renorm_deployment.digest(previous):
+        info["previous_artifact_id"] = previous
     info["python"] = (getattr(options, "python_record", None)
                       or (current.get("python") if review else None) or sys.executable)
     deps, selected, actions, policy = plan

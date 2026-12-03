@@ -55,7 +55,7 @@ def stage(app, source, metadata, *, dry_run):
             raise RuntimeError(f"Conflicting unowned application directory: {destination}")
         if deployment.artifact_metadata(deployment.read_json(destination, deployment.ARTIFACT)) != metadata:
             raise RuntimeError(f"Managed application metadata changed: {destination}")
-        deployment.verify_tree(destination, metadata)
+        verify_version_contents(destination, metadata)
         return destination
     if dry_run:
         deployment.verify_tree(source, metadata)
@@ -481,24 +481,24 @@ def previous_label(app, current):
     return f'{metadata["version"]} ({identity[:12]})'
 
 
+def verify_version_contents(root, metadata):
+    allowed = set(metadata["files"]) | {deployment.ARTIFACT, deployment.OWNER}
+    directories = {str(parent) for name in allowed for parent in Path(name).parents if parent != Path(".")}
+    for path in root.rglob("*"):
+        name = str(path.relative_to(root))
+        if (path.is_symlink() or (path.is_dir() and name not in directories)
+                or (not path.is_dir() and (not path.is_file() or name not in allowed))):
+            raise RuntimeError(f"Unexpected file in the managed application: {path}")
+    deployment.verify_tree(root, metadata)
+
+
 def deletable_version(app, root):
     """Delete only complete, pristine version directories with our receipt."""
     try:
         version, metadata = recorded_version(app, root.name)
         if root != version:
             return False
-        allowed = set(metadata["files"]) | {deployment.ARTIFACT, deployment.OWNER}
-        directories = {str(parent) for name in allowed for parent in Path(name).parents if parent != Path(".")}
-        for path in root.rglob("*"):
-            name = str(path.relative_to(root))
-            if path.is_symlink():
-                return False
-            if path.is_dir():
-                if name not in directories:
-                    return False
-            elif not path.is_file() or name not in allowed:
-                return False
-        deployment.verify_tree(root, metadata)
+        verify_version_contents(root, metadata)
     except (OSError, RuntimeError, ValueError):
         return False
     return True
@@ -595,7 +595,12 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
     runtime_plan = None
     with using_root(app, source):
         stamp = app.RUNTIME_DATA / ".locks"
-        if (drift or not stamp.is_file() or stamp.is_symlink()
+        selection = app.Manager.read_json(app.RUNTIME_DATA / "dependencies.json")
+        missing = (selection is None or any(
+            not isinstance(path, str) or not (app.RUNTIME_DATA / path).is_file()
+            for path in (selection.get("selected") or {}).values()
+        ))
+        if (drift or missing or not stamp.is_file() or stamp.is_symlink()
                 or stamp.read_text() != app.lock_hash() or any(app.runtime_repairs(None).values())):
             if drift:
                 print("Changed runtime inputs: " + ", ".join(drift))

@@ -471,6 +471,11 @@ esac
                     managed.deploy(app, self.managed_options(upgrade=True))
                 second = app.manifest()["artifact_id"]
                 self.assertEqual(app.manifest()["previous_artifact_id"], initial)
+                with managed.using_root(app, Path(app.manifest()["root"])), patch.object(
+                    app, "dependency_plan", return_value=(None, {}, {}, {})
+                ), patch.object(app, "setup_runtime", return_value=None):
+                    app.renorm_maintenance.install(app, self.managed_options())
+                self.assertEqual(app.manifest()["previous_artifact_id"], initial)
                 with managed.using_root(app, Path(app.manifest()["root"])):
                     managed.rollback_version(app, self.managed_options())
                 self.assertEqual(app.manifest()["artifact_id"], initial)
