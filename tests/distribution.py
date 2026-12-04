@@ -893,6 +893,97 @@ esac
                 self.assertFalse(root.exists() or extra.exists() or journal.exists())
                 self.assertTrue(app.RUNTIME_DATA.is_dir())
 
+    def test_uninstall_prunes_empty_managed_store(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True), patch.object(managed, "check_inactive"), patch.object(
+            app.renorm_maintenance, "_uninstall_blockers", return_value=[]
+        ):
+            self.lifecycle_fixture(app)
+            store = managed.store(app)
+            self.assertTrue(store.is_dir())
+            with managed.using_root(app, Path(app.manifest()["root"])):
+                plan = app.renorm_maintenance.plan_uninstall(app, keep={"runtime", "cache", "state"})
+                app.renorm_maintenance.apply_uninstall(app, plan)
+            self.assertFalse(store.exists())
+            self.assertTrue(self.checkout.is_dir())
+
+    def local_deploy_checkout(self):
+        target = Path(mkdtemp(prefix="deploy-", dir=self.base)) / "src"
+        shutil.copytree(self.checkout, target)
+        script = target / "scripts/deploy-local.sh"
+        script.write_bytes((ROOT / "scripts/deploy-local.sh").read_bytes())
+        script.chmod(0o755)
+        return target
+
+    def test_local_deploy_runs_the_verified_installer(self):
+        checkout = self.local_deploy_checkout()
+        overlay = checkout / "config/tmux.conf"
+        overlay.write_text(overlay.read_text() + "\n# local deploy\n")
+        env = self.isolated()
+        result = subprocess.run(
+            ["/bin/sh", checkout / "scripts/deploy-local.sh", "--dry-run", "--manual", "--pilot"],
+            env=env, cwd=checkout, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("renormterm-app/versions/", result.stdout)
+        self.assertFalse((Path(env["XDG_DATA_HOME"]) / "renormterm-app").exists())
+        self.assertEqual(list(Path(env["TMPDIR"]).glob("renorm-local.*")), [])
+
+    def test_local_deploy_selects_first_migration_repeat_and_upgrade(self):
+        checkout = self.local_deploy_checkout()
+        overlay = checkout / "config/tmux.conf"
+        overlay.write_text(overlay.read_text() + "\n# local deploy\n")
+        (checkout / "install.sh").write_text("""#!/bin/sh
+set -eu
+: "${DEPLOY_LOG:?}"; : "${DEPLOY_ARCHIVE:?}"
+archive=; previous=no
+for arg in "$@"; do
+    if [ "$previous" = yes ]; then archive=$arg; previous=no
+    elif [ "$arg" = --archive ]; then previous=yes
+    fi
+done
+[ -f "$archive" ] || exit 9
+cp -- "$archive" "$DEPLOY_ARCHIVE"
+printf '%s\\n' "$@" > "$DEPLOY_LOG"
+""")
+        env = self.isolated()
+        env.update(DEPLOY_LOG=str(Path(env["TMPDIR"]) / "args"),
+                   DEPLOY_ARCHIVE=str(Path(env["TMPDIR"]) / "artifact.tar.gz"))
+        script = checkout / "scripts/deploy-local.sh"
+        state = Path(env["XDG_STATE_HOME"]) / "renormterm/deployment.json"
+
+        def run():
+            result = subprocess.run(
+                ["/bin/sh", script, "--dry-run", "--manual", "--pilot"],
+                env=env, cwd=checkout, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            args = Path(env["DEPLOY_LOG"]).read_text().splitlines()
+            self.assertTrue(Path(env["DEPLOY_ARCHIVE"]).is_file())
+            built = Path(args[args.index("--archive") + 1])
+            self.assertFalse(built.exists())
+            return args
+
+        first = run()
+        self.assertNotIn("--upgrade", first)
+        with tarfile.open(env["DEPLOY_ARCHIVE"]) as tar:
+            metadata = json.load(tar.extractfile("renormterm/artifact.json"))
+            self.assertTrue(metadata["dirty"])
+            self.assertIn("# local deploy",
+                          tar.extractfile("renormterm/config/tmux.conf").read().decode())
+            identity = metadata["artifact_id"]
+
+        state.parent.mkdir(parents=True)
+        state.write_text(json.dumps({"application_owner": "renormterm", "artifact_id": identity}))
+        self.assertNotIn("--upgrade", run())
+
+        state.write_text(json.dumps({"application_owner": "renormterm", "artifact_id": "0" * 64}))
+        self.assertIn("--upgrade", run())
+
+        state.write_text(json.dumps({"root": str(checkout.resolve())}))
+        self.assertNotIn("--upgrade", run())
+        self.assertEqual(list(Path(env["TMPDIR"]).glob("renorm-local.*")), [])
 
 
 if __name__ == "__main__":

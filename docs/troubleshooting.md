@@ -8,7 +8,8 @@ Run `renorm manage doctor` to see the selected executables, paths, versions,
 compatibility and ownership. Use `renorm manage doctor --full` for isolated
 functional checks and editor runtime verification. If `renorm` or `rb`
 is missing from an interactive shell, check the platform’s
-[shell setup](installation.md). Rerun the installer if the checkout moved.
+[shell setup](installation.md). Rerun the installer if a checkout deployment
+moved; managed releases upgrade with `renorm manage upgrade`.
 
 If Lazygit cannot use GitHub CLI, check its executable with `renorm manage doctor`.
 Use the [dependency installer](installation.md#dependency-choices) to add
@@ -61,6 +62,40 @@ Color and image support depend on the terminal and multiplexer connection.
 Check fullscreen and split panes, orientation changes and reconnecting.
 Ghostty and VVTerm can use the same keyboard prefixes. Stay inside one
 connection tab in VVTerm Free.
+
+## A local deployment does not pick up changes
+
+Run `scripts/deploy-local.sh --dry-run` from the checkout first. The build
+includes tracked files that are listed in `scripts/release-files.txt`; commit or
+add new files and update that allowlist when needed. Editing a checkout does not
+change a managed deployment until you deploy again. A first deployment, a
+checkout migration and an Application Upgrade take different paths, which the
+wrapper detects from the recorded deployment. If migration reports an active
+workspace, close workspaces and persistent tasks before retrying.
+
+## An upgrade, rollback or uninstall was interrupted
+
+Rerun the same reviewed operation with the same artifact. Recovery uses the
+activation evidence and deployment manifest to finish the switch or restore the
+previous application and runtime. Do not delete links, version directories or
+the Clean journal by hand. If the deployment entry point is gone after an
+uninstall, run `renorm manage clean` from a trusted checkout or another copy
+with the same HOME and XDG paths. See
+[interrupted operations](installation.md#interrupted-operations-and-recovery).
+
+## A release archive fails verification
+
+Download the archive and its `.tar.gz.sha256` sidecar again, keeping both names
+together. The bootstrap verifies the checksum, artifact identity, file hashes,
+permissions and archive paths before executing anything. Do not bypass the
+check when a download is truncated or a sidecar is missing.
+
+## Uninstall left empty application directories
+
+Uninstall removes `renormterm-app/versions` and `renormterm-app` only when they
+are empty, user-owned and contain no unknown files. A retained version is
+reported when its contents changed. Inspect the remaining path before removing
+it manually; RenormTerm deliberately keeps unknown content.
 
 ## CUDA completion and GPU tests
 

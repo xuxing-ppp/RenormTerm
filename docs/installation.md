@@ -2,85 +2,170 @@
 
 [Back to README](../README.md)
 
-Install on the machine that will run the workspace. The installer shows
-the tools it found, their compatibility and proposed changes.
-Add `--dry-run` to review the plan before applying it.
+Install RenormTerm on the machine that will run the workspace. Normal use
+installs a verified GitHub Release. Use a Git checkout when you develop
+RenormTerm itself or verify unreleased changes.
 
-The launcher requires Python 3.11 or later with `tarfile` extraction filters
-(Python 3.11.4+).
+The launcher requires Python 3.11.4 or later with `tarfile` extraction
+filters. The release bootstrap also needs `curl` and a POSIX shell.
 
-## Managed release
+## Release installation
 
-When GitHub Release assets are available, run the POSIX bootstrap from a
-trusted checkout of the script or pipe the published script to `sh -s --`.
-The bootstrap requires an existing Python and uses curl for remote downloads.
+Download the bootstrap, review the dry-run plan and install the latest
+stable release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh | sh -s -- --dry-run
-sh install.sh --version 0.1.0 --preset minimal --yes
-sh install.sh --archive /path/to/renormterm-0.1.0.tar.gz --dry-run
+curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh \
+  -o /tmp/renorm-install.sh
+sh /tmp/renorm-install.sh --dry-run
+sh /tmp/renorm-install.sh --preset minimal
 ```
 
-Without `--version`, the bootstrap resolves the latest stable release.
-The versioned download uses tag `vVERSION` and the assets
-`renormterm-VERSION.tar.gz` and `renormterm-VERSION.tar.gz.sha256`.
-Keep the checksum sidecar beside a local archive. The bootstrap opens the
-controlling terminal for confirmation, including when the script arrives on
-stdin. Use `--yes` or `--non-interactive` for unattended installation.
+The same script can be piped to `sh -s --`. It opens the controlling terminal
+for confirmation even when the script arrives on stdin. Use `--yes` or
+`--non-interactive` for unattended installation.
+
+Install a specific release with `--version`. The bootstrap uses tag
+`vVERSION` and the assets `renormterm-VERSION.tar.gz` and
+`renormterm-VERSION.tar.gz.sha256`:
+
+```sh
+sh /tmp/renorm-install.sh --version 0.1.0 --dry-run
+sh /tmp/renorm-install.sh --version 0.1.0 --preset minimal
+```
+
+Without `--version`, the bootstrap resolves the latest stable GitHub
+Release. Keep the checksum sidecar beside an archive when using
+`--archive /path/to/renormterm-VERSION.tar.gz`; the bootstrap verifies the
+archive, artifact identity, file hashes and permissions before executing
+the packaged launcher.
 
 Managed application files live under
 `${XDG_DATA_HOME:-$HOME/.local/share}/renormterm-app/versions/<artifact-id>/`.
-The existing `deployment.json` records the active application. An installation
-made directly from a manually extracted archive leaves those application
-files under the user's ownership.
+The existing `deployment.json` records the active application, links and
+Python runtime. A checkout installation that was not migrated keeps its
+application files under the checkout.
 
-For a registered checkout, run the bootstrap after closing workspaces and
-letting persistent tasks finish. Migration requires a compatible runtime and
-preserves the existing configuration and dependencies. If activation is
-interrupted, rerun the bootstrap with the same archive to recover before
-retrying. Managed installs also record the private runtime and user-file changes
-before activating them. Recovery uses the manifest to decide whether to complete
-the operation or restore the previous state. Shared package-manager operations
-remain separate.
+### Minimal preset and Auto policy
 
-For an active managed installation, review and apply application switches
-from outside RenormTerm workspaces:
+A fresh configuration starts with the **Minimal** preset: the core workspace,
+file operations, persistent terminals and Markdown preview. Use
+`--preset recommended` for PDF and image previews plus the Lazygit panel, or
+`--preset full` for all catalog features and language components.
+
+The default dependency policy is **Auto**. It reuses a compatible shared tool
+where allowed, then prefers a private release or Mason package. An ordinary
+tool without a private release can use a supported system package manager.
+Existing saved policies and selections are preserved, and Manager Packages can
+set a policy for an individual tool. See [Dependency choices](#dependency-choices).
+
+The installer prints the tools it found, their compatibility and the proposed
+changes. Add `--dry-run` to review without applying. An unattended install that
+adds dependencies must pass an explicit preset, policy or selection override.
+After installing on Ubuntu, open a new Bash shell. On macOS, complete the
+[zsh setup](#macos) before launching.
+
+```sh
+renorm ~/projects/example
+```
+
+Use an existing directory. Run `renorm` by itself to open the current folder.
+
+## Application upgrade and runtime update
+
+These are separate operations:
+
+| Operation | Command | Changes |
+| --- | --- | --- |
+| Application Upgrade | `renorm manage upgrade` | Replaces the RenormTerm application with a newer verified artifact. Managed releases keep the active and previous versions. |
+| Runtime Update | `renorm manage update` | Refreshes installed, enabled runtime dependencies for the current application. It does not install missing optional tools or change application code. |
+
+Review either operation first:
 
 ```sh
 renorm --version
 renorm manage upgrade --dry-run
-renorm manage upgrade --archive /path/to/renormterm.tar.gz --dry-run
-renorm manage rollback --dry-run
+renorm manage upgrade --version 0.2.0 --dry-run
+renorm manage upgrade --archive /path/to/renormterm-0.2.0.tar.gz --dry-run
+renorm manage update --dry-run
 ```
 
-Use `--version VERSION` with `upgrade` to choose a release, or omit it to
-use the latest stable release. Remove `--dry-run` to apply the reviewed
-change, with `--yes` for unattended runs. To upgrade an installation from
-before these commands were bundled, use `sh install.sh --upgrade`. The
-`update` command still updates runtime dependencies.
+Remove `--dry-run` to apply. Use `--yes` for unattended runs. The commands must
+run from the active installation and outside RenormTerm workspaces.
 
-Application switching reuses the current runtime when compatible. Changed
-pins and locks can stage required Private runtime changes in the same
-transaction. Prepare any incompatible Shared dependency separately before
-upgrading. Rollback checks the current configuration and runtime against the
-previous application. Successful switches retain the active and previous
-versions. Uninstall from an external terminal to remove verified managed
-versions, or use `--keep application` to retain them. If the deployment link
-is already gone after an interrupted uninstall, run `manage clean` from a
-trusted checkout or another RenormTerm copy with the same HOME and XDG paths
-to recover the pending cleanup. If the owned application directory is still
-present, invoke its `bin/renorm manage uninstall` to retry the final removal.
+An Application Upgrade reuses the current private runtime when the release
+changes only application files. If pins, locks or runtime inputs changed, the
+compatible Private runtime changes are staged in the same transaction. Prepare
+incompatible Shared dependency changes separately through their package
+manager before upgrading. Rollback checks the current configuration and runtime
+against the previous application.
 
-The checkout installation commands below remain available for development.
+`renorm manage update` refreshes only enabled components that are already
+installed, reuses the saved dependency strategy, and verifies the private
+runtime before swapping it in. A missing optional tool is reported and points
+back to the installer. In a Git checkout, commit local changes first. Mason
+tools, plugin locks, parsers and private or shared release bundles are updated
+only when selected. System, APT and Homebrew tools remain with their own package
+managers. Manage Git revisions separately.
 
-## Ubuntu
+To roll back a managed application:
+
+```sh
+renorm manage rollback --dry-run
+renorm manage rollback
+```
+
+Rollback switches to the previous successful managed application and keeps the
+version it replaced, so the operation is reversible. It does not select an older
+release by tag. To install a specific older release instead, use
+`renorm manage upgrade --version VERSION`. A checkout deployment rolls back with
+Git: check out the intended revision and rerun its installer.
+
+For a managed installation created before these commands were bundled, use the
+release bootstrap with `--upgrade`:
+
+```sh
+sh /tmp/renorm-install.sh --upgrade
+```
+
+## Lossless checkout migration
+
+A registered checkout can move to managed application storage without losing
+configuration, dependency policy or user data. Save work and stop workspaces
+so persistent tasks can finish, then run the release bootstrap from a trusted
+checkout or use the downloaded script:
+
+```sh
+sh /tmp/renorm-install.sh --dry-run
+sh /tmp/renorm-install.sh
+```
+
+Migration requires a compatible private runtime and unchanged dependency
+contract files. It preserves the existing configuration and dependencies,
+rejects configuration or policy overrides, and refuses to run while workspaces
+or reaper state are active or unverified. The Git checkout itself is not
+modified. After migration, editing that checkout has no effect until you deploy
+again explicitly.
+
+## Developer installation
+
+Use a checkout when you change RenormTerm source, its configuration, dependency
+catalog or installers. Daily local development should use
+`scripts/deploy-local.sh`, which keeps the checkout separate from the managed
+application that is running. The commands below install directly from the
+checkout, so edits become live after restarting workspaces; use them only when
+you want that behavior. An existing checkout can be migrated to managed storage
+at any time without losing configuration.
+
+### Ubuntu
 
 RenormTerm targets Ubuntu 26.04 on x86-64. Workspaces require a user systemd
-manager and cgroup v2. The user manager must survive the last SSH logout
-for disconnected jobs to keep running. Check these conditions with
+manager and cgroup v2. The user manager must survive the last SSH logout for
+disconnected jobs to keep running. Check these conditions with
 `renorm manage doctor`.
 
 ```bash
+./bin/renorm manage install --dry-run
 ./bin/renorm manage install
 ```
 
@@ -92,19 +177,19 @@ source "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.bash"
 ```
 
 Reloading removes the old `y` function if it came from RenormTerm. Use
-`./bin/renorm manage install --pilot` to leave Bash startup unchanged. RenormTerm
-shells still provide `rp` and `rb`. The integration reloads idempotently. It
-keeps an existing conflicting `renorm` alias or function, and an existing
-`rp` or `rb` alias, function or external command, instead of overwriting it;
-it warns when a shortcut was not installed.
+`./bin/renorm manage install --pilot` to leave Bash startup unchanged.
+RenormTerm shells still provide `rp` and `rb`. The integration reloads
+idempotently. It keeps an existing conflicting `renorm` alias or function, and
+an existing `rp` or `rb` alias, function or external command, instead of
+overwriting it; it warns when a shortcut was not installed.
 
-## macOS
+### macOS
 
 Use Apple Silicon with the Xcode Command Line Tools for native builds.
-The launcher discovers system, PATH, Homebrew, uv and
-Conda/Miniforge interpreters. Auto reuses a stable compatible interpreter and
-avoids project virtual environments. Set `RENORM_PYTHON` to an absolute path
-for a one-run override, or choose a persistent interpreter with:
+The launcher discovers system, PATH, Homebrew, uv and Conda/Miniforge
+interpreters. Auto reuses a stable compatible interpreter and avoids project
+virtual environments. Set `RENORM_PYTHON` to an absolute path for a one-run
+override, or choose a persistent interpreter with:
 
 ```zsh
 renorm manage python
@@ -122,14 +207,47 @@ removes Python, uv, Homebrew or Conda environments.
 ```
 
 RenormTerm keeps Zellij private. With Auto, it can use Homebrew for missing
-tmux or utf8proc. It uses your existing zsh configuration.
-Add the following line to `~/.zshrc` and open a new shell to enable
-`renorm`, `rp` and `rb`. To enable them immediately, run the line in the
-current zsh session.
+tmux or utf8proc. It uses your existing zsh configuration. Add the following
+line to `~/.zshrc` and open a new shell to enable `renorm`, `rp` and `rb`. To
+enable them immediately, run the line in the current zsh session.
 
 ```zsh
 [[ -r "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.zsh" ]] && source "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.zsh"
 ```
+
+### Local deployment workflow
+
+`scripts/deploy-local.sh` builds the current checkout, including modified
+tracked files, verifies the local artifact, and deploys it through the same
+bootstrap used by releases. It keeps the temporary build outside the checkout
+and removes it afterwards.
+
+```sh
+scripts/deploy-local.sh --dry-run
+scripts/deploy-local.sh
+scripts/deploy-local.sh --yes
+scripts/deploy-local.sh --interactive
+```
+
+The wrapper selects the operation automatically:
+
+- no deployment: first managed installation;
+- a registered checkout: lossless migration to managed storage;
+- another managed application: an Application Upgrade;
+- the same artifact: no change, after verifying the deployment.
+
+Only tracked, allowlisted files are included. `git add` a new file and list it
+in `scripts/release-files.txt` before building. Editing source does not affect the running
+managed application; only an explicit deploy does. A pure application change
+reuses the private runtime. `--dry-run`, `--yes`, `--non-interactive`,
+`--interactive` and installer options such as `--preset`, `--shared`,
+`--private`, `--manual`, `--dep`, `--feature`, `--language`, `--component`,
+`--archives` and `--pilot` are forwarded. `--archive`, `--version` and
+`--upgrade` are selected by the wrapper and cannot be passed through.
+
+Use `renorm manage rollback` as usual after a local deployment. The checkout is
+never overwritten, and cleanup or rollback still use the existing managed
+transactions.
 
 ## Install strategies
 
@@ -150,6 +268,11 @@ tool without a private release can use a supported system package manager.
 Available providers depend on the platform and each tool's compatibility.
 Existing saved policies are retained, and Manager Packages can set a Policy
 for an individual tool.
+
+Shared policy prefers an existing compatible tool, then a supported system
+package manager, then a checksum-verified official release. Homebrew or APT is
+used when available and the candidate meets the compatibility requirements.
+Install Homebrew separately if you want to use its formulas.
 
 ## Dependency choices
 
@@ -190,11 +313,6 @@ Use Auto for mixed system and private tools. For example,
 `./bin/renorm manage install --dep lazygit=shared` requests a shared Lazygit.
 For an unattended install that adds dependencies, pass an explicit preset,
 mode or selection override.
-
-Shared policy prefers an existing compatible tool, then a supported system
-package manager, then a checksum-verified official release. Homebrew or APT is
-used when available and the candidate meets the compatibility requirements.
-Install Homebrew separately if you want to use its formulas.
 
 For C/C++ support, Auto can reuse an existing clangd 21 or newer after checking
 it against C and C++ compilation databases. This includes Xcode or Homebrew
@@ -243,6 +361,25 @@ Neovim plugins, parsers, Mason language tools and the bundled Zellij popup
 stay private. Manage project environments, repositories and GPU tools
 separately.
 
+## Ownership boundaries
+
+RenormTerm owns only the paths it records. The managed application lives under
+`renormterm-app`, the private runtime under `renormterm/runtime`, and user
+configuration, state and cache under their XDG directories. Application links
+are owned only while they still point at the recorded target.
+
+Shared dependencies keep the ownership of their provider. APT and Homebrew
+packages stay with those package managers; RenormTerm records additions only
+for safe reporting and removal. Verified shared releases use
+`~/.local/opt/<tool>` and `~/.local/bin/<tool>`. User-owned tools and tools with
+unknown ownership are retained. Project files, repositories, Python
+environments and user configuration are never modified by application upgrades
+or local deployments.
+
+A local deployment builds in a temporary directory and only writes managed
+application storage through the normal deploy transaction. The Git checkout and
+uncommitted edits remain under the developer's control.
+
 ## Local settings
 
 With the default XDG paths, add the following to
@@ -258,69 +395,6 @@ put `light` in `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/menu-theme`
 for a light palette. The same setting pins the native Zellij pane-frame
 palette so focused and inactive borders match the rest of RenormTerm.
 Reopen an existing workspace after changing it.
-
-## Update, move and roll back
-
-Run `renorm manage` for a reviewed interface over the same update, migration,
-cleanup and uninstall operations. Inside a RenormTerm workspace the Manager
-opens in a floating Zellij pane; `Space m` and `Ctrl-r m` are equivalent
-entries. `renorm manage --direct` keeps the interface in the current
-terminal. The Manager stages configuration changes, shows the real dry-run
-install plan, and applies it only if the configuration snapshot and plan still
-match. It does not bypass the CLI safety checks. Features configure language
-and document integrations, Packages handles individual installs, removals,
-retention and provider changes, and Maintenance owns environment-wide update,
-diagnostic, duplicate, relocation, cleanup and self-uninstall operations.
-`renorm manage update --only NAME` and `renorm manage clean --select PATH` expose the
-reviewed subsets from a script.
-
-To upgrade an older deployment, save your work, stop running workspaces and
-update the checkout to the intended revision. Review the plan with
-`./bin/renorm manage install --dry-run`, then run `./bin/renorm manage install` from that
-checkout. With no saved configuration, the installer infers a Custom
-selection from the old deployment and tool evidence. Leave `--preset` unset
-to use those selections. Reopen workspaces after changing features or
-language components.
-
-Older top-level maintenance commands such as `renorm install` and
-`renorm la` are transitional. They forward to `renorm manage install` and
-`renorm ls -a`, print a migration hint on stderr (suppressed for `--json`),
-and remain for one release cycle so an older updater can finish upgrading.
-They are not part of the public command set. New scripts and documentation
-must use the `manage` namespace; the forwarding entries will be removed once
-direct upgrades from pre-`manage` releases are no longer supported.
-
-`renorm manage update` requires a clean checkout. It refreshes only enabled
-components that are already installed, reuses the saved dependency strategy,
-and verifies the private runtime before swapping it in. It does not install a
-missing optional tool; the output names it and points to `renorm manage install`.
-Mason tools, plugin locks, parsers and private/shared release bundles are
-updated only when they are selected. System, APT and Homebrew tools are left
-to their own package managers. Manage Git revisions separately.
-
-`renorm manage deps` reports shared/private sources, ownership and duplicates.
-When both copies exist, review the verified target and migrate explicitly:
-
-```bash
-renorm manage deps --migrate typst=shared --dry-run
-renorm manage deps --migrate typst=shared
-```
-
-The policy changes only after the target is verified. The old private copy is
-removed by the same runtime transaction. A RenormTerm-owned shared copy is
-removed only when its recorded identity is unchanged. User-owned shared tools
-and tools with unknown ownership are retained.
-
-Configuration links in `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm` point
-into the checkout. If you move it, rerun the installer there. To roll back,
-save local changes, check out the intended revision, then run the installer.
-The installer protects unowned paths and rejects RenormTerm XDG directories
-that are themselves symlinks.
-
-Migration reuses existing managed terminals and task scopes. Legacy outer
-shell panes remain live. Save work and exit those shells when safe before
-closing the last project client. Old editor recovery files remain available
-for manual recovery when they cannot be imported as layout data.
 
 ## Cleanup
 
@@ -341,14 +415,15 @@ confirmation, or use `--yes` in a reviewed script. A package required by a
 feature, component or retained package stays protected until that requirement
 is released.
 
-## Uninstall
+## Uninstall and data retention
 
 Save work, stop projects and review `renorm manage uninstall --dry-run` from an
 external terminal. Then run `renorm manage uninstall`. Default uninstall removes
-deployment links, the private runtime, caches and transient state. It keeps
-saved project/terminal recovery data, user configuration and shared dependency
-ownership records. Add
-`--remove recovery`, `--remove config` or `--remove ownership` to remove
+deployment links, the managed application, the private runtime, caches and
+transient state. It keeps saved project and terminal recovery data, user
+configuration and shared dependency ownership records.
+
+Add `--remove recovery`, `--remove config` or `--remove ownership` to remove
 those categories explicitly. `--keep runtime`, `--keep cache` and
 `--keep state` retain individual categories. Scripts can use
 `--confirm-remove-recovery` to request removal of recovery data. Manual or
@@ -357,6 +432,14 @@ manifest exists, until `--remove manual-mason` explicitly authorizes their
 deletion. Without a deployment manifest, only explicitly requested categories
 are removed. `--keep` takes precedence over `--remove`. Using `--keep links`
 also preserves the recorded Bash hook and deployment manifest.
+
+Verified managed application versions are removed only while their contents
+match the recorded artifact. Empty `renormterm-app` and `renormterm-app/versions`
+directories are pruned after removal. Unknown files, changed versions and
+unowned directories are retained. If the deployment link is already gone after
+an interrupted uninstall, run `manage clean` from a trusted checkout or another
+RenormTerm copy with the same HOME and XDG paths, or invoke the still-present
+managed `bin/renorm manage uninstall` to retry the final removal.
 
 Remove any manually added shell integration yourself, including the zsh line
 above. Uninstall removes an unchanged Bash hook recorded by the installer.
@@ -377,3 +460,22 @@ dependencies. Scripts use `--confirm-remove-shared` to approve these
 removals. Recorded Homebrew additions stay installed and can be inspected
 with Homebrew. Uninstall preserves the checkout, project files and shared
 tools with unknown ownership.
+
+## Interrupted operations and recovery
+
+An application or local deployment records its activation evidence before
+changing links. If a deploy, upgrade or rollback is interrupted, rerun the same
+command with the same artifact. Recovery uses the deployment manifest to decide
+whether to complete the switch or restore the previous application and runtime.
+Do not delete links or application directories by hand.
+
+An interrupted uninstall keeps a Clean journal. Rerun uninstall or
+`renorm manage clean` from a trusted copy with the same HOME and XDG paths.
+Cleanup retries removal only when ownership and unchanged contents still prove
+it safe; ambiguous evidence is reported and retained.
+
+If a release archive fails SHA-256 or payload verification, download it again
+and keep the matching `.sha256` sidecar. Do not bypass verification. A checkout
+migration that reports an incompatible runtime or changed dependency contract
+needs that runtime repaired from the original checkout before retrying. For
+symptom-specific help, see [Troubleshooting](troubleshooting.md).

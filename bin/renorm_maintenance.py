@@ -3828,6 +3828,18 @@ def _unowned_uninstall_mason(deps):
     return [name for name in names if not deps.mason_owned(name, packages)]
 
 
+def _prune_application_store(app):
+    """Remove only empty, user-owned application directories left by uninstall."""
+    versions = renorm_managed.store(app) / "versions"
+    for path in (versions, versions.parent):
+        try:
+            renorm_managed.private_directory(path)
+            path.rmdir()
+        except (OSError, RuntimeError):
+            continue
+        print(f"Remove {path}")
+
+
 def plan_uninstall(app, remove=(), keep=(), remove_shared=(), confirm_shared=False):
     remove = set(remove or ())
     keep = set(keep or ())
@@ -3942,6 +3954,7 @@ def apply_uninstall(app, plan, dry_run=False, confirm_shared=False):
             _quarantine(app, paths)
         if applications:
             _quarantine(app, applications)
+            _prune_application_store(app)
         for path in (app.CONFIG, app.STATE):
             with suppress(OSError):
                 path.rmdir()
@@ -3993,6 +4006,7 @@ def apply_uninstall(app, plan, dry_run=False, confirm_shared=False):
             _quarantine(app, verified)
         for root in set(applications) - set(verified):
             print(f"Retained {root}: application files changed")
+        _prune_application_store(app)
     for path in (app.CONFIG, app.STATE):
         with suppress(OSError):
             path.rmdir()

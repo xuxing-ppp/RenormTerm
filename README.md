@@ -26,48 +26,40 @@ pick up live terminal jobs and get back to your layout.
 
 ## Quick install
 
-From the RenormTerm checkout on the host where you work, run:
+Normal use installs a verified GitHub Release:
 
-| Host | Install command |
-| --- | --- |
-| Ubuntu 26.04 (x86-64) | `./bin/renorm manage install` |
-| macOS (Apple Silicon) | `./bin/renorm manage install` |
-
-```bash
-# Automatic selection (default for fresh installations)
-./bin/renorm manage install
-
-# Prefer shared dependencies
-./bin/renorm manage install --shared
-
-# Use private dependencies
-./bin/renorm manage install --private
+```sh
+curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh \
+  -o /tmp/renorm-install.sh
+sh /tmp/renorm-install.sh --dry-run
+sh /tmp/renorm-install.sh --preset minimal
 ```
 
-Auto is the default for a fresh installation. It reuses compatible shared
-tools where allowed, then prefers a private release or Mason; an ordinary
-tool without a private release can use a supported system package manager.
-Available providers depend on the platform and each tool's compatibility.
-Existing saved policies are retained, and Manager Packages can set a Policy
-for an individual tool.
+Install a specific version with `--version 0.1.0`. Use `--yes` for unattended
+installation. A fresh configuration starts with the **Minimal** preset: the
+core workspace, file operations, persistent terminals and Markdown preview.
+**Auto** is the default dependency policy: it reuses compatible shared tools
+where allowed, then prefers a private release or Mason. Add `--preset
+recommended` for PDF and image previews and the Lazygit panel, or `--preset
+full` for all catalog features and language components.
 
-Add `--dry-run` to review the installation plan. A new installation starts
-with Minimal. Use `--preset recommended` for PDF and image previews and the
-Lazygit panel, or `--preset full` for all catalog features and language
-components. Select individual features or language components in Manager to
-build a Custom configuration. Ubuntu needs a user systemd
-manager and cgroup v2. After installing on Ubuntu, open a new Bash shell.
-On macOS, use Python 3.11.4 or later (with `tarfile` extraction filters) and
-follow the [zsh setup](docs/installation.md#macos) before launching.
-`renorm manage python` shows discovered interpreters and can persist an Auto or
-explicit selection.
+The launcher requires Python 3.11.4 or later with `tarfile` extraction filters.
+On Ubuntu, open a new Bash shell after installing. On macOS, complete the
+[zsh setup](docs/installation.md#macos) before launching.
 
 ```bash
 renorm ~/projects/example
 ```
 
 Use an existing directory. Run `renorm` by itself to open the current folder.
-For prerequisites, dependency choices and shell setup, see [Installation](docs/installation.md).
+
+**Developer option.** From a RenormTerm checkout, use
+`scripts/deploy-local.sh --dry-run` and then `scripts/deploy-local.sh` to build
+local changes and upgrade the managed application. Editing the checkout has no
+effect until you deploy. A live checkout deployment with
+`./bin/renorm manage install` remains available for development. See
+[Installation](docs/installation.md#developer-installation) for migration,
+upgrades and recovery.
 
 ## Workspace
 
@@ -450,12 +442,14 @@ and [document previews](#document-previews) for their local keys.
 | Command | Use it to |
 | --- | --- |
 | `renorm manage` | Open RenormTerm Manager. Use `--direct` to keep it in the current terminal. |
+| `renorm manage upgrade --dry-run` | Review an Application Upgrade. Add `--version VERSION` to choose a release. The private runtime is reused for application-only changes. |
+| `renorm manage rollback --dry-run` | Review switching back to the previous successful managed application. |
+| `renorm manage update --dry-run` | Refresh installed, enabled runtime dependencies without changing application code. In a checkout, commit local changes first. Add `--only NAME` to refresh a reviewed subset. |
 | `renorm manage doctor` | Check tool paths, versions, ownership and compatibility. Add `--full` for isolated functional checks. |
 | `renorm manage deps` | Inspect shared/private sources, duplicates, unused private tools and Mason ownership. Add `--json` for scripts. |
 | `renorm manage deps --migrate NAME=shared\|private` | Verify a target copy, switch the policy, then remove the old private or owned shared copy. |
 | `renorm manage deps --relocate-shared NAME` | Verify and reinstall a legacy shared release under `~/.local/opt/<tool>`. |
 | `renorm manage python` | Show discovered interpreters, compatibility, stability and the effective runtime. Use `--set auto\|PATH` to persist a selection. |
-| `renorm manage update` | Refresh installed, enabled components for the checked-out revision. Missing optional tools are reported, not restored. Commit local changes first. Add `--only NAME` to refresh a reviewed subset. |
 | `renorm manage install --prune-unused-private` | Prune unused private releases and unused RenormTerm-managed Mason packages. The default keeps them. |
 | `renorm manage clean --dry-run` | Review disposable private tools, managed Mason packages, caches and logs with their sizes. Run `renorm manage clean` to remove them. Use `--select PATH` for a reviewed subset. |
 | `renorm manage clean --remove-mason NAME` | Explicitly remove one managed, manual or unverified Mason package after confirming it is not in the required or retained dependency closure. |
@@ -463,7 +457,8 @@ and [document previews](#document-previews) for their local keys.
 | `renorm manage graphics-check` | Check terminal graphics support. On macOS, open a preview inside the workspace instead. |
 | `renorm manage test-reap` | Test session cleanup. Add `--dry-run` to review without removing sessions. |
 
-Rerun the installer if you move the checkout. See
+For a checkout deployment, rerun its installer if you move the checkout.
+Managed releases upgrade with `renorm manage upgrade`. See
 [Installation](docs/installation.md) for upgrades and removal,
 [Architecture](docs/architecture.md) for workspace and recovery behavior,
 [Development](docs/development.md) for tests and shortcut maintenance, and

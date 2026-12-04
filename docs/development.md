@@ -10,6 +10,7 @@ Python 3.12 is the recommended development interpreter.
 ```bash
 python3 -B tests/configuration.py
 python3 -B tests/dependencies.py
+python3 -B tests/distribution.py
 python3 -B tests/maintenance.py
 python3 -B tests/manager.py
 python3 -B tests/python-runtime.py
@@ -38,6 +39,48 @@ to check PDF preview content. `tests/project-host.py` uses the same helper for
 its preview checks. `pdftotext` is a test-only dependency for those PDF content
 assertions; it is not required to run RenormTerm. `bash tests/workspace-ui.sh`
 requires the installed editor runtime.
+
+## Local deployment workflow
+
+Use `scripts/deploy-local.sh` to run current source without making the checkout
+the live application. It builds a local artifact from tracked, allowlisted
+files, including uncommitted tracked modifications, verifies it, and passes it
+to `install.sh`. The temporary build directory is removed afterwards.
+
+```bash
+scripts/deploy-local.sh --dry-run
+scripts/deploy-local.sh
+scripts/deploy-local.sh --yes
+```
+
+The wrapper selects first installation, checkout migration, Application
+Upgrade or an unchanged repeat deployment automatically. It adds `--upgrade`
+only for a different managed artifact. A build that changes only application
+files reuses the private runtime; changed runtime inputs use the normal staged
+runtime transition. `--interactive`, `--non-interactive` and installer options
+such as `--preset`, `--dep`, `--feature`, `--language`, `--component` and
+`--archives` are forwarded. Do not pass `--archive`, `--version` or `--upgrade`;
+the wrapper selects those.
+
+Editing the checkout does not change the managed application. Only a deploy
+does. New distributed files must be tracked and listed in
+[`scripts/release-files.txt`](../scripts/release-files.txt); untracked files are
+not included. Use `renorm manage rollback` to return to the previous managed
+application.
+
+## Release validation
+
+The [Release workflow](../.github/workflows/release.yml) builds official
+artifacts from a `vVERSION` tag. It runs the distribution, dependency, project
+unit and platform contract tests, builds with the official packager, verifies
+the archive and SHA-256 sidecar, and compares the Ubuntu and macOS artifact
+identities before publishing the Ubuntu build. The asset names are
+`renormterm-VERSION.tar.gz` and `renormterm-VERSION.tar.gz.sha256`.
+
+Run the same workflow manually with `publish` disabled to validate changes
+without creating a tag or Release. Publishing requires a tag whose commit is
+the built revision and an existing tag name that does not already have a
+Release. The workflow does not overwrite an existing release.
 
 ## Feature Extension Guide
 

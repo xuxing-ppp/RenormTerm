@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version without the v prefix
+        required: true
+        default: '0.0.0'
+      publish:
+        description: Publish the verified release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-26.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - name: Select version and publication mode
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -eu
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            version=$INPUT_VERSION
+            publish=$INPUT_PUBLISH
+          else
+            case "$GITHUB_REF_NAME" in
+              v*) version=${GITHUB_REF_NAME#v} ;;
+              *) echo "::error::Release tags must start with v"; exit 1 ;;
+            esac
+            publish=true
+          fi
+          python3 -c 'import re, sys; sys.exit(not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z]+(?:[.+-][0-9A-Za-z]+)*)?", sys.argv[1]))' "$version" ||
+            { echo "::error::Invalid release version: $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            label: ubuntu
+          - runner: macos-26
+            label: macos
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+      PUBLISH: ${{ needs.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify release tag
+        if: env.PUBLISH == 'true'
+        run: |
+          set -eu
+          revision=$(git rev-parse HEAD)
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$revision" ||
+            { echo "::error::$TAG does not point at the built revision"; exit 1; }
+          echo "REVISION=$revision" >> "$GITHUB_ENV"
+      - name: Use the checked-out revision for validation builds
+        if: env.PUBLISH != 'true'
+        run: echo "REVISION=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Install test display library on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libutf8proc3
+      - name: Install test display library on macOS
+        if: runner.os == 'macOS'
+        run: brew list --versions utf8proc || HOMEBREW_NO_AUTO_UPDATE=1 brew install utf8proc
+      - name: Run release regression tests
+        run: |
+          python -B tests/distribution.py
+          python -B tests/dependencies.py
+          python -B tests/project-unit.py
+          python -B tests/platform-contract.py
+      - name: Build and verify the official artifact
+        run: |
+          set -eu
+          python -B scripts/package_release.py build --official --version "$VERSION" \
+            --revision "$REVISION" --output-dir dist
+          python -B scripts/package_release.py verify "dist/renormterm-$VERSION.tar.gz" \
+            > dist/artifact-id.txt
+          test -f "dist/renormterm-$VERSION.tar.gz.sha256"
+          grep -F "  renormterm-$VERSION.tar.gz" "dist/renormterm-$VERSION.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.label }}
+          path: |
+            dist/renormterm-$VERSION.tar.gz*
+            dist/artifact-id.txt
+          if-no-files-found: error
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-26.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+      PUBLISH: ${{ needs.version.outputs.publish }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+      - name: Compare platform artifact identities
+        run: |
+          set -eu
+          ubuntu="dist/release-ubuntu/renormterm-$VERSION.tar.gz"
+          macos="dist/release-macos/renormterm-$VERSION.tar.gz"
+          test -f "$ubuntu" && test -f "$ubuntu.sha256"
+          test -f "$macos" && test -f "$macos.sha256"
+          cmp "dist/release-ubuntu/artifact-id.txt" "dist/release-macos/artifact-id.txt"
+      - name: Refuse to overwrite an existing release
+        if: env.PUBLISH == 'true'
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::$TAG already exists; refusing to replace its assets"
+            exit 1
+          fi
+      - name: Publish release assets
+        if: env.PUBLISH == 'true'
+        run: |
+          set -eu
+          asset="dist/release-ubuntu/renormterm-$VERSION.tar.gz"
+          gh release create "$TAG" "$asset" "$asset.sha256" --verify-tag \
+            --repo "$GITHUB_REPOSITORY" --title "RenormTerm $VERSION" \
+            --notes "RenormTerm $VERSION"

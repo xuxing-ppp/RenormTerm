@@ -30,6 +30,12 @@ These records answer different questions and are deliberately separate:
   records the installed RenormTerm root, revision, linked entry points,
   Python runtime and shell hook. A link is owned only while it still points
   at the recorded target.
+- **Managed application store** (`renormterm-app/versions/<artifact-id>`
+  under the XDG data directory) holds immutable verified application trees.
+  The deployment manifest selects the active version. Application upgrades
+  retain the current and previous versions for rollback, and
+  `scripts/deploy-local.sh` writes a local build only through an explicit
+  deployment.
 
 ### Review, apply, transactions and recovery
 
