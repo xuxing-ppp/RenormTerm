@@ -13,7 +13,32 @@ vim.opt.timeoutlen = 350
 vim.opt.backupdir:remove(".")
 
 if vim.env.SSH_CONNECTION then
-  vim.g.clipboard = "osc52"
+  local osc52 = require("vim.ui.clipboard.osc52")
+  local allowed = vim.env.RENORM_CLIPBOARD_READ == "1"
+  local notified = false
+  local function paste(register)
+    if allowed then
+      return osc52.paste(register)
+    end
+    return function()
+      if not notified then
+        notified = true
+        vim.notify(
+          "Remote clipboard read is off for safety.\n"
+            .. "Use Cmd+V (macOS), Ctrl+Shift+V (Linux), or your terminal's Paste action.\n"
+            .. "To enable it, open RenormTerm Manager > Overview > Allow Remote Clipboard Read, then restart the workspace.\n"
+            .. "The terminal client must also allow OSC 52 reads. Enabling lets other programs read sensitive clipboard contents.",
+          vim.log.levels.WARN
+        )
+      end
+      return 0
+    end
+  end
+  vim.g.clipboard = {
+    name = "OSC 52",
+    copy = { ["+"] = osc52.copy("+"), ["*"] = osc52.copy("*") },
+    paste = { ["+"] = paste("+"), ["*"] = paste("*") },
+  }
 end
 
 local data = vim.env.RENORM_DATA or (vim.fn.stdpath("data") .. "/runtime")

@@ -270,7 +270,15 @@ def undo_zellij_env():
             os.environ.pop(key, None)
 
 
-def zellij(*args, layout=None, make_runtime=True, client_token=None):
+def remote_clipboard_read():
+    try:
+        config = renorm_config.load(sys.modules[__name__], renorm_config.Catalog(ROOT))
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        return False
+    return bool(((config or {}).get("clipboard") or {}).get("allow_remote_read"))
+
+
+def zellij(*args, layout=None, make_runtime=True, client_token=None, clipboard_read=None):
     env = zellij_env(make_runtime)
     env[SHELL_BASELINE] = shell_baseline()
     for key in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
@@ -288,6 +296,9 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
         # RenormTerm already owns the palette choice, so pin the matching
         # native frame theme before the first render.
         contents += f'\nexplicit_theme_hue "{menu_theme(CONFIG)}"\n'
+        enabled = remote_clipboard_read() if clipboard_read is None else clipboard_read
+        if enabled:
+            contents += "\ndangerously_enable_paste_buffer_read true\n"
         contents += "\n" + renorm_keys.bindings(shortcuts, str(ROOT / "bin/renorm"),
                                                 quit_graphics=layout == "graphics")
         plugin = source / "popup/renorm-popup.wasm"
@@ -2439,6 +2450,10 @@ def main():
                 record = index["workspaces"].get(workspace)
         if record:
             env["RENORM_PROJECT_ROOT"] = record["path"]
+        if record and record.get("clipboard_read") is True:
+            env["RENORM_CLIPBOARD_READ"] = "1"
+        else:
+            env.pop("RENORM_CLIPBOARD_READ", None)
         if action == "_edit" and record:
             control.private(control.path(workspace))
             env.update(RENORM_WORKSPACE=workspace, RENORM_WORKSPACE_STATE=str(control.path(workspace)))

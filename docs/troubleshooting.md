@@ -27,6 +27,27 @@ re-save the source document and open it again. RenormTerm does not modify the
 source file. The same document can have PDF and Markdown previews, so close
 the specific pane before retrying it.
 
+## Clipboard read or `"+p` is unavailable
+
+Remote clipboard reads are disabled by default. Use Cmd+V (macOS),
+Ctrl+Shift+V (Linux), or the terminal client's native Paste action instead.
+To allow `"+p` and other OSC 52 reads, enable **Allow Remote Clipboard Read**
+in **Manager > Overview > Clipboard**, confirm the security warning, and
+restart the workspace. Running and detached workspaces keep their previous
+permission until they are restarted; RenormTerm does not terminate them
+automatically. The terminal client must also allow OSC 52 reads. With
+multiple clients, Zellij reads from the most recently active client and
+cannot isolate the request to a particular client.
+
+When the setting is off, `"+p` and `:put +` fail immediately rather than
+waiting for a timeout. When it is on, a client that denies or does not
+support OSC 52 reads can still produce Neovim's native timeout or error; the
+exact cause is reported by Neovim and the terminal, not guessed by
+RenormTerm. `:registers` may also wait when remote reads are enabled because
+it reads the `+` and `*` registers. On a local Linux host without a native
+clipboard tool such as `wl-clipboard` or `xclip`, Neovim may fall back to
+OSC 52; install a native tool if local `"+p` or register previews wait.
+
 ## An old terminal uses the workspace’s editor configuration
 
 Commands launched from a project shell normally use regular shell startup

@@ -77,6 +77,18 @@ class CatalogTests(unittest.TestCase):
         self.assertIn("Python LSP runtime", usage["node"])
         self.assertIn("Python LSP runtime", usage["npm"])
 
+    def test_clipboard_remote_read_defaults_off_and_is_preserved(self):
+        config = self.catalog.default_config()
+        self.assertFalse(config["clipboard"]["allow_remote_read"])
+        self.assertFalse(self.catalog.normalized({"version": 1})["clipboard"]["allow_remote_read"])
+        enabled = self.catalog.normalized(
+            {"version": 1, "clipboard": {"allow_remote_read": True}})
+        self.assertTrue(enabled["clipboard"]["allow_remote_read"])
+        with self.assertRaises(RuntimeError):
+            self.catalog.normalized({"version": 1, "clipboard": {"allow_remote_read": "yes"}})
+        with self.assertRaises(RuntimeError):
+            self.catalog.normalized({"version": 1, "clipboard": True})
+
     def test_presets_select_expected_features_and_components(self):
         minimal = self.catalog.default_config()
         self.assertEqual(minimal["preset"], "minimal")

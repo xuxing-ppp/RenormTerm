@@ -2,6 +2,49 @@
 
 [Back to README](../README.md)
 
+## Clipboard
+
+Local sessions use the host's native clipboard provider when one is
+available. Sessions started over SSH use Neovim's OSC 52 provider, so `"+y`
+writes to the clipboard of the terminal client that is actually displaying
+the workspace, not to the Ubuntu host.
+The provider is chosen when the persistent editor starts; reconnecting the
+same workspace from a different client does not change it.
+
+Remote clipboard reads are off by default in SSH workspaces. `"+p`,
+`:put +`, and other reads fail immediately instead of waiting for an OSC 52
+timeout. Use the terminal
+client's paste action instead: Cmd+V on macOS, Ctrl+Shift+V on Linux, or the
+native Paste command on mobile clients. Terminal selection copy remains the
+universal way to copy text outside Neovim, including Terminal History,
+Markdown Preview, the Manager, and search prompts. In Neovim Visual mode,
+`<D-c>` and `<C-S-c>` map to `"+y`; macOS Ghostty has been verified locally
+and over SSH, while other clients depend on whether they forward the modified
+key. No client-side operating system detection is used. A client that cannot
+encode Super or Ctrl+Shift may send a plain `c` or `Ctrl+C` instead; in that
+case the Visual mapping cannot intercept it, and RenormTerm does not guess
+with mode-wide empty mappings. Normal, Insert, Select, and terminal input
+modes are intentionally unmapped; verify in a real terminal that forwarded
+Cmd+C or Ctrl+Shift+C does not insert text or edit the buffer there.
+
+To allow remote programs to read the client clipboard, enable
+**Allow Remote Clipboard Read** in **Manager > Overview > Clipboard**. The
+setting is saved directly, applies to workspaces created after the change,
+and requires restarting a running or detached workspace before it takes
+effect. Each workspace record keeps the effective `clipboard_read` snapshot
+that its editor and Zellij server started with; this is runtime state used to
+show saved versus effective permission, not a second setting. The terminal client must also allow OSC 52 reads; RenormTerm does not
+change the client's configuration. Enabling the setting lets any program in
+the workspace read the clipboard, which may contain passwords, tokens, or
+other sensitive data. RenormTerm never terminates a workspace to apply or
+revoke this setting automatically.
+
+Zellij broadcasts clipboard writes to every attached client and sends reads
+to the most recently active client. Clipboard access is therefore
+workspace-wide, not isolated per client. When remote reads are enabled,
+`:registers` and other passive register readers can still wait for an OSC 52
+response; this is a Neovim/Zellij limitation.
+
 ## Manager and dependency management
 
 The Manager UI is a view over the same maintenance code used by the CLI.
@@ -12,7 +55,7 @@ what is installed.
 
 | Layer | Responsibility |
 | --- | --- |
-| Configuration | `config.json` under the XDG config directory records presets, enabled features and languages, dependency policy overrides, retained tools, and Python selection. It is validated and written atomically under a lock. |
+| Configuration | `config.json` under the XDG config directory records presets, enabled features and languages, dependency policy overrides, retained tools, Python selection, and the remote clipboard read preference. It is validated and written atomically under a lock. |
 | Catalog | `deps/catalog.json` declares core tools, feature and language tools, Mason packages and presets. It expands a configuration into required tools, including retained tools and their runtime dependencies. |
 | Policy | Resolves the effective `auto`, `shared` or `private` provider per tool from the configuration default, explicit overrides, supported providers and existing candidates. An explicit choice is preserved; an unsupported global default falls back to Auto only for that tool. |
 | Inventory | Joins catalog requirements, runtime observations, package records and saved selections into the package list shown in the Manager. Requirements determine usage and the target provider; they do not rewrite what was observed on disk. |

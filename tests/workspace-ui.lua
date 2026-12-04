@@ -227,6 +227,59 @@ local function tab_drag_feedback(terminals)
     "b p must not move the first tab past the start")
 end
 
+local function reload_clipboard()
+  vim.g.loaded_clipboard_provider = nil
+  vim.cmd("runtime autoload/provider/clipboard.vim")
+  vim.fn["provider#clipboard#Executable"]()
+end
+
+local function assert_visual_clipboard_mappings()
+  for _, key in ipairs({ "<D-c>", "<C-S-c>" }) do
+    assert(vim.fn.maparg(key, "x") ~= "", key .. " visual mapping")
+    for _, mode in ipairs({ "n", "i", "t" }) do
+      assert(vim.fn.maparg(key, mode) == "", key .. " must not map in " .. mode .. " mode")
+    end
+  end
+  local original = api.nvim_get_current_buf()
+  local old_clipboard = vim.g.clipboard
+  local copied
+  vim.g.clipboard = {
+    name = "test",
+    copy = {
+      ["+"] = function(lines) copied = table.concat(lines, "\n") end,
+      ["*"] = function() end,
+    },
+    paste = {
+      ["+"] = function() return 0 end,
+      ["*"] = function() return 0 end,
+    },
+  }
+  reload_clipboard()
+  local function check(key)
+    copied = nil
+    vim.cmd("enew!")
+    api.nvim_buf_set_lines(0, 0, -1, false, { "abcdef" })
+    vim.cmd("normal! gg0v$")
+    api.nvim_feedkeys(api.nvim_replace_termcodes(key, true, false, true), "x", false)
+    assert(copied == "abcdef", key .. " copies the Visual selection")
+    assert(vim.deep_equal(api.nvim_buf_get_lines(0, 0, -1, false), { "abcdef" }),
+      key .. " must not edit the buffer")
+  end
+  check("<D-c>")
+  check("<C-S-c>")
+  vim.cmd("enew!")
+  api.nvim_buf_set_lines(0, 0, -1, false, { "abcdef" })
+  vim.cmd("normal! gg0v$")
+  api.nvim_feedkeys("c", "x", false)
+  assert(vim.deep_equal(api.nvim_buf_get_lines(0, 0, -1, false), { "" }),
+    "plain c must still change the selection")
+  api.nvim_feedkeys(api.nvim_replace_termcodes("<Esc>", true, false, true), "x", false)
+  vim.cmd("bwipeout!")
+  api.nvim_win_set_buf(0, original)
+  vim.g.clipboard = old_clipboard
+  reload_clipboard()
+end
+
 local function test()
   local terminals = require("renorm.terminals")
   if vim.env.RENORM_TEST_TAB_DRAG == "1" then return tab_drag_feedback(terminals) end
@@ -1334,6 +1387,7 @@ local function test()
   wait("welcome after the final tab closes", welcome)
   assert(not vim.fn.getbufinfo({ buflisted = 1 })[1])
   assert(vim.fn.maparg("<Space>rx", "n") == "" and vim.fn.maparg("<Space>l<Right>", "n") ~= "")
+  assert_visual_clipboard_mappings()
   preview_defaults.reset_all()
   vim.fn.delete(preview_defaults.path())
   vim.fn.delete(preview_defaults.path() .. ".lock", "rf")
@@ -1352,7 +1406,7 @@ api.nvim_create_autocmd("VimEnter", { once = true, callback = function()
         vim.cmd.cquit()
       end, 4000)
     else
-      vim.cmd.qa()
+      vim.cmd("qa!")
     end
   end)
 end })

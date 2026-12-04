@@ -242,6 +242,15 @@ Normal mode, then drag to select text. Esc leaves Visual mode and `i`
 resumes input from Normal mode. Use `t h` to search and copy terminal
 history. Press `q` or Esc to return.
 
+Local workspaces use the host clipboard. Workspaces started over SSH use
+OSC 52 so `"+y` reaches the terminal client's clipboard. Remote clipboard reads are off by
+default; use Cmd+V, Ctrl+Shift+V, or the terminal's Paste action. Enable
+**Allow Remote Clipboard Read** in **Manager > Overview > Clipboard** only
+when `"+p` is needed, then restart the workspace. The terminal client must
+also allow OSC 52 reads. In Visual mode, Cmd+C (macOS) and Ctrl+Shift+C
+(Linux) copy through `"+y` when the client forwards the key. See
+[clipboard behavior](docs/architecture.md#clipboard).
+
 After an SSH drop, reconnect and open the same folder to return to the
 running workspace. An explicit last-client **Close** saves the layout and
 can release idle, unpinned shells. Reopening reconnects live terminals and

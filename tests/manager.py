@@ -48,6 +48,7 @@ class FakeManager:
         self.calls = []
         self.origin_value = None
         self.session_live = {}
+        self.workspace_rows = []
 
     @staticmethod
     def private(path):
@@ -96,6 +97,9 @@ class FakeManager:
 
     def terminals(self, workspace=None):
         return []
+
+    def workspaces(self, *, all=False):
+        return list(self.workspace_rows)
 
     def scope(self, kind, key=""):
         return set()
@@ -2044,6 +2048,64 @@ Keep manually installed Mason packages: ruff
                          ui._operation_lines({"kind": "repair"}, repair, 100))
         self.assertIn("mason-reinstall", text)
         self.assertIn("Plan taplo", text)
+
+    def test_clipboard_overview_reports_stale_running_permission(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        self.manager.workspace_rows = [
+            {"id": "renormterm-abcdef012345", "active": True, "clipboard_read": True}]
+        row = next(row for row in ui._clipboard_block()
+                   if (row.get("payload") or {}).get("kind") == "clipboard")
+        self.assertIn("still On", row["right"])
+        self.assertIn("restart", row["detail"])
+
+    def test_clipboard_overview_does_not_report_unknown_as_off(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        self.manager.workspace_rows = [
+            {"id": "renormterm-abcdef012345", "active": True, "clipboard_read": None}]
+        row = next(row for row in ui._clipboard_block()
+                   if (row.get("payload") or {}).get("kind") == "clipboard")
+        self.assertIn("unknown", row["right"])
+        self.assertNotEqual(row["right"], "Off")
+        self.assertIn("unknown", row["detail"])
+
+    def test_clipboard_overview_ignores_closed_workspace(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        self.manager.workspace_rows = [
+            {"id": "renormterm-abcdef012345", "status": "Closed",
+             "active": True, "clipboard_read": True}]
+        row = next(row for row in ui._clipboard_block()
+                   if (row.get("payload") or {}).get("kind") == "clipboard")
+        self.assertEqual(row["right"], "Off")
+
+    def test_clipboard_toggle_saves_directly_with_confirmation(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        with patch.object(ui, "_confirm", return_value="enable-remote-read") as confirm:
+            ui._toggle_clipboard()
+        confirm.assert_called_once()
+        self.assertTrue(renorm_config.load(self.app, self.catalog)["clipboard"]["allow_remote_read"])
+        self.assertIn("saved", ui.notice)
+        with patch.object(ui, "_confirm", return_value="disable-remote-read"):
+            ui._toggle_clipboard()
+        self.assertFalse(renorm_config.load(self.app, self.catalog)["clipboard"]["allow_remote_read"])
+
+    def test_clipboard_toggle_refuses_to_mix_staged_changes(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.stage["retain"] = ["texlab"]
+        ui._after_edit()
+        with patch.object(ui, "_confirm") as confirm:
+            ui._toggle_clipboard()
+        confirm.assert_not_called()
+        self.assertIn("Apply or discard", ui.notice)
 
     def test_retention_is_part_of_pending_staged_changes(self):
         from renorm_manager_ui import ManagerUI

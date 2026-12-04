@@ -3,6 +3,8 @@ local M = {}
 function M.setup()
   local map = vim.keymap.set
   local terminals = require("renorm.terminals")
+  map("x", "<D-c>", '"+y', { desc = "Copy to system clipboard" })
+  map("x", "<C-S-c>", '"+y', { desc = "Copy to system clipboard" })
   terminals.setup()
   if vim.env.RENORM_WORKSPACE then require("renorm.ex").setup() end
   local function create(name, callback, opts)

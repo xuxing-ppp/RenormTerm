@@ -349,6 +349,38 @@ every check passes. Omit the flag for a test run that leaves the record
 alone. See [terminal reclamation](architecture.md#terminal-reclamation)
 for the safety checks and fallback.
 
+## Clipboard acceptance
+
+Run these checks in a disposable project with a real terminal client. Do not
+change the client's persistent configuration for the test; use a temporary
+profile or window if a keybinding experiment is needed.
+
+- Local and SSH: verify `y`/`p` still use Neovim registers, `"+y` reaches the
+  client clipboard, and `"+p` fails immediately with remote reads off. Confirm
+  Which-key's `"` menu does not wait for an OSC 52 response.
+- Manager: enable **Allow Remote Clipboard Read**, confirm the warning, and
+  verify that a new workspace reads while a running or detached workspace
+  keeps its old behavior until restarted. Disable it again and verify the
+  Overview reports workspaces that still need a restart; no workspace should
+  be terminated automatically.
+- Visual copy: in Neovim Visual mode, `<D-c>` and `<C-S-c>` are mapped to
+  `"+y`. macOS Ghostty has been verified locally and over SSH to Ubuntu with
+  both Cmd+C and Ctrl+Shift+C; Linux client terminals still need a real
+  terminal check. Without a mapping, Neovim treats `<D-c>` like `c` in Visual
+  mode, which deletes the selection.
+- Terminal selection: select text with the mouse while the client has no
+  Neovim Visual selection. Cmd+C on macOS or Ctrl+Shift+C on Linux should copy
+  the terminal selection and consume the key. If the client sends the key to
+  Neovim instead, the Visual mapping copies the Neovim selection; if the
+  client cannot encode the modifier, use the terminal selection or plain `y`.
+- Paste: Cmd+V, Ctrl+Shift+V, and the mobile client's Paste action must still
+  reach Neovim in Normal, Insert, and terminal input modes. Ctrl+C must still
+  interrupt a running command.
+- Multi-client: attach two clients and verify that a copy is broadcast to
+  both and that a read is served by the most recently active client. Reconnect
+  the same detached workspace and verify that its clipboard policy is
+  unchanged until restart.
+
 ## Interactive acceptance
 
 - Use two real SSH clients on one project. Open via a symlink and verify
