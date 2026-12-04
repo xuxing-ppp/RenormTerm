@@ -13,7 +13,6 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-475569?style=flat" alt="MIT License"></a>
   <a href="docs/installation.md#ubuntu"><img src="https://img.shields.io/badge/Ubuntu-x86--64-475569?style=flat" alt="Ubuntu x86-64"></a>
   <a href="docs/installation.md#macos"><img src="https://img.shields.io/badge/macOS-Apple_Silicon-475569?style=flat" alt="macOS Apple Silicon"></a>
-  <a href="https://github.com/xuxing-ppp/RenormTerm/actions/workflows/platform.yml"><img src="https://img.shields.io/github/actions/workflow/status/xuxing-ppp/RenormTerm/platform.yml?branch=main&amp;event=push&amp;style=flat&amp;label=CI" alt="Platform unit tests status"></a>
 </p>
 
 <p align="center">
