@@ -69,7 +69,8 @@ Editing the checkout does not change the managed application. Only a deploy
 does. New distributed files must be tracked and listed in
 [`scripts/release-files.txt`](../scripts/release-files.txt); untracked files are
 not included. Use `renorm manage rollback` to return to the previous managed
-application.
+application once a later deployment has replaced the active one; the first
+deployment has no previous managed application to roll back to.
 
 ## Release validation
 

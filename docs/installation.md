@@ -118,10 +118,13 @@ renorm manage rollback
 ```
 
 Rollback switches to the previous successful managed application and keeps the
-version it replaced, so the operation is reversible. It does not select an older
-release by tag. To install a specific older release instead, use
-`renorm manage upgrade --version VERSION`. A checkout deployment rolls back with
-Git: check out the intended revision and rerun its installer.
+version it replaced, so the operation is reversible. It is available only after
+a later managed application has replaced the active one. A first managed
+installation or checkout migration records no previous application, so rollback
+becomes available after the next Application Upgrade or local deployment. It
+does not select an older release by tag. To install a specific older release
+instead, use `renorm manage upgrade --version VERSION`. A checkout deployment
+rolls back with Git: check out the intended revision and rerun its installer.
 
 For a managed installation created before these commands were bundled, use the
 release bootstrap with `--upgrade`:
@@ -256,9 +259,11 @@ reuses the private runtime. `--dry-run`, `--yes`, `--non-interactive`,
 `--archives` and `--pilot` are forwarded. `--archive`, `--version` and
 `--upgrade` are selected by the wrapper and cannot be passed through.
 
-Use `renorm manage rollback` as usual after a local deployment. The checkout is
-never overwritten, and cleanup or rollback still use the existing managed
-transactions.
+After a later local deployment has replaced an active managed application, use
+`renorm manage rollback` to return to it. The first local deployment, like a
+first checkout migration, has no previous managed application and therefore
+nothing to roll back. The checkout is never overwritten, and cleanup or rollback
+still use the existing managed transactions.
 
 ## Install strategies
 
