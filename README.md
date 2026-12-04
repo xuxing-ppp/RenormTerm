@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" width="128" height="128" alt="RenormTerm logo">
+  <img src="assets/logo.svg" width="112" height="112" alt="RenormTerm logo">
 </p>
 
 <h1 align="center">RenormTerm</h1>
@@ -9,20 +9,27 @@
 <p align="center"><em>Integrate out redundancy. Retain the essential degrees of freedom.</em></p>
 
 <p align="center">
-  <img src="assets/badges.svg" width="164" height="22" alt="MIT license · Ubuntu · macOS">
+  <a href="https://github.com/xuxing-ppp/RenormTerm/releases"><img src="https://img.shields.io/github/v/release/xuxing-ppp/RenormTerm?style=flat&amp;color=087e8b&amp;label=release" alt="Latest GitHub release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-475569?style=flat" alt="MIT License"></a>
+  <a href="docs/installation.md#ubuntu"><img src="https://img.shields.io/badge/Ubuntu-x86--64-475569?style=flat" alt="Ubuntu x86-64"></a>
+  <a href="docs/installation.md#macos"><img src="https://img.shields.io/badge/macOS-Apple_Silicon-475569?style=flat" alt="macOS Apple Silicon"></a>
+  <a href="https://github.com/xuxing-ppp/RenormTerm/actions/workflows/platform.yml"><img src="https://img.shields.io/github/actions/workflow/status/xuxing-ppp/RenormTerm/platform.yml?branch=main&amp;event=push&amp;style=flat&amp;label=CI" alt="Platform unit tests status"></a>
 </p>
 
-<!-- Save future screenshots of the actual interface in assets/. -->
+<p align="center">
+  <a href="#quick-install">Install</a> · <a href="#workspace">Workspace</a> · <a href="#renormterm-manager">Manager</a> · <a href="#document-previews">Previews</a><br>
+  <a href="#project-management">Projects</a> · <a href="#shortcut-reference">Shortcuts</a> · <a href="docs/installation.md">Installation Guide</a>
+</p>
 
-[Install](#quick-install) · [Workspace](#workspace) · [Manager](#renormterm-manager) · [Files](#file-operations) · [Tabs and splits](#tabs-and-splits) · [Terminals](#persistent-terminals) · [Previews](#document-previews)
-
-[Git and GitHub](#git-and-github) · [Projects](#project-management) · [Browser](#renorm-browser) · [Shortcuts](#shortcut-reference) · [Maintenance](#routine-maintenance)
+![RenormTerm Workspace with a file tree, Python editor, terminal output, and PDF preview](assets/workspace.png)
 
 ## Core features
 
-Open a project folder locally or over SSH. Edit files, run commands, preview
-documents and manage Git in one workspace. Reconnect to the same project to
-pick up live terminal jobs and get back to your layout.
+- **Unified Workspace** — Navigate project files, edit code, and organize tabs and split panes in one terminal workspace.
+- **Persistent Terminals** — Reopen a project to restore its layout and reconnect to terminal jobs that are still running.
+- **Document Previews** — Preview Markdown in the core workspace. Enable optional viewers for PDF, images, and other supported documents.
+- **Local & SSH Development** — Use the same project workflow on your machine and over SSH.
+- **Minimal Installation** — Start with the core workspace and enable Git integration and language tools as needed.
 
 ## Quick install
 
@@ -68,8 +75,6 @@ beside the file tree. Press Enter or click a welcome action to get started.
 Opening a file or terminal replaces the welcome page. It returns when you
 close the last tab.
 
-<!-- Add a real screenshot of the welcome page, project bar and file tree here. -->
-
 Press **Space** in Neovim Normal mode or **Ctrl-r** anywhere in the workspace,
 then enter the keys below. Pause after the prefix to see the available actions.
 
@@ -92,6 +97,10 @@ press **Ctrl-r m** in the workspace. Inside a RenormTerm workspace the same
 Manager opens in a full-screen floating Zellij pane; a second request focuses
 the existing Manager. Closing it returns to the originating pane and leaves
 the project layout unchanged.
+
+<p align="center">
+  <img src="assets/manager.png" width="800" alt="RenormTerm Manager showing the Packages inventory">
+</p>
 
 The Manager uses a compact left navigation, a padded content area and a
 context-sensitive action bar. On narrow terminals the navigation becomes a
