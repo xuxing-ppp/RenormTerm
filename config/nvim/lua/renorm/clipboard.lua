@@ -65,6 +65,7 @@ local function setup_auto_provider()
         M.setup_provider()
         M.setup_mappings()
         vim.g.loaded_clipboard_provider = nil
+        vim.cmd("runtime autoload/provider/clipboard.vim")
         vim.fn["provider#clipboard#Executable"]()
       end, 200)
     end,
@@ -151,6 +152,9 @@ function M.setup_mappings()
   })
   vim.api.nvim_create_autocmd("CmdlineLeave", {
     callback = function()
+      if vim.v.event.cmdtype ~= ":" or vim.v.event.abort or vim.v.char ~= "\r" then
+        return
+      end
       if vim.fn.getcmdline():match("^%s*[%d,.$%%]*%s*put!?%s+[+*]%s*$") then
         pending = true
       end

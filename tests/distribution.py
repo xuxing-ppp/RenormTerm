@@ -63,6 +63,16 @@ class DistributionTests(unittest.TestCase):
             check=check, capture_output=True, text=True, cwd=cls.base,
         )
 
+    def test_release_files_include_every_renorm_lua_module(self):
+        allowed = set((ROOT / "scripts/release-files.txt").read_text().splitlines())
+        modules = {
+            path.relative_to(ROOT).as_posix()
+            for path in (ROOT / "config/nvim/lua/renorm").rglob("*.lua")
+        }
+        self.assertEqual(modules - allowed, set())
+        with tarfile.open(self.archive) as tar:
+            self.assertIn("renormterm/config/nvim/lua/renorm/clipboard.lua", tar.getnames())
+
     def test_official_ignores_worktree_and_local_records_dirty_payload(self):
         clean = self.build("local", "clean")
         overlay = self.checkout / "config/tmux.conf"
