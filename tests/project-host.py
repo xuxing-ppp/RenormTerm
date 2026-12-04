@@ -686,12 +686,39 @@ def lifecycle(manager, source, destination):
     eventually("return to input after selection", lambda: manager.editor(project, "mode()") == "t")
     third.keys(b"for n in {1..70}; do echo old-terminal-line-$n; done\r")
     eventually("tmux retained older output", lambda: "\nold-terminal-line-70\n" in manager.capture(terminal))
+    source_width = int(manager.editor(project, "winwidth(0) - getwininfo(win_getid())[0].textoff"))
     third.output = b""
     wheel = f"\x1b[<64;{click_x + origin_x};{click_y + origin_y}M".encode()
     third.keys(wheel)
     eventually("terminal wheel opens persistent history", lambda: b"Terminal History" in third.output)
     assert manager.editor(project, "&filetype") == "renorm_history"
     assert manager.editor(project, "index(getline(1,'$'), 'old-terminal-line-1')") != "-1"
+    layout = json.loads(manager.editor(project, "json_encode({width=winwidth(0), columns=vim.o.columns, lines=vim.o.lines, wrap=&wrap})"))
+    expected_width = min(max(1, layout["columns"] - 2),
+                         max(1, max(layout["columns"] * 9 // 10 - 2, source_width)))
+    assert layout["width"] == expected_width, layout
+    assert layout["wrap"] == 0, layout
+    history_win = manager.editor(project, "win_getid()")
+    history_top, history_left = json.loads(manager.editor(project, "json_encode(vim.fn.win_screenpos(0))"))
+    history_height = int(manager.editor(project, "winheight(0)"))
+    outside_x = history_left + int(manager.editor(project, "winwidth(0)")) // 2
+    outside_y = history_top + history_height + 2
+    if outside_y > layout["lines"]:
+        outside_y = history_top - 2
+    assert 1 <= outside_x <= layout["columns"] and 1 <= outside_y <= layout["lines"]
+    for button in (0, 2, 64, 65):
+        third.click(button, outside_x + origin_x, outside_y + origin_y)
+        eventually("outside mouse event processed", lambda: manager.editor(
+            project, "getmousepos().screenrow .. ',' .. getmousepos().screencol") == f"{outside_y},{outside_x}")
+        assert manager.editor(project, "win_getid()") == history_win
+        assert manager.editor(project, "&filetype") == "renorm_history"
+    third.keys(f"\x1b[<0;{outside_x + origin_x};{outside_y + origin_y}M".encode())
+    third.keys(f"\x1b[<32;{outside_x + 2 + origin_x};{outside_y + origin_y}M".encode())
+    eventually("outside drag was processed", lambda: manager.editor(
+        project, "getmousepos().screenrow .. ',' .. getmousepos().screencol") == f"{outside_y},{outside_x + 2}")
+    assert manager.editor(project, "win_getid()") == history_win
+    assert manager.editor(project, "&filetype") == "renorm_history"
+    third.keys(f"\x1b[<0;{outside_x + 2 + origin_x};{outside_y + origin_y}m".encode())
     third.keys(b"q")
     eventually("q restores Terminal mode after wheel history", lambda: manager.editor(project, "mode()") == "t")
     for entry, close in ((b"\x12th", b"q"), (b"\x12th", b"\x1b"), (wheel, b"\x1b")):

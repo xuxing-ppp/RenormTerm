@@ -2,6 +2,7 @@ local M = {}
 local api = vim.api
 local terminals = require("renorm.terminals")
 local files = require("renorm.files")
+local dialog = require("renorm.dialog")
 local registry = vim.json.decode(table.concat(vim.fn.readfile(vim.env.RENORM_CONFIG .. "/../shortcuts.json"), "\n"))
 local by_id = {}
 local project = require("renorm.project")
@@ -68,6 +69,7 @@ local conditions = {
 }
 
 function M.run(id, token, path)
+  if dialog.is_modal() then return end
   local entry = by_id[id]
   if not entry then return end
   require("renorm.menu").close()
@@ -131,12 +133,13 @@ local function help()
       "Detached processes can continue. Background automatic reclamation is unavailable." })
   end
   lines[#lines + 1] = "q or Esc closes this help."
-  Snacks.win({
+  local win = Snacks.win({
     title = " RenormTerm Keys ", enter = true, width = 0.92, height = 0.88, border = "rounded",
     bo = { modifiable = false, bufhidden = "wipe", filetype = "renorm_help" },
     wo = { wrap = true, linebreak = true },
     keys = { q = "close", ["<Esc>"] = "close" }, text = lines,
   })
+  dialog.protect(win)
 end
 
 actions.help = help

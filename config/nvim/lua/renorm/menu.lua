@@ -105,7 +105,7 @@ function M.open(entries, mouse, context)
       pressed = pos.winid == win and pos.line > 0 and pos.line or nil
       if pos.winid ~= win then
         vim.schedule(function() if current == menu then M.close(true) end end)
-        return "<LeftMouse>"
+        return "<Ignore>"
       end
       return "<Ignore>"
     end, true)

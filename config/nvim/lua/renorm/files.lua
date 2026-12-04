@@ -22,7 +22,7 @@ local function single_name(name)
 end
 
 local function create(picker, base, entry, shell)
-  Snacks.input({ prompt = entry.label .. " in " .. vim.fn.fnamemodify(base, ":~") }, function(name)
+  require("renorm.dialog").input({ prompt = entry.label .. " in " .. vim.fn.fnamemodify(base, ":~") }, function(name)
     if not name then return end
     if not single_name(name) then
       vim.notify("Enter a single file or folder name.", vim.log.levels.ERROR)
@@ -450,7 +450,7 @@ local function prompt_change(picker, item, moving)
   if not item then return end
   local from = Snacks.picker.util.path(item)
   if not from or protects_root(from) or not can_change(picker, { from }) then return end
-  Snacks.input({
+  require("renorm.dialog").input({
     prompt = moving and "Move to" or "Rename",
     default = moving and from or vim.fs.basename(from),
     completion = moving and "file" or nil,
@@ -739,7 +739,7 @@ local function options(cwd, shell)
     o = "renorm_normal",
     ["<c-t>"] = false,
   }
-  for _, key in ipairs({ "i", "I", "a", "A", "o", "O", "s", "S", "c", "C", "R", "gR", "gi",
+  for _, key in ipairs({ "i", "a", "A", "o", "O", "s", "S", "c", "C", "R", "gR", "gi",
     "gI", "gv", "v", "V", "<C-v>", "<Insert>", "<LeftDrag>", "<MiddleMouse>", "P" }) do
     if keys[key] == nil then keys[key] = "renorm_normal" end
   end
@@ -793,7 +793,7 @@ local function options(cwd, shell)
     git_status = not shell,
     watch = not shell,
     hidden = false,
-    ignored = false,
+    ignored = true,
     layout = shell and fullscreen or sidebar,
     on_change = not shell and function() request_save() end or nil,
     on_close = function(picker)

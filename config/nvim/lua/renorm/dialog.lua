@@ -1,4 +1,59 @@
 local M = {}
+local api = vim.api
+local mouse_keys = {
+  "<LeftMouse>", "<LeftDrag>", "<LeftRelease>",
+  "<RightMouse>", "<RightDrag>", "<RightRelease>",
+  "<MiddleMouse>", "<MiddleDrag>", "<MiddleRelease>",
+  "<2-LeftMouse>", "<2-LeftRelease>", "<3-LeftMouse>", "<3-LeftRelease>",
+  "<4-LeftMouse>", "<4-LeftRelease>",
+  "<ScrollWheelUp>", "<ScrollWheelDown>", "<ScrollWheelLeft>", "<ScrollWheelRight>",
+}
+
+local function window_id(win)
+  if type(win) == "table" then win = win.win end
+  if type(win) ~= "number" or not api.nvim_win_is_valid(win) then return end
+  return win
+end
+
+local function modal_target(win, zindex)
+  local mouse = vim.fn.getmousepos()
+  local target = mouse.winid
+  if target == win then return true end
+  local ok, config = pcall(api.nvim_win_get_config, target)
+  -- Completion and documentation floats sit above the modal input.
+  return ok and config.relative ~= "" and (config.zindex or 0) > zindex
+end
+
+function M.protect(win, opts)
+  win = window_id(win)
+  if not win then return end
+  opts = opts or {}
+  local buf = api.nvim_win_get_buf(win)
+  local zindex = api.nvim_win_get_config(win).zindex or 0
+  vim.b[buf].renorm_modal = true
+  for _, mode in ipairs({ "n", "i", "v" }) do
+    for _, key in ipairs(mouse_keys) do
+      if not (opts.left == false and key == "<LeftMouse>") then
+        vim.keymap.set(mode, key, function()
+          if modal_target(win, zindex) then return key end
+          return "<Ignore>"
+        end, {
+          buffer = buf, expr = true, replace_keycodes = true, noremap = true, silent = true, nowait = true,
+        })
+      end
+    end
+  end
+end
+
+function M.is_modal()
+  return vim.b.renorm_modal == true
+end
+
+function M.input(opts, on_confirm)
+  local win = Snacks.input(opts, on_confirm)
+  M.protect(win)
+  return win
+end
 
 M.input_style = {
   relative = "editor",
@@ -34,6 +89,7 @@ function M.choose(message, choices, callback, opts)
   vim.bo[buf].bufhidden = "wipe"
   local width_limit = math.min(preferred_width, 64)
   local win = api.nvim_open_win(buf, true, geometry(width_limit, 1))
+  M.protect(win, { left = false })
   local selected = #choices
   local finished = false
   local first

@@ -477,13 +477,30 @@ local function show_history(scroll, entry_mode)
     if not clear() then return end
     if api.nvim_get_current_win() ~= source or api.nvim_get_current_buf() ~= buf then return end
     if mode ~= "t" then vim.b[buf].renorm_browsing = true end
+    local info = vim.fn.getwininfo(source)[1]
+    local source_width = math.max(1, api.nvim_win_get_width(source) - (info and info.textoff or 0))
+    local function width()
+      if api.nvim_win_is_valid(source) then
+        local current = vim.fn.getwininfo(source)[1]
+        source_width = math.max(1, api.nvim_win_get_width(source) - (current and current.textoff or 0))
+      end
+      local limit = math.max(1, vim.o.columns - 2)
+      return math.min(limit, math.max(1, math.max(math.floor(vim.o.columns * 0.9) - 2, source_width)))
+    end
     local history = Snacks.win({
       title = " Terminal History ", text = vim.split(output, "\n", { plain = true }),
-      enter = true, width = 0.9, height = 0.85, border = "rounded",
-      wo = { winhighlight = "NormalFloat:RenormFloat,FloatBorder:RenormFloatBorder,FloatTitle:RenormFloatTitle" },
+      enter = true, width = width, height = 0.85, border = "rounded",
+      wo = {
+        wrap = false,
+        winhighlight = "NormalFloat:RenormFloat,FloatBorder:RenormFloatBorder,FloatTitle:RenormFloatTitle",
+      },
       bo = { modifiable = false, bufhidden = "wipe", filetype = "renorm_history" },
       keys = { q = "close", ["<Esc>"] = "close" },
-      on_close = function()
+      on_close = function(self)
+        if api.nvim_get_current_win() == self.win and api.nvim_win_is_valid(source)
+          and api.nvim_win_get_buf(source) == buf then
+          pcall(api.nvim_set_current_win, source)
+        end
         if mode == "t" then
           resume_input(source, buf)
         elseif mode:match("^[vV\22]") then
@@ -494,6 +511,7 @@ local function show_history(scroll, entry_mode)
         end
       end,
     })
+    dialog.protect(history)
     if scroll and history:valid() then
       local count = api.nvim_buf_line_count(history.buf)
       api.nvim_win_set_cursor(history.win, { math.max(1, count - 3), 0 })
@@ -512,7 +530,7 @@ function M.rename(buf)
   local id = identifier(type(buf) == "number" and buf or api.nvim_get_current_buf())
   if not id or not records[id] then return end
   local context = M.input_context()
-  vim.ui.input({ prompt = "Terminal name", default = records[id].name }, function(name)
+  dialog.input({ prompt = "Terminal name", default = records[id].name }, function(name)
     if name then call({ "_terminal_rename", id, name }, M.refresh) end
     require("renorm.menu").restore(context)
   end)
@@ -546,7 +564,7 @@ local function save_file(buf, callback)
   if not writable_buffer(buf) then return callback(nil, "Select a file buffer to save.") end
   if api.nvim_buf_get_name(buf) ~= "" then return callback(M.write_file(buf)) end
   local tick = api.nvim_buf_get_changedtick(buf)
-  Snacks.input({ prompt = "Save as", completion = "file" }, function(path)
+  dialog.input({ prompt = "Save as", completion = "file" }, function(path)
     if not path or vim.trim(path) == "" then return end
     if not writable_buffer(buf) or api.nvim_buf_get_name(buf) ~= "" or api.nvim_buf_get_changedtick(buf) ~= tick then
       return callback(nil, "The buffer changed. Review it before saving.")

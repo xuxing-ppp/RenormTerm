@@ -3,6 +3,35 @@ local function wait(description, predicate)
   assert(vim.wait(4000, predicate), description)
 end
 
+local function assert_tree_filters(picker)
+  assert(picker.opts.hidden == false and picker.opts.ignored == true)
+  assert(picker.opts.win.list.keys.I == "toggle_ignored" and picker.opts.win.list.keys.H == "toggle_hidden")
+  assert(picker.opts.win.list.keys.i == "renorm_normal")
+end
+
+local function assert_protected(win, outside, left)
+  assert(vim.b.renorm_modal)
+  local mouse = vim.fn.getmousepos
+  local keys = {
+    "<LeftMouse>", "<LeftDrag>", "<LeftRelease>", "<RightMouse>", "<RightDrag>", "<RightRelease>",
+    "<MiddleMouse>", "<MiddleDrag>", "<MiddleRelease>", "<2-LeftMouse>", "<2-LeftRelease>",
+    "<3-LeftMouse>", "<3-LeftRelease>", "<4-LeftMouse>", "<4-LeftRelease>",
+    "<ScrollWheelUp>", "<ScrollWheelDown>", "<ScrollWheelLeft>", "<ScrollWheelRight>",
+  }
+  for _, mode in ipairs({ "n", "i", "v" }) do
+    for _, key in ipairs(keys) do
+      if not (left == false and key == "<LeftMouse>") then
+        local mapped = assert(vim.fn.maparg(key, mode, false, true).callback, mode .. " " .. key)
+        vim.fn.getmousepos = function() return { winid = win } end
+        assert(mapped() == key, mode .. " " .. key)
+        vim.fn.getmousepos = function() return { winid = outside } end
+        assert(mapped() == "<Ignore>", mode .. " " .. key)
+      end
+    end
+  end
+  vim.fn.getmousepos = mouse
+end
+
 local function answer_input(value)
   assert(vim.bo.filetype == "snacks_input")
   if value then api.nvim_buf_set_lines(0, 0, -1, false, { value }) end
@@ -208,6 +237,7 @@ local function test()
   if vim.env.RENORM_BROWSE_RESULT then
     wait("shell browser", function() return explorer() and explorer().list.win:valid() end)
     local picker = explorer()
+    assert_tree_filters(picker)
     if vim.env.RENORM_BROWSE_MODE == "folder" then
       for _, key in ipairs({ "r", "m", "d", "u", "y", "Y", "p", "q" }) do
         assert(picker.opts.win.list.keys[key] == false, key)
@@ -338,13 +368,19 @@ local function test()
   local page = api.nvim_get_current_buf()
   assert(not vim.bo[page].buflisted and not vim.bo[page].modifiable)
   assert(vim.fn.maparg("<Space>tt", "n") ~= "", "welcome workspace key absent")
+  local welcome_win = api.nvim_get_current_win()
   vim.cmd.IdeHelp()
   assert(vim.bo.filetype == "renorm_help")
   assert(vim.fn.maparg("<Space>wp", "n") ~= "", "help workspace key absent")
+  assert_protected(api.nvim_get_current_win(), welcome_win)
+  local windows = #api.nvim_list_wins()
+  require("renorm.keys").run("help")
+  assert(#api.nvim_list_wins() == windows, "workspace shortcut bypassed help")
   vim.api.nvim_win_close(0, true)
   wait("default file tree", function() return explorer() and explorer().list.win:valid() end)
   assert(welcome(), "opening the sidebar stole focus")
   local picker = explorer()
+  assert_tree_filters(picker)
   local root = vim.fn.getcwd()
   local function create(kind, name)
     local input = Snacks.input
@@ -448,7 +484,18 @@ local function test()
   create("file", nil)
   assert(not uv.fs_stat(root .. "/invalid"))
 
-  vim.fn.writefile({ ".ignored-folder/" }, root .. "/.gitignore")
+  vim.fn.writefile({ ".ignored-folder/", "ignored.txt" }, root .. "/.gitignore")
+  vim.fn.writefile({ "ignored fixture" }, root .. "/ignored.txt")
+  vim.fn.writefile({ "hidden fixture" }, root .. "/.hidden.txt")
+  require("renorm.files").refresh()
+  wait("ignored file visible by default", function()
+    for item in picker:iter() do
+      if item.file == root .. "/ignored.txt" then return true end
+    end
+  end)
+  for item in picker:iter() do
+    assert(item.file ~= root .. "/.hidden.txt", "dotfiles hidden by default")
+  end
   local current_item = picker.current
   picker.current = function() return nil end
   create("folder", ".ignored-folder")
@@ -1001,6 +1048,7 @@ local function test()
   local current = api.nvim_get_current_win()
   require("renorm.dialog").choose("Review the selected path", { { "Apply", "a" }, { "Cancel", "c" } }, function() end)
   local modal = api.nvim_get_current_win()
+  assert_protected(modal, current, false)
   local function check_center()
     local config = api.nvim_win_get_config(modal)
     assert(config.relative == "editor")
@@ -1114,11 +1162,15 @@ local function test()
   assert(config.row + config.height + 2 <= vim.o.lines - vim.o.cmdheight)
   api.nvim_feedkeys("j" .. api.nvim_replace_termcodes("<CR>", true, false, true), "mx", false)
   wait("keyboard selected the narrow menu item", function() return vim.g.renorm_menu_selected end)
-  Snacks.input({ prompt = "Narrow input" }, function() end)
-  local prompt = api.nvim_win_get_config(0)
+  local input_source = api.nvim_get_current_win()
+  require("renorm.dialog").input({ prompt = "Narrow input" }, function() end)
+  local input_win = api.nvim_get_current_win()
+  local prompt = api.nvim_win_get_config(input_win)
   assert(prompt.col + prompt.width + 2 <= vim.o.columns)
   assert(prompt.row + prompt.height + 2 <= vim.o.lines)
+  assert_protected(input_win, input_source)
   answer_input(nil)
+  assert(api.nvim_get_current_win() == input_source)
   vim.o.columns, vim.o.lines = columns, lines
   local id = "0123456789"
   vim.fn.writefile({ vim.json.encode({ { id = id, name = "Test terminal", created = 1 } }) }, state .. "/terminals.json")
@@ -1126,6 +1178,29 @@ local function test()
   wait("terminal selected", function() return vim.b.renorm_terminal_id == id end)
   vim.cmd.stopinsert()
   assert(vim.fn.maparg("<Space>tt", "t") == "", "workspace prefix invaded terminal buffer")
+  local history_source = api.nvim_get_current_win()
+  local function history_width()
+    local source_info = vim.fn.getwininfo(history_source)[1]
+    local source_width = api.nvim_win_get_width(history_source) - (source_info and source_info.textoff or 0)
+    return math.min(math.max(1, vim.o.columns - 2),
+      math.max(1, math.max(math.floor(vim.o.columns * 0.9) - 2, source_width)))
+  end
+  terminals.action("history")
+  wait("terminal history opened", function() return vim.bo.filetype == "renorm_history" end)
+  local history_window = api.nvim_get_current_win()
+  assert(api.nvim_win_get_width(history_window) == history_width())
+  assert(not vim.wo[history_window].wrap)
+  assert_protected(history_window, history_source)
+  local history_columns, history_lines = vim.o.columns, vim.o.lines
+  vim.o.columns, vim.o.lines = 44, 15
+  api.nvim_exec_autocmds("VimResized", {})
+  assert(api.nvim_win_get_width(history_window) == history_width())
+  vim.o.columns, vim.o.lines = history_columns, history_lines
+  api.nvim_exec_autocmds("VimResized", {})
+  api.nvim_feedkeys("q", "mx", false)
+  wait("history closed and restored the terminal", function()
+    return api.nvim_get_current_win() == history_source and vim.bo.filetype ~= "renorm_history"
+  end)
   terminals.menu(api.nvim_get_current_buf())
   wait("terminal tab menu exposes background and close actions", function()
     local text = table.concat(api.nvim_buf_get_lines(0, 0, -1, false), "\n")
