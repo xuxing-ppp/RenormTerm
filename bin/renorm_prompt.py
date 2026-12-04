@@ -401,7 +401,7 @@ class Prompt:
                         if status_width:
                             status = clip(entry[2], status_width)
                             base = {"Attached": "attached", "Detached": "detached",
-                                    "Closed": "closed", "Stopped": "closed"}.get(entry[2], "unknown")
+                                    "Closed": "closed"}.get(entry[2], "unknown")
                             role = ("selected_" if active else "") + base
                             self.put(y, self.width - 1 - display_width(status), status, role)
                         continue

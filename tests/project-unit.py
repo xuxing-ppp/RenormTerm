@@ -2,6 +2,8 @@
 """Project state and keyboard checks without sockets or a user systemd manager."""
 
 import curses
+from contextlib import redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import subprocess
@@ -44,6 +46,14 @@ class ShortcutTests(unittest.TestCase):
             self.assertIn(binding, keys)
         self.assertNotIn('bind "r" { SwitchToMode "Resize";', keys)
         hints = renorm_keys.hints(data)
+        self.assertEqual(hints["Session"].splitlines(), [
+            "b  Browse · Project", "p  Switch Project · Project",
+            "d  Detach · Project", "c  Close Project · Project",
+        ])
+        self.assertIn('bind "d" { SwitchToMode "Normal"; Detach; }', keys)
+        self.assertNotIn('"renorm-popup" "stop"', keys)
+        self.assertNotIn('bind "F8" { SwitchToMode "Pane";',
+                         renorm_keys.bindings(data, "renorm", "workspace", "client"))
         self.assertIn("s  Save Current File", hints["RenameTab"])
         self.assertIn("l/Right  Focus Right", hints["Resize"])
         self.assertEqual(set(hints), set(renorm_keys.MODES.values()))
@@ -85,7 +95,7 @@ class ShortcutTests(unittest.TestCase):
         by_id = {entry[1]: entry[0] for entry in self.data["actions"]}
         expected = {action.encode(): seq.replace(" ", "").encode()
                     for action, seq in by_id.items()
-                    if action in {"folder", "recent", "close", "stop"}}
+                    if action in {"folder", "recent", "close"}}
         self.assertEqual(PROJECT_KEYS, expected)
 
 
@@ -98,7 +108,7 @@ class ProjectPickerTests(unittest.TestCase):
                               zellij_env=lambda _: {"ZELLIJ_SOCKET_DIR": str(self.base / "runtime")})
         self.manager = Manager(app)
         self.rows = [dict(id=f"p{index}", path=str(self.base / f"project-{index}"),
-                          status="Stopped", tasks="", opened=index, active=False)
+                          status="Closed", tasks="", opened=index, active=False)
                      for index in range(15)]
 
     def test_choices_keep_structured_columns_and_raw_path(self):
@@ -212,7 +222,6 @@ class ProjectPromptTests(unittest.TestCase):
         items = [("a", "~/projects/attached", "Attached", "", "/home/u/projects/attached"),
                  ("b", "~/projects/detached", "Detached", "", "/home/u/projects/detached"),
                  ("c", "~/projects/closed", "Closed", "", "/home/u/projects/closed"),
-                 ("d", "~/projects/stopped", "Stopped", "", "/home/u/projects/stopped"),
                  ("e", "~/projects/unknown", "Unknown", "", "/home/u/projects/unknown")]
         prompt, screen = self.draw(items)
         header = {text: (x, style) for x, text, style in screen.rows[2] if text.strip()}
@@ -220,7 +229,7 @@ class ProjectPromptTests(unittest.TestCase):
         status_x, _ = header["STATUS"]
         self.assertEqual(status_x + display_width("STATUS"), screen.width - 1)
         self.assertNotIn("|", "".join(text for row in screen.rows for _, text, _ in row))
-        expected = ("selected_attached", "detached", "closed", "closed", "unknown")
+        expected = ("selected_attached", "detached", "closed", "unknown")
         for index, role in enumerate(expected):
             text = items[index][2]
             style = next(style for _, value, style in screen.rows[3 + index] if value == text)
@@ -266,7 +275,7 @@ class WorkspaceRuntimeTests(unittest.TestCase):
         self.names = {}
         with self.manager.locked(write=True) as data:
             data["version"] = 2
-            for key in ("detached", "attached", "exited", "stopped", "unknown", "residual"):
+            for key in ("detached", "attached", "exited", "stopped", "unknown", "residual", "empty"):
                 path = self.base / key
                 self.paths[key] = path
                 self.names[key] = self.manager.workspace_name(str(path))
@@ -301,7 +310,7 @@ class WorkspaceRuntimeTests(unittest.TestCase):
         self.assertEqual((rows[names["exited"]]["status"], rows[names["exited"]]["active"]),
                          ("Closed", False))
         self.assertEqual((rows[names["stopped"]]["status"], rows[names["stopped"]]["active"]),
-                         ("Stopped", False))
+                         ("Closed", False))
         self.assertNotIn(names["exited"], calls)
         self.assertNotIn(names["stopped"], calls)
 
@@ -318,11 +327,94 @@ class WorkspaceRuntimeTests(unittest.TestCase):
         self.assertEqual((rows[attached]["status"], rows[attached]["active"]), ("Attached", True))
         self.assertEqual((rows[unknown]["status"], rows[unknown]["active"]), ("Unknown", False))
 
-    def test_residual_tasks_keep_stopped_projects_visible(self):
+    def test_residual_tasks_keep_closed_projects_visible(self):
         name = self.names["residual"]
         rows, _ = self.rows({}, {}, tasks={name: ["term BUSY"]})
         self.assertEqual((rows[name]["status"], rows[name]["active"], rows[name]["tasks"]),
-                         ("Stopped", True, "term BUSY"))
+                         ("Closed", True, "term BUSY"))
+
+    def test_ls_filters_closed_projects_by_terminal_work(self):
+        from renorm_macos import DarwinManager
+
+        names = self.names
+        terminals = {str(i) * 32: (name, state) for i, (name, state) in enumerate(
+            [("exited", "IDLE"), ("stopped", "Saved"), ("unknown", "UNKNOWN"), ("residual", "BUSY")], 1)}
+        with self.manager.locked(write=True) as data:
+            for identifier, (name, state) in terminals.items():
+                data["terminals"][identifier] = {"workspace": names[name], "name": "term",
+                                                 "created": 0, "saved": state == "Saved"}
+        live = {identifier: (None, False, 123) for identifier, (_, state) in terminals.items() if state != "Saved"}
+        running = {names["detached"]: True, names["attached"]: True}
+        for manager in (self.manager, DarwinManager(self.manager.app)):
+            with self.subTest(platform=type(manager).__name__), \
+                    patch.object(manager, "migrate"), patch.object(manager, "discover"), \
+                    patch.object(manager, "live", return_value=live), \
+                    patch.object(manager, "scope", side_effect=lambda kind, key: {123} if key in live else set()), \
+                    patch.object(manager, "working", side_effect=lambda key, row: terminals[key][1]), \
+                    patch.object(manager, "task_state", create=True, side_effect=lambda key, row: terminals[key][1]), \
+                    patch.object(manager, "settle_exits", create=True), \
+                    patch.object(manager, "can_restore_terminal", create=True, side_effect=lambda key, record, row: record["saved"]), \
+                    patch.object(manager, "process_name", return_value="bash"), \
+                    patch.object(manager, "zellij_sessions", return_value=running), \
+                    patch.object(manager, "panes", return_value=[{"id": 1}]), \
+                    patch.object(manager, "legacy_panes", return_value=[]), \
+                    patch.object(manager, "client_count", side_effect=lambda name: int(name == names["attached"])):
+                for flags, expected in (
+                    ([], {"attached": "Attached", "detached": "Detached", "unknown": "Closed", "residual": "Closed"}),
+                    (["-a"], {name: "Attached" if name == "attached" else "Detached" if name == "detached" else "Closed"
+                              for name in names}),
+                ):
+                    with redirect_stdout(StringIO()) as output:
+                        manager.cli("ls", ["--format", "tsv", *flags])
+                    rows = [line.split("\t") for line in output.getvalue().splitlines()[1:]]
+                    self.assertEqual({Path(path).name: status for path, status, _ in rows}, expected)
+                for output_format in ("tsv", "table"):
+                    listings = []
+                    for flag in ("-a", "--all"):
+                        with redirect_stdout(StringIO()) as output:
+                            manager.cli("ls", ["--format", output_format, flag])
+                        listings.append(output.getvalue())
+                    self.assertEqual(listings[0], listings[1])
+
+    def test_detach_requires_a_single_verified_client_and_leaves_recovery_untouched(self):
+        name = self.names["attached"]
+        token = "a" * 32
+        clients = {token: {"pid": 123}}
+        before = self.manager.index.read_bytes()
+        with patch.object(self.manager, "client_records", return_value=clients) as records, \
+                patch.object(self.manager, "client_count", return_value=1) as count, \
+                patch.object(self.manager, "request_detach") as detach, \
+                patch.object(self.manager, "prepare") as prepare, patch.object(self.manager, "leave_client") as leave:
+            self.manager.queue_action(name, "detach")
+            detach.assert_called_once_with(token, clients[token])
+            detach.reset_mock()
+            for value, entries in ((2, clients), (None, clients), (1, {}), (1, dict(clients, other={})), (0, clients)):
+                with self.subTest(count=value, records=entries):
+                    count.return_value = value
+                    records.return_value = entries
+                    with self.assertRaisesRegex(RuntimeError, "Ctrl-r w d"):
+                        self.manager.queue_action(name, "detach")
+            count.return_value = 1
+            records.return_value = clients
+            self.manager.private(self.manager.clients_dir / token)
+            request = self.manager.clients_dir / token / "request.json"
+            request.write_text("{}")
+            with self.assertRaisesRegex(RuntimeError, "connection changed"):
+                self.manager.queue_action(name, "detach")
+            detach.assert_not_called()
+            prepare.assert_not_called()
+            leave.assert_not_called()
+            self.assertEqual(request.read_text(), "{}")
+        self.assertEqual(self.manager.index.read_bytes(), before)
+
+    def test_retired_popup_and_client_queue_cannot_stop_a_project(self):
+        name = self.names["attached"]
+        with patch.object(self.manager, "identify_client", return_value="client"), \
+                patch.object(self.manager, "prepare") as prepare, patch.object(self.manager, "send_client") as send:
+            self.manager.menu("stop", "client", name)
+            self.manager.queue_action(name, "stop", token="client")
+        prepare.assert_not_called()
+        send.assert_not_called()
 
 
 class CliTests(unittest.TestCase):
@@ -387,13 +479,19 @@ class CliTests(unittest.TestCase):
         result = self.run_cli("deps", "--json", "--help")
         self.assertEqual(result.returncode, 0)
         self.assertNotIn("transitional", result.stderr)
-        result = self.run_cli("la", "--help")
-        self.assertEqual(result.returncode, 0)
-        self.assertIn("usage: renorm ls", result.stdout)
-        self.assertIn("transitional", result.stderr)
         result = self.run_cli("manage", "bogus")
         self.assertEqual(result.returncode, 1)
         self.assertIn("Unknown management command", result.stderr)
+
+    def test_retired_la_command_uses_normal_project_path_dispatch(self):
+        with tempfile.TemporaryDirectory(prefix="rt-path-", dir="/tmp") as directory:
+            result = self.run_cli("la", cwd=directory)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Unknown command or project folder: la", result.stderr)
+            result = self.run_cli("la", "--help", cwd=directory)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Expected one project folder", result.stderr)
+            self.assertEqual(result.stdout, "")
 
 
 class ProjectTests(unittest.TestCase):

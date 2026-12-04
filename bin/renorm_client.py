@@ -16,7 +16,7 @@ import tty
 # Kept beside the control protocol so its keys stay in sync with the shared
 # registry; tests/project-unit.py checks both.
 PROJECT_KEYS = {
-    b"folder": b"wb", b"recent": b"wp", b"close": b"wc", b"stop": b"ws",
+    b"folder": b"wb", b"recent": b"wp", b"close": b"wc",
 }
 
 

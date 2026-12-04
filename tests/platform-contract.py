@@ -230,6 +230,7 @@ assert termios.tcgetattr(0) == previous
             env["ZELLIJ_SESSION_NAME"] = workspace
             for args, message in (
                 (("stop", str(base)), "interactive confirmation"),
+                (("forget", str(base)), "interactive confirmation"),
                 (("_terminal_close", "f" * 32), "Could not verify that the managed pane closed; terminal retained"),
                 (("uninstall",), "task state is unverified"),
             ):

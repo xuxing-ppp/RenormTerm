@@ -43,7 +43,7 @@
     ["b ?","tab_menu","Tab Actions","File or terminal tab"],
     ["w b","folder","Browse","Project"],
     ["w p","recent","Switch Project","Project"],
-    ["w c","close","Close Project","Project"],
-    ["w s","stop","Stop Project","Project"]
+    ["w d","detach","Detach","Project"],
+    ["w c","close","Close Project","Project"]
   ]
 }

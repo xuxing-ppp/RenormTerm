@@ -544,20 +544,27 @@ def lifecycle(manager, source, destination):
     eventually("the aliased path reused the session", lambda: manager.client_count(project) == 2)
     first.output = b""
     second.output = b""
-    first.keys(b"\x12ws")
-    eventually("stop confirmation opened only for the initiating client",
-               lambda: b"Stop the project" in first.output and b"Stop the project" not in second.output)
+    first.keys(b"\x12ws\x12wp")
+    eventually("Projects opened only for the initiating client",
+               lambda: recent_screen(manager, project) and b"Projects" in first.output
+               and b"Projects" not in second.output)
+    assert not popup_process(manager, project, "stop") and b"Stop the project" not in first.output
     first.keys(b"\x1b[A\x1b[B\x1b[D\x1b[C")
-    initial_prompt = popup_process(manager, project, "stop")
+    initial_prompt = popup_process(manager, project, "recent")
     first.output = b""
     first.resize(18, 42)
-    eventually("stop dialog repainted in the smaller viewport",
-               lambda: b"Stop the project" in first.output)
-    assert popup_process(manager, project, "stop") == initial_prompt
+    eventually("Projects repainted in the smaller viewport", lambda: b"Projects" in first.output)
+    assert popup_process(manager, project, "recent") == initial_prompt
     first.keys(b"\x1b")
     eventually("cancel restored both clients",
-               lambda: not popup_process(manager, project, "stop")
+               lambda: not popup_process(manager, project, "recent")
                and manager.client_count(project) == 2 and not first.exited() and not second.exited())
+    first.keys(b"\x1b[19~wd")
+    eventually("F8 w d only detached the originating client",
+               lambda: first.exited() and manager.client_count(project) == 1)
+    assert first.result == 0 and not second.exited()
+    first = Frontend(source)
+    eventually("The first client reattached", lambda: manager.client_count(project) == 2)
     first.resize(28, 100)
     first.keys(b"\x12wc")
     eventually("Ctrl-r w c exited the originating client", first.exited)
@@ -601,7 +608,7 @@ def lifecycle(manager, source, destination):
     second.keys(b"\x1b")
     eventually("folder browser cancellation kept the originating project",
                lambda: not popup_process(manager, project, "folder") and manager.client_count(project) == 1)
-    switch_recent(manager, project, other, second, destination, "Stopped")
+    switch_recent(manager, project, other, second, destination, "Closed")
     eventually("destination editor and top bar are ready",
                lambda: manager.editor(other, "1") == "1"
                and b"Project  " + os.fsencode(destination) in second.output)
@@ -749,7 +756,7 @@ def lifecycle(manager, source, destination):
     eventually("split is ready for project Close", lambda: manager.editor(project, "mode()") == "t")
     third.keys(b"\x12e")
     eventually("the tree can be hidden from terminal mode", lambda: manager.editor(project, tree_windows) == "0")
-    third.keys(b"\x1c\x0e wq")
+    third.keys(b"\x1c\x0e wc")
     eventually("last client closed", third.exited)
     assert third.result == 0
     with manager.locked() as data:

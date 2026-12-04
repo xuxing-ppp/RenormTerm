@@ -2006,10 +2006,10 @@ Workspace:
   [path]          Open a project (default: current directory)
   projects        Open the project picker
   browse [path]   Open the standalone file browser
-  ls [-a]         List projects and sessions
-  close [path]    Close a project session
-  stop [path]     Stop a project session
-  forget [path]   Forget a project
+  ls [-a]         List workspaces and terminal work that needs attention
+  close [path]    Close the project UI when no other clients remain, keeping recovery data
+  stop [path]     Stop verifiable managed tasks and remove terminal recovery records
+  forget [path]   Stop verifiable managed tasks and remove project recovery records
 
 Management:
   manage          Open the interactive Manager
@@ -2089,9 +2089,6 @@ def main():
         if args[0] not in MANAGE_COMMANDS:
             raise RuntimeError(f"Unknown management command: {args[0]}. See renorm manage --help.")
         action, args = args[0], args[1:]
-    if action == "la":
-        print("renorm: 'la' is transitional; use 'renorm ls -a'.", file=sys.stderr)
-        action, args = "ls", ["-a", *args]
     if action == "projects":
         parser = argparse.ArgumentParser(prog="renorm projects",
                                          description="Search and open a project.")

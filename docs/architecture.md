@@ -90,7 +90,7 @@ current editor file, or the source path recorded for the focused preview pane.
 A converted preview keeps its identity as the original file path plus the
 viewer type. Pandoc writes the converted document and extracted media into that
 preview's private instance directory; Typst compiles PDF output with that
-directory as its root. Closing the preview, Close Project and Stop remove the
+directory as its root. Closing the preview or the Workspace removes the
 directory. Restoring a saved preview runs the conversion again. Conversion
 failures show a notification, remove the temporary directory and do not open a
 pane. Images remain on their automatic viewer; `p p` is PDF Preview only.
@@ -108,6 +108,9 @@ a shared Neovim session asks which connection to use. To switch projects
 from a specific client, use Ctrl-r followed by `w b` or `w p`. The
 switch closes the originating client and reuses the SSH connection.
 Projects lists every retained project, ordered by most recent access.
+Detach keeps the Workspace running and disconnects only the current client.
+Ctrl-r and enabled F8 identify that client directly. Space Detach requires a
+single verified connection.
 
 ## Project status and recovery
 
@@ -115,18 +118,20 @@ Projects lists every retained project, ordered by most recent access.
 | --- | --- |
 | Attached | The UI has connected clients. |
 | Detached | The UI is running with no clients. |
-| Closed | The UI has closed and recovery is retained. |
-| Stopped | The project was stopped. |
+| Closed | The UI is confirmed to be absent, including after Close or Stop. |
 | Unknown | The UI or its clients could not be verified. |
 
-`renorm ls` lists projects with a live session or unverified terminal work;
+`renorm ls` lists projects with a live session or busy or unverified terminal work;
 `--all` also lists retained inactive projects. Project lists accept
 `--format table` or `--format tsv`. Terminal status describes observed local
 work. **IDLE** indicates a verified prompt,
 **BUSY** indicates detected work, **UNKNOWN** indicates an unverified
 state and **Saved** indicates terminal recovery data.
 
-The last explicit Close saves file and terminal tabs, splits and focus.
+The last explicit Close saves file and terminal tabs, splits and focus while
+preserving running tasks and recovery data. Stop removes terminal recovery
+data and keeps the file layout. Forget removes project recovery data and
+keeps project files. Stop and Forget act on verifiable managed tasks.
 The tree restores visibility, width, expanded directories, selection and
 scroll position. Its saved browsing directory must still resolve inside
 the project. The tree, Neovim and each terminal may have different working

@@ -904,7 +904,7 @@ class Manager:
                     # The session is alive, so its UI may only be temporarily unreadable.
                     status = "Unknown"
                 else:
-                    status = "Closed" if record.get("closed") else "Stopped"
+                    status = "Closed"
                 tasks = groups.get(name, [])
                 rows.append(dict(record, id=name, status=status, active=running or bool(panes) or bool(tasks),
                                  tasks="; ".join(tasks)))
@@ -1445,8 +1445,8 @@ class Manager:
                         return
                 self.prepare("terminal", terminal, token=token)
                 return
-        if action in ("close", "stop"):
-            self.prepare(action, origin, token=token)
+        if action == "close":
+            self.prepare("close", origin, token=token)
             return
         if action == "recent":
             _, items = self.project_choices()
@@ -1491,8 +1491,22 @@ class Manager:
             self.queue_action(origin, "terminal", identifier, token=token)
 
     def queue_action(self, origin, action, argument=None, *, token=None):
+        if action == "detach":
+            # Shared Neovim input has no client token. Serialize with managed
+            # attaches and close/switch requests while verifying the connection.
+            with self.locked() as data:
+                project = data["workspaces"].get(origin)
+                count = self.client_count(origin)
+                records = self.client_records(origin)
+                if not project or project.get("operation") or count != 1 or len(records) != 1:
+                    raise RuntimeError("Use Ctrl-r w d or optional F8 w d to detach the current client.")
+                selected, record = next(iter(records.items()))
+                if (token and token != selected) or (self.clients_dir / selected / "request.json").exists():
+                    raise RuntimeError("The project connection changed. Try again from the current client.")
+                self.request_detach(selected, record)
+            return
         token = self.identify_client(origin, token)
-        if action in ("left", "down", "up", "right", "zoom", "folder", "recent", "close", "stop"):
+        if action in ("left", "down", "up", "right", "zoom", "folder", "recent", "close"):
             self.send_client(token, action)
         elif action in ("terminal", "open-project"):
             if not argument:
@@ -1511,10 +1525,10 @@ class Manager:
 
     def cli(self, action, args):
         descriptions = {
-            "ls": "List projects and sessions.",
-            "close": "Close this project client, or a project with no clients.",
-            "stop": "Stop a project and remove its terminal recovery records.",
-            "forget": "Stop a project and delete its recovery records.",
+            "ls": "List live workspaces and projects with terminal work that needs attention.",
+            "close": "Close this client or a detached workspace. Retain running tasks and recovery data.",
+            "stop": "Stop verifiable managed tasks and remove terminal recovery records. Keep the file layout.",
+            "forget": "Stop verifiable managed tasks and remove project recovery records. Keep project files.",
         }
         safety = ""
         darwin = bool(getattr(getattr(self.app, "host", None), "DARWIN", False))
@@ -1526,6 +1540,8 @@ class Manager:
                 if darwin else
                 "Close can release confirmed idle shells on a verified host. Unsubmitted input may be lost.\n"
                 "Use :IdeTerminalPin in a terminal tab to keep that shell.")
+        if action in ("stop", "forget"):
+            safety += "\nUnmanaged or unverifiable external processes may continue running."
         parser = argparse.ArgumentParser(prog=f"renorm {action}",
                                          description=descriptions[action], epilog=safety,
                                          formatter_class=argparse.RawDescriptionHelpFormatter)

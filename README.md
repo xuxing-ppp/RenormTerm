@@ -304,8 +304,8 @@ preview to restore it. Closing the last preview restores the editor
 automatically, including its open files, unsaved edits and terminals.
 
 Detach leaves preview processes and in-flight document conversions running.
-Close Project and Stop release the processes, conversions and temporary files,
-and save the preview files, viewer types, and split order and direction. When
+Closing the Workspace releases preview processes, conversions and temporary files.
+Close Project and Stop save the preview files, viewer types, and split order and direction. When
 the project reopens, saved conversion previews are rebuilt from their original
 documents. Markdown restores its scroll and cursor, the image viewer restores
 zoom and pan, and TermPDF restores its reading position and zoom when
@@ -340,23 +340,29 @@ target. The menu also has pull request actions, URLs and account controls.
 
 Use `w b` (**Browse**) to browse directories. Press `.` to enter the
 highlighted directory and `o` to open the directory you are browsing.
-Use `w p` (**Projects**) to search and switch with Enter. Esc cancels either
+Use `w p` (**Switch Project**) to search and switch with Enter. Esc cancels either
 picker. In Browse, `Q` also cancels. Switching uses the same SSH connection.
 Run `renorm projects` or `rp` from a shell for the same project picker, or
 `renorm browse [path]` / `rb [path]` for the file browser.
 
+Use `w d` (**Detach**) to disconnect and keep the Workspace running, including
+unsaved buffers, Terminal, Preview and tasks. Use Ctrl-r or enabled F8 from
+the connection you want to detach when sharing a Workspace. Space can detach
+when there is one verified client. Use `w c` (**Close Project**) to close your
+client and, when it is the last, close the Workspace and preserve running
+tasks and recovery data.
+
 | Command | Result |
 | --- | --- |
 | `renorm projects` / `rp` | Search and open a project. |
-| `renorm ls` | List projects with a live session or unverified terminal work. |
-| `renorm ls -a` | List all retained projects. |
+| `renorm ls` | List live workspaces and projects with busy or unverified terminal work. |
+| `renorm ls -a` / `renorm ls --all` | List all retained projects. |
 | `renorm close [path]` | Close this client, or close a project with no clients. The last explicit Close saves the layout. |
-| `renorm stop [path]` | Confirm a stop for all clients and stop terminals where supported. Keep the file layout. |
-| `renorm forget [path]` | Confirm a stop and remove project recovery data when it is safe to do so. |
+| `renorm stop [path]` | Stop verifiable managed tasks after confirmation and remove terminal recovery records. Keep the file layout. |
+| `renorm forget [path]` | Stop verifiable managed tasks after confirmation and remove project recovery records when safe. Keep project files. |
 
-Omitting the path uses the current directory. These actions preserve the
-project files. Stop and Forget may interrupt tasks. Use `w c` for **Close
-Project** or `w s` for **Stop Project** from the workspace. See
+Omitting the path uses the current directory. Unmanaged or unverifiable
+external processes may continue running after Stop or Forget. See
 [project status and recovery](docs/architecture.md#project-status-and-recovery)
 for status labels and confirmation behavior.
 
@@ -428,8 +434,8 @@ F8 as a prefix, with double-F8 passthrough.
 | `b ?` | Tab Actions | File or terminal tab |
 | `w b` | Browse | Project |
 | `w p` | Switch Project | Project |
+| `w d` | Detach | Project |
 | `w c` | Close Project | Project |
-| `w s` | Stop Project | Project |
 <!-- shortcuts:end -->
 
 Use `Space ?` or `:IdeHelp` for the in-editor reference. With a language

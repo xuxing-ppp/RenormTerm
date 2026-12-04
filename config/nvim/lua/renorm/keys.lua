@@ -113,6 +113,7 @@ local function help()
     lines[#lines + 1] = ("%-16s %s"):format(table.concat(keys, " / "), description(entry))
   end
   vim.list_extend(lines, { "", "Press Ctrl-r or F8 twice to pass it through.", "",
+    "Detach keeps the workspace running. With multiple clients, use Ctrl-r or enabled F8 on your connection.",
     "In an editor split, :q and :close move its tabs. The last editor split stays open.",
     ":wq saves first. :only merges editor splits. :bd closes a file tab. :qa exits the editor.", "", "File tree" })
   vim.list_extend(lines, files.shortcut_lines())
@@ -171,7 +172,7 @@ function M.setup()
         vim.keymap.set("n", lhs, run, { desc = description(entry), silent = true })
       end
       if vim.tbl_contains({ "find", "grep", "terminal", "help", "manager" }, id)
-        or (id == "switch_tab" and vim.env.RENORM_WORKSPACE) then
+        or (vim.env.RENORM_WORKSPACE and (id == "switch_tab" or id == "detach")) then
         featured[#featured + 1] = { label = function() return "Space / Ctrl-r  " .. entry[1] end,
           desc = entry[3], run = run }
       end

@@ -23,7 +23,7 @@ MISSING = "—"
 
 # Explicit foreground/background pairs keep status labels legible on either theme.
 # RGB equivalents of these xterm palette entries are used on True Color terminals.
-STATUS = {"Attached": 23, "Detached": 24, "Closed": 238, "Stopped": 238, MISSING: 238}
+STATUS = {"Attached": 23, "Detached": 24, "Closed": 238, MISSING: 238}
 
 
 @lru_cache(maxsize=1)

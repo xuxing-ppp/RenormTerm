@@ -1035,7 +1035,9 @@ function M.action(id, token)
     commands[id]()
   elseif directions[id] then
     if focused(id) == "outer" then client_action(id, token) end
-  elseif vim.tbl_contains({ "folder", "recent", "close", "stop", "zoom_outer" }, id) then
+  elseif id == "detach" then
+    call({ "_manage", "queue-selected", workspace, token or "", id })
+  elseif vim.tbl_contains({ "folder", "recent", "close", "zoom_outer" }, id) then
     client_action(id == "zoom_outer" and "zoom" or id, token)
   end
 end

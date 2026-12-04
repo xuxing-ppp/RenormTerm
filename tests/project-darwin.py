@@ -130,8 +130,13 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False):
             return client
 
         fcntl.ioctl(first.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 160, 0, 0))
+        def detach_preview():
+            os.write(first.fd, b"\x12wd")
+            wait("The preview client did not detach cleanly", first.exited)
+            assert first.status == 0
+
         with patch.object(manager, "pick", return_value="confirm"):
-            preview_recovery(manager, first_name, fixtures[0], connect_preview, first.disconnect, wait)
+            preview_recovery(manager, first_name, fixtures[0], connect_preview, detach_preview, wait)
         return
     second = connect(fixtures[0])
     wait("Two concurrent clients did not attach", lambda: manager.client_count(first_name) == 2
@@ -337,6 +342,29 @@ else:
     assert manager.editor(second_name, "execute('edit ' .. fnameescape(" + repr(str(draft)) + "))") == ""
     assert manager.editor(second_name, "setline(1, 'saved from Close')") == "0"
 
+    another = connect(fixtures[1])
+    wait("Detach fixture did not gain a second client", lambda: manager.client_count(second_name) == 2
+         and len(manager.client_records(second_name)) == 2)
+    os.write(another.fd, b" wd")
+    wait("Shared Space Detach did not offer a client-specific prefix", lambda: b"Use Ctrl-r w d" in another.output)
+    assert manager.client_count(second_name) == 2 and not another.exited() and not reconnected.exited()
+    os.write(another.fd, b"\x12wd")
+    wait("Detach did not leave exactly one client", lambda: another.exited()
+         and manager.client_count(second_name) == 1 and len(manager.client_records(second_name)) == 1)
+    assert another.status == 0 and not reconnected.exited()
+    terminal_pid = manager.live()[stop_id][2]
+    editor_pid = manager.editor(second_name, "getpid()")
+    os.write(reconnected.fd, b" wd")
+    wait("Space Detach did not leave the workspace running", lambda: reconnected.exited()
+         and manager.client_count(second_name) == 0 and project_status(fixtures[1]) == "Detached")
+    assert reconnected.status == 0 and manager.editor(second_name, "getpid()") == editor_pid
+    assert manager.live()[stop_id][2] == terminal_pid
+    assert manager.task_state(stop_id, manager.live()[stop_id]) == "BUSY"
+    assert draft.read_text() == "original\n"
+    reconnected = connect(fixtures[1])
+    wait("Reattach did not preserve the modified buffer", lambda: manager.client_count(second_name) == 1
+         and manager.editor(second_name, "getline(1) . ':' . &modified") == "saved from Close:1")
+
     def confirm_close(client, keys):
         client.output = b""
         os.write(client.fd, keys)
@@ -350,24 +378,39 @@ else:
     assert manager.editor(second_name, "&modified") == "1"
     assert draft.read_text() == "original\n"
 
-    confirm_close(reconnected, b" wq")
+    confirm_close(reconnected, b" wc")
     os.write(reconnected.fd, b"s")
     wait("Save did not close the worktree", lambda: reconnected.exited() and manager.editor(second_name, "1") is None)
     assert reconnected.status == 0 and draft.read_text() == "saved from Close\n"
     reopened = connect(fixtures[1])
     wait("The saved file layout did not reopen", lambda: manager.editor(second_name, "expand('%:t')") == "draft.txt")
     assert manager.editor(second_name, "setline(1, 'discard from Close')") == "0"
-    confirm_close(reopened, b"\x12ws")
-    reopened.output = b""
+    confirm_close(reopened, b"\x12wc")
     os.write(reopened.fd, b"d")
-    wait("Stop did not offer confirmation", lambda: b"Yes" in reopened.output and b"No" in reopened.output)
-    os.write(reopened.fd, b"y")
     wait("Discard did not close the worktree", lambda: reopened.exited() and manager.editor(second_name, "1") is None)
     assert reopened.status == 0 and draft.read_text() == "saved from Close\n"
+    assert manager.live()[stop_id][2] == terminal_pid
+
+    def lifecycle_cli(action, answer):
+        client = Frontend([str(ROOT / "bin/renorm"), action, str(fixtures[1])], env, base)
+        clients.append(client)
+        stack.callback(client.cleanup)
+        wait(f"{action} did not ask for confirmation", lambda: b"[y/N]" in client.output)
+        os.write(client.fd, answer)
+        wait(f"{action} did not return", client.exited)
+        assert client.status == 0
+
+    lifecycle_cli("stop", b"\r")
+    assert manager.live()[stop_id][2] == terminal_pid
+    lifecycle_cli("stop", b"y\r")
     assert command("_terminal_list", second_name) == "[]"
-    assert project_status(fixtures[1]) == "Stopped"
+    assert project_status(fixtures[1]) == "Closed"
     layout = manager.read_json(manager.path(second_name) / "layout.json")
     assert str(draft) in layout["files"] and not manager.layout_terminal_ids(layout)
+    lifecycle_cli("forget", b"\r")
+    assert project_status(fixtures[1]) == "Closed"
+    lifecycle_cli("forget", b"y\r")
+    assert project_status(fixtures[1]) is None and draft.read_text() == "saved from Close\n"
     print("Darwin Close Save, Discard, and Cancel passed.")
     print("Darwin workspace concurrency, reconnect, Close and exit history passed.")
 

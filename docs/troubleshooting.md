@@ -37,6 +37,9 @@ finishes, exit that shell and open a new one.
 ## An SSH connection drops
 
 Reconnect to the same host and run `renorm` with the same project path.
+Use `w d` to disconnect deliberately while keeping the Workspace running.
+With multiple clients, use Ctrl-r or enabled F8 before `w d` on the
+connection you want to detach.
 A forwarded agent socket can expire with the originating connection.
 Recreated shells use the connection described in
 [project recovery](architecture.md#project-status-and-recovery).

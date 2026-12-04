@@ -51,6 +51,12 @@ local function check_space()
   local win, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
   local cursor = api.nvim_win_get_cursor(win)
   assert(api.nvim_get_mode().mode == "n")
+  assert(vim.fn.maparg("<Space>wd", "n", false, true).desc == "Detach · Project")
+  assert(vim.fn.maparg("<Space>ws", "n") == "")
+  if scenario == "fresh" then
+    local welcome = table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+    assert(welcome:find("Detach  ·  Space / Ctrl-r  w d", 1, true))
+  end
   if scenario == "split" then
     assert(vim.fn.bufwinid("second.txt") ~= -1, "second file was not restored")
   end
@@ -69,6 +75,26 @@ local function check_space()
         eventually("Esc closes which-key", function() return not popup() end, function()
           api.nvim_input(" ?")
           eventually("Space ? opens help", function() return vim.bo.filetype == "renorm_help" end, function()
+            local help = table.concat(api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+            assert(help:find("w d%s+Detach · Project") and not help:find("w s%s+Stop Project"))
+            if scenario == "fresh" then
+              api.nvim_win_close(0, true)
+              local system, notify = vim.system, vim.notify
+              local notice
+              vim.notify = function(message) notice = message end
+              vim.system = function(args, opts, callback)
+                if args[2] ~= "_manage" then return system(args, opts, callback) end
+                assert(vim.deep_equal(vim.list_slice(args, 2), { "_manage", "queue-selected", "test", "", "detach" }))
+                callback({ code = 1, stderr = "Use Ctrl-r w d or optional F8 w d to detach the current client." })
+              end
+              api.nvim_input(" wd")
+              return eventually("Shared editor recommends a client-specific prefix", function()
+                return notice and notice:find("Ctrl-r w d", 1, true)
+              end, function()
+                vim.system, vim.notify = system, notify
+                finish()
+              end)
+            end
             if scenario ~= "file" then return finish() end
             api.nvim_win_close(0, true)
             assert(api.nvim_get_current_win() == win)

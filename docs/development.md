@@ -355,11 +355,15 @@ for the safety checks and fallback.
   that both clients share the editor. Switch one client with Ctrl-r w b.
   Open Ctrl-r w p, use arrows and search, then cancel. Check that popup
   opening, resize, cancellation and disconnect leave the other client’s
-  view intact. Reconnect with an unsaved buffer and try Ctrl-r w s in an
-  idle project and with two clients.
+  view intact. Detach from one client with Ctrl-r w d or enabled F8 w d.
+  With two clients, check that Space w d prompts you to use a client-specific
+  prefix. Detach the last client with unsaved edits, a preview and a running
+  task. Reconnect and verify that all three are still present.
 - On Mac and iPad, check mouse input, external keyboard keys, F8, resize
   or rotation and graphics previews. In a Mac SSH session, test last-client
   Close through Space and Ctrl-r, then reopen and check terminal history.
+  From the SSH shell, check the confirmation for Stop and Forget and verify
+  that Stop leaves a Closed project while Forget removes its recovery entry.
   Try click, drag, wheel and mode switching in a shell and a mouse-enabled TUI.
 - For interaction changes on Ubuntu, use the [host regression](#ubuntu-host-regression).
 - Check the GitHub device URL and account actions with an authorized

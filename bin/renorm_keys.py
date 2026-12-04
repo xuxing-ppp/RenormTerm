@@ -7,7 +7,7 @@ MODES = {
     "c": "Move", "f": "Tmux", "g": "Search", "p": "Scroll",
 }
 DIRECTIONS = {"left": "Left", "down": "Down", "up": "Up", "right": "Right"}
-PROJECT = {"folder", "recent", "close", "stop"}
+PROJECT = {"folder", "recent", "close"}
 HELPER_KEYS = {"left": "F5", "down": "F6", "up": "F7", "right": "F10", "popup": "F9", "zoom": "F11"}
 
 
@@ -71,6 +71,8 @@ def bindings(data, entry, session="", token=None, f8=False, quit_graphics=False)
         elif graphics:
             call = (f'MoveFocus "{DIRECTIONS[action]}";' if action in DIRECTIONS
                     else "Quit;" if quit_graphics else "")
+        elif action == "detach":
+            call = "Detach;"
         elif action in PROJECT:
             call = popup(action)
         else:

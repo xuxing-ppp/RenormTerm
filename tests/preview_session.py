@@ -514,6 +514,8 @@ def preview_recovery(manager, project, source, connect, close_client, wait):
         close_client()
         wait("The client detached with previews alive", lambda: manager.client_count(project) == 0
              and not manager.client_records(project) and len(panes()) == 5)
+        assert {resource(pane) for pane in panes()} == set(old_resources)
+        assert all(path.exists() for path in old_resources)
         manager.prepare("close", project)
         wait("Close releases the workspace panes and resources",
              lambda: not panes() and not any(path.exists() for path in old_resources))
