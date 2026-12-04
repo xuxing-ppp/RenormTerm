@@ -5,6 +5,7 @@ if [[ ${RENORM_TEST_FIXTURE:-} == 1 ]]; then
     case "$1" in
         _terminal_list) cat "$RENORM_WORKSPACE_STATE/terminals.json" ;;
         _terminal_client) exec cat ;;
+        _terminal_history) printf 'history line 1\nhistory line 2\nhistory line 3\n' ;;
         _terminal_close) printf '[]\n' >"$RENORM_WORKSPACE_STATE/terminals.json" ;;
         *) exit 1 ;;
     esac
