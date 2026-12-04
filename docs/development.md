@@ -355,14 +355,22 @@ Run these checks in a disposable project with a real terminal client. Do not
 change the client's persistent configuration for the test; use a temporary
 profile or window if a keybinding experiment is needed.
 
-- Local and SSH: verify `y`/`p` still use Neovim registers, `"+y` reaches the
-  client clipboard, and `"+p` fails immediately with remote reads off. Confirm
-  Which-key's `"` menu does not wait for an OSC 52 response.
-- Manager: enable **Allow Remote Clipboard Read**, confirm the warning, and
-  verify that a new workspace reads while a running or detached workspace
-  keeps its old behavior until restarted. Disable it again and verify the
-  Overview reports workspaces that still need a restart; no workspace should
-  be terminated automatically.
+- Local native and SSH: verify `y`/`p` still use Neovim registers and
+  `"+y`/`"*y` reach the clipboard. With a local native provider, `"+p` must
+  still read normally. With OSC 52, `"+p` must fail immediately without
+  reading or pasting. Confirm Which-key's `"` menu does not wait for an OSC 52
+  response.
+- Clipboard fallback: copy A with `yy`; run `"+p` twice and verify the buffer
+  is unchanged and each attempt shows the unavailable notice; run `p` and
+  verify A is pasted. Copy B with `"+y`, run `"+p` again and verify neither A
+  nor B is pasted; use terminal-native Paste and verify B is inserted.
+- System registers: check `"+P`, `"*p`, `"*P`, counts such as `2"+p`,
+  `"+100p`, `100"+p`, `"*100gp`, and `"+[p`/`"+]p` do not change the buffer
+  or delete a Visual selection. Check `:put +`, `:put *`, `:registers`, and
+  Which-key do not wait or produce repeated notices.
+- Old workspaces: if a workspace was created before OSC 52 reading was
+  removed, verify it keeps the old server permission only until restarted;
+  restarting it must not enable Zellij clipboard reading.
 - Visual copy: in Neovim Visual mode, `<D-c>` and `<C-S-c>` are mapped to
   `"+y`. macOS Ghostty has been verified locally and over SSH to Ubuntu with
   both Cmd+C and Ctrl+Shift+C; Linux client terminals still need a real
@@ -377,9 +385,7 @@ profile or window if a keybinding experiment is needed.
   reach Neovim in Normal, Insert, and terminal input modes. Ctrl+C must still
   interrupt a running command.
 - Multi-client: attach two clients and verify that a copy is broadcast to
-  both and that a read is served by the most recently active client. Reconnect
-  the same detached workspace and verify that its clipboard policy is
-  unchanged until restart.
+  both. Verify system-clipboard reads stay disabled for both clients.
 
 ## Interactive acceptance
 

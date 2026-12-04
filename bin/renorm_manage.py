@@ -20,7 +20,6 @@ import time
 import uuid
 
 from renorm_client import Client
-import renorm_config
 import renorm_managed
 import renorm_display as display
 import renorm_prompt
@@ -501,13 +500,6 @@ class Manager:
             raise RuntimeError(f"Not a directory: {path}")
         return path
 
-    def remote_clipboard_read(self):
-        try:
-            config = renorm_config.load(self.app, renorm_config.Catalog(self.app.ROOT))
-        except (AttributeError, OSError, RuntimeError, ValueError):
-            return False
-        return bool(((config or {}).get("clipboard") or {}).get("allow_remote_read"))
-
     def project_for(self, directory, opening=False):
         path = self.project_path(directory, opening)
         self.migrate()
@@ -527,8 +519,7 @@ class Manager:
             if not opening:
                 raise RuntimeError(f"No project record for {path}")
             self.import_legacy_layout(name, path)
-            data["workspaces"][name] = {"path": str(path),
-                                         "clipboard_read": self.remote_clipboard_read()}
+            data["workspaces"][name] = {"path": str(path)}
             self.write_index(data)
             return name
 
@@ -616,7 +607,7 @@ class Manager:
                     registered = next((candidate for candidate in candidates
                                        if self.workspace_name(candidate) == name), None)
                     if registered is not None:
-                        data["workspaces"][name] = {"path": str(registered), "clipboard_read": None}
+                        data["workspaces"][name] = {"path": str(registered)}
                         discovered = True
                         break
             if discovered:
@@ -650,11 +641,8 @@ class Manager:
             if not panes:
                 if self.scope("workspace", name) != set():
                     raise RuntimeError(f"Project still has processes or its process state is unknown: {name}")
-                record["clipboard_read"] = self.remote_clipboard_read()
                 self.zellij("delete-session", name)
-                argv, env = self.app.zellij(
-                    "attach", "--create-background", name, layout="workspace",
-                    clipboard_read=record.get("clipboard_read") is True)
+                argv, env = self.app.zellij("attach", "--create-background", name, layout="workspace")
                 for key in tuple(env):
                     if (key.startswith("ZELLIJ_") and key != "ZELLIJ_SOCKET_DIR") or key == "ZELLIJ":
                         env.pop(key, None)

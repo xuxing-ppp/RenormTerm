@@ -73,8 +73,6 @@ class ManagerUI:
         self.notice_role = "hint"
         self.status = None
         self.status_error = None
-        self._clipboard_rows = None
-        self._clipboard_error = None
         self._staged_status = {}
         self._python_status = None
         self.sizes = None
@@ -306,8 +304,6 @@ class ManagerUI:
         self._query_generation += 1
         self.status = None
         self.status_error = None
-        self._clipboard_rows = None
-        self._clipboard_error = None
         self._staged_status.clear()
         self._python_status = None
         self.sizes = None
@@ -493,8 +489,6 @@ class ManagerUI:
         if not keep_stage:
             self.stage = json.loads(json.dumps(config))
         self.config_conflict = False
-        self._clipboard_rows = None
-        self._clipboard_error = None
         self._rows_cache.clear()
         self.plan_cache.clear()
         self._inventory_cache = None
@@ -540,50 +534,6 @@ class ManagerUI:
         self._set_notice(
             f"{self.catalog.languages[identifier]['name']} {role.upper()}: "
             f"{'disabled' if current else 'enabled'} (staged)")
-
-    def _toggle_clipboard(self):
-        if self._dirty():
-            self._set_notice("Apply or discard other configuration changes first", "warning")
-            return
-        saved = bool((self.base_config.get("clipboard") or {}).get("allow_remote_read"))
-        if saved:
-            choice = self._confirm(
-                "Disable Remote Clipboard Read",
-                ["New workspaces will be created with remote clipboard reads disabled.",
-                 "Running and detached workspaces keep their current permission until they are "
-                 "restarted. RenormTerm will not terminate them automatically.",
-                 "Restart each workspace to revoke access."],
-                "Disable Remote Read", dangerous=True)
-        else:
-            choice = self._confirm(
-                "Allow Remote Clipboard Read",
-                ["This lets any program in a workspace read your computer's clipboard through "
-                 "OSC 52, not only Neovim. Passwords, tokens, API keys, and other sensitive "
-                 "clipboard contents may be exposed.",
-                 "Your terminal client must also allow OSC 52 reads. With multiple clients, "
-                 "reads go to the most recently active client and cannot be isolated.",
-                 "New workspaces apply this setting immediately. Running and detached "
-                 "workspaces must be restarted."],
-                "Enable Remote Read", dangerous=True)
-        expected = "disable-remote-read" if saved else "enable-remote-read"
-        if choice != expected:
-            return
-        target = not saved
-        current = renorm_config.load(self.app, self.catalog)
-        if current is None or renorm_config.snapshot(self.app) != self.base_snapshot:
-            self._reload_config()
-            self._set_notice("Configuration changed in another session; reloaded", "warning")
-            return
-        current.setdefault("clipboard", {})["allow_remote_read"] = target
-        try:
-            renorm_config.save(self.app, self.catalog.normalized(current))
-        except (OSError, RuntimeError) as error:
-            self._set_notice(str(error) or "Could not save clipboard setting", "warning")
-            return
-        self._reload_config()
-        self._set_notice(
-            "Remote clipboard read: " + ("On" if target else "Off")
-            + " (saved). Restart running workspaces to apply it.", "warning")
 
     def _cycle_policy(self, name):
         options = self._policy_options(name)
@@ -846,8 +796,6 @@ class ManagerUI:
             return ("package", payload.get("name"))
         if kind == "python":
             return ("python",)
-        if kind == "clipboard":
-            return ("clipboard",)
         if kind in ("update", "clean", "relocate", "uninstall-category",
                     "uninstall-shared", "relocate-disabled"):
             return (kind, payload.get("name") or (payload.get("item") or {}).get("path"))
@@ -984,68 +932,6 @@ class ManagerUI:
         return [self._block("section", text="Attention")] + [
             self._block("status", text=text, status=role) for role, text in items]
 
-    def _clipboard_status(self):
-        if self._clipboard_rows is not None or self._clipboard_error is not None:
-            return self._clipboard_rows or [], self._clipboard_error, False
-        try:
-            self._clipboard_rows = self._read_query(
-                "clipboard",
-                lambda: [row for row in self.app.manager().workspaces(all=True)
-                         if row.get("status") != "Closed"])
-        except QueryPending:
-            return None, None, True
-        except (OSError, RuntimeError, sp.SubprocessError) as failure:
-            self._clipboard_error = str(failure) or failure.__class__.__name__
-        return self._clipboard_rows or [], self._clipboard_error, False
-
-    def _clipboard_block(self):
-        saved = bool((self.base_config.get("clipboard") or {}).get("allow_remote_read"))
-        rows, error, checking = self._clipboard_status()
-        if checking:
-            return [
-                self._block("section", text="Clipboard"),
-                self._block("check", state="on" if saved else "off",
-                            label="Allow Remote Clipboard Read", right="Checking...",
-                            detail="Saved setting: " + ("On" if saved else "Off")
-                                   + ". Running workspace permissions are being checked.",
-                            payload={"kind": "clipboard"}),
-            ]
-        on = [row for row in rows if row.get("clipboard_read") is True]
-        off = [row for row in rows if row.get("clipboard_read") is False]
-        unknown = [row for row in rows if row.get("clipboard_read") is None]
-        if error:
-            right = "Unknown"
-            detail = ("Saved setting: " + ("On" if saved else "Off")
-                      + ". Running workspace permissions could not be checked: " + error)
-        elif saved and unknown:
-            right = f"On · {len(unknown)} unknown"
-            detail = ("Saved setting: On. Some running workspaces have unknown clipboard "
-                      "permissions; restart them to apply this setting.")
-        elif saved and off:
-            right = f"On · {len(off)} restart required"
-            detail = ("Saved setting: On. Some running workspaces still have reads off; "
-                      "restart them to apply this setting.")
-        elif not saved and on:
-            right = f"Off · {len(on)} still On"
-            detail = ("Saved setting: Off. Some running workspaces still allow remote clipboard "
-                      "reads; restart them to revoke access. Detached workspaces keep their "
-                      "permission until restarted.")
-        elif not saved and unknown:
-            right = f"Off · {len(unknown)} unknown"
-            detail = ("Saved setting: Off. Some running workspaces have unknown clipboard "
-                      "permissions; restart them to ensure reads are disabled.")
-        else:
-            right = "On" if saved else "Off"
-            detail = ("Off by default. When on, any program in a workspace can read the "
-                      "client system clipboard through OSC 52. The terminal must allow OSC 52 "
-                      "reads, and running workspaces need a restart to change.")
-        return [
-            self._block("section", text="Clipboard"),
-            self._block("check", state="on" if saved else "off",
-                        label="Allow Remote Clipboard Read", right=right, detail=detail,
-                        payload={"kind": "clipboard"}),
-        ]
-
     def _overview_blocks(self):
         if self._render_read and self.status is None and self.status_error is None:
             def read():
@@ -1096,8 +982,6 @@ class ManagerUI:
         blocks.append(self._block("kv_grid", groups=groups))
         blocks.append(self._block("blank"))
         blocks.extend(self._storage_blocks())
-        blocks.append(self._block("blank"))
-        blocks.extend(self._clipboard_block())
         blocks.append(self._block("blank"))
         blocks.extend(self._attention_blocks())
         blocks.append(self._block("blank"))
@@ -2545,8 +2429,6 @@ class ManagerUI:
         elif kind == "package":
             self._cycle_policy(payload["name"])
             self._rows_cache.clear()
-        elif kind == "clipboard":
-            self._toggle_clipboard()
         elif kind in ("update", "clean", "relocate", "uninstall-category", "uninstall-shared"):
             self._toggle_selection(payload)
         elif kind == "action":

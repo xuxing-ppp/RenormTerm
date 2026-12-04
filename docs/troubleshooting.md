@@ -29,24 +29,29 @@ the specific pane before retrying it.
 
 ## Clipboard read or `"+p` is unavailable
 
-Remote clipboard reads are disabled by default. Use Cmd+V (macOS),
-Ctrl+Shift+V (Linux), or the terminal client's native Paste action instead.
-To allow `"+p` and other OSC 52 reads, enable **Allow Remote Clipboard Read**
-in **Manager > Overview > Clipboard**, confirm the security warning, and
-restart the workspace. Running and detached workspaces keep their previous
-permission until they are restarted; RenormTerm does not terminate them
-automatically. The terminal client must also allow OSC 52 reads. With
-multiple clients, Zellij reads from the most recently active client and
-cannot isolate the request to a particular client.
+OSC 52 clipboard reading is intentionally disabled for security and
+reliability. This applies to SSH and local OSC 52 fallback; a local native
+clipboard provider keeps normal `"+p` behavior. Use Cmd+V (macOS),
+Ctrl+Shift+V (Linux), or the terminal client's native Paste action instead
+when OSC 52 is active. `"+p`, `"+P`, `"*p`, `"*P`, and
+`:put +`/`:put *` do not read the client clipboard and do not fall back to
+an internal register. They report that clipboard reading is unavailable
+instead of waiting for a timeout.
 
-When the setting is off, `"+p` and `:put +` fail immediately rather than
-waiting for a timeout. When it is on, a client that denies or does not
-support OSC 52 reads can still produce Neovim's native timeout or error; the
-exact cause is reported by Neovim and the terminal, not guessed by
-RenormTerm. `:registers` may also wait when remote reads are enabled because
-it reads the `+` and `*` registers. On a local Linux host without a native
-clipboard tool such as `wl-clipboard` or `xclip`, Neovim may fall back to
-OSC 52; install a native tool if local `"+p` or register previews wait.
+Which-key and `:registers` remain safe: they show the system registers as
+empty rather than sending an OSC 52 read. Ordinary `p`, `P`, and internal
+registers continue to work normally.
+
+Workspaces created by older RenormTerm versions that enabled Zellij clipboard
+reads keep that server option until restarted. RenormTerm does not terminate
+running tasks automatically; close and reopen each old workspace through the
+normal workspace lifecycle when you want to revoke it. Do not kill the Zellij
+server while tasks are running. New and restarted workspaces never enable
+clipboard reading.
+
+On a local Linux host without a native clipboard tool such as `wl-clipboard`
+or `xclip`, Neovim may fall back to OSC 52 for writing. Reading remains
+disabled; use the terminal's paste action.
 
 ## An old terminal uses the workspace’s editor configuration
 

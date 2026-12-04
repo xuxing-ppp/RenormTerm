@@ -255,6 +255,7 @@ local function assert_visual_clipboard_mappings()
     },
   }
   reload_clipboard()
+  require("renorm.clipboard").setup_mappings()
   local function check(key)
     copied = nil
     vim.cmd("enew!")
@@ -267,6 +268,57 @@ local function assert_visual_clipboard_mappings()
   end
   check("<D-c>")
   check("<C-S-c>")
+  local notes = 0
+  local old_notify = vim.notify
+  vim.notify = function(message)
+    assert(message:match("Clipboard read unavailable"), "system paste notice")
+    notes = notes + 1
+  end
+  vim.cmd("enew!")
+  api.nvim_buf_set_lines(0, 0, -1, false, { "AAA", "BBB" })
+  vim.cmd("normal! gg0yy")
+  local function attempt(keys, expected, label)
+    notes = 0
+    api.nvim_feedkeys(api.nvim_replace_termcodes(keys, true, false, true), "x", false)
+    assert(vim.deep_equal(api.nvim_buf_get_lines(0, 0, -1, false), expected), label)
+    assert(notes == 1, label .. " notice")
+  end
+  attempt('"+p', { "AAA", "BBB" }, '"+p must not paste')
+  attempt('"+p', { "AAA", "BBB" }, 'repeated "+p must not paste')
+  attempt('"+2p', { "AAA", "BBB" }, '"+2p must not paste')
+  attempt('"+gp', { "AAA", "BBB" }, '"+gp must not paste')
+  attempt('"+P', { "AAA", "BBB" }, '"+P must not paste')
+  attempt('"*p', { "AAA", "BBB" }, '"*p must not paste')
+  attempt('"*P', { "AAA", "BBB" }, '"*P must not paste')
+  attempt('"+100p', { "AAA", "BBB" }, '"+100p must not paste')
+  attempt('100"+p', { "AAA", "BBB" }, '100"+p must not paste')
+  attempt('"*100gp', { "AAA", "BBB" }, '"*100gp must not paste')
+  attempt('"+[p', { "AAA", "BBB" }, '"+[p must not paste')
+  attempt('"+]p', { "AAA", "BBB" }, '"+]p must not paste')
+  api.nvim_feedkeys("p", "x", false)
+  assert(vim.deep_equal(api.nvim_buf_get_lines(0, 0, -1, false), { "AAA", "AAA", "BBB" }),
+    "plain p must paste the unnamed register")
+  vim.cmd("enew!")
+  api.nvim_buf_set_lines(0, 0, -1, false, { "AAA", "BBB" })
+  vim.cmd("normal! gg0v$")
+  attempt('"+p', { "AAA", "BBB" }, 'visual "+p must not delete the selection')
+  vim.cmd("normal! gg0v$")
+  attempt('"+2p', { "AAA", "BBB" }, 'visual "+2p must not delete the selection')
+  vim.cmd("normal! gg0v$")
+  attempt('"+100p', { "AAA", "BBB" }, 'visual "+100p must not delete the selection')
+  require("renorm.clipboard").setup_provider()
+  reload_clipboard()
+  vim.cmd("enew!")
+  api.nvim_buf_set_lines(0, 0, -1, false, { "AAA", "BBB" })
+  vim.cmd("normal! gg0yy")
+  notes = 0
+  local ok = pcall(vim.cmd, "put +")
+  assert(not ok, ":put + must fail")
+  assert(vim.deep_equal(api.nvim_buf_get_lines(0, 0, -1, false), { "AAA", "BBB" }),
+    ":put + must not paste")
+  api.nvim_feedkeys(":registers\r", "x", false)
+  assert(notes == 0, ":registers must not notify")
+  vim.notify = old_notify
   vim.cmd("enew!")
   api.nvim_buf_set_lines(0, 0, -1, false, { "abcdef" })
   vim.cmd("normal! gg0v$")

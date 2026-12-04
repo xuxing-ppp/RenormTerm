@@ -173,8 +173,7 @@ class Catalog:
             languages[identifier] = {role: role in roles for role in language.get("components", {})}
         return {"version": 1, "preset": name, "features": features, "languages": languages,
                 "dependencies": {"default": "auto", "overrides": {}},
-                "retain": [], "python": {"mode": "auto", "path": None},
-                "clipboard": {"allow_remote_read": False}}
+                "retain": [], "python": {"mode": "auto", "path": None}}
 
     def default_config(self):
         return self.preset_config("minimal")
@@ -243,17 +242,10 @@ class Catalog:
         chosen = data.get("preset", preset)
         if chosen not in PRESETS:
             raise RuntimeError(f"Unknown preset: {chosen}")
-        clipboard = data.get("clipboard", {})
-        if not isinstance(clipboard, dict):
-            raise RuntimeError("Clipboard settings must be a JSON object")
-        allow_remote_read = clipboard.get("allow_remote_read", False)
-        if not isinstance(allow_remote_read, bool):
-            raise RuntimeError("Remote clipboard read must be enabled or disabled")
         return {"version": 1, "preset": chosen, "features": features, "languages": languages,
                 "dependencies": {"default": default, "overrides": dict(overrides)},
                 "retain": sorted(retained),
-                "python": {"mode": python_mode, "path": python_path},
-                "clipboard": {"allow_remote_read": allow_remote_read}}
+                "python": {"mode": python_mode, "path": python_path}}
 
     CORE_USAGE = {
         "nvim": "Core editor", "zellij": "Workspace", "tmux": "Persistent terminals",
