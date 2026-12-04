@@ -343,7 +343,7 @@ else:
         wait("Close did not offer Save, Discard, and Cancel", lambda: b"Save all" in client.output
              and b"Discard changes" in client.output and b"Cancel" in client.output)
 
-    confirm_close(reconnected, b"\x12wq")
+    confirm_close(reconnected, b"\x12wc")
     os.write(reconnected.fd, b"\r")  # Default is Cancel.
     wait("Cancel did not restore the editor", lambda: b"draft.txt" in reconnected.output
          and not manager.legacy_panes(manager.panes(second_name) or []))

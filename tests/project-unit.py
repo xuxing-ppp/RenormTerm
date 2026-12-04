@@ -24,11 +24,18 @@ import renorm_keys
 
 
 class ShortcutTests(unittest.TestCase):
+    def setUp(self):
+        self.data = renorm_keys.registry(ROOT)
+        self.sequences = [key for seq, _, _, *extra in self.data["actions"]
+                          for key in (seq, *(extra[1] if len(extra) > 1 else []))]
+
     def test_generated_workspace_shortcuts(self):
-        data = renorm_keys.registry(ROOT)
+        data = self.data
         self.assertNotIn("r", data["groups"])
+        self.assertEqual(data["groups"]["f"], "Find")
         self.assertEqual(data["groups"]["l"], "Layout")
         self.assertEqual(data["groups"]["b"], "Tabs")
+        self.assertEqual(data["groups"]["w"], "Workspace")
         keys = renorm_keys.bindings(data, "renorm", "workspace", "client", f8=True)
         for binding in ('bind "Ctrl r" { SwitchToMode "Pane";',
                         'bind "F8" { SwitchToMode "Pane";',
@@ -37,13 +44,49 @@ class ShortcutTests(unittest.TestCase):
             self.assertIn(binding, keys)
         self.assertNotIn('bind "r" { SwitchToMode "Resize";', keys)
         hints = renorm_keys.hints(data)
-        self.assertIn("s  Save current file", hints["RenameTab"])
-        self.assertIn("l/Right  Focus right", hints["Resize"])
-        sequences = [key for seq, _, _, *extra in data["actions"]
-                     for key in (seq, *(extra[1] if len(extra) > 1 else []))]
-        self.assertEqual(len(sequences), len(set(sequences)))
+        self.assertIn("s  Save Current File", hints["RenameTab"])
+        self.assertIn("l/Right  Focus Right", hints["Resize"])
+        self.assertEqual(set(hints), set(renorm_keys.MODES.values()))
+        self.assertNotIn("Prompt", hints)
+        self.assertNotIn("Locked", hints)
         documented = (ROOT / "README.md").read_text().split("<!-- shortcuts:start -->")[1]
         self.assertEqual(documented.split("<!-- shortcuts:end -->")[0].strip(), renorm_keys.readme_table(data))
+
+    def test_registry_groups_and_sequences_are_consistent(self):
+        data = self.data
+        groups = data["groups"]
+        self.assertEqual(set(groups), {"c", "f", "g", "p", "t", "l", "b", "w"})
+        self.assertEqual(set(groups), set(renorm_keys.MODES) - {""})
+        self.assertEqual(len(self.sequences), len(set(self.sequences)))
+        for sequence in self.sequences:
+            parts = sequence.split()
+            self.assertTrue(1 <= len(parts) <= 2, sequence)
+            if len(parts) == 1:
+                self.assertNotIn(parts[0], groups)
+            else:
+                self.assertIn(parts[0], groups)
+        for shorter in self.sequences:
+            for longer in self.sequences:
+                self.assertFalse(shorter != longer
+                                 and longer.split()[:len(shorter.split())] == shorter.split(),
+                                 f"{shorter} is a prefix of {longer}")
+        by_id = {entry[1]: entry for entry in data["actions"]}
+        for action, sequence in {"split_right": "l r", "split_below": "l b",
+                                 "grep": "f g", "diagnostics": "c d",
+                                 "history": "t h", "close_object": "b c",
+                                 "close": "w c"}.items():
+            self.assertEqual(by_id[action][0], sequence)
+        for entry in data["actions"]:
+            for alias in (entry[4] if len(entry) > 4 else []):
+                self.assertEqual(alias.split()[0], entry[0].split()[0])
+
+    def test_project_control_keys_match_registry(self):
+        from renorm_client import PROJECT_KEYS
+        by_id = {entry[1]: entry[0] for entry in self.data["actions"]}
+        expected = {action.encode(): seq.replace(" ", "").encode()
+                    for action, seq in by_id.items()
+                    if action in {"folder", "recent", "close", "stop"}}
+        self.assertEqual(PROJECT_KEYS, expected)
 
 
 class ProjectPickerTests(unittest.TestCase):

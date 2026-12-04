@@ -53,7 +53,7 @@ end when the host reboots.
 
 On Ubuntu, run `renorm manage graphics-check` from the SSH shell to try PDF and
 Kitty image previews in disposable Zellij and XDG directories. Exit with
-Ctrl-r followed by `w q`, or close the client. To inspect abandoned runs,
+Ctrl-r followed by `w c`, or close the client. To inspect abandoned runs,
 use `renorm manage test-reap --dry-run`, then `renorm manage test-reap` to remove them.
 Active tests are skipped. On macOS, open a
 [preview inside the workspace](../README.md#document-previews).

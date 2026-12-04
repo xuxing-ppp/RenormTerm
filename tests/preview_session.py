@@ -207,7 +207,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         wait("The file tree shortcut restores its previous visibility", lambda: manager.editor(project, tree_count) == count)
         open_file(image)
         wait("The preview can regain focus after a workspace shortcut", preview_focused)
-        keys(b"\x12bx")
+        keys(b"\x12bc")
         wait("Tabs closes the preview and restores the editor", lambda: not preview_panes() and editor_focused())
         resize(28, 100)
         wait("Editor restored its original width",

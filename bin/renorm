@@ -395,7 +395,7 @@ def graphics_check():
 
 def graphics():
     print("RenormTerm graphics check\n")
-    print("Ctrl-r r + arrows: focus | Ctrl-r r Z: fullscreen | Ctrl-r w q: exit")
+    print("Ctrl-r l + arrows: focus | Ctrl-r l Z: fullscreen | Ctrl-r w c: exit")
     print("renorm _view pdf /usr/share/doc/shared-mime-info/shared-mime-info-spec.pdf")
     print("renorm _view image /usr/share/pixmaps/nvidia-settings.png")
     print("Use any local scanned PDF and large image to repeat the check. q closes the viewer.")

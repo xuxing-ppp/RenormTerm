@@ -4,7 +4,7 @@ import json
 
 MODES = {
     "": "Pane", "t": "Tab", "l": "Resize", "b": "RenameTab", "w": "Session",
-    "c": "Move", "f": "Tmux", "g": "Search", "p": "Scroll", "s": "Prompt", "x": "Locked",
+    "c": "Move", "f": "Tmux", "g": "Search", "p": "Scroll",
 }
 DIRECTIONS = {"left": "Left", "down": "Down", "up": "Up", "right": "Right"}
 PROJECT = {"folder", "recent", "close", "stop"}

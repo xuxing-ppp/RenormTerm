@@ -76,7 +76,7 @@ then enter the keys below. Pause after the prefix to see the available actions.
 | To do this | Keys after prefix |
 | --- | --- |
 | Find a file by name | `f f` |
-| Search file contents | `s g` |
+| Search file contents | `f g` |
 | Show or hide the file tree | `e` |
 
 Try **Space f f** to find a file, **Space b s** in Normal mode to save it,
@@ -200,7 +200,7 @@ including background terminals, and `b h` or `b l` to cycle tabs in the
 focused split. Drag tabs horizontally to reorder them. The order is restored
 when you reopen the project.
 
-Use `l s` to split side by side or `l v` to split top to bottom. Use
+Use `l r` to split right or `l b` to split below. Use
 `l` followed by an arrow key to move focus. Focus moves within Neovim
 first, then across outer panes. Use `b m` to move a tab to another split
 or **Open in Split** from the tab menu to show a file in both.
@@ -215,7 +215,7 @@ pane keeps its border as well. The Neovim pane is titled **Workspace**;
 preview and terminal panes keep their document or terminal names.
 
 Use `b s` to save the current file or `b a` to save all modified files,
-including hidden buffers. An unnamed file prompts for a path. Use `b x` to
+including hidden buffers. An unnamed file prompts for a path. Use `b c` to
 close the focused item. Unsaved file tabs offer **Save**, **Discard** and
 **Cancel**. Use `b ?` or right-click a tab for more actions.
 
@@ -231,7 +231,7 @@ Python interpreter selected with `c v`. Use `b r` to rename the terminal.
 
 Selecting a terminal tab starts input immediately. Press Ctrl-\ Ctrl-n for
 Normal mode, then drag to select text. Esc leaves Visual mode and `i`
-resumes input from Normal mode. Use `t u` to search and copy terminal
+resumes input from Normal mode. Use `t h` to search and copy terminal
 history. Press `q` or Esc to return.
 
 After an SSH drop, reconnect and open the same folder to return to the
@@ -294,7 +294,7 @@ The read-only Markdown pane supports scrolling, `/` search and refreshes when
 the source file is saved. A converted preview does not watch its source;
 close it and open it again after changing the document.
 
-Use `q` or `b x` to close the focused preview. In an image preview, Esc also
+Use `q` or `b c` to close the focused preview. In an image preview, Esc also
 closes it. Use `+` or `=` to zoom in, `-` to zoom out, arrows to pan,
 `0` to fit, `1` for original size, or `r` to reload. The mouse wheel also
 zooms images.
@@ -355,7 +355,7 @@ Run `renorm projects` or `rp` from a shell for the same project picker, or
 | `renorm forget [path]` | Confirm a stop and remove project recovery data when it is safe to do so. |
 
 Omitting the path uses the current directory. These actions preserve the
-project files. Stop and Forget may interrupt tasks. Use `w q` for **Close
+project files. Stop and Forget may interrupt tasks. Use `w c` for **Close
 Project** or `w s` for **Stop Project** from the workspace. See
 [project status and recovery](docs/architecture.md#project-status-and-recovery)
 for status labels and confirmation behavior.
@@ -387,49 +387,49 @@ F8 as a prefix, with double-F8 passthrough.
 <!-- shortcuts:start -->
 | Keys after prefix | Action | Context |
 | --- | --- | --- |
-| `e` | Toggle file tree |  |
-| `f f` | Find files |  |
-| `s g` | Search file contents |  |
+| `e` | Toggle File Tree |  |
+| `f f` | Find Files |  |
+| `f g` | Search File Contents |  |
 | `p p` | PDF Preview | Saved file |
 | `p m` | Markdown Preview | Saved document |
 | `p s` | Preview Settings |  |
-| `g g` | Open Git panel | Git repository |
-| `c f` | Format file | File buffer |
-| `c v` | Select Python interpreter | Python buffer |
-| `x x` | Show diagnostics | Main split |
+| `g g` | Open Git Panel | Git repository |
+| `c f` | Format File | File buffer |
+| `c v` | Select Python Interpreter | Python buffer |
+| `c d` | Show Diagnostics | File buffer |
 | `m` | Manage |  |
-| `?` | Keyboard shortcuts |  |
-| `t t` | New terminal tab | Neovim workspace |
-| `t r` | New terminal to the right | Neovim workspace |
-| `t b` | New terminal below | Neovim workspace |
-| `t u` | Terminal history | Focused terminal |
-| `t p` | Toggle terminal Pin | Focused terminal |
-| `l s` | Split side by side | Neovim workspace |
-| `l v` | Split top to bottom | Neovim workspace |
-| `l h` / `l Left` | Focus left |  |
-| `l j` / `l Down` | Focus down |  |
-| `l k` / `l Up` | Focus up |  |
-| `l l` / `l Right` | Focus right |  |
-| `l z` | Neovim zoom | Focused main split |
-| `l n` | Hide or restore Neovim | Preview open |
-| `l Z` | Zellij fullscreen | Zellij pane |
-| `l c` | Close split and move its tabs | Focused main split |
-| `l o` | Keep only this split and merge tabs | Focused main split |
-| `b b` | Switch Tab | Neovim workspace |
-| `b h` / `b Left` | Previous tab | Neovim workspace |
-| `b l` / `b Right` | Next tab | Neovim workspace |
-| `b p` | Move tab left |  |
-| `b n` | Move tab right |  |
-| `b m` | Move tab to split | File or terminal tab |
-| `b r` | Rename terminal tab | Focused terminal |
-| `b s` | Save current file | File buffer |
-| `b a` | Save all modified files | Neovim workspace |
-| `b x` | Close focused file, terminal, or preview |  |
-| `b ?` | Tab actions | File or terminal tab |
-| `w b` | Browse | RenormTerm project |
-| `w p` | Projects | RenormTerm project |
-| `w q` | Close Project | RenormTerm project |
-| `w s` | Stop Project | RenormTerm project |
+| `?` | Keyboard Shortcuts |  |
+| `t t` | New Terminal Tab | Editor workspace |
+| `t r` | New Terminal to the Right | Editor workspace |
+| `t b` | New Terminal Below | Editor workspace |
+| `t h` | Terminal History | Focused terminal |
+| `t p` | Toggle Terminal Pin | Focused terminal |
+| `l r` | Split Right | Editor workspace |
+| `l b` | Split Below | Editor workspace |
+| `l h` / `l Left` | Focus Left |  |
+| `l j` / `l Down` | Focus Down |  |
+| `l k` / `l Up` | Focus Up |  |
+| `l l` / `l Right` | Focus Right |  |
+| `l z` | Zoom Split | Focused split |
+| `l n` | Toggle Editor Workspace | Preview open |
+| `l Z` | Zoom Pane | Focused pane |
+| `l c` | Close Split and Move Its Tabs | Focused split |
+| `l o` | Keep Only This Split and Merge Tabs | Focused split |
+| `b b` | Switch Tab | Editor workspace |
+| `b h` / `b Left` | Previous Tab | Editor workspace |
+| `b l` / `b Right` | Next Tab | Editor workspace |
+| `b p` | Move Tab Left |  |
+| `b n` | Move Tab Right |  |
+| `b m` | Move Tab to Split | File or terminal tab |
+| `b r` | Rename Terminal Tab | Focused terminal |
+| `b s` | Save Current File | File buffer |
+| `b a` | Save All Modified Files | Editor workspace |
+| `b c` | Close Focused Item | File tab, terminal tab, or preview pane |
+| `b ?` | Tab Actions | File or terminal tab |
+| `w b` | Browse | Project |
+| `w p` | Switch Project | Project |
+| `w c` | Close Project | Project |
+| `w s` | Stop Project | Project |
 <!-- shortcuts:end -->
 
 Use `Space ?` or `:IdeHelp` for the in-editor reference. With a language

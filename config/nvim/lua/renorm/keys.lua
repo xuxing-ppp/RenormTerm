@@ -107,21 +107,21 @@ local function description(entry)
 end
 
 local function help()
-  local lines = { "Space in Normal mode  ·  Ctrl-r or optional F8 in Zellij", "" }
+  local lines = { "Space in Normal mode  ·  Ctrl-r or optional F8 in the workspace", "" }
   for _, entry in ipairs(registry.actions) do
     local keys = vim.list_extend({ entry[1] }, type(entry[5]) == "table" and entry[5] or {})
     lines[#lines + 1] = ("%-16s %s"):format(table.concat(keys, " / "), description(entry))
   end
   vim.list_extend(lines, { "", "Press Ctrl-r or F8 twice to pass it through.", "",
     "In an editor split, :q and :close move its tabs. The last editor split stays open.",
-    ":wq saves first. :only merges editor splits. :bd closes a file tab. :qa exits Neovim.", "", "File tree" })
+    ":wq saves first. :only merges editor splits. :bd closes a file tab. :qa exits the editor.", "", "File tree" })
   vim.list_extend(lines, files.shortcut_lines())
   vim.list_extend(lines, { "", "Preview target  Tree selection, current file, or the focused preview's source",
     "Enter edits text; binary documents follow p s. P uses p s. e edits source or views raw text.",
     "p p / p m choose a viewer explicitly." })
   vim.list_extend(lines, { "F in tree    Temporarily widen the sidebar", "",
-    "Lazygit G opens the GitHub menu. Choose Publish to publish the current repository.",
-    "Ctrl-\\ Ctrl-n browses the terminal buffer. i returns to input. t u opens tmux history.",
+    "In the Git panel, G opens the GitHub menu. Choose Publish to publish the current repository.",
+    "Ctrl-\\ Ctrl-n browses the terminal buffer. i returns to input. t h opens terminal history.",
     ":IdeTerminalPin keeps the current terminal. :IdeTerminalRename names it.",
   })
   if vim.uv.os_uname().sysname == "Darwin" then

@@ -559,8 +559,8 @@ def lifecycle(manager, source, destination):
                lambda: not popup_process(manager, project, "stop")
                and manager.client_count(project) == 2 and not first.exited() and not second.exited())
     first.resize(28, 100)
-    first.keys(b"\x12wq")
-    eventually("Ctrl-r w q exited the originating client", first.exited)
+    first.keys(b"\x12wc")
+    eventually("Ctrl-r w c exited the originating client", first.exited)
     assert first.result == 0 and not second.exited()
     eventually("the other client was retained", lambda: manager.client_count(project) == 1)
 
@@ -687,7 +687,7 @@ def lifecycle(manager, source, destination):
     assert manager.editor(project, "index(getline(1,'$'), 'old-terminal-line-1')") != "-1"
     third.keys(b"q")
     eventually("q restores Terminal mode after wheel history", lambda: manager.editor(project, "mode()") == "t")
-    for entry, close in ((b"\x12tu", b"q"), (b"\x12tu", b"\x1b"), (wheel, b"\x1b")):
+    for entry, close in ((b"\x12th", b"q"), (b"\x12th", b"\x1b"), (wheel, b"\x1b")):
         third.output = b""
         third.keys(entry)
         eventually("entered history", lambda: b"Terminal History" in third.output)
@@ -769,7 +769,7 @@ def lifecycle(manager, source, destination):
     assert (tab_column(manager, project, "PTY terminal") < tab_column(manager, project, file.name)) == (
         saved_order.index({"id": terminal}) < saved_order.index({"file": str(file)})
     )
-    fourth.keys(b"\x12wq")
+    fourth.keys(b"\x12wc")
     eventually("the reopened project closed again", fourth.exited)
     assert fourth.result == 0
 
@@ -786,7 +786,7 @@ def lifecycle(manager, source, destination):
                lambda: manager.editor(project, "expand('%:t')") == file.name
                and manager.editor(project, tree_windows) == "0")
     assert not manager.terminals(project)
-    fifth.keys(b"\x12wq")
+    fifth.keys(b"\x12wc")
     eventually("the file-only project closed again", fifth.exited)
     assert fifth.result == 0
     manager.pick = lambda *_args, **_kwargs: "confirm"

@@ -13,6 +13,13 @@ import time
 import tty
 
 
+# Kept beside the control protocol so its keys stay in sync with the shared
+# registry; tests/project-unit.py checks both.
+PROJECT_KEYS = {
+    b"folder": b"wb", b"recent": b"wp", b"close": b"wc", b"stop": b"ws",
+}
+
+
 def write_all(fd, value):
     while value:
         value = value[os.write(fd, value):]
@@ -88,7 +95,7 @@ class Client:
                         b"popup": b"\x1b[20~", b"left": b"\x1b[15~",
                         b"down": b"\x1b[17~", b"up": b"\x1b[18~",
                         b"right": b"\x1b[21~", b"zoom": b"\x1b[23~",
-                        b"folder": b"wb", b"recent": b"wp", b"close": b"wq", b"stop": b"ws",
+                        **PROJECT_KEYS,
                     }.get(request)
                     if key is not None:
                         write_all(self.master, b"\x12" + key)

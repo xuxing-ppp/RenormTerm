@@ -749,7 +749,7 @@ class Manager:
                 return provided
             if not provided and len(records) == 1 and self.client_count(name) == 1:
                 return next(iter(records))
-        raise RuntimeError("Cannot identify the originating client. Use Ctrl-r w b or Ctrl-r w p to switch, or Ctrl-r w q to close.")
+        raise RuntimeError("Cannot identify the originating client. Use Ctrl-r w b or Ctrl-r w p to switch, or Ctrl-r w c to close.")
 
     def open(self, directory):
         name = self.project_for(directory, opening=True)
@@ -1082,7 +1082,7 @@ class Manager:
             with self.locked():
                 count = self.client_count(name)
                 if not token and (count is None or count or self.client_records(name)):
-                    raise RuntimeError("Use Ctrl-r w q in the project to close the current client")
+                    raise RuntimeError("Use Ctrl-r w c in the project to close the current client")
             if token and count is not None and count > 1:
                 self.leave_client(name, token, count, destination=destination)
                 return
