@@ -983,6 +983,17 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
 
         state.write_text(json.dumps({"root": str(checkout.resolve())}))
         self.assertNotIn("--upgrade", run())
+
+        original = Path(env["TMPDIR"]) / "original-state/renormterm"
+        original.mkdir(parents=True)
+        (original / "deployment.json").write_text(
+            json.dumps({"application_owner": "renormterm", "artifact_id": identity}))
+        env["RENORM_ORIGINAL_XDG_STATE_HOME"] = str(original.parent)
+        env["XDG_STATE_HOME"] = str(Path(env["TMPDIR"]) / "unused-state")
+        self.assertNotIn("--upgrade", run())
+        (original / "deployment.json").write_text(
+            json.dumps({"application_owner": "renormterm", "artifact_id": "0" * 64}))
+        self.assertIn("--upgrade", run())
         self.assertEqual(list(Path(env["TMPDIR"]).glob("renorm-local.*")), [])
 
 

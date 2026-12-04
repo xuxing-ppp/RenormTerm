@@ -16,9 +16,9 @@ stable release:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh \
-  -o /tmp/renorm-install.sh
-sh /tmp/renorm-install.sh --dry-run
-sh /tmp/renorm-install.sh --preset minimal
+  | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh \
+  | sh -s -- --preset minimal
 ```
 
 The same script can be piped to `sh -s --`. It opens the controlling terminal
@@ -30,8 +30,10 @@ Install a specific release with `--version`. The bootstrap uses tag
 `renormterm-VERSION.tar.gz.sha256`:
 
 ```sh
-sh /tmp/renorm-install.sh --version 0.1.0 --dry-run
-sh /tmp/renorm-install.sh --version 0.1.0 --preset minimal
+curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh \
+  | sh -s -- --version 0.1.0 --dry-run
+curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh \
+  | sh -s -- --version 0.1.0 --preset minimal
 ```
 
 Without `--version`, the bootstrap resolves the latest stable GitHub
@@ -125,7 +127,8 @@ For a managed installation created before these commands were bundled, use the
 release bootstrap with `--upgrade`:
 
 ```sh
-sh /tmp/renorm-install.sh --upgrade
+curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh \
+  | sh -s -- --upgrade
 ```
 
 ## Lossless checkout migration
@@ -136,8 +139,13 @@ so persistent tasks can finish, then run the release bootstrap from a trusted
 checkout or use the downloaded script:
 
 ```sh
-sh /tmp/renorm-install.sh --dry-run
-sh /tmp/renorm-install.sh
+# from the trusted checkout
+sh ./install.sh --dry-run
+sh ./install.sh
+
+# or from the published bootstrap
+curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh \
+  | sh -s -- --dry-run
 ```
 
 Migration requires a compatible private runtime and unchanged dependency
@@ -228,6 +236,9 @@ scripts/deploy-local.sh
 scripts/deploy-local.sh --yes
 scripts/deploy-local.sh --interactive
 ```
+
+Run it from an external terminal, not inside a RenormTerm workspace. An active
+or unverified workspace or persistent terminal blocks the switch.
 
 The wrapper selects the operation automatically:
 

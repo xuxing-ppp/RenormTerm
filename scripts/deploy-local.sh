@@ -6,8 +6,17 @@ umask 077
 fail() { printf 'renorm deploy-local: %s\n' "$*" >&2; exit 1; }
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-state=${XDG_STATE_HOME:-$HOME/.local/state}
-case "$state" in /*) ;; *) state=$HOME/.local/state ;; esac
+home=$HOME
+if [ "$(uname -s)" = Darwin ] && [ -n "${RENORM_OUTER_HOME:-}" ]; then
+    home=$RENORM_OUTER_HOME
+fi
+if [ "${RENORM_ORIGINAL_XDG_STATE_HOME+set}" = set ]; then
+    state=$RENORM_ORIGINAL_XDG_STATE_HOME
+else
+    state=${XDG_STATE_HOME:-}
+fi
+[ -n "$state" ] || state=$home/.local/state
+case "$state" in /*) ;; *) state=$home/.local/state ;; esac
 manifest=$state/renormterm/deployment.json
 
 for option in "$@"; do

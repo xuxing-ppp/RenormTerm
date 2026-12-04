@@ -53,6 +53,9 @@ scripts/deploy-local.sh
 scripts/deploy-local.sh --yes
 ```
 
+Run this from an external terminal. An active workspace or persistent terminal
+blocks the application switch.
+
 The wrapper selects first installation, checkout migration, Application
 Upgrade or an unchanged repeat deployment automatically. It adds `--upgrade`
 only for a different managed artifact. A build that changes only application
@@ -287,12 +290,12 @@ terminal. Use `--tmux-only` to run without Zellij.
 
 ## Ubuntu host regression
 
-Run the Ubuntu host regression from the candidate commit in a separate Git
-worktree. Give the tests a copy of the installed editor runtime, since the
-existing test harness links its runtime path to the provided directory. The copy
-rebases internal symlinks and rejects links that escape the runtime. Keep the
-current systemd user session and omit `--record` to preserve the deployed
-verification receipt.
+Run the Ubuntu host regression from the candidate checkout. The test harness
+creates isolated projects, sockets, session identifiers and systemd scopes,
+and gives the tests a copy of the installed editor runtime. The copy rebases
+internal symlinks and rejects links that escape the runtime. Keep the current
+systemd user session and omit `--record` to preserve the deployed verification
+receipt.
 
 ```bash
 (
@@ -303,10 +306,15 @@ verification receipt.
     test -r /sys/fs/cgroup/cgroup.controllers
     tmp=$(mktemp -d)
     trap 'rm -rf -- "$tmp"' EXIT
-    mkdir -p "$tmp/data/renormterm" "$tmp/home"
+    mkdir -p "$tmp/data/renormterm" "$tmp/home" "$tmp/run" "$tmp/tmp"
+    chmod 700 "$tmp/run" "$tmp/tmp"
     python3 -B tests/runtime_copy.py "$runtime" "$tmp/data/renormterm/runtime"
     export HOME="$tmp/home" XDG_DATA_HOME="$tmp/data"
     export XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
+    export TMPDIR="$tmp/tmp"
+    # Keep XDG_RUNTIME_DIR on the user manager for systemctl; isolate RenormTerm
+    # sockets and runtime files through RENORM_ORIGINAL_XDG_RUNTIME_DIR.
+    export RENORM_ORIGINAL_XDG_RUNTIME_DIR="$tmp/run"
     export RENORM_DATA="$XDG_DATA_HOME/renormterm/runtime"
     python3 -B tests/dependencies.py
     python3 -B tests/project-unit.py
@@ -315,6 +323,10 @@ verification receipt.
     python3 -B tests/project-host.py
 )
 ```
+
+Do not run from a second worktree. Run the tests from the candidate checkout;
+the harness derives project and session identities from its own temporary
+paths, so the real deployment and recovery records stay untouched.
 
 ## Verify automatic terminal reclamation
 

@@ -30,9 +30,9 @@ Normal use installs a verified GitHub Release:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh \
-  -o /tmp/renorm-install.sh
-sh /tmp/renorm-install.sh --dry-run
-sh /tmp/renorm-install.sh --preset minimal
+  | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh \
+  | sh -s -- --preset minimal
 ```
 
 Install a specific version with `--version 0.1.0`. Use `--yes` for unattended

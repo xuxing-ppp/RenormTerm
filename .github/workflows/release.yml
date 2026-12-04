@@ -50,6 +50,9 @@ jobs:
 
   build:
     needs: version
+    permissions:
+      actions: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -108,7 +111,8 @@ jobs:
         with:
           name: release-${{ matrix.label }}
           path: |
-            dist/renormterm-$VERSION.tar.gz*
+            dist/renormterm-${{ env.VERSION }}.tar.gz
+            dist/renormterm-${{ env.VERSION }}.tar.gz.sha256
             dist/artifact-id.txt
           if-no-files-found: error
 
