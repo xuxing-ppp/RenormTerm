@@ -2480,6 +2480,28 @@ def _finalize_package_cleanup(app, data):
     _discard_package_journal(app, data)
 
 
+def _package_install_committed(app, token):
+    """Prove a managed install committed from its manifest and configuration.
+
+    A pending token alone is ambiguous for a checkout install because a
+    package-only operation can leave the manifest bytes unchanged.  Managed
+    activation always records a new manifest, so the token's manifest digest
+    and the reviewed configuration target identify the commit boundary.
+    """
+    if token.get("state") != "installing":
+        return False
+    current = app.manifest() if hasattr(app, "manifest") else {}
+    deployment = renorm_deployment.inspect(app, current)
+    if deployment["owner"] != "renormterm" or not deployment["registered"]:
+        return False
+    manifest = renorm_managed.manifest_bytes(app)
+    return bool(
+        manifest is not None
+        and token.get("manifest") == hashlib.sha256(manifest).hexdigest()
+        and _config_digest_value(renorm_config.snapshot(app)) == token.get("target")
+    )
+
+
 def _recover_package_transaction(app):
     journal = _package_journal(app)
     if not _lexists(journal):
@@ -2505,9 +2527,12 @@ def _recover_package_transaction(app):
             # can legitimately be unchanged by a package-only removal.
             _package_transaction_identity(data, token)
             if token.get("state") != "committed":
-                raise RuntimeError(
-                    "Cannot prove whether the interrupted package install committed; "
-                    "the install token, journal and backups were preserved")
+                if not _package_install_committed(app, token):
+                    raise RuntimeError(
+                        "Cannot prove whether the interrupted package install committed; "
+                        "the install token, journal and backups were preserved")
+                token = dict(token, state="committed")
+                _write_package_token(app, token)
             _finalize_package_cleanup(app, data)
             return
         if state in ("installed", "cleanup"):

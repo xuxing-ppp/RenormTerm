@@ -471,6 +471,110 @@ esac
         app.renorm_config.save(app, app.renorm_config.Catalog(app.ROOT).default_config())
         return app.manifest()["artifact_id"]
 
+    def test_managed_package_token_installing_uses_committed_manifest_evidence(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True), patch.object(managed, "check_inactive"):
+            self.lifecycle_fixture(app)
+            maintenance = app.renorm_maintenance
+            digest = deployment.sha256(app.renorm_config.snapshot(app))
+            txid = "a" * 32
+            root = app.DATA / (".package-txn-" + txid)
+            root.mkdir(parents=True)
+            maintenance._write_package_journal(app, {
+                "version": 1, "state": "installing", "txid": txid, "root": str(root),
+                "base": digest, "target": digest,
+                "entries": [], "shared": [], "private": [], "mason": [],
+            })
+            maintenance._write_package_token(app, {
+                "version": 1, "state": "installing", "base": digest, "target": digest,
+                "txid": txid,
+                "manifest": deployment.sha256(app.MANIFEST.read_bytes()),
+            })
+            with managed.using_root(app, Path(app.manifest()["root"])), maintenance.locked(app):
+                pass
+            self.assertFalse(maintenance._package_journal(app).exists())
+            self.assertFalse(maintenance._package_token(app).exists())
+            self.assertFalse(root.exists())
+
+    def test_managed_package_token_installing_before_manifest_stays_conservative(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True), patch.object(managed, "check_inactive"):
+            self.lifecycle_fixture(app)
+            maintenance = app.renorm_maintenance
+            digest = deployment.sha256(app.renorm_config.snapshot(app))
+            txid = "b" * 32
+            root = app.DATA / (".package-txn-" + txid)
+            root.mkdir(parents=True)
+            maintenance._write_package_journal(app, {
+                "version": 1, "state": "installing", "txid": txid, "root": str(root),
+                "base": digest, "target": digest,
+                "entries": [], "shared": [], "private": [], "mason": [],
+            })
+            maintenance._write_package_token(app, {
+                "version": 1, "state": "installing", "base": digest, "target": digest,
+                "txid": txid, "manifest": deployment.sha256(b"uncommitted manifest"),
+            })
+            with managed.using_root(app, Path(app.manifest()["root"])):
+                with self.assertRaisesRegex(RuntimeError, "Cannot prove"):
+                    with maintenance.locked(app):
+                        pass
+            self.assertTrue(maintenance._package_journal(app).exists())
+            self.assertTrue(maintenance._package_token(app).exists())
+            self.assertTrue(root.exists())
+
+    def test_managed_package_token_before_manifest_restores_activation_and_keeps_evidence(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        target = self.altered_artifact("package-before-manifest", "config/tmux.conf")
+        with patch.dict(os.environ, env, clear=True), patch.object(managed, "check_inactive"):
+            self.lifecycle_fixture(app)
+            maintenance = app.renorm_maintenance
+            current = app.manifest()
+            metadata = deployment.artifact_metadata(deployment.read_json(target, deployment.ARTIFACT))
+            root = managed.stage(app, target, metadata, dry_run=False)
+            targets = app.paths(root)
+            info = dict(current, root=str(root), artifact_id=metadata["artifact_id"],
+                        previous_artifact_id=current["artifact_id"],
+                        links={str(path): str(dest) for path, dest in targets.items()})
+            record = deployment.canonical(info)
+            replace = app.replace_file
+
+            def interrupt(path, data, mode):
+                if path == app.MANIFEST:
+                    raise OSError("manifest write interrupted")
+                replace(path, data, mode)
+
+            with patch.object(app, "replace_file", side_effect=interrupt):
+                with self.assertRaisesRegex(OSError, "manifest write interrupted"):
+                    managed.activate(app, current, targets, record, app.RollbackStack(), managed=True)
+            self.assertTrue(managed.pending(app))
+            digest = deployment.sha256(app.renorm_config.snapshot(app))
+            txid = "c" * 32
+            package_root = app.DATA / (".package-txn-" + txid)
+            package_root.mkdir(parents=True)
+            maintenance._write_package_journal(app, {
+                "version": 1, "state": "installing", "txid": txid,
+                "root": str(package_root), "base": digest, "target": digest,
+                "entries": [], "shared": [], "private": [], "mason": [],
+            })
+            maintenance._write_package_token(app, {
+                "version": 1, "state": "installing", "base": digest, "target": digest,
+                "txid": txid, "manifest": deployment.sha256(record),
+            })
+            with managed.using_root(app, Path(current["root"])):
+                with self.assertRaisesRegex(RuntimeError, "Cannot prove"):
+                    with maintenance.locked(app):
+                        pass
+            self.assertFalse(managed.pending(app))
+            self.assertEqual(app.manifest(), current)
+            self.assertEqual({path: str(path.readlink()) for path in targets},
+                             {path: str(dest) for path, dest in app.paths(Path(current["root"])).items()})
+            self.assertTrue(maintenance._package_journal(app).exists())
+            self.assertTrue(maintenance._package_token(app).exists())
+            self.assertTrue(package_root.exists())
+
     def test_application_only_switch_rollback_retention_cleanup_and_uninstall(self):
         env = self.isolated()
         app = self.load_app(env)
