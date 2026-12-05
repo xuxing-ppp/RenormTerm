@@ -93,6 +93,10 @@ esac
 
 class MaintenanceTests(unittest.TestCase):
     def setUp(self):
+        # The transaction fixtures invoke the installer without a terminal.
+        stdin = patch.object(sys.stdin, "isatty", return_value=False)
+        stdin.start()
+        self.addCleanup(stdin.stop)
         self.directory = TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.base = Path(self.directory.name)
@@ -2549,7 +2553,9 @@ with patch.object(Path, "rename", interrupted):
             self.assertEqual(self.deps().mason_record("clangd"), owner)
 
             plan = review()
-            with patch.object(self.app, "editor_check", side_effect=RuntimeError("fixture failure")), \
+            with patch.object(sys.stdin, "isatty", return_value=True), \
+                    patch("builtins.input", side_effect=AssertionError("Apply already approved")), \
+                    patch.object(self.app, "editor_check", side_effect=RuntimeError("fixture failure")), \
                     self.assertRaisesRegex(RuntimeError, "fixture failure"):
                 maintenance.apply_package_uninstall(self.app, plan)
             self.assertEqual(receipt.read_bytes(), before)

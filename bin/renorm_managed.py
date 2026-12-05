@@ -525,6 +525,8 @@ def deploy_locked(app, source, metadata, options, maintenance):
         if any(link_value(path) != str(target) for path, target in targets.items()):
             raise RuntimeError("Registered application links are incomplete")
         print(f"Already deployed: {destination}")
+        if not options.dry_run:
+            app.verify_reclamation(app)
         return 0
     if current or app.RUNTIME_DATA.exists():
         check_inactive(app, maintenance, dry_run=True)
@@ -565,6 +567,7 @@ def deploy_locked(app, source, metadata, options, maintenance):
                          rollback, managed=True)
                 rollback.pop_all()
         (app.STATE / JOURNAL).unlink()
+        app.verify_reclamation(app)
         return 0
     if not options.dry_run and (current or app.RUNTIME_DATA.exists()):
         maintenance.deployment_reclaim(app)
@@ -856,6 +859,7 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
             maintenance._quarantine(app, obsolete)
     except (OSError, ValueError, RuntimeError) as error:
         print(f"Application switched. Cleanup can be retried: {error}", file=sys.stderr)
+    app.verify_reclamation(app)
     return 0
 
 

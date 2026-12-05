@@ -467,6 +467,7 @@ and [document previews](#document-previews) for their local keys.
 | `renorm manage rollback --dry-run` | Review switching back to the previous successful managed application. |
 | `renorm manage update --dry-run` | Refresh installed, enabled runtime dependencies without changing application code. In a checkout, commit local changes first. Add `--only NAME` to refresh a reviewed subset. |
 | `renorm manage doctor` | Check tool paths, versions, ownership and compatibility. Add `--full` for isolated functional checks. |
+| `renorm manage verify-reclaim` | Re-run isolated host verification for automatic terminal reclamation on Ubuntu. |
 | `renorm manage deps` | Inspect shared/private sources, duplicates, unused private tools and Mason ownership. Add `--json` for scripts. |
 | `renorm manage deps --migrate NAME=shared\|private` | Verify a target copy, switch the policy, then remove the old private or owned shared copy. |
 | `renorm manage deps --relocate-shared NAME` | Verify and reinstall a legacy shared release under `~/.local/opt/<tool>`. |

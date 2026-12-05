@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import fcntl
 import hashlib
+import json
 import inspect
 import os
 from pathlib import Path
@@ -206,7 +207,8 @@ def fingerprint(manager):
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         raise RuntimeError("pidfd signaling is unavailable")
     digest = hashlib.sha256(Path(__file__).read_bytes())
-    digest.update(Path(__file__).with_name("renorm_linux.py").read_bytes())
+    for name in ("renorm_linux.py", "renorm_reclaim_verify.py", "renorm_test_linux.py"):
+        digest.update(Path(__file__).with_name(name).read_bytes())
     for filename in ("config/shell/terminal.bash", "config/shell/rc.bash",
                      "config/shell/readline_state.c"):
         try:
@@ -252,11 +254,21 @@ def status(manager):
         if result.returncode:
             return False, "user systemd unavailable"
         receipt = manager.store / "reclaim-verified"
-        if receipt.is_symlink() or not receipt.is_file():
-            return False, "target host safety tests have not been recorded"
-        if receipt.read_text().strip() != fingerprint(manager):
+        present = receipt.is_file() and not receipt.is_symlink()
+        failure = manager.store / "reclaim-verification-error.json"
+        digest = fingerprint(manager) if present or failure.is_file() else None
+        if present and receipt.read_text().strip() == digest:
+            return True, "target host safety tests verified"
+        if failure.is_file() and not failure.is_symlink():
+            try:
+                error = json.loads(failure.read_text())
+                if error.get("fingerprint") in (None, digest) and isinstance(error.get("reason"), str):
+                    return False, "last verification failed: " + error["reason"]
+            except (OSError, ValueError, AttributeError):
+                pass
+        if present:
             return False, "safety implementation or runtime has changed"
-        return True, "target host safety tests verified"
+        return False, "target host safety tests have not been recorded"
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         return False, str(error)
 

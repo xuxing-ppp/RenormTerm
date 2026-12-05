@@ -1779,6 +1779,13 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
             shutil.rmtree(temp)
         except OSError as error:
             print(f"Deployment completed. Could not remove {temp}: {error}", file=sys.stderr)
+    if scope is None and not getattr(options, "update", False):
+        verify_reclamation(application)
+
+
+def verify_reclamation(app):
+    from renorm_reclaim_verify import ensure
+    return ensure(app)
 
 
 def doctor(full=False):
@@ -2041,6 +2048,7 @@ Dependencies:
 
 Maintenance:
   doctor           Diagnose installation issues
+  verify-reclaim   Verify automatic terminal reclamation on Ubuntu
   clean            Clean unused resources
 
 Advanced diagnostics:
@@ -2050,11 +2058,11 @@ Advanced diagnostics:
 Run renorm manage <command> --help for details."""
 
 MANAGE_COMMANDS = ("install", "deploy", "upgrade", "rollback", "update", "uninstall", "deps", "python", "doctor",
-                   "clean", "graphics-check", "test-reap")
+                   "clean", "graphics-check", "test-reap", "verify-reclaim")
 # Transitional forwarding only: keep for one release cycle so the previous
 # installer/update entry points can reach the new namespace. Remove once
 # upgrades from deployments before this change are no longer supported.
-LEGACY_MANAGE = set(MANAGE_COMMANDS) - {"deploy", "upgrade", "rollback"}
+LEGACY_MANAGE = set(MANAGE_COMMANDS) - {"deploy", "upgrade", "rollback", "verify-reclaim"}
 
 
 def main():
@@ -2389,6 +2397,18 @@ def main():
             return manager().cli(action, args)
         if internal:
             return manager().internal(action, args)
+    if action == "verify-reclaim":
+        parser = argparse.ArgumentParser(prog="renorm manage verify-reclaim",
+                                         description="Verify automatic terminal reclamation on Ubuntu.")
+        parser.parse_args(args)
+        if not host.LINUX:
+            raise RuntimeError("Automatic terminal reclamation verification is available on Ubuntu")
+        app = sys.modules[__name__]
+        from renorm_reclaim_verify import ensure
+        with renorm_maintenance.locked(app):
+            if not renorm_deployment.inspect(app)["registered"]:
+                raise RuntimeError("Run verification from the active RenormTerm deployment")
+            return int(not ensure(app, force=True))
     if action == "doctor":
         parser = argparse.ArgumentParser(prog="renorm manage doctor",
                                          description="Diagnose installation issues.")

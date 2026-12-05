@@ -295,8 +295,7 @@ Run the Ubuntu host regression from the candidate checkout. The test harness
 creates isolated projects, sockets, session identifiers and systemd scopes,
 and gives the tests a copy of the installed editor runtime. The copy rebases
 internal symlinks and rejects links that escape the runtime. Keep the current
-systemd user session and omit `--record` to preserve the deployed verification
-receipt.
+systemd user session and run the regression without `--record` to preserve the deployed receipt.
 
 ```bash
 (
@@ -325,29 +324,33 @@ receipt.
 )
 ```
 
+If a shared preview tool launcher refers to `$HOME`, give the temporary
+home its own copy of that tool. The archive upgrade fixture uses the
+`ee0c33a` baseline from Git history.
+
 Do not run from a second worktree. Run the tests from the candidate checkout;
 the harness derives project and session identities from its own temporary
 paths, so the real deployment and recovery records stay untouched.
 
+The archive fixture reports the pane and scope state if terminal startup
+fails. The previously reported `Terminal did not enter its process scope`
+error remains under observation. Keep these diagnostics if it recurs.
+
 ## Verify automatic terminal reclamation
 
-Run these checks on the target Ubuntu host with the installed runtime,
-a working user systemd manager and cgroup v2.
+Ubuntu deployments check the receipt after activation. To re-run the
+same checks from the active installation, use:
 
 ```bash
-python3 -B tests/project-unit.py
-bash tests/workspace-ui.sh
-python3 -B tests/project-host.py --record
+renorm manage verify-reclaim
 renorm manage doctor
 ```
 
-The host test creates isolated projects, sockets, PTYs and systemd scopes.
-It checks client isolation, disconnect and recovery, process classification,
-final terminal output, and thaw after worker death or timeout. With
-`--record`, it writes the current host’s verification record only when
-every check passes. Omit the flag for a test run that leaves the record
-alone. See [terminal reclamation](architecture.md#terminal-reclamation)
-for the safety checks and fallback.
+The published verifier uses isolated tmux sessions, PTYs and systemd scopes
+to check Readline input, process ownership, saved output and recovery after
+freezing. It needs a working user systemd manager and cgroup v2. The
+development host regression also exercises the editor and a real archive
+upgrade. Its `--record` option forwards to the installed verification command.
 
 ## Clipboard acceptance
 

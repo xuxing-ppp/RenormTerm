@@ -2727,6 +2727,7 @@ def apply_package_uninstall(app, plan):
                 "path": str(_package_token(app)), "previous": None,
                 "base": base, "target": target, "txid": data["txid"],
             })
+        options.yes = True
         if expected_signature and "clangd" in expected_signature:
             options.reviewed_clangd = expected_signature["clangd"]
         if installation is not None:
@@ -2852,6 +2853,7 @@ def apply_package_repair(app, plan):
     options = _install_options(
         config, update=bool(plan.get("update")), expected_config=current,
         pilot=True, repair=[item["name"] for item in plan.get("items") or []])
+    options.yes = True
     app.install(options, refresh=list(plan.get("refresh_private") or []),
                 refresh_shared=list(plan.get("refresh_shared") or []))
     return plan

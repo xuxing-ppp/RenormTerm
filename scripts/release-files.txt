@@ -23,6 +23,7 @@ bin/renorm_platform.py
 bin/renorm_prompt.py
 bin/renorm_python.py
 bin/renorm_reclaim.py
+bin/renorm_reclaim_verify.py
 bin/renorm_test.py
 bin/renorm_test_linux.py
 config/lazygit/config.yml

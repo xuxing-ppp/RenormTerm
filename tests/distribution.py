@@ -80,6 +80,7 @@ class DistributionTests(unittest.TestCase):
         with tarfile.open(self.archive) as tar:
             self.assertIn("renormterm/config/nvim/lua/renorm/clipboard.lua", tar.getnames())
             self.assertIn("renormterm/config/shell/readline_state.c", tar.getnames())
+            self.assertIn("renormterm/bin/renorm_reclaim_verify.py", tar.getnames())
 
     def test_official_ignores_worktree_and_local_records_dirty_payload(self):
         clean = self.build("local", "clean")
@@ -169,6 +170,7 @@ class DistributionTests(unittest.TestCase):
             sys.modules[loader.name] = app
             loader.exec_module(app)
         self.addCleanup(sys.modules.pop, loader.name)
+        app.verify_reclamation = Mock(return_value=True)
         return app
 
     def test_checkout_legacy_manifest_and_external_ownership(self):
@@ -611,6 +613,13 @@ esac
     def test_application_only_switch_rollback_retention_cleanup_and_uninstall(self):
         env = self.isolated()
         app = self.load_app(env)
+        checked_versions = []
+
+        def verification_failed(active):
+            checked_versions.append(active.manifest()["artifact_id"])
+            return False
+
+        app.verify_reclamation.side_effect = verification_failed
         upgrades = [self.altered_artifact(label, "config/tmux.conf")
                     for label in ("second", "third", "fourth")]
         with patch.dict(os.environ, env, clear=True), patch.object(
@@ -619,6 +628,7 @@ esac
             managed, "runtime_compatible", return_value=True
         ):
             initial = self.lifecycle_fixture(app)
+            self.assertEqual(checked_versions, [initial])
             config = app.renorm_config.snapshot(app)
             runtime = app.RUNTIME_DATA.stat().st_ino
             with patch.object(app, "setup_runtime", side_effect=AssertionError("application-only switch copied runtime")):
@@ -629,6 +639,7 @@ esac
                     self.assertEqual(app.manifest()["artifact_id"], initial)
                     activity.side_effect = None
                     managed.deploy(app, self.managed_options(upgrade=True, dry_run=True))
+                    self.assertEqual(checked_versions, [initial])
                     self.assertEqual(app.manifest()["artifact_id"], initial)
                     managed.deploy(app, self.managed_options(upgrade=True))
                 second = app.manifest()["artifact_id"]
@@ -642,6 +653,7 @@ esac
                     managed.rollback_version(app, self.managed_options())
                 self.assertEqual(app.manifest()["artifact_id"], initial)
                 self.assertEqual(app.manifest()["previous_artifact_id"], second)
+                self.assertEqual(checked_versions, [initial, second, second, initial])
                 for target in upgrades[1:]:
                     with managed.using_root(app, target):
                         managed.deploy(app, self.managed_options(upgrade=True))

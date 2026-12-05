@@ -316,6 +316,53 @@ class WorkspaceRuntimeTests(unittest.TestCase):
                     else:
                         self.assertTrue(reclaim.status(self.manager)[0])
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux host safety receipt")
+    def test_receipt_reuse_and_failed_forced_verification(self):
+        import renorm_reclaim_verify as verify
+
+        app = self.manager.app
+        app.host = SimpleNamespace(MANAGED=True)
+        app.manager = lambda: self.manager
+        app.restore_systemd_runtime = lambda: None
+        app.CONFIG = self.base / "config"
+        app.manifest = lambda: {"root": str(ROOT), "python": sys.executable}
+        app.editor_env = os.environ.copy
+        receipt = self.manager.store / "reclaim-verified"
+        completed = subprocess.CompletedProcess([], 0, stdout=b"fixture runtime version")
+        with patch("renorm_python.select_python", return_value=sys.executable), \
+                patch.object(reclaim.subprocess, "run", return_value=completed):
+            digest = reclaim.fingerprint(self.manager)
+            receipt.write_text(digest + "\n")
+            with patch.object(verify, "_query", return_value=(True, "", digest, {})), \
+                    patch.object(verify.subprocess, "Popen") as worker:
+                self.assertTrue(verify.ensure(app))
+                worker.assert_not_called()
+            self.assertEqual(receipt.read_text(), digest + "\n")
+
+            def unavailable(*args, **kwargs):
+                self.assertFalse(receipt.exists())
+                return False, "cc is unavailable", digest, {}
+
+            with patch.object(verify, "_query", side_effect=unavailable):
+                self.assertFalse(verify.ensure(app, force=True))
+            self.assertFalse(receipt.exists())
+            self.assertEqual(reclaim.status(self.manager),
+                             (False, "last verification failed: cc is unavailable"))
+
+            tools = {"tmux": "/usr/bin/tmux"}
+            with patch.object(verify, "_query", return_value=(False, "", digest, tools)), \
+                    patch.object(verify.subprocess, "Popen") as process:
+                child = process.return_value.__enter__.return_value
+                child.communicate.side_effect = [subprocess.TimeoutExpired("fixture", 0), ("", None)]
+                self.assertFalse(verify.ensure(app))
+                child.terminate.assert_called_once()
+            self.assertFalse(receipt.exists())
+            self.assertIn("verification exceeded its 180-second limit", reclaim.status(self.manager)[1])
+        app.host.MANAGED = False
+        with patch.object(verify, "_query") as query:
+            self.assertTrue(verify.ensure(app, force=True))
+            query.assert_not_called()
+
     def rows(self, sessions, panes, clients=None, tasks=None):
         calls = []
         clients = clients or {}
@@ -463,7 +510,7 @@ class CliTests(unittest.TestCase):
             env.pop("ZELLIJ", None)
             env.pop("TMUX", None)
             return subprocess.run([sys.executable, "-B", str(ROOT / "bin/renorm"), *args],
-                                  capture_output=True, text=True, env=env, timeout=60, cwd=cwd)
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=60, cwd=cwd)
 
     def test_main_help_is_hierarchical_and_side_effect_free(self):
         with tempfile.TemporaryDirectory(prefix="rt-help-", dir="/tmp") as directory:
@@ -486,6 +533,9 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn("Installation:", result.stdout)
         self.assertIn("graphics-check", result.stdout)
+        result = self.run_cli("manage", "verify-reclaim", "--help")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("usage: renorm manage verify-reclaim", result.stdout)
         result = self.run_cli("manage", "test-reap", "--help")
         self.assertEqual(result.returncode, 0)
         self.assertIn("usage: renorm manage test-reap", result.stdout)

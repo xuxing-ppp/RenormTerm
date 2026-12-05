@@ -82,6 +82,12 @@ These are separate operations:
 | Application Upgrade | `renorm manage upgrade` | Replaces the RenormTerm application with a newer verified artifact. Managed releases keep the active and previous versions. |
 | Runtime Update | `renorm manage update` | Refreshes installed, enabled runtime dependencies for the current application. It does not install missing optional tools or change application code. |
 
+On Ubuntu, successful Install, Deploy, Upgrade and Rollback check the
+automatic terminal reclamation receipt. A missing or stale receipt triggers
+isolated host verification with a three-minute limit. If verification fails, the application remains
+usable with automatic reclamation disabled. Run `renorm manage doctor` for
+the status and `renorm manage verify-reclaim` to recheck.
+
 Review either operation first:
 
 ```sh

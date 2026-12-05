@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated Ubuntu integration tests. --record enables reclamation after all checks pass."""
+"""Isolated Ubuntu integration tests. --record runs the installed reclamation verifier."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -30,6 +30,7 @@ ENTRY = ROOT / "bin/renorm"
 sys.path.insert(0, str(ENTRY.parent))
 import renorm_reclaim as reclaim
 import renorm_test
+from renorm_reclaim_verify import history_safety, input_safety, process_safety, send, terminal_status
 from renorm_display import ANSI, display_width
 from preview_session import preview_shortcuts
 
@@ -869,261 +870,12 @@ def lifecycle(manager, source, destination):
     return other
 
 
-def terminal_status(manager, identifier):
-    live = manager.live()
-    return manager.working(identifier, live.get(identifier)) if live is not None else None
-
-
-def send(manager, identifier, text):
-    result = manager.tmux("send-keys", "-t", "=" + identifier + ":", "-l", text)
-    assert result.returncode == 0, result.stderr
-    result = manager.tmux("send-keys", "-t", "=" + identifier + ":", "Enter")
-    assert result.returncode == 0, result.stderr
-
-
-def send_text(manager, identifier, text):
-    result = manager.tmux("send-keys", "-t", "=" + identifier + ":", "-l", text)
-    assert result.returncode == 0, result.stderr
-
-
-def send_key(manager, identifier, key):
-    result = manager.tmux("send-keys", "-t", "=" + identifier + ":", key)
-    assert result.returncode == 0, result.stderr
-
-
-def input_safety(manager, project):
-    """Readline editing must block reclamation even when FIONREAD is empty."""
-    with manager.locked(True) as data:
-        data["workspaces"][project]["closed"] = False
-    bare = manager.new_terminal(project)
-    typed = manager.new_terminal(project)
-    multiline = manager.new_terminal(project)
-    edited = manager.new_terminal(project)
-    cleared = manager.new_terminal(project)
-    raced = manager.new_terminal(project)
-    terminals = (bare, typed, multiline, edited, cleared, raced)
-    for identifier in terminals:
-        eventually("input test terminal reached a shell prompt",
-                   lambda: terminal_status(manager, identifier) == "IDLE")
-        eventually("Readline state is observable",
-                   lambda: reclaim.readline_state(manager, identifier) is not None)
-    send_text(manager, typed, "echo TYPED-NOT-SUBMITTED")
-    send_text(manager, multiline, "printf 'alpha")
-    send_key(manager, multiline, "Enter")
-    send_text(manager, multiline, "beta")
-    send_text(manager, edited, "abcdef")
-    send_key(manager, edited, "Left")
-    send_key(manager, edited, "Left")
-    send_key(manager, edited, "BSpace")
-    send_key(manager, edited, "Home")
-    send_text(manager, edited, "X")
-    send_text(manager, cleared, "discard")
-    send_key(manager, cleared, "C-c")
-    send_text(manager, raced, "echo RACE-NOT-SUBMITTED")
-    eventually("typed input is non-empty in Readline",
-               lambda: reclaim.readline_state(manager, typed).length > 0)
-    assert not reclaim.pending_input(manager.live()[typed][3])
-    eventually("multiline input is non-empty in Readline",
-               lambda: reclaim.readline_state(manager, multiline).length > 0)
-    eventually("edited input is non-empty in Readline",
-               lambda: reclaim.readline_state(manager, edited).length > 0)
-    eventually("cleared input returns to an empty Readline buffer",
-               lambda: reclaim.readline_state(manager, cleared).length == 0
-               and not reclaim.readline_state(manager, cleared).dirty)
-    eventually("race input is non-empty in Readline",
-               lambda: reclaim.readline_state(manager, raced).length > 0)
-    with manager.locked(True) as data:
-        data["workspaces"][project]["closed"] = True
-    manager.write_file(manager.store / "reclaim-verified", reclaim.fingerprint(manager) + "\n")
-    manager.reap_service(periodic=True)
-
-    def released(identifier):
-        live = manager.live()
-        return live is not None and identifier not in live and manager.scope("terminal", identifier) == set()
-
-    eventually("bare prompt was safely collected", lambda: released(bare), timeout=40)
-    eventually("cleared input was safely collected", lambda: released(cleared), timeout=40)
-    for identifier in (typed, multiline, edited, raced):
-        assert not released(identifier), "Readline editing input was released"
-        assert reclaim.input_retention(manager, identifier), identifier
-    print("Readline input retention checks passed.", flush=True)
-    for identifier in (typed, multiline, edited, raced):
-        send_key(manager, identifier, "C-c")
-        eventually("cleared Readline input becomes empty",
-                   lambda: reclaim.readline_state(manager, identifier).length == 0
-                   and not reclaim.readline_state(manager, identifier).dirty)
-    deadline = time.monotonic() + 120
-    while time.monotonic() < deadline:
-        manager.reap_service(periodic=True)
-        time.sleep(1)
-        if all(released(identifier) for identifier in (typed, multiline, edited, raced)):
-            break
-    for identifier in (typed, multiline, edited, raced):
-        eventually("cleared Readline terminal was safely collected",
-                   lambda: released(identifier), timeout=30)
-    (manager.store / "reclaim-verified").unlink(missing_ok=True)
-    manager.systemctl("stop", manager.reaper + ".timer", manager.reaper + ".service")
-
-
-def history_safety(manager, project):
-    """A dead, unsettled pane must not add tmux notices or duplicate history."""
-    with manager.locked(True) as data:
-        data["workspaces"][project]["closed"] = False
-    terminal = manager.new_terminal(project)
-    eventually("history terminal IDLE", lambda: terminal_status(manager, terminal) == "IDLE")
-    send(manager, terminal, "printf 'DEAD-PANE-MARKER\\n'")
-    eventually("history marker captured",
-               lambda: "DEAD-PANE-MARKER" in manager.capture(terminal))
-    manager.save_history(terminal)
-    saved = manager.history_path(terminal).read_text()
-    with manager.locked(True) as data:
-        data["workspaces"][project]["closed"] = True
-    assert manager.tmux("set-hook", "-gu", "pane-died").returncode == 0
-    send(manager, terminal, "exit")
-    eventually("history pane is dead before settlement",
-               lambda: (manager.live() or {}).get(terminal, (False, False))[1])
-    result = subprocess.run([manager.entry, "_terminal_history", terminal],
-                            capture_output=True, text=True, timeout=20)
-    assert result.returncode == 0, result.stderr
-    assert "Pane is dead" not in result.stdout, result.stdout[-300:]
-    assert result.stdout.count("DEAD-PANE-MARKER") == saved.count("DEAD-PANE-MARKER"), (
-        saved.count("DEAD-PANE-MARKER"), result.stdout.count("DEAD-PANE-MARKER"),
-        saved[-400:], result.stdout[-500:])
-    manager.reap()
-    manager.reap()
-    after = manager.history_path(terminal).read_text()
-    assert "Pane is dead" not in after
-    assert after.count("DEAD-PANE-MARKER") == saved.count("DEAD-PANE-MARKER")
-    print("Dead-pane history checks passed.", flush=True)
-
-
-def process_safety(manager, project):
-    with manager.locked() as data:
-        data["workspaces"][project]["closed"] = False
-        manager.write_index(data)
-    idle = manager.new_terminal(project)
-    short = manager.new_terminal(project)
-    foreground = manager.new_terminal(project)
-    stopped = manager.new_terminal(project)
-    pinned, repl, ssh, unknown, disowned, orphan = [manager.new_terminal(project) for _ in range(6)]
-    terminals = (idle, short, foreground, stopped, pinned, repl, ssh, unknown, disowned, orphan)
-    for identifier in terminals:
-        eventually(f"terminal {identifier} reached a certified shell prompt",
-                   lambda: terminal_status(manager, identifier) == "IDLE")
-    send(manager, idle, "printf 'retained-reclaim-output\\n'")
-    send(manager, short, "(sleep 4; printf 'final-background-output\\n') &")
-    send(manager, stopped, "sleep 120 & kill -STOP $!")
-    send(manager, foreground, "sleep 120")
-    send(manager, repl, "python3 -q")
-    send(manager, ssh, "ssh -F /dev/null -o 'ProxyCommand=sleep 120' example.invalid")
-    send(manager, unknown, "export RENORM_TEST_TEMPORARY=hold")
-    send(manager, disowned, "sleep 120 & disown")
-    send(manager, orphan, "sleep 120 & disown; exit")
-    eventually("the shell can exit while its task is still active",
-               lambda: manager.live()[orphan][1] and bool(manager.scope("terminal", orphan)))
-    eventually("unsupported temporary environment was classified UNKNOWN",
-               lambda: terminal_status(manager, unknown) == "UNKNOWN")
-    for identifier in (foreground, stopped, short, repl, ssh, disowned):
-        eventually("the live or stopped child was classified BUSY",
-                   lambda: terminal_status(manager, identifier) == "BUSY")
-    with manager.locked() as data:
-        data["terminals"][pinned]["pinned"] = True
-        data["workspaces"][project]["closed"] = True
-        manager.write_index(data)
-    # This receipt is isolated to the test deployment. The real one is written
-    # only after every check succeeds.
-    manager.write_file(manager.store / "reclaim-verified", reclaim.fingerprint(manager) + "\n")
-    manager.reap_service(periodic=True)
-    def released(identifier):
-        live = manager.live()
-        return live is not None and identifier not in live and manager.scope("terminal", identifier) == set()
-    eventually("the idle terminal was safely collected", lambda: released(idle), timeout=40)
-    try:
-        eventually("the completed task was collected", lambda: released(short), timeout=65)
-    except AssertionError:
-        identifiers = {"idle": idle, "short": short, "orphan": orphan}
-        for label, identifier in identifiers.items():
-            panes = manager.live() or {}
-            print(f"{label} {identifier}: pane={panes.get(identifier)}, state={terminal_status(manager, identifier)}",
-                  file=sys.stderr)
-        subprocess.run(["journalctl", "--user", "-u", manager.reaper + ".service",
-                        "--no-pager", "-n", "20"], check=False)
-        raise
-    assert "retained-reclaim-output" in manager.history(idle, live=False)
-    assert "final-background-output" in manager.history(short, live=False)
-    for identifier in (foreground, stopped, pinned, repl, ssh, unknown, disowned, orphan):
-        assert not released(identifier), "an active or pinned terminal was released"
-    (manager.store / "reclaim-verified").unlink()
-    manager.systemctl("stop", manager.reaper + ".timer", manager.reaper + ".service")
-    thaw_guard(manager, pinned)
-    stop_thaws(manager)
-    manager.prepare("stop", project)
-    for identifier in terminals:
-        assert manager.scope("terminal", identifier) == set()
-
-
-def thaw_guard(manager, identifier):
-    group, instance = manager.scope_info("terminal", identifier)
-    service = manager.reaper + "-probe"
-    intent = manager.store / "frozen-terminal.json"
-    try:
-        for mode in ("SIGKILL", "timeout"):
-            post = f"--property=ExecStopPost=:{ENTRY} _thaw_terminal"
-            options = ("--unit", service, "--property=Type=exec",
-                       "--property=RuntimeMaxSec=3s", "--property=TimeoutStopSec=2s", post)
-            subprocess.run(manager.worker_args(*options) + ["--", "sleep", "30"], check=True)
-            supervisor = manager.systemctl("show", "-P", "InvocationID", service + ".service").stdout.strip()
-            assert supervisor
-            with manager.locked():
-                manager.write_json(intent, {"id": identifier, "instance": instance, "worker": supervisor})
-                result = manager.systemctl("freeze", manager.unit("terminal", identifier))
-                assert result.returncode == 0 and reclaim.frozen(group)
-            signo = "SIGKILL" if mode == "SIGKILL" else "SIGSTOP"
-            result = manager.systemctl("kill", "--kill-whom=main", "-s", signo, service + ".service")
-            assert result.returncode == 0
-            eventually(f"the independent guard thawed the terminal after {mode}",
-                       lambda: not reclaim.frozen(group) and not intent.exists(), timeout=12)
-            assert manager.scope("terminal", identifier)
-    finally:
-        manager.systemctl("stop", service + ".service")
-        manager.systemctl("thaw", manager.unit("terminal", identifier))
-        intent.unlink(missing_ok=True)
-
-
-def stop_thaws(manager):
-    ready = manager.store / "stop-probe-ready"
-    terminated = manager.store / "stop-probe-terminated"
-    program = (
-        "import signal, sys; from pathlib import Path; "
-        "signal.signal(signal.SIGTERM, lambda *_: (Path(sys.argv[2]).touch(), sys.exit(0))); "
-        "Path(sys.argv[1]).touch(); signal.pause()"
-    )
-    fixture = subprocess.Popen(manager.scoped("stop-probe") +
-                               [sys.executable, "-c", program, ready, terminated])
-    try:
-        eventually("stop probe installed a signal handler", ready.exists)
-        scope, _ = manager.scope_info("stop-probe")
-        unit = manager.unit("stop-probe")
-        assert manager.systemctl("freeze", unit).returncode == 0 and reclaim.frozen(scope)
-        result = manager.systemctl("stop", unit)
-        if result.returncode:
-            assert "frozen" in result.stderr and reclaim.frozen(scope)
-            print("This systemd rejects stopping a frozen scope. Verified explicit thaw before stop.", flush=True)
-            manager.stop_scope("stop-probe")
-        else:
-            print("This systemd automatically thaws a frozen scope before stop.", flush=True)
-        assert terminated.exists(), "TERM handler should run after thaw"
-    finally:
-        manager.stop_scope("stop-probe")
-        fixture.wait(timeout=5)
-
-
 def managed_upgrade(base, runtime):
     """Exercise archive Upgrade with a real closed terminal and a periodic reaper."""
     from runtime_copy import copy_runtime
 
-    def run(*args):
-        result = subprocess.run(args, capture_output=True, text=True, timeout=120)
+    def run(*args, timeout=120):
+        result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
         assert result.returncode == 0, result.stdout + result.stderr
         return result.stdout.strip()
 
@@ -1131,7 +883,7 @@ def managed_upgrade(base, runtime):
     # runtime inputs when testing a committed candidate.
     package = (sys.executable, "-B", ROOT / "scripts/package_release.py", "build",
                "--output-dir", base / "archives")
-    old_archive = run(*package, "--official", "--version", "0.0.0", "--revision", "HEAD")
+    old_archive = run(*package, "--official", "--version", "0.0.0", "--revision", "ee0c33a")
     new_archive = run(*package, "--local")
     upgrade = base / "upgrade"
     upgrade.mkdir(mode=0o700)
@@ -1153,7 +905,21 @@ def managed_upgrade(base, runtime):
         source = upgrade / "project"
         source.mkdir()
         project = manager.project_for(source, opening=True)
-        terminal = run(entry, "_terminal_new", project)
+        try:
+            terminal = run(entry, "_terminal_new", project)
+        except AssertionError:
+            details = manager.tmux("list-panes", "-a", "-F",
+                                   "#{session_name} #{pane_id} #{pane_dead} #{pane_dead_status} #{pane_pid} #{pane_tty}")
+            print(f"Upgrade fixture panes: {details.stdout or details.stderr}", file=sys.stderr)
+            with manager.locked() as state:
+                for identifier in state["terminals"]:
+                    try:
+                        print(f"Upgrade fixture scope: {manager.scope_snapshot('terminal', identifier)!r}",
+                              file=sys.stderr)
+                        print(manager.capture(identifier)[-1500:], file=sys.stderr)
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                        print(f"Upgrade fixture diagnostics: {error}", file=sys.stderr)
+            raise
         try:
             eventually("installed terminal reached a verified prompt",
                        lambda: terminal_status(manager, terminal) == "IDLE"
@@ -1187,7 +953,7 @@ def managed_upgrade(base, runtime):
             assert manager.systemctl("is-active", service).stdout.strip() == "inactive"
             assert terminal_status(manager, terminal) == "IDLE"
             old = installed.manifest()["artifact_id"]
-            output = run(entry, "manage", "upgrade", "--archive", new_archive, "--yes")
+            output = run(entry, "manage", "upgrade", "--archive", new_archive, "--yes", timeout=320)
             assert "via the installed reaper" in output, output
             current = installed.manifest()
             assert current["artifact_id"] != old and current["previous_artifact_id"] == old
@@ -1209,9 +975,12 @@ def managed_upgrade(base, runtime):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--record", action="store_true", help="record the result in the actual RenormTerm state")
+    parser.add_argument("--record", action="store_true", help="run the installed reclamation verifier")
     args = parser.parse_args()
     deployment = load_app("renorm_deployment")
+    if args.record:
+        raise SystemExit(subprocess.call([deployment.ENTRY, "manage", "verify-reclaim"],
+                                         stdin=subprocess.DEVNULL))
     subprocess.run(["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL, check=True)
     if not deployment.RUNTIME_DATA.is_dir():
         raise SystemExit("Install the RenormTerm dependencies before running this test")
@@ -1235,7 +1004,10 @@ def main():
                 print("Readline input safety checks passed.", flush=True)
                 history_safety(manager, project)
                 print("Dead-pane history checks passed.", flush=True)
-                process_safety(manager, project)
+                terminals = process_safety(manager, project)
+                manager.prepare("stop", project)
+                for identifier in terminals:
+                    assert manager.scope("terminal", identifier) == set()
                 print("Process and recovery safety checks passed.", flush=True)
             finally:
                 for client in clients:
@@ -1254,11 +1026,6 @@ def main():
         managed_upgrade(base, deployment.RUNTIME_DATA)
         print("Managed Upgrade with an active periodic reaper passed.", flush=True)
         return
-    if args.record:
-        manager = deployment.manager()
-        with manager.locked():
-            manager.write_file(manager.store / "reclaim-verified", reclaim.fingerprint(manager) + "\n")
-        print("Host verification recorded.")
 
 
 if __name__ == "__main__":

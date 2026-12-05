@@ -200,9 +200,10 @@ choice letter executes that choice directly. Esc cancels.
 ## Terminal reclamation
 
 On Ubuntu, [host verification](development.md#verify-automatic-terminal-reclamation)
-enables automatic reclamation for the verified runtime. If verification
-fails or becomes stale, Close retains the shells and `renorm manage doctor`
-reports why. An explicit Close can release a verified idle shell with
+runs after installation and application switches when the current receipt
+is missing or stale. The verifier uses a private test slice, state and tmux
+socket. If verification fails or becomes stale, Close retains the shells
+and `renorm manage doctor` reports why. An explicit Close can release a verified idle shell with
 text still in its Readline buffer. Pin keeps the live shell for unsubmitted
 input, temporary shell state or work tracked on an external host or scheduler.
 Use the Pin action or `:IdeTerminalPin`. Use `:IdeTerminalRename` to name a tab.
