@@ -458,6 +458,10 @@ def fixture_runtime(source, destination):
 if __name__ == "__main__":
     if sys.platform != "darwin":
         raise SystemExit("This test requires macOS")
+    if sys.version_info < (3, 11):
+        raise SystemExit(
+            "project-darwin.py requires Python 3.11+ because it sets RENORM_PYTHON "
+            "to the interpreter running the test; select a supported Python")
     deployed = load_app()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runtime", type=Path, nargs="?", default=deployed.RUNTIME_DATA)
