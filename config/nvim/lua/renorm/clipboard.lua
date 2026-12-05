@@ -17,6 +17,7 @@ M.notify = notify
 -- Multiple provider calls make up one put/register operation.
 local pending = false
 local notified = false
+local mappings_installed = false
 
 local function notify_pending()
   if not pending then
@@ -82,6 +83,8 @@ function M.setup()
 end
 
 function M.setup_mappings()
+  if mappings_installed then return end
+  mappings_installed = true
   local quote, system, prefix = false, false, false
   local function reset()
     quote, system, prefix = false, false, false

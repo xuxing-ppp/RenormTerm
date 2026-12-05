@@ -1622,7 +1622,8 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
         return
     info = {
         "root": deployment["root"], "revision": source["revision"],
-        "application_owner": deployment["owner"], "lifecycle": renorm_managed.LIFECYCLE,
+        "application_owner": deployment["owner"],
+        "lifecycle": renorm_managed.artifact_lifecycle(Path(deployment["root"])),
         "links": {str(path): str(target) for path, target in targets.items()},
     }
     if deployment["artifact"]:

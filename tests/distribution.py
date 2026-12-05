@@ -9,11 +9,13 @@ import io
 import json
 import os
 from pathlib import Path
+import pty
 import shutil
 import signal
 import subprocess
 import sys
 import tarfile
+import time
 from tempfile import TemporaryDirectory, mkdtemp
 from types import SimpleNamespace
 import unittest
@@ -23,6 +25,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 import renorm_deployment as deployment
+import renorm_maintenance as maintenance
 import renorm_managed as managed
 
 
@@ -72,6 +75,7 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(modules - allowed, set())
         with tarfile.open(self.archive) as tar:
             self.assertIn("renormterm/config/nvim/lua/renorm/clipboard.lua", tar.getnames())
+            self.assertIn("renormterm/config/shell/readline_state.c", tar.getnames())
 
     def test_official_ignores_worktree_and_local_records_dirty_payload(self):
         clean = self.build("local", "clean")
@@ -1006,6 +1010,141 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
             json.dumps({"application_owner": "renormterm", "artifact_id": "0" * 64}))
         self.assertIn("--upgrade", run())
         self.assertEqual(list(Path(env["TMPDIR"]).glob("renorm-local.*")), [])
+
+
+    def test_preflight_blocker_prevents_any_reclamation(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        self.checkout_fixture(app)
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(app.renorm_maintenance, "deployment_reclaim") as reclaim, \
+                patch.object(managed, "check_inactive", side_effect=RuntimeError("active workspace")):
+            with self.assertRaisesRegex(RuntimeError, "active workspace"):
+                managed.deploy(app, self.managed_options())
+        reclaim.assert_not_called()
+
+    def test_release_artifact_builds_and_runs_the_readline_helper(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("The Readline helper is Linux-only")
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True):
+            manager = app.manager()
+            helper = manager.readline_state_helper()
+        self.assertIsNotNone(helper)
+        self.assertTrue(Path(helper).is_file())
+        state = Path(env["TMPDIR"]) / "readline-state"
+        child_env = dict(env, TERM="xterm-256color", LD_PRELOAD=helper,
+                         RENORM_READLINE_STATE=str(state))
+        pid, descriptor = pty.fork()
+        if not pid:
+            try:
+                os.execvpe("bash", ["bash", "--norc", "--noprofile", "-i"], child_env)
+            finally:
+                os._exit(127)
+        try:
+            def read_state(timeout=10):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    if state.is_file():
+                        fields = state.read_text().split()
+                        if len(fields) == 6 and fields[0] == "3":
+                            return fields
+                    time.sleep(.05)
+                return None
+            os.write(descriptor, b"abc")
+            fields = read_state()
+            self.assertIsNotNone(fields, "Readline helper did not publish state")
+            self.assertGreater(int(fields[3]), 0)
+            os.write(descriptor, b"\x03")
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                fields = read_state(1)
+                if fields and int(fields[3]) == 0 and int(fields[5]) == 0:
+                    break
+            self.assertIsNotNone(fields, "Readline helper did not clear state")
+            self.assertEqual(fields[3], "0")
+            self.assertEqual(fields[5], "0")
+        finally:
+            try:
+                os.write(descriptor, b"exit\r")
+            except OSError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+            os.close(descriptor)
+
+    def test_artifact_lifecycle_reads_the_target_declaration(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "bin").mkdir()
+            (root / "bin/renorm_managed.py").write_text("LIFECYCLE = 1\n")
+            (root / "bin/renorm_manage.py").write_text("LIFECYCLE = renorm_managed.LIFECYCLE\n")
+            self.assertEqual(managed.artifact_lifecycle(root), 1)
+            (root / "bin/renorm_managed.py").write_text("LIFECYCLE = 2\n")
+            (root / "bin/renorm_manage.py").write_text("LIFECYCLE = 2\n")
+            self.assertEqual(managed.artifact_lifecycle(root), managed.LIFECYCLE)
+
+    def test_deployment_reclaim_without_terminals_never_starts_units(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True):
+            app.STATE.mkdir(mode=0o700, parents=True)
+            app.MANIFEST.write_text(json.dumps({
+                "application_owner": "renormterm", "artifact_id": "a" * 64,
+                "root": str(self.root), "lifecycle": managed.LIFECYCLE,
+            }))
+            with patch.object(maintenance, "deployment_terminal_rows",
+                              return_value=(app.manager(), [])), \
+                    patch.object(maintenance.sp, "run") as run, \
+                    patch.object(app.Manager, "systemctl") as systemctl:
+                maintenance.deployment_reclaim(app)
+            run.assert_not_called()
+            systemctl.assert_not_called()
+
+    def test_deployment_reclaim_invalid_receipt_is_explicit_without_units(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        row = {"id": "b" * 32, "name": "Terminal", "workspace": "w" * 12,
+               "task": "IDLE"}
+        with patch.dict(os.environ, env, clear=True):
+            app.STATE.mkdir(mode=0o700, parents=True)
+            app.MANIFEST.write_text(json.dumps({
+                "application_owner": "renormterm", "artifact_id": "a" * 64,
+                "root": str(self.root), "lifecycle": managed.LIFECYCLE,
+            }))
+            with patch.object(maintenance, "deployment_terminal_rows",
+                              return_value=(app.manager(), [row])), \
+                    patch.object(maintenance, "deployment_eligible_rows",
+                                 return_value=[row]), \
+                    patch.object(maintenance, "deployment_reclaim_reason",
+                                 return_value="automatic reclamation is unavailable: receipt invalid"), \
+                    patch.object(maintenance.sp, "run") as run, \
+                    patch.object(app.Manager, "systemctl") as systemctl:
+                with self.assertRaisesRegex(RuntimeError, "automatic reclamation is unavailable"):
+                    maintenance.deployment_reclaim(app)
+            run.assert_not_called()
+            systemctl.assert_not_called()
+
+    def test_check_inactive_dry_run_marks_unverified_reclaim_as_retained(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        row = {"id": "c" * 32, "name": "Terminal", "workspace": "w" * 12,
+               "task": "IDLE"}
+        output = io.StringIO()
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(maintenance, "_uninstall_blockers", return_value=[]), \
+                patch.object(maintenance, "deployment_eligible", return_value=[row]), \
+                patch.object(maintenance, "deployment_reclaim_reason",
+                             return_value="the Bash Readline editing buffer is not empty"), \
+                patch.object(app.Manager, "systemctl",
+                             return_value=SimpleNamespace(stdout="inactive", returncode=0)):
+            with __import__("contextlib").redirect_stdout(output):
+                managed.check_inactive(app, maintenance, dry_run=True)
+        self.assertIn("Would retain terminal", output.getvalue())
+        self.assertIn("Readline editing buffer", output.getvalue())
 
 
 if __name__ == "__main__":

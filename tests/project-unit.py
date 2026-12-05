@@ -681,6 +681,54 @@ class ProjectTests(unittest.TestCase):
         self.manager.capture = lambda _: "one\ntwo\n"
         self.assertEqual(self.manager.history(identifier), "one\none\ntwo\n")
 
+    def test_history_deduplicates_dead_runtime_through_marker_and_sidecar(self):
+        identifier = "e" * 32
+        with self.manager.locked():
+            self.manager.write_file(self.manager.history_path(identifier), "old\n")
+            digest = hashlib.sha256(b"old\n").hexdigest()
+            self.manager.write_file(self.manager.history_runtime_path(identifier),
+                                    f"1\n4242:start\n{digest}\n")
+            self.manager.terminal_marker(identifier).write_bytes(
+                b"2\0" + b"4242\0idle\0generation\0/tmp\0\0")
+        self.manager.history_identity = lambda _: None
+        self.manager.capture = lambda _: (
+            "old\nnew\nPane is dead (status 0, Sat Dec 05 16:00:00 2026)\n\n\n")
+        self.assertEqual(self.manager.history(identifier, dead=True), "old\nnew\n")
+
+    def test_readline_state_requires_version_and_dirty_semantics(self):
+        identifier = "f" * 32
+        path = self.manager.terminal_input_path(identifier)
+        with self.manager.locked():
+            self.manager.write_file(path, "3 101 555 5 3 0\n")
+        self.assertEqual(reclaim.readline_state(self.manager, identifier),
+                         reclaim.ReadlineState(101, "555", 5, 3, False))
+        with self.manager.locked():
+            self.manager.write_file(path, "3 101 555 0 0 1\n")
+        self.assertTrue(reclaim.readline_state(self.manager, identifier).dirty)
+        with self.manager.locked():
+            self.manager.write_file(path, "2 101 555 0 0 0\n")
+        self.assertIsNone(reclaim.readline_state(self.manager, identifier))
+        with self.manager.locked():
+            self.manager.write_file(path, "3 101 555 1 3 0\n")
+        self.assertIsNone(reclaim.readline_state(self.manager, identifier))
+
+    def test_readline_state_is_bound_to_the_current_prompt_and_runtime(self):
+        identifier = "a1" * 16
+        with self.manager.locked():
+            marker = self.manager.terminal_marker(identifier)
+            marker.write_bytes(b"2\0" + b"101\0idle\0generation\0/tmp\0\0")
+            state = self.manager.terminal_input_path(identifier)
+            self.manager.write_file(state, "3 101 555 0 0 0\n")
+        identity = (reclaim.Checkpoint(101, "idle", "generation", "/tmp", "", ()),
+                    "555", frozenset({101}))
+        os.utime(state, (marker.stat().st_mtime - 1,) * 2)
+        self.assertIn("older", reclaim.input_retention(self.manager, identifier, identity))
+        os.utime(state, None)
+        self.assertIsNone(reclaim.input_retention(self.manager, identifier, identity))
+        with self.manager.locked():
+            self.manager.write_file(state, "3 202 555 0 0 0\n")
+        self.assertIn("another runtime", reclaim.input_retention(self.manager, identifier, identity))
+
     def test_reaping_a_dead_pane_preserves_residual_scope_members(self):
         name = self.manager.project_for(self.project, opening=True)
         identifier = "a" * 32
@@ -734,6 +782,7 @@ class ProjectTests(unittest.TestCase):
               patch.object(reclaim, "evidence", return_value=("IDLE", identity)),
               patch.object(reclaim, "escaped_processes", return_value=False),
               patch.object(reclaim, "pending_input", return_value=False),
+              patch.object(reclaim, "input_retention", return_value=None),
               patch.object(reclaim, "frozen", side_effect=(False, True)),
               patch.object(reclaim, "thaw") as thaw,
               patch.object(reclaim.os, "pidfd_open", create=True, return_value=os.open("/dev/null", os.O_RDONLY)),

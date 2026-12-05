@@ -381,11 +381,20 @@ def activate(app, current, targets, data, rollback, *, managed=False, runtime=No
 
 
 def artifact_lifecycle(root):
+    """Return the lifecycle capability declared by the target artifact itself."""
     try:
-        text = (Path(root) / "bin/renorm_manage.py").read_text()
+        management = (Path(root) / "bin/renorm_manage.py").read_text()
+        managed = (Path(root) / "bin/renorm_managed.py").read_text()
     except OSError:
         return 1
-    return LIFECYCLE if re.search(r"^LIFECYCLE = (?:2|renorm_managed\.LIFECYCLE)$", text, re.M) else 1
+    match = re.search(r"^LIFECYCLE = (\d+)$", managed, re.M)
+    declared = int(match.group(1)) if match else 1
+    match = re.search(r"^LIFECYCLE = (renorm_managed\.LIFECYCLE|\d+)$", management, re.M)
+    if not match:
+        return 1
+    value = declared if match.group(1) == "renorm_managed.LIFECYCLE" else int(match.group(1))
+    value = min(value, declared)
+    return value if value in (1, LIFECYCLE) else 1
 
 
 @contextmanager
@@ -423,7 +432,14 @@ def check_inactive(app, maintenance, *, dry_run=False):
         blockers = maintenance._uninstall_blockers(app, defer_eligible=dry_run)
         if dry_run:
             for row in maintenance.deployment_eligible(app):
-                print(f'Would reclaim terminal \'{row["name"]}\' (workspace \'{row["workspace"]}\')')
+                reason = maintenance.deployment_reclaim_reason(app, row)
+                if reason:
+                    print(f'Would retain terminal \'{row["name"]}\' '
+                          f'(workspace \'{row["workspace"]}\'): {reason}')
+                else:
+                    print(f'Would reclaim terminal \'{row["name"]}\' '
+                          f'(workspace \'{row["workspace"]}\') '
+                          f'(conditional on the final freeze checks)')
         manager = app.manager()
         if os.path.lexists(manager.store):
             with manager.locked() as state:
@@ -440,7 +456,7 @@ def check_inactive(app, maintenance, *, dry_run=False):
                 if result.stdout.strip() not in ("inactive", "failed", "unknown"):
                     blockers.append("Linux reaper state is active or unverified")
                     break
-    except (OSError, RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError, AttributeError) as error:
         raise RuntimeError("Cannot verify workspace activity") from error
     if blockers:
         raise RuntimeError("Cannot switch the application while tasks are active or unverified: " + "; ".join(blockers))
@@ -507,9 +523,10 @@ def deploy_locked(app, source, metadata, options, maintenance):
         print(f"Already deployed: {destination}")
         return 0
     if current or app.RUNTIME_DATA.exists():
+        check_inactive(app, maintenance, dry_run=True)
         if not options.dry_run:
             maintenance.deployment_reclaim(app)
-        check_inactive(app, maintenance, dry_run=options.dry_run)
+            check_inactive(app, maintenance)
     if current:
         if (options.preset or options.mode or options.dep or options.feature
                 or options.language or options.component or options.archives or options.local):
@@ -535,7 +552,7 @@ def deploy_locked(app, source, metadata, options, maintenance):
         check_inactive(app, maintenance)
         info = dict(current, root=str(destination), revision=metadata["revision"],
                     artifact_id=metadata["artifact_id"], application_owner="renormterm",
-                    lifecycle=LIFECYCLE,
+                    lifecycle=artifact_lifecycle(source),
                     links={str(path): str(target) for path, target in targets.items()})
         with app.RollbackStack() as rollback:
             activate(app, current, targets, (json.dumps(info, indent=2) + "\n").encode(),
@@ -732,18 +749,21 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
     active, old = active_version(app, current)
     if old["artifact_id"] == metadata["artifact_id"]:
         raise RuntimeError("The requested application version is already active")
-    if rollback_version and artifact_lifecycle(source) < LIFECYCLE:
+    target_lifecycle = artifact_lifecycle(source)
+    if target_lifecycle < LIFECYCLE:
         control = app.manager()
         if os.path.lexists(control.store):
             with control.locked() as state:
                 terminals = sorted(state["terminals"])
             if terminals:
+                action = "roll back" if rollback_version else "install"
                 raise RuntimeError(
-                    "Cannot roll back to an application without the current terminal history contract "
+                    f"Cannot {action} an application without the current terminal history contract "
                     f"while {len(terminals)} terminal(s) exist")
+    check_inactive(app, maintenance, dry_run=True)
     if not options.dry_run:
         maintenance.deployment_reclaim(app)
-    check_inactive(app, maintenance, dry_run=options.dry_run)
+        check_inactive(app, maintenance)
     destination = stage(app, source, metadata, dry_run=True)
     deployment.verify_tree(active, old)
     snapshot = renorm_config.snapshot(app)
@@ -808,7 +828,7 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
         check_inactive(app, maintenance)
         info = dict(current, root=str(destination), revision=metadata["revision"],
                     artifact_id=metadata["artifact_id"], previous_artifact_id=old["artifact_id"],
-                    lifecycle=LIFECYCLE,
+                    lifecycle=target_lifecycle,
                     links={str(path): str(target) for path, target in targets.items()})
         with renorm_config.locked(app):
             if renorm_config.snapshot(app) != snapshot:

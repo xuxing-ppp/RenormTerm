@@ -2,7 +2,7 @@
 
 from array import array
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import fcntl
 import hashlib
 import inspect
@@ -40,6 +40,61 @@ class Checkpoint:
     cwd: str
     environment: str
     jobs: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class ReadlineState:
+    pid: int
+    start: str
+    length: int
+    point: int
+    dirty: bool
+    stamp: float = field(default=0.0, compare=False)
+
+
+def readline_state(manager, identifier):
+    """Return Bash Readline's editing state, or None when it is unobservable."""
+    path = manager.terminal_input_path(identifier)
+    try:
+        if path.is_symlink():
+            return None
+        version, pid, start, length, point, dirty = path.read_text().split()
+        if version != "3":
+            return None
+        pid, length, point, dirty = (int(pid), int(length), int(point), int(dirty))
+        if (pid <= 0 or not start or length < 0 or point < 0 or point > length
+                or dirty not in (0, 1)):
+            return None
+        return ReadlineState(pid, start, length, point, bool(dirty),
+                             path.stat().st_mtime)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def input_retention(manager, identifier, identity=None):
+    """Return the reason Readline input makes reclamation unsafe, if any."""
+    state = readline_state(manager, identifier)
+    if state is None:
+        return "the Bash Readline input state is unavailable"
+    try:
+        if identity is None:
+            mark = checkpoint(manager.terminal_marker(identifier))
+            start = process(mark.pid).start
+        else:
+            mark, start, _ = identity
+    except (OSError, ValueError, IndexError, AttributeError):
+        return "the Bash Readline runtime identity is unavailable"
+    if state.pid != mark.pid or state.start != start:
+        return "the Bash Readline state belongs to another runtime"
+    try:
+        marker_time = manager.terminal_marker(identifier).stat().st_mtime
+    except OSError:
+        return "the Bash Readline checkpoint is unavailable"
+    if state.stamp + 0.05 < marker_time:
+        return "the Bash Readline state is older than the current prompt"
+    if state.length or state.dirty:
+        return "the Bash Readline editing buffer is not empty"
+    return None
 
 
 def checkpoint(path):
@@ -149,13 +204,19 @@ def fingerprint(manager):
         raise RuntimeError("pidfd signaling is unavailable")
     digest = hashlib.sha256(Path(__file__).read_bytes())
     digest.update(Path(__file__).with_name("renorm_linux.py").read_bytes())
-    for filename in ("config/shell/terminal.bash", "config/shell/rc.bash"):
-        digest.update((manager.app.ROOT / filename).read_bytes())
+    for filename in ("config/shell/terminal.bash", "config/shell/rc.bash",
+                     "config/shell/readline_state.c"):
+        try:
+            digest.update((manager.app.ROOT / filename).read_bytes())
+        except OSError:
+            pass
     for line in (manager.app.ROOT / "config/tmux.conf").read_text().splitlines():
         if any(key in line for key in ("history-limit", "remain-on-exit", "exit-empty", "exit-unattached")):
             digest.update(line.encode())
     for name in ("locked", "scope", "scope_info", "live", "reap", "capture", "remove_pane",
-                 "worker", "reap_service", "client", "new_terminal", "write_file", "save_history"):
+                 "worker", "reap_service", "client", "new_terminal", "write_file", "save_history",
+                 "terminal_input_path", "readline_state_helper", "history",
+                 "same_history_runtime", "internal"):
         digest.update(inspect.getsource(getattr(type(manager), name)).encode())
     digest.update(Path("/etc/machine-id").read_bytes())
     digest.update(os.uname().release.encode())
@@ -257,7 +318,8 @@ def collect(manager, identifier, record, row, deadline):
     if not row or row[0] or row[1] or row[4] or (manager.store / "frozen-terminal.json").exists():
         return False
     state, identity = evidence(manager, identifier, row)
-    if state != "IDLE" or pending_input(row[3]) or escaped_processes(identity, row[2]):
+    if (state != "IDLE" or input_retention(manager, identifier, identity)
+            or pending_input(row[3]) or escaped_processes(identity, row[2])):
         return False
     mark, _, _ = identity
     group, instance = manager.scope_info("terminal", identifier)
@@ -276,12 +338,14 @@ def collect(manager, identifier, record, row, deadline):
             return False
         live = manager.live()
         if (live is None or live.get(identifier) != (*row[:4], True) or pending_input(row[3])
+                or input_retention(manager, identifier, identity)
                 or escaped_processes(identity, row[2])
                 or evidence(manager, identifier, row, frozen=True) != ("IDLE", identity)
                 or manager.scope_info("terminal", identifier) != (group, instance)):
             return False
         manager.save_history(identifier)
         if (not frozen(group) or time.monotonic() >= deadline or pending_input(row[3])
+                or input_retention(manager, identifier, identity)
                 or escaped_processes(identity, row[2])
                 or evidence(manager, identifier, row, frozen=True) != ("IDLE", identity)):
             return False

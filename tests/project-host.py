@@ -487,7 +487,7 @@ def lifecycle(manager, source, destination):
     first.drain()
     first.output = b""
     first.keys(b"\x12")
-    eventually("global prefix hint appears after a pause", lambda: b"Toggle file tree" in first.output)
+    eventually("global prefix hint appears after a pause", lambda: b"Toggle File Tree" in first.output)
     first.output = b""
     first.keys(b"\x1b")
     eventually("Esc leaves the prefix and preserves the sidebar",
@@ -527,6 +527,7 @@ def lifecycle(manager, source, destination):
     row, column = json.loads(position)
     # Snacks renders a header and toolbar above the first entry. Zellij's
     # project bar adds one more row above Neovim's grid.
+    source_window = manager.editor(project, "win_getid()")
     first.click(2, column + 2, row + 4)
     eventually("right-click opens the directory menu",
                lambda: manager.editor(project, "&filetype") == "renorm_context_menu")
@@ -536,8 +537,47 @@ def lifecycle(manager, source, destination):
     assert "Browse Here" in entries or "Browse Parent" in entries, entries
     assert "Reset to Initial Root" in entries, entries
     assert "Open as Project" not in entries
-    first.click(0, 83, 8)
-    eventually("one outside click closes the directory menu and focuses the editor",
+    menu = json.loads(manager.editor(
+        project,
+        "json_encode([win_screenpos(0)[0], win_screenpos(0)[1], winheight(0), winwidth(0), &lines, &columns])"))
+    top, left, height, width, lines, columns = menu
+
+    def inside_menu(x, y):
+        return left - 1 <= x <= left + width and top - 1 <= y <= top + height
+
+    editor_pos = json.loads(manager.editor(
+        project,
+        f"json_encode([win_screenpos({target})[0], win_screenpos({target})[1], "
+        f"winheight({target}), winwidth({target})])"))
+    editor_top, editor_left, editor_height, editor_width = editor_pos
+    candidates = [
+        (editor_left + 1, editor_top + 1),
+        (editor_left + editor_width - 2, editor_top + 1),
+        (editor_left + 1, editor_top + editor_height - 2),
+        (editor_left + editor_width - 2, editor_top + editor_height - 2),
+        (editor_left + editor_width // 2, editor_top + 1),
+        (editor_left + editor_width // 2, editor_top + editor_height - 2),
+        (columns, 1), (1, 1), (columns, lines), (1, lines),
+    ]
+    outside = [point for point in candidates if not inside_menu(*point)]
+    assert outside, "the directory menu covers the whole editor"
+    editor_points = [
+        point for point in outside
+        if editor_left <= point[0] < editor_left + editor_width
+        and editor_top <= point[1] < editor_top + editor_height
+    ]
+    if editor_points:
+        outside_x, outside_y = max(
+            editor_points,
+            key=lambda point: abs(point[0] - left) + abs(point[1] - top))
+    else:
+        outside_x, outside_y = outside[0]
+    first.click(0, outside_x + origin_x, outside_y + origin_y)
+    eventually("one outside click closes the directory menu without activating the background",
+               lambda: manager.editor(project, "&filetype") != "renorm_context_menu")
+    assert manager.editor(project, "win_getid()") == source_window
+    first.click(0, outside_x + origin_x, outside_y + origin_y)
+    eventually("a click in the editor then focuses it",
                lambda: manager.editor(project, "expand('%:t')") == file.name)
     preview_shortcuts(manager, project, source, first.keys, first.resize, eventually)
     second = Frontend(alias)
@@ -841,6 +881,122 @@ def send(manager, identifier, text):
     assert result.returncode == 0, result.stderr
 
 
+def send_text(manager, identifier, text):
+    result = manager.tmux("send-keys", "-t", "=" + identifier + ":", "-l", text)
+    assert result.returncode == 0, result.stderr
+
+
+def send_key(manager, identifier, key):
+    result = manager.tmux("send-keys", "-t", "=" + identifier + ":", key)
+    assert result.returncode == 0, result.stderr
+
+
+def input_safety(manager, project):
+    """Readline editing must block reclamation even when FIONREAD is empty."""
+    with manager.locked(True) as data:
+        data["workspaces"][project]["closed"] = False
+    bare = manager.new_terminal(project)
+    typed = manager.new_terminal(project)
+    multiline = manager.new_terminal(project)
+    edited = manager.new_terminal(project)
+    cleared = manager.new_terminal(project)
+    raced = manager.new_terminal(project)
+    terminals = (bare, typed, multiline, edited, cleared, raced)
+    for identifier in terminals:
+        eventually("input test terminal reached a shell prompt",
+                   lambda: terminal_status(manager, identifier) == "IDLE")
+        eventually("Readline state is observable",
+                   lambda: reclaim.readline_state(manager, identifier) is not None)
+    send_text(manager, typed, "echo TYPED-NOT-SUBMITTED")
+    send_text(manager, multiline, "printf 'alpha")
+    send_key(manager, multiline, "Enter")
+    send_text(manager, multiline, "beta")
+    send_text(manager, edited, "abcdef")
+    send_key(manager, edited, "Left")
+    send_key(manager, edited, "Left")
+    send_key(manager, edited, "BSpace")
+    send_key(manager, edited, "Home")
+    send_text(manager, edited, "X")
+    send_text(manager, cleared, "discard")
+    send_key(manager, cleared, "C-c")
+    send_text(manager, raced, "echo RACE-NOT-SUBMITTED")
+    eventually("typed input is non-empty in Readline",
+               lambda: reclaim.readline_state(manager, typed).length > 0)
+    assert not reclaim.pending_input(manager.live()[typed][3])
+    eventually("multiline input is non-empty in Readline",
+               lambda: reclaim.readline_state(manager, multiline).length > 0)
+    eventually("edited input is non-empty in Readline",
+               lambda: reclaim.readline_state(manager, edited).length > 0)
+    eventually("cleared input returns to an empty Readline buffer",
+               lambda: reclaim.readline_state(manager, cleared).length == 0
+               and not reclaim.readline_state(manager, cleared).dirty)
+    eventually("race input is non-empty in Readline",
+               lambda: reclaim.readline_state(manager, raced).length > 0)
+    with manager.locked(True) as data:
+        data["workspaces"][project]["closed"] = True
+    manager.write_file(manager.store / "reclaim-verified", reclaim.fingerprint(manager) + "\n")
+    manager.reap_service(periodic=True)
+
+    def released(identifier):
+        live = manager.live()
+        return live is not None and identifier not in live and manager.scope("terminal", identifier) == set()
+
+    eventually("bare prompt was safely collected", lambda: released(bare), timeout=40)
+    eventually("cleared input was safely collected", lambda: released(cleared), timeout=40)
+    for identifier in (typed, multiline, edited, raced):
+        assert not released(identifier), "Readline editing input was released"
+        assert reclaim.input_retention(manager, identifier), identifier
+    print("Readline input retention checks passed.", flush=True)
+    for identifier in (typed, multiline, edited, raced):
+        send_key(manager, identifier, "C-c")
+        eventually("cleared Readline input becomes empty",
+                   lambda: reclaim.readline_state(manager, identifier).length == 0
+                   and not reclaim.readline_state(manager, identifier).dirty)
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        manager.reap_service(periodic=True)
+        time.sleep(1)
+        if all(released(identifier) for identifier in (typed, multiline, edited, raced)):
+            break
+    for identifier in (typed, multiline, edited, raced):
+        eventually("cleared Readline terminal was safely collected",
+                   lambda: released(identifier), timeout=30)
+    (manager.store / "reclaim-verified").unlink(missing_ok=True)
+    manager.systemctl("stop", manager.reaper + ".timer", manager.reaper + ".service")
+
+
+def history_safety(manager, project):
+    """A dead, unsettled pane must not add tmux notices or duplicate history."""
+    with manager.locked(True) as data:
+        data["workspaces"][project]["closed"] = False
+    terminal = manager.new_terminal(project)
+    eventually("history terminal IDLE", lambda: terminal_status(manager, terminal) == "IDLE")
+    send(manager, terminal, "printf 'DEAD-PANE-MARKER\\n'")
+    eventually("history marker captured",
+               lambda: "DEAD-PANE-MARKER" in manager.capture(terminal))
+    manager.save_history(terminal)
+    saved = manager.history_path(terminal).read_text()
+    with manager.locked(True) as data:
+        data["workspaces"][project]["closed"] = True
+    assert manager.tmux("set-hook", "-gu", "pane-died").returncode == 0
+    send(manager, terminal, "exit")
+    eventually("history pane is dead before settlement",
+               lambda: (manager.live() or {}).get(terminal, (False, False))[1])
+    result = subprocess.run([manager.entry, "_terminal_history", terminal],
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    assert "Pane is dead" not in result.stdout, result.stdout[-300:]
+    assert result.stdout.count("DEAD-PANE-MARKER") == saved.count("DEAD-PANE-MARKER"), (
+        saved.count("DEAD-PANE-MARKER"), result.stdout.count("DEAD-PANE-MARKER"),
+        saved[-400:], result.stdout[-500:])
+    manager.reap()
+    manager.reap()
+    after = manager.history_path(terminal).read_text()
+    assert "Pane is dead" not in after
+    assert after.count("DEAD-PANE-MARKER") == saved.count("DEAD-PANE-MARKER")
+    print("Dead-pane history checks passed.", flush=True)
+
+
 def process_safety(manager, project):
     with manager.locked() as data:
         data["workspaces"][project]["closed"] = False
@@ -985,6 +1141,10 @@ def main():
             try:
                 project = lifecycle(manager, source, destination)
                 print("Project lifecycle checks passed.", flush=True)
+                input_safety(manager, project)
+                print("Readline input safety checks passed.", flush=True)
+                history_safety(manager, project)
+                print("Dead-pane history checks passed.", flush=True)
                 process_safety(manager, project)
                 print("Process and recovery safety checks passed.", flush=True)
             finally:

@@ -53,6 +53,7 @@ config/nvim/markdown-preview.lua
 config/shell/init.bash
 config/shell/init.zsh
 config/shell/rc.bash
+config/shell/readline_state.c
 config/shell/terminal.bash
 config/shell/zsh/.zshenv
 config/shell/zsh/.zshrc

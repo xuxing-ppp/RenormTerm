@@ -316,6 +316,16 @@ class DarwinManager(Manager):
                 print(f"Clean up {outcome} terminal {identifier}")
                 continue
             if outcome == "released":
+                # A requested release can remove the pane before this pass.
+                # Keep the final checkpoint's cwd/environment either way.
+                try:
+                    mark = self.read_terminal_checkpoint(identifier)
+                except (OSError, ValueError):
+                    mark = None
+                if (mark and mark.phase == "released"
+                        and (not record.get("shell_pid") or mark.pid == record["shell_pid"])):
+                    record.update(cwd=mark.cwd, environment=mark.environment, saved=True)
+                    dirty = True
                 # A release requested from the FIFO may exit later than the
                 # pre-release capture. Capture once more while the dead pane is
                 # still available, then remove the pane without deleting history.

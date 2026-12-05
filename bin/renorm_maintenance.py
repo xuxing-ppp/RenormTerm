@@ -27,6 +27,7 @@ import renorm_deps
 import renorm_deployment
 import renorm_managed
 import renorm_python
+import renorm_reclaim as reclaim
 
 
 DEFAULT_REMOVE = {"links", "runtime", "cache", "state"}
@@ -3740,19 +3741,66 @@ def print_clean(plan):
     print(f"Total removable: {total} bytes")
 
 
-def deployment_eligible(app):
+def deployment_terminal_rows(app):
     control = app.manager()
     if not os.path.lexists(control.store):
-        return []
+        return control, []
     try:
-        rows = [row for row in control.terminals() if row["task"] != "Saved"]
+        return control, [row for row in control.terminals() if row["task"] != "Saved"]
+    except (OSError, RuntimeError, sp.SubprocessError) as error:
+        raise RuntimeError("Cannot verify terminal state for deployment") from error
+
+
+def deployment_eligible_rows(control, rows):
+    try:
         with control.locked() as state:
             closed = {name for name, record in state["workspaces"].items() if record.get("closed")}
-        return [row for row in rows if row["task"] == "IDLE" and not row.get("pinned")
-                and not row.get("release_requested") and not row.get("release_error")
-                and row["workspace"] in closed]
-    except (OSError, RuntimeError, sp.SubprocessError):
+    except (OSError, RuntimeError, sp.SubprocessError) as error:
+        raise RuntimeError("Cannot verify workspace state for deployment") from error
+    return [row for row in rows if row["task"] == "IDLE" and not row.get("pinned")
+            and not row.get("release_requested") and not row.get("release_error")
+            and row["workspace"] in closed]
+
+
+def deployment_eligible(app):
+    try:
+        control, rows = deployment_terminal_rows(app)
+        return deployment_eligible_rows(control, rows)
+    except (OSError, RuntimeError, sp.SubprocessError, AttributeError):
         return []
+
+
+def deployment_reclaim_reason(app, row):
+    """Return why a closed IDLE terminal cannot be reclaimed right now."""
+    control = app.manager()
+    ok, reason = reclaim.status(control)
+    if not ok:
+        return f"automatic reclamation is unavailable: {reason}"
+    live = control.live()
+    if live is None:
+        return "the private terminal backend is unverifiable"
+    current = live.get(row["id"])
+    if current is None:
+        return "the terminal pane is no longer live"
+    if current[0] or current[1] or current[4]:
+        return "the terminal pane is attached, dead or input-disabled"
+    state, identity, detail = reclaim.diagnose(control, row["id"], current)
+    if state != "IDLE":
+        return f"the terminal is {state} ({detail})"
+    try:
+        if reclaim.pending_input(current[3]):
+            return "the kernel TTY input queue is not empty"
+    except (OSError, IndexError):
+        return "the terminal TTY is unavailable"
+    editing_reason = reclaim.input_retention(control, row["id"], identity)
+    if editing_reason:
+        return editing_reason
+    try:
+        if reclaim.escaped_processes(identity, current[2]):
+            return "an escaped process belongs to the terminal"
+    except (OSError, RuntimeError, sp.SubprocessError):
+        return "escaped processes cannot be verified"
+    return None
 
 
 def deployment_reclaim(app):
@@ -3774,32 +3822,72 @@ def deployment_reclaim(app):
     entry = Path(root) / "bin/renorm"
     service = control.reaper + ".service"
     timer = control.reaper + ".timer"
-    try:
-        for attempt in range(3):
-            if attempt and not deployment_eligible(app):
-                break
-            result = sp.run([str(entry), "_schedule_reap"], capture_output=True, text=True,
-                            timeout=10, env=app.editor_env())
-            if result.returncode:
-                raise RuntimeError(result.stderr.strip() or "Could not start the installed reaper")
-            started = control.systemctl("start", "--wait", service, timeout=12)
-            if started.returncode:
-                raise RuntimeError(started.stderr.strip() or "Installed reaper did not finish")
-            if control.systemctl("show", "-p", "Result", "--value", service).stdout.strip() not in ("success", ""):
-                raise RuntimeError("Installed reaper failed")
-        settled = sp.run([str(entry), "_reap_terminals"], capture_output=True, text=True,
-                         timeout=10, env=app.editor_env())
-        if settled.returncode:
-            raise RuntimeError(settled.stderr.strip() or "Installed reaper settlement failed")
-    finally:
-        control.systemctl("stop", timer, timeout=3)
-        control.systemctl("stop", service, timeout=3)
+    control, rows = deployment_terminal_rows(app)
+    eligible = deployment_eligible_rows(control, rows)
+    if not rows:
+        return
+    reasons = {row["id"]: deployment_reclaim_reason(app, row) for row in eligible}
+    ready = [row for row in eligible if reasons[row["id"]] is None]
+    unavailable = [text for text in reasons.values()
+                   if text and text.startswith("automatic reclamation is unavailable")]
+    if unavailable:
+        raise RuntimeError("Cannot reclaim closed terminals: " + "; ".join(sorted(set(unavailable))))
+    if ready:
+        before_timer = control.systemctl("is-active", timer).stdout.strip()
+        try:
+            previous = len(ready)
+            for attempt in range(3):
+                result = sp.run([str(entry), "_schedule_reap"], capture_output=True, text=True,
+                                timeout=10, env=app.editor_env())
+                if result.returncode:
+                    raise RuntimeError(result.stderr.strip() or "Could not start the installed reaper")
+                started = control.systemctl("start", "--wait", service, timeout=12)
+                if started.returncode:
+                    raise RuntimeError(started.stderr.strip() or "Installed reaper did not finish")
+                if control.systemctl("show", "-p", "Result", "--value", service).stdout.strip() not in ("success", ""):
+                    raise RuntimeError("Installed reaper failed")
+                control, rows = deployment_terminal_rows(app)
+                remaining = deployment_eligible_rows(control, rows)
+                ready = [row for row in remaining
+                         if deployment_reclaim_reason(app, row) is None]
+                if not ready:
+                    break
+                if len(ready) >= previous:
+                    break
+                previous = len(ready)
+        finally:
+            control.systemctl("stop", service, timeout=3)
+            if before_timer in ("active", "activating"):
+                control.systemctl("start", timer, timeout=3)
+            else:
+                control.systemctl("stop", timer, timeout=3)
+    settled = sp.run([str(entry), "_reap_terminals"], capture_output=True, text=True,
+                     timeout=10, env=app.editor_env())
+    if settled.returncode:
+        raise RuntimeError(settled.stderr.strip() or "Installed reaper settlement failed")
+    control, rows = deployment_terminal_rows(app)
+    remaining = [row for row in rows if row["task"] != "Saved"]
+    if remaining:
+        details = []
+        for row in remaining:
+            if row.get("pinned"):
+                reason = "pinned"
+            elif row.get("release_requested"):
+                reason = "release is still in progress"
+            elif row.get("release_error"):
+                reason = f'release failed: {row["release_error"]}'
+            else:
+                reason = deployment_reclaim_reason(app, row) or "safely reclaimable"
+            details.append(f'{row["name"]} (workspace {row["workspace"]}, id {row["id"]}, '
+                           f'state {row["task"]}: {reason})')
+        raise RuntimeError("Terminal reclamation did not finish: " + "; ".join(details))
 
 
 def _uninstall_blockers(app, *, defer_eligible=False):
     control = app.manager()
     messages = []
     eligible = []
+    ready = []
     terminals = []
     if os.path.lexists(control.store):
         try:
@@ -3811,12 +3899,16 @@ def _uninstall_blockers(app, *, defer_eligible=False):
                         and not row.get("release_requested") and not row.get("release_error")
                         and row["workspace"] in closed]
             if defer_eligible:
-                terminals = [row for row in terminals if row not in eligible]
+                ready = [row for row in eligible if deployment_reclaim_reason(app, row) is None]
+                terminals = [row for row in terminals if row not in ready]
             for row in terminals:
+                reason = row.get("reason", "unknown")
+                if defer_eligible and row in eligible:
+                    reason = deployment_reclaim_reason(app, row) or reason
                 messages.append(
                     f'terminal \'{row.get("name", row["id"])}\' '
                     f'(workspace \'{row["workspace"]}\', id={row["id"]}) '
-                    f'state={row["task"]} reason={row.get("reason", "unknown")}'
+                    f'state={row["task"]} reason={reason}'
                     f' pinned={"true" if row.get("pinned") else "false"} (task state is unverified)')
             if (terminals or eligible) and app.manifest().get("lifecycle", 1) < renorm_managed.LIFECYCLE:
                 messages.append("installed application predates the current terminal history contract; "
@@ -3827,7 +3919,7 @@ def _uninstall_blockers(app, *, defer_eligible=False):
                 messages.append("Could not verify the private terminal backend")
             elif set(live) - known:
                 messages.append(f"unverified terminal backend: {len(set(live) - known)} pane(s)")
-        except (OSError, RuntimeError, sp.SubprocessError):
+        except (OSError, RuntimeError, sp.SubprocessError, AttributeError):
             messages.append("persistent terminal state is unverified")
     try:
         sessions = control.zellij_sessions(make_runtime=False) if control.socket.parent.exists() else {}
@@ -3843,7 +3935,7 @@ def _uninstall_blockers(app, *, defer_eligible=False):
     if app.host.MANAGED and control.store.exists():
         try:
             backend = control.scope("backend") != set()
-            if ((backend and not (defer_eligible and eligible and not terminals))
+            if ((backend and not (defer_eligible and ready and not terminals))
                     or any((control.store / file).exists()
                            for file in ("frozen-terminal.json", "explicit-terminal-guard.json"))):
                 messages.append("private terminal backend or reclamation state is active or unverified")

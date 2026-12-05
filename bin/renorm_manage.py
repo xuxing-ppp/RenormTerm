@@ -262,6 +262,52 @@ class Manager:
     def terminal_marker(self, identifier):
         return self.store / f"terminal-{identifier}"
 
+    def terminal_input_path(self, identifier):
+        return self.store / f"terminal-{identifier}.input"
+
+    def readline_state_helper(self):
+        """Build the small Readline observer without adding a release binary."""
+        source = self.app.ROOT / "config/shell/readline_state.c"
+        if not source.is_file() or source.is_symlink():
+            return None
+        directory = self.app.CACHE / "readline"
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            info = directory.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o022):
+                return None
+            target = directory / f"readline-{hashlib.sha256(source.read_bytes()).hexdigest()[:16]}.so"
+            if target.is_file() and not target.is_symlink():
+                return str(target)
+            compiler = shutil.which("cc")
+            if not compiler:
+                return None
+            descriptor, temporary = tempfile.mkstemp(prefix=".readline-", suffix=".so", dir=directory)
+            os.close(descriptor)
+            try:
+                result = sp.run([compiler, "-shared", "-fPIC", "-O2", "-o", temporary,
+                                 str(source), "-ldl"], capture_output=True, text=True, timeout=30)
+                if result.returncode:
+                    return None
+                os.chmod(temporary, 0o600)
+                os.replace(temporary, target)
+                for stale in directory.iterdir():
+                    if (stale != target and stale.is_file() and not stale.is_symlink()
+                            and re.fullmatch(r"readline-[0-9a-f]{16}\.so", stale.name)):
+                        try:
+                            stale.unlink()
+                        except OSError:
+                            pass
+            finally:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+            return str(target)
+        except (OSError, sp.SubprocessError):
+            return None
+
     def history_path(self, identifier):
         return self.store / f"history-{identifier}"
 
@@ -305,9 +351,19 @@ class Manager:
             return None, None
 
     def save_history(self, identifier, *, dead=False):
+        path = self.history_path(identifier)
+        previous = path.read_bytes() if path.is_file() and not path.is_symlink() else b""
         identity = self.history_identity(identifier)
+        stored_identity, stored_digest = self.stored_history_state(identifier)
+        if (identity is None and stored_identity
+                and stored_digest == hashlib.sha256(previous).hexdigest()
+                and self.same_history_runtime(identifier, None, stored_identity,
+                                              stored_digest, stored_digest)):
+            # The shell is gone but the marker and sidecar still prove this is
+            # the same runtime; keep the identity current for dead-pane capture.
+            identity = stored_identity
         value = self.history(identifier, dead=dead)
-        self.write_file(self.history_path(identifier), value)
+        self.write_file(path, value)
         if identity:
             try:
                 digest = hashlib.sha256(value.encode()).hexdigest()
@@ -316,6 +372,21 @@ class Manager:
                 # The history is already durable. A stale identity only causes a
                 # conservative append on the next capture.
                 pass
+
+    def same_history_runtime(self, identifier, identity, stored_identity, stored_digest, digest):
+        """Require the saved digest and an independent marker before deduplicating."""
+        if not stored_identity or not stored_digest or stored_digest != digest:
+            return False
+        if identity is not None:
+            return identity == stored_identity
+        try:
+            mark = reclaim.checkpoint(self.terminal_marker(identifier))
+        except (OSError, ValueError, IndexError):
+            return False
+        try:
+            return mark.pid == int(stored_identity.split(":", 1)[0])
+        except ValueError:
+            return False
 
     def history(self, identifier, live=True, *, dead=False):
         path = self.history_path(identifier)
@@ -329,12 +400,17 @@ class Manager:
         identity = self.history_identity(identifier)
         stored_identity, stored_digest = self.stored_history_state(identifier)
         digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() and not path.is_symlink() else ""
-        same_runtime = bool(identity and stored_identity == identity and stored_digest == digest)
+        same_runtime = self.same_history_runtime(identifier, identity, stored_identity, stored_digest, digest)
         # Never remove text on a prefix match unless the sidecar proves both
         # captures came from the same shell runtime and the history is the
         # exact file recorded by that sidecar.
-        if same_runtime and current.startswith(previous):
-            return "".join(current.splitlines(keepends=True)[-10000:])
+        if same_runtime:
+            # A prompt saved while a command was finishing can lose its final
+            # newline before the next capture appends `exit`. The same runtime
+            # therefore permits trimming that trailing line ending as well.
+            trimmed = previous.rstrip("\r\n")
+            if current.startswith(trimmed):
+                return "".join(current.splitlines(keepends=True)[-10000:])
         old, new = previous.splitlines(keepends=True), current.splitlines(keepends=True)
         if same_runtime:
             # Successive captures of the same instance can overlap after scrollback wraps.
@@ -437,6 +513,7 @@ class Manager:
             if not live:
                 self.tidy_backend(wait=True)
             self.terminal_marker(identifier).unlink(missing_ok=True)
+            self.terminal_input_path(identifier).unlink(missing_ok=True)
             data["terminals"][identifier] = record
             self.write_index(data)
             result = self.tmux(*args, start=not live)
@@ -513,6 +590,10 @@ class Manager:
                     pending = True
                     if time.monotonic() >= deadline:
                         break
+                    reason = reclaim.input_retention(self, identifier)
+                    if reason:
+                        print(f"Terminal retained: {reason}", file=sys.stderr)
+                        continue
                     try:
                         collected = reclaim.collect(self, identifier, record, row, deadline)
                     except (OSError, RuntimeError, sp.SubprocessError) as error:
@@ -540,8 +621,10 @@ class Manager:
                 if remaining is None or identifier in remaining:
                     raise RuntimeError(f"Could not remove terminal {identifier}")
         self.terminal_marker(identifier).unlink(missing_ok=True)
+        self.terminal_input_path(identifier).unlink(missing_ok=True)
 
     def delete_terminal(self, data, identifier):
+        self.terminal_marker(identifier).unlink(missing_ok=True)
         self.history_path(identifier).unlink(missing_ok=True)
         self.history_runtime_path(identifier).unlink(missing_ok=True)
         del data["terminals"][identifier]
@@ -1679,7 +1762,11 @@ class Manager:
                     raise RuntimeError("Terminal is no longer available")
                 if action == "_terminal_history":
                     live = self.live()
-                    print(self.history(identifier, live=bool(live and identifier in live)), end="")
+                    row = live.get(identifier) if live is not None else None
+                    final = bool(record.get("history_final")
+                                 and self.history_path(identifier).is_file())
+                    print(self.history(identifier, live=not final and bool(row),
+                                       dead=bool(row and row[1])), end="")
                 elif action == "_terminal_pin":
                     if self.release_pending(identifier, record):
                         raise RuntimeError("Terminal release is still in progress")
@@ -1750,6 +1837,14 @@ class Manager:
             env = self.app.terminal_env()
             env.update(RENORM_ROOT=str(self.app.ROOT), RENORM_WORKSPACE=workspace, RENORM_TERMINAL_ID=identifier,
                        RENORM_TERMINAL_MARKER=str(self.terminal_marker(identifier)), RENORM_PYTHON_ENV=venv)
+            helper = None if self.app.host.DARWIN else self.readline_state_helper()
+            if helper and any(character.isspace() for character in helper):
+                helper = None
+            if helper:
+                original = env.get("LD_PRELOAD")
+                env["LD_PRELOAD"] = f"{helper} {original}" if original else helper
+                env["RENORM_READLINE_STATE"] = str(self.terminal_input_path(identifier))
+                env["RENORM_READLINE_ORIGINAL_LD_PRELOAD"] = original or ""
             self.app.execute("bash", "--rcfile", self.app.ROOT / "config/shell/rc.bash", "-i", env=env)
         else:
             raise RuntimeError(f"Unknown internal operation: {action}")
