@@ -3,6 +3,7 @@
 
 import curses
 from contextlib import redirect_stdout
+import hashlib
 from io import StringIO
 import os
 from pathlib import Path
@@ -636,9 +637,49 @@ class ProjectTests(unittest.TestCase):
         identifier = "a" * 32
         with self.manager.locked():
             self.manager.write_file(self.manager.history_path(identifier), "old\nrecent\n")
+            digest = hashlib.sha256(b"old\nrecent\n").hexdigest()
+            self.manager.write_file(self.manager.history_runtime_path(identifier), f"1\n100:start\n{digest}\n")
+        self.manager.history_identity = lambda _: "100:start"
         self.manager.capture = lambda _: "recent\nnew\n"
         self.assertEqual(self.manager.history(identifier), "old\nrecent\nnew\n")
         self.assertEqual(self.manager.history(identifier, live=False), "old\nrecent\n")
+
+    def test_history_deduplicates_only_with_a_matching_runtime_identity(self):
+        identifier = "b" * 32
+        with self.manager.locked():
+            self.manager.write_file(self.manager.history_path(identifier), "same\n")
+        self.manager.history_identity = lambda _: "200:start"
+        self.manager.capture = lambda _: "same\nnew\n"
+        self.assertEqual(self.manager.history(identifier), "same\nsame\nnew\n")
+        with self.manager.locked():
+            digest = hashlib.sha256(b"same\n").hexdigest()
+            self.manager.write_file(self.manager.history_runtime_path(identifier), f"1\n200:start\n{digest}\n")
+        self.assertEqual(self.manager.history(identifier), "same\nnew\n")
+
+    def test_history_text_removes_tmux_death_notice_and_viewport_padding(self):
+        text = "one\n\nline\n" + "\n" * 20 + "Pane is dead (signal 9, Sun Dec 06 10:00:00 2026)\n\n"
+        self.assertEqual(self.manager.history_text(text, dead=True), "one\n\nline\n")
+        self.assertEqual(self.manager.history_text("one\n\nline\n\n"), "one\n\nline\n")
+
+    def test_history_save_survives_sidecar_failure(self):
+        identifier = "c" * 32
+        with self.manager.locked():
+            pass
+        self.manager.history_identity = lambda _: "300:start"
+        self.manager.capture = lambda _: "one\n"
+        original = self.manager.write_file
+
+        def write(path, value):
+            if path.name.endswith(".runtime"):
+                raise OSError("sidecar unavailable")
+            return original(path, value)
+
+        self.manager.write_file = write
+        self.manager.save_history(identifier)
+        self.assertEqual(self.manager.history_path(identifier).read_text(), "one\n")
+        self.assertFalse(self.manager.history_runtime_path(identifier).exists())
+        self.manager.capture = lambda _: "one\ntwo\n"
+        self.assertEqual(self.manager.history(identifier), "one\none\ntwo\n")
 
     def test_reaping_a_dead_pane_preserves_residual_scope_members(self):
         name = self.manager.project_for(self.project, opening=True)
@@ -653,6 +694,28 @@ class ProjectTests(unittest.TestCase):
         with self.manager.locked() as data:
             self.assertIn(identifier, data["terminals"])
 
+    def test_final_released_history_is_not_captured_again(self):
+        name = self.manager.project_for(self.project, opening=True)
+        identifier = "d" * 32
+        with self.manager.locked(True) as data:
+            data["terminals"][identifier] = {
+                "workspace": name, "name": "Terminal", "created": 1,
+                "exit": "released", "history_final": True,
+            }
+        with self.manager.locked():
+            self.manager.write_file(self.manager.history_path(identifier), "final\n")
+        self.manager.live = lambda: {identifier: (False, True, 100, "/dev/pts/9", False)}
+        self.manager.scope = lambda *_: set()
+        self.manager.save_history = Mock()
+        self.manager.remove_pane = Mock()
+        self.manager.refresh_editors = Mock()
+        self.manager.tidy_backend = Mock()
+        self.manager.reap()
+        self.manager.reap()
+        self.manager.save_history.assert_not_called()
+        with self.manager.locked() as data:
+            self.assertIn(identifier, data["terminals"])
+            self.assertTrue(data["terminals"][identifier]["saved"])
 
     def test_failed_history_save_never_signals_the_shell(self):
         identifier = "a" * 32

@@ -183,7 +183,13 @@ connection in a shared editor, and restore the saved directory and an
 available Conda or virtualenv. The terminal history view keeps up to
 10,000 lines. A mouse-wheel scroll can open that history when the running
 program leaves mouse events to RenormTerm. Programs with mouse reporting
-receive their own events.
+receive their own events. Closing a workspace or releasing an idle runtime
+keeps the logical terminal and its history; restoring it starts a fresh
+shell without replaying old output. History is persisted before a runtime is
+released, and a small runtime-identity sidecar prevents captures from
+different shells being deduplicated as if they were the same shell. The
+sidecar is only a merging hint: if it is missing, stale or does not match
+the history digest, the next capture is appended conservatively.
 
 When the editor needs to close, modified buffers offer **Save**,
 **Discard** and **Cancel**. Stop and Forget require explicit confirmation.
@@ -213,8 +219,16 @@ Ubuntu scope ownership covers local processes that stay in the managed
 scope, including disowned children. External processes with no detectable
 association are outside task detection and project Stop.
 
+Deployment and upgrade preflight observes terminal state without mutating
+it, then uses the installed, verified platform reclamation mechanism for
+closed idle terminals. Pinned, busy or unverified runtimes remain blockers.
+A dry run only reports what it would reclaim. Deployments from a version
+without the current terminal-history contract are blocked while such a
+runtime exists, rather than letting the old release delete history.
+
 On macOS, the last explicit Close requests normal exit from unpinned
-zsh shells. A shell accepts only after checking the prompt, pending input
+zsh shells. While a release request is pending, reopen, attach and Pin are
+blocked until the shell acknowledges that it declined or the runtime exits. A shell accepts only after checking the prompt, pending input
 and jobs. Shells from older releases gain cooperative exit after they are
 started again. macOS disables background automatic reclamation. Stop and
 Forget close the UI even when there are no terminals. They use the same

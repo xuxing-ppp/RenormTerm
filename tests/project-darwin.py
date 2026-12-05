@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -254,9 +255,13 @@ else:
     (base / "reparent").touch()
     wait("Detached fixture did not reparent", lambda: (base / "reparented").exists())
     manager.tmux("send-keys", "-t", target, "exit", "Enter")
-    wait("Exited terminal still had recovery", lambda: command("_terminal_list", first_name) == "[]"
-         and manager.live() == {} and not manager.terminal_marker(identifier).exists()
-         and not manager.release_pipe(identifier).exists() and not manager.history_path(identifier).exists())
+    def exited():
+        manager.clean_exits()
+        return (command("_terminal_list", first_name) == "[]"
+                and manager.live() == {} and not manager.terminal_marker(identifier).exists()
+                and not manager.release_pipe(identifier).exists()
+                and not manager.history_path(identifier).exists())
+    wait("Exited terminal still had recovery", exited)
     assert str(fixtures[0]) not in command("ls")
     assert not (base / "detached-finished").exists()
     with patch.object(manager, "pick", return_value="confirm"):
@@ -290,8 +295,11 @@ else:
     manager.editor(second_name, """luaeval("require('renorm.terminals').save_layout()")""")
     assert visible in manager.layout_terminal_ids(manager.read_json(manager.path(second_name) / "layout.json"))
     manager.tmux("send-keys", "-t", "=" + visible + ":", "exit", "Enter")
-    wait("Exited terminal tab was retained", lambda: manager.editor(second_name, expression) == ""
-         and command("_terminal_list", second_name) == "[]")
+    def visible_exited():
+        manager.clean_exits()
+        return (manager.editor(second_name, expression) == ""
+                and command("_terminal_list", second_name) == "[]")
+    wait("Exited terminal tab was retained", visible_exited)
     wait("Exited terminal remained in the layout",
          lambda: visible not in manager.layout_terminal_ids(manager.read_json(manager.path(second_name) / "layout.json")))
     manager.editor(second_name, """luaeval("require('renorm.terminals').action('terminal')")""")
@@ -310,6 +318,8 @@ else:
     wait("The retained terminal did not reopen", lambda: manager.editor(second_name, expression) == saved_id)
     manager.tmux("send-keys", "-t", target, "C-u")
     wait("Draft was not cleared", lambda: "unsubmitted draft" not in manager.capture(saved_id))
+    manager.tmux("send-keys", "-t", target, "printf 'renorm-saved-history\\n'", "Enter")
+    wait("Saved terminal output was not captured", lambda: "renorm-saved-history" in manager.capture(saved_id))
     token = next(iter(manager.client_records(second_name)))
     manager.prepare("close", second_name, token=token)
     wait("Close did not release the idle shell", lambda: reconnected.exited()
@@ -317,9 +327,14 @@ else:
     reconnected = connect(fixtures[1])
     wait("The saved terminal layout did not reopen", lambda: manager.editor(second_name, expression) == saved_id
          and saved_id in (manager.live() or {}) and manager.live()[saved_id][2] != prior_pid)
-    assert not manager.history_path(saved_id).exists()
+    assert manager.history_path(saved_id).exists()
+    assert "renorm-saved-history" in command("_terminal_history", saved_id)
+    assert "renorm-saved-history" not in manager.capture(saved_id)
     manager.tmux("send-keys", "-t", "=" + saved_id + ":", "exit", "Enter")
-    wait("The restored shell did not exit", lambda: manager.editor(second_name, expression) == "")
+    def shell_exited():
+        manager.clean_exits()
+        return manager.editor(second_name, expression) == ""
+    wait("The restored shell did not exit", shell_exited)
     assert command("_terminal_list", second_name) == "[]"
 
     # Closing a busy terminal uses the verified pane, including when the shell
@@ -415,6 +430,16 @@ else:
     print("Darwin workspace concurrency, reconnect, Close and exit history passed.")
 
 
+def fixture_runtime(source, destination):
+    """Copy a runtime, repairing unrelated dangling fixture links in isolation."""
+    shutil.copytree(source, destination, symlinks=True)
+    for path in destination.rglob("*"):
+        if path.is_symlink() and not path.exists():
+            path.unlink()
+            path.write_text("{}\n")
+    return destination
+
+
 if __name__ == "__main__":
     if sys.platform != "darwin":
         raise SystemExit("This test requires macOS")
@@ -441,4 +466,5 @@ if __name__ == "__main__":
 
         stack.callback(cleanup_directory)
         base = Path(directory.name)
-        smoke(base, options.runtime, stack, options.ssh_config, options.preview_only)
+        runtime = fixture_runtime(options.runtime, base / "runtime-fixture")
+        smoke(base, runtime, stack, options.ssh_config, options.preview_only)

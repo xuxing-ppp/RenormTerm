@@ -28,6 +28,8 @@ import renorm_test
 
 
 SSH_KEYS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "SSH_AUTH_SOCK")
+LIFECYCLE = renorm_managed.LIFECYCLE
+DEAD_PANE_LINE = re.compile(r"Pane is dead \((?:status|signal) [^)]*\)\s*$")
 
 
 class PromptRequired(RuntimeError):
@@ -269,37 +271,96 @@ class Manager:
             raise RuntimeError(f"Could not read history for terminal {identifier}")
         return result.stdout
 
-    def save_history(self, identifier):
-        self.write_file(self.history_path(identifier), self.history(identifier))
+    @staticmethod
+    def history_text(text, *, dead=False):
+        """Remove viewport padding and tmux's own dead-pane notice."""
+        lines = text.splitlines(keepends=True)
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if dead:
+            while lines and DEAD_PANE_LINE.match(lines[-1].rstrip("\r\n")):
+                lines.pop()
+                while lines and not lines[-1].strip():
+                    lines.pop()
+        return "".join(lines)
 
-    def history(self, identifier, live=True):
+    def history_runtime_path(self, identifier):
+        return self.store / f"history-{identifier}.runtime"
+
+    def history_identity(self, identifier):
+        try:
+            mark = reclaim.checkpoint(self.terminal_marker(identifier))
+            return f"{mark.pid}:{reclaim.process(mark.pid).start}"
+        except (OSError, ValueError, IndexError, RuntimeError, sp.SubprocessError):
+            return None
+
+    def stored_history_state(self, identifier):
+        path = self.history_runtime_path(identifier)
+        if not path.is_file() or path.is_symlink():
+            return None, None
+        try:
+            version, identity, digest = path.read_text().splitlines()
+            return (identity, digest) if version == "1" and identity and digest else (None, None)
+        except (OSError, ValueError):
+            return None, None
+
+    def save_history(self, identifier, *, dead=False):
+        identity = self.history_identity(identifier)
+        value = self.history(identifier, dead=dead)
+        self.write_file(self.history_path(identifier), value)
+        if identity:
+            try:
+                digest = hashlib.sha256(value.encode()).hexdigest()
+                self.write_file(self.history_runtime_path(identifier), f"1\n{identity}\n{digest}\n")
+            except OSError:
+                # The history is already durable. A stale identity only causes a
+                # conservative append on the next capture.
+                pass
+
+    def history(self, identifier, live=True, *, dead=False):
         path = self.history_path(identifier)
-        previous = path.read_text() if path.is_file() and not path.is_symlink() else ""
+        previous = self.history_text(
+            path.read_text() if path.is_file() and not path.is_symlink() else "")
         if not live:
             return previous
-        current = self.capture(identifier)
-        if current.startswith(previous):
+        current = self.history_text(self.capture(identifier), dead=dead)
+        if not current:
+            return previous
+        identity = self.history_identity(identifier)
+        stored_identity, stored_digest = self.stored_history_state(identifier)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() and not path.is_symlink() else ""
+        same_runtime = bool(identity and stored_identity == identity and stored_digest == digest)
+        # Never remove text on a prefix match unless the sidecar proves both
+        # captures came from the same shell runtime and the history is the
+        # exact file recorded by that sidecar.
+        if same_runtime and current.startswith(previous):
             return "".join(current.splitlines(keepends=True)[-10000:])
-        # Successive captures of the same instance can overlap after scrollback wraps.
         old, new = previous.splitlines(keepends=True), current.splitlines(keepends=True)
-        # Find the previous suffix matching the new prefix without scanning
-        # the potentially full scrollback once for every candidate line.
-        prefix = [0] * len(new)
-        match = 0
-        for index in range(1, len(new)):
-            while match and new[index] != new[match]:
-                match = prefix[match - 1]
-            if new[index] == new[match]:
-                match += 1
-            prefix[index] = match
-        match = 0
-        if new:
-            for line in old:
-                while match and (match == len(new) or line != new[match]):
+        if same_runtime:
+            # Successive captures of the same instance can overlap after scrollback wraps.
+            # Find the previous suffix matching the new prefix without scanning
+            # the potentially full scrollback once for every candidate line.
+            prefix = [0] * len(new)
+            match = 0
+            for index in range(1, len(new)):
+                while match and new[index] != new[match]:
                     match = prefix[match - 1]
-                if line == new[match]:
+                if new[index] == new[match]:
                     match += 1
+                prefix[index] = match
+            match = 0
+            if new:
+                for line in old:
+                    while match and (match == len(new) or line != new[match]):
+                        match = prefix[match - 1]
+                    if line == new[match]:
+                        match += 1
+        else:
+            match = 0
         return "".join((old + new[match:])[-10000:])
+
+    def release_pending(self, identifier, record):
+        return isinstance(record.get("release_requested"), dict)
 
     def terminal_start_options(self, identifier):
         return ["set-hook", "-g", "pane-died",
@@ -309,6 +370,10 @@ class Manager:
         pass
 
     def terminal_record(self, record, row=None):
+        record.pop("exit", None)
+        record.pop("release_requested", None)
+        record.pop("history_final", None)
+        record.pop("release_error", None)
         return record
 
     def terminal_started(self, identifier, row):
@@ -338,13 +403,16 @@ class Manager:
                 record = data["terminals"].get(identifier)
                 if not record or record["workspace"] != workspace:
                     raise RuntimeError("Terminal is no longer available")
+                if self.release_pending(identifier, record):
+                    raise RuntimeError("Terminal release is still in progress")
                 row = live.get(identifier)
                 if row and not row[1]:
                     return identifier
                 if not self.can_restore_terminal(identifier, record, row):
                     raise RuntimeError("Terminal still has processes or its process state is unknown")
                 if row:
-                    self.save_history(identifier)
+                    if not record.get("history_final") or not self.history_path(identifier).exists():
+                        self.save_history(identifier, dead=True)
                     self.remove_pane(identifier, live)
                     live = self.live()
                     if live is None:
@@ -391,6 +459,8 @@ class Manager:
             record = data["terminals"].get(identifier)
             if not record:
                 raise RuntimeError("Terminal is no longer available")
+            if self.release_pending(identifier, record):
+                raise RuntimeError("Terminal release is still in progress")
             workspace = record["workspace"]
         self.new_terminal(workspace, identifier=identifier)
         env = self.app.editor_env()
@@ -425,13 +495,15 @@ class Manager:
                         continue
                     if row:
                         try:
-                            self.save_history(identifier)
+                            if not record.get("history_final") or not self.history_path(identifier).exists():
+                                self.save_history(identifier, dead=True)
                             self.remove_pane(identifier, live)
                         except (OSError, RuntimeError, sp.SubprocessError) as error:
                             print(f"Terminal history cleanup deferred: {error}", file=sys.stderr)
                             pending = pending or enabled
                             continue
-                    if project.get("closed") or not row or record.get("pinned"):
+                    if (record.get("exit") == "released" or project.get("closed")
+                            or not row or record.get("pinned")):
                         record["saved"] = True
                     else:
                         self.delete_terminal(data, identifier)
@@ -471,6 +543,7 @@ class Manager:
 
     def delete_terminal(self, data, identifier):
         self.history_path(identifier).unlink(missing_ok=True)
+        self.history_runtime_path(identifier).unlink(missing_ok=True)
         del data["terminals"][identifier]
 
     def end_terminal(self, data, identifier, live):
@@ -490,7 +563,10 @@ class Manager:
                     continue
                 row = live.get(identifier) if live is not None else None
                 saved = live is not None and not row and self.scope("terminal", identifier) == set()
-                result.append(dict(record, id=identifier, task="Saved" if saved else self.working(identifier, row)))
+                state, _, reason = reclaim.diagnose(self, identifier, row)
+                result.append(dict(record, id=identifier,
+                                   task="Saved" if saved else state,
+                                   reason="saved" if saved else reason))
             return result
 
     @staticmethod
@@ -1605,6 +1681,8 @@ class Manager:
                     live = self.live()
                     print(self.history(identifier, live=bool(live and identifier in live)), end="")
                 elif action == "_terminal_pin":
+                    if self.release_pending(identifier, record):
+                        raise RuntimeError("Terminal release is still in progress")
                     record["pinned"] = not record.get("pinned")
                 else:
                     label = args[1].strip()

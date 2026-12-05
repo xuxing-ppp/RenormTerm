@@ -50,41 +50,77 @@ def checkpoint(path):
                       os.fsdecode(cwd), os.fsdecode(environment), tuple(map(int, jobs.split())))
 
 
-def evidence(manager, identifier, row, frozen=False):
-    """Return task state and the exact identity of a positively idle shell."""
+def diagnose(manager, identifier, row, frozen=False):
+    """Return state, identity, and the concrete reason for the decision."""
     try:
         members = manager.scope("terminal", identifier)
         if members is None:
-            return "UNKNOWN", None
-        if not row or row[1]:
-            return ("BUSY" if members else "UNKNOWN"), None
-        mark = checkpoint(manager.terminal_marker(identifier))
+            return "UNKNOWN", None, "scope_unavailable"
+        if not row:
+            return ("BUSY", None, "scope_extra_members") if members else (
+                "UNKNOWN", None, "pane_missing")
+        if row[1]:
+            return ("BUSY", None, "pane_dead_with_processes") if members else (
+                "UNKNOWN", None, "pane_dead")
+        try:
+            mark = checkpoint(manager.terminal_marker(identifier))
+        except (OSError, ValueError, IndexError):
+            return "UNKNOWN", None, "checkpoint_unreadable"
         if mark.pid not in members:
-            return "UNKNOWN", None
-        shell = process(mark.pid)
+            return "UNKNOWN", None, "checkpoint_pid_not_in_scope"
+        try:
+            shell = process(mark.pid)
+        except (OSError, IndexError):
+            return "UNKNOWN", None, "shell_unreadable"
         wrappers = set()
         if shell.parent == row[2] and mark.pid != row[2]:
             wrapper = Path("/proc") / str(row[2]) / "exe"
-            if wrapper.resolve(strict=True).name == "systemd-run":
-                wrappers.add(row[2])
-        if members - {mark.pid} - wrappers or mark.phase == "busy":
-            return "BUSY", None
+            try:
+                if wrapper.resolve(strict=True).name == "systemd-run":
+                    wrappers.add(row[2])
+            except (OSError, RuntimeError):
+                return "UNKNOWN", None, "wrapper_unreadable"
+        if members - {mark.pid} - wrappers:
+            return "BUSY", None, "scope_extra_members"
+        if mark.phase == "busy":
+            return "BUSY", None, "checkpoint_busy"
         # At a quiet prompt the checkpoint can still list a completed job.
         # A recorded PID that still exists outside the scope is ambiguous.
         if any((Path("/proc") / str(pid)).exists() for pid in mark.jobs):
-            return "UNKNOWN", None
+            return "UNKNOWN", None, "recorded_job_alive"
         if shell.state in ("T", "t") and not frozen:
-            return "BUSY", None
+            return "BUSY", None, "shell_stopped"
         if shell.foreground != shell.group:
-            return ("BUSY" if shell.foreground > 0 else "UNKNOWN"), None
-        if (mark.phase != "idle" or (row[2] != mark.pid and not wrappers)
-                or not shell.tty or os.stat(row[3]).st_rdev != shell.tty
-                or (Path("/proc") / str(mark.pid) / "exe").resolve(strict=True).name != "bash"
-                or (not frozen and shell.state != "S")):
-            return "UNKNOWN", None
-        return "IDLE", (mark, shell.start, frozenset(members))
-    except (OSError, ValueError, IndexError, RuntimeError, subprocess.SubprocessError):
-        return "UNKNOWN", None
+            return (("BUSY", None, "foreground_external") if shell.foreground > 0
+                    else ("UNKNOWN", None, "foreground_unknown"))
+        if mark.phase != "idle":
+            return "UNKNOWN", None, "checkpoint_not_idle"
+        if row[2] != mark.pid and not wrappers:
+            return "UNKNOWN", None, "pane_pid_mismatch"
+        if not shell.tty:
+            return "UNKNOWN", None, "tty_missing"
+        try:
+            if os.stat(row[3]).st_rdev != shell.tty:
+                return "UNKNOWN", None, "tty_mismatch"
+        except OSError:
+            return "UNKNOWN", None, "tty_unavailable"
+        try:
+            executable = (Path("/proc") / str(mark.pid) / "exe").resolve(strict=True).name
+        except (OSError, RuntimeError):
+            return "UNKNOWN", None, "shell_unreadable"
+        if executable != "bash":
+            return "UNKNOWN", None, "shell_not_bash"
+        if not frozen and shell.state != "S":
+            return "UNKNOWN", None, "shell_not_sleeping"
+        return "IDLE", (mark, shell.start, frozenset(members)), "idle"
+    except (OSError, ValueError, IndexError, RuntimeError, subprocess.SubprocessError) as error:
+        return "UNKNOWN", None, f"error:{type(error).__name__}"
+
+
+def evidence(manager, identifier, row, frozen=False):
+    """Return task state and the exact identity of a positively idle shell."""
+    state, identity, _ = diagnose(manager, identifier, row, frozen=frozen)
+    return state, identity
 
 
 def escaped_processes(identity, wrapper):
@@ -253,7 +289,8 @@ def collect(manager, identifier, record, row, deadline):
     finally:
         os.close(pidfd)
         thaw(manager)
-    record.update(cwd=mark.cwd, environment=mark.environment, saved=True)
+    record.update(cwd=mark.cwd, environment=mark.environment, saved=True,
+                  exit="released", history_final=True)
     return True
 
 

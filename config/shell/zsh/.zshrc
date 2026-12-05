@@ -42,12 +42,17 @@ add-zsh-hook zshexit _renorm_exit_checkpoint
 # ZLE consumes requests only while editing a prompt. The generation rejects a
 # delayed request after a command or prompt transition.
 function _renorm_release_shell {
-    local request requested expires
+    local request requested token expires
     sysread -t 0 -i "$1" request 2>/dev/null || return 0
-    [[ $request == <->\ <->.<->$'\n' ]] || return 0
+    [[ $request == <->\ *\ <->.<->$'\n' ]] || return 0
     requested=${request%% *}
+    request=${request#* }
+    token=${request%% *}
     expires=${${request#* }%$'\n'}
-    zle _renorm_release_ready || return 0
+    if ! zle _renorm_release_ready; then
+        (umask 077; print -r -- "$token" > "$RENORM_TERMINAL_MARKER.release-ack")
+        return 0
+    fi
     _renorm_exit_phase=released
     builtin exit 0
 }
@@ -60,6 +65,7 @@ function _renorm_release_ready {
 if [[ -p $RENORM_TERMINAL_MARKER.release ]] && zmodload zsh/datetime zsh/system; then
     if sysopen -rw -o cloexec -u _renorm_release_fd "$RENORM_TERMINAL_MARKER.release"; then
         zle -N _renorm_release_ready
-        zle -F "$_renorm_release_fd" _renorm_release_shell
+        zle -F "$_renorm_release_fd" _renorm_release_shell &&
+            (umask 077; print -r -- ready > "$RENORM_TERMINAL_MARKER.release-ready")
     fi
 fi

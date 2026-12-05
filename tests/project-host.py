@@ -693,13 +693,13 @@ def lifecycle(manager, source, destination):
     eventually("terminal wheel opens persistent history", lambda: b"Terminal History" in third.output)
     assert manager.editor(project, "&filetype") == "renorm_history"
     assert manager.editor(project, "index(getline(1,'$'), 'old-terminal-line-1')") != "-1"
-    layout = json.loads(manager.editor(project, "json_encode({width=winwidth(0), columns=vim.o.columns, lines=vim.o.lines, wrap=&wrap})"))
+    layout = json.loads(manager.editor(project, "json_encode({'width': winwidth(0), 'columns': &columns, 'lines': &lines, 'wrap': &wrap})"))
     expected_width = min(max(1, layout["columns"] - 2),
                          max(1, max(layout["columns"] * 9 // 10 - 2, source_width)))
     assert layout["width"] == expected_width, layout
     assert layout["wrap"] == 0, layout
     history_win = manager.editor(project, "win_getid()")
-    history_top, history_left = json.loads(manager.editor(project, "json_encode(vim.fn.win_screenpos(0))"))
+    history_top, history_left = json.loads(manager.editor(project, "json_encode(win_screenpos(0))"))
     history_height = int(manager.editor(project, "winheight(0)"))
     outside_x = history_left + int(manager.editor(project, "winwidth(0)")) // 2
     outside_y = history_top + history_height + 2

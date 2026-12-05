@@ -142,7 +142,14 @@ class DarwinManager(Manager):
         if row is not None:
             record["shell_pid"] = row[2]
             record.pop("exit", None)
+            record.pop("release_requested", None)
+            record.pop("history_final", None)
+            record.pop("release_error", None)
         return record
+
+    def history_identity(self, identifier):
+        mark = self.read_terminal_checkpoint(identifier)
+        return mark.identity if mark else None
 
     def can_restore_terminal(self, identifier, record, row):
         return not row and (record.get("exit") == "released"
@@ -161,40 +168,82 @@ class DarwinManager(Manager):
     def terminal_start_options(self, identifier):
         fifo = self.release_pipe(identifier)
         fifo.unlink(missing_ok=True)
+        self.release_ready_path(identifier).unlink(missing_ok=True)
+        self.release_ack_path(identifier).unlink(missing_ok=True)
         os.mkfifo(fifo, 0o600)
-        return []
+        hook = shlex.quote(shlex.join([self.entry, "_terminal_exited", "all"]))
+        return ["set-hook", "-g", "pane-died", f"run-shell -b {hook}", ";"]
 
     def release_pipe(self, identifier):
         return self.terminal_marker(identifier).with_name(f"terminal-{identifier}.release")
 
-    def release_idle(self, identifier, record, row):
+    def release_ack_path(self, identifier):
+        return self.terminal_marker(identifier).with_name(f"terminal-{identifier}.release-ack")
+
+    def release_ready_path(self, identifier):
+        return self.terminal_marker(identifier).with_name(f"terminal-{identifier}.release-ready")
+
+    def release_ack(self, identifier):
+        path = self.release_ack_path(identifier)
+        try:
+            return path.read_text().strip() or None
+        except OSError:
+            return None
+
+    def release_pending(self, identifier, record):
+        request = record.get("release_requested")
+        if not isinstance(request, dict):
+            return False
+        return self.release_ack(identifier) != request.get("token")
+
+    def release_idle(self, data, identifier, record, row):
         mark = self.read_terminal_checkpoint(identifier)
-        if (record.get("pinned") or not mark or mark.phase != "prompt" or mark.pid != row[2]
+        try:
+            ready = self.release_ready_path(identifier).lstat()
+            ready_ok = stat.S_ISREG(ready.st_mode) and ready.st_uid == os.getuid()
+        except OSError:
+            ready_ok = False
+        if (record.get("pinned") or row[0] or self.release_pending(identifier, record)
+                or not ready_ok or not mark or mark.phase != "prompt" or mark.pid != row[2]
                 or self.task_state(identifier, row) != "IDLE" or mark != self.read_terminal_checkpoint(identifier)):
             return False
         try:
+            self.save_history(identifier)
+        except (OSError, RuntimeError, sp.SubprocessError) as error:
+            record["release_error"] = "history_save_failed"
+            self.write_index(data)
+            print(f'{record["name"]} history could not be saved; retained: {error}', file=sys.stderr)
+            return False
+        record.pop("release_error", None)
+        expires = time.time() + 2
+        token = os.urandom(8).hex()
+        record["release_requested"] = {"generation": mark.generation, "token": token,
+                                       "pid": mark.pid, "identity": mark.identity,
+                                       "expires": expires}
+        self.write_index(data)
+        self.release_ack_path(identifier).unlink(missing_ok=True)
+        try:
             fifo = self.release_pipe(identifier)
             if not stat.S_ISFIFO(fifo.lstat().st_mode):
-                return False
+                raise OSError("release pipe is unavailable")
             fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
             try:
                 if not stat.S_ISFIFO(os.fstat(fd).st_mode):
-                    return False
-                os.write(fd, f"{mark.generation} {time.time() + 2:.6f}\n".encode("ascii"))
+                    raise OSError("release pipe changed")
+                os.write(fd, f"{mark.generation} {token} {expires:.6f}\n".encode("ascii"))
             finally:
                 os.close(fd)
         except OSError:
+            record.pop("release_requested", None)
+            self.write_index(data)
             return False
         return True
 
     def configure_terminal(self, identifier):
-        hook = shlex.quote(shlex.join([self.entry, "_terminal_exited", identifier]))
         pane = "=" + identifier + ":"
-        result = self.tmux("set-option", "-p", "-t", pane, "@renorm-terminal", identifier, ";",
-                           "set-hook", "-w", "-t", pane, "pane-died",
-                           f"run-shell -b {hook}")
+        result = self.tmux("set-option", "-p", "-t", pane, "@renorm-terminal", identifier)
         if result.returncode:
-            raise RuntimeError(result.stderr.strip() or "Could not register terminal exit hook")
+            raise RuntimeError(result.stderr.strip() or "Could not register terminal")
 
     def terminal_started(self, identifier, row):
         return True
@@ -216,17 +265,42 @@ class DarwinManager(Manager):
     def settle_exits(self, data, live, *, workspace=None, dry=False):
         if live is None:
             return
+        dirty = False
         for identifier, record in list(data["terminals"].items()):
             name = record["workspace"]
             if workspace is not None and workspace != name:
                 continue
             row = live.get(identifier)
             if row and not row[1]:
+                request = record.get("release_requested")
+                if request and not self.release_pending(identifier, record):
+                    record.pop("release_requested", None)
+                    self.release_ack_path(identifier).unlink(missing_ok=True)
+                    dirty = True
                 continue
             outcome = record.get("exit")
+            request = record.get("release_requested")
+            if not row and not outcome and request and self.release_pending(identifier, record):
+                # A requested release completed after tmux removed the pane.
+                # The pre-release history is durable; keep the logical terminal.
+                outcome = "released"
+                if not dry:
+                    record.update(exit=outcome, saved=True)
+                    dirty = True
+            elif not row and not outcome and record.get("shell_pid") and not record.get("saved"):
+                # The private backend disappeared before the pane-died hook
+                # could record the transition. The started shell is gone.
+                outcome = "ended"
+                if not dry:
+                    record["exit"] = outcome
+                    dirty = True
             if row and not outcome:
                 mark = self.read_terminal_checkpoint(identifier)
-                if (mark and mark.phase == "released" and mark.pid == record.get("shell_pid")
+                if request and self.release_pending(identifier, record):
+                    if not dry:
+                        record["saved"] = True
+                    outcome = "released"
+                elif (mark and mark.phase == "released" and mark.pid == record.get("shell_pid")
                         and record.get("boot") == self.boot and mark.identity.startswith(f"{mark.pid}:")):
                     if not dry:
                         record.update(cwd=mark.cwd, environment=mark.environment, saved=True)
@@ -235,29 +309,48 @@ class DarwinManager(Manager):
                     outcome = "ended"
                 if not dry:
                     record["exit"] = outcome
-                    self.write_index(data)
+                    dirty = True
             if not outcome:
                 continue
             if dry:
                 print(f"Clean up {outcome} terminal {identifier}")
                 continue
-            if outcome == "ended":
-                layout = self.path(name) / "layout.json"
-                previous = self.read_json(layout)
-                if identifier in self.layout_terminal_ids(previous):
-                    self.write_json(layout, self.file_layout(previous, {identifier}))
+            if outcome == "released":
+                # A release requested from the FIFO may exit later than the
+                # pre-release capture. Capture once more while the dead pane is
+                # still available, then remove the pane without deleting history.
+                if row and (not record.get("history_final")
+                            or not self.history_path(identifier).exists()):
+                    try:
+                        self.save_history(identifier, dead=True)
+                    except (OSError, RuntimeError, sp.SubprocessError) as error:
+                        print(f'{record["name"]} history could not be checkpointed: {error}', file=sys.stderr)
+                        continue
+                record["history_final"] = True
+                record.pop("release_requested", None)
+                record.pop("release_error", None)
+                dirty = True
+                self.remove_dead_pane(identifier, live)
+                continue
+            layout = self.path(name) / "layout.json"
+            previous = self.read_json(layout)
+            if identifier in self.layout_terminal_ids(previous):
+                self.write_json(layout, self.file_layout(previous, {identifier}))
             self.history_path(identifier).unlink(missing_ok=True)
-            if outcome == "ended" and not row:
+            self.history_runtime_path(identifier).unlink(missing_ok=True)
+            if not row:
                 self.delete_terminal(data, identifier)
-                self.write_index(data)
-            elif outcome == "ended":
+                dirty = True
+            else:
                 # Refresh jobs run after this lock is released, including when tmux
                 # ends the pane-died worker as its final session disappears.
                 self.refresh_editors({name})
             self.remove_dead_pane(identifier, live)
-            if outcome == "ended" and identifier in data["terminals"]:
+            if identifier in data["terminals"]:
                 self.delete_terminal(data, identifier)
-                self.write_index(data)
+                dirty = True
+        if not dry and dirty:
+            self.write_index(data)
         if not dry and not live:
             self.tidy_backend()
 
@@ -265,17 +358,70 @@ class DarwinManager(Manager):
         with self.locked() as data:
             self.settle_exits(data, self.live(), dry=dry)
 
+    def release_terminals(self, data, name, identifiers, deadline=3.0):
+        live = self.live()
+        requested = set()
+        for identifier in identifiers:
+            row = live.get(identifier) if live is not None else None
+            if not row or row[1]:
+                continue
+            record = data["terminals"][identifier]
+            if self.release_idle(data, identifier, record, row):
+                requested.add(identifier)
+            else:
+                self.checkpoint_terminal(identifier, record, row)
+                if not record.get("pinned"):
+                    print(f'{record["name"]} could not exit safely and was retained.', file=sys.stderr)
+        stop = time.monotonic() + deadline
+        while requested and live is not None and time.monotonic() < stop:
+            if all(identifier not in live or live[identifier][1] for identifier in requested):
+                break
+            time.sleep(.05)
+            live = self.live()
+        self.settle_exits(data, live, workspace=name)
+        for identifier in requested:
+            record = data["terminals"].get(identifier)
+            row = live.get(identifier) if live is not None else None
+            if record and row and not row[1]:
+                self.checkpoint_terminal(identifier, record, row)
+                if self.release_pending(identifier, record):
+                    print(f'{record["name"]} release request is unconfirmed and was retained.', file=sys.stderr)
+                    continue
+                record.pop("release_requested", None)
+                self.release_ack_path(identifier).unlink(missing_ok=True)
+                print(f'{record["name"]} declined to exit and was retained.', file=sys.stderr)
+        self.write_index(data)
+        return requested
+
+    def reclaim_closed(self):
+        with self.locked() as data:
+            for name, workspace in data["workspaces"].items():
+                if not workspace.get("closed") or self.client_count(name) != 0:
+                    continue
+                identifiers = [identifier for identifier, record in data["terminals"].items()
+                               if record["workspace"] == name]
+                if identifiers:
+                    self.release_terminals(data, name, identifiers)
+
     def terminals(self, workspace=None):
         with self.locked() as data:
             live = self.live()
-            self.settle_exits(data, live, workspace=workspace)
-            return [dict(record, id=identifier, task="Saved" if live is not None
-                         and self.can_restore_terminal(identifier, record, live.get(identifier)) else "UNKNOWN")
-                    for identifier, record in sorted(data["terminals"].items(), key=lambda item: item[1]["created"])
-                    if (workspace is None or record["workspace"] == workspace) and record.get("exit") != "ended"]
+            result = []
+            for identifier, record in sorted(data["terminals"].items(), key=lambda item: item[1]["created"]):
+                if (workspace is not None and record["workspace"] != workspace) or record.get("exit") == "ended":
+                    continue
+                row = live.get(identifier) if live is not None else None
+                saved = live is not None and self.can_restore_terminal(identifier, record, row)
+                task = "Saved" if saved else self.task_state(identifier, row)
+                if saved:
+                    reason = record.get("release_error") or "saved"
+                else:
+                    reason = (record.get("release_error")
+                              or ("runtime_active" if row and not row[1] else "unsettled"))
+                result.append(dict(record, id=identifier, task=task, reason=reason))
+            return result
 
     def workspace_tasks(self, data, live, *, all=False):
-        self.settle_exits(data, live)
         groups = {}
         for identifier, record in data["terminals"].items():
             if record.get("exit") == "ended":
@@ -317,6 +463,8 @@ class DarwinManager(Manager):
         # The pane-died hook can lose its parent when the last tmux session is removed.
         self.terminal_marker(identifier).unlink(missing_ok=True)
         self.release_pipe(identifier).unlink(missing_ok=True)
+        self.release_ack_path(identifier).unlink(missing_ok=True)
+        self.release_ready_path(identifier).unlink(missing_ok=True)
         if identifier in live:
             result = self.tmux("kill-session", "-t", "=" + identifier)
             if result.returncode:
@@ -396,7 +544,10 @@ class DarwinManager(Manager):
     def internal(self, action, args):
         if action == "_terminal_exited":
             identifier = args[-1]
-            if self.valid_identifier(identifier):
+            if identifier == "all":
+                with self.locked() as data:
+                    self.settle_exits(data, self.live())
+            elif self.valid_identifier(identifier):
                 with self.locked() as data:
                     record = data["terminals"].get(identifier)
                     if record:
@@ -452,6 +603,7 @@ class DarwinManager(Manager):
     def ensure_ui(self, name):
         with renorm_managed.workspace_start(self.app), self.startup_lock(name):
             with self.locked() as data:
+                self.settle_exits(data, self.live(), workspace=name)
                 record = data["workspaces"][name]
                 if record.get("operation"):
                     raise RuntimeError("Finish the pending project operation before reopening")
@@ -509,6 +661,10 @@ class DarwinManager(Manager):
             result = self.zellij("--session", name, "action", "close-tab", "--tab-id", str(tab))
             if result.returncode:
                 raise RuntimeError("Could not close the startup tab")
+
+    def client(self, identifier):
+        super().client(identifier)
+        self.clean_exits()
 
     def client_ready(self, name, child):
         with self.startup_lock(name), child.terminal_mode():
@@ -706,32 +862,7 @@ class DarwinManager(Manager):
                 status = self.finish_recovery(data, name, operation, self.live())
                 self.tidy_backend()
                 return status
-            live = self.live()
-            requested = set()
-            for identifier in target["terminals"]:
-                row = live.get(identifier) if live is not None else None
-                if not row or row[1]:
-                    continue
-                record = data["terminals"][identifier]
-                if self.release_idle(identifier, record, row):
-                    requested.add(identifier)
-                else:
-                    self.checkpoint_terminal(identifier, record, row)
-                    if not record.get("pinned"):
-                        print(f'{record["name"]} could not exit safely and was retained.', file=sys.stderr)
-            deadline = time.monotonic() + 2.25
-            while requested and live is not None and time.monotonic() < deadline:
-                if all(identifier not in live or live[identifier][1] for identifier in requested):
-                    break
-                time.sleep(.05)
-                live = self.live()
-            self.settle_exits(data, live, workspace=name)
-            for identifier in requested:
-                record = data["terminals"].get(identifier)
-                row = live.get(identifier) if live is not None else None
-                if record and row and not row[1]:
-                    self.checkpoint_terminal(identifier, record, row)
-                    print(f'{record["name"]} declined to exit and was retained.', file=sys.stderr)
+            self.release_terminals(data, name, target["terminals"])
             data["workspaces"][name]["closed"] = True
             self.write_index(data)
             self.tidy_backend()

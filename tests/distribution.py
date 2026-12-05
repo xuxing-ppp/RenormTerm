@@ -243,6 +243,7 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(target.parent, Path(env["XDG_DATA_HOME"]) / "renormterm-app/versions")
             self.assertEqual(app.ENTRY.resolve(), target / "bin/renorm")
             self.assertTrue(managed.owned(app, target, app.manifest()["artifact_id"]))
+            self.assertEqual(app.manifest()["lifecycle"], managed.LIFECYCLE)
             self.assertFalse(managed.pending(app))
             with managed.using_root(app, target):
                 self.assertEqual(deployment.inspect(app)["owner"], "renormterm")
@@ -337,7 +338,7 @@ class DistributionTests(unittest.TestCase):
         manager = SimpleNamespace(store=app.STATE / "managed", reaper="test-reaper")
         manager.locked = lambda: nullcontext({"workspaces": {"isolated": {}}, "terminals": {}})
         manager.systemctl = lambda *args: SimpleNamespace(stdout="inactive")
-        migration = SimpleNamespace(_uninstall_blockers=lambda app: [])
+        migration = SimpleNamespace(_uninstall_blockers=lambda app, **_: [])
         with patch.object(app, "host", SimpleNamespace(MANAGED=True)), patch.object(
             app, "manager", return_value=manager
         ):

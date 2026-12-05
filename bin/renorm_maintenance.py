@@ -3740,19 +3740,95 @@ def print_clean(plan):
     print(f"Total removable: {total} bytes")
 
 
-def _uninstall_blockers(app):
+def deployment_eligible(app):
+    control = app.manager()
+    if not os.path.lexists(control.store):
+        return []
+    try:
+        rows = [row for row in control.terminals() if row["task"] != "Saved"]
+        with control.locked() as state:
+            closed = {name for name, record in state["workspaces"].items() if record.get("closed")}
+        return [row for row in rows if row["task"] == "IDLE" and not row.get("pinned")
+                and not row.get("release_requested") and not row.get("release_error")
+                and row["workspace"] in closed]
+    except (OSError, RuntimeError, sp.SubprocessError):
+        return []
+
+
+def deployment_reclaim(app):
+    control = app.manager()
+    manifest = app.manifest()
+    if manifest.get("lifecycle", 1) < renorm_managed.LIFECYCLE:
+        return
+    if app.host.DARWIN:
+        if hasattr(control, "reclaim_closed"):
+            control.reclaim_closed()
+        if hasattr(control, "clean_exits"):
+            control.clean_exits()
+        return
+    if not app.host.MANAGED:
+        return
+    root = manifest.get("root")
+    if not isinstance(root, str) or not Path(root).is_dir() or manifest.get("lifecycle", 1) < renorm_managed.LIFECYCLE:
+        return
+    entry = Path(root) / "bin/renorm"
+    service = control.reaper + ".service"
+    timer = control.reaper + ".timer"
+    try:
+        for attempt in range(3):
+            if attempt and not deployment_eligible(app):
+                break
+            result = sp.run([str(entry), "_schedule_reap"], capture_output=True, text=True,
+                            timeout=10, env=app.editor_env())
+            if result.returncode:
+                raise RuntimeError(result.stderr.strip() or "Could not start the installed reaper")
+            started = control.systemctl("start", "--wait", service, timeout=12)
+            if started.returncode:
+                raise RuntimeError(started.stderr.strip() or "Installed reaper did not finish")
+            if control.systemctl("show", "-p", "Result", "--value", service).stdout.strip() not in ("success", ""):
+                raise RuntimeError("Installed reaper failed")
+        settled = sp.run([str(entry), "_reap_terminals"], capture_output=True, text=True,
+                         timeout=10, env=app.editor_env())
+        if settled.returncode:
+            raise RuntimeError(settled.stderr.strip() or "Installed reaper settlement failed")
+    finally:
+        control.systemctl("stop", timer, timeout=3)
+        control.systemctl("stop", service, timeout=3)
+
+
+def _uninstall_blockers(app, *, defer_eligible=False):
     control = app.manager()
     messages = []
-    if app.host.DARWIN and os.path.lexists(control.store):
+    eligible = []
+    terminals = []
+    if os.path.lexists(control.store):
         try:
+            terminals = [row for row in control.terminals() if row["task"] != "Saved"]
             with control.locked() as state:
-                blocked = control.live() != {} or any(
-                    not control.can_restore_terminal(identifier, record, None)
-                    for identifier, record in state["terminals"].items())
-            if blocked:
-                messages.append("task state is unverified")
+                closed = {name for name, record in state["workspaces"].items() if record.get("closed")}
+            eligible = [row for row in terminals
+                        if row["task"] == "IDLE" and not row.get("pinned")
+                        and not row.get("release_requested") and not row.get("release_error")
+                        and row["workspace"] in closed]
+            if defer_eligible:
+                terminals = [row for row in terminals if row not in eligible]
+            for row in terminals:
+                messages.append(
+                    f'terminal \'{row.get("name", row["id"])}\' '
+                    f'(workspace \'{row["workspace"]}\', id={row["id"]}) '
+                    f'state={row["task"]} reason={row.get("reason", "unknown")}'
+                    f' pinned={"true" if row.get("pinned") else "false"} (task state is unverified)')
+            if (terminals or eligible) and app.manifest().get("lifecycle", 1) < renorm_managed.LIFECYCLE:
+                messages.append("installed application predates the current terminal history contract; "
+                                "settle or back up these terminals before switching")
+            live = control.live()
+            known = {row["id"] for row in control.terminals()}
+            if live is None:
+                messages.append("Could not verify the private terminal backend")
+            elif set(live) - known:
+                messages.append(f"unverified terminal backend: {len(set(live) - known)} pane(s)")
         except (OSError, RuntimeError, sp.SubprocessError):
-            messages.append("task state is unverified")
+            messages.append("persistent terminal state is unverified")
     try:
         sessions = control.zellij_sessions(make_runtime=False) if control.socket.parent.exists() else {}
     except (OSError, sp.SubprocessError):
@@ -3766,13 +3842,13 @@ def _uninstall_blockers(app):
             messages.append("active workspaces: " + ", ".join(labels))
     if app.host.MANAGED and control.store.exists():
         try:
-            terminals = [row for row in control.terminals() if row["task"] != "Saved"]
-            if (terminals or control.scope("backend") != set()
+            backend = control.scope("backend") != set()
+            if ((backend and not (defer_eligible and eligible and not terminals))
                     or any((control.store / file).exists()
                            for file in ("frozen-terminal.json", "explicit-terminal-guard.json"))):
-                messages.append("persistent terminals or private backend are active or unverified")
+                messages.append("private terminal backend or reclamation state is active or unverified")
         except (OSError, RuntimeError, sp.SubprocessError):
-            messages.append("persistent terminal state is unverified")
+            messages.append("private terminal backend state is unverified")
     running = activity(app)
     if running["previews"]:
         messages.append("running previews: " + str(len(running["previews"])))
