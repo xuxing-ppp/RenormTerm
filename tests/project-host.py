@@ -34,8 +34,8 @@ from renorm_display import ANSI, display_width
 from preview_session import preview_shortcuts
 
 
-def load_app(name):
-    spec = spec_from_loader(name, SourceFileLoader(name, str(ENTRY)))
+def load_app(name, entry=ENTRY):
+    spec = spec_from_loader(name, SourceFileLoader(name, str(entry)))
     app = module_from_spec(spec)
     sys.modules[name] = app
     spec.loader.exec_module(app)
@@ -1117,6 +1117,96 @@ def stop_thaws(manager):
         manager.stop_scope("stop-probe")
         fixture.wait(timeout=5)
 
+
+def managed_upgrade(base, runtime):
+    """Exercise archive Upgrade with a real closed terminal and a periodic reaper."""
+    from runtime_copy import copy_runtime
+
+    def run(*args):
+        result = subprocess.run(args, capture_output=True, text=True, timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout.strip()
+
+    # Distinct artifact identities through the regular packager, with matching
+    # runtime inputs when testing a committed candidate.
+    package = (sys.executable, "-B", ROOT / "scripts/package_release.py", "build",
+               "--output-dir", base / "archives")
+    old_archive = run(*package, "--official", "--version", "0.0.0", "--revision", "HEAD")
+    new_archive = run(*package, "--local")
+    upgrade = base / "upgrade"
+    upgrade.mkdir(mode=0o700)
+    with isolated_environment(upgrade, runtime):
+        os.environ["RENORM_TEST_RUN"] = str(base)
+        home = upgrade / "home"
+        home.mkdir(mode=0o700)
+        os.environ["HOME"] = str(home)
+        # The test environment normally symlinks to the runtime. An Upgrade
+        # can replace it, so give this deployment a private, writable copy.
+        private_runtime = upgrade / "data/renormterm/runtime"
+        private_runtime.unlink()
+        copy_runtime(runtime, private_runtime)
+        run("/bin/sh", ROOT / "install.sh", "--archive", old_archive,
+            "--local", "--pilot", "--manual", "--preset", "minimal", "--yes")
+        entry = home / ".local/bin/renorm"
+        installed = load_app("renorm_upgrade_installed", entry.resolve())
+        manager = installed.manager()
+        source = upgrade / "project"
+        source.mkdir()
+        project = manager.project_for(source, opening=True)
+        terminal = run(entry, "_terminal_new", project)
+        try:
+            eventually("installed terminal reached a verified prompt",
+                       lambda: terminal_status(manager, terminal) == "IDLE"
+                       and reclaim.input_retention(manager, terminal) is None)
+            send(manager, terminal, "printf 'MANAGED-%s\\n' UPGRADE-OUTPUT")
+            eventually("installed terminal returned to its verified prompt",
+                       lambda: "MANAGED-UPGRADE-OUTPUT" in manager.capture(terminal)
+                       and terminal_status(manager, terminal) == "IDLE"
+                       and reclaim.input_retention(manager, terminal) is None)
+            run(entry, "close", source)
+            with manager.locked() as state:
+                assert state["workspaces"][project]["closed"]
+            assert reclaim.diagnose(manager, terminal, manager.live()[terminal])[2] == "idle"
+            receipt = manager.store / "reclaim-verified"
+            script = ("import runpy, sys; sys.path.insert(0, sys.argv[1]); "
+                      "app = runpy.run_path(sys.argv[2]); "
+                      "from renorm_reclaim import fingerprint; from types import SimpleNamespace; "
+                      "print(fingerprint(app['Manager'](SimpleNamespace(**app))))")
+            manager.write_file(receipt, run(sys.executable, "-B", "-c", script,
+                                            Path(manager.entry).parent, manager.entry) + "\n")
+            timer, service = manager.reaper + ".timer", manager.reaper + ".service"
+            # Schedule the normal service without firing it immediately, so
+            # Upgrade starts with both an active timer and a live IDLE shell.
+            run(*manager.worker_args("--unit", manager.reaper, "--on-active=30s",
+                                     "--on-unit-inactive=30s", "--timer-property=AccuracySec=1s",
+                                     "--property=Type=exec", "--property=RuntimeMaxSec=8s",
+                                     "--property=TimeoutStopSec=2s",
+                                     f"--property=ExecStopPost=:{manager.entry} _thaw_terminal"),
+                "--", manager.entry, "_reap_terminals", "automatic")
+            assert manager.systemctl("is-active", timer).stdout.strip() == "active"
+            assert manager.systemctl("is-active", service).stdout.strip() == "inactive"
+            assert terminal_status(manager, terminal) == "IDLE"
+            old = installed.manifest()["artifact_id"]
+            output = run(entry, "manage", "upgrade", "--archive", new_archive, "--yes")
+            assert "via the installed reaper" in output, output
+            current = installed.manifest()
+            assert current["artifact_id"] != old and current["previous_artifact_id"] == old
+            assert entry.resolve() == Path(current["root"]) / "bin/renorm"
+            assert manager.systemctl("is-active", timer).stdout.strip() in ("inactive", "unknown")
+            assert manager.systemctl("is-active", service).stdout.strip() in ("inactive", "unknown")
+            assert not (manager.store / "frozen-terminal.json").exists()
+            assert manager.scope("terminal", terminal) == set()
+            assert manager.live() == {}
+            restored = next(row for row in manager.terminals() if row["id"] == terminal)
+            assert restored["task"] == "Saved" and restored["exit"] == "released", restored
+            assert "MANAGED-UPGRADE-OUTPUT" in manager.history(terminal, live=False)
+        finally:
+            manager.systemctl("stop", manager.reaper + ".timer", manager.reaper + ".service")
+            reclaim.thaw(manager)
+            manager.stop_scope("terminal", terminal)
+            manager.stop_scope("backend")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--record", action="store_true", help="record the result in the actual RenormTerm state")
@@ -1161,6 +1251,8 @@ def main():
                         manager.zellij("kill-session", project)
                         manager.stop_scope("workspace", project)
                 manager.stop_scope("backend")
+        managed_upgrade(base, deployment.RUNTIME_DATA)
+        print("Managed Upgrade with an active periodic reaper passed.", flush=True)
         return
     if args.record:
         manager = deployment.manager()

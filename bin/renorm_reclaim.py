@@ -200,6 +200,9 @@ def escaped_processes(identity, wrapper):
 
 def fingerprint(manager):
     """A receipt is invalidated by changes to the safety path or its runtime."""
+    import renorm_maintenance as maintenance
+    import renorm_managed as managed
+
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         raise RuntimeError("pidfd signaling is unavailable")
     digest = hashlib.sha256(Path(__file__).read_bytes())
@@ -215,9 +218,22 @@ def fingerprint(manager):
             digest.update(line.encode())
     for name in ("locked", "scope", "scope_info", "live", "reap", "capture", "remove_pane",
                  "worker", "reap_service", "client", "new_terminal", "write_file", "save_history",
-                 "terminal_input_path", "readline_state_helper", "history",
-                 "same_history_runtime", "internal"):
+                 "terminal_marker", "terminal_input_path", "readline_state_helper", "history",
+                 "same_history_runtime", "terminals", "tidy_backend", "internal"):
         digest.update(inspect.getsource(getattr(type(manager), name)).encode())
+    # Keep the deployment safety paths bound to the receipt without hashing
+    # unrelated Maintenance commands and dependency management.
+    for module, names in (
+        (maintenance, ("installed_reclaim_status", "deployment_terminal_rows", "deployment_eligible_rows",
+                       "deployment_eligible", "deployment_reclaim_reason", "deployment_reclaim",
+                       "_exec_matches", "_installed_reaper_unit", "_unit_active", "_wait_service_inactive",
+                       "_reaper_timer_snapshot", "_restore_reaper_timer", "_old_deployment_links_match",
+                       "reaper_quiescence", "_uninstall_blockers", "activity", "locked")),
+        (managed, ("check_inactive", "deploy_locked", "change_version", "artifact_lifecycle",
+                   "manifest_bytes", "link_value", "replace_link", "pending", "recover", "activate")),
+    ):
+        for name in names:
+            digest.update(inspect.getsource(getattr(module, name)).encode())
     digest.update(Path("/etc/machine-id").read_bytes())
     digest.update(os.uname().release.encode())
     digest.update(str(sys.version_info[:2]).encode())

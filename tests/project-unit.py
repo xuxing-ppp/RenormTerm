@@ -4,6 +4,7 @@
 import curses
 from contextlib import redirect_stdout
 import hashlib
+import inspect
 from io import StringIO
 import os
 from pathlib import Path
@@ -282,6 +283,38 @@ class WorkspaceRuntimeTests(unittest.TestCase):
                 self.names[key] = self.manager.workspace_name(str(path))
                 data["workspaces"][self.names[key]] = {
                     "path": str(path), "closed": key == "exited"}
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux host safety receipt")
+    def test_receipt_covers_deployment_and_reaper_safety_sources(self):
+        import renorm_maintenance as maintenance
+        import renorm_managed as managed
+
+        self.manager.app.editor_env = os.environ.copy
+        completed = subprocess.CompletedProcess([], 0, stdout=b"fixture runtime version")
+        original_source = inspect.getsource
+        safety_functions = (
+            maintenance.installed_reclaim_status,
+            maintenance._installed_reaper_unit, maintenance._exec_matches,
+            maintenance.deployment_reclaim, maintenance.deployment_reclaim_reason,
+            maintenance.reaper_quiescence, maintenance._reaper_timer_snapshot,
+            maintenance._restore_reaper_timer, maintenance._old_deployment_links_match,
+            managed.check_inactive, managed.recover,
+        )
+        with patch.object(reclaim.subprocess, "run", return_value=completed):
+            receipt = self.manager.store / "reclaim-verified"
+            receipt.write_text(reclaim.fingerprint(self.manager) + "\n")
+            self.assertTrue(reclaim.status(self.manager)[0])
+            for function in (*safety_functions, maintenance.print_mason_removal):
+                def changed_source(value):
+                    return original_source(value) + ("\n# changed source\n" if value is function else "")
+
+                with self.subTest(function=function.__name__), \
+                        patch.object(reclaim.inspect, "getsource", side_effect=changed_source):
+                    if function in safety_functions:
+                        self.assertEqual(reclaim.status(self.manager),
+                                         (False, "safety implementation or runtime has changed"))
+                    else:
+                        self.assertTrue(reclaim.status(self.manager)[0])
 
     def rows(self, sessions, panes, clients=None, tasks=None):
         calls = []

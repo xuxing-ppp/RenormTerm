@@ -1139,6 +1139,52 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
             reason = maintenance.deployment_reclaim_reason(app, row)
         self.assertIn("installed reaper receipt is missing", reason)
 
+    def test_deployment_reclaim_checks_live_pane_and_checkpoint_under_the_reaper_lock(self):
+        app = self.load_app(self.isolated())
+        control = app.manager()
+        row = {"id": "e" * 32}
+        pane = (False, False, 1, "/dev/null", False)
+        host = SimpleNamespace(DARWIN=False, MANAGED=True)
+
+        def diagnose(*args):
+            fd = os.open(control.store, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+            return original_diagnose(*args)
+
+        original_diagnose = maintenance.reclaim.diagnose
+        with patch.object(app, "host", host), patch.object(app, "manager", return_value=control), \
+                patch.object(control, "live", return_value={row["id"]: pane}), \
+                patch.object(control, "scope", create=True, return_value={1}), \
+                patch.object(maintenance.reclaim, "status", return_value=(True, "")), \
+                patch.object(maintenance.reclaim, "diagnose", side_effect=diagnose):
+            self.assertEqual(maintenance.deployment_reclaim_reason(app, row),
+                             "the terminal is UNKNOWN (checkpoint_unreadable)")
+
+    def test_deployment_preflight_only_clears_a_stale_blocker_for_verified_saved_rows(self):
+        app = self.load_app(self.isolated())
+        row = {"id": "f" * 32, "workspace": "project", "task": "IDLE"}
+        store = app.STATE / "managed"
+        store.mkdir(parents=True)
+        control = SimpleNamespace(store=store, socket=store / "socket",
+                                  live=lambda: {}, scope=lambda _: set(),
+                                  locked=lambda: nullcontext({"workspaces": {"project": {"closed": True}}}),
+                                  zellij_sessions=lambda **_: {}, terminals=Mock())
+        host = SimpleNamespace(MANAGED=True)
+        with patch.object(app, "host", host), patch.object(app, "manager", return_value=control), \
+                patch.object(app, "manifest", return_value={"lifecycle": managed.LIFECYCLE}), \
+                patch.object(maintenance, "activity", return_value={"previews": [], "unknown": False}), \
+                patch.object(maintenance, "deployment_reclaim_reason",
+                             return_value="the terminal pane is no longer live"):
+            control.terminals.side_effect = [[row], [dict(row, task="Saved")]]
+            self.assertEqual(maintenance._uninstall_blockers(app, defer_eligible=True), [])
+            control.terminals.side_effect = [[row], []]
+            self.assertIn("the terminal pane is no longer live",
+                          maintenance._uninstall_blockers(app, defer_eligible=True)[0])
+
     def test_readline_fault_uses_bounded_backoff(self):
         if not sys.platform.startswith("linux"):
             self.skipTest("The Readline helper is Linux-only")

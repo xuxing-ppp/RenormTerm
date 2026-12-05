@@ -3851,30 +3851,33 @@ def deployment_reclaim_reason(app, row):
             return f"installed reaper receipt is {state}: {reason}"
         if not readline:
             return "installed reaper lacks Readline input safety capability"
-    live = control.live()
-    if live is None:
-        return "the private terminal backend is unverifiable"
-    current = live.get(row["id"])
-    if current is None:
-        return "the terminal pane is no longer live"
-    if current[0] or current[1] or current[4]:
-        return "the terminal pane is attached, dead or input-disabled"
-    state, identity, detail = reclaim.diagnose(control, row["id"], current)
-    if state != "IDLE":
-        return f"the terminal is {state} ({detail})"
-    try:
-        if reclaim.pending_input(current[3]):
-            return "the kernel TTY input queue is not empty"
-    except (OSError, IndexError):
-        return "the terminal TTY is unavailable"
-    editing_reason = reclaim.input_retention(control, row["id"], identity)
-    if editing_reason:
-        return editing_reason
-    try:
-        if reclaim.escaped_processes(identity, current[2]):
-            return "an escaped process belongs to the terminal"
-    except (OSError, RuntimeError, sp.SubprocessError):
-        return "escaped processes cannot be verified"
+    # Pane removal also unlinks the checkpoint and Readline state. Observe
+    # them under the same project lock used by the periodic reaper.
+    with control.locked():
+        live = control.live()
+        if live is None:
+            return "the private terminal backend is unverifiable"
+        current = live.get(row["id"])
+        if current is None:
+            return "the terminal pane is no longer live"
+        if current[0] or current[1] or current[4]:
+            return "the terminal pane is attached, dead or input-disabled"
+        state, identity, detail = reclaim.diagnose(control, row["id"], current)
+        if state != "IDLE":
+            return f"the terminal is {state} ({detail})"
+        try:
+            if reclaim.pending_input(current[3]):
+                return "the kernel TTY input queue is not empty"
+        except (OSError, IndexError):
+            return "the terminal TTY is unavailable"
+        editing_reason = reclaim.input_retention(control, row["id"], identity)
+        if editing_reason:
+            return editing_reason
+        try:
+            if reclaim.escaped_processes(identity, current[2]):
+                return "an escaped process belongs to the terminal"
+        except (OSError, RuntimeError, sp.SubprocessError):
+            return "escaped processes cannot be verified"
     return None
 
 
@@ -4131,13 +4134,20 @@ def _uninstall_blockers(app, *, defer_eligible=False):
                         if row["task"] == "IDLE" and not row.get("pinned")
                         and not row.get("release_requested") and not row.get("release_error")
                         and row["workspace"] in closed]
+            reasons = {}
             if defer_eligible:
-                ready = [row for row in eligible if deployment_reclaim_reason(app, row) is None]
+                reasons = {row["id"]: deployment_reclaim_reason(app, row) for row in eligible}
+                ready = [row for row in eligible if reasons[row["id"]] is None]
                 terminals = [row for row in terminals if row not in ready]
+            live = control.live()
+            observed = control.terminals()
+            if defer_eligible:
+                # The periodic reaper may have settled a terminal since the
+                # initial listing. Only verified Saved rows clear blockers.
+                saved = {row["id"] for row in observed if row["task"] == "Saved"}
+                terminals = [row for row in terminals if row["id"] not in saved]
             for row in terminals:
-                reason = row.get("reason", "unknown")
-                if defer_eligible and row in eligible:
-                    reason = deployment_reclaim_reason(app, row) or reason
+                reason = reasons.get(row["id"]) or row.get("reason", "unknown")
                 messages.append(
                     f'terminal \'{row.get("name", row["id"])}\' '
                     f'(workspace \'{row["workspace"]}\', id={row["id"]}) '
@@ -4146,8 +4156,7 @@ def _uninstall_blockers(app, *, defer_eligible=False):
             if (terminals or eligible) and app.manifest().get("lifecycle", 1) < renorm_managed.LIFECYCLE:
                 messages.append("installed application predates the current terminal history contract; "
                                 "settle or back up these terminals before switching")
-            live = control.live()
-            known = {row["id"] for row in control.terminals()}
+            known = {row["id"] for row in observed}
             if live is None:
                 messages.append("Could not verify the private terminal backend")
             elif set(live) - known:
