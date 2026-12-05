@@ -1130,7 +1130,7 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
         }))
         with patch.dict(os.environ, env, clear=True), \
                 patch.object(maintenance, "installed_reclaim_status",
-                             return_value=("missing", "receipt not recorded")), \
+                             return_value=("missing", "receipt not recorded", True)), \
                 patch.object(maintenance.reclaim, "status",
                              side_effect=AssertionError("incoming receipt must not be used")):
             reason = maintenance.deployment_reclaim_reason(app, row)
@@ -1218,6 +1218,28 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
         self.assertIn("cooperative FIFO release", output.getvalue())
         self.assertNotIn("installed reaper", output.getvalue())
         self.assertNotIn("freeze", output.getvalue())
+
+    def test_reaper_quiescence_does_not_restore_after_manifest_commit(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        control = SimpleNamespace(reaper="test-reaper", store=Path(env["XDG_STATE_HOME"]) / "renormterm/managed",
+                                  systemctl=Mock(return_value=SimpleNamespace(returncode=0, stdout="inactive")),
+                                  worker_args=Mock(return_value=[]))
+        old = {"artifact_id": "a" * 64, "root": str(self.root), "application_owner": "renormterm"}
+        new = {"artifact_id": "b" * 64, "root": str(self.root), "application_owner": "renormterm"}
+        fake = SimpleNamespace(host=SimpleNamespace(DARWIN=False, MANAGED=True),
+                               manager=Mock(return_value=control),
+                               manifest=Mock(side_effect=[old, new]))
+        with patch.object(maintenance, "_unit_active", side_effect=[True, False, False]), \
+                patch.object(maintenance, "_wait_service_inactive", return_value=True), \
+                patch.object(maintenance, "_reaper_timer_snapshot", return_value={
+                    "active": "30s", "inactive": None, "runtime": "8s", "timeout": "2s"}), \
+                patch.object(maintenance, "_installed_reaper_unit", return_value=True), \
+                patch.object(maintenance, "_restore_reaper_timer") as restore:
+            with self.assertRaisesRegex(RuntimeError, "recover"):
+                with maintenance.reaper_quiescence(fake):
+                    raise RuntimeError("recover failed")
+        restore.assert_not_called()
 
     def test_artifact_lifecycle_reads_the_target_declaration(self):
         with TemporaryDirectory() as folder:
