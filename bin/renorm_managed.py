@@ -437,9 +437,9 @@ def check_inactive(app, maintenance, *, dry_run=False):
                     print(f'Would retain terminal \'{row["name"]}\' '
                           f'(workspace \'{row["workspace"]}\'): {reason}')
                 else:
-                    print(f'Would reclaim terminal \'{row["name"]}\' '
-                          f'(workspace \'{row["workspace"]}\') '
-                          f'(conditional on the final freeze checks)')
+                    print(f'Would attempt to reclaim terminal \'{row["name"]}\' '
+                          f'(workspace \'{row["workspace"]}\') via the installed reaper '
+                          f'(receipt validation and final freeze checks required)')
         manager = app.manager()
         if os.path.lexists(manager.store):
             with manager.locked() as state:
@@ -451,11 +451,11 @@ def check_inactive(app, maintenance, *, dry_run=False):
                         blockers.append(f"workspace '{name}' has an active process or unverified scope")
                         break
         if app.host.MANAGED:
-            for suffix in (".timer", ".service"):
-                result = manager.systemctl("is-active", manager.reaper + suffix)
-                if result.stdout.strip() not in ("inactive", "failed", "unknown"):
-                    blockers.append("Linux reaper state is active or unverified")
-                    break
+            # A verified periodic timer is the normal coordination point. Only
+            # a live worker is a blocker; deployment_reclaim waits for/stops it.
+            result = manager.systemctl("is-active", manager.reaper + ".service")
+            if result.stdout.strip() not in ("inactive", "failed", "unknown"):
+                blockers.append("Linux reaper worker is active or unverified")
     except (OSError, RuntimeError, ValueError, AttributeError) as error:
         raise RuntimeError("Cannot verify workspace activity") from error
     if blockers:

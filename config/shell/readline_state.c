@@ -13,6 +13,7 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
@@ -74,37 +75,48 @@ static void self_identity(void) {
     if (*cursor) shell_start = strtoull(cursor, NULL, 10);
 }
 
-static void publish(int length, int point, int dirty) {
+static int invalidate(void) {
+    if (!state_path || !*state_path) return 1;
+    if (unlink(state_path) == 0 || errno == ENOENT) return 1;
+    return 0;
+}
+
+static int publish(int length, int point, int dirty) {
     char temporary[4096];
     char value[128];
     int fd;
     int size;
-    if (!state_path || !*state_path || !shell_start) return;
+    if (!state_path || !*state_path || !shell_start) return invalidate();
     if (length == last_length && point == last_point && dirty == last_dirty)
-        return;
-    last_length = length;
-    last_point = point;
-    last_dirty = dirty;
+        return 1;
     snprintf(temporary, sizeof temporary, "%s.%ld", state_path, (long)getpid());
     size = snprintf(value, sizeof value, "3 %ld %llu %d %d %d\n",
                     shell_pid, shell_start, length, point, dirty);
     fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return;
+    if (fd < 0) return invalidate();
     if (write(fd, value, (size_t)size) != size) {
         close(fd);
         unlink(temporary);
-        return;
+        return invalidate();
     }
     close(fd);
-    if (rename(temporary, state_path) != 0) unlink(temporary);
+    if (rename(temporary, state_path) != 0) {
+        unlink(temporary);
+        return invalidate();
+    }
+    /* Only trust the cached state after the rename made it visible. */
+    last_length = length;
+    last_point = point;
+    last_dirty = dirty;
+    return 1;
 }
 
-static void observe(int dirty) {
+static int observe(int dirty) {
     int length;
     resolve();
-    if (!line_buffer_symbol || !point_symbol) return;
+    if (!line_buffer_symbol || !point_symbol) return invalidate();
     length = *line_buffer_symbol ? (int)strlen(*line_buffer_symbol) : 0;
-    publish(length, *point_symbol, dirty);
+    return publish(length, *point_symbol, dirty);
 }
 
 __attribute__((constructor)) static void initialize(void) {
@@ -149,7 +161,11 @@ int ppoll(struct pollfd *fds, nfds_t count, const struct timespec *timeout,
 }
 
 ssize_t read(int fd, void *buffer, size_t count) {
-    ssize_t result = real_read(fd, buffer, count);
-    if (fd == STDIN_FILENO && result > 0) observe(1);
-    return result;
+    /* Fail closed: do not consume unsubmitted input unless the dirty state was
+     * published, or any previous clean state was invalidated. */
+    if (fd == STDIN_FILENO && !observe(1)) {
+        errno = EAGAIN;
+        return -1;
+    }
+    return real_read(fd, buffer, count);
 }

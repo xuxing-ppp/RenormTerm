@@ -307,6 +307,18 @@ else:
     saved_id = manager.editor(second_name, expression)
     wait("Saved terminal never became idle", lambda: "IDLE" in command("ls", "-a"))
     prior_pid = manager.live()[saved_id][2]
+    saved_cwd = base / "saved-cwd"
+    saved_venv = base / "saved-venv"
+    saved_cwd.mkdir()
+    (saved_venv / "bin").mkdir(parents=True)
+    (saved_venv / "bin/activate").write_text(
+        f"export VIRTUAL_ENV={shlex.quote(str(saved_venv))}\n"
+        f"export PATH={shlex.quote(str(saved_venv / 'bin'))}:$PATH\n")
+    manager.tmux("send-keys", "-t", "=" + saved_id + ":",
+                 f"cd {shlex.quote(str(saved_cwd))} && source {shlex.quote(str(saved_venv / 'bin/activate'))}", "Enter")
+    wait("Saved terminal did not adopt cwd and venv",
+         lambda: (checkpoint := manager.read_terminal_checkpoint(saved_id)) is not None
+         and checkpoint.cwd == str(saved_cwd) and checkpoint.environment == str(saved_venv))
     target = "=" + saved_id + ":"
     manager.tmux("send-keys", "-l", "-t", target, "unsubmitted draft")
     wait("Draft was not displayed", lambda: "unsubmitted draft" in manager.capture(saved_id))
@@ -327,6 +339,9 @@ else:
     reconnected = connect(fixtures[1])
     wait("The saved terminal layout did not reopen", lambda: manager.editor(second_name, expression) == saved_id
          and saved_id in (manager.live() or {}) and manager.live()[saved_id][2] != prior_pid)
+    wait("The restored terminal did not recover cwd and venv",
+         lambda: (checkpoint := manager.read_terminal_checkpoint(saved_id)) is not None
+         and checkpoint.cwd == str(saved_cwd) and checkpoint.environment == str(saved_venv))
     assert manager.history_path(saved_id).exists()
     assert "renorm-saved-history" in command("_terminal_history", saved_id)
     assert "renorm-saved-history" not in manager.capture(saved_id)

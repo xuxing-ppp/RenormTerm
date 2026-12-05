@@ -3772,10 +3772,22 @@ def deployment_eligible(app):
 
 def deployment_reclaim_reason(app, row):
     """Return why a closed IDLE terminal cannot be reclaimed right now."""
+    if app.host.DARWIN:
+        # macOS reclaims through the cooperative FIFO. Linux receipts, cgroups
+        # and Bash Readline state are not evidence for a macOS runtime.
+        return None
+    if not app.host.MANAGED:
+        return "automatic reclamation is unavailable on this host"
     control = app.manager()
-    ok, reason = reclaim.status(control)
-    if not ok:
-        return f"automatic reclamation is unavailable: {reason}"
+    manifest_root = app.manifest().get("root")
+    # During deployment this code runs from the incoming artifact. Its safety
+    # fingerprint is not the installed worker's fingerprint; let the installed
+    # worker validate its own receipt and receipt-bound state.
+    if (not isinstance(manifest_root, str)
+            or os.path.realpath(app.ROOT) == os.path.realpath(manifest_root)):
+        ok, reason = reclaim.status(control)
+        if not ok:
+            return f"automatic reclamation is unavailable: {reason}"
     live = control.live()
     if live is None:
         return "the private terminal backend is unverifiable"

@@ -19,7 +19,7 @@ import time
 from tempfile import TemporaryDirectory, mkdtemp
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -351,6 +351,20 @@ class DistributionTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "active or unverified"):
                     managed.check_inactive(app, migration)
         self.assertEqual(app.ENTRY.readlink(), previous[app.ENTRY])
+
+    def test_verified_periodic_reaper_timer_is_not_a_preflight_blocker(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        app.manager()
+        manager = SimpleNamespace(store=app.STATE / "managed", reaper="test-reaper")
+        manager.store.mkdir(mode=0o700, parents=True, exist_ok=True)
+        manager.locked = lambda: nullcontext({"workspaces": {}, "terminals": {}})
+        manager.systemctl = lambda *args: SimpleNamespace(
+            stdout="active" if args[-1].endswith(".timer") else "inactive")
+        migration = SimpleNamespace(_uninstall_blockers=lambda app, **_: [])
+        with patch.object(app, "host", SimpleNamespace(MANAGED=True)), patch.object(
+                app, "manager", return_value=manager):
+            managed.check_inactive(app, migration)
 
     def test_activation_recovery_uses_manifest_commit_point(self):
         env = self.isolated()
@@ -1104,12 +1118,24 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
             run.assert_not_called()
             systemctl.assert_not_called()
 
+    def test_darwin_reclaim_reason_skips_linux_evidence(self):
+        app = self.load_app(self.isolated())
+        row = {"id": "d" * 32, "name": "Terminal", "workspace": "w" * 12,
+               "task": "IDLE"}
+        with patch.object(app.host, "DARWIN", True), \
+                patch.object(app.host, "MANAGED", False), \
+                patch.object(maintenance.reclaim, "status",
+                             side_effect=AssertionError("Linux receipt used on macOS")):
+            self.assertIsNone(maintenance.deployment_reclaim_reason(app, row))
+
     def test_deployment_reclaim_invalid_receipt_is_explicit_without_units(self):
         env = self.isolated()
         app = self.load_app(env)
         row = {"id": "b" * 32, "name": "Terminal", "workspace": "w" * 12,
                "task": "IDLE"}
-        with patch.dict(os.environ, env, clear=True):
+        host = Mock(wraps=app.host)
+        host.DARWIN, host.LINUX, host.MANAGED = False, True, True
+        with patch.dict(os.environ, env, clear=True), patch.object(app, "host", host):
             app.STATE.mkdir(mode=0o700, parents=True)
             app.MANIFEST.write_text(json.dumps({
                 "application_owner": "renormterm", "artifact_id": "a" * 64,
@@ -1127,6 +1153,23 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
                     maintenance.deployment_reclaim(app)
             run.assert_not_called()
             systemctl.assert_not_called()
+
+    def test_check_inactive_dry_run_does_not_claim_verified_reclaim(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        row = {"id": "e" * 32, "name": "Terminal", "workspace": "w" * 12,
+               "task": "IDLE"}
+        output = io.StringIO()
+        host = Mock(wraps=app.host)
+        host.MANAGED = False
+        with patch.dict(os.environ, env, clear=True), patch.object(app, "host", host), \
+                patch.object(maintenance, "_uninstall_blockers", return_value=[]), \
+                patch.object(maintenance, "deployment_eligible", return_value=[row]), \
+                patch.object(maintenance, "deployment_reclaim_reason", return_value=None):
+            with __import__("contextlib").redirect_stdout(output):
+                managed.check_inactive(app, maintenance, dry_run=True)
+        self.assertIn("Would attempt to reclaim terminal", output.getvalue())
+        self.assertIn("receipt validation", output.getvalue())
 
     def test_check_inactive_dry_run_marks_unverified_reclaim_as_retained(self):
         env = self.isolated()
