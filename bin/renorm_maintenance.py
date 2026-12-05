@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import subprocess as sp
@@ -3890,6 +3891,22 @@ def _wait_service_inactive(control, service, timeout=12):
     return True
 
 
+def _exec_matches(value, entry, args):
+    commands = re.findall(r"\{([^{}]*)\}", value) or [value]
+    for command in commands:
+        path = re.search(r"(?:^|[;\s])path=([^;\s]+)", command)
+        argv = re.search(r"argv\[\]=(.*?)(?:\s*;\s*|$)", command)
+        if not path or not argv:
+            return False
+        try:
+            actual = shlex.split(argv.group(1).strip())
+        except ValueError:
+            return False
+        if path.group(1) != entry or actual != [entry, *args]:
+            return False
+    return bool(commands)
+
+
 def _installed_reaper_unit(control, installed):
     service = control.reaper + ".service"
     result = control.systemctl("show", service, "-p", "ExecStart", "-p", "ExecStopPost")
@@ -3897,9 +3914,8 @@ def _installed_reaper_unit(control, installed):
         return False
     fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
     entry = str(Path(installed) / "bin/renorm")
-    return (entry in fields.get("ExecStart", "")
-            and entry in fields.get("ExecStopPost", "")
-            and "_thaw_terminal" in fields.get("ExecStopPost", ""))
+    return (_exec_matches(fields.get("ExecStart", ""), entry, ["_reap_terminals", "automatic"])
+            and _exec_matches(fields.get("ExecStopPost", ""), entry, ["_thaw_terminal"]))
 
 
 def _reaper_timer_snapshot(control, timer, service):
@@ -3935,6 +3951,20 @@ def _restore_reaper_timer(control, installed, snapshot):
     result = sp.run(control.worker_args(*options) + ["--", entry, "_reap_terminals", "automatic"],
                     capture_output=True, text=True, timeout=10)
     return result.returncode == 0 and _unit_active(control, control.reaper + ".timer")
+
+
+def _old_deployment_links_match(app, installed, manifest):
+    links = manifest.get("links")
+    if not isinstance(links, dict) or not links:
+        return False
+    try:
+        expected = {str(path): str(target) for path, target in app.paths(Path(installed)).items()}
+        if links != expected:
+            return False
+        actual = {path: renorm_managed.link_value(Path(path)) for path in expected}
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return actual == expected
 
 
 @contextmanager
@@ -3988,6 +4018,13 @@ def reaper_quiescence(app):
                 old_safe = bool(owner and owner.get("artifact_id") == baseline.get("artifact_id"))
             else:
                 old_safe = True
+        if old_safe:
+            try:
+                old_safe = not renorm_managed.pending(app)
+            except (OSError, ValueError):
+                old_safe = False
+        if old_safe:
+            old_safe = _old_deployment_links_match(app, installed, baseline)
         if timer_was_active and timer_stopped and not committed and old_safe:
             if not snapshot or not _restore_reaper_timer(control, installed, snapshot):
                 raise RuntimeError("Could not restore the previous reaper timer") from sys.exc_info()[1]

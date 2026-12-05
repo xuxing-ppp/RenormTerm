@@ -1109,6 +1109,7 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
         self.checkout_fixture(app)
         with patch.dict(os.environ, env, clear=True), \
                 patch.object(managed, "check_inactive"), \
+                patch.object(app, "runtime_repairs", return_value={}), \
                 patch.object(app.renorm_maintenance, "deployment_reclaim") as reclaim, \
                 patch.object(app.renorm_maintenance, "reaper_quiescence") as quiesce, \
                 patch.object(sys.stdin, "isatty", return_value=True), \
@@ -1128,7 +1129,9 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
             "root": "/tmp/installed-artifact", "lifecycle": managed.LIFECYCLE,
             "artifact_id": "a" * 64,
         }))
-        with patch.dict(os.environ, env, clear=True), \
+        host = Mock(wraps=app.host)
+        host.DARWIN, host.LINUX, host.MANAGED = False, True, True
+        with patch.dict(os.environ, env, clear=True), patch.object(app, "host", host), \
                 patch.object(maintenance, "installed_reclaim_status",
                              return_value=("missing", "receipt not recorded", True)), \
                 patch.object(maintenance.reclaim, "status",
@@ -1219,6 +1222,25 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
         self.assertNotIn("installed reaper", output.getvalue())
         self.assertNotIn("freeze", output.getvalue())
 
+    def test_installed_reaper_unit_requires_matching_executable_and_arguments(self):
+        installed = "/opt/renorm"
+        entry = installed + "/bin/renorm"
+        output = (
+            f"ExecStart={{ path=/usr/bin/true ; argv[]=/usr/bin/true {entry} _reap_terminals automatic ; }}\n"
+            f"ExecStopPost={{ path=/usr/bin/true ; argv[]=/usr/bin/true {entry} _thaw_terminal ; }}\n"
+        )
+        control = SimpleNamespace(
+            reaper="test-reaper",
+            systemctl=Mock(return_value=SimpleNamespace(returncode=0, stdout=output)))
+        self.assertFalse(maintenance._installed_reaper_unit(control, installed))
+
+        output = (
+            f"ExecStart={{ path={entry} ; argv[]={entry} _reap_terminals automatic ; }}\n"
+            f"ExecStopPost={{ path={entry} ; argv[]={entry} _thaw_terminal ; }}\n"
+        )
+        control.systemctl.return_value.stdout = output
+        self.assertTrue(maintenance._installed_reaper_unit(control, installed))
+
     def test_reaper_quiescence_does_not_restore_after_manifest_commit(self):
         env = self.isolated()
         app = self.load_app(env)
@@ -1239,6 +1261,79 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
             with self.assertRaisesRegex(RuntimeError, "recover"):
                 with maintenance.reaper_quiescence(fake):
                     raise RuntimeError("recover failed")
+        restore.assert_not_called()
+
+    def test_reaper_quiescence_does_not_restore_with_journal_or_link_drift(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        state = Path(env["XDG_STATE_HOME"]) / "renormterm"
+        state.mkdir(mode=0o700, parents=True)
+        control = SimpleNamespace(reaper="test-reaper", store=state / "managed",
+                                  systemctl=Mock(return_value=SimpleNamespace(returncode=0, stdout="inactive")),
+                                  worker_args=Mock(return_value=[]))
+        old = {"artifact_id": "a" * 64, "root": str(self.root), "application_owner": "renormterm",
+               "links": {"entry": "old"}}
+        fake = SimpleNamespace(host=SimpleNamespace(DARWIN=False, MANAGED=True),
+                               manager=Mock(return_value=control),
+                               manifest=Mock(return_value=old), STATE=state,
+                               paths=Mock(return_value={}))
+        (state / managed.JOURNAL).write_text("{}")
+        with patch.object(maintenance, "_unit_active", side_effect=[True, False, False]), \
+                patch.object(maintenance, "_wait_service_inactive", return_value=True), \
+                patch.object(maintenance, "_reaper_timer_snapshot", return_value={
+                    "active": "30s", "inactive": None, "runtime": "8s", "timeout": "2s"}), \
+                patch.object(maintenance, "_installed_reaper_unit", return_value=True), \
+                patch.object(maintenance.deployment, "read_json",
+                             return_value={"artifact_id": "a" * 64}), \
+                patch.object(maintenance, "_restore_reaper_timer") as restore:
+            with self.assertRaisesRegex(RuntimeError, "recover"):
+                with maintenance.reaper_quiescence(fake):
+                    raise RuntimeError("recover failed")
+        restore.assert_not_called()
+
+        (state / managed.JOURNAL).unlink()
+        with patch.object(maintenance, "_unit_active", side_effect=[True, False, False]), \
+                patch.object(maintenance, "_wait_service_inactive", return_value=True), \
+                patch.object(maintenance, "_reaper_timer_snapshot", return_value={
+                    "active": "30s", "inactive": None, "runtime": "8s", "timeout": "2s"}), \
+                patch.object(maintenance, "_installed_reaper_unit", return_value=True), \
+                patch.object(maintenance.deployment, "read_json",
+                             return_value={"artifact_id": "a" * 64}), \
+                patch.object(maintenance, "_old_deployment_links_match", return_value=False), \
+                patch.object(maintenance, "_restore_reaper_timer") as restore:
+            with self.assertRaisesRegex(RuntimeError, "recover"):
+                with maintenance.reaper_quiescence(fake):
+                    raise RuntimeError("recover failed")
+        restore.assert_not_called()
+
+    def test_closed_idle_and_active_timer_survive_managed_activation(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        target = self.altered_artifact("timer-upgrade", "config/tmux.conf")
+        control = SimpleNamespace(
+            reaper="test-reaper", store=app.STATE / "managed",
+            systemctl=Mock(return_value=SimpleNamespace(returncode=0, stdout="inactive")),
+            worker_args=Mock(return_value=[]))
+        host = Mock(wraps=app.host)
+        host.DARWIN, host.LINUX, host.MANAGED = False, True, True
+        with patch.dict(os.environ, env, clear=True), patch.object(
+                managed, "check_inactive"), patch.object(
+                app, "runtime_repairs", return_value={}), patch.object(
+                managed, "runtime_compatible", return_value=True), patch.object(
+                app, "setup_runtime", return_value=None), patch.object(
+                app, "host", host), patch.object(app, "manager", return_value=control), \
+                patch.object(maintenance, "deployment_reclaim") as reclaim, \
+                patch.object(maintenance, "_unit_active", side_effect=[True, False, False]), \
+                patch.object(maintenance, "_wait_service_inactive", return_value=True), \
+                patch.object(maintenance, "_reaper_timer_snapshot", return_value={
+                    "active": "30s", "inactive": None, "runtime": "8s", "timeout": "2s"}), \
+                patch.object(maintenance, "_installed_reaper_unit", return_value=True), \
+                patch.object(maintenance, "_restore_reaper_timer") as restore:
+            initial = self.lifecycle_fixture(app)
+            with managed.using_root(app, target):
+                managed.deploy(app, self.managed_options(upgrade=True))
+            self.assertNotEqual(app.manifest()["artifact_id"], initial)
+            reclaim.assert_called_once_with(app)
         restore.assert_not_called()
 
     def test_artifact_lifecycle_reads_the_target_declaration(self):
