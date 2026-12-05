@@ -870,6 +870,51 @@ def lifecycle(manager, source, destination):
     return other
 
 
+def upgrade_terminal_diagnostics(manager, identifier):
+    """Capture each failed startup condition before the isolated pane is stopped."""
+    def report(label, probe):
+        try:
+            value = probe()
+        except (OSError, IndexError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"Upgrade fixture {label}: {type(error).__name__}: {error}", file=sys.stderr)
+            return None
+        print(f"Upgrade fixture {label}: {value!r}", file=sys.stderr)
+        return value
+
+    def current_pane():
+        live = manager.live()
+        if live is None:
+            raise RuntimeError("tmux state unavailable")
+        return live.get(identifier)
+
+    def pane_output():
+        pane = manager.tmux("capture-pane", "-p", "-t", "=" + identifier + ":")
+        if pane.returncode:
+            raise RuntimeError(pane.stderr.strip() or f"tmux exited with status {pane.returncode}")
+        return pane.stdout[-2000:]
+
+    marker = manager.terminal_marker(identifier)
+    row = report("pane", current_pane)
+    report("terminal_status", lambda: terminal_status(manager, identifier))
+    report("diagnose", lambda: reclaim.diagnose(manager, identifier, row))
+    report("input_retention", lambda: reclaim.input_retention(manager, identifier))
+    mark = report("checkpoint", lambda: reclaim.checkpoint(marker))
+    report("checkpoint mtime", lambda: marker.stat().st_mtime)
+    report("Readline state", lambda: reclaim.readline_state(manager, identifier))
+    report("pane output", pane_output)
+    scope = report("scope ownership", lambda: manager.scope_snapshot("terminal", identifier))
+    if scope is not None:
+        _, _, members = scope
+        pids = set(members)
+        if row and not row[1]:
+            pids.add(row[2])
+        if mark:
+            pids.add(mark.pid)
+        for pid in sorted(pids):
+            report(f"PID {pid} (member={pid in members}) cgroup",
+                   lambda: Path(f"/proc/{pid}/cgroup").read_text().strip())
+
+
 def managed_upgrade(base, runtime):
     """Exercise archive Upgrade with a real closed terminal and a periodic reaper."""
     from runtime_copy import copy_runtime
@@ -913,22 +958,21 @@ def managed_upgrade(base, runtime):
             print(f"Upgrade fixture panes: {details.stdout or details.stderr}", file=sys.stderr)
             with manager.locked() as state:
                 for identifier in state["terminals"]:
-                    try:
-                        print(f"Upgrade fixture scope: {manager.scope_snapshot('terminal', identifier)!r}",
-                              file=sys.stderr)
-                        print(manager.capture(identifier)[-1500:], file=sys.stderr)
-                    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-                        print(f"Upgrade fixture diagnostics: {error}", file=sys.stderr)
+                    upgrade_terminal_diagnostics(manager, identifier)
             raise
         try:
-            eventually("installed terminal reached a verified prompt",
-                       lambda: terminal_status(manager, terminal) == "IDLE"
-                       and reclaim.input_retention(manager, terminal) is None)
-            send(manager, terminal, "printf 'MANAGED-%s\\n' UPGRADE-OUTPUT")
-            eventually("installed terminal returned to its verified prompt",
-                       lambda: "MANAGED-UPGRADE-OUTPUT" in manager.capture(terminal)
-                       and terminal_status(manager, terminal) == "IDLE"
-                       and reclaim.input_retention(manager, terminal) is None)
+            try:
+                eventually("installed terminal reached a verified prompt",
+                           lambda: terminal_status(manager, terminal) == "IDLE"
+                           and reclaim.input_retention(manager, terminal) is None)
+                send(manager, terminal, "printf 'MANAGED-%s\\n' UPGRADE-OUTPUT")
+                eventually("installed terminal returned to its verified prompt",
+                           lambda: "MANAGED-UPGRADE-OUTPUT" in manager.capture(terminal)
+                           and terminal_status(manager, terminal) == "IDLE"
+                           and reclaim.input_retention(manager, terminal) is None)
+            except (AssertionError, OSError, RuntimeError, subprocess.SubprocessError):
+                upgrade_terminal_diagnostics(manager, terminal)
+                raise
             run(entry, "close", source)
             with manager.locked() as state:
                 assert state["workspaces"][project]["closed"]

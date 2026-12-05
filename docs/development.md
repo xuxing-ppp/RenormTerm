@@ -332,9 +332,10 @@ Do not run from a second worktree. Run the tests from the candidate checkout;
 the harness derives project and session identities from its own temporary
 paths, so the real deployment and recovery records stay untouched.
 
-The archive fixture reports the pane and scope state if terminal startup
-fails. The previously reported `Terminal did not enter its process scope`
-error remains under observation. Keep these diagnostics if it recurs.
+The archive fixture reports tmux, scope, checkpoint and Readline evidence
+if terminal startup or prompt verification fails. Headless tmux commands
+use detached stdin so the isolated HOME can query panes even when the
+calling terminal's terminfo is installed only in the user's HOME.
 
 ## Verify automatic terminal reclamation
 

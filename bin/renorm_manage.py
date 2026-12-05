@@ -214,7 +214,9 @@ class Manager:
             if result.returncode:
                 raise RuntimeError("Could not start the private tmux service")
             return result
-        return command(argv + list(args), env=env)
+        # These are control commands. A TTY on stdin makes tmux consult the
+        # caller's terminfo even for a status query in an isolated HOME.
+        return command(argv + list(args), env=env, stdin=sp.DEVNULL)
 
     def terminal_pid(self, pid, dead):
         return int(pid)

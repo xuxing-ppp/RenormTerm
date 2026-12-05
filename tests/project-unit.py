@@ -284,6 +284,17 @@ class WorkspaceRuntimeTests(unittest.TestCase):
                 data["workspaces"][self.names[key]] = {
                     "path": str(path), "closed": key == "exited"}
 
+    def test_tmux_control_commands_detach_stdin(self):
+        app = self.manager.app
+        app.tool_command = lambda name: name
+        app.terminal_env = lambda: {"TERM": "xterm-ghostty"}
+        with patch("renorm_manage.command") as command:
+            self.manager.tmux("list-panes", "-a")
+        command.assert_called_once_with(
+            ["tmux", "-N", "-u", "-S", self.manager.socket, "-f", ROOT / "config/tmux.conf",
+             "list-panes", "-a"],
+            env={"TERM": "xterm-ghostty"}, stdin=subprocess.DEVNULL)
+
     @unittest.skipUnless(sys.platform == "linux", "Linux host safety receipt")
     def test_receipt_covers_deployment_and_reaper_safety_sources(self):
         import renorm_maintenance as maintenance
