@@ -5,16 +5,20 @@ from contextlib import nullcontext
 import gzip
 import importlib.machinery
 import importlib.util
+import array
+import fcntl
 import io
 import json
 import os
 from pathlib import Path
 import pty
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import tarfile
+import termios
 import time
 from tempfile import TemporaryDirectory, mkdtemp
 from types import SimpleNamespace
@@ -1090,6 +1094,131 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
                 pass
             os.close(descriptor)
 
+    def test_fresh_dry_run_does_not_create_management_state(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(app.Manager, "systemctl",
+                             return_value=SimpleNamespace(stdout="inactive", returncode=0)):
+            managed.check_inactive(app, app.renorm_maintenance, dry_run=True)
+        self.assertFalse((Path(env["XDG_STATE_HOME"]) / "renormterm/managed").exists())
+
+    def test_cancelled_deployment_does_not_reclaim_or_change_reaper(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        self.checkout_fixture(app)
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(managed, "check_inactive"), \
+                patch.object(app.renorm_maintenance, "deployment_reclaim") as reclaim, \
+                patch.object(app.renorm_maintenance, "reaper_quiescence") as quiesce, \
+                patch.object(sys.stdin, "isatty", return_value=True), \
+                patch("builtins.input", return_value="n"):
+            with self.assertRaisesRegex(RuntimeError, "Deployment cancelled"):
+                managed.deploy(app, self.managed_options(yes=False))
+        reclaim.assert_not_called()
+        quiesce.assert_not_called()
+
+    def test_installed_receipt_state_is_reported_before_worker_start(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        row = {"id": "f" * 32, "name": "Terminal", "workspace": "w" * 12,
+               "task": "IDLE"}
+        app.STATE.mkdir(mode=0o700, parents=True)
+        app.MANIFEST.write_text(json.dumps({
+            "root": "/tmp/installed-artifact", "lifecycle": managed.LIFECYCLE,
+            "artifact_id": "a" * 64,
+        }))
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(maintenance, "installed_reclaim_status",
+                             return_value=("missing", "receipt not recorded")), \
+                patch.object(maintenance.reclaim, "status",
+                             side_effect=AssertionError("incoming receipt must not be used")):
+            reason = maintenance.deployment_reclaim_reason(app, row)
+        self.assertIn("installed reaper receipt is missing", reason)
+
+    def test_readline_fault_uses_bounded_backoff(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("The Readline helper is Linux-only")
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True):
+            manager = app.manager()
+            helper = manager.readline_state_helper()
+        self.assertIsNotNone(helper)
+        folder = Path(env["TMPDIR"]) / "readline-fault"
+        folder.mkdir(mode=0o700)
+        state = folder / "state"
+        child_env = dict(env, TERM="xterm-256color", HOME=str(folder), LD_PRELOAD=helper,
+                         RENORM_READLINE_STATE=str(state))
+        pid, descriptor = pty.fork()
+        if not pid:
+            try:
+                os.execvpe("bash", ["bash", "--norc", "--noprofile", "-i"], child_env)
+            finally:
+                os._exit(127)
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not state.is_file():
+                time.sleep(.05)
+            self.assertTrue(state.is_file(), "Readline helper did not publish initial state")
+            folder.chmod(0o500)
+            os.write(descriptor, b"echo FAULT-INPUT\r")
+            time.sleep(.4)
+            pending_fd = os.open(f"/proc/{pid}/fd/0", os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            try:
+                queued = array.array("i", [0])
+                fcntl.ioctl(pending_fd, termios.FIONREAD, queued, True)
+            finally:
+                os.close(pending_fd)
+            self.assertGreater(queued[0], 0, "The fault path consumed pending input")
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            first = int(fields[11]) + int(fields[12])
+            time.sleep(1)
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            second = int(fields[11]) + int(fields[12])
+            self.assertLess(second - first, 30, "EAGAIN path is busy-looping")
+            folder.chmod(0o700)
+            os.write(descriptor, b"\r")
+            deadline = time.monotonic() + 5
+            output = b""
+            while time.monotonic() < deadline and b"FAULT-INPUT" not in output:
+                ready, _, _ = select.select([descriptor], [], [], .1)
+                if ready:
+                    try:
+                        output += os.read(descriptor, 65536)
+                    except OSError:
+                        break
+            self.assertIn(b"FAULT-INPUT", output)
+        finally:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+            os.close(descriptor)
+            folder.chmod(0o700)
+
+    def test_darwin_dry_run_uses_fifo_wording(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        row = {"id": "9" * 32, "name": "Terminal", "workspace": "w" * 12,
+               "task": "IDLE"}
+        output = io.StringIO()
+        host = Mock(wraps=app.host)
+        host.DARWIN, host.LINUX, host.MANAGED = True, False, False
+        with patch.dict(os.environ, env, clear=True), patch.object(app, "host", host), \
+                patch.object(maintenance, "_uninstall_blockers", return_value=[]), \
+                patch.object(maintenance, "deployment_eligible", return_value=[row]), \
+                patch.object(maintenance, "deployment_reclaim_reason", return_value=None):
+            with __import__("contextlib").redirect_stdout(output):
+                managed.check_inactive(app, maintenance, dry_run=True)
+        self.assertIn("cooperative FIFO release", output.getvalue())
+        self.assertNotIn("installed reaper", output.getvalue())
+        self.assertNotIn("freeze", output.getvalue())
+
     def test_artifact_lifecycle_reads_the_target_declaration(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -1161,7 +1290,7 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
                "task": "IDLE"}
         output = io.StringIO()
         host = Mock(wraps=app.host)
-        host.MANAGED = False
+        host.DARWIN, host.LINUX, host.MANAGED = False, True, False
         with patch.dict(os.environ, env, clear=True), patch.object(app, "host", host), \
                 patch.object(maintenance, "_uninstall_blockers", return_value=[]), \
                 patch.object(maintenance, "deployment_eligible", return_value=[row]), \

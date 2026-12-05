@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
+#include <time.h>
 #include <unistd.h>
 
 static const char *state_path;
@@ -75,10 +76,23 @@ static void self_identity(void) {
     if (*cursor) shell_start = strtoull(cursor, NULL, 10);
 }
 
+static void reset_cache(void) {
+    last_length = -1;
+    last_point = -1;
+    last_dirty = -1;
+}
+
 static int invalidate(void) {
+    reset_cache();
     if (!state_path || !*state_path) return 1;
     if (unlink(state_path) == 0 || errno == ENOENT) return 1;
     return 0;
+}
+
+static void backoff(void) {
+    struct timespec delay = {0, 30000000};
+    while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {
+    }
 }
 
 static int publish(int length, int point, int dirty) {
@@ -87,7 +101,8 @@ static int publish(int length, int point, int dirty) {
     int fd;
     int size;
     if (!state_path || !*state_path || !shell_start) return invalidate();
-    if (length == last_length && point == last_point && dirty == last_dirty)
+    if (length == last_length && point == last_point && dirty == last_dirty
+            && state_path && access(state_path, F_OK) == 0)
         return 1;
     snprintf(temporary, sizeof temporary, "%s.%ld", state_path, (long)getpid());
     size = snprintf(value, sizeof value, "3 %ld %llu %d %d %d\n",
@@ -164,6 +179,7 @@ ssize_t read(int fd, void *buffer, size_t count) {
     /* Fail closed: do not consume unsubmitted input unless the dirty state was
      * published, or any previous clean state was invalidated. */
     if (fd == STDIN_FILENO && !observe(1)) {
+        backoff();
         errno = EAGAIN;
         return -1;
     }

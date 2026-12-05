@@ -19,6 +19,7 @@ import shutil
 import stat
 import subprocess as sp
 import sys
+import time
 from types import SimpleNamespace
 import uuid
 
@@ -3765,9 +3766,57 @@ def deployment_eligible_rows(control, rows):
 def deployment_eligible(app):
     try:
         control, rows = deployment_terminal_rows(app)
+        if not rows:
+            return []
         return deployment_eligible_rows(control, rows)
     except (OSError, RuntimeError, sp.SubprocessError, AttributeError):
         return []
+
+
+def installed_reclaim_status(app):
+    """Validate the installed artifact's receipt with its own read-only code."""
+    manifest = app.manifest()
+    root = manifest.get("root")
+    artifact_id = manifest.get("artifact_id")
+    if (not isinstance(root, str) or not Path(root).is_dir()
+            or not isinstance(artifact_id, str) or not re.fullmatch(r"[0-9a-f]{64}", artifact_id)
+            or Path(root).name != artifact_id):
+        return "unverifiable", "the installed application identity is inconsistent"
+    entry = Path(root) / "bin/renorm"
+    if not entry.is_file():
+        return "unverifiable", "the installed application entry is unavailable"
+    receipt = app.manager().store / "reclaim-verified"
+    if receipt.is_symlink() or not receipt.is_file():
+        return "missing", "the installed host receipt has not been recorded"
+    script = """import importlib.machinery, importlib.util, json, os, sys
+entry = sys.argv[1]
+sys.path.insert(0, os.path.dirname(entry))
+loader = importlib.machinery.SourceFileLoader("renorm_installed_status", entry)
+spec = importlib.util.spec_from_loader(loader.name, loader)
+module = importlib.util.module_from_spec(spec)
+sys.modules[loader.name] = module
+spec.loader.exec_module(module)
+import renorm_reclaim
+valid, reason = renorm_reclaim.status(module.manager())
+print(json.dumps({"valid": bool(valid), "reason": str(reason)}))
+"""
+    try:
+        result = sp.run([sys.executable, "-B", "-c", script, str(entry)],
+                        capture_output=True, text=True, timeout=10, env=app.editor_env())
+    except (OSError, sp.SubprocessError) as error:
+        return "unverifiable", f"the installed receipt query failed: {error}"
+    if result.returncode:
+        return "unverifiable", (result.stderr.strip() or "the installed receipt query failed")
+    try:
+        answer = json.loads(result.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return "unverifiable", "the installed receipt query returned no result"
+    if answer.get("valid") is True:
+        return "valid", ""
+    reason = str(answer.get("reason") or "the installed host receipt is invalid")
+    if "have not been recorded" in reason:
+        return "missing", reason
+    return "invalid", reason
 
 
 def deployment_reclaim_reason(app, row):
@@ -3788,6 +3837,10 @@ def deployment_reclaim_reason(app, row):
         ok, reason = reclaim.status(control)
         if not ok:
             return f"automatic reclamation is unavailable: {reason}"
+    else:
+        state, reason = installed_reclaim_status(app)
+        if state != "valid":
+            return f"installed reaper receipt is {state}: {reason}"
     live = control.live()
     if live is None:
         return "the private terminal backend is unverifiable"
@@ -3813,6 +3866,101 @@ def deployment_reclaim_reason(app, row):
     except (OSError, RuntimeError, sp.SubprocessError):
         return "escaped processes cannot be verified"
     return None
+
+
+def _unit_active(control, unit):
+    return control.systemctl("is-active", unit).stdout.strip() in ("active", "activating", "reloading")
+
+
+def _wait_service_inactive(control, service, timeout=12):
+    deadline = time.monotonic() + timeout
+    while _unit_active(control, service):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.1)
+    return True
+
+
+def _reaper_timer_snapshot(control, timer, service):
+    timer_result = control.systemctl("show", timer, "-p", "TimersMonotonic")
+    service_result = control.systemctl("show", service, "-p", "ExecStart", "-p", "ExecStopPost",
+                                       "-p", "RuntimeMaxUSec", "-p", "TimeoutStopUSec")
+    fields = {}
+    for result in (timer_result, service_result):
+        if result.returncode:
+            return None
+        fields.update(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    timers = fields.get("TimersMonotonic", "")
+    active = re.search(r"OnActiveUSec=([^ ;]+)", timers)
+    inactive = re.search(r"OnUnitInactiveUSec=([^ ;]+)", timers)
+    return {
+        "active": active.group(1) if active else "30s",
+        "inactive": inactive.group(1) if inactive else None,
+        "runtime": fields.get("RuntimeMaxUSec", "8s"),
+        "timeout": fields.get("TimeoutStopUSec", "2s"),
+    }
+
+
+def _restore_reaper_timer(control, installed, snapshot):
+    entry = str(Path(installed) / "bin/renorm")
+    argv = [control.app.tool_command("systemd-run"), "--user", "--quiet", "--collect",
+            "--unit", control.reaper, f"--on-active={snapshot['active']}",
+            "--timer-property=AccuracySec=1s",
+            "--property=Type=exec", f"--property=RuntimeMaxSec={snapshot['runtime']}",
+            f"--property=TimeoutStopSec={snapshot['timeout']}",
+            f"--property=ExecStopPost=:{entry} _thaw_terminal"]
+    if snapshot.get("inactive"):
+        argv += [f"--on-unit-inactive={snapshot['inactive']}"]
+    result = sp.run(argv + ["--", entry, "_reap_terminals", "automatic"],
+                    capture_output=True, text=True, timeout=10,
+                    env=control.app.editor_env())
+    return result.returncode == 0 and _unit_active(control, control.reaper + ".timer")
+
+
+@contextmanager
+def reaper_quiescence(app):
+    """Stop the installed periodic timer before activation, restoring on failure."""
+    if app.host.DARWIN or not app.host.MANAGED:
+        yield
+        return
+    control = app.manager()
+    timer = control.reaper + ".timer"
+    service = control.reaper + ".service"
+    timer_was_active = _unit_active(control, timer)
+    service_was_active = _unit_active(control, service)
+    installed = app.manifest().get("root")
+    snapshot = _reaper_timer_snapshot(control, timer, service) if timer_was_active else None
+    timer_stopped = False
+    try:
+        if service_was_active and not _wait_service_inactive(control, service):
+            raise RuntimeError("The installed reaper worker is still active; wait for it to finish")
+        if timer_was_active or service_was_active:
+            if not isinstance(installed, str) or not Path(installed).is_dir():
+                raise RuntimeError("The installed application root is unavailable for reaper ownership")
+            entry = str(Path(installed) / "bin/renorm")
+            result = control.systemctl("show", service, "-p", "ExecStart", "-p", "ExecStopPost")
+            if result.returncode:
+                raise RuntimeError("Cannot verify the installed reaper unit identity")
+            fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+            if (entry not in fields.get("ExecStart", "")
+                    or entry not in fields.get("ExecStopPost", "")
+                    or "_thaw_terminal" not in fields.get("ExecStopPost", "")):
+                raise RuntimeError("The installed reaper unit does not belong to the active artifact")
+        if timer_was_active:
+            stopped = control.systemctl("stop", timer, timeout=5)
+            timer_stopped = not _unit_active(control, timer)
+            if stopped.returncode or not timer_stopped:
+                raise RuntimeError(stopped.stderr.strip() or "Could not stop the installed reaper timer")
+            if not _wait_service_inactive(control, service):
+                raise RuntimeError("The installed reaper worker did not exit before activation")
+        if os.path.lexists(control.store / "frozen-terminal.json"):
+            raise RuntimeError("A frozen terminal reclamation is still pending; thaw it before activation")
+        yield
+    except BaseException:
+        if timer_was_active and timer_stopped:
+            if not snapshot or not isinstance(installed, str) or not _restore_reaper_timer(control, installed, snapshot):
+                raise RuntimeError("Could not restore the previous reaper timer") from sys.exc_info()[1]
+        raise
 
 
 def deployment_reclaim(app):
@@ -3841,7 +3989,8 @@ def deployment_reclaim(app):
     reasons = {row["id"]: deployment_reclaim_reason(app, row) for row in eligible}
     ready = [row for row in eligible if reasons[row["id"]] is None]
     unavailable = [text for text in reasons.values()
-                   if text and text.startswith("automatic reclamation is unavailable")]
+                   if text and text.startswith(("automatic reclamation is unavailable",
+                                               "installed reaper receipt is "))]
     if unavailable:
         raise RuntimeError("Cannot reclaim closed terminals: " + "; ".join(sorted(set(unavailable))))
     if ready:
