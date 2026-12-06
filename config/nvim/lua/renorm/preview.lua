@@ -302,6 +302,13 @@ local function clip_display(text, width)
   return clipped .. "..."
 end
 
+-- Language-server errors contain newlines and can exceed the window width;
+-- either would turn the warning into a blocking hit-enter prompt.
+local function warn_line(message)
+  local width = math.max(20, (vim.o.columns or 80) - 12)
+  notify(clip_display(message:gsub("%s+", " "), width), vim.log.levels.WARN)
+end
+
 local function stage_dir(current)
   current.attempt = (current.attempt or 0) + 1
   local stage = current.dir .. "/stage-" .. current.attempt
@@ -560,8 +567,8 @@ refresh = function(current)
       elseif not current.pane and not current.failed then
         current.failed = true
         if reason then
-          notify("Live preview failed for " .. vim.fn.fnamemodify(current.path, ":t")
-            .. ": " .. reason, vim.log.levels.WARN)
+          warn_line("Live preview failed for " .. vim.fn.fnamemodify(current.path, ":t")
+            .. ": " .. reason)
         else
           notify("Live preview is waiting for a valid document.", vim.log.levels.INFO)
         end
@@ -569,8 +576,8 @@ refresh = function(current)
         current.failed = true
         if not current.refresh_failed then
           current.refresh_failed = true
-          notify("Live preview refresh failed for " .. vim.fn.fnamemodify(current.path, ":t")
-            .. ": " .. reason, vim.log.levels.WARN)
+          warn_line("Live preview refresh failed for " .. vim.fn.fnamemodify(current.path, ":t")
+            .. ": " .. reason)
         end
       end
     end

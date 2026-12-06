@@ -1188,6 +1188,7 @@ local function test()
   local started, stopped = false, false
   local fake_client = { id = 9001 }
   function fake_client:request(_, _, callback)
+    if self.error then callback(self.error); return true end
     if self.output then vim.fn.writefile({ "%PDF-1.4" }, self.output) end
     callback(nil)
     return true
@@ -1204,6 +1205,44 @@ local function test()
   wait("Live preview acquired a scoped Tinymist client", function() return started end)
   wait("Live preview opened its pane", function() return live.pane ~= nil end)
   local live_source = live.source
+
+  -- Language-server errors are multiline and can exceed the window width.
+  local error_source = root .. "/live-error.typ"
+  vim.fn.writefile({ "= Broken" }, error_source)
+  local error_buffer = vim.fn.bufadd(error_source)
+  vim.fn.bufload(error_buffer)
+  local live_notices = {}
+  local saved_live_notify = vim.notify
+  vim.notify = function(message) live_notices[#live_notices + 1] = message end
+  fake_client.error = { message = "compile failed\n"
+    .. string.rep("wide 汉字 ", 60) .. "\nlast line" }
+  vim.api.nvim_buf_set_lines(error_buffer, 0, -1, false, { "= Changed" })
+  vim.api.nvim_buf_call(error_buffer, function() vim.cmd.write() end)
+  wait("Live refresh reported a multiline Tinymist error", function()
+    return vim.iter(live_notices):any(function(message)
+      return message:find("Live preview refresh failed for live.typ", 1, true)
+    end)
+  end)
+  local live_error
+  for _, message in ipairs(live_notices) do
+    if message:find("Live preview refresh failed for live.typ", 1, true) then
+      live_error = message
+      break
+    end
+  end
+  assert(live_error)
+  assert(not live_error:find("\n", 1, true), "live error notification contains a newline")
+  assert(live_error:find("compile failed", 1, true), "live error notification lost the detail")
+  assert(vim.fn.strdisplaywidth(live_error) <= math.max(20, vim.o.columns - 12),
+    "live error notification is wider than the clipped display width")
+  assert(live_error:sub(-3) == "...", "overlong live error notification was not clipped")
+  fake_client.error = nil
+  vim.notify = saved_live_notify
+  if vim.api.nvim_buf_is_valid(error_buffer) then
+    vim.api.nvim_buf_delete(error_buffer, { force = true })
+  end
+  vim.fn.delete(error_source)
+
   panes[live.pane] = nil
   wait("Live preview released its preview-only client", function() return live.closed and stopped end)
   wait("Preview-owned hidden buffer removed", function() return not vim.api.nvim_buf_is_valid(live_source) end)
