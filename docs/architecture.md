@@ -179,8 +179,11 @@ directories.
 An unexpected SSH disconnect leaves the editor, unsaved buffers, shells
 and tasks running, subject to the host’s [logout requirements](installation.md#ubuntu).
 Recreated shells use the current connection, or the most recent live
-connection in a shared editor, and restore the saved directory and an
-available Conda or virtualenv. The terminal history view keeps up to
+connection in a shared editor, and restore the logical terminal, its layout,
+saved directory and history. Each restoration starts a fresh shell initialized
+by the normal shell rc; previous Conda or virtualenv activation is not replayed.
+Selecting an environment applies only when creating a new logical terminal.
+Pin and Detach keep the live shell and its state. The terminal history view keeps up to
 10,000 lines. A mouse-wheel scroll can open that history when the running
 program leaves mouse events to RenormTerm. Programs with mouse reporting
 receive their own events. Closing a workspace or releasing an idle runtime

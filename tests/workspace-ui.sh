@@ -51,15 +51,21 @@ cd "$temp/project"
 printf '[]\n' >"$temp/state/terminals.json"
 printf 'restored text\n' >restored.txt
 printf 'second file\n' >second.txt
-for scenario in fresh empty file split; do
+for scenario in fresh empty file split tree; do
     case "$scenario" in
-        fresh) ;;
-        empty) printf '{"version":3,"tabs":[],"files":[]}\n' >"$temp/state/layout.json" ;;
-        file) printf '{"tabs":[["leaf",{"file":"%s/restored.txt"}]],"files":[]}\n' "$PWD" >"$temp/state/layout.json" ;;
+        fresh) printf '[]\n' >"$temp/state/terminals.json" ;;
+        empty) printf '{"version":3,"tabs":[],"files":[]}\n' >"$temp/state/layout.json"
+               printf '[]\n' >"$temp/state/terminals.json" ;;
+        file) printf '{"tabs":[["leaf",{"file":"%s/restored.txt"}]],"files":[]}\n' "$PWD" >"$temp/state/layout.json"
+              printf '[]\n' >"$temp/state/terminals.json" ;;
         split) printf '{"tabs":[["row",[["leaf",{"file":"%s/restored.txt"},40,20,true],["leaf",{"file":"%s/second.txt"}]]]],"files":[]}\n' \
-            "$PWD" "$PWD" >"$temp/state/layout.json" ;;
+            "$PWD" "$PWD" >"$temp/state/layout.json"
+            printf '[]\n' >"$temp/state/terminals.json" ;;
+        tree) printf '{"version":3,"tabs":[],"files":[],"tree":{"visible":true}}\n' >"$temp/state/layout.json"
+              printf '[]\n' >"$temp/state/terminals.json" ;;
     esac
     RENORM_TEST_SPACE="$scenario" RENORM_TEST_SPACE_LUA="$repo/tests/workspace-space.lua" \
+        RENORM_TEST_TERMINAL_ID=tree-terminal-0001 \
         nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_SPACE_LUA)'
 done
 rm -f -- "$temp/state/layout.json" restored.txt second.txt

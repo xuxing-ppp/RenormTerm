@@ -924,7 +924,21 @@ function M.toggle(cwd)
     if cwd and cwd ~= "" then
       if browse_here(tree, cwd) then tree:focus("list") end
     else
-      tree:close()
+      if vim.env.RENORM_WORKSPACE and M.focused() and tree.layout:valid() then
+        local source = api.nvim_get_current_win()
+        local close = tree.layout.opts.on_close
+        local resume
+        -- The layout's close callback runs after the picker destroys its windows and buffers.
+        tree.layout.opts.on_close = function(layout)
+          if close then close(layout) end
+          if resume then resume() end
+        end
+        tree:close()
+        local win, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
+        if win ~= source then resume = require("renorm.terminals").prepare_tree_resume(win, buf) end
+      else
+        tree:close()
+      end
     end
   else
     if cwd and cwd ~= "" then

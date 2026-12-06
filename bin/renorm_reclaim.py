@@ -39,7 +39,6 @@ class Checkpoint:
     phase: str
     generation: str
     cwd: str
-    environment: str
     jobs: tuple[int, ...]
 
 
@@ -99,11 +98,11 @@ def input_retention(manager, identifier, identity=None):
 
 
 def checkpoint(path):
-    version, pid, phase, generation, cwd, environment, jobs = path.read_bytes().split(b"\0")
+    version, pid, phase, generation, cwd, _environment, jobs = path.read_bytes().split(b"\0")
     if version != b"2":
         raise ValueError("Unsupported shell checkpoint")
     return Checkpoint(int(pid), phase.decode("ascii"), generation.decode("ascii"),
-                      os.fsdecode(cwd), os.fsdecode(environment), tuple(map(int, jobs.split())))
+                      os.fsdecode(cwd), tuple(map(int, jobs.split())))
 
 
 def diagnose(manager, identifier, row, frozen=False):
@@ -381,7 +380,7 @@ def collect(manager, identifier, record, row, deadline):
     finally:
         os.close(pidfd)
         thaw(manager)
-    record.update(cwd=mark.cwd, environment=mark.environment, saved=True,
+    record.update(cwd=mark.cwd, saved=True,
                   exit="released", history_final=True)
     return True
 

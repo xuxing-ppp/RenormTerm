@@ -30,12 +30,22 @@ local function resume_if_idle(buf)
   end
 end
 
-local function resume_input(win, buf)
+local function resume_input(win, buf, from_tree)
   vim.schedule(function()
     if api.nvim_get_current_win() ~= win or api.nvim_get_current_buf() ~= buf then return end
     if tab_press then return end
+    if from_tree and (pointer or api.nvim_win_get_config(win).relative ~= "") then return end
     resume_if_idle(buf)
   end)
+end
+
+function M.prepare_tree_resume(win, buf)
+  if pointer or tab_press or api.nvim_win_get_config(win).relative ~= "" or not input_terminal(buf)
+    or not is_normal(api.nvim_get_mode().mode) then return end
+  -- Clear browsing from before the focus change. A later Normal-mode request
+  -- must survive the deferred resume.
+  vim.b[buf].renorm_browsing = nil
+  return function() resume_input(win, buf, true) end
 end
 
 local function call(args, callback, on_error)

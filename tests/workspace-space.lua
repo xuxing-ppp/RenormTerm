@@ -24,6 +24,143 @@ local function finish()
   vim.cmd.qa({ bang = true })
 end
 
+local function normal_mode()
+  local mode = api.nvim_get_mode().mode
+  return mode == "n" or mode == "nt"
+end
+
+local function run_steps(steps)
+  local function next_step()
+    local step = table.remove(steps, 1)
+    if step then step(next_step) end
+  end
+  next_step()
+end
+
+local function tree_focus()
+  local files = require("renorm.files")
+  local id = vim.env.RENORM_TEST_TERMINAL_ID
+  local terminal_win, terminal_buf, editor_win
+  local function space_e()
+    api.nvim_feedkeys(api.nvim_replace_termcodes("<Space>e", true, false, true), "mx", false)
+  end
+  local function leave_input(done)
+    if api.nvim_get_mode().mode == "t" then api.nvim_input("<C-\\><C-n>") end
+    eventually("terminal left input mode", normal_mode, done)
+  end
+  local function open_tree(done)
+    files.toggle("")
+    eventually("file tree reopened", function() return files.root_window() ~= nil end, done)
+  end
+  local function focus_tree(done)
+    files.focus()
+    eventually("file tree took focus", function() return files.focused() end, done)
+  end
+  local function delay_tree_teardown(done)
+    local layout = Snacks.picker.get({ source = "explorer" })[1].layout
+    local close = layout.close
+    layout.close = function(self, opts)
+      vim.defer_fn(function() close(self, opts) end, 75)
+    end
+    done()
+  end
+  local function close_tree(done)
+    local win = api.nvim_get_current_win()
+    api.nvim_input(" e")
+    eventually("file tree windows closed", function() return not api.nvim_win_is_valid(win) end, done)
+  end
+  local function expect_resume(done)
+    eventually("terminal resumed input after tree teardown", function()
+      return api.nvim_get_current_win() == terminal_win and api.nvim_get_current_buf() == terminal_buf
+        and api.nvim_get_mode().mode == "t" and not vim.b[terminal_buf].renorm_browsing
+    end, done)
+  end
+  local function prepare_terminal(done)
+    eventually("fixture file tree opened", function() return files.root_window() ~= nil end, function()
+      local buf = api.nvim_create_buf(false, true)
+      api.nvim_win_set_buf(0, buf)
+      api.nvim_open_term(buf, {})
+      vim.bo[buf].buftype = "terminal"
+      vim.b[buf].renorm_client = 1
+      vim.b[buf].renorm_terminal_id = id
+      terminal_win, terminal_buf = api.nvim_get_current_win(), buf
+      vim.cmd.startinsert()
+      eventually("fixture terminal reached input mode", function()
+        return api.nvim_get_mode().mode == "t"
+      end, done)
+    end)
+  end
+  local function browsing_terminal(done)
+    leave_input(function()
+      vim.b[terminal_buf].renorm_browsing = true
+      done()
+    end)
+  end
+  local function hide_terminal_focused(done)
+    -- Give the picker an editor main window, then put input focus back on the
+    -- terminal so hiding the tree takes the plain toggle path.
+    vim.cmd.vnew()
+    local editor = api.nvim_get_current_win()
+    editor_win = editor
+    files.restore({ visible = true })
+    eventually("file tree opened beside the terminal", function() return files.root_window() ~= nil end, function()
+      api.nvim_set_current_win(terminal_win)
+      leave_input(function()
+        local root = files.root_window()
+        api.nvim_input(" e")
+        eventually("file tree closed while its terminal stayed focused", function()
+          return not api.nvim_win_is_valid(root)
+        end, function()
+          assert(api.nvim_get_current_win() == terminal_win and normal_mode())
+          done()
+        end)
+      end)
+    end)
+  end
+  local function editor_return(done)
+    api.nvim_set_current_win(editor_win)
+    local win, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
+    space_e()
+    eventually("file tree opened from editor", function() return files.root_window() ~= nil end, function()
+      local tree = api.nvim_get_current_win()
+      space_e()
+      eventually("file tree closed back to the editor", function() return not api.nvim_win_is_valid(tree) end,
+        function()
+          eventually("editor focus was preserved", function()
+            return api.nvim_get_current_win() == win and api.nvim_get_current_buf() == buf and normal_mode()
+          end, done)
+        end)
+    end)
+  end
+  local function modal_return(done)
+    api.nvim_set_current_win(terminal_win)
+    open_tree(function()
+      local layout = Snacks.picker.get({ source = "explorer" })[1].layout
+      local close = layout.opts.on_close
+      local modal
+      layout.opts.on_close = function(self)
+        close(self)
+        local buf = api.nvim_create_buf(false, true)
+        modal = api.nvim_open_win(buf, true, {
+          relative = "editor", row = 1, col = 1, width = 10, height = 2, style = "minimal",
+        })
+      end
+      focus_tree(function()
+        api.nvim_input(" e")
+        eventually("deferred resume ignored the modal", function() return modal ~= nil end, function()
+          assert(api.nvim_get_current_win() == modal and normal_mode())
+          api.nvim_win_close(modal, true)
+          done()
+        end)
+      end)
+    end)
+  end
+  run_steps({ prepare_terminal,
+    focus_tree, close_tree, expect_resume,
+    browsing_terminal, open_tree, focus_tree, delay_tree_teardown, close_tree, expect_resume,
+    hide_terminal_focused, editor_return, modal_return, finish })
+end
+
 local function other_modes()
   local win = api.nvim_get_current_win()
   api.nvim_input("v ")
@@ -107,6 +244,7 @@ local function check_space()
 end
 
 api.nvim_create_autocmd("VimEnter", { once = true, callback = function()
+  if scenario == "tree" then return tree_focus() end
   eventually("initial workspace ready", function()
     local restored = scenario == "file" or scenario == "split"
     local picker = Snacks.picker.get({ source = "explorer" })[1]

@@ -870,6 +870,65 @@ class ProjectTests(unittest.TestCase):
             self.manager.write_file(path, "3 101 555 1 3 0\n")
         self.assertIsNone(reclaim.readline_state(self.manager, identifier))
 
+    def test_checkpoint_accepts_empty_and_legacy_interpreter_slots(self):
+        identifier = "a5" * 16
+        with self.manager.locked():
+            marker = self.manager.terminal_marker(identifier)
+            marker.write_bytes(b"2\0" + b"101\0idle\0generation\0/tmp\0\0")
+            self.assertEqual(reclaim.checkpoint(marker),
+                             reclaim.Checkpoint(101, "idle", "generation", "/tmp", ()))
+            marker.write_bytes(b"2\0" + b"101\0idle\0generation\0/tmp\0/legacy/venv\0")
+            self.assertEqual(reclaim.checkpoint(marker),
+                             reclaim.Checkpoint(101, "idle", "generation", "/tmp", ()))
+
+    def launch_terminal(self, *, venv=None, identifier=None, legacy_environment="/legacy/venv"):
+        manager = self.manager
+        name = manager.project_for(self.project, opening=True)
+        restore = identifier is not None
+        if not restore:
+            identifier = "c" * 32
+            live = [{}, {identifier: (False, False, 101, "/dev/pts/1", False)}]
+        else:
+            with manager.locked(write=True) as data:
+                data["terminals"][identifier] = {
+                    "workspace": name, "name": "Terminal 1", "created": 1,
+                    "cwd": str(self.project), "saved": True, "history_final": True,
+                    "environment": legacy_environment,
+                }
+            manager.write_file(manager.history_path(identifier), "old\n")
+            live = [{identifier: (False, True, 100, "/dev/pts/1", False)}, {},
+                    {identifier: (False, False, 101, "/dev/pts/1", False)}]
+        manager.scope = lambda *_: set()
+        manager.terminal_started = lambda *_: True
+        manager.terminal_shell_baseline = lambda newest: "baseline"
+        manager.tidy_backend = Mock()
+        manager.remove_pane = Mock()
+        manager.save_history = Mock()
+        manager.app.SHELL_BASELINE = "RENORM_SHELL_BASELINE"
+        result = SimpleNamespace(returncode=0, stderr="", stdout="")
+        with patch.object(manager, "scoped", create=True, return_value=[]), \
+                patch("renorm_manage.uuid.uuid4", return_value=SimpleNamespace(hex=identifier)), \
+                patch.object(manager, "tmux", return_value=result) as tmux, \
+                patch.object(manager, "live", side_effect=live):
+            self.assertEqual(manager.new_terminal(name, venv, identifier if restore else None), identifier)
+        with manager.locked() as data:
+            record = data["terminals"][identifier]
+        return name, tmux, record
+
+    def test_new_terminal_receives_the_explicit_interpreter(self):
+        _, tmux, record = self.launch_terminal(venv="/explicit/venv")
+        args = tmux.call_args.args
+        self.assertEqual(args[args.index("_terminal_shell") + 3], "/explicit/venv")
+        self.assertNotIn("environment", record)
+
+    def test_restored_terminal_ignores_the_legacy_interpreter(self):
+        identifier = "d" * 32
+        _, tmux, record = self.launch_terminal(identifier=identifier)
+        args = tmux.call_args.args
+        self.assertEqual(args[args.index("_terminal_shell") + 3], "")
+        self.assertNotIn("environment", record)
+        self.assertEqual(record["cwd"], str(self.project))
+
     def test_readline_state_is_bound_to_the_current_prompt_and_runtime(self):
         identifier = "a1" * 16
         with self.manager.locked():
@@ -877,7 +936,7 @@ class ProjectTests(unittest.TestCase):
             marker.write_bytes(b"2\0" + b"101\0idle\0generation\0/tmp\0\0")
             state = self.manager.terminal_input_path(identifier)
             self.manager.write_file(state, "3 101 555 0 0 0\n")
-        identity = (reclaim.Checkpoint(101, "idle", "generation", "/tmp", "", ()),
+        identity = (reclaim.Checkpoint(101, "idle", "generation", "/tmp", ()),
                     "555", frozenset({101}))
         os.utime(state, (marker.stat().st_mtime - 1,) * 2)
         self.assertIn("older", reclaim.input_retention(self.manager, identifier, identity))
@@ -934,7 +993,7 @@ class ProjectTests(unittest.TestCase):
         manager.tmux.return_value.returncode = 0
         manager.live.return_value = {identifier: (*row[:4], True)}
         manager.save_history.side_effect = OSError("disk full")
-        marker = reclaim.Checkpoint(101, "idle", "generation", str(self.project), "", ())
+        marker = reclaim.Checkpoint(101, "idle", "generation", str(self.project), ())
         identity = (marker, "start", frozenset({101}))
         with (patch.dict(os.environ, INVOCATION_ID="test"),
               patch.object(reclaim, "evidence", return_value=("IDLE", identity)),
@@ -974,7 +1033,7 @@ class ProjectTests(unittest.TestCase):
         manager.scope_info.return_value = self.base / "scope", "session"
         manager.systemctl.return_value.returncode = manager.tmux.return_value.returncode = 0
         manager.live.return_value = {identifier: (False, *row[1:4], True)}
-        identity = (reclaim.Checkpoint(101, "idle", "generation", str(self.project), "", ()),
+        identity = (reclaim.Checkpoint(101, "idle", "generation", str(self.project), ()),
                     "start", frozenset({101}))
         with (patch.dict(os.environ, INVOCATION_ID="test"),
               patch.object(reclaim, "idle_shell", side_effect=[("IDLE", identity), ("IDLE", identity), ("BUSY", None)]),

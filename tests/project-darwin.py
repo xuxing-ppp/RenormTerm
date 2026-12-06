@@ -313,10 +313,11 @@ else:
         f"export VIRTUAL_ENV={shlex.quote(str(saved_venv))}\n"
         f"export PATH={shlex.quote(str(saved_venv / 'bin'))}:$PATH\n")
     manager.tmux("send-keys", "-t", "=" + saved_id + ":",
-                 f"cd {shlex.quote(str(saved_cwd))} && source {shlex.quote(str(saved_venv / 'bin/activate'))}", "Enter")
-    wait("Saved terminal did not adopt cwd and venv",
+                 f"cd {shlex.quote(str(saved_cwd))} && source {shlex.quote(str(saved_venv / 'bin/activate'))}"
+                 " && export RENORM_TEST_ZSH_SENTINEL=retained", "Enter")
+    wait("Saved terminal did not record cwd",
          lambda: (checkpoint := manager.read_terminal_checkpoint(saved_id)) is not None
-         and checkpoint.cwd == str(saved_cwd) and checkpoint.environment == str(saved_venv))
+         and checkpoint.cwd == str(saved_cwd))
     target = "=" + saved_id + ":"
     manager.tmux("send-keys", "-l", "-t", target, "unsubmitted draft")
     wait("Draft was not displayed", lambda: "unsubmitted draft" in manager.capture(saved_id))
@@ -337,9 +338,13 @@ else:
     reconnected = connect(fixtures[1])
     wait("The saved terminal layout did not reopen", lambda: manager.editor(second_name, expression) == saved_id
          and saved_id in (manager.live() or {}) and manager.live()[saved_id][2] != prior_pid)
-    wait("The restored terminal did not recover cwd and venv",
+    wait("The restored terminal did not recover cwd",
          lambda: (checkpoint := manager.read_terminal_checkpoint(saved_id)) is not None
-         and checkpoint.cwd == str(saved_cwd) and checkpoint.environment == str(saved_venv))
+         and checkpoint.cwd == str(saved_cwd))
+    manager.tmux("send-keys", "-t", target,
+                 "printf 'CHECK sentinel=%s venv=%s\\n' \"${RENORM_TEST_ZSH_SENTINEL-}\" \"${VIRTUAL_ENV-}\"", "Enter")
+    wait("Restored shell replayed activation state",
+         lambda: "CHECK sentinel= venv=" in manager.capture(saved_id).splitlines())
     assert manager.history_path(saved_id).exists()
     assert "renorm-saved-history" in command("_terminal_history", saved_id)
     assert "renorm-saved-history" not in manager.capture(saved_id)
@@ -348,6 +353,19 @@ else:
         return manager.editor(second_name, expression) == ""
     wait("The restored shell did not exit", shell_exited)
     assert command("_terminal_list", second_name) == "[]"
+
+    # Explicit interpreter selection still applies when creating a new terminal.
+    explicit_id = command("_terminal_new", second_name, str(saved_venv))
+    wait("Explicit interpreter terminal did not become idle",
+         lambda: (row := (manager.live() or {}).get(explicit_id)) is not None
+         and manager.task_state(explicit_id, row) == "IDLE")
+    manager.tmux("send-keys", "-t", "=" + explicit_id + ":",
+                 "printf 'CHECK explicit=%s\\n' \"$VIRTUAL_ENV\"", "Enter")
+    wait("Explicit interpreter was not activated",
+         lambda: f"CHECK explicit={saved_venv}" in manager.capture(explicit_id))
+    manager.tmux("send-keys", "-t", "=" + explicit_id + ":", "exit", "Enter")
+    wait("Explicit interpreter terminal did not exit",
+         lambda: command("_terminal_list", second_name) == "[]")
 
     # Closing a busy terminal uses the verified pane, including when the shell
     # itself is executing a builtin and has no foreground child.

@@ -303,7 +303,7 @@ class DarwinManager(Manager):
                 elif (mark and mark.phase == "released" and mark.pid == record.get("shell_pid")
                         and record.get("boot") == self.boot and mark.identity.startswith(f"{mark.pid}:")):
                     if not dry:
-                        record.update(cwd=mark.cwd, environment=mark.environment, saved=True)
+                        record.update(cwd=mark.cwd, saved=True)
                     outcome = "released"
                 else:
                     outcome = "ended"
@@ -317,14 +317,14 @@ class DarwinManager(Manager):
                 continue
             if outcome == "released":
                 # A requested release can remove the pane before this pass.
-                # Keep the final checkpoint's cwd/environment either way.
+                # Keep the final checkpoint's cwd either way.
                 try:
                     mark = self.read_terminal_checkpoint(identifier)
                 except (OSError, ValueError):
                     mark = None
                 if (mark and mark.phase == "released"
                         and (not record.get("shell_pid") or mark.pid == record["shell_pid"])):
-                    record.update(cwd=mark.cwd, environment=mark.environment, saved=True)
+                    record.update(cwd=mark.cwd, saved=True)
                     dirty = True
                 # A release requested from the FIFO may exit later than the
                 # pre-release capture. Capture once more while the dead pane is
@@ -447,11 +447,10 @@ class DarwinManager(Manager):
         try:
             if not stat.S_ISREG(marker.lstat().st_mode):
                 return None
-            version, pid, identity, phase, generation, cwd, environment, end = marker.read_bytes().split(b"\0")
+            version, pid, identity, phase, generation, cwd, _environment, end = marker.read_bytes().split(b"\0")
             if version == b"darwin-3" and not end:
                 return SimpleNamespace(pid=int(pid), identity=identity.decode("ascii"), phase=phase.decode("ascii"),
-                                       generation=int(generation), cwd=os.fsdecode(cwd),
-                                       environment=os.fsdecode(environment))
+                                       generation=int(generation), cwd=os.fsdecode(cwd))
         except (OSError, ValueError):
             pass
         return None
@@ -459,7 +458,7 @@ class DarwinManager(Manager):
     def checkpoint_terminal(self, identifier, record, row):
         checkpoint = self.read_terminal_checkpoint(identifier)
         if checkpoint and checkpoint.pid == (row[2] or record.get("shell_pid")):
-            record.update(cwd=checkpoint.cwd, environment=checkpoint.environment)
+            record.update(cwd=checkpoint.cwd)
 
     def remove_dead_pane(self, identifier, live):
         if live.get(identifier) and not live[identifier][1]:

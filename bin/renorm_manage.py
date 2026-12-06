@@ -475,14 +475,17 @@ class Manager:
                              if f"Terminal {number}" not in names)
                 record = self.terminal_record({
                     "workspace": workspace, "name": label, "created": time.time_ns(),
-                    "cwd": project["path"], "environment": venv or "", "saved": True,
+                    "cwd": project["path"], "saved": True,
                 })
+                interpreter = venv or ""
             else:
                 record = data["terminals"].get(identifier)
                 if not record or record["workspace"] != workspace:
                     raise RuntimeError("Terminal is no longer available")
                 if self.release_pending(identifier, record):
                     raise RuntimeError("Terminal release is still in progress")
+                record.pop("environment", None)
+                interpreter = ""
                 row = live.get(identifier)
                 if row and not row[1]:
                     return identifier
@@ -510,7 +513,7 @@ class Manager:
             for key, value in (newest.get("shell", {}) if newest else self.client_shell_environment()).items():
                 args += ["-e", f"{key}={value}"]
             args += self.scoped("terminal", identifier)
-            args += [self.entry, "_terminal_shell", workspace, identifier, record.get("environment", "")]
+            args += [self.entry, "_terminal_shell", workspace, identifier, interpreter]
             args = self.terminal_start_options(identifier) + args
             if not live:
                 self.tidy_backend(wait=True)
@@ -1500,7 +1503,7 @@ class Manager:
                             try:
                                 mark = reclaim.checkpoint(self.terminal_marker(identifier))
                                 if mark.pid in (self.scope("terminal", identifier) or ()):
-                                    data["terminals"][identifier].update(cwd=mark.cwd, environment=mark.environment)
+                                    data["terminals"][identifier].update(cwd=mark.cwd)
                             except (OSError, ValueError):
                                 pass
                             try:

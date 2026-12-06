@@ -27,8 +27,9 @@ typeset -g _renorm_exit_phase=exited
 function _renorm_checkpoint {
     local marker=$RENORM_TERMINAL_MARKER.$$
     (( ++_renorm_checkpoint_generation ))
+    # The former interpreter slot stays in the wire format as an empty field.
     (umask 077; printf '%s\0' darwin-3 "$$" "$RENORM_SHELL_IDENTITY" "$1" "$_renorm_checkpoint_generation" "$PWD" \
-        "${VIRTUAL_ENV:-${CONDA_PREFIX:-}}" > "$marker") &&
+        "" > "$marker") &&
       command mv -f -- "$marker" "$RENORM_TERMINAL_MARKER"
     return 0
 }

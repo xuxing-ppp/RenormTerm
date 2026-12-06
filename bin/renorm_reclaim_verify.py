@@ -160,7 +160,8 @@ def process_safety(manager, project):
     foreground = manager.new_terminal(project)
     stopped = manager.new_terminal(project)
     pinned, repl, ssh, unknown, disowned, orphan = [manager.new_terminal(project) for _ in range(6)]
-    terminals = (idle, short, foreground, stopped, pinned, repl, ssh, unknown, disowned, orphan)
+    environment = manager.new_terminal(project)
+    terminals = (idle, short, foreground, stopped, pinned, repl, ssh, unknown, disowned, orphan, environment)
     for identifier in terminals:
         eventually(f"terminal {identifier} reached a certified shell prompt",
                    lambda: terminal_status(manager, identifier) == "IDLE")
@@ -173,13 +174,26 @@ def process_safety(manager, project):
     ssh_command = ("ssh -F /dev/null -o 'ProxyCommand=sleep 120' example.invalid"
                    if shutil.which("ssh") else "bash -c 'exec -a ssh sleep 120'")
     send(manager, ssh, ssh_command)
-    send(manager, unknown, "export RENORM_TEST_TEMPORARY=hold")
     send(manager, disowned, "sleep 120 & disown")
     send(manager, orphan, "sleep 120 & disown; exit")
+    environment_cwd = manager.store / f"cwd-{environment}"
+    environment_cwd.mkdir(mode=0o700)
+    send(manager, environment,
+         f"export RENORM_TEST_SENTINEL=retained; export PATH=/renorm-test-path:$PATH; "
+         f"cd {shlex.quote(str(environment_cwd))}; printf 'ENVIRONMENT-HISTORY\\n'")
     eventually("the shell can exit while its task is still active",
                lambda: manager.live()[orphan][1] and bool(manager.scope("terminal", orphan)))
-    eventually("unsupported temporary environment was classified UNKNOWN",
+    unknown_marker = manager.terminal_marker(unknown)
+    unknown_mtime = unknown_marker.stat().st_mtime_ns
+    send(manager, unknown, "set +m")
+    eventually("prompt safety failure was classified UNKNOWN",
                lambda: terminal_status(manager, unknown) == "UNKNOWN")
+    assert reclaim.checkpoint(unknown_marker).phase == "unknown"
+    assert unknown_marker.stat().st_mtime_ns > unknown_mtime
+    eventually("environment terminal returned to a verified prompt",
+               lambda: terminal_status(manager, environment) == "IDLE")
+    environment_identity = (reclaim.checkpoint(manager.terminal_marker(environment)).pid,)
+    environment_identity += (reclaim.process(environment_identity[0]).start,)
     for identifier in (foreground, stopped, short, repl, ssh, disowned):
         eventually("the live or stopped child was classified BUSY",
                    lambda: terminal_status(manager, identifier) == "BUSY")
@@ -210,10 +224,28 @@ def process_safety(manager, project):
     assert "final-background-output" in manager.history(short, live=False)
     for identifier in (foreground, stopped, pinned, repl, ssh, unknown, disowned, orphan):
         assert not released(identifier), "an active or pinned terminal was released"
+    eventually("the environment terminal was safely collected", lambda: released(environment), timeout=40)
+    record = manager.read_json(manager.index)["terminals"][environment]
+    assert Path(record["cwd"]) == environment_cwd, record
+    assert "ENVIRONMENT-HISTORY" in manager.history(environment, live=False)
     (manager.store / "reclaim-verified").unlink()
     manager.systemctl("stop", manager.reaper + ".timer", manager.reaper + ".service")
     thaw_guard(manager, pinned)
     stop_thaws(manager)
+    with manager.locked() as data:
+        data["workspaces"][project]["closed"] = False
+        manager.write_index(data)
+    assert manager.new_terminal(project, identifier=environment) == environment
+    eventually("restored environment terminal reached a prompt",
+               lambda: terminal_status(manager, environment) == "IDLE")
+    mark = reclaim.checkpoint(manager.terminal_marker(environment))
+    assert (mark.pid, reclaim.process(mark.pid).start) != environment_identity
+    send(manager, environment,
+         "printf 'CHECK sentinel=%s conda=%s venv=%s cwd=%s\\n' \"${RENORM_TEST_SENTINEL-}\" "
+         "\"${CONDA_PREFIX-}\" \"${VIRTUAL_ENV-}\" \"$PWD\"")
+    eventually("restored shell started a fresh environment",
+               lambda: f"CHECK sentinel= conda= venv= cwd={environment_cwd}"
+               in manager.capture(environment).replace("\n", ""))
     return terminals
 
 
