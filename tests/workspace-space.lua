@@ -56,11 +56,16 @@ local function tree_focus()
     files.focus()
     eventually("file tree took focus", function() return files.focused() end, done)
   end
-  local function delay_tree_teardown(done)
+  local function delay_tree_close_callback(done)
     local layout = Snacks.picker.get({ source = "explorer" })[1].layout
     local close = layout.close
     layout.close = function(self, opts)
-      vim.defer_fn(function() close(self, opts) end, 75)
+      -- Let Snacks destroy its windows before the picker clears its state.
+      local on_close = self.opts.on_close
+      self.opts.on_close = function(closed)
+        vim.defer_fn(function() on_close(closed) end, 75)
+      end
+      close(self, opts)
     end
     done()
   end
@@ -132,8 +137,13 @@ local function tree_focus()
         end)
     end)
   end
-  local function modal_return(done)
+  local function focus_terminal(done)
     api.nvim_set_current_win(terminal_win)
+    eventually("terminal took input after focus", function()
+      return api.nvim_get_mode().mode == "t"
+    end, function() leave_input(done) end)
+  end
+  local function modal_return(done)
     open_tree(function()
       local layout = Snacks.picker.get({ source = "explorer" })[1].layout
       local close = layout.opts.on_close
@@ -157,8 +167,8 @@ local function tree_focus()
   end
   run_steps({ prepare_terminal,
     focus_tree, close_tree, expect_resume,
-    browsing_terminal, open_tree, focus_tree, delay_tree_teardown, close_tree, expect_resume,
-    hide_terminal_focused, editor_return, modal_return, finish })
+    browsing_terminal, open_tree, focus_tree, delay_tree_close_callback, close_tree, expect_resume,
+    hide_terminal_focused, editor_return, focus_terminal, modal_return, finish })
 end
 
 local function other_modes()
