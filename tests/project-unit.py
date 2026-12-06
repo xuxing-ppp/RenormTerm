@@ -895,6 +895,37 @@ class ProjectTests(unittest.TestCase):
         self.project = self.base / "project"
         self.project.mkdir()
 
+    def test_live_waits_for_a_draining_backend_scope(self):
+        self.manager.socket = self.base / "absent-tmux"
+        with patch.object(self.manager, "scope", side_effect=[{123}, {123}, set()]), \
+                patch("renorm_manage.time.sleep") as sleep:
+            self.assertEqual(self.manager.live(), {})
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_live_does_not_retry_an_unverifiable_scope(self):
+        self.manager.socket = self.base / "absent-tmux"
+        with patch.object(self.manager, "scope", return_value=None), \
+                patch("renorm_manage.time.sleep") as sleep:
+            self.assertIsNone(self.manager.live())
+        sleep.assert_not_called()
+
+    def test_live_fails_closed_when_the_backend_never_drains(self):
+        self.manager.socket = self.base / "absent-tmux"
+        with patch.object(self.manager, "scope", return_value={123}), \
+                patch("renorm_manage.time.sleep"), \
+                patch("renorm_manage.time.monotonic", side_effect=[0, 0, 3]):
+            self.assertIsNone(self.manager.live())
+
+    def test_live_does_not_treat_other_server_errors_as_draining(self):
+        self.manager.socket = self.base / "tmux"
+        self.manager.socket.write_text("")
+        result = SimpleNamespace(returncode=1, stdout="", stderr="lost server")
+        with patch.object(self.manager, "tmux", return_value=result), \
+                patch.object(self.manager, "scope", return_value={123}), \
+                patch("renorm_manage.time.sleep") as sleep:
+            self.assertIsNone(self.manager.live())
+        sleep.assert_not_called()
+
     def test_preview_shortcuts_route_to_the_pane_or_its_editor(self):
         parent = {"id": 4, "tab_id": 2, "terminal_command": "renorm _edit"}
         preview = {"id": 8, "tab_id": 2, "terminal_command": "renorm _view pdf sample.pdf"}

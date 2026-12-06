@@ -222,26 +222,51 @@ class Manager:
     def terminal_pid(self, pid, dead):
         return int(pid)
 
-    def live(self):
+    def _live_state(self):
+        """Return (panes, settling).
+
+        ``settling`` is true only when the server is confirmed absent while a
+        concrete, still-populated backend scope remains. That is a normally
+        draining backend, not unverifiable process state.
+        """
         if not self.socket.exists():
-            return {} if self.scope("backend") == set() else None
+            members = self.scope("backend")
+            if members == set():
+                return {}, False
+            return None, members is not None
         result = self.tmux("list-panes", "-a", "-F",
                            "#{session_name}\t#{session_attached}\t#{pane_dead}\t#{pane_pid}\t#{pane_tty}\t#{pane_input_off}")
         if result.returncode:
-            if any(msg in result.stderr for msg in ("no server running", "Connection refused", "No such file or directory")
-                   ) and self.scope("backend") == set():
-                return {}
-            return None
+            if any(msg in result.stderr for msg in ("no server running", "Connection refused", "No such file or directory")):
+                members = self.scope("backend")
+                if members == set():
+                    return {}, False
+                return None, members is not None
+            return None, False
         rows = {}
         for line in result.stdout.splitlines():
             try:
                 identifier, attached, dead, pid, tty, input_off = line.split("\t")
                 if identifier in rows:
-                    return None
+                    return None, False
                 rows[identifier] = (attached != "0", dead == "1", self.terminal_pid(pid, dead == "1"), tty, input_off == "1")
             except ValueError:
-                return None
-        return rows
+                return None, False
+        return rows, False
+
+    def live(self):
+        live, settling = self._live_state()
+        if live is not None or not settling:
+            return live
+        # The last session exited but its backend scope is still draining.
+        # Revalidate for a bounded interval; unverifiable state stays unknown.
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            time.sleep(.05)
+            live, settling = self._live_state()
+            if live is not None or not settling:
+                return live
+        return None
 
     def tidy_backend(self, wait=False):
         deadline = time.monotonic() + (2 if wait else 0)
