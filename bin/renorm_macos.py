@@ -348,17 +348,16 @@ class DarwinManager(Manager):
                 self.write_json(layout, self.file_layout(previous, {identifier}))
             self.history_path(identifier).unlink(missing_ok=True)
             self.history_runtime_path(identifier).unlink(missing_ok=True)
-            if not row:
-                self.delete_terminal(data, identifier)
-                dirty = True
-            else:
+            # Removing the final pane stops the private tmux server, which can
+            # also end this pane-died worker. Persist the deletion first.
+            self.delete_terminal(data, identifier)
+            dirty = True
+            self.write_index(data)
+            if row:
                 # Refresh jobs run after this lock is released, including when tmux
                 # ends the pane-died worker as its final session disappears.
                 self.refresh_editors({name})
             self.remove_dead_pane(identifier, live)
-            if identifier in data["terminals"]:
-                self.delete_terminal(data, identifier)
-                dirty = True
         if not dry and dirty:
             self.write_index(data)
         if not dry and not live:

@@ -1075,10 +1075,9 @@ class Manager:
         groups = {}
         for identifier, terminal in data["terminals"].items():
             row = live.get(identifier) if live is not None else None
-            if live is not None and not row and self.scope("terminal", identifier) == set():
-                continue
-            task = self.working(identifier, row)
-            if task == "IDLE":
+            saved = live is not None and not row and self.scope("terminal", identifier) == set()
+            task = "Saved" if saved else self.working(identifier, row)
+            if not all and task in ("IDLE", "Saved"):
                 continue
             names = []
             if task == "BUSY":

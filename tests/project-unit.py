@@ -451,15 +451,20 @@ class WorkspaceRuntimeTests(unittest.TestCase):
                     patch.object(manager, "panes", return_value=[{"id": 1}]), \
                     patch.object(manager, "legacy_panes", return_value=[]), \
                     patch.object(manager, "client_count", side_effect=lambda name: int(name == names["attached"])):
-                for flags, expected in (
-                    ([], {"attached": "Attached", "detached": "Detached", "unknown": "Closed", "residual": "Closed"}),
+                for flags, expected, expected_tasks in (
+                    ([], {"attached": "Attached", "detached": "Detached", "unknown": "Closed", "residual": "Closed"},
+                     {"unknown": "term UNKNOWN", "residual": "term BUSY"}),
                     (["-a"], {name: "Attached" if name == "attached" else "Detached" if name == "detached" else "Closed"
-                              for name in names}),
+                              for name in names},
+                     {"exited": "term IDLE", "stopped": "term Saved",
+                      "unknown": "term UNKNOWN", "residual": "term BUSY"}),
                 ):
                     with redirect_stdout(StringIO()) as output:
                         manager.cli("ls", ["--format", "tsv", *flags])
                     rows = [line.split("\t") for line in output.getvalue().splitlines()[1:]]
                     self.assertEqual({Path(path).name: status for path, status, _ in rows}, expected)
+                    self.assertEqual({Path(path).name: tasks for path, _, tasks in rows if tasks},
+                                     expected_tasks)
                 for output_format in ("tsv", "table"):
                     listings = []
                     for flag in ("-a", "--all"):
@@ -507,6 +512,65 @@ class WorkspaceRuntimeTests(unittest.TestCase):
             self.manager.queue_action(name, "stop", token="client")
         prepare.assert_not_called()
         send.assert_not_called()
+
+
+class DarwinExitTests(unittest.TestCase):
+    def setUp(self):
+        from renorm_macos import DarwinManager
+
+        directory = tempfile.TemporaryDirectory(prefix="rt-exit-", dir="/tmp")
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name).resolve()
+        self.project = self.base / "project"
+        self.project.mkdir()
+        app = SimpleNamespace(ROOT=ROOT, STATE=self.base / "state", CACHE=self.base / "cache",
+                              zellij_env=lambda _: {"ZELLIJ_SOCKET_DIR": str(self.base / "runtime")})
+        self.manager = DarwinManager(app)
+        self.manager.__dict__["boot"] = "boot"
+        self.identifier = "a" * 32
+        self.name = self.manager.workspace_name(str(self.project))
+        with self.manager.locked(write=True) as data:
+            data["version"] = 2
+            data["workspaces"][self.name] = {"path": str(self.project)}
+            data["terminals"][self.identifier] = {
+                "workspace": self.name, "name": "Terminal 1", "created": 1,
+                "boot": "boot", "shell_pid": 123, "saved": False}
+        self.layout = self.manager.path(self.name) / "layout.json"
+        self.manager.private(self.layout.parent)
+        self.manager.write_json(self.layout, {"version": 3, "tabs": [
+            ["leaf", {"id": self.identifier}]], "files": []})
+        self.manager.write_file(self.manager.history_path(self.identifier), "previous\n")
+        self.manager.write_file(self.manager.history_runtime_path(self.identifier), "1\n1:1\ndigest\n")
+        self.live = {self.identifier: (False, True, None, "/dev/ttys001", False)}
+
+    def test_explicit_exit_persists_deletion_before_removing_the_pane(self):
+        with self.manager.locked(write=True) as data:
+            with patch.object(self.manager, "read_terminal_checkpoint", return_value=None), \
+                    patch.object(self.manager, "refresh_editors"), \
+                    patch.object(self.manager, "remove_dead_pane", side_effect=RuntimeError("tmux server ended")):
+                with self.assertRaisesRegex(RuntimeError, "tmux server ended"):
+                    self.manager.settle_exits(data, self.live)
+            # A later pass over the already cleaned terminal is harmless.
+            self.manager.settle_exits(data, {})
+        index = self.manager.read_json(self.manager.index)
+        self.assertNotIn(self.identifier, index["terminals"])
+        self.assertFalse(self.manager.history_path(self.identifier).exists())
+        self.assertFalse(self.manager.history_runtime_path(self.identifier).exists())
+        self.assertNotIn(self.identifier,
+                         self.manager.layout_terminal_ids(self.manager.read_json(self.layout)))
+
+    def test_managed_release_keeps_the_terminal_when_pane_cleanup_is_interrupted(self):
+        with self.manager.locked(write=True) as data:
+            data["terminals"][self.identifier].update(exit="released", history_final=True)
+        with self.manager.locked(write=True) as data:
+            with patch.object(self.manager, "read_terminal_checkpoint", return_value=None), \
+                    patch.object(self.manager, "remove_dead_pane", side_effect=RuntimeError("tmux server ended")):
+                with self.assertRaisesRegex(RuntimeError, "tmux server ended"):
+                    self.manager.settle_exits(data, self.live)
+        index = self.manager.read_json(self.manager.index)
+        self.assertIn(self.identifier, index["terminals"])
+        self.assertEqual(index["terminals"][self.identifier]["exit"], "released")
+        self.assertTrue(self.manager.history_path(self.identifier).exists())
 
 
 class CliTests(unittest.TestCase):

@@ -256,7 +256,6 @@ else:
     wait("Detached fixture did not reparent", lambda: (base / "reparented").exists())
     manager.tmux("send-keys", "-t", target, "exit", "Enter")
     def exited():
-        manager.clean_exits()
         return (command("_terminal_list", first_name) == "[]"
                 and manager.live() == {} and not manager.terminal_marker(identifier).exists()
                 and not manager.release_pipe(identifier).exists()
@@ -296,7 +295,6 @@ else:
     assert visible in manager.layout_terminal_ids(manager.read_json(manager.path(second_name) / "layout.json"))
     manager.tmux("send-keys", "-t", "=" + visible + ":", "exit", "Enter")
     def visible_exited():
-        manager.clean_exits()
         return (manager.editor(second_name, expression) == ""
                 and command("_terminal_list", second_name) == "[]")
     wait("Exited terminal tab was retained", visible_exited)
@@ -347,7 +345,6 @@ else:
     assert "renorm-saved-history" not in manager.capture(saved_id)
     manager.tmux("send-keys", "-t", "=" + saved_id + ":", "exit", "Enter")
     def shell_exited():
-        manager.clean_exits()
         return manager.editor(second_name, expression) == ""
     wait("The restored shell did not exit", shell_exited)
     assert command("_terminal_list", second_name) == "[]"
