@@ -6,12 +6,16 @@ from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
 from pathlib import Path
+import selectors
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import time
+
+
+PROGRESS = "\x1e"
 
 
 def eventually(description, probe, timeout=15):
@@ -400,6 +404,10 @@ def deployment_safety(manager, project):
         assert not (manager.store / "frozen-terminal.json").exists(), "deployment left a freeze intent"
 
 
+STAGES = ((input_safety, "Input safety"), (history_safety, "History safety"),
+          (process_safety, "Process safety"), (deployment_safety, "Deployment safety"))
+
+
 def load_app(entry):
     loader = SourceFileLoader("renorm_verified_app", str(entry))
     spec = spec_from_loader(loader.name, loader)
@@ -460,7 +468,8 @@ def verify_in_slice(entry, tools):
     project = manager.workspace_name(project_path)
     with manager.locked(True) as state:
         state["workspaces"][project] = {"path": str(project_path)}
-    for check in (input_safety, history_safety, process_safety, deployment_safety):
+    for index, (check, label) in enumerate(STAGES, 1):
+        print(f"{PROGRESS}stage {index}/{len(STAGES)} {label}", flush=True)
         try:
             terminals = check(manager, project)
             for identifier in terminals or ():
@@ -474,6 +483,7 @@ def verify_in_slice(entry, tools):
                 assert manager.live() == {}, "fixture backend did not settle"
         except Exception as error:
             raise RuntimeError(f"{check.__name__}: {error or type(error).__name__}") from error
+        print(f"{PROGRESS}done {index}/{len(STAGES)}", flush=True)
     assert reclaim.fingerprint(manager) == expected, "verification runtime changed"
     print(f"verified {expected}", flush=True)
 
@@ -481,6 +491,52 @@ def verify_in_slice(entry, tools):
 # Includes time reserved for the isolated supervisor's cleanup on timeout.
 VERIFY_TIMEOUT = 180
 CLEANUP_TIMEOUT = 20
+
+
+def _progress(line, active):
+    """Render a progress marker on one line; other worker output stays captured."""
+    if not line.startswith(PROGRESS):
+        return
+    kind, *fields = line[len(PROGRESS):].split(" ", 2)
+    if kind == "stage" and len(fields) == 2:
+        print(f"  [{fields[0]}] {fields[1]} ... ", end="", flush=True)
+        active.append(fields[0])
+    elif kind == "done" and len(fields) == 1 and active and fields[0] == active[-1]:
+        print("OK", flush=True)
+        active.pop()
+
+
+def _stream(child, deadline, active):
+    """Forward worker output while enforcing the verification deadline."""
+    output = []
+    pending = ""
+    selector = selectors.DefaultSelector()
+    selector.register(child.stdout, selectors.EVENT_READ)
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise subprocess.TimeoutExpired(child.args, VERIFY_TIMEOUT)
+            chunk = os.read(child.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            text = chunk.decode("utf-8", "replace")
+            output.append(text)
+            pending += text
+            while "\n" in pending:
+                line, pending = pending.split("\n", 1)
+                _progress(line, active)
+        if pending:
+            _progress(pending, active)
+    finally:
+        selector.close()
+    return "".join(output)
+
+
+def _failed(active):
+    if active:
+        print("FAILED", flush=True)
+        active.clear()
 
 
 def _query(entry, *, python=sys.executable, timeout=10):
@@ -527,6 +583,7 @@ def ensure(app, *, force=False):
         env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "XDG_RUNTIME_DIR": runtime,
                "DBUS_SESSION_BUS_ADDRESS": os.environ.get("DBUS_SESSION_BUS_ADDRESS") or f"unix:path={runtime}/bus"}
         args = [python, "-IB", __file__, "supervise", entry, json.dumps(tools)]
+        active = []
         with subprocess.Popen(args, env=env, cwd="/tmp", stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, start_new_session=True) as child:
@@ -536,8 +593,11 @@ def ensure(app, *, force=False):
             handlers = {number: signal.signal(number, interrupt)
                         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
             try:
-                output, _ = child.communicate(timeout=max(0, deadline - time.monotonic() - CLEANUP_TIMEOUT))
+                stream_deadline = deadline - CLEANUP_TIMEOUT
+                output = _stream(child, stream_deadline, active)
+                child.wait(timeout=max(0, stream_deadline - time.monotonic()))
             except BaseException as error:
+                _failed(active)
                 with suppress(ProcessLookupError):
                     child.terminate()
                 try:
@@ -553,9 +613,12 @@ def ensure(app, *, force=False):
                 for number, handler in handlers.items():
                     signal.signal(number, handler)
         if child.returncode:
-            raise RuntimeError((output.strip() or "isolated verification failed")[-1800:])
+            _failed(active)
+            detail = "\n".join(line for line in output.split("\n")
+                               if not line.startswith(PROGRESS)).strip()
+            raise RuntimeError((detail or "isolated verification failed")[-1800:])
         current = app.manifest()
-        if (current != manifest or f"verified {digest}" not in output.splitlines()
+        if (current != manifest or f"verified {digest}" not in output.split("\n")
                 or _query(entry, python=python, timeout=min(10, max(0, deadline - time.monotonic())))[2] != digest):
             raise RuntimeError("active fingerprint differs from the verified runtime")
         with manager.locked():

@@ -2,18 +2,20 @@
 """Project state and keyboard checks without sockets or a user systemd manager."""
 
 import curses
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 import hashlib
 import inspect
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 sys.dont_write_bytecode = True
 
@@ -364,8 +366,10 @@ class WorkspaceRuntimeTests(unittest.TestCase):
             with patch.object(verify, "_query", return_value=(False, "", digest, tools)), \
                     patch.object(verify.subprocess, "Popen") as process:
                 child = process.return_value.__enter__.return_value
-                child.communicate.side_effect = [subprocess.TimeoutExpired("fixture", 0), ("", None)]
-                self.assertFalse(verify.ensure(app))
+                child.communicate.return_value = ("", None)
+                with patch.object(verify, "_stream",
+                                  side_effect=subprocess.TimeoutExpired("fixture", 0)):
+                    self.assertFalse(verify.ensure(app))
                 child.terminate.assert_called_once()
             self.assertFalse(receipt.exists())
             self.assertIn("verification exceeded its 180-second limit", reclaim.status(self.manager)[1])
@@ -512,6 +516,190 @@ class WorkspaceRuntimeTests(unittest.TestCase):
             self.manager.queue_action(name, "stop", token="client")
         prepare.assert_not_called()
         send.assert_not_called()
+
+
+class ReclaimProgressTests(unittest.TestCase):
+    """Portable checks for the Ubuntu verification progress channel."""
+
+    def setUp(self):
+        import renorm_reclaim_verify as verify
+
+        self.verify = verify
+        directory = tempfile.TemporaryDirectory(prefix="rt-progress-")
+        self.addCleanup(directory.cleanup)
+        self.store = Path(directory.name)
+
+        @contextmanager
+        def locked(*_):
+            yield {}
+
+        self.manager = SimpleNamespace(
+            store=self.store, locked=locked,
+            write_file=lambda path, text: Path(path).write_text(text),
+            write_json=lambda path, value: Path(path).write_text(json.dumps(value)))
+
+    def run_ensure(self, output, *, error=None):
+        import renorm_reclaim_verify as verify
+
+        digest = "fixture-fingerprint"
+        child = Mock()
+        child.returncode = 0
+        child.communicate.return_value = ("", None)
+        process = MagicMock()
+        process.__enter__.return_value = child
+        process.__exit__.return_value = False
+        app = SimpleNamespace(
+            host=SimpleNamespace(MANAGED=True), CONFIG=self.store / "config",
+            restore_systemd_runtime=lambda: None, manager=lambda: self.manager,
+            manifest=lambda: {"root": str(ROOT), "python": sys.executable})
+        with patch.object(verify, "_query",
+                          return_value=(False, "", digest, {"tmux": "/usr/bin/tmux"})), \
+                patch.object(verify, "_stream", side_effect=error, return_value=output), \
+                patch.object(verify.subprocess, "Popen", return_value=process), \
+                patch("renorm_python.select_python", return_value=sys.executable), \
+                redirect_stdout(StringIO()):
+            result = verify.ensure(app, force=True)
+        return result, digest, child, self.store / "reclaim-verified"
+
+    def test_progress_reports_each_stage_in_order_and_never_fails_as_ok(self):
+        verify = self.verify
+        self.assertEqual([label for _, label in verify.STAGES],
+                         ["Input safety", "History safety", "Process safety", "Deployment safety"])
+        output = StringIO()
+        active = []
+        with redirect_stdout(output):
+            for index, label in enumerate((label for _, label in verify.STAGES), 1):
+                verify._progress(f"{verify.PROGRESS}stage {index}/4 {label}", active)
+                verify._progress(f"{verify.PROGRESS}done {index}/4", active)
+            verify._progress(f"{verify.PROGRESS}stage 4/4 Deployment safety", active)
+            verify._failed(active)
+        self.assertEqual(output.getvalue(), (
+            "  [1/4] Input safety ... OK\n"
+            "  [2/4] History safety ... OK\n"
+            "  [3/4] Process safety ... OK\n"
+            "  [4/4] Deployment safety ... OK\n"
+            "  [4/4] Deployment safety ... FAILED\n"))
+
+    def test_stream_shows_progress_before_the_child_finishes(self):
+        verify = self.verify
+        release = self.store / "release"
+        program = (
+            "import os, sys, time\n"
+            "p = chr(30)\n"
+            "release = sys.argv[1]\n"
+            "for index, label in enumerate(('Input safety', 'History safety', "
+            "'Process safety', 'Deployment safety'), 1):\n"
+            "    sys.stdout.write(f'{p}stage {index}/4 {label}\\n'); sys.stdout.flush()\n"
+            "    gate = f'{release}.{index}'\n"
+            "    while not os.path.exists(gate): time.sleep(0.01)\n"
+            "    sys.stdout.write(f'{p}done {index}/4\\n'); sys.stdout.flush()\n")
+        child = subprocess.Popen([sys.executable, "-c", program, str(release)],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            seen = []
+            original = verify._progress
+
+            def observe(line, active):
+                original(line, active)
+                seen.append((line, child.poll()))
+                if line.startswith(f"{verify.PROGRESS}stage "):
+                    Path(f"{release}.{line.split()[1].split('/')[0]}").touch()
+
+            output = StringIO()
+            with patch.object(verify, "_progress", side_effect=observe), \
+                    redirect_stdout(output):
+                captured = verify._stream(child, time.monotonic() + 20, [])
+            self.assertEqual(child.wait(timeout=5), 0)
+            labels = [label for _, label in verify.STAGES]
+            expected = []
+            for index, label in enumerate(labels, 1):
+                expected.append(f"{verify.PROGRESS}stage {index}/4 {label}")
+                expected.append(f"{verify.PROGRESS}done {index}/4")
+            self.assertEqual([line for line, _ in seen], expected)
+            # Each stage was reported while its worker was still running.
+            self.assertTrue(all(state is None for line, state in seen
+                                if line.startswith(f"{verify.PROGRESS}stage ")))
+            self.assertEqual(output.getvalue(), (
+                "  [1/4] Input safety ... OK\n"
+                "  [2/4] History safety ... OK\n"
+                "  [3/4] Process safety ... OK\n"
+                "  [4/4] Deployment safety ... OK\n"))
+            self.assertIn(f"{verify.PROGRESS}done 4/4", captured)
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+            child.stdout.close()
+
+    def test_stream_keeps_failure_diagnostics_and_machine_output_out_of_progress(self):
+        verify = self.verify
+        child = subprocess.Popen(
+            [sys.executable, "-c",
+             'import sys; print("DETAIL: boom"); print(\'{"valid": false}\'); sys.exit(3)'],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            output = StringIO()
+            with redirect_stdout(output):
+                captured = verify._stream(child, time.monotonic() + 10, [])
+            self.assertEqual(child.wait(timeout=5), 3)
+            self.assertEqual(captured, 'DETAIL: boom\n{"valid": false}\n')
+            self.assertEqual(output.getvalue(), "")
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+            child.stdout.close()
+
+    def test_stream_enforces_the_deadline(self):
+        verify = self.verify
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; print('working', flush=True); time.sleep(30)"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            with redirect_stdout(StringIO()), self.assertRaises(subprocess.TimeoutExpired):
+                verify._stream(child, time.monotonic() + 0.2, [])
+        finally:
+            child.kill()
+            child.wait(timeout=5)
+            child.stdout.close()
+
+    def test_stream_propagates_interruption(self):
+        verify = self.verify
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        selector = Mock()
+        selector.select.side_effect = KeyboardInterrupt
+        try:
+            with patch.object(verify.selectors, "DefaultSelector", return_value=selector), \
+                    self.assertRaises(KeyboardInterrupt):
+                verify._stream(child, time.monotonic() + 10, [])
+            selector.close.assert_called_once()
+        finally:
+            child.kill()
+            child.wait(timeout=5)
+            child.stdout.close()
+
+    def test_receipt_requires_the_verified_fingerprint(self):
+        result, digest, _, receipt = self.run_ensure("verified another-fingerprint\n")
+        self.assertFalse(result)
+        self.assertFalse(receipt.exists())
+        result, digest, _, receipt = self.run_ensure(f"verified {digest}\n")
+        self.assertTrue(result)
+        self.assertEqual(receipt.read_text(), digest + "\n")
+
+    def test_timeout_and_interruption_keep_cleanup_and_diagnostics(self):
+        for error, expected in (
+                (subprocess.TimeoutExpired("fixture", 0), "180-second limit"),
+                (RuntimeError("verification interrupted by SIGINT"), "interrupted by SIGINT")):
+            with self.subTest(error=type(error).__name__):
+                result, _, child, receipt = self.run_ensure("", error=error)
+                self.assertFalse(result)
+                child.terminate.assert_called_once()
+                self.assertFalse(receipt.exists())
+                failure = json.loads(
+                    (self.store / "reclaim-verification-error.json").read_text())
+                self.assertIn(expected, failure["reason"])
 
 
 class DarwinExitTests(unittest.TestCase):
