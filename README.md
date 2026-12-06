@@ -162,8 +162,10 @@ the configuration snapshot and reconstructs the plan under the maintenance
 lock; if the plan changed, the Manager asks for review again instead of
 applying a different plan. Simple confirmations use a centered modal with a
 safe default. Configuration Apply shows progress for the affected dependencies.
-Use `o` to see the full operation output. Reopen workspaces to load feature
-and language changes.
+Use `o` to see the full operation output. Language component changes are bound
+when the workspace editor starts: close and reopen existing workspaces to load
+them; detach and reconnect is not enough. Preview feature gates are read on
+demand, so preview-only changes do not require a workspace restart.
 
 Use Up and Down to move, Enter to open or activate, and Space to toggle.
 Use `1`–`4` for the primary pages, `i` for details, `r` to reload, `/` to
@@ -294,8 +296,12 @@ documents, but editable text still opens normally. Edit, View as Text, `p p`,
 `p p` always uses a non-live PDF viewer. A PDF opens with TermPDF. A Typst
 document is compiled with the Typst CLI into a temporary PDF and opened with
 TermPDF; this requires **Typst Static Preview** and does not need Tinymist or
-Pandoc. `p l` opens the Tinymist live preview and requires **Typst Live
-Preview**; it never falls back to static compilation. Pandoc converts DOCX,
+Pandoc. Saving the source, or a Typst file imported below the same project
+root, recompiles the static PDF without reopening the preview. `p l` opens the
+Tinymist live preview and requires **Typst Live Preview**; it never falls back
+to static compilation. With the Typst Language Server disabled, live preview
+acquires Tinymist for the preview only and releases it when the last live
+preview closes. Pandoc converts DOCX,
 PPTX, ODT, EPUB, XLSX, HTML, RST, TeX, Org, RTF, CSV and Typst for Markdown and
 PDF previews and needs **Extended Document Preview**. Typst Markdown conversion
 needs a Pandoc build with its Typst reader. The original document is never

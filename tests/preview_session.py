@@ -150,13 +150,28 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         wait("Markdown refreshes when the source is saved", lambda: "After save" in markdown_screen())
         typst = image.with_name("watch.typ")
         typst.write_text("= Typst fixture\n")
+        lsp_disabled = manager.editor(
+            project, "luaeval([[require('renorm.features').language('typst', 'lsp') and 0 or 1]])") == "1"
+
+        def tinymist_clients():
+            value = manager.editor(project, "luaeval([[#vim.lsp.get_clients({name='tinymist'})]])")
+            return int(value or 0)
+
+        if lsp_disabled:
+            assert tinymist_clients() == 0
         open_file(typst)
         wait("Typst opened beside the other previews",
                        lambda: (p := preview_focused()) and "watch.typ" in p["title"] and p)
         assert len(preview_panes()) == 4
+        if lsp_disabled:
+            wait("Live preview acquired Tinymist without the Typst LSP component",
+                 lambda: tinymist_clients() >= 1)
         time.sleep(.3)
         keys(b"q")
         wait("Typst closed independently", lambda: len(preview_panes()) == 3)
+        if lsp_disabled:
+            wait("Live preview released the preview-only Tinymist client",
+                 lambda: tinymist_clients() == 0)
         open_file(pdf)
         wait("Repeated PDF focuses the exact pane", lambda: (p := preview_focused()) and p["id"] == document["id"])
         time.sleep(.3)
@@ -414,7 +429,14 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
                 "--pane-id", f"terminal_{typst_static['id']}").stdout)
             assert typst_static["id"] != typst_native["id"]
             assert resource(typst_static) != resource(typst_native)
-            assert (resource(typst_static) / "preview.pdf").is_file()
+            static_pdf = resource(typst_static) / "preview.pdf"
+            assert static_pdf.is_file()
+            wait("Edit the static Typst source", lambda: manager.editor(
+                project, f"execute('edit {typst_source.relative_to(source)}')") is not None)
+            assert manager.editor(project, "setline(1, '= Updated static title')") == "0"
+            assert manager.editor(project, "execute('write')") is not None
+            wait("Static Typst preview recompiled after save",
+                 lambda: "Updated static title" in pdf_text(static_pdf))
             typst_resources = [resource(typst_native), resource(typst_static), resource(typst_markdown)]
             keys(b"q")
             wait("Typst static PDF closes independently",

@@ -136,8 +136,12 @@ assert(not contains(lsp_servers, "ruff"), "ruff lint server was enabled without 
 local preview_only = base_config()
 preview_only.features.typst_preview = true
 write(preview_only)
+assert(not contains(features.lsp_servers() or {}, "tinymist"),
+  "Typst Preview eagerly enabled the language server")
+preview_only.languages.typst.lsp = true
+write(preview_only)
 assert(contains(features.lsp_servers() or {}, "tinymist"),
-  "Tinymist preview service was not enabled by Typst Preview")
+  "Typst Language Server did not enable Tinymist")
 
 local latex_lsp = base_config()
 latex_lsp.languages.latex.lsp = true

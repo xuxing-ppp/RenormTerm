@@ -3397,8 +3397,10 @@ class ManagerUI:
             if error:
                 self._set_notice("Install plan unavailable: " + error, "warning")
                 return
-            component_change = (self.stage["features"] != self.base_config["features"]
-                                or self.stage["languages"] != self.base_config["languages"])
+            # LSP, formatter and linter activation is bound when the workspace
+            # editor starts. Preview feature gates are read on demand, so only
+            # language component changes require a fresh workspace.
+            restart_required = self.stage["languages"] != self.base_config["languages"]
             value = {
                 "version": renorm_manager.PLAN_VERSION,
                 "kind": "config",
@@ -3423,8 +3425,9 @@ class ManagerUI:
                 self._reload_config()
                 self._refresh(initial=True)
                 self._set_notice("Configuration applied"
-                                 + (". Reopen open workspaces to reload language tooling."
-                                    if component_change else ""), "title")
+                                 + (". Restart required: close and reopen existing workspaces to reload "
+                                    "language tooling; detach and reconnect is not enough."
+                                    if restart_required else ""), "title")
                 return
             self._set_notice(f"Configuration apply failed (exit {code})", "warning")
             self._show_last_output()

@@ -203,14 +203,9 @@ function M.lsp_servers()
   if state == "missing" then return nil end
   local servers = {}
   local mason = data.mason or {}
-  for _, feature in ipairs(data.features or {}) do
-    if type(value.features) == "table" and value.features[feature.id] then
-      for _, tool in ipairs(feature.tools or {}) do
-        local lsp = mason[tool] and mason[tool].lsp
-        if lsp then servers[lsp] = true end
-      end
-    end
-  end
+  -- Feature tools only describe installed packages. Preview features that also
+  -- ship an LSP (Tinymist) acquire that service on demand instead of activating
+  -- it for every buffer when the feature is enabled.
   for _, language in ipairs(data.languages or {}) do
     local roles = value.languages and value.languages[language.id]
     if type(roles) == "table" then

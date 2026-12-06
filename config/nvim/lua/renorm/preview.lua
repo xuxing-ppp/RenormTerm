@@ -22,6 +22,8 @@ M.notify = notify
 local conversion_timeout = 120000
 local restore_conversion_wait = conversion_timeout + 2000
 local live_start_timeout = 10000
+local live_export_timeout = 30000
+local owned_clients = {}
 local lifecycle = vim.api.nvim_create_augroup("RenormPreviewLifecycle", { clear = true })
 
 local function request_save()
@@ -64,6 +66,31 @@ function M.export_dir()
   return preview_dir() .. "/exports"
 end
 
+local function cleanup_source(current)
+  local buf = current.source
+  if not current.source_owned or not buf or not vim.api.nvim_buf_is_valid(buf) then return end
+  if vim.bo[buf].modified or vim.fn.buflisted(buf) == 1 or #vim.fn.win_findbuf(buf) > 0 then return end
+  pcall(vim.api.nvim_buf_delete, buf, { force = false })
+  current.source = nil
+end
+
+local function maybe_release_preview_service()
+  for _, current in pairs(instances) do
+    if not current.closed and current.backend == "watch" then return end
+  end
+  if next(exports) then return end
+  for _, record in ipairs(queued) do
+    if record.kind == "watch" then return end
+  end
+  -- A language component or a legacy all-enabled config owns its client.
+  if features.language("typst", "lsp") then return end
+  for id in pairs(owned_clients) do
+    local client = vim.lsp.get_client_by_id(id)
+    if client then pcall(function() client:stop(1000) end) end
+    owned_clients[id] = nil
+  end
+end
+
 local function dispose(current)
   instances[current.key] = nil
   current.closed = true
@@ -75,8 +102,14 @@ local function dispose(current)
   if current.startup then current.startup:stop(); current.startup:close() end
   if current.group then vim.api.nvim_del_augroup_by_id(current.group) end
   vim.fn.delete(current.dir, "rf")
+  local exporting = false
+  for _, current_export in pairs(exports) do
+    if current_export == current then exporting = true; break end
+  end
+  if not exporting then cleanup_source(current) end
   if not next(instances) and sweep then sweep:stop(); sweep:close(); sweep = nil end
   request_save()
+  maybe_release_preview_service()
 end
 
 local function live_panes()
@@ -89,6 +122,22 @@ local function live_panes()
     end
   end
   return live
+end
+
+local function acquire_preview_client(current)
+  if features.language("typst", "lsp") then return true end
+  if vim.lsp.get_clients({ bufnr = current.source, name = "tinymist" })[1] then return true end
+  local config = vim.lsp.config["tinymist"]
+  if not config then return nil, "Tinymist is not configured." end
+  local existing = {}
+  for _, client in ipairs(vim.lsp.get_clients({ name = "tinymist" })) do existing[client.id] = true end
+  local resolved = vim.deepcopy(config)
+  resolved.root_dir = current.root
+  local ok, id = pcall(vim.lsp.start, resolved, { bufnr = current.source })
+  if not ok then return nil, tostring(id) end
+  if not id then return nil, "Tinymist did not start." end
+  if not existing[id] then owned_clients[id] = true end
+  return true
 end
 
 function M.snapshot()
@@ -214,6 +263,10 @@ local function executable(name)
   return path
 end
 
+local function canonical(path)
+  return vim.uv.fs_realpath(path) or path
+end
+
 local function live_failure(current, reason)
   if current.closed or current.live_failure then return end
   current.live_failure = true
@@ -222,6 +275,14 @@ local function live_failure(current, reason)
   vim.schedule(function()
     notify("Live preview is unavailable for " .. name .. ": " .. reason, vim.log.levels.WARN)
   end)
+end
+
+local function retry_live_start(current)
+  if current.closed or current.pane then return end
+  current.startup:start(live_start_timeout, 0, vim.schedule_wrap(function()
+    if current.closed or current.pane then return end
+    live_failure(current, "Tinymist did not produce a preview.")
+  end))
 end
 
 local function conversion_message(result)
@@ -241,37 +302,115 @@ local function clip_display(text, width)
   return clipped .. "..."
 end
 
+local function stage_dir(current)
+  current.attempt = (current.attempt or 0) + 1
+  local stage = current.dir .. "/stage-" .. current.attempt
+  vim.fn.mkdir(stage, "p", 448)
+  current.stage = stage
+  return stage
+end
+
+local function discard_stage(current)
+  if current.stage then vim.fn.delete(current.stage, "rf"); current.stage = nil end
+end
+
+local function replace_directory(source, destination)
+  local backup = destination .. ".previous"
+  vim.fn.delete(backup, "rf")
+  if vim.fn.isdirectory(destination) == 1 and not vim.uv.fs_rename(destination, backup) then
+    return false
+  end
+  if not vim.uv.fs_rename(source, destination) then
+    if vim.fn.isdirectory(backup) == 1 then vim.uv.fs_rename(backup, destination) end
+    return false
+  end
+  vim.fn.delete(backup, "rf")
+  return true
+end
+
+local function publish(current, names)
+  local stage = current.stage
+  local required = {}
+  for _, name in ipairs(names) do required[name] = true end
+  -- Pandoc can emit images beside the converted document instead of under
+  -- media/. Move every auxiliary artifact before the document that references
+  -- it, then replace the required artifacts.
+  for _, name in ipairs(vim.fn.readdir(stage) or {}) do
+    if not required[name] and name ~= "pandoc.pid" then
+      local source = stage .. "/" .. name
+      local destination = current.dir .. "/" .. name
+      if vim.fn.isdirectory(source) == 1 then
+        if not replace_directory(source, destination) then
+          return nil, "could not replace " .. name
+        end
+      elseif vim.fn.filereadable(source) == 1 and not vim.uv.fs_rename(source, destination) then
+        return nil, "could not replace " .. name
+      end
+    end
+  end
+  for _, name in ipairs(names) do
+    local source = stage .. "/" .. name
+    local destination = current.dir .. "/" .. name
+    if name == "media" then
+      if vim.fn.isdirectory(source) == 1 and not replace_directory(source, destination) then
+        return nil, "could not replace extracted media"
+      end
+    elseif vim.fn.filereadable(source) ~= 1 then
+      return nil, "the converter produced no " .. name
+    elseif not vim.uv.fs_rename(source, destination) then
+      return nil, "could not replace " .. name
+    end
+  end
+  return true
+end
+
 local function conversion_failed(current, result)
   if current.closed then return end
   current.job = nil
-  current.failed = true
+  discard_stage(current)
   local detail = conversion_message(result)
   local name = vim.fn.fnamemodify(current.path, ":t")
-  dispose(current)
+  local message = "Preview conversion failed for " .. name .. ": " .. detail
+  if current.pane then
+    if current.refresh_failed then return end
+    current.refresh_failed = true
+    message = "Preview refresh failed for " .. name .. ": " .. detail .. " (keeping the previous preview)"
+  else
+    current.failed = true
+    dispose(current)
+  end
   -- Conversion errors can be longer than the command line. Keep the warning
   -- on one line, measured in screen cells so wide filenames and messages do
   -- not wrap into Neovim's blocking hit-enter prompt.
-  local message = "Preview conversion failed for " .. name .. ": " .. detail
   local width = math.max(20, (vim.o.columns or 80) - 12)
   vim.schedule(function() notify(clip_display(message, width), vim.log.levels.WARN) end)
 end
+
+local conversion_done
 
 local function conversion_remaining(current)
   return math.max(1, current.deadline - vim.uv.now())
 end
 
-local function conversion_run(current, args, callback)
+local function conversion_run(current, args, callback, cwd)
+  cwd = cwd or current.dir
   local ok, job = pcall(vim.system, args, {
-    cwd = current.dir, env = { TMPDIR = current.dir }, text = true, timeout = conversion_remaining(current),
+    cwd = cwd, env = { TMPDIR = cwd }, text = true, timeout = conversion_remaining(current),
   }, function(result)
     vim.schedule(function()
       if current.closed then return end
       current.job = nil
-      if result.code ~= 0 then return conversion_failed(current, result) end
+      if result.code ~= 0 then
+        conversion_failed(current, result)
+        return conversion_done(current)
+      end
       callback()
     end)
   end)
-  if not ok then return conversion_failed(current, { stderr = tostring(job) }) end
+  if not ok then
+    conversion_failed(current, { stderr = tostring(job) })
+    return conversion_done(current)
+  end
   current.job = job
 end
 
@@ -279,7 +418,23 @@ local function conversion_ready(current)
   if vim.fn.filereadable(current.output) ~= 1 then
     return conversion_failed(current, { stderr = "the converter produced no output" })
   end
-  display(current, current.output)
+  current.failed = false
+  current.refresh_failed = false
+  if not current.pane then display(current, current.output) end
+end
+
+local refresh_conversion
+local function schedule_conversion(current, delay)
+  if current.closed then return end
+  current.timer:start(delay or 300, 0, vim.schedule_wrap(function() refresh_conversion(current) end))
+end
+
+conversion_done = function(current)
+  if current.closed then return end
+  if current.pending then
+    current.pending = false
+    schedule_conversion(current, 0)
+  end
 end
 
 local function start_conversion(current)
@@ -293,25 +448,38 @@ local function start_conversion(current)
     return conversion_failed(current, { stderr = "the installed Pandoc does not support Typst input" })
   end
   current.deadline = vim.uv.now() + conversion_timeout
+  local stage = stage_dir(current)
   local args = { pandoc, "--from", format, "--resource-path", vim.fs.dirname(current.path) }
   if current.backend == "markdown" then
     vim.list_extend(args, { "--to", "gfm-raw_html", "--wrap=none", "--extract-media=.",
       "--output", "converted.md" })
     current.output = current.dir .. "/converted.md"
     args[#args + 1] = current.path
-    return conversion_run(current, args, function() conversion_ready(current) end)
+    return conversion_run(current, args, function()
+      local ok, err = publish(current, { "media", "converted.md" })
+      if not ok then return conversion_failed(current, { stderr = err }) end
+      discard_stage(current)
+      conversion_ready(current)
+      conversion_done(current)
+    end, stage)
   end
   vim.list_extend(args, { "--to", "typst", "--standalone", "--extract-media=.",
     "--output", "converted.typ" })
   args[#args + 1] = current.path
   current.output = current.dir .. "/preview.pdf"
   conversion_run(current, args, function()
-    if vim.fn.filereadable(current.dir .. "/converted.typ") ~= 1 then
+    if vim.fn.filereadable(stage .. "/converted.typ") ~= 1 then
       return conversion_failed(current, { stderr = "Pandoc produced no Typst source" })
     end
-    conversion_run(current, { typst, "compile", "--root", current.dir, "converted.typ", "preview.pdf" },
-      function() conversion_ready(current) end)
-  end)
+    conversion_run(current, { typst, "compile", "--root", stage, "converted.typ", "preview.pdf" },
+      function()
+        local ok, err = publish(current, { "media", "converted.typ", "preview.pdf" })
+        if not ok then return conversion_failed(current, { stderr = err }) end
+        discard_stage(current)
+        conversion_ready(current)
+        conversion_done(current)
+      end, stage)
+  end, stage)
 end
 
 local function start_typst_static(current)
@@ -320,10 +488,33 @@ local function start_typst_static(current)
     return conversion_failed(current, { stderr = "the Typst compiler is unavailable" })
   end
   current.deadline = vim.uv.now() + conversion_timeout
+  local stage = stage_dir(current)
   current.output = current.dir .. "/preview.pdf"
   conversion_run(current,
     { typst, "compile", "--root", current.root, current.path, "preview.pdf" },
-    function() conversion_ready(current) end)
+    function()
+      local built = stage .. "/preview.pdf"
+      if vim.fn.filereadable(built) ~= 1 then
+        return conversion_failed(current, { stderr = "the Typst compiler produced no output" })
+      end
+      if not vim.uv.fs_rename(built, current.output) then
+        return conversion_failed(current, { stderr = "could not replace preview.pdf" })
+      end
+      discard_stage(current)
+      conversion_ready(current)
+      conversion_done(current)
+    end, stage)
+end
+
+refresh_conversion = function(current)
+  if current.closed then return end
+  if current.job then current.pending = true; return end
+  current.pending = false
+  if current.typst_static then
+    start_typst_static(current)
+  elseif current.convert then
+    start_conversion(current)
+  end
 end
 
 local refresh
@@ -351,32 +542,58 @@ refresh = function(current)
   exports[output] = current
   current.pending = false
   vim.fn.delete(output)
-  local function ready(error_message)
+  local finished, export_timer
+  local function finish(error_message)
+    if finished then return end
+    finished = true
+    if export_timer then export_timer:stop(); export_timer:close(); export_timer = nil end
     exports[output] = nil
+    local reason
+    if type(error_message) == "string" then reason = error_message
+    elseif type(error_message) == "table" then reason = error_message.message or vim.inspect(error_message) end
+    if reason == "" then reason = nil end
     if not current.closed then
       if not error_message and vim.fn.filereadable(output) == 1 and vim.uv.fs_rename(output, current.pdf) then
         current.failed = false
+        current.refresh_failed = false
         if not current.pane then display(current, current.pdf) end
       elseif not current.pane and not current.failed then
         current.failed = true
-        if type(error_message) == "string" and error_message ~= "" then
+        if reason then
           notify("Live preview failed for " .. vim.fn.fnamemodify(current.path, ":t")
-            .. ": " .. error_message, vim.log.levels.WARN)
+            .. ": " .. reason, vim.log.levels.WARN)
         else
           notify("Live preview is waiting for a valid document.", vim.log.levels.INFO)
+        end
+      elseif current.pane and reason then
+        current.failed = true
+        if not current.refresh_failed then
+          current.refresh_failed = true
+          notify("Live preview refresh failed for " .. vim.fn.fnamemodify(current.path, ":t")
+            .. ": " .. reason, vim.log.levels.WARN)
         end
       end
     end
     vim.fn.delete(output)
+    if current.closed then cleanup_source(current) end
     for _, instance in pairs(instances) do
       if instance.output == output and instance.pending then schedule(instance, 0) end
     end
+    if not current.closed and not current.pane then retry_live_start(current) end
+    maybe_release_preview_service()
   end
+  export_timer = vim.uv.new_timer()
+  export_timer:start(live_export_timeout, 0, vim.schedule_wrap(function()
+    finish("Tinymist export timed out.")
+  end))
   -- Keep the shared output locked until Tinymist replies, even if its pane closes.
-  local requested = client:request("workspace/executeCommand", {
-    command = "tinymist.exportPdf", arguments = { current.path },
-  }, ready, source)
-  if not requested then ready(true) end
+  local ok, requested = pcall(function()
+    return client:request("workspace/executeCommand", {
+      command = "tinymist.exportPdf", arguments = { current.path },
+    }, finish, source)
+  end)
+  if not ok then return finish(tostring(requested)) end
+  if not requested then finish(true) end
 end
 
 local function route(path, mode)
@@ -467,19 +684,35 @@ function M.open(path, mode, record)
   sequence = sequence + 1
   current = { key = key, path = path, backend = backend, dir = preview_dir() .. "/" .. sequence,
     root = vim.fs.root(path, ".git") or vim.fs.dirname(path), order = sequence,
-    converted = convert or typst_static, restored = record ~= nil,
-    direction = record and record.direction, state = record and record.state }
+    converted = convert or typst_static, typst_static = typst_static, convert = convert,
+    restored = record ~= nil, direction = record and record.direction, state = record and record.state }
+  current.realpath = canonical(current.path)
+  current.realroot = canonical(current.root)
   instances[key] = current
   vim.fn.mkdir(current.dir, "p", 448)
   if current.state then
     vim.fn.writefile({ vim.json.encode(current.state) }, current.dir .. "/state.json")
   end
-  if typst_static then
-    start_typst_static(current)
-    return current
-  end
-  if convert then
-    start_conversion(current)
+  if typst_static or convert then
+    current.timer = vim.uv.new_timer()
+    current.group = vim.api.nvim_create_augroup("RenormPreview" .. sequence, { clear = true })
+    local typst_scope = typst_static or filetype.pandoc_format(path) == "typst"
+    vim.api.nvim_create_autocmd("BufWritePost", {
+      group = current.group, pattern = typst_scope and "*.typ" or "*",
+      callback = function(event)
+        local name = vim.api.nvim_buf_get_name(event.buf)
+        if name == "" then return end
+        name = canonical(name)
+        if name == current.realpath or (typst_scope and vim.fs.relpath(current.realroot, name)) then
+          schedule_conversion(current)
+        end
+      end,
+    })
+    if typst_static then
+      start_typst_static(current)
+    else
+      start_conversion(current)
+    end
     return current
   end
   if backend ~= "watch" then
@@ -497,10 +730,17 @@ function M.open(path, mode, record)
     live_failure(current, "Tinymist did not start.")
   end))
   current.group = vim.api.nvim_create_augroup("RenormPreview" .. sequence, { clear = true })
+  local existing_buffer = vim.fn.bufnr(path)
   current.source = vim.fn.bufadd(path)
+  current.source_owned = existing_buffer == -1
   vim.api.nvim_create_autocmd("LspAttach", { group = current.group, buffer = current.source,
     callback = function() schedule(current) end })
   vim.fn.bufload(current.source)
+  local acquired, acquire_error = acquire_preview_client(current)
+  if not acquired then
+    live_failure(current, acquire_error or "Tinymist did not start.")
+    return current
+  end
   local events = { "BufWritePost" }
   if not vim.g.renorm_typst_save_only then vim.list_extend(events, { "TextChanged", "TextChangedI" }) end
   vim.api.nvim_create_autocmd(events, { group = current.group, pattern = "*.typ",
@@ -510,7 +750,8 @@ function M.open(path, mode, record)
       -- chapters rebuild their document. The conservative root check may
       -- rebuild unrelated previews, but each instance keeps its own PDF path
       -- and export lock, so their rendered content cannot bleed together.
-      if event.buf == current.source or vim.fs.relpath(current.root, vim.api.nvim_buf_get_name(event.buf)) then
+      local name = canonical(vim.api.nvim_buf_get_name(event.buf))
+      if event.buf == current.source or vim.fs.relpath(current.realroot, name) then
         schedule(current)
       end
     end })
@@ -563,7 +804,10 @@ function M.restore(records)
     end
   end
   local function next_preview()
-    if finalized or #queued == 0 then return end
+    if finalized or #queued == 0 then
+      maybe_release_preview_service()
+      return
+    end
     local record = table.remove(queued, 1)
     local ok, current = pcall(M.open, record.path, record.kind, record)
     if not ok or type(current) ~= "table" then current = nil end
@@ -572,6 +816,7 @@ function M.restore(records)
     local function advance()
       if not current or current.pane or current.closed or current.failed or vim.uv.now() - started >= limit then
         request_save()
+        maybe_release_preview_service()
         vim.schedule(next_preview)
       else
         vim.defer_fn(advance, 100)

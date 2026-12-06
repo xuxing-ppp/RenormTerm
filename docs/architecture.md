@@ -138,14 +138,30 @@ and never opens a preview pane.
 A preview request resolves its target from the focused tree selection, the
 current editor file, or the source path recorded for the focused preview pane.
 A converted preview keeps its identity as the original file path plus the
-viewer type. Pandoc writes the converted document and extracted media into that
-preview's private instance directory; the conversion's Typst compiler uses that
-directory as its root. A static Typst preview compiles the source directly into
-its private instance directory using the document's Git root, or its directory
-outside a repository. Closing the preview or the Workspace removes the private
-directory. Restoring a saved preview runs the conversion again. Conversion
-failures show a notification, remove the temporary directory and do not open a
-pane. Images remain on their automatic viewer; `p p` is PDF Preview only.
+viewer type. Pandoc writes the converted document and extracted media into a
+staging directory inside that preview's private instance directory; the
+conversion's Typst compiler uses the staging directory as its root. Successful
+conversions publish the document, extracted media, auxiliary assets and PDF
+atomically into the preview directory. A static Typst preview compiles the source into a staging directory
+using the document's Git root, or its directory outside a repository, then
+atomically replaces `preview.pdf`. Closing the preview or the Workspace removes
+the private directory. Restoring a saved preview runs the conversion again.
+Conversion failures show a notification, remove the staging directory and do
+not open a pane; a failed refresh keeps the previous valid preview.
+
+Static Typst and Pandoc previews listen for `BufWritePost` and coalesce saves
+through one active conversion per instance. TermPDF is started with its
+supported watch mode, so an atomically replaced PDF reloads without losing the
+reader position or zoom. Native Markdown keeps its existing `checktime` reload.
+Images remain on their automatic viewer with manual `r`; `p p` is PDF Preview
+only.
+
+Typst live preview uses the Typst language client when its Language Server
+component is enabled. Otherwise it starts a Tinymist client scoped to the
+preview's hidden source buffer and stops that client after the last live
+preview and any in-flight export finish. Static preview and persistent
+compilation never start Tinymist. Feature tools only describe packages; they do
+not activate an LSP.
 
 Project identity follows the resolved folder. Symlink aliases reuse the
 same project. A Git subdirectory can be its own project. Use

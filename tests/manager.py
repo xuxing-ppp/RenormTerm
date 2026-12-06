@@ -1912,6 +1912,40 @@ Keep manually installed Mason packages: ruff
                   if block.get("type") == "action"]
         self.assertIn("Repair", labels)
 
+    def test_config_apply_reports_workspace_restart_for_language_changes(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.base_config = json.loads(json.dumps(ui.stage))
+        ui.stage["languages"]["typst"]["lsp"] = not ui.base_config["languages"]["typst"]["lsp"]
+        with patch.object(ui, "_review", return_value=False), \
+                patch.object(ui, "_config_plan",
+                             return_value=({"output": "ok", "digest": "x"}, None)), \
+                patch.object(ui, "_run_plan", return_value=(0, "ok")), \
+                patch.object(ui, "_reload_config"), \
+                patch.object(ui, "_refresh"), \
+                patch.object(ui, "_set_notice") as notice:
+            ui._config_review()
+        message = notice.call_args.args[0]
+        self.assertIn("Restart required", message)
+        self.assertIn("detach and reconnect is not enough", message)
+
+    def test_config_apply_does_not_require_restart_for_feature_changes(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.base_config = json.loads(json.dumps(ui.stage))
+        ui.stage["features"]["typst_static_preview"] = not ui.base_config["features"]["typst_static_preview"]
+        with patch.object(ui, "_review", return_value=False), \
+                patch.object(ui, "_config_plan",
+                             return_value=({"output": "ok", "digest": "x"}, None)), \
+                patch.object(ui, "_run_plan", return_value=(0, "ok")), \
+                patch.object(ui, "_reload_config"), \
+                patch.object(ui, "_refresh"), \
+                patch.object(ui, "_set_notice") as notice:
+            ui._config_review()
+        self.assertEqual(notice.call_args.args[0], "Configuration applied")
+
     def test_install_package_stages_explicit_retention_then_opens_review(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)

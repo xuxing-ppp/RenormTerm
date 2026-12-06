@@ -997,10 +997,10 @@ local function test()
     '  *slow.docx) printf "%s\\n" "$$" > "$TMPDIR/pandoc.pid"; exec sleep 30;;',
     "esac",
     'if [ "$to" = "gfm-raw_html" ]; then',
-    '  mkdir -p media; printf asset > media/pixel.png',
+    '  mkdir -p media; printf asset > media/pixel.png; printf asset > inline.png',
     "  printf '# Converted\\n\\n| A | B |\\n| --- | --- |\\n| 1 | 2 |\\n' > \"$out\"",
     'elif [ "$to" = "typst" ]; then',
-    '  mkdir -p media; printf asset > media/pixel.png',
+    '  mkdir -p media; printf asset > media/pixel.png; printf asset > inline.png',
     "  printf '#set page(width: 10cm, height: 10cm)\\nConverted\\n' > \"$out\"",
     "else",
     "  exit 1",
@@ -1012,6 +1012,7 @@ local function test()
     'for arg in "$@"; do last="$arg"; done',
     "printf '%%PDF-1.4\\n' > \"$last\"",
   })
+  script("tinymist", { "#!/bin/sh", "exit 0" })
   local paths = vim.env.PATH
   vim.env.PATH = fake .. ":" .. paths
 
@@ -1019,10 +1020,11 @@ local function test()
   local docx_pdf = preview.open(office)
   wait("DOCX default PDF conversion", function() return docx_pdf.pane == "terminal_5" end)
   assert(uv.fs_stat(docx_pdf.dir .. "/preview.pdf") and uv.fs_stat(docx_pdf.dir .. "/converted.typ"))
-  assert(uv.fs_stat(docx_pdf.dir .. "/media/pixel.png"))
+  assert(uv.fs_stat(docx_pdf.dir .. "/media/pixel.png") and uv.fs_stat(docx_pdf.dir .. "/inline.png"))
   local docx_markdown = preview.open(office, "markdown")
   wait("DOCX Markdown conversion", function() return docx_markdown.pane == "terminal_6" end)
-  assert(uv.fs_stat(docx_markdown.dir .. "/converted.md") and uv.fs_stat(docx_markdown.dir .. "/media/pixel.png"))
+  assert(uv.fs_stat(docx_markdown.dir .. "/converted.md") and uv.fs_stat(docx_markdown.dir .. "/media/pixel.png")
+    and uv.fs_stat(docx_markdown.dir .. "/inline.png"))
   assert(vim.fn.bufnr(office) == -1)
   assert(preview.source_for_pane(docx_pdf.pane) == office and preview.source_for_pane(docx_markdown.pane) == office)
   local real_open = preview.open
@@ -1051,6 +1053,52 @@ local function test()
   wait("HTML default Markdown conversion", function() return html_markdown.pane == "terminal_9" end)
   local html_pdf = preview.open(html, "pdf")
   wait("HTML explicit PDF conversion", function() return html_pdf.pane == "terminal_10" end)
+
+  do
+  -- Pandoc previews reconvert on save and keep the previous artifacts on failure.
+  local function write_source(path, lines)
+    local buffer = vim.fn.bufadd(path)
+    vim.fn.bufload(buffer)
+    vim.api.nvim_buf_set_lines(buffer, 0, -1, false, lines)
+    vim.api.nvim_buf_call(buffer, function() vim.cmd.write() end)
+    return buffer
+  end
+  local html_buffer = write_source(html, { "<p>changed</p>" })
+  local converted = html_markdown.dir .. "/converted.md"
+  local first_converted = assert(uv.fs_stat(converted))
+  wait("Pandoc Markdown reconverted after save", function()
+    local stat = uv.fs_stat(converted)
+    return stat and not vim.deep_equal(stat.mtime, first_converted.mtime)
+  end)
+  assert(created == 10, "Pandoc refresh opened another pane")
+  local pandoc_notices = {}
+  local saved_notify, saved_exepath = vim.notify, vim.fn.exepath
+  vim.notify = function(message) pandoc_notices[#pandoc_notices + 1] = message end
+  vim.fn.exepath = function(name)
+    if name == "pandoc" then return "" end
+    return saved_exepath(name)
+  end
+  local valid_converted = assert(uv.fs_stat(converted))
+  write_source(html, { "<p>broken</p>" })
+  wait("Pandoc refresh failure kept the previous conversion", function()
+    return vim.iter(pandoc_notices):any(function(message)
+      return message:find("Preview refresh failed for page.html", 1, true)
+    end)
+  end)
+  assert(html_markdown.pane and not html_markdown.closed)
+  assert(vim.deep_equal(uv.fs_stat(converted).mtime, valid_converted.mtime))
+  vim.notify, vim.fn.exepath = saved_notify, saved_exepath
+  write_source(html, { "<p>recovered</p>" })
+  wait("Pandoc Markdown recovered", function()
+    local stat = uv.fs_stat(converted)
+    return stat and not vim.deep_equal(stat.mtime, valid_converted.mtime)
+  end)
+  assert(uv.fs_stat(html_markdown.dir .. "/inline.png"), "Pandoc auxiliary image was not published")
+  if vim.api.nvim_buf_is_valid(html_buffer) then
+    vim.api.nvim_buf_delete(html_buffer, { force = true })
+  end
+  end
+
   local typst_doc = root .. "/live.typ"
   vim.fn.writefile({ "= Live", "", "Text" }, typst_doc)
   assert(classify.classify(typst_doc) == "watch")
@@ -1074,6 +1122,95 @@ local function test()
   wait("Typst static preview", function() return typst_static.pane ~= nil end)
   assert(uv.fs_stat(typst_static.dir .. "/preview.pdf"))
   assert(uv.fs_rename(pandoc_path .. ".off", pandoc_path))
+
+  do
+  -- Static Typst recompiles on save and keeps the previous PDF on failure.
+  local refresh_source = root .. "/refresh.typ"
+  vim.fn.writefile({ "= Refresh" }, refresh_source)
+  local refresh_preview = preview.open(refresh_source, "pdf")
+  wait("Static refresh preview", function() return refresh_preview.pane ~= nil end)
+  local refresh_pdf = refresh_preview.dir .. "/preview.pdf"
+  local refresh_created = created
+  local initial = assert(uv.fs_stat(refresh_pdf))
+  local refresh_buffer = vim.fn.bufadd(refresh_source)
+  vim.fn.bufload(refresh_buffer)
+  local function save_refresh(lines)
+    vim.api.nvim_buf_set_lines(refresh_buffer, 0, -1, false, lines)
+    vim.api.nvim_buf_call(refresh_buffer, function() vim.cmd.write() end)
+  end
+  save_refresh({ "= Refresh updated" })
+  wait("Static Typst recompiled after save", function()
+    local stat = uv.fs_stat(refresh_pdf)
+    return stat and not vim.deep_equal(stat.mtime, initial.mtime)
+  end)
+  assert(created == refresh_created, "static refresh opened another pane")
+  local failure_notices = {}
+  local saved_notify, saved_exepath = vim.notify, vim.fn.exepath
+  vim.notify = function(message) failure_notices[#failure_notices + 1] = message end
+  vim.fn.exepath = function(name)
+    if name == "typst" then return "" end
+    return saved_exepath(name)
+  end
+  local valid = assert(uv.fs_stat(refresh_pdf))
+  save_refresh({ "= Broken refresh" })
+  wait("Static refresh failure kept the previous PDF", function()
+    return vim.iter(failure_notices):any(function(message)
+      return message:find("Preview refresh failed for refresh.typ", 1, true)
+    end)
+  end)
+  assert(refresh_preview.pane and not refresh_preview.closed)
+  assert(vim.deep_equal(uv.fs_stat(refresh_pdf).mtime, valid.mtime))
+  vim.notify, vim.fn.exepath = saved_notify, saved_exepath
+  save_refresh({ "= Refresh recovered" })
+  wait("Static refresh recovered", function()
+    local stat = uv.fs_stat(refresh_pdf)
+    return stat and not vim.deep_equal(stat.mtime, valid.mtime)
+  end)
+  panes[refresh_preview.pane] = nil
+  wait("Static refresh preview closed", function() return refresh_preview.closed end)
+  if vim.api.nvim_buf_is_valid(refresh_buffer) then
+    vim.api.nvim_buf_delete(refresh_buffer, { force = true })
+  end
+  vim.fn.delete(refresh_source)
+  end
+
+  do
+  -- With the Typst LSP disabled, live preview starts a scoped client and
+  -- releases it (and its hidden buffer) with the last pane.
+  local feature_language = require("renorm.features").language
+  require("renorm.features").language = function(identifier, role)
+    if identifier == "typst" and role == "lsp" then return false end
+    return feature_language(identifier, role)
+  end
+  vim.lsp.enable("tinymist", false)
+  local lsp_start, lsp_get_clients, lsp_get_client_by_id =
+    vim.lsp.start, vim.lsp.get_clients, vim.lsp.get_client_by_id
+  local started, stopped = false, false
+  local fake_client = { id = 9001 }
+  function fake_client:request(_, _, callback)
+    if self.output then vim.fn.writefile({ "%PDF-1.4" }, self.output) end
+    callback(nil)
+    return true
+  end
+  function fake_client:stop() stopped = true end
+  vim.lsp.start = function() started = true; return fake_client.id end
+  vim.lsp.get_clients = function() return (started and not stopped) and { fake_client } or {} end
+  vim.lsp.get_client_by_id = function(id)
+    if id == fake_client.id then return fake_client end
+  end
+  local live = preview.open(typst_doc, "live")
+  assert(live and live.source)
+  fake_client.output = live.output
+  wait("Live preview acquired a scoped Tinymist client", function() return started end)
+  wait("Live preview opened its pane", function() return live.pane ~= nil end)
+  local live_source = live.source
+  panes[live.pane] = nil
+  wait("Live preview released its preview-only client", function() return live.closed and stopped end)
+  wait("Preview-owned hidden buffer removed", function() return not vim.api.nvim_buf_is_valid(live_source) end)
+  vim.lsp.start, vim.lsp.get_clients, vim.lsp.get_client_by_id =
+    lsp_start, lsp_get_clients, lsp_get_client_by_id
+  require("renorm.features").language = feature_language
+  end
 
   -- A missing Tinymist is reported before a live preview instance is created.
   local native_exepath = vim.fn.exepath
@@ -1221,11 +1358,11 @@ local function test()
   local slow = root .. "/slow.docx"
   vim.fn.writefile({ "slow" }, slow)
   local slow_current = preview.open(slow)
-  wait("slow conversion started", function() return uv.fs_stat(slow_current.dir .. "/pandoc.pid") end)
+  wait("slow conversion started", function() return uv.fs_stat(slow_current.stage .. "/pandoc.pid") end)
   local slow_created = created
   preview.open(slow)
   assert(created == slow_created)
-  local pid = tonumber(table.concat(vim.fn.readfile(slow_current.dir .. "/pandoc.pid"), ""))
+  local pid = tonumber(table.concat(vim.fn.readfile(slow_current.stage .. "/pandoc.pid"), ""))
   assert(pid)
   local function alive(process)
     return uv.kill(process, 0) == 0

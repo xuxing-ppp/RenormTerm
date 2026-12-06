@@ -454,7 +454,7 @@ def view(kind, path, resource_dir=None):
             restore_pdf_mark(path, state_path, reader)
     else:
         os.environ["XDG_STATE_HOME"] = str(STATE)
-    execute(binary, "--force-kitty", *(["--watch"] if kind == "watch" else []), path)
+    execute(binary, "--force-kitty", *(["--watch"] if kind in ("watch", "pdf") else []), path)
 
 
 def verify_macos_helper(runtime):

@@ -24,6 +24,7 @@ from runtime_copy import copy_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
+import renorm_config
 from renorm_test import Frontend, isolated_directory
 from preview_session import preview_recovery, preview_shortcuts
 
@@ -49,6 +50,15 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False):
     app = load_app()
     copy_runtime(runtime, app.RUNTIME_DATA)
     app.RUNTIME.mkdir(mode=0o700)
+    if preview_only:
+        catalog = renorm_config.Catalog(app.ROOT)
+        config = catalog.default_config()
+        for feature in ("pdf_preview", "image_preview", "typst_static_preview",
+                        "typst_preview", "document_preview"):
+            config["features"][feature] = True
+        config["languages"]["typst"]["lsp"] = False
+        config["languages"]["typst"]["formatter"] = False
+        renorm_config.save(app, config)
     fixtures = [base / "project-a", base / "project-b"]
     for folder in fixtures:
         folder.mkdir()
