@@ -5,12 +5,62 @@ import errno
 import fcntl
 import os
 import pty
+import re
 import select
 import signal
 import socket
 import termios
 import time
 import tty
+
+_TITLE = re.compile(rb"\x1b\](?:0|2);([^\x07\x1b]*)(\x07|\x1b\\)")
+
+
+class TitleFilter:
+    """Replace the Zellij session title with the project's display title."""
+
+    MARKERS = (b"\x1b]0;", b"\x1b]2;")
+
+    def __init__(self, session=None, title=None):
+        self.prefix = os.fsencode(session) if session else None
+        self.title = os.fsencode(title) if title else None
+        self.pending = b""
+
+    def feed(self, data):
+        if not self.prefix or not self.title:
+            return data
+        data = self.pending + data
+        self.pending = b""
+        hold = None
+        for marker in self.MARKERS:
+            start = 0
+            while True:
+                index = data.find(marker, start)
+                if index < 0:
+                    break
+                rest = data[index + len(marker):]
+                complete = rest.find(b"\x07") >= 0 or rest.find(b"\x1b\\") >= 0
+                if not complete:
+                    hold = index
+                    break
+                start = index + 1
+        if hold is None:
+            for marker in self.MARKERS:
+                for size in range(1, len(marker)):
+                    if data.endswith(marker[:size]):
+                        hold = len(data) - size
+                        break
+                if hold is not None:
+                    break
+        if hold is not None:
+            data, self.pending = data[:hold], data[hold:]
+        return _TITLE.sub(self._replace, data)
+
+    def _replace(self, match):
+        payload = match.group(1)
+        if payload == self.prefix or payload.startswith(self.prefix + b" | "):
+            return b"\x1b]2;" + self.title + b"\x07"
+        return match.group(0)
 
 
 # Kept beside the control protocol so its keys stay in sync with the shared
@@ -26,9 +76,10 @@ def write_all(fd, value):
 
 
 class Client:
-    def __init__(self, argv, env, cwd):
+    def __init__(self, argv, env, cwd, session=None, title=None):
         self.input = 0
         self.output = 1
+        self.title_filter = TitleFilter(session, title)
         self.settings = termios.tcgetattr(self.input)
         self.winsize = fcntl.ioctl(self.input, termios.TIOCGWINSZ, b"\0" * 8)
         self.pid, self.master = pty.fork()
@@ -63,7 +114,7 @@ class Client:
                 output = b""
             if not output:
                 raise RuntimeError("The workspace client exited during startup")
-            write_all(self.output, output)
+            write_all(self.output, self.title_filter.feed(output))
         if select.select([self.input], [], [], 0)[0]:
             payload = os.read(self.input, 65536)
             if not payload:
@@ -84,7 +135,7 @@ class Client:
                         output = b""
                     if not output:
                         break
-                    write_all(self.output, output)
+                    write_all(self.output, self.title_filter.feed(output))
                 if control in ready:
                     request = control.recv(8)
                     if request == b"detach":

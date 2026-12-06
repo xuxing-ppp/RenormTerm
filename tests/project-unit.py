@@ -27,6 +27,8 @@ from renorm_prompt import ESCAPE, PASTE_END, PASTE_START, Prompt
 import renorm_reclaim as reclaim
 import renorm_github as github
 import renorm_keys
+import renorm_title
+from renorm_client import TitleFilter
 
 
 class ShortcutTests(unittest.TestCase):
@@ -839,6 +841,46 @@ class CliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("Expected one project folder", result.stderr)
             self.assertEqual(result.stdout, "")
+
+
+class TerminalTitleTests(unittest.TestCase):
+    def test_workspace_title_uses_the_project_folder_name(self):
+        self.assertEqual(renorm_title.workspace("/tmp/example/project-a/"),
+                         "project-a | Workspace")
+        self.assertEqual(renorm_title.workspace("/"), "/ | Workspace")
+
+    def test_title_filter_rewrites_only_the_session_title(self):
+        title = TitleFilter("renormterm-abc123", "project-a | Workspace")
+        output = (b"prefix\x1b]0;renormterm-abc123 | Workspace\x07"
+                  b"\x1b]8;;https://example.invalid\x07link\x1b]8;;\x07")
+        self.assertEqual(title.feed(output),
+                         (b"prefix\x1b]2;project-a | Workspace\x07"
+                          b"\x1b]8;;https://example.invalid\x07link\x1b]8;;\x07"))
+
+    def test_title_filter_buffers_split_sequences(self):
+        title = TitleFilter("renormterm-abc123", "project-a | Workspace")
+        self.assertEqual(title.feed(b"\x1b]0;renormterm-abc123 | Work"), b"")
+        self.assertEqual(title.feed(b"space\x07"),
+                         b"\x1b]2;project-a | Workspace\x07")
+
+    def test_manager_sets_its_terminal_title(self):
+        import renorm_manager
+        app = SimpleNamespace()
+        with patch("renorm_manager_ui.ManagerUI") as ui, \
+                patch("renorm_manager.renorm_title.set_title") as set_title:
+            ui.return_value.run.return_value = 0
+            self.assertEqual(renorm_manager.run_ui(app), 0)
+        set_title.assert_called_once_with("RenormTerm | Manager")
+
+    def test_title_helper_writes_only_to_a_terminal(self):
+        class Tty(StringIO):
+            def isatty(self):
+                return True
+
+        stream = Tty()
+        self.assertTrue(renorm_title.set_title("RenormTerm | Projects", stream))
+        self.assertEqual(stream.getvalue(), "\x1b]2;RenormTerm | Projects\x07")
+        self.assertFalse(renorm_title.set_title("RenormTerm | Projects", StringIO()))
 
 
 class ProjectTests(unittest.TestCase):

@@ -28,6 +28,7 @@ import renorm_keys
 import renorm_maintenance
 import renorm_managed
 import renorm_manager
+import renorm_title
 import renorm_test
 import renorm_platform as host
 from renorm_python import select_python
@@ -2446,6 +2447,9 @@ def main():
         env = nvim_env()
         if action == "_edit":
             name_workspace_pane()
+        else:
+            if not os.environ.get("ZELLIJ"):
+                renorm_title.set_title("RenormTerm | Browse")
         if action == "_browse":
             env["RENORM_BROWSE_RESULT"], env["RENORM_BROWSE_START"] = args[:2]
             env["RENORM_BROWSE_MODE"] = args[2] if len(args) > 2 else "shell"

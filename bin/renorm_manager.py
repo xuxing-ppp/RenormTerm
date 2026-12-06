@@ -27,6 +27,7 @@ import renorm_config
 import renorm_deployment
 import renorm_deps
 import renorm_maintenance
+import renorm_title
 
 MANAGER_TITLE = "RenormTerm Manager"
 MANAGER_ARGUMENT = "_manager"
@@ -385,6 +386,7 @@ def run_manage(app, direct=False):
 
 def run_ui(app):
     from renorm_manager_ui import ManagerUI
+    renorm_title.set_title("RenormTerm | Manager")
     return ManagerUI(app).run()
 
 

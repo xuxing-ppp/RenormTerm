@@ -21,6 +21,7 @@ import uuid
 
 from renorm_client import Client
 import renorm_managed
+import renorm_title
 import renorm_display as display
 import renorm_prompt
 import renorm_reclaim as reclaim
@@ -979,7 +980,8 @@ class Manager:
                     raise RuntimeError("Project was closed before the client connected")
                 record.update(closed=False, opened=time.time_ns())
                 self.write_index(data)
-                child = Client(argv, env, record["path"])
+                child = Client(argv, env, record["path"], session=name,
+                               title=renorm_title.workspace(record["path"]))
                 self.write_json(path / "client.json", {
                     "project": name, "pid": child.pid, "start": self.client_process(child.pid).start,
                     "opened": record["opened"], "tty": os.ttyname(0),
@@ -1106,6 +1108,7 @@ class Manager:
     def projects(self):
         if not sys.stdin.isatty():
             raise RuntimeError("A terminal is required for the project picker")
+        renorm_title.set_title("RenormTerm | Projects")
         self.menu_tty = True
         rows, items = self.project_choices()
         if not items:
