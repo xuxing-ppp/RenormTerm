@@ -1082,8 +1082,30 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
                             return fields
                     time.sleep(.05)
                 return None
+            def fresh_clean(previous, timeout=10):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    fields = read_state(1)
+                    if (fields and fields[3] == "0" and fields[5] == "0"
+                            and state.is_file() and state.stat().st_mtime_ns > previous):
+                        return fields
+                    time.sleep(.02)
+                return None
+            self.assertIsNotNone(read_state(), "Readline helper did not publish initial state")
+            for _ in range(2):
+                before = state.stat().st_mtime_ns
+                os.write(descriptor, b"\x03")
+                fields = fresh_clean(before)
+                self.assertIsNotNone(fields, "empty-prompt SIGINT did not republish a fresh clean state")
+                self.assertEqual(fields[3], "0")
+                self.assertEqual(fields[5], "0")
             os.write(descriptor, b"abc")
-            fields = read_state()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                fields = read_state(1)
+                if fields and int(fields[3]) > 0:
+                    break
+                time.sleep(.02)
             self.assertIsNotNone(fields, "Readline helper did not publish state")
             self.assertGreater(int(fields[3]), 0)
             os.write(descriptor, b"\x03")
@@ -1097,8 +1119,13 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
             self.assertEqual(fields[5], "0")
         finally:
             try:
-                os.write(descriptor, b"exit\r")
+                os.write(descriptor, b"\x15exit\r")
+                time.sleep(.05)
             except OSError:
+                pass
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
                 pass
             try:
                 os.waitpid(pid, 0)

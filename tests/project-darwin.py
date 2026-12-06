@@ -291,6 +291,8 @@ else:
     wait("Ctrl-r t p did not pin the terminal", pinned)
     os.write(reconnected.fd, b"\x1c\x0e tp")
     wait("Space t p did not unpin the terminal", lambda: not pinned())
+    os.write(reconnected.fd, b"\x12tp")
+    wait("Ctrl-r t p did not re-pin the terminal", pinned)
     manager.editor(second_name, """luaeval("require('renorm.terminals').save_layout()")""")
     assert visible in manager.layout_terminal_ids(manager.read_json(manager.path(second_name) / "layout.json"))
     manager.tmux("send-keys", "-t", "=" + visible + ":", "exit", "Enter")

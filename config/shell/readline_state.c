@@ -26,9 +26,6 @@
 static const char *state_path;
 static char **line_buffer_symbol;
 static int *point_symbol;
-static int last_length = -1;
-static int last_point = -1;
-static int last_dirty = -1;
 static long shell_pid;
 static unsigned long long shell_start;
 static int (*real_select)(int, fd_set *, fd_set *, fd_set *, struct timeval *);
@@ -76,14 +73,7 @@ static void self_identity(void) {
     if (*cursor) shell_start = strtoull(cursor, NULL, 10);
 }
 
-static void reset_cache(void) {
-    last_length = -1;
-    last_point = -1;
-    last_dirty = -1;
-}
-
 static int invalidate(void) {
-    reset_cache();
     if (!state_path || !*state_path) return 1;
     if (unlink(state_path) == 0 || errno == ENOENT) return 1;
     return 0;
@@ -101,9 +91,6 @@ static int publish(int length, int point, int dirty) {
     int fd;
     int size;
     if (!state_path || !*state_path || !shell_start) return invalidate();
-    if (length == last_length && point == last_point && dirty == last_dirty
-            && state_path && access(state_path, F_OK) == 0)
-        return 1;
     snprintf(temporary, sizeof temporary, "%s.%ld", state_path, (long)getpid());
     size = snprintf(value, sizeof value, "3 %ld %llu %d %d %d\n",
                     shell_pid, shell_start, length, point, dirty);
@@ -119,10 +106,6 @@ static int publish(int length, int point, int dirty) {
         unlink(temporary);
         return invalidate();
     }
-    /* Only trust the cached state after the rename made it visible. */
-    last_length = length;
-    last_point = point;
-    last_dirty = dirty;
     return 1;
 }
 

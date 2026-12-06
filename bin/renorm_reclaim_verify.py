@@ -61,6 +61,26 @@ def input_safety(manager, project):
                    lambda: terminal_status(manager, identifier) == "IDLE")
         eventually("Readline state is observable",
                    lambda: reclaim.readline_state(manager, identifier) is not None)
+
+    marker = manager.terminal_marker(bare)
+    def empty_prompt_interrupt():
+        prompt_time = marker.stat().st_mtime
+        send_key(manager, bare, "C-c")
+        eventually("empty-prompt SIGINT created a new prompt checkpoint",
+                   lambda: marker.stat().st_mtime > prompt_time)
+        fresh = marker.stat().st_mtime
+        eventually("empty-prompt SIGINT republished a fresh clean Readline state",
+                   lambda: (state := reclaim.readline_state(manager, bare)) is not None
+                   and state.length == 0 and not state.dirty
+                   and state.stamp + 0.05 >= fresh
+                   and reclaim.input_retention(manager, bare) is None)
+    empty_prompt_interrupt()
+    empty_prompt_interrupt()
+    send(manager, bare, "true")
+    eventually("ordinary command after empty-prompt SIGINT returns to a clean prompt",
+               lambda: terminal_status(manager, bare) == "IDLE"
+               and reclaim.input_retention(manager, bare) is None)
+
     send_text(manager, typed, "echo TYPED-NOT-SUBMITTED")
     send_text(manager, multiline, "printf 'alpha")
     send_key(manager, multiline, "Enter")
@@ -149,6 +169,46 @@ def history_safety(manager, project):
     assert "Pane is dead" not in after
     assert after.count("DEAD-PANE-MARKER") == saved.count("DEAD-PANE-MARKER")
     print("Dead-pane history checks passed.", flush=True)
+
+
+def pinned_exit_safety(manager, project, source):
+    """Explicit exit deletes a Pinned logical terminal without resurrection."""
+    with manager.locked() as data:
+        data["workspaces"][project]["closed"] = False
+        manager.write_index(data)
+
+    def new_idle():
+        identifier = manager.new_terminal(project)
+        eventually("pinned-exit test terminal reached a prompt",
+                   lambda: terminal_status(manager, identifier) == "IDLE"
+                   and reclaim.input_retention(manager, identifier) is None)
+        return identifier
+
+    def gone(identifier):
+        return (identifier not in {row["id"] for row in manager.terminals()}
+                and not manager.terminal_marker(identifier).exists()
+                and not manager.history_path(identifier).exists())
+
+    terminal = new_idle()
+    replacement = new_idle()
+    with manager.locked() as data:
+        data["terminals"][terminal]["pinned"] = True
+        manager.write_index(data)
+    send(manager, terminal, "exit")
+    eventually("pinned explicit exit settled",
+               lambda: (row := (manager.live() or {}).get(terminal)) is None or row[1])
+    manager.reap()
+    eventually("pinned explicit exit removed its logical terminal", lambda: gone(terminal))
+    created_after_exit = new_idle()
+    manager.project_for(source, opening=True)
+    assert terminal not in {row["id"] for row in manager.terminals()}
+    for identifier in (replacement, created_after_exit):
+        send(manager, identifier, "exit")
+        eventually("replacement explicit exit settled",
+                   lambda: (row := (manager.live() or {}).get(identifier)) is None or row[1])
+        manager.reap()
+        eventually("replacement explicit exit removed its logical terminal", lambda: gone(identifier))
+    print("Pinned explicit exit checks passed.", flush=True)
 
 
 def process_safety(manager, project):

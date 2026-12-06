@@ -959,12 +959,76 @@ class ProjectTests(unittest.TestCase):
         with self.manager.locked() as data:
             self.assertIn(identifier, data["terminals"])
 
+    def test_reaping_an_exited_pinned_terminal_deletes_it(self):
+        name = self.manager.project_for(self.project, opening=True)
+        identifier = "a" * 32
+        with self.manager.locked(True) as data:
+            data["terminals"][identifier] = {
+                "workspace": name, "name": "Terminal", "created": 1, "pinned": True,
+            }
+        self.manager.live = lambda: {identifier: (False, True, 100, "/dev/pts/9", False)}
+        self.manager.scope = lambda *_: set()
+        self.manager.save_history = Mock()
+        self.manager.refresh_editors = Mock()
+        self.manager.tidy_backend = Mock()
+        self.manager.tmux = Mock(return_value=SimpleNamespace(returncode=0))
+        with self.manager.locked():
+            self.manager.write_file(self.manager.terminal_marker(identifier), "2\0")
+            self.manager.write_file(self.manager.terminal_input_path(identifier), "3 100 1 0 0 0\n")
+            self.manager.write_file(self.manager.history_path(identifier), "history\n")
+            self.manager.write_file(self.manager.history_runtime_path(identifier), "1\n100:1\nx\n")
+        self.manager.reap()
+        with self.manager.locked() as data:
+            self.assertNotIn(identifier, data["terminals"])
+        for path in (self.manager.terminal_marker(identifier),
+                     self.manager.terminal_input_path(identifier),
+                     self.manager.history_path(identifier),
+                     self.manager.history_runtime_path(identifier)):
+            self.assertFalse(path.exists())
+
+    def test_reaping_an_exited_pinned_terminal_with_scope_members_retains_it(self):
+        name = self.manager.project_for(self.project, opening=True)
+        identifier = "b" * 32
+        with self.manager.locked(True) as data:
+            data["terminals"][identifier] = {
+                "workspace": name, "name": "Terminal", "created": 1, "pinned": True,
+            }
+        self.manager.live = lambda: {identifier: (False, True, 100, "/dev/pts/9", False)}
+        self.manager.scope = lambda *_: {101}
+        self.manager.save_history = Mock()
+        self.manager.remove_pane = Mock()
+        self.manager.refresh_editors = Mock()
+        self.manager.tidy_backend = Mock()
+        self.manager.reap()
+        with self.manager.locked() as data:
+            self.assertIn(identifier, data["terminals"])
+        self.manager.remove_pane.assert_not_called()
+
+    def test_reaping_a_pinned_dead_pane_in_a_closed_project_keeps_recovery(self):
+        name = self.manager.project_for(self.project, opening=True)
+        identifier = "c" * 32
+        with self.manager.locked(True) as data:
+            data["workspaces"][name]["closed"] = True
+            data["terminals"][identifier] = {
+                "workspace": name, "name": "Terminal", "created": 1, "pinned": True,
+            }
+        self.manager.live = lambda: {identifier: (False, True, 100, "/dev/pts/9", False)}
+        self.manager.scope = lambda *_: set()
+        self.manager.save_history = Mock()
+        self.manager.remove_pane = Mock()
+        self.manager.refresh_editors = Mock()
+        self.manager.tidy_backend = Mock()
+        self.manager.reap()
+        with self.manager.locked() as data:
+            self.assertIn(identifier, data["terminals"])
+            self.assertTrue(data["terminals"][identifier]["saved"])
+
     def test_final_released_history_is_not_captured_again(self):
         name = self.manager.project_for(self.project, opening=True)
         identifier = "d" * 32
         with self.manager.locked(True) as data:
             data["terminals"][identifier] = {
-                "workspace": name, "name": "Terminal", "created": 1,
+                "workspace": name, "name": "Terminal", "created": 1, "pinned": True,
                 "exit": "released", "history_final": True,
             }
         with self.manager.locked():

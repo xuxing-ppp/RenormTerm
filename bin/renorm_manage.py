@@ -585,7 +585,7 @@ class Manager:
                             pending = pending or enabled
                             continue
                     if (record.get("exit") == "released" or project.get("closed")
-                            or not row or record.get("pinned")):
+                            or not row):
                         record["saved"] = True
                     else:
                         self.delete_terminal(data, identifier)

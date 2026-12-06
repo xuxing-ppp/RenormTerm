@@ -30,7 +30,7 @@ ENTRY = ROOT / "bin/renorm"
 sys.path.insert(0, str(ENTRY.parent))
 import renorm_reclaim as reclaim
 import renorm_test
-from renorm_reclaim_verify import history_safety, input_safety, process_safety, send, terminal_status
+from renorm_reclaim_verify import history_safety, input_safety, pinned_exit_safety, process_safety, send, terminal_status
 from renorm_display import ANSI, display_width
 from preview_session import preview_shortcuts
 
@@ -1048,6 +1048,7 @@ def main():
                 print("Readline input safety checks passed.", flush=True)
                 history_safety(manager, project)
                 print("Dead-pane history checks passed.", flush=True)
+                pinned_exit_safety(manager, project, source)
                 terminals = process_safety(manager, project)
                 manager.prepare("stop", project)
                 for identifier in terminals:
