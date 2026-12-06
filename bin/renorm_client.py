@@ -93,6 +93,10 @@ class Client:
                 os._exit(1)
         self.status = None
         self.startup_input = False
+        # Zellij only emits the session title when the session is created, so
+        # present it again for every attach (detach/reconnect and SSH clients).
+        if self.title_filter.title:
+            write_all(self.output, b"\x1b]2;" + self.title_filter.title + b"\x07")
 
     @contextmanager
     def terminal_mode(self):
