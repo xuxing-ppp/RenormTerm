@@ -17,6 +17,8 @@ local actions = {
   grep = function() Snacks.picker.grep({ cwd = project.root() }) end,
   preview_pdf = function(path) require("renorm.preview").command(path, "pdf") end,
   preview_markdown = function(path) require("renorm.preview").command(path, "markdown") end,
+  preview_live = function(path) require("renorm.preview").command(path, "live") end,
+  compile = function(path) require("renorm.compile").compile(path) end,
   preview_settings = function() require("renorm.preview_settings").pick() end,
   toggle_editor = function() require("renorm.workspace").toggle_editor() end,
   git = function() require("renorm.git").open() end,
@@ -121,7 +123,7 @@ local function help()
   vim.list_extend(lines, files.shortcut_lines())
   vim.list_extend(lines, { "", "Preview target  Tree selection, current file, or the focused preview's source",
     "Enter edits text; binary documents follow p s. P uses p s. e edits source or views raw text.",
-    "p p / p m choose a viewer explicitly." })
+    "p p / p m / p l choose a viewer explicitly. c c compiles a Typst document." })
   vim.list_extend(lines, { "F in tree    Temporarily widen the sidebar", "",
     "In the Git panel, G opens the GitHub menu. Choose Publish to publish the current repository.",
     "Ctrl-\\ Ctrl-n browses the terminal buffer. i returns to input. t h opens terminal history.",

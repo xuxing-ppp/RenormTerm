@@ -1559,13 +1559,24 @@ class Manager:
                         self.zellij("--session", origin, "action", "write", "--pane-id", pane, "27")
                     self.zellij("--session", origin, "action", "write", "--pane-id", pane, "113")
                     return
-                if shortcut in ("preview_pdf", "preview_markdown"):
+                if shortcut in ("preview_pdf", "preview_markdown", "preview_live"):
                     # Resolve the source file in the editor, even while it is hidden.
                     # Do not focus it: the new preview opens beside the current pane.
                     editor = next((row for row in panes if self.is_editor(row)
                                    and row.get("tab_id") == focused.get("tab_id")), None)
                     if editor:
                         destination = {"source_pane": pane}
+                        focused = editor
+                    else:
+                        return
+                elif shortcut == "compile":
+                    # Compilation reports and save prompts belong in the editor,
+                    # so reveal it while still resolving the preview's source.
+                    editor = next((row for row in panes if self.is_editor(row)
+                                   and row.get("tab_id") == focused.get("tab_id")), None)
+                    if editor:
+                        destination = {"source_pane": pane,
+                                       "pane": f'terminal_{editor["id"]}', "from": pane}
                         focused = editor
                     else:
                         return

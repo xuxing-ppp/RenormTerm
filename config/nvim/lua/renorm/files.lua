@@ -635,6 +635,12 @@ local function context_actions(picker, item, mouse)
     if filetype.preview(path, "markdown") then
       add(nil, "Preview as Markdown", function() preview.open(path, "markdown") end)
     end
+    if filetype.preview(path, "live") then
+      add(nil, "Live Preview", function() preview.open(path, "live") end)
+    end
+    if vim.fn.fnamemodify(path, ":e"):lower() == "typ" then
+      add(nil, "Compile", function() require("renorm.compile").compile(path) end)
+    end
   end
   for _, entry in ipairs(creation) do
     add(entry.key, entry.label, function() create(picker, parent(item), entry, vim.env.RENORM_BROWSE_RESULT ~= nil) end)

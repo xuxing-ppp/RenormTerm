@@ -94,6 +94,7 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(recommended["features"]["image_preview"])
         self.assertTrue(recommended["features"]["git"])
         self.assertFalse(recommended["features"]["typst_preview"])
+        self.assertFalse(recommended["features"]["typst_static_preview"])
         self.assertFalse(recommended["features"]["github"])
         self.assertFalse(recommended["features"]["document_preview"])
         self.assertFalse(any(role for language in recommended["languages"].values()
@@ -136,6 +137,37 @@ class CatalogTests(unittest.TestCase):
         required = self.catalog.required_tools(full, "linux")
         self.assertTrue({"pandoc", "pyright", "clangd", "ruff", "node", "npm",
                          "typst", "tinymist", "gh"} <= required)
+
+    def test_preview_features_keep_their_required_order(self):
+        identifiers = list(self.catalog.features)
+        self.assertLess(identifiers.index("pdf_preview"), identifiers.index("image_preview"))
+        self.assertLess(identifiers.index("image_preview"), identifiers.index("typst_static_preview"))
+        self.assertLess(identifiers.index("typst_static_preview"), identifiers.index("typst_preview"))
+        self.assertEqual(identifiers[-3:], ["document_preview", "git", "github"])
+        self.assertEqual(self.catalog.features["typst_preview"]["name"], "Typst Live Preview")
+        self.assertEqual(self.catalog.features["typst_static_preview"]["name"],
+                         "Typst Static Preview")
+
+    def test_typst_preview_features_and_compiler_are_independent(self):
+        config = self.catalog.preset_config("minimal")
+        config["features"]["typst_static_preview"] = True
+        for platform in ("darwin", "linux"):
+            self.assertEqual(self.catalog.feature_tools(config, platform), {"typst", "termpdf"})
+            self.assertEqual(self.catalog.component_tools(config), set())
+        config["features"]["typst_preview"] = True
+        for platform in ("darwin", "linux"):
+            self.assertEqual(self.catalog.feature_tools(config, platform),
+                             {"typst", "termpdf", "tinymist"})
+        config["features"]["typst_static_preview"] = False
+        config["languages"]["typst"]["compiler"] = True
+        self.assertEqual(self.catalog.component_tools(config), {"typst"})
+        self.assertTrue(self.catalog.component_available(config, "typst", "compiler"))
+        self.assertEqual(self.catalog.language_runtime(config), set())
+        config["languages"]["typst"]["compiler"] = False
+        config["features"]["document_preview"] = True
+        for platform in ("darwin", "linux"):
+            self.assertEqual(self.catalog.feature_tools(config, platform),
+                             {"tinymist", "termpdf", "pandoc", "typst"})
 
     def test_typst_preview_and_language_each_require_tinymist(self):
         config = self.catalog.preset_config("minimal")
@@ -337,13 +369,16 @@ class CatalogTests(unittest.TestCase):
         system = {name for line in (ROOT / "deps/apt.txt").read_text().splitlines()
                   if line and not line.startswith("#")
                   for name in line.split()[1:]}
+        releases = {item["name"] for items in
+                    json.loads((ROOT / "deps/tools.json").read_text()).values()
+                    for item in items}
         for language in self.catalog.languages.values():
             for tools in language.get("components", {}).values():
                 for tool in tools:
                     if tool in self.catalog.mason:
                         self.assertIn(tool, pinned)
                     else:
-                        self.assertIn(tool, system)
+                        self.assertTrue(tool in system or tool in releases, tool)
                         self.assertIn(tool, self.catalog.tool_names())
 
     def test_macos_typst_release_is_pinned_to_the_same_version(self):
@@ -411,6 +446,17 @@ class ConfigurationTests(unittest.TestCase):
         config, _ = migrate(self.app, self.catalog, "linux")
         self.assertTrue(config["features"]["github"])
 
+    def test_migration_does_not_enable_new_typst_capabilities_from_packages(self):
+        runtime = self.app.RUNTIME_DATA
+        runtime.mkdir(parents=True)
+        (runtime / "dependencies.json").write_text(json.dumps({
+            "policy": {"default": "private"},
+            "selected": {"typst": "tools/typst/typst", "termpdf": "tools/termpdf/termpdf"},
+        }))
+        config, _ = migrate(self.app, self.catalog, "linux")
+        self.assertFalse(config["features"]["typst_static_preview"])
+        self.assertFalse(config["languages"]["typst"]["compiler"])
+
     def test_migration_preserves_selected_shared_release_under_private_policy(self):
         runtime = self.app.RUNTIME_DATA
         runtime.mkdir(parents=True)
@@ -437,8 +483,10 @@ class ConfigurationTests(unittest.TestCase):
         self.assertTrue(config["features"]["pdf_preview"])
         self.assertTrue(config["features"]["git"])
         self.assertFalse(config["features"]["typst_preview"])
+        self.assertFalse(config["features"]["typst_static_preview"])
         self.assertFalse(config["features"]["github"])
         self.assertFalse(config["languages"]["typst"]["lsp"])
+        self.assertFalse(config["languages"]["typst"]["compiler"])
 
     def test_existing_config_is_not_replaced_by_a_new_default(self):
         save(self.app, self.catalog.preset_config("full"))

@@ -863,14 +863,20 @@ class ProjectTests(unittest.TestCase):
                 patch.object(self.manager, "zellij", return_value=SimpleNamespace(returncode=0)) as zellij, \
                 patch.object(self.manager, "editor", return_value="1") as editor, \
                 patch.object(self.manager, "send_client") as send:
-            for shortcut in ("preview_pdf", "preview_markdown"):
+            for shortcut in ("preview_pdf", "preview_markdown", "preview_live"):
                 self.manager.menu("shortcut:" + shortcut, origin="project")
                 expression = editor.call_args.args[1]
                 self.assertIn(shortcut, expression)
                 self.assertIn("source_pane", expression)
                 self.assertIn("terminal_8", expression)
                 self.assertNotIn("terminal_4", expression)
-            self.assertEqual(editor.call_count, 2)
+            self.manager.menu("shortcut:compile", origin="project")
+            expression = editor.call_args.args[1]
+            self.assertIn("compile", expression)
+            self.assertIn("source_pane", expression)
+            self.assertIn("terminal_8", expression)
+            self.assertIn("terminal_4", expression)
+            self.assertEqual(editor.call_count, 4)
             zellij.assert_not_called()
 
             editor.reset_mock()

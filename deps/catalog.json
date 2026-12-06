@@ -30,11 +30,19 @@
       "platform_note": "macOS uses the built-in AppKit viewer."
     },
     {
+      "id": "typst_static_preview",
+      "group": "preview",
+      "name": "Typst Static Preview",
+      "description": "Compile Typst documents with the Typst CLI and view the PDF.",
+      "tools": ["typst", "termpdf"],
+      "platforms": ["linux", "darwin"]
+    },
+    {
       "id": "typst_preview",
       "group": "preview",
-      "name": "Typst Preview",
-      "description": "Compile Typst documents and follow their PDF preview.",
-      "tools": ["termpdf", "tinymist"],
+      "name": "Typst Live Preview",
+      "description": "Follow the live PDF output of Typst documents.",
+      "tools": ["tinymist", "termpdf"],
       "platforms": ["linux", "darwin"]
     },
     {
@@ -111,7 +119,8 @@
       "filetypes": ["typst"],
       "components": {
         "lsp": ["tinymist"],
-        "formatter": ["tinymist"]
+        "formatter": ["tinymist"],
+        "compiler": ["typst"]
       },
       "component_meta": {
         "formatter": {
@@ -257,7 +266,7 @@
       "languages": {}
     },
     "full": {
-      "features": ["pdf_preview", "image_preview", "typst_preview", "document_preview", "git", "github"],
+      "features": ["pdf_preview", "image_preview", "typst_static_preview", "typst_preview", "document_preview", "git", "github"],
       "languages": "all"
     }
   }

@@ -371,7 +371,7 @@ class MaintenanceTests(unittest.TestCase):
         names = [item["name"] for item in report["packages"]]
         self.assertEqual(len(names), len(set(names)))
         typst = report["by_name"]["typst"]
-        self.assertEqual(typst["category"], "optional")
+        self.assertEqual(typst["category"], "language-tools")
         self.assertEqual(typst["source"], "private")
         self.assertEqual({item["source"] for item in typst["candidates"]},
                          {"private", "shared"})
@@ -2454,6 +2454,30 @@ with patch.object(Path, "rename", interrupted):
         self.assertTrue(plan["remove"][0]["manual"])
         self.assertEqual(plan["config"]["languages"]["markdown"]["lsp"], False)
         self.assertEqual(plan["affected"]["components"][0]["label"], "Markdown LSP")
+
+    def test_package_uninstall_reports_disabled_dependents_without_touching_them(self):
+        config = self.save_config()
+        config["languages"]["typst"] = {"lsp": False, "formatter": False, "compiler": True}
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        fake_tool(self.runtime() / "tools/typst/typst")
+        self.selection({"typst": "tools/typst/typst"})
+
+        plan = maintenance.plan_package_uninstall(self.app, "typst", config=config)
+        self.assertEqual(plan["errors"], [])
+        features = {item["id"]: item for item in plan["affected"]["features"]}
+        self.assertTrue(features["typst_static_preview"]["enabled_applied"] is False)
+        self.assertTrue(features["typst_static_preview"]["enabled_staged"] is False)
+        self.assertTrue(features["document_preview"]["enabled_applied"] is False)
+        components = {(item["language"], item["role"]): item
+                      for item in plan["affected"]["components"]}
+        self.assertTrue(components[("typst", "compiler")]["enabled_applied"])
+        self.assertTrue(components[("typst", "compiler")]["enabled_staged"])
+        self.assertFalse(plan["config"]["languages"]["typst"]["compiler"])
+        self.assertFalse(plan["config"]["features"]["typst_static_preview"])
+        self.assertFalse(plan["config"]["features"]["document_preview"])
+        self.assertIn(("typst", "compiler"), {
+            (item["language"], item["role"]) for item in plan["changes"]["components"]})
 
     def test_taplo_uninstall_can_switch_to_existing_shared_provider(self):
         original_init = renorm_config.Catalog.__init__

@@ -98,7 +98,8 @@ local function backend(kind, ext, mode)
   elseif kind == "pdf" then
     if mode == "pdf" then return "pdf", nil, kind end
   elseif kind == "watch" then
-    if mode == "watch" or mode == "pdf" then return "watch", nil, kind end
+    if mode == "watch" or mode == "live" then return "watch", nil, kind end
+    if mode == "pdf" then return "pdf", nil, kind end
     if mode == "markdown" then return "markdown", nil, kind end
   elseif kind == "markdown" or kind == "document" or kind == "spreadsheet" or text then
     if mode == "pdf" or mode == "markdown" then return mode, nil, kind end
@@ -122,7 +123,7 @@ function M.default_mode(ext)
   local kind = settings_kind(ext)
   if not kind then return end
   local automatic = backend(kind, ext, "auto")
-  if automatic == "watch" then return "pdf" end
+  if automatic == "watch" then return "live" end
   return automatic
 end
 
@@ -132,6 +133,7 @@ function M.modes(ext)
   if not kind then return end
   local modes = { disabled = true }
   if backend(kind, ext, "pdf") then modes.pdf = true end
+  if backend(kind, ext, "live") then modes.live = true end
   if backend(kind, ext, "markdown") then modes.markdown = true end
   return modes
 end

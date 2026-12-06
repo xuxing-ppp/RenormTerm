@@ -88,6 +88,36 @@ write(disabled)
 assert(preview.allowed("/tmp/renorm-feature.pdf", "pdf") == false,
   "disabled PDF preview was still allowed")
 
+-- Static and live Typst previews use independent gates and packages.
+local typst_file = vim.fn.tempname() .. ".typ"
+vim.fn.writefile({ "= Fixture" }, typst_file)
+local static_on = base_config()
+static_on.features.typst_static_preview = true
+write(static_on)
+assert(preview.allowed(typst_file, "pdf") == true, "static Typst preview was not allowed")
+assert(preview.allowed(typst_file, "live") == false, "live Typst preview ignored its gate")
+local live_on = base_config()
+live_on.features.typst_preview = true
+write(live_on)
+assert(preview.allowed(typst_file, "live") == true, "live Typst preview was not allowed")
+assert(preview.allowed(typst_file, "pdf") == false, "static Typst preview ignored its gate")
+-- PDF Preview does not gate either Typst feature.
+static_on.features.pdf_preview = false
+write(static_on)
+assert(preview.allowed(typst_file, "pdf") == true, "static Typst preview depended on PDF Preview")
+
+-- The Typst Compiler is independent of the language server and previews.
+local compiler_on = base_config()
+compiler_on.languages.typst.compiler = true
+write(compiler_on)
+assert(features.component("typst", "compiler") == true, "Compiler component was not enabled")
+assert(features.component("typst", "lsp") == false, "Compiler enabled the Typst language server")
+assert(preview.allowed(typst_file, "pdf") == false, "Compiler enabled static preview")
+assert(features.has_component("typst", "compiler"))
+assert(features.component_backend("typst", "compiler") == "cli")
+assert(not contains(features.lsp_servers() or {}, "tinymist"),
+  "Compiler enabled the Typst language server")
+
 -- Component independence: Ruff lint without Pyright, then Pyright without Ruff.
 local lint_only = base_config()
 lint_only.languages.python.linter = true
@@ -225,6 +255,7 @@ assert(not vim.tbl_contains(lint.linters_by_ft.markdown or {}, "markdownlint-cli
 vim.fn.delete(config_path)
 vim.fn.delete(python_file)
 vim.fn.delete(markdown_file)
+vim.fn.delete(typst_file)
 for _, client in ipairs(vim.lsp.get_clients()) do
   client:stop()
 end

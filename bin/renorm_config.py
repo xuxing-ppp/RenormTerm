@@ -9,7 +9,7 @@ import tempfile
 
 POLICIES = ("auto", "shared", "private", "manual")
 PRESETS = ("minimal", "recommended", "full", "custom")
-ROLES = ("lsp", "formatter", "linter", "debugger")
+ROLES = ("lsp", "formatter", "linter", "debugger", "compiler")
 
 
 def _read_json(path):
@@ -397,14 +397,22 @@ def migrate(app, catalog, platform):
         applies = catalog.feature_applies(feature, platform)
         tools = feature.get("tools", [])
         builtin = platform in feature.get("builtin", [])
-        features[identifier] = bool(applies and (
+        inferred = bool(applies and (
             builtin or (tools and all(_evidence(selected, receipts, tool, detector) for tool in tools))))
+        # Newly introduced capabilities stay opt-in when an old deployment is
+        # migrated. Installed evidence must not enable them without consent.
+        if identifier == "typst_static_preview":
+            inferred = False
+        features[identifier] = inferred
     languages = {}
     for identifier, language in catalog.languages.items():
         languages[identifier] = {}
         for role, tools in language.get("components", {}).items():
-            languages[identifier][role] = bool(tools and all(
+            inferred = bool(tools and all(
                 _evidence(selected, receipts, tool, detector) for tool in tools))
+            if (identifier, role) == ("typst", "compiler"):
+                inferred = False
+            languages[identifier][role] = inferred
 
     dependencies = saved.get("policy", {})
     if not isinstance(dependencies, dict):

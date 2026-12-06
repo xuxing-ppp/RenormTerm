@@ -389,6 +389,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
             open_file(typst_source)
             typst_native = wait("Typst native PDF preview opened", lambda: type_pane("preview.pdf"))
             wait("Typst native PDF preview focused", lambda: client_focused(typst_native))
+
             keys(b"\x12pm")
             typst_markdown = wait("Typst Markdown preview opened from the native PDF",
                                   lambda: type_pane("converted.md"))
@@ -397,7 +398,27 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
             assert typst_native["id"] != typst_markdown["id"]
             wait("Typst Markdown shows converted content", lambda: "Typst title" in screen(typst_markdown)
                  and "Body text" in screen(typst_markdown))
-            typst_resources = [resource(typst_native), resource(typst_markdown)]
+            for pane in (docx_pdf, docx_markdown):
+                close_pane(pane)
+
+            def static_pane():
+                return next((pane for pane in preview_panes()
+                             if pane.get("title") == f"Preview · {typst_source.name}"
+                             and " _view pdf " in (pane.get("terminal_command") or "")), None)
+
+            manager.editor(project, f"execute('IdePdfPreview {typst_source.relative_to(source)}')")
+            typst_static = wait("Typst static PDF preview opened", static_pane)
+            wait("Typst static PDF preview focused", lambda: client_focused(typst_static))
+            wait("Typst static reader started", lambda: "NORMAL" in manager.zellij(
+                "--session", project, "action", "dump-screen",
+                "--pane-id", f"terminal_{typst_static['id']}").stdout)
+            assert typst_static["id"] != typst_native["id"]
+            assert resource(typst_static) != resource(typst_native)
+            assert (resource(typst_static) / "preview.pdf").is_file()
+            typst_resources = [resource(typst_native), resource(typst_static), resource(typst_markdown)]
+            keys(b"q")
+            wait("Typst static PDF closes independently",
+                 lambda: static_pane() is None and type_pane("converted.md"))
             keys(b"q")
             wait("Typst Markdown closes independently",
                  lambda: type_pane("converted.md") is None and type_pane("preview.pdf"))

@@ -2016,7 +2016,9 @@ Keep manually installed Mason packages: ruff
             "record": {"source": "private", "backend": "Mason",
                        "ownership": "renormterm", "version": "0.10.0"},
             "affected": {"features": [], "components": [
-                {"label": "TOML LSP"}, {"label": "TOML FORMATTER"}]},
+                {"label": "TOML LSP", "enabled_applied": True, "enabled_staged": True},
+                {"label": "TOML FORMATTER", "enabled_applied": False,
+                 "enabled_staged": False}]},
             "changes": {"features": [], "components": [
                 {"language": "toml", "role": "lsp", "before": True,
                  "after": False, "label": "TOML LSP"},
@@ -2033,6 +2035,8 @@ Keep manually installed Mason packages: ruff
                                              uninstall, 100))
         self.assertIn("Affected Components", text)
         self.assertIn("TOML LSP", text)
+        self.assertNotIn("TOML LSP (disabled)", text)
+        self.assertIn("TOML FORMATTER (disabled)", text)
         self.assertIn("Planned Changes", text)
         self.assertIn("Remove", text)
         self.assertIn("mason", text)

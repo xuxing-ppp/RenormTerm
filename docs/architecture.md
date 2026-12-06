@@ -109,27 +109,40 @@ retention requirement is released.
 | Private tmux server | Keeps project shells, local jobs and terminal history independent of the editor UI. |
 | Lazygit and GitHub CLI | Handle repository operations and GitHub account, publishing and pull request actions. |
 | TermPDF and image backends | Display PDF and typeset Typst output. Images use timg on Ubuntu and AppKit on macOS. |
+| Typst CLI | Compiles static Typst previews and persistent PDF output. |
 | Pandoc | Converts documents and Pandoc-readable text to Markdown or Typst PDF for preview. |
 
 ## Document conversion
 
 DOCX, PPTX, ODT and EPUB default to PDF; XLSX defaults to Markdown. HTML,
-RST, TeX, Org, RTF and CSV stay edit-only until previewed explicitly. Typst
-keeps its native Tinymist PDF preview; `p m` and `:IdeMarkdownPreview` convert
-it with Pandoc when the installed Pandoc lists the Typst reader. `p p` always
-selects the native PDF viewer for Typst. Preview settings only change the
-automatic preview method for binary documents and `P`; editable text always
-opens for editing and explicit preview commands ignore the settings. Legacy
-Edit overrides are treated as the automatic preview choice. The user-level
-setting file is written atomically under Neovim's state directory so separate
-workspaces do not drop each other's changes.
+RST, TeX, Org, RTF and CSV stay edit-only until previewed explicitly. `p p`
+always selects a non-live PDF view: PDFs open directly, Typst is compiled with
+the Typst CLI into a temporary PDF, and other converted documents use the
+Pandoc-to-Typst pipeline. `p l` uses Tinymist live output for Typst and never
+falls back to static compilation. `p m` keeps native Markdown and Pandoc
+Markdown conversion. Typst static, Typst live and Pandoc conversion have
+independent feature gates even though they share packages.
+Preview settings only change the automatic preview method for binary documents
+and `P`; Typst defaults to Live PDF. Editable text always opens for editing and
+explicit preview commands ignore the settings. Legacy Edit overrides are
+treated as the automatic preview choice. The user-level setting file is
+written atomically under Neovim's state directory so separate workspaces do
+not drop each other's changes.
+
+`c c` compiles a Typst document with the Typst CLI into a persistent PDF beside
+the source. The Typst Compiler language component gates it independently of
+all preview features. Compilation saves a modified buffer after confirmation,
+writes a temporary sibling file, replaces an existing PDF only after success,
+and never opens a preview pane.
 
 A preview request resolves its target from the focused tree selection, the
 current editor file, or the source path recorded for the focused preview pane.
 A converted preview keeps its identity as the original file path plus the
 viewer type. Pandoc writes the converted document and extracted media into that
-preview's private instance directory; Typst compiles PDF output with that
-directory as its root. Closing the preview or the Workspace removes the
+preview's private instance directory; the conversion's Typst compiler uses that
+directory as its root. A static Typst preview compiles the source directly into
+its private instance directory using the document's Git root, or its directory
+outside a repository. Closing the preview or the Workspace removes the private
 directory. Restoring a saved preview runs the conversion again. Conversion
 failures show a notification, remove the temporary directory and do not open a
 pane. Images remain on their automatic viewer; `p p` is PDF Preview only.

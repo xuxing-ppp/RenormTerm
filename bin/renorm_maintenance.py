@@ -1770,6 +1770,7 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False, i
     unknown_mason = set(deps.mason_unknown())
     base_links = _package_relations(catalog, base, platform)
     staged_links = _package_relations(catalog, staged, platform)
+    catalog_links = _catalog_relations(catalog, platform)
     dependents = sorted(
         dependent for dependent in _runtime_dependents(catalog, {name})
         if dependent in report["by_name"] and (
@@ -1846,10 +1847,23 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False, i
                 elif item["kind"] == "external":
                     notes.append(f"{item['name']} is managed externally and will not be removed")
 
-    affected_features, affected_components = _link_items(staged_links, targets)
+    linked_features, linked_components = _link_items(catalog_links, targets)
+    enabled_features, enabled_components = _link_items(staged_links, targets)
     prior_features, prior_components = _link_items(base_links, targets)
-    affected_features = {**prior_features, **affected_features}
-    affected_components = {**prior_components, **affected_components}
+    affected_features = {}
+    for identifier, item in {**linked_features, **prior_features, **enabled_features}.items():
+        affected_features[identifier] = dict(
+            item,
+            enabled_applied=bool((base.get("features") or {}).get(identifier)),
+            enabled_staged=bool((staged.get("features") or {}).get(identifier)))
+    affected_components = {}
+    for key, item in {**linked_components, **prior_components, **enabled_components}.items():
+        affected_components[key] = dict(
+            item,
+            enabled_applied=bool((((base.get("languages") or {}).get(item["language"])) or {}).get(
+                item["role"])),
+            enabled_staged=bool((((staged.get("languages") or {}).get(item["language"])) or {}).get(
+                item["role"])))
     retained = sorted(target for target in targets
                       if target in catalog.retained_tools(staged)) if candidate is None else []
     if candidate is not None:
@@ -2864,9 +2878,13 @@ def print_package_uninstall(plan):
           f"{plan.get('record', {}).get('source') or 'unknown'} | "
           f"{plan.get('record', {}).get('ownership') or 'unknown'}")
     for item in plan.get("affected", {}).get("features", []):
-        print("Affected feature: " + item["name"])
+        state = " (disabled)" if not (item.get("enabled_staged")
+                                      or item.get("enabled_applied")) else ""
+        print("Affected feature: " + item["name"] + state)
     for item in plan.get("affected", {}).get("components", []):
-        print("Affected component: " + item["label"])
+        state = " (disabled)" if not (item.get("enabled_staged")
+                                      or item.get("enabled_applied")) else ""
+        print("Affected component: " + item["label"] + state)
     if plan.get("dependents"):
         print("Affected packages: " + ", ".join(plan["dependents"]))
     if plan.get("retained"):

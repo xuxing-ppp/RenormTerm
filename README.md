@@ -139,9 +139,11 @@ component.
 
 An action under an installed provider removes that specific copy. Removing an
 active copy requires a compatible replacement. **Uninstall Package** reviews
-the affected features, language components, Retention changes and files in one
-transaction. External package managers keep ownership of their installations.
-Apply or undo any staged changes before starting either removal.
+all dependent features and language components, including ones already
+disabled, plus Retention changes and files in one transaction. Enabled
+dependents are disabled by the confirmed removal; review the listed impact
+before applying. External package managers keep ownership of their
+installations. Apply or undo any staged changes before starting either removal.
 
 **Shared** uses compatible tools outside the private runtime, **Private**
 uses private releases or Mason, and **Auto** can reuse compatible shared tools
@@ -265,36 +267,45 @@ Editable text files, including HTML, RST, TeX, Org, RTF, CSV and Typst, open
 for editing with Enter, double-click or file search. DOCX, PPTX, ODT, EPUB
 and XLSX follow Preview Settings. PDFs and images open in their viewer when
 the corresponding feature is enabled. Markdown preview works with the core
-editor. Enable **Typst Preview** for live Typst PDF output and **Extended
-Document Preview** for Pandoc conversions in Manager.
+editor. Enable **PDF Preview**, **Image Preview**, **Typst Static Preview**,
+**Typst Live Preview** and **Extended Document Preview** independently in
+Manager. A shared package is installed once, and enabling one feature never
+enables another.
 
 Use `p s` to set only the default preview method. Search by extension or by
 name, for example `docx`, Word, PowerPoint, Excel or Typst, then choose PDF,
-Markdown or Disabled where available. Defaults follow the automatic preview
-strategy: Markdown files default to Markdown, Typst to PDF, DOCX and PPTX to
-PDF, and XLSX to Markdown. Preferences are global and written atomically.
-`(default)` marks the automatic choice, selecting it clears the override, and
-older saved Edit settings are treated as the automatic choice. Restore all
-defaults asks for confirmation.
+Live PDF, Markdown or Disabled where available. Defaults follow the automatic
+preview strategy: Markdown files default to Markdown, Typst to Live PDF, DOCX
+and PPTX to PDF, and XLSX to Markdown. Preferences are global and written
+atomically. `(default)` marks the automatic choice, selecting it clears the
+override, and older saved Edit settings are treated as the automatic choice.
+Restore all defaults asks for confirmation.
 
 `P` and `:IdePreview [file]` use the saved preview method for the focused
 file. Disabled stops this automatic `P` preview and the default open of binary
 documents, but editable text still opens normally. Edit, View as Text, `p p`,
-`p m`, the context menu and the explicit `:IdePdfPreview` or
-`:IdeMarkdownPreview` commands are not restricted. `p p` does not open images;
-images use their automatic viewer. Pandoc converts DOCX, PPTX, ODT, EPUB, XLSX,
-HTML, RST, TeX, Org, RTF, CSV and Typst for preview. Typst Markdown conversion
+`p m`, `p l`, the context menu and the explicit `:IdePdfPreview`,
+`:IdeLivePreview` or `:IdeMarkdownPreview` commands are not restricted.
+`p p` does not open images; images use their automatic viewer.
+
+`p p` always uses a non-live PDF viewer. A PDF opens with TermPDF. A Typst
+document is compiled with the Typst CLI into a temporary PDF and opened with
+TermPDF; this requires **Typst Static Preview** and does not need Tinymist or
+Pandoc. `p l` opens the Tinymist live preview and requires **Typst Live
+Preview**; it never falls back to static compilation. Pandoc converts DOCX,
+PPTX, ODT, EPUB, XLSX, HTML, RST, TeX, Org, RTF, CSV and Typst for Markdown and
+PDF previews and needs **Extended Document Preview**. Typst Markdown conversion
 needs a Pandoc build with its Typst reader. The original document is never
 modified.
 
-`p p` and `p m` resolve the target from the focused pane: the selected tree
-file, the current editor file, or the source file of the focused preview.
+`p p`, `p m` and `p l` resolve the target from the focused pane: the selected
+tree file, the current editor file, or the source file of the focused preview.
 Previewing from the tree does not open the source in the editor. From an
-existing preview, `Ctrl-r p p` / `Ctrl-r p m` opens the other viewer for the
-same source, including while Neovim is hidden with `l n`. If no valid file is
-focused, RenormTerm asks you to select one instead of using another buffer.
-Right-click a tree file for **Preview as PDF** or **Preview as Markdown** when
-that viewer applies.
+existing preview, `Ctrl-r p p` / `Ctrl-r p m` / `Ctrl-r p l` opens the
+requested viewer for the same source, including while Neovim is hidden with
+`l n`. If no valid file is focused, RenormTerm asks you to select one instead
+of using another buffer. Right-click a tree file for **Preview as PDF**,
+**Preview as Markdown**, **Live Preview** or **Compile** when it applies.
 
 Each preview opens in its own tiled Zellij pane. New panes open to the right
 when space permits and below in narrow layouts. Reopening the same file with
@@ -303,11 +314,12 @@ Converted files and extracted media stay in the preview's private cache
 directory and are removed with its pane. The same document can have its PDF
 and Markdown previews open at the same time.
 
-Typst updates as you type and keeps the last valid rendering after an error.
-See [local settings](docs/installation.md#local-settings) for updates on save.
-The read-only Markdown pane supports scrolling, `/` search and refreshes when
-the source file is saved. A converted preview does not watch its source;
-close it and open it again after changing the document.
+Typst Live Preview updates as you type and keeps the last valid rendering
+after an error. See [local settings](docs/installation.md#local-settings) for
+updates on save. Static and converted previews do not watch their source; close
+the pane and open it again after changing the document. The read-only Markdown
+pane supports scrolling, `/` search and refreshes when the source file is
+saved.
 
 Use `q` or `b c` to close the focused preview. In an image preview, Esc also
 closes it. Use `+` or `=` to zoom in, `-` to zoom out, arrows to pan,
@@ -327,6 +339,21 @@ zoom and pan, and TermPDF restores its reading position and zoom when
 available. Missing files are skipped. Closing a preview removes its saved
 entry. Forget clears the project's saved layout. A conversion failure shows a
 notification and removes its temporary preview without opening a pane.
+
+## Compilation
+
+Use `c c`, `:IdeCompile [file]`, or the tree context menu to compile a Typst
+document with the Typst CLI. Enable the **Compiler** component under Typst in
+Language Support. Compilation is independent of every preview feature and does
+not need Tinymist, TermPDF or Pandoc.
+
+The PDF is written beside the source with the same name. If the source buffer
+has unsaved changes, RenormTerm offers **Save and Compile** or **Cancel**.
+RenormTerm asks before replacing an existing PDF, compiles to a temporary
+sibling file, and replaces the destination only after success. A failed or
+cancelled compilation leaves any previous PDF intact. RenormTerm does not open
+a preview pane. Relative imports resolve from the document's Git root, or from
+its directory when it is not in a repository.
 
 ## Git and GitHub
 
@@ -413,8 +440,10 @@ F8 as a prefix, with double-F8 passthrough.
 | `f g` | Search File Contents |  |
 | `p p` | PDF Preview | Saved file |
 | `p m` | Markdown Preview | Saved document |
+| `p l` | Live Preview | Typst document |
 | `p s` | Preview Settings |  |
 | `g g` | Open Git Panel | Git repository |
+| `c c` | Compile File | Typst document |
 | `c f` | Format File | File buffer |
 | `c v` | Select Python Interpreter | Python buffer |
 | `c d` | Show Diagnostics | File buffer |

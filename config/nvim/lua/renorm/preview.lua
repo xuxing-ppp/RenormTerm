@@ -21,6 +21,7 @@ end
 M.notify = notify
 local conversion_timeout = 120000
 local restore_conversion_wait = conversion_timeout + 2000
+local live_start_timeout = 10000
 local lifecycle = vim.api.nvim_create_augroup("RenormPreviewLifecycle", { clear = true })
 
 local function request_save()
@@ -71,6 +72,7 @@ local function dispose(current)
     current.job = nil
   end
   if current.timer then current.timer:stop(); current.timer:close() end
+  if current.startup then current.startup:stop(); current.startup:close() end
   if current.group then vim.api.nvim_del_augroup_by_id(current.group) end
   vim.fn.delete(current.dir, "rf")
   if not next(instances) and sweep then sweep:stop(); sweep:close(); sweep = nil end
@@ -212,6 +214,16 @@ local function executable(name)
   return path
 end
 
+local function live_failure(current, reason)
+  if current.closed or current.live_failure then return end
+  current.live_failure = true
+  local name = vim.fn.fnamemodify(current.path, ":t")
+  dispose(current)
+  vim.schedule(function()
+    notify("Live preview is unavailable for " .. name .. ": " .. reason, vim.log.levels.WARN)
+  end)
+end
+
 local function conversion_message(result)
   local text = result and ((result.stderr or ""):gsub("%s+$", "")) or ""
   if text == "" then text = result and ((result.stdout or ""):gsub("%s+$", "")) or "" end
@@ -302,6 +314,18 @@ local function start_conversion(current)
   end)
 end
 
+local function start_typst_static(current)
+  local typst = executable("typst")
+  if not typst then
+    return conversion_failed(current, { stderr = "the Typst compiler is unavailable" })
+  end
+  current.deadline = vim.uv.now() + conversion_timeout
+  current.output = current.dir .. "/preview.pdf"
+  conversion_run(current,
+    { typst, "compile", "--root", current.root, current.path, "preview.pdf" },
+    function() conversion_ready(current) end)
+end
+
 local refresh
 local function schedule(current, delay)
   if current.closed then return end
@@ -312,7 +336,13 @@ refresh = function(current)
   if current.closed then return end
   local source = current.source
   local client = vim.lsp.get_clients({ bufnr = source, name = "tinymist" })[1]
-  if not client then return end
+  if not client then
+    if not executable("tinymist") then
+      live_failure(current, "Tinymist is not installed.")
+    end
+    return
+  end
+  current.live_attached = true
   local output = current.output
   if exports[output] then
     current.pending = true
@@ -329,7 +359,12 @@ refresh = function(current)
         if not current.pane then display(current, current.pdf) end
       elseif not current.pane and not current.failed then
         current.failed = true
-        notify("Preview waiting for a valid document", vim.log.levels.INFO)
+        if type(error_message) == "string" and error_message ~= "" then
+          notify("Live preview failed for " .. vim.fn.fnamemodify(current.path, ":t")
+            .. ": " .. error_message, vim.log.levels.WARN)
+        else
+          notify("Live preview is waiting for a valid document.", vim.log.levels.INFO)
+        end
       end
     end
     vim.fn.delete(output)
@@ -344,14 +379,22 @@ refresh = function(current)
   if not requested then ready(true) end
 end
 
-function M.allowed(path, mode)
-  local backend, _, kind = filetype.preview(path, mode or "auto")
-  if not backend then return true end
+local function route(path, mode)
+  local backend, message, kind = filetype.preview(path, mode or "auto")
+  local typst_static = backend == "pdf" and kind == "watch"
   local convert = (backend == "markdown" and kind ~= "markdown")
-    or (backend == "pdf" and kind ~= "pdf")
+    or (backend == "pdf" and kind ~= "pdf" and kind ~= "watch")
+  return backend, message, kind, typst_static, convert
+end
+
+function M.allowed(path, mode)
+  local backend, _, _, typst_static, convert = route(path, mode)
+  if not backend then return true end
   local feature
   if backend == "image" then
     feature = "image_preview"
+  elseif typst_static then
+    feature = "typst_static_preview"
   elseif convert then
     feature = "document_preview"
   elseif backend == "pdf" then
@@ -369,19 +412,23 @@ function M.open(path, mode, record)
     return notify("Select a saved file to preview", vim.log.levels.WARN)
   end
   path = vim.fn.fnamemodify(path, ":p")
-  local backend, message, kind = filetype.preview(path, mode or "auto")
+  local backend, message, kind, typst_static, convert = route(path, mode)
   if record and backend ~= record.kind then return end
   if not backend then
     return notify(message or "Preview unavailable for this file type.", vim.log.levels.INFO)
   end
-  local convert = (backend == "markdown" and kind ~= "markdown")
-    or (backend == "pdf" and kind ~= "pdf")
   local allowed, feature = M.allowed(path, mode)
   if not allowed then
     return features.notify(feature)
   end
   if vim.env.RENORM_BROWSE_RESULT or not workspace.available() then
     return notify("Preview requires the RenormTerm workspace.", vim.log.levels.INFO)
+  end
+  if typst_static and not executable("typst") then
+    return notify("Preview unavailable: Typst is not installed.", vim.log.levels.WARN)
+  end
+  if backend == "watch" and not executable("tinymist") then
+    return notify("Live preview unavailable: Tinymist is not installed.", vim.log.levels.WARN)
   end
   if backend == "markdown" then
     if vim.fn.isdirectory(vim.env.RENORM_DATA .. "/lazy/render-markdown.nvim") == 0 then
@@ -420,12 +467,16 @@ function M.open(path, mode, record)
   sequence = sequence + 1
   current = { key = key, path = path, backend = backend, dir = preview_dir() .. "/" .. sequence,
     root = vim.fs.root(path, ".git") or vim.fs.dirname(path), order = sequence,
-    converted = convert, restored = record ~= nil,
+    converted = convert or typst_static, restored = record ~= nil,
     direction = record and record.direction, state = record and record.state }
   instances[key] = current
   vim.fn.mkdir(current.dir, "p", 448)
   if current.state then
     vim.fn.writefile({ vim.json.encode(current.state) }, current.dir .. "/state.json")
+  end
+  if typst_static then
+    start_typst_static(current)
+    return current
   end
   if convert then
     start_conversion(current)
@@ -440,6 +491,11 @@ function M.open(path, mode, record)
   current.pdf = current.dir .. "/preview.pdf"
   current.output = M.export_dir() .. "/" .. vim.fn.fnamemodify(path, ":t:r") .. ".pdf"
   current.timer = vim.uv.new_timer()
+  current.startup = vim.uv.new_timer()
+  current.startup:start(live_start_timeout, 0, vim.schedule_wrap(function()
+    if current.closed or current.pane or current.live_attached then return end
+    live_failure(current, "Tinymist did not start.")
+  end))
   current.group = vim.api.nvim_create_augroup("RenormPreview" .. sequence, { clear = true })
   current.source = vim.fn.bufadd(path)
   vim.api.nvim_create_autocmd("LspAttach", { group = current.group, buffer = current.source,
@@ -489,7 +545,7 @@ function M.open_preferred(path)
       vim.log.levels.INFO)
   end
   local mode = "auto"
-  if value == "pdf" or value == "markdown" then
+  if value == "pdf" or value == "live" or value == "markdown" then
     if filetype.preview(path, value) then mode = value end
   end
   return M.open(path, mode)

@@ -31,6 +31,7 @@ config/nvim/init.lua
 config/nvim/lazy-lock.json
 config/nvim/lua/renorm/bootstrap.lua
 config/nvim/lua/renorm/clipboard.lua
+config/nvim/lua/renorm/compile.lua
 config/nvim/lua/renorm/dialog.lua
 config/nvim/lua/renorm/editor.lua
 config/nvim/lua/renorm/ex.lua

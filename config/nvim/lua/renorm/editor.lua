@@ -11,10 +11,13 @@ function M.setup()
     vim.api.nvim_create_user_command("Ide" .. name, callback, opts or {})
   end
   create("Files", function(opts) require("renorm.files").toggle(opts.args) end, { nargs = "?", complete = "dir" })
-  for name, mode in pairs({ Preview = "auto", PdfPreview = "pdf", MarkdownPreview = "markdown" }) do
+  for name, mode in pairs({ Preview = "auto", PdfPreview = "pdf", LivePreview = "live",
+    MarkdownPreview = "markdown" }) do
     create(name, function(opts) require("renorm.preview").command(opts.args, mode) end,
       { nargs = "?", complete = "file" })
   end
+  create("Compile", function(opts) require("renorm.compile").compile(opts.args) end,
+    { nargs = "?", complete = "file" })
   create("Git", function() require("renorm.git").open() end)
   create("TerminalPin", terminals.pin)
   create("TerminalRename", terminals.rename)

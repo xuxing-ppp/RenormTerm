@@ -786,9 +786,11 @@ local function test()
   assert(formats.xlsx and formats.xlsx.modes.pdf and formats.xlsx.modes.markdown and not formats.xlsx.modes.edit)
   assert(formats.md.modes.pdf and formats.md.modes.markdown and not formats.md.modes.edit)
   assert(formats.csv.modes.pdf and formats.csv.modes.markdown and not formats.csv.modes.edit)
-  assert(formats.typ.modes.pdf and formats.typ.modes.markdown and not formats.typ.modes.edit)
+  assert(formats.typ.modes.pdf and formats.typ.modes.live and formats.typ.modes.markdown
+    and not formats.typ.modes.edit)
+  assert(not formats.docx.modes.live and not formats.md.modes.live)
   assert(formats.docx.default == "pdf" and formats.xlsx.default == "markdown")
-  assert(formats.md.default == "markdown" and formats.csv.default == "markdown" and formats.typ.default == "pdf")
+  assert(formats.md.default == "markdown" and formats.csv.default == "markdown" and formats.typ.default == "live")
   assert(not formats.png and not formats.pdf and not formats.zip)
   assert(not classify.modes("zip"))
   local rejected, reason = preview_defaults.set(office, "edit")
@@ -822,7 +824,7 @@ local function test()
   assert(docx_entry.label:find("PDF (default)", 1, true))
   local typst_entry = find_entry(first.items, ".typ")
   assert(typst_entry and typst_entry.label:find("Typst", 1, true))
-  assert(typst_entry.label:find("PDF (default)", 1, true))
+  assert(typst_entry.label:find("Live PDF (default)", 1, true))
   first.callback(docx_entry)
   assert(second)
   assert(not find_entry(second.items, "edit", "value"))
@@ -841,11 +843,12 @@ local function test()
   first, second = nil, nil
   preview_defaults.pick()
   first.callback(find_entry(first.items, ".typ"))
-  for _, value in ipairs({ "pdf", "markdown", "disabled" }) do
+  for _, value in ipairs({ "pdf", "live", "markdown", "disabled" }) do
     assert(find_entry(second.items, value, "value"), value)
   end
   assert(not find_entry(second.items, "edit", "value"))
-  assert(find_entry(second.items, "pdf", "value").label:find("PDF (default)", 1, true))
+  assert(find_entry(second.items, "live", "value").label:find("Live PDF (default)", 1, true))
+  assert(find_entry(second.items, "pdf", "value").label == "PDF")
   assert(not find_entry(second.items, false, "value"))
   second.callback(find_entry(second.items, "markdown", "value"))
   assert(preview_defaults.get("x.typ") == "markdown")
@@ -867,8 +870,8 @@ local function test()
   }
   second.opts.snacks.on_show(fake)
   assert(vim.wait(300, function() return viewed ~= nil end))
-  assert(viewed == 2)
-  second.callback(find_entry(second.items, "pdf", "value"))
+  assert(viewed == 3)
+  second.callback(find_entry(second.items, "live", "value"))
   assert(preview_defaults.get("x.typ") == nil)
 
   preview_defaults.set(office, "markdown")
@@ -896,7 +899,7 @@ local function test()
   preview_defaults.pick()
   docx_entry = find_entry(first.items, ".docx")
   assert(docx_entry.label:find("PDF (default)", 1, true))
-  assert(find_entry(first.items, ".typ").label:find("PDF (default)", 1, true))
+  assert(find_entry(first.items, ".typ").label:find("Live PDF (default)", 1, true))
   assert(preview_defaults.set(html, "pdf"))
   assert(preview_defaults.get("x.csv") == "pdf" and preview_defaults.get("x.typ") == nil
     and preview_defaults.get(html) == "pdf")
@@ -1053,7 +1056,8 @@ local function test()
   assert(classify.classify(typst_doc) == "watch")
   assert(classify.preview(typst_doc, "auto") == "watch")
   assert(classify.preview(typst_doc, "markdown") == "markdown")
-  assert(classify.preview(typst_doc, "pdf") == "watch")
+  assert(classify.preview(typst_doc, "pdf") == "pdf")
+  assert(classify.preview(typst_doc, "live") == "watch")
   assert(classify.pandoc_typst())
   local edits_before = edits
   files.open_file(typst_doc, edit)
@@ -1062,12 +1066,122 @@ local function test()
   wait("Typst Markdown conversion", function() return typst_markdown.pane ~= nil end)
   assert(uv.fs_stat(typst_markdown.dir .. "/converted.md"))
   assert(preview.source_for_pane(typst_markdown.pane) == typst_doc)
+
+  -- Static Typst preview uses the Typst CLI and never requests Pandoc.
+  local pandoc_path = fake .. "/pandoc"
+  assert(uv.fs_rename(pandoc_path, pandoc_path .. ".off"))
+  local typst_static = preview.open(typst_doc, "pdf")
+  wait("Typst static preview", function() return typst_static.pane ~= nil end)
+  assert(uv.fs_stat(typst_static.dir .. "/preview.pdf"))
+  assert(uv.fs_rename(pandoc_path .. ".off", pandoc_path))
+
+  -- A missing Tinymist is reported before a live preview instance is created.
+  local native_exepath = vim.fn.exepath
+  vim.fn.exepath = function(name)
+    if name == "tinymist" then return "" end
+    return native_exepath(name)
+  end
+  notices = {}
+  vim.notify = function(message) notices[#notices + 1] = message end
+  assert(preview.open(typst_doc, "live") == nil)
+  assert(vim.iter(notices):any(function(message)
+    return message:find("Live preview unavailable: Tinymist is not installed.", 1, true)
+  end))
+  vim.fn.exepath = native_exepath
+  vim.notify = notify
+
   local snapshot = preview.snapshot()
   local saved = {}
   for _, entry in ipairs(snapshot) do saved[entry.kind .. "\0" .. entry.path] = entry end
   assert(saved["pdf\0" .. office] and saved["markdown\0" .. office])
-  assert(saved["markdown\0" .. typst_doc])
+  assert(saved["markdown\0" .. typst_doc] and saved["pdf\0" .. typst_doc])
   assert(table.concat(vim.fn.readfile(office), "\n") == office_text)
+
+  -- Compilation writes one persistent PDF beside the source and opens no pane.
+  local compile = require("renorm.compile")
+  local compiled = root .. "/live.pdf"
+  vim.fn.delete(compiled)
+  local compile_panes = created
+  local editor_buffer = api.nvim_win_get_buf(editor)
+  api.nvim_set_current_win(editor)
+  vim.cmd.edit(vim.fn.fnameescape(typst_doc))
+  assert(vim.fn.bufnr(typst_doc) ~= -1)
+  compile.compile(typst_doc)
+  wait("Typst compilation produced a persistent PDF", function() return uv.fs_stat(compiled) end)
+  assert(created == compile_panes, "compilation opened a preview pane")
+
+  -- Failed compilation keeps the previous valid output and removes its temporary file.
+  local dialog = require("renorm.dialog")
+  local dialog_choose = dialog.choose
+  local compile_notices = {}
+  local saved_notify = vim.notify
+  vim.notify = function(message) compile_notices[#compile_notices + 1] = message end
+  dialog.choose = function(_message, _choices, callback) callback("Replace") end
+  vim.fn.writefile({ "%PDF-existing" }, compiled)
+  script("typst", { "#!/bin/sh", "printf 'compile failed\\n' >&2", "exit 1" })
+  compile.compile(typst_doc)
+  wait("Compilation failure reported", function()
+    return vim.iter(compile_notices):any(function(message)
+      return message:find("Typst compilation failed", 1, true)
+    end)
+  end)
+  assert(table.concat(vim.fn.readfile(compiled), "\n") == "%PDF-existing")
+  assert(vim.fn.glob(root .. "/.live.renorm-*", false, true)[1] == nil)
+
+  -- A modified buffer is saved before compiling.
+  script("typst", {
+    "#!/bin/sh",
+    "last=''",
+    'for arg in "$@"; do last="$arg"; done',
+    "printf '%%PDF-1.4\\n' > \"$last\"",
+  })
+  api.nvim_buf_set_lines(vim.fn.bufnr(typst_doc), 0, -1, false, { "= Saved before compile" })
+  assert(vim.bo.modified)
+  dialog.choose = function(message, _choices, callback)
+    callback(message:find("Replace existing", 1, true) and "Replace" or "Save and Compile")
+  end
+  compile.compile(typst_doc)
+  wait("Modified source was saved before compiling", function() return not vim.bo.modified end)
+  wait("Compilation replaced the output after saving", function()
+    return vim.fn.filereadable(compiled) == 1
+      and table.concat(vim.fn.readfile(compiled), "\n") == "%PDF-1.4"
+  end)
+  -- Concurrent jobs are rejected and workspace shutdown removes temporary output.
+  script("typst", {
+    "#!/bin/sh",
+    "last=''",
+    'for arg in "$@"; do last="$arg"; done',
+    "printf 'partial' > \"$last\"",
+    "sleep 2",
+    "printf '%%PDF-1.4\\n' > \"$last\"",
+  })
+  vim.fn.delete(compiled)
+  compile_notices = {}
+  dialog.choose = function(_message, _choices, callback) callback("Replace") end
+  compile.compile(typst_doc)
+  compile.compile(typst_doc)
+  wait("Concurrent compilation was rejected", function()
+    return vim.iter(compile_notices):any(function(message)
+      return message:find("already running", 1, true)
+    end)
+  end)
+  wait("Compilation wrote its temporary output", function()
+    return vim.fn.glob(root .. "/.live.renorm-*", false, true)[1] ~= nil
+  end)
+  api.nvim_exec_autocmds("VimLeavePre", { group = "RenormCompileLifecycle" })
+  assert(vim.fn.glob(root .. "/.live.renorm-*", false, true)[1] == nil)
+  assert(uv.fs_stat(compiled) == nil)
+
+  script("typst", {
+    "#!/bin/sh",
+    "last=''",
+    'for arg in "$@"; do last="$arg"; done',
+    "printf '%%PDF-1.4\\n' > \"$last\"",
+  })
+  dialog.choose = dialog_choose
+  vim.notify = saved_notify
+  api.nvim_win_set_buf(editor, editor_buffer)
+  api.nvim_buf_delete(vim.fn.bufnr(typst_doc), { force = true })
 
   local restore_doc, restore_image = root .. "/restore.docx", root .. "/restore.png"
   local restore_typ = root .. "/restore.typ"
@@ -1081,14 +1195,16 @@ local function test()
     { path = restore_doc, kind = "markdown" },
     { path = restore_image, kind = "image" },
     { path = restore_typ, kind = "markdown" },
+    { path = restore_typ, kind = "pdf" },
   })
-  wait("saved conversions and image restored by type", function() return created == restore_count + 4 end)
+  wait("saved conversions and image restored by type", function() return created == restore_count + 5 end)
   local restored = preview.snapshot()
   local restored_kinds = {}
   for _, entry in ipairs(restored) do restored_kinds[entry.kind .. "\0" .. entry.path] = true end
   assert(restored_kinds["pdf\0" .. restore_doc] and restored_kinds["markdown\0" .. restore_doc])
   assert(restored_kinds["image\0" .. restore_image])
   assert(restored_kinds["markdown\0" .. restore_typ])
+  assert(restored_kinds["pdf\0" .. restore_typ])
   vim.env.ZELLIJ_PANE_ID = nil
 
   local broken = root .. "/broken.docx"

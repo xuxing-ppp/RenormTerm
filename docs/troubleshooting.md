@@ -17,15 +17,18 @@ or repair it.
 
 ## A document preview fails
 
-Check the relevant feature in Manager. PDF Preview uses TermPDF, and
-live Typst Preview uses Tinymist and TermPDF. Extended Document Preview
-uses Pandoc 3.8.3 or newer with the `docx`, `pptx`, `xlsx` and `typst`
-readers. Converted PDF output also uses the Typst CLI and TermPDF.
+Check the relevant feature in Manager. PDF Preview uses TermPDF. Typst Static
+Preview uses the Typst CLI and TermPDF. Typst Live Preview uses Tinymist and
+TermPDF. Extended Document Preview uses Pandoc 3.8.3 or newer with the `docx`,
+`pptx`, `xlsx` and `typst` readers; converted PDF output also uses the Typst
+CLI and TermPDF. The Typst Compiler component uses the Typst CLI and does not
+require a preview feature.
 `renorm manage doctor` reports the selected tools and compatibility.
 A conversion failure notification removes the temporary preview; fix or
 re-save the source document and open it again. RenormTerm does not modify the
-source file. The same document can have PDF and Markdown previews, so close
-the specific pane before retrying it.
+source file. The same document can have static/live PDF and Markdown previews,
+so close the specific pane before retrying it. A failed `c c` compilation
+leaves the previous PDF in place and reports the first error.
 
 ## Clipboard read or `"+p` is unavailable
 

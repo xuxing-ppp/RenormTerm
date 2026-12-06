@@ -2,8 +2,8 @@ local M = {}
 
 local filetype = require("renorm.filetype")
 local notify_options = vim.fn.has("nvim-0.12") == 1 and { _truncate = true } or nil
-local labels = { edit = "Edit", pdf = "PDF", markdown = "Markdown", disabled = "Disabled" }
-local valid = { edit = true, pdf = true, markdown = true, disabled = true }
+local labels = { edit = "Edit", pdf = "PDF", live = "Live PDF", markdown = "Markdown", disabled = "Disabled" }
+local valid = { edit = true, pdf = true, live = true, markdown = true, disabled = true }
 local sequence = 0
 
 local function notify(message, level)
@@ -122,7 +122,7 @@ end
 
 function M.preview_mode(path)
   local value = M.get(path)
-  if value == "pdf" or value == "markdown" then
+  if value == "pdf" or value == "live" or value == "markdown" then
     if filetype.preview(path, value) then return value end
   end
   return "auto"
@@ -164,6 +164,7 @@ function M.pick()
       options[#options + 1] = { value = value, label = label(format, value) }
     end
     if format.modes.pdf then add("pdf") end
+    if format.modes.live then add("live") end
     if format.modes.markdown then add("markdown") end
     add("disabled")
     local current = effective(format, values[format.ext])

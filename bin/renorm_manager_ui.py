@@ -856,7 +856,8 @@ class ManagerUI:
     @staticmethod
     def _role_name(role):
         return {"lsp": "Language Server", "formatter": "Formatter",
-                "linter": "Linter", "debugger": "Debugger"}.get(role, role.title())
+                "linter": "Linter", "debugger": "Debugger",
+                "compiler": "Compiler"}.get(role, role.title())
 
 
     def _short_version(self, value):
@@ -3705,10 +3706,16 @@ class ManagerUI:
             affected = plan.get("affected", {})
             if affected.get("features") or affected.get("components"):
                 lines.append(("section", "Affected Components"))
+
+                def dependent(item, label):
+                    disabled = not (item.get("enabled_staged") or item.get("enabled_applied"))
+                    return "hint" if disabled else "warning", label + (
+                        " (disabled)" if disabled else "")
+
                 for item in affected.get("features", []):
-                    lines.append(("warning", item["name"]))
+                    lines.append(dependent(item, item["name"]))
                 for item in affected.get("components", []):
-                    lines.append(("warning", item["label"]))
+                    lines.append(dependent(item, item["label"]))
             if plan.get("dependents"):
                 lines.append(("section", "Affected Packages"))
                 lines.append(("body", ", ".join(plan["dependents"])))

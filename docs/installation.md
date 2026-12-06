@@ -405,7 +405,7 @@ uncommitted edits remain under the developer's control.
 ## Local settings
 
 With the default XDG paths, add the following to
-`~/.config/renormterm/local.lua` to update Typst previews on save.
+`~/.config/renormterm/local.lua` to update Typst Live Preview on save.
 
 ```lua
 vim.g.renorm_typst_save_only = true
