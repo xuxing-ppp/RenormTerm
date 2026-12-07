@@ -11,9 +11,14 @@ import shutil
 import subprocess as sp
 import sys
 import tempfile
+from urllib.parse import urlsplit
 
 
 HOST = "github.com"
+
+
+def ssh_session():
+    return bool(os.environ.get("SSH_CONNECTION"))
 
 
 def command(argv, *, interactive=False, env=None, timeout=30):
@@ -53,20 +58,21 @@ def lookup(endpoint):
     return json.loads(body)
 
 
-def current(name, visibility):
+def current(name, visibility, protocol):
     if not re.fullmatch(r"[a-zA-Z0-9._-]{1,100}", name) or name in (".", ".."):
         raise RuntimeError("Enter a GitHub repository name using letters, digits, dots, hyphens or underscores.")
     if visibility not in ("private", "public"):
         raise RuntimeError("Choose Private or Public.")
+    if protocol not in ("ssh", "https"):
+        raise RuntimeError("Choose SSH or HTTPS as the publishing transport.")
     root = git("rev-parse", "--show-toplevel")
     branch = checked(command(["git", "symbolic-ref", "--quiet", "--short", "HEAD"]),
                      "Switch to a local branch before publishing.")
     commit = checked(command(["git", "rev-parse", "--verify", "HEAD^{commit}"]),
                      "Create the first commit in Lazygit before publishing.")
     account = lookup("user")["login"]
-    protocol = gh("config", "get", "git_protocol", "--host", HOST)
     return dict(root=root, name=name, visibility=visibility, branch=branch, commit=commit,
-                account=account, protocol="ssh" if protocol.stdout.strip() == "ssh" else "https")
+                account=account, protocol=protocol)
 
 
 def repository(spec):
@@ -122,6 +128,77 @@ def remote_url(spec):
     return f"git@{HOST}:{repo}.git" if spec["protocol"] == "ssh" else f"https://{HOST}/{repo}.git"
 
 
+def github_path(path):
+    parts = [part for part in path.strip("/").split("/") if part]
+    if len(parts) != 2:
+        return None
+    owner, repo = parts
+    if repo.lower().endswith(".git"):
+        repo = repo[:-4]
+    if any(re.fullmatch(r"\.+", part) for part in (owner, repo)):
+        return None
+    if not (re.fullmatch(r"[A-Za-z0-9._-]+", owner) and re.fullmatch(r"[A-Za-z0-9._-]+", repo)):
+        return None
+    return owner, repo
+
+
+def github_target(url):
+    try:
+        url = url.strip()
+        if "://" in url:
+            parsed = urlsplit(url)
+            if parsed.scheme.lower() not in ("https", "ssh"):
+                return None
+            if (parsed.hostname or "").lower() not in (HOST, "ssh." + HOST):
+                return None
+            return github_path(parsed.path)
+        scp = re.fullmatch(r"(?:[^@/\s]+@)?([^:/\s]+):(.+)", url)
+        if not scp or scp[1].lower() not in (HOST, "ssh." + HOST):
+            return None
+        return github_path(scp[2])
+    except ValueError:
+        return None
+
+
+def open_url():
+    origin = {}
+    targets = {}
+
+    def key(target):
+        return target[0].casefold(), target[1].casefold()
+
+    for name in git("remote").splitlines():
+        result = command(["git", "remote", "get-url", "--all", name])
+        if result.returncode:
+            continue
+        for url in result.stdout.splitlines():
+            target = github_target(url)
+            if target:
+                targets.setdefault(key(target), target)
+                if name == "origin":
+                    origin.setdefault(key(target), target)
+    if len(origin) == 1:
+        owner, repo = next(iter(origin.values()))
+    elif len(origin) > 1 or len(targets) > 1:
+        raise RuntimeError("More than one GitHub remote is configured. Set the GitHub origin to open.")
+    elif targets:
+        owner, repo = next(iter(targets.values()))
+    else:
+        raise RuntimeError("No GitHub remote is configured. Add a GitHub origin or publish the repository first.")
+    print(f"https://{HOST}/{owner}/{repo}")
+
+
+def protocols():
+    record = read_journal(journal_path())
+    if record:
+        protocol = record["target"]["protocol"]
+        print(f"{protocol}\t{protocol.upper()}")
+        return
+    preferred = gh("config", "get", "git_protocol", "--host", HOST).stdout.strip()
+    for protocol in (["ssh", "https"] if preferred == "ssh" else ["https", "ssh"]):
+        print(f"{protocol}\t{protocol.upper()}")
+
+
 def check_remotes(spec, allow_origin):
     remotes = git("remote").splitlines()
     if not remotes:
@@ -133,20 +210,20 @@ def check_remotes(spec, allow_origin):
     return True
 
 
-def review(name, visibility):
-    spec = current(name, visibility)
+def review(name, visibility, protocol):
+    spec = current(name, visibility, protocol)
     record = read_journal(journal_path())
     if record and record["target"] != target_key(spec):
-        raise RuntimeError("A different publication is pending. Reopen Publish with the original account, name, visibility and branch.")
+        raise RuntimeError("A different publication is pending. Reopen Publish with the original account, name, visibility, transport and branch.")
     check_remotes(spec, record and record.get("id"))
-    label = f"Publish {repository(spec)} · {visibility.title()} · {spec['branch']}"
+    label = f"Publish {repository(spec)} · {visibility.title()} · {spec['protocol'].upper()} · {spec['branch']}"
     if record and not record.get("id"):
         remote = lookup("repos/" + repository(spec))
         if remote:
             check_repository(spec, remote)
             require_empty(spec)
             spec["adopt"] = remote["id"]
-            label = f"Resume using existing empty {repository(spec)} · {visibility.title()} · {spec['branch']}"
+            label = f"Resume using existing empty {repository(spec)} · {visibility.title()} · {spec['protocol'].upper()} · {spec['branch']}"
     value = base64.urlsafe_b64encode(json.dumps(spec).encode()).decode()
     print("cancel\tCancel")
     print(value + "\t" + label)
@@ -160,7 +237,7 @@ def publish(value):
     path = journal_path()
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        spec = current(approved["name"], approved["visibility"])
+        spec = current(approved["name"], approved["visibility"], approved["protocol"])
         if spec != approved:
             raise RuntimeError("The account, worktree or branch changed. Review Publish again.")
         repo = repository(spec)
@@ -195,21 +272,20 @@ def publish(value):
                 raise RuntimeError(f"GitHub has not returned https://{HOST}/{repo} yet. Reopen Publish to check and resume.")
         check_repository(spec, remote)
         write_journal(path, dict(target=target_key(spec), id=remote["id"]))
-        if current(spec["name"], spec["visibility"]) != approved:
+        if current(spec["name"], spec["visibility"], spec["protocol"]) != approved:
             raise RuntimeError(f"https://{HOST}/{repo} is ready. Reopen Publish to verify current Git and account state.")
         if not check_remotes(spec, attached):
             git("remote", "add", "origin", remote_url(spec))
         check_remotes(spec, True)
-        if spec["protocol"] == "https":
-            key = f"credential.https://{HOST}.helper"
-            helper = "!" + shlex.quote(shutil.which("gh")) + " auth git-credential"
-            existing = command(["git", "config", "--local", "--get-all", key]).stdout.splitlines()
-            if helper not in existing:
-                git("config", "--local", "--add", key, "")
-                git("config", "--local", "--add", key, helper)
         branch = "refs/heads/" + spec["branch"]
+        push = ["git", "-c", "push.followTags=false"]
+        if spec["protocol"] == "https":
+            # Authenticate this push with gh without changing the repository's stored helpers.
+            helper = "!" + shlex.quote(shutil.which("gh") or "gh") + " auth git-credential"
+            push += ["-c", f"credential.https://{HOST}.helper=",
+                     "-c", f"credential.https://{HOST}.helper={helper}"]
         # Push the confirmed commit even if an external process advances the ref.
-        result = command(["git", "-c", "push.followTags=false", "push", "--no-mirror",
+        result = command(push + ["push", "--no-mirror",
                           "--recurse-submodules=no", "origin", spec["commit"] + ":" + branch],
                          env=dict(gh_env(), GIT_TERMINAL_PROMPT="0"), timeout=300)
         if result.returncode:
@@ -219,32 +295,47 @@ def publish(value):
         print(f"Published {spec['branch']} to https://{HOST}/{repo}")
 
 
+def login_arguments():
+    args = ["gh", "auth", "login", "--hostname", HOST, "--web"]
+    if ssh_session():
+        # Older gh versions do not know --clipboard; keep the device code in the terminal.
+        help_text = command(["gh", "auth", "login", "--help"], env=gh_env()).stdout
+        if "--clipboard" in help_text:
+            args.append("--clipboard=false")
+    return args
+
+
 def main(action, *args):
     if action == "default-name":
         print(Path(git("rev-parse", "--show-toplevel")).name)
+    elif action == "protocols":
+        protocols()
     elif action == "review":
         review(*args)
     elif action == "publish":
         publish(*args)
     elif action == "login":
         env = dict(gh_env(), GH_PROMPT_DISABLED="1")
+        if ssh_session():
+            env["GH_BROWSER"] = "true"
         print("Open the device URL on your local machine and enter the one-time code.", flush=True)
-        return command(["gh", "auth", "login", "--hostname", HOST, "--web"],
-                       interactive=True, env=env, timeout=900).returncode
+        return command(login_arguments(), interactive=True, env=env, timeout=900).returncode
     elif action in ("status", "switch", "logout"):
         return command(["gh", "auth", action, "--hostname", HOST],
                        interactive=True, env=gh_env(), timeout=300).returncode
     elif action == "open":
-        print(checked(gh("repo", "view", "--json", "url", "--jq", ".url"),
-                      "Could not find the GitHub repository. Check the remote and authentication."))
+        open_url()
     elif action == "prs":
         print(checked(gh("pr", "list", "--json", "number,title,url",
                          "--template", '{{range .}}{{.number}}  {{.title}}\n{{.url}}\n{{end}}'),
                       "Could not list pull requests. Check the remote and authentication.") or "No open pull requests.")
     elif action == "pr-create":
         branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
+        env = gh_env()
+        if ssh_session():
+            env["GH_BROWSER"] = "true"
         return command(["gh", "pr", "create", "--head", branch], interactive=True,
-                       env=gh_env(), timeout=900).returncode
+                       env=env, timeout=900).returncode
     else:
         raise RuntimeError("Unknown GitHub action")
     return 0

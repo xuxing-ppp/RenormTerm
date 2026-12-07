@@ -253,7 +253,8 @@ Local workspaces use the host clipboard, including normal `"+y` and `"+p`.
 Workspaces started over SSH use OSC 52 for writing, so `"+y` reaches the
 terminal client's clipboard. OSC 52 reading is always disabled; use Cmd+V,
 Ctrl+Shift+V, or the terminal's Paste action. In Visual mode, Cmd+C (macOS) and Ctrl+Shift+C (Linux) copy through
-`"+y` when the client forwards the key. See
+`"+y` when the client forwards the key. A Visual yank in the Lazygit window
+returns to terminal input automatically. See
 [clipboard behavior](docs/architecture.md#clipboard).
 
 After an SSH drop, reconnect and open the same folder to return to the
@@ -378,14 +379,23 @@ specific to that file.
 
 Press uppercase `G` for GitHub actions. Over SSH, choose **Log In**, open
 the device URL on your local machine and enter the displayed code. For a
-repository with no remote, choose **Publish to GitHub**. Review the account,
-name, branch and visibility before publishing. Visibility starts at
-**Private**.
+repository with no remote, choose **Publish to GitHub** and pick **SSH** or
+**HTTPS**. Review the account, name, branch, transport and visibility before
+publishing. Visibility starts at **Private**, and a pending publication keeps
+its recorded transport.
 
 Publishing pushes the current committed branch and sets its upstream.
-Use normal Push and Pull afterward. If GitHub created the repository but
-the push failed, reopen **Publish to GitHub** with the same account and
-target. The menu also has pull request actions, URLs and account controls.
+**HTTPS** uses GitHub CLI credentials for that publish only; it does not change
+your Git credential configuration, so configure credentials for normal Push
+and Pull separately. **SSH** uses your SSH configuration. Use normal Push and
+Pull afterward. If GitHub created the repository but the push failed, reopen
+**Publish to GitHub** with the same account and target. The menu also has pull
+request actions, URLs and account controls.
+
+**Open Repository** resolves the GitHub URL from the Git remotes without
+requiring GitHub CLI authentication. Over SSH, clicking a repository or pull
+request URL, or pressing `Ctrl+O`, copies it to the client clipboard instead
+of opening a browser on the workspace host. Visual copy remains available.
 
 ## Project management
 

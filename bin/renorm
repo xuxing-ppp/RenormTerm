@@ -2380,7 +2380,7 @@ def main():
     if action == "_github":
         if not feature_enabled("github"):
             raise RuntimeError("GitHub Integration is disabled. Enable it in RenormTerm Manager")
-        if not shutil.which("gh"):
+        if args[:1] != ["open"] and not shutil.which("gh"):
             raise RuntimeError("GitHub CLI is not installed. Install GitHub Integration in RenormTerm Manager")
         execute(sys.executable, ROOT / "bin/renorm_github.py", *args, env=editor_env())
     if action == "_apply-ignore-rules":

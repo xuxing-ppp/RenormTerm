@@ -1,0 +1,3 @@
+os:
+  copyToClipboardCmd: "printf '\\033]52;c;%s\\a' \"$(printf '%s' {{text}} | base64 | tr -d '\\n')\" > /dev/tty"
+  openLink: "printf '\\033]52;c;%s\\a' \"$(printf '%s' {{link}} | base64 | tr -d '\\n')\" > /dev/tty"

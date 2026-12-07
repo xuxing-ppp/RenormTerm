@@ -1425,6 +1425,72 @@ class GithubTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "account, worktree or branch changed"):
             github.publish(approved)
 
+    def test_https_publish_scopes_gh_helper_to_the_push(self):
+        self.spec["protocol"] = "https"
+        success = SimpleNamespace(returncode=0)
+        with patch.object(github, "lookup", side_effect=[None, self.remote, self.remote]), \
+                patch.object(github, "command", return_value=success) as run, \
+                patch.object(github.shutil, "which", return_value="/bin/gh"):
+            github.publish(self.approved())
+        push = run.call_args_list[-1].args[0]
+        self.assertIn("credential.https://github.com.helper=", push)
+        self.assertIn("credential.https://github.com.helper=!/bin/gh auth git-credential", push)
+        self.assertFalse([call for call in self.git.call_args_list
+                          if call.args and call.args[0] == "config"])
+
+    def test_review_names_the_transport(self):
+        output = StringIO()
+        with redirect_stdout(output):
+            github.review("nested", "private", "ssh")
+        self.assertIn("SSH", output.getvalue())
+
+    def test_protocol_menu_offers_both_and_pins_a_pending_publication(self):
+        def menu():
+            output = StringIO()
+            with redirect_stdout(output):
+                github.protocols()
+            return output.getvalue().splitlines()
+
+        with patch.object(github, "gh", return_value=SimpleNamespace(stdout="ssh\n")):
+            self.assertEqual(menu(), ["ssh\tSSH", "https\tHTTPS"])
+        with patch.object(github, "gh", return_value=SimpleNamespace(stdout="")):
+            self.assertEqual(menu(), ["https\tHTTPS", "ssh\tSSH"])
+        with patch.object(github, "read_journal", return_value={"target": self.spec}):
+            self.assertEqual(menu(), ["ssh\tSSH"])
+
+    def test_ssh_login_disables_device_code_clipboard_when_supported(self):
+        supported = SimpleNamespace(returncode=0, stdout="  --clipboard\n", stderr="")
+        login = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with patch.object(github, "ssh_session", return_value=True), \
+                patch.object(github, "gh_env", return_value={}), \
+                patch.object(github, "command", side_effect=[supported, login]) as run, \
+                redirect_stdout(StringIO()):
+            github.main("login")
+        self.assertEqual(run.call_count, 2)
+        self.assertIn("--clipboard=false", run.call_args_list[-1].args[0])
+        self.assertEqual(run.call_args_list[-1].kwargs["env"]["GH_BROWSER"], "true")
+
+    def test_ssh_login_keeps_older_gh_versions_working(self):
+        unsupported = SimpleNamespace(returncode=0, stdout="  --web\n", stderr="")
+        login = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with patch.object(github, "ssh_session", return_value=True), \
+                patch.object(github, "gh_env", return_value={}), \
+                patch.object(github, "command", side_effect=[unsupported, login]) as run, \
+                redirect_stdout(StringIO()):
+            github.main("login")
+        self.assertNotIn("--clipboard=false", run.call_args_list[-1].args[0])
+
+    def test_local_login_keeps_the_browser_flow(self):
+        login = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with patch.object(github, "ssh_session", return_value=False), \
+                patch.object(github, "gh_env", return_value={}), \
+                patch.object(github, "command", return_value=login) as run, \
+                redirect_stdout(StringIO()):
+            github.main("login")
+        self.assertEqual(run.call_count, 1)
+        self.assertNotIn("--clipboard=false", run.call_args_list[0].args[0])
+        self.assertNotIn("GH_BROWSER", run.call_args_list[0].kwargs["env"])
+
     def test_cancel_has_no_side_effects(self):
         github.publish("cancel")
         self.git.assert_not_called()
@@ -1438,6 +1504,64 @@ class GithubTests(unittest.TestCase):
         with patch.object(github, "lookup", return_value=self.remote):
             with self.assertRaisesRegex(RuntimeError, "already exists"):
                 github.publish(self.approved())
+
+
+class RemoteResolutionTests(unittest.TestCase):
+    def resolve(self, urls):
+        def run(argv, **kwargs):
+            return SimpleNamespace(returncode=0, stdout="\n".join(urls[argv[-1]]) + "\n")
+        output = StringIO()
+        with patch.object(github, "git", return_value="\n".join(urls)), \
+                patch.object(github, "command", side_effect=run), redirect_stdout(output):
+            github.open_url()
+        return output.getvalue().strip()
+
+    def test_recognizes_https_and_ssh_forms_without_credentials_or_suffix(self):
+        for url in ("https://token@github.com/Owner/Repo.git",
+                    "git@github.com:Owner/Repo.git",
+                    "ssh://git@github.com/Owner/Repo.git",
+                    "ssh://git@ssh.github.com:443/Owner/Repo.git",
+                    "https://github.com/Owner/Repo"):
+            with self.subTest(url=url):
+                self.assertEqual(self.resolve({"origin": [url]}), "https://github.com/Owner/Repo")
+
+    def test_prefers_a_github_origin_and_accepts_one_distinct_target(self):
+        self.assertEqual(self.resolve({"origin": ["https://github.com/One/Repo"],
+                                       "backup": ["git@github.com:Two/Other.git"]}),
+                         "https://github.com/One/Repo")
+        self.assertEqual(self.resolve({"a": ["git@github.com:One/Repo.git"],
+                                       "b": ["ssh://git@github.com/One/Repo"]}),
+                         "https://github.com/One/Repo")
+
+    def test_case_variants_are_one_target_and_keep_the_preferred_spelling(self):
+        self.assertEqual(self.resolve({"origin": ["https://github.com/Owner/Repo"],
+                                       "backup": ["git@github.com:owner/repo.git"]}),
+                         "https://github.com/Owner/Repo")
+        self.assertEqual(self.resolve({"a": ["https://github.com/Owner/Repo"],
+                                       "b": ["https://github.com/owner/repo"]}),
+                         "https://github.com/Owner/Repo")
+
+    def test_malformed_secondary_urls_do_not_hide_a_valid_origin(self):
+        self.assertEqual(self.resolve({"origin": ["https://github.com/Owner/Repo"],
+                                       "bad": ["https://[::1/Repo"]}),
+                         "https://github.com/Owner/Repo")
+
+    def test_suffix_removal_revalidates_the_path(self):
+        for url in ("https://github.com/Owner/...git",
+                    "https://github.com/Owner/....git"):
+            with self.subTest(url=url):
+                with self.assertRaisesRegex(RuntimeError, "No GitHub remote"):
+                    self.resolve({"origin": [url]})
+
+    def test_reports_missing_and_ambiguous_targets(self):
+        for urls, message in (({"origin": ["https://gitlab.com/One/Repo.git"]}, "No GitHub remote"),
+                              ({"upstream": ["https://github.com/One/Repo"],
+                                "backup": ["https://github.com/Two/Repo"]}, "More than one GitHub remote"),
+                              ({"origin": ["https://github.com/One/Repo",
+                                           "https://github.com/Two/Repo"]}, "More than one GitHub remote")):
+            with self.subTest(urls=urls):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.resolve(urls)
 
 
 class ConfirmationTests(unittest.TestCase):

@@ -51,9 +51,16 @@ customCommands:
               - name: Public
                 value: public
           - type: menuFromCommand
+            title: Publish transport
+            key: Protocol
+            command: renorm _github protocols
+            filter: '^(\S+)\t(.+)$'
+            valueFormat: '{{ .group_1 }}'
+            labelFormat: '{{ .group_2 }}'
+          - type: menuFromCommand
             title: Confirm GitHub publication
             key: Confirm
-            command: 'renorm _github review {{.Form.Name | quote}} {{.Form.Visibility | quote}}'
+            command: 'renorm _github review {{.Form.Name | quote}} {{.Form.Visibility | quote}} {{.Form.Protocol | quote}}'
             filter: '^(\S+)\t(.+)$'
             valueFormat: '{{ .group_1 }}'
             labelFormat: '{{ .group_2 }}'
