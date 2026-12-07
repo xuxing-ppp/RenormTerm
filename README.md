@@ -377,7 +377,7 @@ panel, lowercase `i` acts on the selected file. **Move** between
 `.gitignore` and `.git/info/exclude` is available for a literal rule
 specific to that file.
 
-Press uppercase `G` for GitHub actions. Over SSH, choose **Log In**, open
+Press uppercase `X` for GitHub actions. Over SSH, choose **Log In**, open
 the device URL on your local machine and enter the displayed code. For a
 repository with no remote, choose **Publish to GitHub** and pick **SSH** or
 **HTTPS**. Review the account, name, branch, transport and visibility before

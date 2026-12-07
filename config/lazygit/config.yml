@@ -31,7 +31,7 @@ customCommands:
     command: 'renorm _apply-ignore-rules {{ if eq .Form.Selection "view" }}view{{ else }}apply {{ .Form.Selection | quote }}{{ end }}'
     output: popup
     outputTitle: Ignored files
-  - key: 'G'
+  - key: 'X'
     description: 'GitHub'
     commandMenu:
       - key: 'p'
