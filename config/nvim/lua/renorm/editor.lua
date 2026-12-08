@@ -45,6 +45,7 @@ function M.setup()
   local servers = require("renorm.features").lsp_servers()
   vim.lsp.enable(servers or { "bashls", "clangd", "jsonls", "lua_ls", "marksman", "pyright",
     "ruff", "taplo", "tinymist" })
+  require("renorm.tinymist").setup()
 
   vim.api.nvim_create_autocmd("FileType", {
     pattern = { "bash", "sh", "c", "cpp", "cuda", "diff", "json", "lua", "markdown", "python", "toml", "typst" },

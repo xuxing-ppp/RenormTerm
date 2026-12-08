@@ -95,21 +95,28 @@ local function cleanup_source(current)
   current.source = nil
 end
 
-local function maybe_release_preview_service()
+function M.requires_tinymist()
   for _, current in pairs(instances) do
-    if not current.closed and current.backend == "watch" then return end
+    if not current.closed and current.backend == "watch" then return true end
   end
-  if next(exports) then return end
+  if next(exports) then return true end
   for _, record in ipairs(queued) do
-    if record.kind == "watch" then return end
+    if record.kind == "watch" then return true end
   end
-  -- A language component or a legacy all-enabled config owns its client.
-  if features.language("typst", "lsp") then return end
-  for id in pairs(owned_clients) do
-    local client = vim.lsp.get_client_by_id(id)
-    if client then pcall(function() client:stop(1000) end) end
-    owned_clients[id] = nil
+  return false
+end
+
+local function maybe_release_preview_service()
+  if M.requires_tinymist() then return end
+  -- A language component owns its client; release only preview-scoped clients.
+  if not features.language("typst", "lsp") then
+    for id in pairs(owned_clients) do
+      local client = vim.lsp.get_client_by_id(id)
+      if client then pcall(function() client:stop(1000) end) end
+      owned_clients[id] = nil
+    end
   end
+  require("renorm.tinymist").cleanup()
 end
 
 local function dispose(current)

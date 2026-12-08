@@ -53,6 +53,7 @@ config/nvim/lua/renorm/project.lua
 config/nvim/lua/renorm/settings.lua
 config/nvim/lua/renorm/sync.lua
 config/nvim/lua/renorm/terminals.lua
+config/nvim/lua/renorm/tinymist.lua
 config/nvim/lua/renorm/trash.lua
 config/nvim/lua/renorm/truncate.lua
 config/nvim/lua/renorm/welcome.lua

@@ -166,11 +166,17 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         if lsp_disabled:
             wait("Live preview acquired Tinymist without the Typst LSP component",
                  lambda: tinymist_clients() >= 1)
+        else:
+            wait("Live preview uses the editor Tinymist client",
+                 lambda: tinymist_clients() >= 1)
         time.sleep(.3)
         keys(b"q")
         wait("Typst closed independently", lambda: len(preview_panes()) == 3)
         if lsp_disabled:
             wait("Live preview released the preview-only Tinymist client",
+                 lambda: tinymist_clients() == 0)
+        else:
+            wait("Closing the last live preview released Tinymist with no Typst buffer",
                  lambda: tinymist_clients() == 0)
         open_file(pdf)
         wait("Repeated PDF focuses the exact pane", lambda: (p := preview_focused()) and p["id"] == document["id"])

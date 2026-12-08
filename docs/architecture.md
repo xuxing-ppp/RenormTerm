@@ -159,9 +159,10 @@ only.
 Typst live preview uses the Typst language client when its Language Server
 component is enabled. Otherwise it starts a Tinymist client scoped to the
 preview's hidden source buffer and stops that client after the last live
-preview and any in-flight export finish. Static preview and persistent
-compilation never start Tinymist. Feature tools only describe packages; they do
-not activate an LSP.
+preview and any in-flight export finish. When the language component owns the
+client, it stops after the last Typst editing buffer closes unless a live
+preview still needs it. Static preview and persistent compilation never start
+Tinymist. Feature tools only describe packages; they do not activate an LSP.
 
 ## Typst source/PDF synchronization
 

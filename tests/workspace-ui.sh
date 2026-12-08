@@ -94,7 +94,10 @@ RENORM_TEST_YANK_LUA="$repo/tests/yank-restore.lua" \
     nvim --headless -i NONE -n -u NONE -c 'lua dofile(vim.env.RENORM_TEST_YANK_LUA)'
 RENORM_TEST_SYNC_LUA="$repo/tests/sync-unit.lua" \
     nvim --headless -i NONE -n -u NONE -c "set rtp+=$repo/config/nvim" \
-    -c 'lua dofile(vim.env.RENORM_TEST_SYNC_LUA)' -c qa
+    -c 'lua local ok, err = xpcall(dofile, debug.traceback, vim.env.RENORM_TEST_SYNC_LUA); if not ok then io.stderr:write(err, "\n"); vim.cmd.cquit() end; vim.cmd("qa!")'
+RENORM_TEST_TINYMIST_LUA="$repo/tests/tinymist-lifecycle.lua" \
+    nvim --headless -i NONE -n -u NONE -c "set rtp+=$repo/config/nvim" \
+    -c 'lua local ok, err = xpcall(dofile, debug.traceback, vim.env.RENORM_TEST_TINYMIST_LUA); if not ok then io.stderr:write(err, "\n"); vim.cmd.cquit() end; vim.cmd("qa!")'
 rm -f -- "$temp/state/layout.json"
 
 if [[ $(uname -s) == Darwin ]]; then
@@ -322,5 +325,5 @@ for key in Q o; do
 done
 RENORM_ROOT="$repo" RENORM_TEST_FEATURES_LUA="$repo/tests/features-config.lua" \
     nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
-    -c 'lua dofile(vim.env.RENORM_TEST_FEATURES_LUA)'
+    -c 'lua local ok, err = xpcall(dofile, debug.traceback, vim.env.RENORM_TEST_FEATURES_LUA); if not ok then io.stderr:write(err, "\n"); vim.cmd.cquit() end'
 test ! -e "$temp/project/.nvimlog"
