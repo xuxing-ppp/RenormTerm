@@ -296,7 +296,7 @@ else:
     print("Darwin Forget removed recovery without stopping the detached test process.")
 
     expression = """luaeval("vim.b.renorm_terminal_id or ''")"""
-    manager.editor(second_name, """luaeval("require('renorm.terminals').action('terminal')")""")
+    manager.editor(second_name, """luaeval("require('renorm.terminals').action('terminal_persistent')")""")
     wait("The editor terminal did not open", lambda: manager.editor(second_name, expression))
     visible = manager.editor(second_name, expression)
     def pinned():
@@ -318,7 +318,7 @@ else:
     wait("Exited terminal tab was retained", visible_exited)
     wait("Exited terminal remained in the layout",
          lambda: visible not in manager.layout_terminal_ids(manager.read_json(manager.path(second_name) / "layout.json")))
-    manager.editor(second_name, """luaeval("require('renorm.terminals').action('terminal')")""")
+    manager.editor(second_name, """luaeval("require('renorm.terminals').action('terminal_persistent')")""")
     wait("Second editor terminal did not open", lambda: manager.editor(second_name, expression))
     saved_id = manager.editor(second_name, expression)
     wait("Saved terminal never became idle", lambda: "IDLE" in command("ls", "-a"))
@@ -387,7 +387,7 @@ else:
 
     # Closing a busy terminal uses the verified pane, including when the shell
     # itself is executing a builtin and has no foreground child.
-    manager.editor(second_name, """luaeval("require('renorm.terminals').action('terminal')")""")
+    manager.editor(second_name, """luaeval("require('renorm.terminals').action('terminal_persistent')")""")
     busy_id = wait("Terminal did not open for explicit close", lambda: manager.editor(second_name, expression))
     manager.tmux("send-keys", "-t", "=" + busy_id + ":", "read batch_answer", "Enter")
     wait("Terminal did not become busy", lambda: manager.task_state(busy_id, manager.live()[busy_id]) == "BUSY")
@@ -395,7 +395,7 @@ else:
         manager.close_terminal(busy_id, second_name)
     assert confirm.called
     wait("The confirmed busy terminal did not close", lambda: command("_terminal_list", second_name) == "[]")
-    manager.editor(second_name, """luaeval("require('renorm.terminals').action('terminal')")""")
+    manager.editor(second_name, """luaeval("require('renorm.terminals').action('terminal_persistent')")""")
     stop_id = wait("Terminal did not open for Stop", lambda: manager.editor(second_name, expression))
     manager.tmux("send-keys", "-t", "=" + stop_id + ":", "read batch_answer", "Enter")
     wait("Stop fixture did not become busy", lambda: manager.task_state(stop_id, manager.live()[stop_id]) == "BUSY")

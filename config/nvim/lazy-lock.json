@@ -39,6 +39,10 @@
     "branch": "main",
     "commit": "7caec274fd19c12b55902a5b795100d21531391f"
   },
+  "nvim-web-devicons": {
+    "branch": "master",
+    "commit": "5b9067899ee6a2538891573500e8fd6ff008440f"
+  },
   "render-markdown.nvim": {
     "branch": "main",
     "commit": "a67f826164c38c836fc6060f32b275c4c43317a7"

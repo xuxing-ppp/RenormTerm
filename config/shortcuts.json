@@ -20,6 +20,7 @@
     ["t t","terminal","New Terminal Tab","Editor workspace"],
     ["t r","terminal_right","New Terminal to the Right","Editor workspace"],
     ["t b","terminal_below","New Terminal Below","Editor workspace"],
+    ["t T","terminal_persistent","New Persistent Terminal Tab","Editor workspace"],
     ["t h","history","Terminal History","Focused terminal"],
     ["t p","terminal_pin","Toggle Terminal Pin","Focused terminal"],
     ["l r","split_right","Split Right","Editor workspace"],

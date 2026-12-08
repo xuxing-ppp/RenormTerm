@@ -15,9 +15,28 @@ local tab_press
 local tab_order = {}
 local history_request
 local focused_win, focused_buf
+local titles = {}
+local title_scheduled
+local quiet_input
 
-local function input_terminal(buf)
-  return vim.b[buf].renorm_client and not vim.b[buf].renorm_closed and vim.bo[buf].buftype == "terminal"
+-- The attach client of a persistent terminal is alive in this buffer.
+local function persistent(buf)
+  return api.nvim_buf_is_valid(buf) and vim.bo[buf].buftype == "terminal"
+    and vim.b[buf].renorm_client and not vim.b[buf].renorm_closed
+end
+
+-- A user terminal buffer owned directly by Neovim: RenormTerm-created or raw
+-- :terminal. Auxiliary terminals are unlisted and stay out of the tab model.
+local function native(buf)
+  return type(buf) == "number" and api.nvim_buf_is_valid(buf) and vim.bo[buf].buflisted
+    and vim.bo[buf].buftype == "terminal" and not vim.b[buf].renorm_terminal_id
+end
+
+-- Any live terminal that can accept input. Liveness is tracked from TermClose
+-- so input and focus paths need no job-status queries.
+local function terminal(buf)
+  return api.nvim_buf_is_valid(buf) and vim.bo[buf].buftype == "terminal"
+    and not vim.b[buf].renorm_closed and (vim.b[buf].renorm_client or native(buf))
 end
 
 local function is_normal(mode)
@@ -25,7 +44,7 @@ local function is_normal(mode)
 end
 
 local function resume_if_idle(buf)
-  if input_terminal(buf) and not vim.b[buf].renorm_browsing and is_normal(api.nvim_get_mode().mode) then
+  if terminal(buf) and not vim.b[buf].renorm_browsing and is_normal(api.nvim_get_mode().mode) then
     vim.cmd.startinsert()
   end
 end
@@ -40,7 +59,7 @@ local function resume_input(win, buf, from_tree)
 end
 
 function M.prepare_tree_resume(win, buf)
-  if pointer or tab_press or api.nvim_win_get_config(win).relative ~= "" or not input_terminal(buf)
+  if pointer or tab_press or api.nvim_win_get_config(win).relative ~= "" or not terminal(buf)
     or not is_normal(api.nvim_get_mode().mode) then return end
   -- Clear browsing from before the focus change. A later Normal-mode request
   -- must survive the deferred resume.
@@ -265,6 +284,7 @@ local function update(items)
   for id, buf in pairs(old) do
     if not new_records[id] then
       old[id] = nil
+      titles[id] = nil
       if api.nvim_buf_is_valid(buf) then remove(buf) end
     end
   end
@@ -293,9 +313,214 @@ function M.refresh()
   return 1
 end
 
+-- Sanitize application-provided titles before they reach the statusline.
+-- Bufferline escapes "%" itself; this removes control characters and bounds
+-- the rendered width.
+local function title_text(value)
+  if type(value) ~= "string" then return end
+  value = vim.trim(value:gsub("%c", " "):gsub("%s+", " "))
+  if value == "" then return end
+  if #value > 48 and vim.fn.strdisplaywidth(value) > 64 then
+    local count = vim.fn.strchars(value)
+    while count > 1 and vim.fn.strdisplaywidth(vim.fn.strcharpart(value, 0, count)) > 63 do
+      count = count - 1
+    end
+    value = vim.fn.strcharpart(value, 0, count) .. "…"
+  end
+  return value
+end
+
+-- Default titles are placeholders: term:// URLs and the tmux pane hostname.
+local function meaningful(value)
+  value = title_text(value)
+  if not value or value:sub(1, 7) == "term://" or value == vim.uv.os_gethostname() then return end
+  return value
+end
+
+local function native_label(buf)
+  return title_text(vim.b[buf].renorm_name) or meaningful(vim.b[buf].term_title) or "Terminal"
+end
+
+local function dynamic_title(buf)
+  local id = identifier(buf)
+  if id then return meaningful(titles[id]) end
+  return meaningful(vim.b[buf].term_title)
+end
+
+-- Manual name, then meaningful dynamic title, then a stable default.
+local function display_name(buf)
+  local id = identifier(buf)
+  if id then
+    local row = records[id]
+    if not row then return nil end
+    local manual = not row.name_auto and title_text(row.name)
+    return manual or dynamic_title(buf) or title_text(row.name) or "Terminal", row.pinned
+  end
+  if native(buf) then return native_label(buf), false end
+end
+
 function M.name(buf)
-  local row = records[identifier(buf)]
-  return row and (row.name .. (row.pinned and " ⚑" or "")) or nil
+  local label, pinned = display_name(buf)
+  if not label then return nil end
+  return label .. (pinned and " ⚑" or "")
+end
+
+-- Presentation only. The terminal type icon/prefix and the Pin flag are never
+-- part of the terminal name, records, identifiers or layout references.
+local NATIVE_ICON = "\u{f120}"
+local PERSISTENT_ICON = "\u{f233}"
+
+local function tab_icons()
+  return vim.g.renorm_tab_icons == true or vim.g.renorm_tab_icons == 1
+end
+
+-- Take at most `cells` display columns from an edge of a string without
+-- splitting a character. Wide (CJK) characters therefore never break.
+local function take_start(text, cells)
+  if cells <= 0 then return "" end
+  local limit = vim.fn.strchars(text)
+  while limit > 0 and vim.fn.strdisplaywidth(vim.fn.strcharpart(text, 0, limit)) > cells do
+    limit = limit - 1
+  end
+  return vim.fn.strcharpart(text, 0, limit)
+end
+
+local function take_end(text, cells)
+  if cells <= 0 then return "" end
+  local start = vim.fn.strchars(text)
+  while start > 0 and vim.fn.strdisplaywidth(vim.fn.strcharpart(text, start - 1)) > cells do
+    start = start - 1
+  end
+  return vim.fn.strcharpart(text, start)
+end
+
+-- File names keep their extension and are cut in the middle.
+local function fit_file(text, room)
+  if room <= 0 then return "" end
+  if vim.fn.strdisplaywidth(text) <= room then return text end
+  local stem, ext = text:match("^(.*)%.([%w]+)$")
+  if stem and stem ~= "" and #ext <= 8 then
+    local suffix = "." .. ext
+    local rest = room - vim.fn.strdisplaywidth(suffix) - 1
+    if rest >= 2 then
+      local head = math.max(1, math.ceil(rest * 0.6))
+      local tail = rest - head
+      if tail >= 1 then
+        return take_start(stem, head) .. "…" .. take_end(stem, tail) .. suffix
+      end
+    end
+  end
+  local rest = room - 1
+  if rest <= 0 then return "…" end
+  local head = math.max(1, math.ceil(rest * 0.6))
+  local tail = rest - head
+  if tail < 1 then return take_start(text, rest) .. "…" end
+  return take_start(text, head) .. "…" .. take_end(text, tail)
+end
+
+-- Terminal titles have no extension; keep the leading context.
+local function fit_title(text, room)
+  if room <= 0 then return "" end
+  if vim.fn.strdisplaywidth(text) <= room then return text end
+  return take_start(text, room - 1) .. "…"
+end
+
+-- Width per tab. The active tab receives what is left after a modest base
+-- for the others, so switching tabs swaps budgets without widening the bar.
+local function tab_budget(buf)
+  local count = 0
+  for _, candidate in ipairs(api.nvim_list_bufs()) do
+    if is_tab(candidate) then count = count + 1 end
+  end
+  if count == 0 then return 18 end
+  local overhead = tab_icons() and 8 or 6
+  local available = vim.o.columns - overhead * count - 4
+  local base = math.max(10, math.min(18, math.floor((available - 10) / count)))
+  local active = math.max(base, math.min(60, available - base * (count - 1)))
+  return api.nvim_get_current_buf() == buf and active or base
+end
+
+-- Bufferline groups tabs by their display name. Fitted labels can collide, so
+-- its ancestor prefixes would come from unrelated paths (and from term://
+-- paths for terminals). Prefixes are disabled; real duplicate file basenames
+-- are disambiguated here from their paths instead.
+local function file_tabs()
+  local files = {}
+  for _, candidate in ipairs(api.nvim_list_bufs()) do
+    if is_tab(candidate) and not identifier(candidate) and not native(candidate) then
+      local name = api.nvim_buf_get_name(candidate)
+      if name ~= "" then
+        local directory = vim.fn.isdirectory(name) == 1
+        files[candidate] = {
+          path = name,
+          base = vim.fn.fnamemodify(name, ":t") .. (directory and "/" or ""),
+        }
+      end
+    end
+  end
+  return files
+end
+
+local function parent_prefix(path, depth)
+  local parts = vim.split(path, "/", { plain = true })
+  local start = #parts - depth
+  if start < 1 then return end
+  local selected = {}
+  for index = start, #parts - 1 do selected[#selected + 1] = parts[index] end
+  if #selected == 0 then return end
+  return table.concat(selected, "/")
+end
+
+local function duplicate_prefix(buf, files)
+  local info = files[buf]
+  if not info then return end
+  local rivals = {}
+  for other, candidate in pairs(files) do
+    if other ~= buf and candidate.base == info.base then rivals[#rivals + 1] = candidate end
+  end
+  if #rivals == 0 then return end
+  for depth = 1, #vim.split(info.path, "/", { plain = true }) - 1 do
+    local prefix = parent_prefix(info.path, depth)
+    if prefix then
+      local unique = vim.iter(rivals):all(function(candidate)
+        return parent_prefix(candidate.path, depth) ~= prefix
+      end)
+      if unique then return prefix .. "/" end
+    end
+  end
+end
+
+function M.tab_label(buf)
+  if not is_tab(buf) then return nil end
+  local budget = tab_budget(buf)
+  local id = identifier(buf)
+  if id or native(buf) then
+    local label, pinned = display_name(buf)
+    label = label or "Terminal"
+    local prefix = ""
+    if id then
+      prefix = tab_icons() and (PERSISTENT_ICON .. " ") or "[P] "
+    elseif tab_icons() then
+      prefix = NATIVE_ICON .. " "
+    end
+    local suffix = pinned and " ⚑" or ""
+    local room = math.max(1, budget - vim.fn.strdisplaywidth(prefix) - vim.fn.strdisplaywidth(suffix))
+    return prefix .. fit_title(label, room) .. suffix
+  end
+  local name = api.nvim_buf_get_name(buf)
+  local shown = name ~= "" and vim.fn.fnamemodify(name, ":t") or "[No Name]"
+  if name ~= "" then
+    local prefix = duplicate_prefix(buf, file_tabs())
+    if prefix then shown = prefix .. shown end
+  end
+  if vim.fn.isdirectory(name) == 1 then shown = shown .. "/" end
+  return fit_file(shown, math.max(1, budget))
+end
+
+-- Terminal glyphs live in the fitted label. Files keep Bufferline's optional
+-- icon provider; text-only mode disables icons entirely.
+function M.tab_icon(opts)
+  if not tab_icons() or opts.type == "terminal" then return "" end
 end
 
 local function default_sort(a, b)
@@ -385,7 +610,7 @@ function M.select(id, remote)
   end
   api.nvim_set_current_win(target)
   api.nvim_win_set_buf(target, buf)
-  if input_terminal(buf) then
+  if terminal(buf) then
     vim.b[buf].renorm_browsing = nil
     resume_input(target, buf)
   end
@@ -413,8 +638,9 @@ local function switch_tab()
     if id then
       local kind = #vim.fn.win_findbuf(buf) > 0 and "Terminal" or "Background terminal"
       label = kind .. " · " .. (M.name(buf) or id)
-    elseif vim.bo[buf].buftype == "terminal" then
-      label = "Terminal · " .. file_label(buf)
+    elseif native(buf) then
+      local kind = #vim.fn.win_findbuf(buf) > 0 and "Terminal" or "Background terminal"
+      label = kind .. " · " .. (M.name(buf) or "Terminal")
     else
       label = "File · " .. file_label(buf)
     end
@@ -448,6 +674,57 @@ local function new_terminal(direction)
       M.select(id)
     end)
   end)
+end
+
+local function native_command()
+  local config = vim.env.RENORM_CONFIG
+  if config then
+    local rc = vim.fs.dirname(config) .. "/shell/rc.bash"
+    if vim.fn.filereadable(rc) == 1 then return { "bash", "--rcfile", rc, "-i" }, rc end
+  end
+  return vim.split(vim.o.shell, "%s+", { trimempty = true })
+end
+
+-- A native terminal is an ordinary Neovim terminal buffer. It has no id, no
+-- registry record and no Shell marker; only the tab model and display name.
+local function native_terminal(direction)
+  if not workspace then
+    vim.notify("Open a RenormTerm workspace to start a terminal", vim.log.levels.WARN)
+    return
+  end
+  local target = editor_window()
+  if not target or (zoom and not unzoom()) then return end
+  api.nvim_set_current_win(target)
+  local win = target
+  if direction then
+    win = split(direction, welcome.empty())
+    if not win then return end
+  end
+  local buf = api.nvim_create_buf(true, false)
+  api.nvim_win_set_buf(win, buf)
+  vim.bo[buf].bufhidden = "hide"
+  vim.bo[buf].scrollback = 10000
+  local command, rc = native_command()
+  local env = {}
+  if rc and not vim.env.RENORM_ROOT then
+    env.RENORM_ROOT = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(rc)))
+  end
+  local python = package.loaded["venv-selector"]
+  local venv = python and python.venv()
+  if venv and venv ~= "" then env.RENORM_PYTHON_ENV = venv end
+  local ok, job = pcall(api.nvim_buf_call, buf, function()
+    return vim.fn.termopen(command, { cwd = require("renorm.project").root(), env = env })
+  end)
+  if not ok or type(job) ~= "number" or job <= 0 then
+    if api.nvim_buf_is_valid(buf) then api.nvim_buf_delete(buf, { force = true }) end
+    if win ~= target and api.nvim_win_is_valid(win) then pcall(api.nvim_win_close, win, true) end
+    vim.notify(ok and "Could not start the terminal" or tostring(job), vim.log.levels.ERROR)
+    return
+  end
+  vim.b[buf].renorm_native = true
+  track(win)
+  M.schedule_save()
+  vim.cmd.startinsert()
 end
 
 local close_files
@@ -531,17 +808,53 @@ local function show_history(scroll, entry_mode)
   if not job then unavailable() end
 end
 
+local function native_history()
+  local buf = api.nvim_get_current_buf()
+  if not native(buf) then return end
+  if api.nvim_get_mode().mode == "t" then vim.cmd.stopinsert() end
+  vim.b[buf].renorm_browsing = true
+  vim.cmd.redrawtabline()
+end
+
+local function history(buf, entry_mode)
+  buf = buf or api.nvim_get_current_buf()
+  if identifier(buf) then return show_history(false, entry_mode) end
+  if native(buf) then
+    if buf ~= api.nvim_get_current_buf() then M.click(buf) end
+    return native_history()
+  end
+  vim.notify("Terminal history requires a focused terminal", vim.log.levels.INFO)
+end
+
 function M.pin(buf)
-  local id = identifier(type(buf) == "number" and buf or api.nvim_get_current_buf())
-  if id then call({ "_terminal_pin", id }, M.refresh) end
+  buf = type(buf) == "number" and buf or api.nvim_get_current_buf()
+  local id = identifier(buf)
+  if id then return call({ "_terminal_pin", id }, M.refresh) end
+  if native(buf) then
+    vim.notify("Pin is available only for persistent terminals.", vim.log.levels.INFO)
+  end
 end
 
 function M.rename(buf)
-  local id = identifier(type(buf) == "number" and buf or api.nvim_get_current_buf())
-  if not id or not records[id] then return end
+  buf = type(buf) == "number" and buf or api.nvim_get_current_buf()
+  local id = identifier(buf)
   local context = M.input_context()
-  dialog.input({ prompt = "Terminal name", default = records[id].name }, function(name)
-    if name then call({ "_terminal_rename", id, name }, M.refresh) end
+  if id then
+    local row = records[id]
+    if not row then return end
+    dialog.input({ prompt = "Terminal name", default = not row.name_auto and row.name or "" }, function(name)
+      if name ~= nil then call({ "_terminal_rename", id, name }, M.refresh) end
+      require("renorm.menu").restore(context)
+    end)
+    return
+  end
+  if not native(buf) then return end
+  dialog.input({ prompt = "Terminal name", default = vim.b[buf].renorm_name or "" }, function(name)
+    if name ~= nil then
+      name = vim.fn.strcharpart(vim.trim((name:gsub("%c", " "))), 0, 80)
+      vim.b[buf].renorm_name = name ~= "" and name or nil
+      vim.cmd.redrawtabline()
+    end
     require("renorm.menu").restore(context)
   end)
 end
@@ -621,6 +934,16 @@ function M.modified()
   return vim.json.encode(modified)
 end
 
+-- Number of terminal processes whose exit destroys work when the workspace
+-- closes. Liveness comes from TermClose, so this never inspects processes.
+function M.native_count()
+  local count = 0
+  for _, buf in ipairs(api.nvim_list_bufs()) do
+    if native(buf) and not vim.b[buf].renorm_closed then count = count + 1 end
+  end
+  return count
+end
+
 function M.save(input)
   local expected = vim.json.decode(input)
   if M.modified() ~= expected then return 0 end
@@ -674,13 +997,22 @@ function M.save_layout()
     local size = zoom and zoom.sizes[win]
     if not size and not main(win) then return end
     local buf = api.nvim_win_get_buf(win)
-    local data = reference(buf) or {}
-    if data.file then data.cursor = api.nvim_win_get_cursor(win) end
-    data.members = {}
+    local refs = {}
     for _, member in ipairs(members[win] or {}) do
       local ref = reference(member)
-      if ref then table.insert(data.members, ref) end
+      if ref then refs[#refs + 1] = ref end
     end
+    local data = reference(buf)
+    if not data and native(buf) then
+      -- Native terminals are never restored. Keep the split only when another
+      -- tab can take its place; a native-only view is pruned.
+      local candidate = refs[1]
+      if not candidate then return end
+      data = candidate.id and { id = candidate.id } or { file = candidate.file }
+    end
+    data = data or {}
+    if data.file then data.cursor = api.nvim_win_get_cursor(win) end
+    data.members = refs
     return { "leaf", data, size and size[1] or api.nvim_win_get_width(win),
       size and size[2] or api.nvim_win_get_height(win), active_window == win }
   end
@@ -1028,10 +1360,11 @@ end
 function M.action(id, token)
   if not workspace then return end
   local commands = {
-    terminal = new_terminal,
-    terminal_right = function() new_terminal("right") end,
-    terminal_below = function() new_terminal("below") end,
-    history = function() show_history(false) end,
+    terminal = native_terminal,
+    terminal_right = function() native_terminal("right") end,
+    terminal_below = function() native_terminal("below") end,
+    terminal_persistent = new_terminal,
+    history = function() history() end,
     terminal_pin = M.pin,
     split_right = function() split("right") end,
     split_below = function() split("below") end,
@@ -1136,10 +1469,19 @@ function M.hide_terminal(buf, except)
   sync_later()
 end
 
+-- Leave terminal input on purpose: menus and dialogs use this so their
+-- internal stopinsert() is not mistaken for the user browsing output.
+function M.stop_input()
+  quiet_input = true
+  local ok, err = pcall(vim.cmd.stopinsert)
+  quiet_input = false
+  if not ok then error(err) end
+end
+
 function M.input_context()
   local buf, win = api.nvim_get_current_buf(), api.nvim_get_current_win()
   local mode = api.nvim_get_mode().mode
-  if input_terminal(buf) and is_normal(mode) and not vim.b[buf].renorm_browsing then mode = "t" end
+  if terminal(buf) and is_normal(mode) and not vim.b[buf].renorm_browsing then mode = "t" end
   return { buf = buf, source = win, mode = mode }
 end
 
@@ -1195,7 +1537,7 @@ function M.move_menu(buf, context, mouse, copy)
       api.nvim_win_set_buf(source, next_buf)
     end
     api.nvim_set_current_win(target)
-    if input_terminal(selected) then
+    if terminal(selected) then
       vim.b[selected].renorm_browsing = nil
       resume_input(target, selected)
     end
@@ -1244,6 +1586,17 @@ function M.menu(buf, mouse)
       add("u", "History", function()
         if buf ~= api.nvim_get_current_buf() then M.click(buf) end
         show_history(false, buf == context.buf and context.mode or "t")
+      end)
+      add("m", "Move to Split", move)
+      if #vim.fn.win_findbuf(buf) > 0 then
+        add("h", "Hide to Background", function() M.hide_terminal(buf) end)
+      end
+      add("x", "Close", function() M.close(buf) end)
+    elseif native(buf) then
+      add("r", "Rename", function() M.rename(buf) end)
+      add("u", "History", function()
+        if buf ~= api.nvim_get_current_buf() then M.click(buf) end
+        native_history()
       end)
       add("m", "Move to Split", move)
       if #vim.fn.win_findbuf(buf) > 0 then
@@ -1439,7 +1792,7 @@ function M.setup()
       pointer = nil
     end
     terminal_exit = nil
-    if not input_terminal(buf) then return end
+    if not persistent(buf) then return end
     if name == "<ScrollWheelUp>" and typed ~= "" then
       local hovered = vim.fn.getmousepos().winid
       if hovered == win or hovered == 0 then
@@ -1452,18 +1805,35 @@ function M.setup()
   end, keys)
   api.nvim_create_autocmd("ModeChanged", { callback = function()
     local buf = api.nvim_get_current_buf()
-    if not input_terminal(buf) then return end
+    if not terminal(buf) then return end
     if vim.v.event.new_mode == "t" then
       vim.b[buf].renorm_browsing = nil
     elseif vim.v.event.old_mode == "t" then
-      if terminal_exit == "browse" then
+      if persistent(buf) then
+        if terminal_exit == "browse" then
+          vim.b[buf].renorm_browsing = true
+        elseif terminal_exit == "wheel" then
+          show_history(true, "t")
+        end
+      elseif not quiet_input then
+        -- Esc and <C-\><C-n> leave a native terminal deliberately.
         vim.b[buf].renorm_browsing = true
-      elseif terminal_exit == "wheel" then
-        show_history(true, "t")
       end
     elseif vim.v.event.new_mode:match("^[vV\22]") then
       vim.b[buf].renorm_browsing = true
     end
+  end })
+  api.nvim_create_autocmd("TermRequest", { callback = function(event)
+    local sequence = event.data and event.data.sequence
+    if type(sequence) ~= "string" or not sequence:match("^\27%][02];") then return end
+    local id = identifier(event.buf)
+    if id then titles[id] = vim.b[event.buf].term_title end
+    if title_scheduled then return end
+    title_scheduled = true
+    vim.defer_fn(function()
+      title_scheduled = false
+      vim.cmd.redrawtabline()
+    end, 100)
   end })
   api.nvim_create_autocmd({ "BufEnter", "WinEnter", "TabEnter" }, { callback = function()
     local buf, win = api.nvim_get_current_buf(), api.nvim_get_current_win()
@@ -1472,7 +1842,7 @@ function M.setup()
     if api.nvim_win_get_config(win).relative ~= "" then return end
     local switched = win ~= focused_win or buf ~= focused_buf
     focused_win, focused_buf = win, buf
-    if input_terminal(buf) then
+    if terminal(buf) then
       if switched then vim.b[buf].renorm_browsing = nil end
       if not pointer then resume_input(win, buf) end
     end
@@ -1507,9 +1877,21 @@ function M.setup()
     M.schedule_save()
   end })
   api.nvim_create_autocmd("TermClose", { callback = function(event)
-    if not identifier(event.buf) then return end
-    vim.b[event.buf].renorm_closed = true
-    refresh()
+    local buf = event.buf
+    if api.nvim_buf_is_valid(buf) and vim.bo[buf].buftype == "terminal" then
+      vim.b[buf].renorm_closed = true
+    end
+    if identifier(buf) then
+      refresh()
+    elseif vim.b[buf].renorm_native then
+      -- RenormTerm-created native terminals end with their shell. Raw
+      -- :terminal buffers keep Neovim's own behavior and stay until closed.
+      vim.schedule(function()
+        if vim.v.exiting ~= vim.NIL or not api.nvim_buf_is_valid(buf) then return end
+        if not vim.b[buf].renorm_closed then return end
+        remove(buf)
+      end)
+    end
   end })
   api.nvim_create_autocmd("VimEnter", { once = true, callback = function()
     refresh()

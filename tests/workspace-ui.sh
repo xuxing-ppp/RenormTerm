@@ -70,6 +70,16 @@ for scenario in fresh empty file split tree; do
 done
 rm -f -- "$temp/state/layout.json" restored.txt second.txt
 if [[ ${RENORM_TEST_SPACE_ONLY:-} == 1 ]]; then exit; fi
+mkdir -p "$temp/shellhome"
+HOME="$temp/shellhome" RENORM_TEST_NATIVE=1 \
+    nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_LUA)'
+printf '[]\n' >"$temp/state/terminals.json"
+rm -f -- "$temp/state/layout.json"
+mkdir -p "$temp/icons-config/renormterm"
+printf 'on\n' >"$temp/icons-config/renormterm/tab-icons"
+XDG_CONFIG_HOME="$temp/icons-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
+    -c 'lua assert(vim.g.renorm_tab_icons == true); print("Tab icon setting passed.")' -c qa
+rm -rf -- "$temp/icons-config"
 RENORM_TEST_TAB_DRAG=1 nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_LUA)'
 if [[ ${RENORM_TEST_TAB_DRAG_ONLY:-} == 1 ]]; then exit; fi
 RENORM_TEST_YANK_LUA="$repo/tests/yank-restore.lua" \

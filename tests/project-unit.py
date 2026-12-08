@@ -1239,6 +1239,8 @@ class ProjectTests(unittest.TestCase):
         args = tmux.call_args.args
         self.assertEqual(args[args.index("_terminal_shell") + 3], "/explicit/venv")
         self.assertNotIn("environment", record)
+        self.assertEqual(record["name"], record["default_name"])
+        self.assertTrue(record["name_auto"])
 
     def test_restored_terminal_ignores_the_legacy_interpreter(self):
         identifier = "d" * 32
@@ -1247,6 +1249,68 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(args[args.index("_terminal_shell") + 3], "")
         self.assertNotIn("environment", record)
         self.assertEqual(record["cwd"], str(self.project))
+
+    def test_terminal_rename_clears_and_restores_automatic_naming(self):
+        name = self.manager.project_for(self.project, opening=True)
+        identifier = "e" * 32
+        with self.manager.locked(True) as data:
+            data["terminals"][identifier] = {
+                "workspace": name, "name": "My Task", "default_name": "Terminal 1",
+                "name_auto": False, "created": 1,
+            }
+        self.manager.internal("_terminal_rename", [identifier, ""])
+        with self.manager.locked() as data:
+            record = data["terminals"][identifier]
+        self.assertEqual(record["name"], "Terminal 1")
+        self.assertTrue(record["name_auto"])
+        self.manager.internal("_terminal_rename", [identifier, "Manual"])
+        with self.manager.locked() as data:
+            record = data["terminals"][identifier]
+        self.assertEqual(record["name"], "Manual")
+        self.assertFalse(record["name_auto"])
+
+    def test_close_confirms_once_for_live_native_terminals(self):
+        name = self.manager.project_for(self.project, opening=True)
+        target = {"terminals": [], "ui": True, "editor": True, "legacy": []}
+        with patch.object(self.manager, "client_count", return_value=1), \
+                patch.object(self.manager, "target", return_value=target), \
+                patch.object(self.manager, "pick", return_value="cancel") as pick, \
+                patch.object(self.manager, "leave_client") as leave, \
+                patch.object(self.manager, "dispatch_commit") as dispatch, \
+                patch.object(self.manager, "editor") as editor:
+            editor.side_effect = lambda _name, expression: "2" if "native_count" in expression else "[]"
+            self.manager.prepare("close", name, token="client")
+        self.assertIn("native_count", editor.call_args_list[0].args[1])
+        pick.assert_called_once()
+        self.assertIn("2 running terminals", pick.call_args.args[0])
+        leave.assert_not_called()
+        dispatch.assert_not_called()
+
+    def test_close_skips_the_native_prompt_without_live_terminals(self):
+        name = self.manager.project_for(self.project, opening=True)
+        target = {"terminals": [], "ui": True, "editor": True, "legacy": []}
+        with patch.object(self.manager, "client_count", return_value=1), \
+                patch.object(self.manager, "target", return_value=target), \
+                patch.object(self.manager, "pick") as pick, \
+                patch.object(self.manager, "leave_client") as leave, \
+                patch.object(self.manager, "editor") as editor:
+            editor.side_effect = lambda _name, expression: "0" if "native_count" in expression else "[]"
+            self.manager.prepare("close", name, token="client")
+        pick.assert_not_called()
+        leave.assert_called_once()
+        self.assertEqual(leave.call_args.kwargs["payload"]["native_terminals"], 0)
+
+    def test_commit_rejects_terminals_created_after_confirmation(self):
+        name = self.manager.project_for(self.project, opening=True)
+        target = {"terminals": [], "ui": True, "editor": True, "legacy": []}
+        payload = {"operation": "close", "name": name, "target": target, "modified": "[]",
+                   "discard": False, "approved": [], "token": None, "native_terminals": 1}
+        with patch.object(self.manager, "target", return_value=target), \
+                patch.object(self.manager, "close_has_clients", return_value=False), \
+                patch.object(self.manager, "native_terminal_count", return_value=2), \
+                patch.object(reclaim, "thaw"):
+            with self.assertRaisesRegex(reclaim.TerminalRiskChanged, "Live terminals changed"):
+                self.manager.commit(payload)
 
     def test_readline_state_is_bound_to_the_current_prompt_and_runtime(self):
         identifier = "a1" * 16

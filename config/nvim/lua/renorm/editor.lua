@@ -22,6 +22,8 @@ function M.setup()
   create("Git", function() require("renorm.git").open() end)
   create("TerminalPin", terminals.pin)
   create("TerminalRename", terminals.rename)
+  create("TerminalPersistent", function() terminals.action("terminal_persistent") end)
+  create("TabIcons", require("renorm.settings").command, { nargs = "?" })
   require("renorm.welcome").setup(require("renorm.keys").setup())
   vim.diagnostic.config({ update_in_insert = false, virtual_text = false })
   vim.api.nvim_create_autocmd("LspAttach", {

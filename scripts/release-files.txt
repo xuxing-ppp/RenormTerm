@@ -50,6 +50,7 @@ config/nvim/lua/renorm/plugins.lua
 config/nvim/lua/renorm/preview.lua
 config/nvim/lua/renorm/preview_settings.lua
 config/nvim/lua/renorm/project.lua
+config/nvim/lua/renorm/settings.lua
 config/nvim/lua/renorm/sync.lua
 config/nvim/lua/renorm/terminals.lua
 config/nvim/lua/renorm/trash.lua

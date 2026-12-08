@@ -500,7 +500,8 @@ class Manager:
                 label = next(f"Terminal {number}" for number in range(1, len(names) + 2)
                              if f"Terminal {number}" not in names)
                 record = self.terminal_record({
-                    "workspace": workspace, "name": label, "created": time.time_ns(),
+                    "workspace": workspace, "name": label, "default_name": label,
+                    "name_auto": True, "created": time.time_ns(),
                     "cwd": project["path"], "saved": True,
                 })
                 interpreter = venv or ""
@@ -1267,6 +1268,14 @@ class Manager:
             risks.update(f"Legacy terminal {identifier}" for identifier in target["legacy"])
         return risks, idle
 
+    def native_terminal_count(self, name):
+        """Live native terminal tabs in the workspace editor, or None."""
+        value = self.editor(name, self.editor_expr("native_count"))
+        if value is None:
+            return None
+        value = value.strip()
+        return int(value) if value.isdigit() else None
+
     def prepare(self, operation, name, token=None, destination=None):
         count = None
         if operation == "close":
@@ -1282,13 +1291,20 @@ class Manager:
         with self.locked() as data:
             target = self.target(data, operation, name)
         modified, discard = None, False
+        native = 0
+        if target["editor"] and operation in ("close", "stop", "forget"):
+            native = self.native_terminal_count(name) or 0
         if target["editor"]:
             modified = self.editor(name, self.editor_expr("modified"))
             if modified is None:
                 raise RuntimeError("Could not check unsaved files. In a legacy editor, save and quit Neovim first.")
             if json.loads(modified):
-                choice = self.pick("Unsaved files", [("save", "Save all"), ("discard", "Discard changes"),
-                                                     ("cancel", "Cancel")], "cancel", dangerous=("discard",))
+                message = "Unsaved files"
+                if native:
+                    message += (f"\n{native} running terminal{'s' if native > 1 else ''}"
+                                " will also be terminated.")
+                choice = self.pick(message, [("save", "Save all"), ("discard", "Discard changes"),
+                                             ("cancel", "Cancel")], "cancel", dangerous=("discard",))
                 if choice not in ("save", "discard"):
                     return
                 if choice == "save":
@@ -1298,6 +1314,12 @@ class Manager:
                     if modified != "[]":
                         raise RuntimeError("Files changed during save")
                 discard = choice == "discard"
+            elif operation == "close" and native:
+                detail = (f"Close the project and terminate {native} running "
+                          f"terminal{'s' if native > 1 else ''}")
+                if self.pick("Confirm: " + detail, [("confirm", "Yes"), ("cancel", "Cancel")],
+                             "cancel", dangerous=("confirm",)) != "confirm":
+                    return
         approved = set()
         confirmed_project_stop = False
         while True:
@@ -1316,13 +1338,17 @@ class Manager:
                                          else risk.lower() for risk in risks)
                         detail += " (" + ", ".join(f"{amount} {kind}{'s' if amount > 1 else ''}"
                                                   for kind, amount in sorted(groups.items())) + ")"
+                    if native and operation != "terminal":
+                        detail += (f"; {native} running terminal{'s' if native > 1 else ''}"
+                                   " will be terminated")
                     if self.pick("Confirm: " + detail, [("confirm", "Yes"), ("cancel", "Cancel")],
                                  "cancel", dangerous=("confirm",)) != "confirm":
                         return
                     approved = risks
                     confirmed_project_stop = True
             payload = dict(operation=operation, name=name, target=target, modified=modified,
-                           discard=discard, approved=sorted(approved), token=token)
+                           discard=discard, approved=sorted(approved), token=token,
+                           native_terminals=native)
             if token and operation == "close":
                 self.leave_client(name, token, count, payload=payload, destination=destination)
                 return
@@ -1458,6 +1484,12 @@ class Manager:
                       and target["terminals"] == prepared["terminals"] and payload["modified"] in (None, "[]"))
             if target != prepared and not exited:
                 raise reclaim.TerminalRiskChanged("The target changed. Review the project and try again.")
+            if operation in ("close", "stop", "forget"):
+                expected_native = payload.get("native_terminals")
+                current_native = self.native_terminal_count(name) if expected_native is not None else None
+                if current_native is not None and current_native > expected_native:
+                    raise reclaim.TerminalRiskChanged(
+                        "Live terminals changed. Review the project and try again.")
             live = self.live()
             stop_idle = None
             keep_recovery = operation == "close"
@@ -1738,9 +1770,11 @@ class Manager:
             safety = (
                 "Close can exit idle, unpinned shells cooperatively; Pin keeps a shell running.\n"
                 "Stop, Forget and terminal close can interrupt work in verified tmux panes.\n"
-                "Detached processes can continue running. Background automatic reclamation is unavailable."
+                "Live workspace terminals end when the project closes. Detached processes can continue "
+                "running. Background automatic reclamation is unavailable."
                 if darwin else
                 "Close can release confirmed idle shells on a verified host. Unsubmitted input may be lost.\n"
+                "Live workspace terminals end when the project closes.\n"
                 "Use :IdeTerminalPin in a terminal tab to keep that shell.")
         if action in ("stop", "forget"):
             safety += "\nUnmanaged or unverifiable external processes may continue running."
@@ -1816,9 +1850,16 @@ class Manager:
                     record["pinned"] = not record.get("pinned")
                 else:
                     label = args[1].strip()
-                    if not label or len(label) > 80 or not label.isprintable():
+                    if len(label) > 80 or not label.isprintable():
                         raise RuntimeError("Enter a printable terminal name of up to 80 characters")
-                    record["name"] = label
+                    if label:
+                        record["name"] = label
+                        record["name_auto"] = False
+                    else:
+                        # Clearing restores automatic naming from the dynamic
+                        # title, then the generated default name.
+                        record["name"] = record.get("default_name") or record["name"]
+                        record["name_auto"] = True
         elif action == "_schedule_reap":
             self.reap_service()
         elif action == "_reap_terminals":

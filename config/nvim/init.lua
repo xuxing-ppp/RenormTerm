@@ -17,6 +17,7 @@ require("renorm.clipboard").setup()
 local data = vim.env.RENORM_DATA or (vim.fn.stdpath("data") .. "/runtime")
 vim.env.RENORM_DATA = data
 vim.env.RENORM_CONFIG = config
+require("renorm.settings").load()
 vim.opt.rtp:prepend(data .. "/site")
 require("renorm.palette").setup()
 

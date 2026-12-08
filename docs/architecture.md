@@ -203,6 +203,50 @@ Detach keeps the Workspace running and disconnects only the current client.
 Ctrl-r and enabled F8 identify that client directly. Space Detach requires a
 single verified connection.
 
+## Terminal types
+
+RenormTerm has two terminal lifecycles behind one tab, split, focus, menu and
+renaming layer.
+
+**Terminal** is an ordinary Neovim terminal buffer, created with the same
+project directory and Python environment as a persistent shell but without
+RenormTerm's Shell markers. It keeps Neovim's own scrollback (10,000 lines),
+application mouse reporting and job control. It is never registered, never
+restored, and its tab is removed when its shell exits. Raw `:terminal`
+buffers are treated as tabs by the same presentation layer, but keep Neovim's
+stock behavior after their process exits.
+
+**Persistent Terminal** is the existing private tmux backend: identifiers,
+background jobs, reattachment, Pin, BUSY/IDLE/UNKNOWN, history capture and
+layout restoration are unchanged. The attach buffer keeps a one-line
+scrollback because tmux renders an alternate screen; raising it would store
+repainted frames rather than history. Full-screen programs also have no tmux
+history: capture reads the normal screen, so their own scrolling is used.
+That limitation is the reason ordinary work uses native terminals.
+
+Only persistent terminals enter the recovery registry. Closing a workspace
+prunes native-only splits; a split that also contains files or persistent
+terminals keeps those tabs. Native labels, positions and scrollback are never
+saved. Dynamic titles come from OSC 0/2: Neovim exposes them as `b:term_title`
+and RenormTerm refreshes the tab label from the terminal request event. The
+persistent server reports `#{pane_title}` to its attaching client the same
+way, so both types use one display policy. A hidden persistent terminal has no
+attach client and therefore keeps its last known title until it is shown
+again. A manual name always wins; an empty name restores automatic naming.
+Closing a project with running terminals asks once, together with any
+unsaved-file choice; Detach never ends them.
+
+Tab labels are fitted before Bufferline renders them. File names use a
+middle ellipsis that keeps the extension, terminal titles truncate from the
+end, and the active tab receives any width left after a base share for the
+others. Type indicators and the Pin flag are reserved in that budget, so a
+long title never hides them. Bufferline's duplicate-name prefixes are
+disabled because they group by the fitted label and would treat terminal
+titles as paths; duplicate file basenames are prefixed with the nearest
+unique parent directory from their real paths instead. Tab icons are stored
+as one preference (`:IdeTabIcons`, default off) and use the bundled,
+locked `nvim-web-devicons` provider.
+
 ## Project status and recovery
 
 | Project status | Meaning |

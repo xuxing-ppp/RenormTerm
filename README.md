@@ -25,6 +25,7 @@
 ## Core features
 
 - **Unified Workspace** — Navigate project files, edit code, and organize tabs and split panes in one terminal workspace.
+- **Terminals** — Open ordinary Neovim terminals for everyday work, or persistent terminals when a long-running job must survive a reconnect.
 - **Persistent Terminals** — Reopen a project to restore its layout and reconnect to terminal jobs that are still running.
 - **Document Previews** — Preview Markdown in the core workspace. Enable optional viewers for PDF, images, and other supported documents.
 - **Local & SSH Development** — Use the same project workflow on your machine and over SSH.
@@ -212,6 +213,11 @@ including background terminals, and `b h` or `b l` to cycle tabs in the
 focused split. Drag tabs horizontally to reorder them. The order is restored
 when you reopen the project.
 
+Long file names are cut in the middle so the extension stays visible. When
+the bar is crowded, the active tab keeps more of its name and inactive tabs
+shorten first; terminal type indicators and the Pin flag are reserved before
+the name is truncated.
+
 Use `l r` to split right or `l b` to split below. Use
 `l` followed by an arrow key to move focus. Focus moves within Neovim
 first, then across outer panes. Use `b m` to move a tab to another split
@@ -238,16 +244,40 @@ Use `l c` to close a split and move its tabs, or `l o` to merge tabs into
 the focused split. For editor commands such as `:q` and `:wq`, see
 [Neovim command behavior](docs/architecture.md#neovim-command-behavior).
 
-## Persistent terminals
+## Terminals
 
 Use `t t` for a terminal tab, `t r` for a terminal to the right or `t b`
-for one below. New shells start at the project root and can activate the
-Python interpreter selected with `c v`. Use `b r` to rename the terminal.
+for one below. Terminals are ordinary Neovim terminals: they start at the
+project root, can activate the Python interpreter selected with `c v`, use
+Neovim's own scrollback and keep running while another tab is shown. Closing
+the tab, typing `exit`, or closing the project ends them.
 
-Selecting a terminal tab starts input immediately. Press Ctrl-\ Ctrl-n for
-Normal mode, then drag to select text. Esc leaves Visual mode and `i`
-resumes input from Normal mode. Use `t h` to search and copy terminal
-history. Press `q` or Esc to return.
+Use `t T` (or `:IdeTerminalPersistent`) when a shell or job must survive a
+disconnect. Persistent terminals run under RenormTerm's private tmux server,
+keep their identifier and history, and are restored when the project is
+reopened. `b m` moves either kind of tab to another split.
+
+The tab bar marks persistent terminals with `[P]` before the name and keeps
+`⚑` after a pinned terminal's name, so a long title never hides either
+indicator. Run `:IdeTabIcons on` (or `:IdeTabIcons` to toggle) to show type
+icons instead: files use the bundled file-type icon set, native terminals use
+a terminal icon, and persistent terminals use a server icon. The preference
+is stored with RenormTerm's settings and applies immediately and on future
+launches; `vim.g.renorm_tab_icons` in local settings overrides it. Glyph
+rendering depends on your terminal client's font, including over SSH; the
+text indicators remain fully functional without a Nerd Font.
+
+Selecting a live terminal tab starts input immediately. In a native terminal,
+`Esc` leaves to Normal mode for scrolling and selection, and `i` resumes
+input. In a persistent terminal, Ctrl-\ Ctrl-n does the same. `t h` enters
+browsing for the focused terminal: native terminals show Neovim's scrollback,
+persistent terminals open the terminal history view; `Esc` returns. Full-screen
+programs such as Codex or OpenCode keep their own scrolling and mouse handling.
+
+Use `b r` to rename a terminal. A manual name overrides the title reported by
+the running program through OSC 0/2; submitting an empty name restores
+automatic naming. Native names are kept in memory only. `t p` pins a
+persistent terminal and has no effect on native terminals.
 
 Local workspaces use the host clipboard, including normal `"+y` and `"+p`.
 Workspaces started over SSH use OSC 52 for writing, so `"+y` reaches the
@@ -259,12 +289,14 @@ returns to terminal input automatically. See
 
 After an SSH drop, reconnect and open the same folder to return to the
 running workspace. An explicit last-client **Close** saves the layout and
-can release idle, unpinned shells. Reopening reconnects live terminals and
-recreates released shells. Pin with `t p` to keep a live shell with
-unsubmitted input or temporary state.
+can release idle, unpinned shells. Reopening reconnects live persistent
+terminals and recreates released shells. Pin with `t p` to keep a live shell
+with unsubmitted input or temporary state.
 
-Closing a busy, pinned or unverified terminal prompts for a decision.
-Stopping a project can interrupt work. For platform-specific behavior, see
+Closing a project that still has running terminals asks once before ending
+them. A busy, pinned or unverified persistent terminal prompts for a decision
+in the same step. Stopping a project can interrupt work. For platform-specific
+behavior, see
 [Terminal reclamation](docs/architecture.md#terminal-reclamation).
 
 ## Document previews
@@ -480,6 +512,7 @@ F8 as a prefix, with double-F8 passthrough.
 | `t t` | New Terminal Tab | Editor workspace |
 | `t r` | New Terminal to the Right | Editor workspace |
 | `t b` | New Terminal Below | Editor workspace |
+| `t T` | New Persistent Terminal Tab | Editor workspace |
 | `t h` | Terminal History | Focused terminal |
 | `t p` | Toggle Terminal Pin | Focused terminal |
 | `l r` | Split Right | Editor workspace |

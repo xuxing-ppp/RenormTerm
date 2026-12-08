@@ -62,6 +62,7 @@ local plugins = {
   { "nvim-treesitter/nvim-treesitter", lazy = false, opts = {
     install_dir = vim.env.RENORM_DATA .. "/site",
   } },
+  { "nvim-tree/nvim-web-devicons" },
   { "neovim/nvim-lspconfig", lazy = false },
   { "mason-org/mason.nvim", cmd = { "Mason", "MasonInstall" }, opts = {
     install_root_dir = vim.env.RENORM_DATA .. "/mason",
@@ -133,10 +134,18 @@ local plugins = {
     end
   end, opts = {
     options = {
-      show_buffer_icons = false,
+      show_buffer_icons = true,
       persist_buffer_sort = false,
       show_buffer_close_icons = true,
-      name_formatter = function(buf) return require("renorm.terminals").name(buf.bufnr) or buf.name end,
+      -- RenormTerm fits every tab label to a display-width budget so the type
+      -- indicator and Pin flag survive; Bufferline's own truncation would cut
+      -- them or drop the file extension. Its duplicate-name prefixes are
+      -- derived from fitted labels, so duplicate file basenames are
+      -- disambiguated in tab_label instead.
+      truncate_names = false,
+      show_duplicate_prefix = false,
+      name_formatter = function(buf) return require("renorm.terminals").tab_label(buf.bufnr) or buf.name end,
+      get_element_icon = function(opts) return require("renorm.terminals").tab_icon(opts) end,
       sort_by = function(a, b) return require("renorm.terminals").sort(a, b) end,
       close_command = function(buf)
         require("renorm.menu").close()

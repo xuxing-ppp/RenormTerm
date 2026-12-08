@@ -411,6 +411,22 @@ With the default XDG paths, add the following to
 vim.g.renorm_typst_save_only = true
 ```
 
+Tab indicators are text by default: persistent terminals use a `[P]` prefix
+and pinned terminals keep the `⚑` suffix. Run `:IdeTabIcons on` to show type
+icons instead (`:IdeTabIcons off` disables them, and the bare command
+toggles). The choice is stored in `tab-icons` in this configuration directory
+and is applied immediately and on future launches. `vim.g.renorm_tab_icons`
+in `local.lua` overrides the stored value:
+
+```lua
+vim.g.renorm_tab_icons = true
+```
+
+File-type icons come from the bundled, locked internal Neovim plugin
+`nvim-web-devicons`; they are not a Manage dependency. Glyphs are drawn by
+your terminal client's font. Without a Nerd Font, text-only indicators remain
+fully functional, including when RenormTerm runs over SSH.
+
 If you set `XDG_CONFIG_HOME`, use its `renormterm` directory instead.
 Dialogs use a dark palette by default. Set `RENORM_MENU_THEME=light` or
 put `light` in `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/menu-theme`

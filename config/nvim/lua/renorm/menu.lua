@@ -51,7 +51,7 @@ function M.open(entries, mouse, context)
   local buf = api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].filetype = "renorm_context_menu"
-  if context.mode == "t" or context.mode == "i" then vim.cmd.stopinsert() end
+  if context.mode == "t" or context.mode == "i" then require("renorm.terminals").stop_input() end
   local win = api.nvim_open_win(buf, true, {
     relative = "editor", row = row, col = col, width = width, height = height,
     style = "minimal", border = "single", zindex = 150,
