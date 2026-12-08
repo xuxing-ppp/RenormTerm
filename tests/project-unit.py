@@ -1312,6 +1312,78 @@ class ProjectTests(unittest.TestCase):
             with self.assertRaisesRegex(reclaim.TerminalRiskChanged, "Live terminals changed"):
                 self.manager.commit(payload)
 
+    def test_verify_native_terminals_distinguishes_zero_from_unavailable(self):
+        name = self.manager.project_for(self.project, opening=True)
+        editor = {"terminals": [], "ui": True, "editor": True, "legacy": []}
+        absent = {"terminals": [], "ui": True, "editor": False, "legacy": []}
+        with patch.object(self.manager, "native_terminal_count",
+                          side_effect=AssertionError("absent editor was queried")):
+            self.assertIsNone(self.manager.verify_native_terminals(
+                name, absent, {"native_terminals": 3}))
+        with patch.object(self.manager, "native_terminal_count", return_value=0):
+            self.assertEqual(self.manager.verify_native_terminals(
+                name, editor, {"native_terminals": 0}), 0)
+        with patch.object(self.manager, "native_terminal_count", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "Could not verify live native terminals"):
+                self.manager.verify_native_terminals(name, editor, {"native_terminals": 1})
+        with patch.object(self.manager, "native_terminal_count", return_value=1):
+            self.assertEqual(self.manager.verify_native_terminals(
+                name, editor, {"native_terminals": 2}), 2)
+            with self.assertRaisesRegex(RuntimeError, "Could not verify live native terminals"):
+                self.manager.verify_native_terminals(name, editor, {})
+            with self.assertRaisesRegex(reclaim.TerminalRiskChanged, "Live terminals changed"):
+                self.manager.verify_native_terminals(name, editor, {"native_terminals": 0})
+
+    def test_prepare_fails_when_native_count_is_unavailable(self):
+        name = self.manager.project_for(self.project, opening=True)
+        target = {"terminals": [], "ui": True, "editor": True, "legacy": []}
+        with patch.object(self.manager, "client_count", return_value=1), \
+                patch.object(self.manager, "target", return_value=target), \
+                patch.object(self.manager, "native_terminal_count", return_value=None), \
+                patch.object(self.manager, "pick") as pick, \
+                patch.object(self.manager, "leave_client") as leave, \
+                patch.object(self.manager, "dispatch_commit") as dispatch:
+            with self.assertRaisesRegex(RuntimeError, "Could not check live native terminals"):
+                self.manager.prepare("close", name, token="client")
+        pick.assert_not_called()
+        leave.assert_not_called()
+        dispatch.assert_not_called()
+
+    def test_confirmed_close_payload_carries_verified_native_count(self):
+        name = self.manager.project_for(self.project, opening=True)
+        target = {"terminals": [], "ui": True, "editor": True, "legacy": []}
+        with patch.object(self.manager, "client_count", return_value=1), \
+                patch.object(self.manager, "target", return_value=target), \
+                patch.object(self.manager, "pick", return_value="confirm") as pick, \
+                patch.object(self.manager, "leave_client") as leave, \
+                patch.object(self.manager, "editor") as editor:
+            editor.side_effect = lambda _name, expression: "2" if "native_count" in expression else "[]"
+            self.manager.prepare("close", name, token="client")
+        pick.assert_called_once()
+        payload = leave.call_args.kwargs["payload"]
+        self.assertEqual(payload["native_terminals"], 2)
+        self.assertEqual(payload["modified"], "[]")
+
+    def test_macos_commit_revalidates_native_terminals(self):
+        import contextlib
+        from renorm_macos import DarwinManager
+        name = self.manager.project_for(self.project, opening=True)
+        manager = DarwinManager(self.manager.app)
+        target = {"terminals": [], "ui": True, "editor": True, "legacy": []}
+        payload = {"operation": "close", "name": name, "target": target, "modified": "[]",
+                   "discard": False, "approved": [], "token": None, "native_terminals": 1}
+        with patch.object(manager, "startup_lock",
+                          side_effect=lambda _name: contextlib.nullcontext()), \
+                patch.object(manager, "close_has_clients", return_value=False), \
+                patch.object(manager, "target", return_value=target), \
+                patch.object(manager, "verify_native_terminals",
+                             side_effect=reclaim.TerminalRiskChanged("Live terminals changed")) as verify, \
+                patch.object(manager, "editor") as editor:
+            with self.assertRaisesRegex(reclaim.TerminalRiskChanged, "Live terminals changed"):
+                manager.commit(payload)
+        verify.assert_called_once()
+        editor.assert_not_called()
+
     def test_readline_state_is_bound_to_the_current_prompt_and_runtime(self):
         identifier = "a1" * 16
         with self.manager.locked():

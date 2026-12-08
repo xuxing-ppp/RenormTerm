@@ -1276,6 +1276,24 @@ class Manager:
         value = value.strip()
         return int(value) if value.isdigit() else None
 
+    def verify_native_terminals(self, name, target, payload):
+        """Approve a quit against the confirmed live native-terminal count.
+
+        A missing editor is authoritative: no process is destroyed, so no
+        Lua quit runs. A live editor must produce a verifiable count; growth
+        above the approved value uses the existing risk-change path.
+        """
+        if not target.get("editor"):
+            return None
+        approved = payload.get("native_terminals")
+        current = self.native_terminal_count(name)
+        if approved is None or current is None:
+            raise RuntimeError("Could not verify live native terminals. Save and quit Neovim first.")
+        if current > approved:
+            raise reclaim.TerminalRiskChanged(
+                "Live terminals changed. Review the project and try again.")
+        return approved
+
     def prepare(self, operation, name, token=None, destination=None):
         count = None
         if operation == "close":
@@ -1293,7 +1311,9 @@ class Manager:
         modified, discard = None, False
         native = 0
         if target["editor"] and operation in ("close", "stop", "forget"):
-            native = self.native_terminal_count(name) or 0
+            native = self.native_terminal_count(name)
+            if native is None:
+                raise RuntimeError("Could not check live native terminals. Save and quit Neovim first.")
         if target["editor"]:
             modified = self.editor(name, self.editor_expr("modified"))
             if modified is None:
@@ -1484,12 +1504,7 @@ class Manager:
                       and target["terminals"] == prepared["terminals"] and payload["modified"] in (None, "[]"))
             if target != prepared and not exited:
                 raise reclaim.TerminalRiskChanged("The target changed. Review the project and try again.")
-            if operation in ("close", "stop", "forget"):
-                expected_native = payload.get("native_terminals")
-                current_native = self.native_terminal_count(name) if expected_native is not None else None
-                if current_native is not None and current_native > expected_native:
-                    raise reclaim.TerminalRiskChanged(
-                        "Live terminals changed. Review the project and try again.")
+            native = self.verify_native_terminals(name, target, payload) if operation != "terminal" else None
             live = self.live()
             stop_idle = None
             keep_recovery = operation == "close"
@@ -1521,7 +1536,8 @@ class Manager:
                 if operation == "close" and self.close_has_clients(name):
                     return
                 if target["editor"]:
-                    args = {"modified": payload["modified"], "discard": payload["discard"]}
+                    args = {"modified": payload["modified"], "discard": payload["discard"],
+                            "native": native}
                     if self.editor(name, self.editor_expr("quit", args)) != "1":
                         raise RuntimeError("The editor changed or could not save the project layout.")
                     deadline = time.monotonic() + 4

@@ -474,6 +474,32 @@ else:
     assert project_status(fixtures[1]) == "Closed"
     lifecycle_cli("forget", b"y\r")
     assert project_status(fixtures[1]) is None and draft.read_text() == "saved from Close\n"
+
+    # Confirmed Close with a live native terminal and no unsaved files, on a
+    # fresh workspace so no earlier flow is disturbed. qa must exit with the
+    # PTY job still running, and the native tab must not be restored.
+    native_client = connect(fixtures[1])
+    native_count = """luaeval("require('renorm.terminals').native_count()")"""
+    wait("The native Close workspace did not open", lambda: manager.editor(second_name, "1") == "1")
+    wait("Editor modules were not ready", lambda: manager.editor(
+        second_name, """luaeval("type(require('renorm.terminals').native_count)")""") == "function")
+    manager.editor(second_name, """luaeval("require('renorm.terminals').action('terminal')")""")
+    wait("The native terminal did not open", lambda: manager.editor(second_name, native_count) == "1")
+    wait("The native terminal did not enter Terminal mode",
+         lambda: manager.editor(second_name, "mode()") == "t")
+    token = next(iter(manager.client_records(second_name)))
+    with patch.object(manager, "pick", return_value="confirm") as confirm:
+        manager.prepare("close", second_name, token=token)
+    wait("Confirmed Close did not exit the editor with a live native terminal",
+         lambda: native_client.exited() and manager.editor(second_name, "1") is None)
+    assert confirm.called
+    reopening = connect(fixtures[1])
+    wait("Reopen after the native Close did not restore the editor",
+         lambda: manager.editor(second_name, "1") == "1"
+         and manager.editor(second_name, native_count) == "0")
+    with patch.object(manager, "pick", return_value="confirm"):
+        manager.prepare("close", second_name, token=next(iter(manager.client_records(second_name))))
+    wait("Closing the reopened native workspace did not finish", reopening.exited)
     print("Darwin Close Save, Discard, and Cancel passed.")
     print("Darwin workspace concurrency, reconnect, Close and exit history passed.")
 

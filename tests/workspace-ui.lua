@@ -336,6 +336,23 @@ local function native_checks(terminals)
   local function wait_for(description, predicate)
     wait(description, predicate)
   end
+  -- Pure truncation helpers: exact suffix, wide characters and width.
+  local truncate = require("renorm.truncate")
+  assert(truncate.suffix("abcdefghij", 3) == "hij")
+  assert(truncate.suffix("abcdefghij", 0) == "")
+  assert(truncate.suffix("", 4) == "")
+  assert(truncate.suffix("日本", 2) == "本")
+  assert(truncate.suffix("日本", 1) == "")
+  assert(truncate.suffix("a日本", 2) == "本")
+  assert(truncate.suffix("a日本", 4) == "日本")
+  assert(truncate.prefix("abcdefghij", 3) == "abc")
+  assert(truncate.prefix("日本", 3) == "日")
+  assert(truncate.prefix("日本", 1) == "")
+  assert(truncate.file("short.typ", 13) == "short.typ")
+  assert(truncate.file("abcdefghij.typ", 13) == "abcde…hij.typ")
+  assert(truncate.file("abcdefghijklmnop", 13) == "abcdefgh…mnop")
+  assert(truncate.file("日本語日本語.typ", 13) == "日本…語.typ")
+  assert(vim.fn.strdisplaywidth(truncate.file("日本語日本語.typ", 13)) <= 13)
   local function current_terminal()
     local buf = api.nvim_get_current_buf()
     if vim.bo[buf].buflisted and vim.bo[buf].buftype == "terminal" then return buf end
@@ -401,6 +418,10 @@ local function native_checks(terminals)
   assert(terminals.native_count() == 1)
   api.nvim_buf_delete(aux, { force = true })
 
+  -- A quit approved for zero live terminals is rejected before qa runs.
+  local quit_options = { modified = terminals.modified(), discard = true, native = 0 }
+  assert(terminals.quit(vim.json.encode(quit_options)) == 0)
+
   -- Display names: manual > OSC title > stable default.
   assert(terminals.name(buf) == "Terminal")
   vim.b[buf].renorm_name = "Manual name"
@@ -442,6 +463,27 @@ local function native_checks(terminals)
   terminals.action("history")
   assert(vim.b[buf].renorm_browsing == true)
   assert(vim.bo.filetype ~= "renorm_history")
+
+  -- Rename callbacks ignore a terminal that exits while the dialog is open.
+  local doomed = create()
+  terminals.rename(doomed)
+  wait_for("rename dialog for a native terminal", function() return vim.bo.filetype == "snacks_input" end)
+  terminals.close(doomed)
+  wait_for("native terminal closed while its dialog was open", function()
+    return not api.nvim_buf_is_valid(doomed)
+  end)
+  answer_input("Cannot apply")
+  wait_for("rename dialog closed after the terminal vanished", function()
+    return vim.bo.filetype ~= "snacks_input"
+  end)
+  local renamed = create()
+  terminals.rename(renamed)
+  wait_for("rename dialog for a live native terminal", function() return vim.bo.filetype == "snacks_input" end)
+  answer_input("Renamed live")
+  wait_for("live native rename applied", function() return vim.b[renamed].renorm_name == "Renamed live" end)
+  vim.b[renamed].renorm_name = nil
+  terminals.close(renamed)
+  wait_for("renamed terminal closed", function() return not api.nvim_buf_is_valid(renamed) end)
 
   -- File-tree focus restores the terminal view and clears browsing so the
   -- deferred resume can return to input.
@@ -756,6 +798,16 @@ local function native_checks(terminals)
   local inactive_first = terminals.tab_label(long_b)
   assert(active_first:find("…", 1, true) and vim.endswith(active_first, ".typ"), active_first)
   assert(inactive_first:find("…", 1, true) and vim.endswith(inactive_first, ".typ"), inactive_first)
+  local function retained(label)
+    return label:match("…([^.]*)%.[%w]+$")
+  end
+  local first_tail = retained(active_first)
+  assert(first_tail and first_tail ~= ""
+    and vim.endswith("refined_villain_gradient_flow", first_tail), active_first)
+  local second_tail = retained(inactive_first)
+  assert(second_tail and second_tail ~= ""
+    and vim.endswith("another_extremely_long_descriptive_name_for_testing", second_tail), inactive_first)
+  assert(active_first:sub(1, 7) == "refined", active_first)
   assert(vim.fn.strdisplaywidth(active_first) > vim.fn.strdisplaywidth(inactive_first))
   assert(vim.fn.strdisplaywidth(active_first) <= 60)
   api.nvim_set_current_buf(long_b)
@@ -763,6 +815,9 @@ local function native_checks(terminals)
   assert(vim.fn.strdisplaywidth(terminals.tab_label(long_a)) == vim.fn.strdisplaywidth(inactive_first))
   local wide_label = terminals.tab_label(wide)
   assert(wide_label:find("…", 1, true) and vim.endswith(wide_label, ".typ"), wide_label)
+  local wide_tail = retained(wide_label)
+  assert(wide_tail and wide_tail ~= ""
+    and vim.endswith("日本語のとても長いファイル名", wide_tail), wide_label)
   assert(vim.fn.strdisplaywidth(wide_label) <= 18, wide_label)
   assert(vim.fn.strchars(wide_label) < vim.fn.strchars(trunc_names[4]))
   vim.cmd.redrawtabline()
@@ -821,12 +876,54 @@ local function native_checks(terminals)
   vim.fn.delete("b", "rf")
 end
 
+-- Confirmed quit paths run in their own process so qa can actually exit.
+local function native_quit_check(terminals, mode)
+  local function create()
+    terminals.action("terminal")
+    local buf
+    wait("native terminal created", function()
+      buf = api.nvim_get_current_buf()
+      return vim.bo[buf].buftype == "terminal"
+    end)
+    return buf
+  end
+  terminals.refresh()
+  wait("terminal state refreshed", function() return terminals.save_layout() end)
+  create()
+  if mode == "decreased" then
+    local second = create()
+    terminals.close(second)
+    wait("second native terminal closed", function() return not api.nvim_buf_is_valid(second) end)
+  end
+  local options = { modified = terminals.modified(), discard = true,
+    native = mode == "decreased" and 2 or terminals.native_count() }
+  assert(terminals.quit(vim.json.encode(options)) == 1)
+  if mode == "late" then
+    -- A terminal created before the scheduled revalidation must abort qa.
+    local late = create()
+    vim.wait(1000, function() return false end)
+    assert(api.nvim_buf_is_valid(late))
+    print("Late terminal blocked the quit.")
+    return
+  end
+  vim.wait(5000, function() return false end)
+  io.stderr:write("confirmed quit did not exit the editor\n")
+  vim.cmd.cquit()
+end
+
 local function test()
   -- Tab layout assertions assume a conventional editor width; a headless run
   -- inherits the calling terminal's size.
   vim.o.columns = math.max(80, vim.o.columns)
   vim.o.lines = math.max(24, vim.o.lines)
+  -- Production editors inherit RENORM_ROOT; keep the same environment so an
+  -- empty termopen env table is exercised.
+  vim.env.RENORM_ROOT = vim.env.RENORM_ROOT
+    or vim.fs.dirname(vim.fs.dirname(vim.env.RENORM_CONFIG))
   local terminals = require("renorm.terminals")
+  if vim.env.RENORM_TEST_QUIT and vim.env.RENORM_TEST_QUIT ~= "" then
+    return native_quit_check(terminals, vim.env.RENORM_TEST_QUIT)
+  end
   if vim.env.RENORM_TEST_TAB_DRAG == "1" then return tab_drag_feedback(terminals) end
   if vim.env.RENORM_TEST_NATIVE == "1" then return native_checks(terminals) end
   local preview_defaults = require("renorm.preview_settings")

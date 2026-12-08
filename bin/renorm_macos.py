@@ -839,8 +839,10 @@ class DarwinManager(Manager):
             target = self.target(data, operation, name)
             if target != payload["target"]:
                 raise RuntimeError("The project changed. Review it and try again.")
+            native = self.verify_native_terminals(name, target, payload) if operation != "terminal" else None
             if target["editor"]:
-                options = {"modified": payload["modified"], "discard": payload["discard"]}
+                options = {"modified": payload["modified"], "discard": payload["discard"],
+                           "native": native}
                 same_editor = f"get(g:, '{EDITOR_INSTANCE}', '') ==# {json.dumps(target['instance'])}"
                 if self.editor(name, same_editor + " ? " + self.editor_expr("quit", options) + " : 0") != "1":
                     raise RuntimeError("The editor changed or could not save the project layout")

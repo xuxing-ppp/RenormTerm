@@ -54,6 +54,7 @@ config/nvim/lua/renorm/settings.lua
 config/nvim/lua/renorm/sync.lua
 config/nvim/lua/renorm/terminals.lua
 config/nvim/lua/renorm/trash.lua
+config/nvim/lua/renorm/truncate.lua
 config/nvim/lua/renorm/welcome.lua
 config/nvim/lua/renorm/workspace.lua
 config/nvim/markdown-preview.lua

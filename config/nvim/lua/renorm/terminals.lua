@@ -374,56 +374,7 @@ local function tab_icons()
   return vim.g.renorm_tab_icons == true or vim.g.renorm_tab_icons == 1
 end
 
--- Take at most `cells` display columns from an edge of a string without
--- splitting a character. Wide (CJK) characters therefore never break.
-local function take_start(text, cells)
-  if cells <= 0 then return "" end
-  local limit = vim.fn.strchars(text)
-  while limit > 0 and vim.fn.strdisplaywidth(vim.fn.strcharpart(text, 0, limit)) > cells do
-    limit = limit - 1
-  end
-  return vim.fn.strcharpart(text, 0, limit)
-end
-
-local function take_end(text, cells)
-  if cells <= 0 then return "" end
-  local start = vim.fn.strchars(text)
-  while start > 0 and vim.fn.strdisplaywidth(vim.fn.strcharpart(text, start - 1)) > cells do
-    start = start - 1
-  end
-  return vim.fn.strcharpart(text, start)
-end
-
--- File names keep their extension and are cut in the middle.
-local function fit_file(text, room)
-  if room <= 0 then return "" end
-  if vim.fn.strdisplaywidth(text) <= room then return text end
-  local stem, ext = text:match("^(.*)%.([%w]+)$")
-  if stem and stem ~= "" and #ext <= 8 then
-    local suffix = "." .. ext
-    local rest = room - vim.fn.strdisplaywidth(suffix) - 1
-    if rest >= 2 then
-      local head = math.max(1, math.ceil(rest * 0.6))
-      local tail = rest - head
-      if tail >= 1 then
-        return take_start(stem, head) .. "…" .. take_end(stem, tail) .. suffix
-      end
-    end
-  end
-  local rest = room - 1
-  if rest <= 0 then return "…" end
-  local head = math.max(1, math.ceil(rest * 0.6))
-  local tail = rest - head
-  if tail < 1 then return take_start(text, rest) .. "…" end
-  return take_start(text, head) .. "…" .. take_end(text, tail)
-end
-
--- Terminal titles have no extension; keep the leading context.
-local function fit_title(text, room)
-  if room <= 0 then return "" end
-  if vim.fn.strdisplaywidth(text) <= room then return text end
-  return take_start(text, room - 1) .. "…"
-end
+local truncate = require("renorm.truncate")
 
 -- Width per tab. The active tab receives what is left after a modest base
 -- for the others, so switching tabs swaps budgets without widening the bar.
@@ -505,7 +456,7 @@ function M.tab_label(buf)
     end
     local suffix = pinned and " ⚑" or ""
     local room = math.max(1, budget - vim.fn.strdisplaywidth(prefix) - vim.fn.strdisplaywidth(suffix))
-    return prefix .. fit_title(label, room) .. suffix
+    return prefix .. truncate.title(label, room) .. suffix
   end
   local name = api.nvim_buf_get_name(buf)
   local shown = name ~= "" and vim.fn.fnamemodify(name, ":t") or "[No Name]"
@@ -514,7 +465,7 @@ function M.tab_label(buf)
     if prefix then shown = prefix .. shown end
   end
   if vim.fn.isdirectory(name) == 1 then shown = shown .. "/" end
-  return fit_file(shown, math.max(1, budget))
+  return truncate.file(shown, math.max(1, budget))
 end
 
 -- Terminal glyphs live in the fitted label. Files keep Bufferline's optional
@@ -712,8 +663,11 @@ local function native_terminal(direction)
   local python = package.loaded["venv-selector"]
   local venv = python and python.venv()
   if venv and venv ~= "" then env.RENORM_PYTHON_ENV = venv end
+  local options = { cwd = require("renorm.project").root() }
+  -- Neovim rejects an empty env table (E475); inherit the editor environment.
+  if next(env) then options.env = env end
   local ok, job = pcall(api.nvim_buf_call, buf, function()
-    return vim.fn.termopen(command, { cwd = require("renorm.project").root(), env = env })
+    return vim.fn.termopen(command, options)
   end)
   if not ok or type(job) ~= "number" or job <= 0 then
     if api.nvim_buf_is_valid(buf) then api.nvim_buf_delete(buf, { force = true }) end
@@ -849,8 +803,11 @@ function M.rename(buf)
     return
   end
   if not native(buf) then return end
+  local channel = vim.bo[buf].channel
   dialog.input({ prompt = "Terminal name", default = vim.b[buf].renorm_name or "" }, function(name)
-    if name ~= nil then
+    local current = api.nvim_buf_is_valid(buf) and native(buf) and not vim.b[buf].renorm_closed
+      and vim.bo[buf].channel == channel
+    if name ~= nil and current then
       name = vim.fn.strcharpart(vim.trim((name:gsub("%c", " "))), 0, 80)
       vim.b[buf].renorm_name = name ~= "" and name or nil
       vim.cmd.redrawtabline()
@@ -953,13 +910,22 @@ function M.save(input)
   return 1
 end
 
+-- The approved native-terminal count comes from the backend confirmation.
+-- Growth after that point aborts the quit; exits are safe.
+local function quit_input_unchanged(options)
+  if M.modified() ~= options.modified then return false end
+  local approved = options.native
+  if approved == nil or approved == vim.NIL then return true end
+  return M.native_count() <= approved
+end
+
 function M.quit(input)
   local options = vim.json.decode(input)
-  if M.modified() ~= options.modified or not M.save_layout() then return 0 end
+  if not quit_input_unchanged(options) or not M.save_layout() then return 0 end
   vim.schedule(function()
-    if M.modified() ~= options.modified then return end
+    if not quit_input_unchanged(options) then return end
     require("renorm.preview").checkpoint(true)
-    if M.modified() ~= options.modified or not M.save_layout() then return end
+    if not quit_input_unchanged(options) or not M.save_layout() then return end
     if options.discard then pcall(vim.cmd, "qa!") else pcall(vim.cmd.qa) end
   end)
   return 1

@@ -672,9 +672,9 @@ def lifecycle(manager, source, destination):
     eventually("the detached project reopened", lambda: manager.client_count(project) == 1)
     eventually("reattach retains the project root and the separate tree directory",
                lambda: root_banner in third.output and manager.editor(project, tree_cwd) == str(subdir))
-    third.keys(b"\x12tt")
+    third.keys(b"\x12tT")
     try:
-        terminal = eventually("the native terminal shortcut creates a terminal",
+        terminal = eventually("the persistent terminal shortcut creates a terminal",
                               lambda: next((row["id"] for row in manager.terminals(project)), None))
     except AssertionError:
         print(manager.editor(project, "execute('messages')"), file=sys.stderr)
@@ -682,7 +682,7 @@ def lifecycle(manager, source, destination):
     live = manager.live()[terminal]
     pid = live[2]
     assert manager.terminals(project)[0]["cwd"] == str(source)
-    eventually("native shortcut entered the terminal",
+    eventually("persistent shortcut entered the terminal",
                lambda: manager.editor(project, "mode()") == "t" and terminal_status(manager, terminal) == "IDLE")
     eventually("the UI displays Terminal mode", lambda: b"-- TERMINAL --" in third.output)
     terminal_apps(manager, project, third, terminal, source)
@@ -694,7 +694,7 @@ def lifecycle(manager, source, destination):
     third.keys(b"printf 'click-input\\n'\r")
     eventually("a terminal click preserves input", lambda: "\nclick-input\n" in manager.capture(terminal))
     third.keys(b"\x1c\x0e")
-    eventually("native terminal Normal mode", lambda: manager.editor(project, "mode()") == "n")
+    eventually("terminal Normal mode", lambda: manager.editor(project, "mode()") == "n")
     third.click(0, click_x + 1 + origin_x, click_y + origin_y)
     eventually("the click in Normal mode was processed",
                lambda: manager.editor(project, "getmousepos().screencol") == str(click_x + 1))
