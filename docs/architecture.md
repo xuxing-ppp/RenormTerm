@@ -175,9 +175,11 @@ Forward requests wait for the current edit to export, then require the source
 revision and PDF digest to match the TermPDF generation before navigation.
 Reverse requests require the same generation, open the source line, focus the
 editor, and send only a non-navigating `highlight` at the original PDF point.
-Requests are serialized. A timeout suppresses further synchronization for that
-preview instead of allowing an untagged late Tinymist response to satisfy a
-newer request. Closing the preview removes the socket, bridge and hidden task.
+The orange click indicator is sent immediately, independently of source
+mapping. Requests are serialized. A timeout briefly pauses further requests for
+that preview instead of allowing an untagged late Tinymist response to satisfy
+a newer request; a short retry window then restores navigation. Closing the
+preview removes the socket, bridge and hidden task.
 
 Tinymist does not expose a document-generation token for position mappings, so
 this is conservative best-effort synchronization, not a strict compiler/PDF

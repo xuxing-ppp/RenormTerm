@@ -32,9 +32,10 @@ leaves the previous PDF in place and reports the first error.
 
 If `p j` or PDF-to-source navigation says synchronization is unavailable,
 check that the selected TermPDF build advertises `--control-socket`. An older
-or shared viewer still provides ordinary PDF viewing. A mapping timeout
-suppresses synchronization for that preview to avoid applying a late response;
-close and reopen the live preview to retry.
+or shared viewer still provides ordinary PDF viewing. A mapping timeout briefly
+pauses synchronization for that preview so a late response is not applied to a
+newer request; try again after a moment, or close and reopen the live preview
+if it persists.
 
 ## Clipboard read or `"+p` is unavailable
 

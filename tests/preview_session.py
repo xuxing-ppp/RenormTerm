@@ -515,9 +515,20 @@ def preview_sync(manager, project, source, keys, wait):
                         return value
         return wait("TermPDF recorded " + name, found)
 
+    def sync_message():
+        return manager.editor(
+            project, "luaeval(\"require('renorm.sync').message() or ''\")") or ""
+
+    def editor_screen():
+        editor = next((item for item in manager.panes(project) or [] if manager.is_editor(item)), None)
+        if not editor:
+            return ""
+        return manager.zellij("--session", project, "action", "dump-screen",
+                              "--pane-id", f"terminal_{editor['id']}").stdout
+
     with TemporaryDirectory(prefix="preview-sync-", dir=source) as folder:
         path = Path(folder) / "sync.typ"
-        path.write_text("= Page one\nFirst page.\n#pagebreak()\n= Page two\nSecond page.\n")
+        path.write_text("= 第一页\n第一页正文。\n#pagebreak()\n= 第二页\n第二页正文。\n")
         open_file(path)
         pane = wait("The synchronization Typst preview opened", lambda:
                     next((item for item in preview_panes()
@@ -555,6 +566,51 @@ def preview_sync(manager, project, source, keys, wait):
         after = mark(pane, "sync-after")
         assert after["page_index"] == before["page_index"], (before, after)
         assert after.get("zoom_percent") == before.get("zoom_percent"), (before, after)
+
+        def forward_to(line, page_index):
+            manager.editor(project, "luaeval(\"(function() vim.api.nvim_win_set_cursor(require('renorm.terminals').editor_window(), {"
+                           + str(line) + ", 0}); return 1 end)()\")")
+            manager.editor(project, "luaeval(" + json.dumps("require('renorm.sync').jump(_A)")
+                           + "," + json.dumps(str(path)) + ")")
+            def check():
+                value = mark(pane, f"forward-{line}-{page_index}")
+                return value if value["page_index"] == page_index else None
+            return wait(f"Forward navigation reaches page {page_index + 1}", check)
+
+        # Repeated forward navigation in the same preview.
+        for line, page_index in ((2, 0), (5, 1), (2, 0)):
+            forward_to(line, page_index)
+
+        # Repeated reverse navigation must stay responsive in the same preview.
+        for index, key in enumerate(("gg", "G", "gg", "G")):
+            previous = int(manager.editor(project, "line('.')") or 0)
+            action("write-chars", pane, key)
+            time.sleep(0.2)
+            started = time.monotonic()
+            action("write-chars", pane, "s")
+            line = previous
+            while time.monotonic() < started + 2:
+                line = int(manager.editor(project, "line('.')") or 0)
+                if line != previous:
+                    break
+                time.sleep(0.02)
+            elapsed = time.monotonic() - started
+            assert line != previous, (index, key, line)
+            assert elapsed < 1.0, (index, key, elapsed)
+            time.sleep(0.2)
+
+        # Rapid clicks must converge on the latest position without wedging.
+        action("write-chars", pane, "gg")
+        time.sleep(0.2)
+        for _ in range(3):
+            action("write-chars", pane, "s")
+            time.sleep(0.03)
+        action("write-chars", pane, "G")
+        time.sleep(0.2)
+        action("write-chars", pane, "s")
+        wait("Rapid reverse clicks converge on the latest position", lambda:
+             4 <= int(manager.editor(project, "line('.')") or 0) <= 5)
+        assert "PDF link mapping timed out" not in sync_message()
 
         editor = next((item for item in manager.panes(project) or []
                        if manager.is_editor(item)), None)
@@ -650,7 +706,8 @@ def preview_sync(manager, project, source, keys, wait):
                  lambda name=path.name: not any(
                      item["id"] == multi_panes[name]["id"] for item in preview_panes()))
         timeout_source = Path(folder) / "timeout.typ"
-        timeout_source.write_text("= Timeout page\nVisible text.\n#let no_map = 1\n")
+        timeout_source.write_text("= Timeout page\nVisible text.\n#let no_map = 1\n"
+                                  "#pagebreak()\n= Timeout page two\nSecond page.\n")
         open_file(timeout_source)
         timeout_pane = wait("The timeout synchronization preview opened", lambda:
                             next((item for item in preview_panes()
@@ -661,11 +718,29 @@ def preview_sync(manager, project, source, keys, wait):
         manager.editor(project, "luaeval(" + json.dumps("require('renorm.sync').jump(_A)")
                        + "," + json.dumps(str(timeout_source)) + ")")
         wait("The synchronization timeout is reported", lambda:
-             "PDF synchronization timed out" in (manager.editor(project, "execute('messages')") or ""))
+             "PDF source mapping timed out" in sync_message())
+        wait("The timeout warning is visible", lambda:
+             "PDF source mapping timed out" in editor_screen())
         manager.editor(project, "luaeval(" + json.dumps("require('renorm.sync').jump(_A)")
                        + "," + json.dumps(str(timeout_source)) + ")")
-        wait("A blocked synchronization request is refused", lambda:
-             "waiting for the previous request" in (manager.editor(project, "execute('messages')") or ""))
+        wait("A request during the retry window is refused", lambda:
+             "waiting for the previous request" in sync_message())
+        wait("The retry warning replaces the timeout warning", lambda:
+             "waiting for the previous request" in editor_screen()
+             and "PDF source mapping timed out" not in editor_screen())
+        time.sleep(2.3)
+        assert "waiting for the previous request" not in editor_screen(), editor_screen()
+        assert sync_message() == "", sync_message()
+        manager.editor(project, "luaeval(\"(function() vim.api.nvim_win_set_cursor(require('renorm.terminals').editor_window(), {6, 0}); return 1 end)()\")")
+        manager.editor(project, "luaeval(" + json.dumps("require('renorm.sync').jump(_A)")
+                       + "," + json.dumps(str(timeout_source)) + ")")
+        def recovered_page():
+            value = mark(timeout_pane, "timeout-recovered")
+            return value if value["page_index"] == 1 else None
+        recovered = wait("Synchronization recovered after a timeout", recovered_page)
+        assert recovered["page_index"] == 1, recovered
+        assert sync_message() == "", sync_message()
+        assert "PDF source mapping timed out" not in editor_screen(), editor_screen()
         action("write-chars", timeout_pane, "q")
         wait("The timeout synchronization preview closed", lambda: not preview_panes())
 

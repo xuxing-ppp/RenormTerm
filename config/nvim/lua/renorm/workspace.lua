@@ -96,6 +96,31 @@ function M.focus(id, from)
   return nil, "Could not identify the client to focus the requested pane"
 end
 
+-- Focus without blocking Neovim. Used where the caller only needs the pane to
+-- become visible and must not delay editor updates or socket replies.
+function M.reveal_async(id)
+  if not M.available() then return end
+  local list = command({ "action", "list-panes", "--json" })
+  if not list then return end
+  vim.system(list, { text = true }, vim.schedule_wrap(function(result)
+    local suppressed = false
+    if result and result.code == 0 then
+      local ok, panes = pcall(vim.json.decode, result.stdout or "")
+      if ok and type(panes) == "table" then
+        for _, pane in ipairs(panes) do
+          if (pane.pane_id or ("terminal_" .. tostring(pane.id))) == id then
+            suppressed = pane.is_suppressed
+            break
+          end
+        end
+      end
+    end
+    if suppressed then M.toggle_editor() end
+    local focus = command({ "action", "focus-pane-id", id })
+    if focus then vim.system(focus, { text = true }, function() end) end
+  end))
+end
+
 function M.toggle_editor()
   if not M.available() then return end
   local editor = editor_pane()
