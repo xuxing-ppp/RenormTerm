@@ -257,7 +257,7 @@ end
 local function flush_forward(current)
   local sync = current and current.sync
   local request = sync and sync.forward
-  if not request or sync.pending_kind then return end
+  if not request or sync.pending_kind or sync.forward_attempt then return end
   if sync.ready_at and vim.uv.now() < sync.ready_at then
     vim.defer_fn(function() flush_forward(current) end, sync.ready_at - vim.uv.now())
     return
@@ -752,9 +752,12 @@ end
 function M.export_failed(current, reason)
   local sync = current and current.sync
   if not sync then return end
-  if sync.forward then
-    sync.forward = nil
-    sync.pending_kind = nil
+  if sync.forward or sync.forward_attempt then
+    local abandoned = sync.forward_attempt ~= nil
+    clear_forward(current)
+    if abandoned then
+      sync.forward_retry_at = vim.uv.now() + forward_recovery_ms
+    end
     notify("PDF synchronization is waiting for a valid document" ..
       (reason and (": " .. reason) or "."), vim.log.levels.INFO)
   end
