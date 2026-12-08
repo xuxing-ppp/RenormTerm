@@ -95,6 +95,7 @@ RENORM_TEST_YANK_LUA="$repo/tests/yank-restore.lua" \
 RENORM_TEST_SYNC_LUA="$repo/tests/sync-unit.lua" \
     nvim --headless -i NONE -n -u NONE -c "set rtp+=$repo/config/nvim" \
     -c 'lua local ok, err = xpcall(dofile, debug.traceback, vim.env.RENORM_TEST_SYNC_LUA); if not ok then io.stderr:write(err, "\n"); vim.cmd.cquit() end; vim.cmd("qa!")'
+python3 -B "$repo/tests/tinymist-sync.py"
 RENORM_TEST_TINYMIST_LUA="$repo/tests/tinymist-lifecycle.lua" \
     nvim --headless -i NONE -n -u NONE -c "set rtp+=$repo/config/nvim" \
     -c 'lua local ok, err = xpcall(dofile, debug.traceback, vim.env.RENORM_TEST_TINYMIST_LUA); if not ok then io.stderr:write(err, "\n"); vim.cmd.cquit() end; vim.cmd("qa!")'

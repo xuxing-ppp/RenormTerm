@@ -6,6 +6,7 @@ local settings = require("renorm.preview_settings")
 local sync = require("renorm.sync")
 local instances = {}
 local exports = {}
+local pane_states = {}
 local sequence = 0
 local sweep
 local queued = {}
@@ -96,6 +97,8 @@ local function cleanup_source(current)
 end
 
 function M.requires_tinymist()
+  local sync = package.loaded["renorm.sync"]
+  if sync and sync.shutting_down() then return true end
   for _, current in pairs(instances) do
     if not current.closed and current.backend == "watch" then return true end
   end
@@ -110,13 +113,18 @@ local function maybe_release_preview_service()
   if M.requires_tinymist() then return end
   -- A language component owns its client; release only preview-scoped clients.
   if not features.language("typst", "lsp") then
+    local tinymist = require("renorm.tinymist")
     for id in pairs(owned_clients) do
       local client = vim.lsp.get_client_by_id(id)
-      if client then pcall(function() client:stop(1000) end) end
+      if client then tinymist.shutdown_client(client) end
       owned_clients[id] = nil
     end
   end
   require("renorm.tinymist").cleanup()
+end
+
+function M.release_service()
+  maybe_release_preview_service()
 end
 
 local function dispose(current)
@@ -145,13 +153,24 @@ end
 local function live_panes()
   local list = workspace.panes()
   if not list then return end
-  local live = {}
+  local live, states = {}, {}
   for _, entry in ipairs(list) do
     if not entry.is_plugin and not entry.exited then
-      live[entry.pane_id or ("terminal_" .. tostring(entry.id))] = true
+      local id = entry.pane_id or ("terminal_" .. tostring(entry.id))
+      live[id] = true
+      states[id] = entry
     end
   end
+  pane_states = states
   return live
+end
+
+function M.sync_visible(current)
+  local editor = pane_states["terminal_" .. (vim.env.ZELLIJ_PANE_ID or "")]
+  local preview = current and current.pane and pane_states[current.pane]
+  if editor and (editor.is_suppressed or editor.is_floating) then return false end
+  if preview and preview.is_fullscreen then return false end
+  return true
 end
 
 local function acquire_preview_client(current)

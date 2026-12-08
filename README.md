@@ -366,10 +366,13 @@ saved.
 When TermPDF supports the Control Socket, the live Typst preview also supports
 source/PDF synchronization. Use `p j`, or left-click source text, to move the
 PDF to the current source position. Click rendered PDF text or press `s` in
-TermPDF to open the source at that position. Reverse navigation does not move
-the PDF viewport, zoom, or native cursor. An older TermPDF without Control
-Socket support keeps ordinary PDF viewing; synchronization reports that it is
-unavailable instead of changing the viewer.
+TermPDF to open the source at that position. Both directions keep keyboard
+focus in the pane where the request started. Reverse navigation does not move
+the PDF viewport, zoom, or native cursor. Synchronization pauses while the PDF
+preview is fullscreen or the editor is hidden and resumes when the split layout
+returns. An older TermPDF without Control Socket support keeps ordinary PDF
+viewing; synchronization reports that it is unavailable instead of changing
+the viewer.
 
 Use `q` or `b c` to close the focused preview. In an image preview, Esc also
 closes it. Use `+` or `=` to zoom in, `-` to zoom out, arrows to pan,

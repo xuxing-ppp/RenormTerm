@@ -1,6 +1,28 @@
 local M = {}
 
 local scheduled = false
+local stopping = setmetatable({}, { __mode = "k" })
+
+local function stopped(client)
+  return client.is_stopped and client:is_stopped()
+end
+
+-- Neovim 0.11 treats a numeric stop() argument as "force now"; newer versions
+-- treat it as a timeout. Call stop() without an argument for the graceful path
+-- on both, then force only as a bounded fallback.
+function M.shutdown_client(client)
+  if not client or stopped(client) or stopping[client] then return end
+  stopping[client] = true
+  local ok = pcall(function() client:stop() end)
+  if not ok then
+    stopping[client] = nil
+    return
+  end
+  vim.defer_fn(function()
+    if not stopped(client) then pcall(function() client:stop(true) end) end
+    stopping[client] = nil
+  end, 1000)
+end
 
 local function preview_required()
   local preview = package.loaded["renorm.preview"]
@@ -23,9 +45,7 @@ end
 function M.cleanup()
   if preview_required() or editing_buffer() then return end
   for _, client in ipairs(vim.lsp.get_clients({ name = "tinymist" })) do
-    if not (client.is_stopped and client:is_stopped()) then
-      pcall(function() client:stop(1000) end)
-    end
+    M.shutdown_client(client)
   end
 end
 

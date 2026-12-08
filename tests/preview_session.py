@@ -495,9 +495,44 @@ def preview_sync(manager, project, source, keys, wait):
         return bool(editor and not result.returncode
                     and re.search(rf"\bterminal_{editor['id']}\b", result.stdout))
 
+    def pane_focused(pane):
+        result = manager.zellij("--session", project, "action", "list-clients")
+        return bool(pane and not result.returncode
+                    and re.search(rf"\bterminal_{pane['id']}\b", result.stdout))
+
     def focus_editor():
         manager.editor(project, "luaeval(\"require('renorm.workspace').focus('terminal_'..vim.env.ZELLIJ_PANE_ID)\")")
         wait("The synchronization editor is focused", editor_focused)
+
+    def focus_pane(pane):
+        manager.editor(project, "luaeval(\"require('renorm.workspace').focus('terminal_"
+                       + str(pane["id"]) + "')\")")
+        wait("The synchronization preview is focused", lambda: pane_focused(pane))
+
+    def pane_layout():
+        return sorted((pane["id"], bool(pane.get("is_fullscreen")), bool(pane.get("is_suppressed")),
+                       bool(pane.get("is_floating")), pane.get("tab_id"))
+                      for pane in manager.panes(project) or [])
+
+    def bridge_count():
+        bridge = """(function()
+          local count = 0
+          for _, channel in ipairs(vim.api.nvim_list_chans()) do
+            for _, argument in ipairs(channel.argv or {}) do
+              if argument:find("renorm_tinymist_sync.py", 1, true) then count = count + 1 end
+            end
+          end
+          return count
+        end)()"""
+        return int(manager.editor(project, "luaeval(" + json.dumps(bridge) + ")") or 0)
+
+    def tinymist_clients():
+        return int(manager.editor(
+            project, "luaeval([[#vim.lsp.get_clients({name='tinymist'})]])") or 0)
+
+    def sync_visible(pane):
+        expression = f"require('renorm.preview').sync_visible({{pane='terminal_{pane['id']}'}}) and 1 or 0"
+        return manager.editor(project, "luaeval(" + json.dumps(expression) + ")") == "1"
 
     def open_file(path):
         wait("Open the synchronization fixture", lambda:
@@ -562,16 +597,19 @@ def preview_sync(manager, project, source, keys, wait):
         forward = mark(pane, "sync-forward")
         assert forward["page_index"] == 1, (
             forward, manager.editor(project, "execute('messages')"))
+        assert editor_focused(), "source-to-PDF navigation moved editor focus away"
 
         before = mark(pane, "sync-before")
+        focus_pane(pane)
         action("write-chars", pane, "s")
         time.sleep(1)
         line = int(manager.editor(project, "luaeval(\"vim.api.nvim_win_get_cursor(require('renorm.terminals').editor_window())[1]\")") or 0)
         assert 4 <= line <= 5, line
-        assert editor_focused(), "PDF-to-source navigation did not focus the editor"
+        assert pane_focused(pane), "PDF-to-source navigation did not preserve PDF focus"
         after = mark(pane, "sync-after")
         assert after["page_index"] == before["page_index"], (before, after)
         assert after.get("zoom_percent") == before.get("zoom_percent"), (before, after)
+        focus_editor()
 
         def forward_to(line, page_index):
             manager.editor(project, "luaeval(\"(function() vim.api.nvim_win_set_cursor(require('renorm.terminals').editor_window(), {"
@@ -586,8 +624,10 @@ def preview_sync(manager, project, source, keys, wait):
         # Repeated forward navigation in the same preview.
         for line, page_index in ((2, 0), (5, 1), (2, 0)):
             forward_to(line, page_index)
+        assert editor_focused(), "source-to-PDF navigation moved focus away from the editor"
 
         # Repeated reverse navigation must stay responsive in the same preview.
+        focus_pane(pane)
         for index, key in enumerate(("gg", "G", "gg", "G")):
             previous = int(manager.editor(project, "line('.')") or 0)
             action("write-chars", pane, key)
@@ -603,6 +643,7 @@ def preview_sync(manager, project, source, keys, wait):
             elapsed = time.monotonic() - started
             assert line != previous, (index, key, line)
             assert elapsed < 1.0, (index, key, elapsed)
+            assert pane_focused(pane), (index, "inverse navigation did not preserve PDF focus")
             time.sleep(0.2)
 
         # Rapid clicks must converge on the latest position without wedging.
@@ -618,6 +659,7 @@ def preview_sync(manager, project, source, keys, wait):
              4 <= int(manager.editor(project, "line('.')") or 0) <= 5)
         assert "PDF link mapping timed out" not in sync_message()
 
+        focus_editor()
         editor = next((item for item in manager.panes(project) or []
                        if manager.is_editor(item)), None)
         position = manager.editor(
@@ -632,6 +674,77 @@ def preview_sync(manager, project, source, keys, wait):
         time.sleep(2)
         mouse = mark(pane, "sync-mouse")
         assert mouse["page_index"] == 0, (mouse, position, col, row, editor["pane_content_x"], editor["pane_content_y"])
+
+        # Fullscreen reading mode disables both directions without moving panes
+        # or restarting the bridge.
+        bridge_before = bridge_count()
+        clients_before = tinymist_clients()
+        focus_pane(pane)
+        keys(b"\x12lZ")
+        wait("The synchronization preview entered fullscreen",
+             lambda: (p := preview_panes()) and p[0]["id"] == pane["id"] and p[0]["is_fullscreen"])
+        wait("Fullscreen disables synchronization visibility", lambda: not sync_visible(pane))
+        fullscreen_layout = pane_layout()
+        fullscreen_before = mark(pane, "sync-fullscreen-before")
+        action("write-chars", pane, "s")
+        manager.editor(project, "luaeval(" + json.dumps("require('renorm.sync').jump(_A)")
+                       + "," + json.dumps(str(path)) + ")")
+        time.sleep(1.5)
+        fullscreen_after = mark(pane, "sync-fullscreen-after")
+        assert fullscreen_after["page_index"] == fullscreen_before["page_index"], (
+            fullscreen_before, fullscreen_after)
+        assert pane_layout() == fullscreen_layout, "fullscreen synchronization changed the layout"
+        assert pane_focused(pane), "fullscreen synchronization moved PDF focus"
+        assert bridge_count() == bridge_before, "fullscreen synchronization restarted the bridge"
+        assert tinymist_clients() == clients_before, "fullscreen synchronization restarted Tinymist"
+        assert sync_message() == "", sync_message()
+
+        keys(b"\x12lZ")
+        wait("The synchronization preview left fullscreen",
+             lambda: (p := preview_panes()) and not p[0]["is_fullscreen"])
+        wait("Split layout restores synchronization visibility", lambda: sync_visible(pane))
+        focus_editor()
+        forward_to(5, 1)
+        assert editor_focused(), "source-to-PDF navigation did not resume after fullscreen"
+        manager.editor(project, "luaeval(\"(function() vim.api.nvim_win_set_cursor(require('renorm.terminals').editor_window(), {1, 0}); return 1 end)()\")")
+        focus_pane(pane)
+        before_resume = int(manager.editor(project, "line('.')") or 0)
+        action("write-chars", pane, "s")
+        wait("PDF-to-source navigation resumed after fullscreen",
+             lambda: int(manager.editor(project, "line('.')") or 0) != before_resume)
+        assert pane_focused(pane), "resumed PDF-to-source navigation moved PDF focus"
+
+        # Hiding Neovim has the same reading-mode suppression without revealing
+        # a floating editor or restarting synchronization services.
+        focus_editor()
+        keys(b"\x12ln")
+        wait("The editor is hidden for synchronization",
+             lambda: next((item for item in manager.panes(project) or []
+                           if manager.is_editor(item)), {}).get("is_suppressed"))
+        wait("Hidden editor disables synchronization visibility", lambda: not sync_visible(pane))
+        hidden_layout = pane_layout()
+        hidden_bridge = bridge_count()
+        hidden_clients = tinymist_clients()
+        focus_pane(pane)
+        hidden_before = mark(pane, "sync-hidden-before")
+        action("write-chars", pane, "s")
+        manager.editor(project, "luaeval(" + json.dumps("require('renorm.sync').jump(_A)")
+                       + "," + json.dumps(str(path)) + ")")
+        time.sleep(1.5)
+        hidden_after = mark(pane, "sync-hidden-after")
+        assert hidden_after["page_index"] == hidden_before["page_index"], (hidden_before, hidden_after)
+        assert pane_layout() == hidden_layout, "hidden-editor synchronization changed the layout"
+        assert pane_focused(pane), "hidden-editor synchronization moved PDF focus"
+        assert bridge_count() == hidden_bridge, "hidden-editor synchronization restarted the bridge"
+        assert tinymist_clients() == hidden_clients, "hidden-editor synchronization restarted Tinymist"
+        assert not any(item.get("is_floating") and manager.is_editor(item)
+                       for item in manager.panes(project) or []), "a floating editor was revealed"
+        assert sync_message() == "", sync_message()
+        keys(b"\x12ln")
+        wait("The editor returned after hidden synchronization",
+             lambda: not next((item for item in manager.panes(project) or []
+                               if manager.is_editor(item)), {}).get("is_suppressed"))
+        wait("Restored editor resumes synchronization visibility", lambda: sync_visible(pane))
 
         action("write-chars", pane, "q")
         wait("The synchronization preview closed", lambda: not preview_panes())
@@ -663,11 +776,13 @@ def preview_sync(manager, project, source, keys, wait):
         time.sleep(2)
         imported_forward = mark(imported_pane, "sync-import-forward")
         assert imported_forward["page_index"] == 1, imported_forward
+        focus_pane(imported_pane)
         action("write-chars", imported_pane, "s")
         time.sleep(1)
         assert manager.editor(project, "expand('%:t')") == "chapter.typ"
         imported_line = int(manager.editor(project, "line('.')") or 0)
         assert 2 <= imported_line <= 3, imported_line
+        assert pane_focused(imported_pane), "imported PDF-to-source navigation moved PDF focus"
         action("write-chars", imported_pane, "q")
         wait("The imported synchronization preview closed", lambda: not preview_panes())
         wait("The synchronization socket was removed", lambda: not imported_marker.exists())
@@ -701,11 +816,13 @@ def preview_sync(manager, project, source, keys, wait):
                 if other != path:
                     untouched = mark(multi_panes[other.name], "sync-" + other.stem + "-check")
                     assert untouched["page_index"] == expected[other.name], (path, other, untouched)
+            focus_pane(multi_panes[path.name])
             action("write-chars", multi_panes[path.name], "s")
             time.sleep(1)
             assert manager.editor(project, "expand('%:t')") == path.name, path
             reverse_line = int(manager.editor(project, "line('.')") or 0)
             assert reverse_line in ({4, 5} if path.name == "multi-a.typ" else {7, 8}), reverse_line
+            assert pane_focused(multi_panes[path.name]), path
         for path in multi:
             action("write-chars", multi_panes[path.name], "q")
             wait("The " + path.name + " synchronization preview closed",

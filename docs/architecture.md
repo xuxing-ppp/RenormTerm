@@ -169,18 +169,26 @@ Tinymist. Feature tools only describe packages; they do not activate an LSP.
 Live Typst preview uses the existing `preview.lua` export path. When the
 selected TermPDF advertises `--control-socket`, RenormTerm starts a hidden
 Tinymist preview task for the live source and a short-lived Python WebSocket
-bridge. The viewer receives source-to-page `goto` requests and sends
-click/native-cursor events back through a private Unix socket.
+bridge. The bridge incrementally discards Tinymist rendering frames and keeps
+only bounded `jump,` synchronization messages. The viewer receives
+source-to-page `goto` requests and sends click/native-cursor events back
+through a private Unix socket.
 
 Forward requests wait for the current edit to export, then require the source
 revision and PDF digest to match the TermPDF generation before navigation.
-Reverse requests require the same generation, open the source line, focus the
-editor, and send only a non-navigating `highlight` at the original PDF point.
-The orange click indicator is sent immediately, independently of source
+Reverse requests require the same generation, update the source buffer, cursor
+and visible position, and send only a non-navigating `highlight` at the
+original PDF point. Both directions preserve the initiating pane's keyboard
+focus. The orange click indicator is sent immediately, independently of source
 mapping. Requests are serialized. A timeout briefly pauses further requests for
 that preview instead of allowing an untagged late Tinymist response to satisfy
-a newer request; a short retry window then restores navigation. Closing the
-preview removes the socket, bridge and hidden task.
+a newer request; a short retry window then restores navigation. The existing
+preview pane sweep supplies the visible/fullscreen state: synchronization is
+ignored while the PDF is fullscreen or the editor is hidden, and resumes in the
+normal split layout without restarting services. Closing the preview asks
+Tinymist to kill the preview task before closing the bridge, then uses a
+bounded fallback for an unresponsive process and removes its socket and hidden
+buffer.
 
 Tinymist does not expose a document-generation token for position mappings, so
 this is conservative best-effort synchronization, not a strict compiler/PDF

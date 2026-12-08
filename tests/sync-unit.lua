@@ -66,4 +66,62 @@ sync.exported(state)
 assert(requests == 1, "the control case issues one mapping request")
 vim.lsp.get_client_by_id = original
 
+-- Visibility gates both directions without changing any service state.
+local preview = require("renorm.preview")
+local saved_visible = preview.sync_visible
+local gated = { pane = "terminal_42" }
+preview.sync_visible = function() return true end
+assert(sync.visible(gated), "visible split synchronization was disabled")
+preview.sync_visible = function() return false end
+assert(not sync.visible(gated), "hidden or fullscreen synchronization was enabled")
+preview.sync_visible = saved_visible
+
+-- Preview teardown asks Tinymist to stop the task before closing the bridge.
+local saved_defer, saved_chansend, saved_jobstop =
+  vim.defer_fn, vim.fn.chansend, vim.fn.jobstop
+local saved_release = preview.release_service
+local released = 0
+preview.release_service = function() released = released + 1 end
+local order, fallback, kill_callback = {}, nil, nil
+vim.lsp.get_client_by_id = function()
+  return {
+    request = function(_, _, params, callback)
+      order[#order + 1] = params.command
+      kill_callback = callback
+      return true
+    end,
+  }
+end
+vim.fn.chansend = function(_, data)
+  order[#order + 1] = "chan:" .. data
+  return #data
+end
+vim.fn.jobstop = function() order[#order + 1] = "jobstop" end
+vim.defer_fn = function(callback) fallback = callback end
+local closing = {
+  key = "shutdown",
+  source = 1,
+  closed = true,
+  sync = { job = 42, client_id = 1, task_id = "task", bridge_ready = true },
+}
+sync.stop(closing)
+assert(order[1] == "tinymist.doKillPreview", "preview kill was not sent first")
+assert(#order == 1, "bridge was closed before Tinymist acknowledged the kill")
+sync.stop(closing)
+assert(#order == 1, "duplicate stop repeated the shutdown sequence")
+assert(sync.shutting_down(), "preview shutdown did not remain pending")
+kill_callback(nil)
+assert(order[2] and order[2]:find('"command":"quit"', 1, true),
+  "bridge quit was not requested after the preview kill")
+assert(not vim.tbl_contains(order, "jobstop"), "bridge was force-stopped before its fallback")
+assert(sync.shutting_down(), "bridge exit did not complete the pending shutdown")
+fallback()
+assert(not sync.shutting_down(), "shutdown fallback left the preview pending")
+assert(vim.tbl_contains(order, "jobstop"), "shutdown fallback did not bound the bridge")
+assert(released == 1, "completed preview shutdown did not release the preview service")
+vim.defer_fn, vim.fn.chansend, vim.fn.jobstop =
+  saved_defer, saved_chansend, saved_jobstop
+preview.release_service = saved_release
+vim.lsp.get_client_by_id = original
+
 print("Typst synchronization unit checks passed.")

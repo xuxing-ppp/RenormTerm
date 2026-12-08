@@ -1,8 +1,9 @@
 local M = {}
 
-local workspace = require("renorm.workspace")
 local notify_options = vim.fn.has("nvim-0.12") == 1 and { _truncate = true } or nil
 local registered = {}
+local shutdown_pending = {}
+local shutdown_fallback_ms = 2000
 local reverse_pending
 local mouse_timer
 local forward_timeout = 1200
@@ -81,6 +82,14 @@ end
 local function available(current)
   return current and current.sync and not current.closed and not current.sync.failed
 end
+
+local function synchronization_visible(current)
+  local preview = package.loaded["renorm.preview"]
+  if preview and preview.sync_visible then return preview.sync_visible(current) end
+  return true
+end
+
+M.visible = synchronization_visible
 
 local function socket_path(current)
   local root = vim.env.RENORM_SOCKETS
@@ -258,6 +267,10 @@ local function flush_forward(current)
   local sync = current and current.sync
   local request = sync and sync.forward
   if not request or sync.pending_kind or sync.forward_attempt then return end
+  if not synchronization_visible(current) then
+    clear_forward(current)
+    return
+  end
   if sync.ready_at and vim.uv.now() < sync.ready_at then
     vim.defer_fn(function() flush_forward(current) end, sync.ready_at - vim.uv.now())
     return
@@ -305,6 +318,10 @@ local start_reverse
 start_reverse = function(current, point)
   local sync = current and current.sync
   if not sync or current.closed or not available(current) then return end
+  if not synchronization_visible(current) then
+    sync.reverse_queued = nil
+    return
+  end
   if point.generation ~= sync.generation or point.revision ~= current.revision
       or current.revision ~= current.exported_revision then return end
   if sync.forward or sync.pending_kind == "goto" then return end
@@ -345,6 +362,10 @@ local function finish_reverse(current, path, line, character)
   local point = reverse_pending
   reverse_pending = nil
   if not point or point.current ~= current or not available(current) then return end
+  if not synchronization_visible(current) then
+    current.sync.reverse_queued = nil
+    return
+  end
   if point.generation ~= current.sync.generation or point.revision ~= current.revision
       or current.revision ~= current.exported_revision then return end
   local target = vim.fn.fnamemodify(path, ":p")
@@ -358,7 +379,6 @@ local function finish_reverse(current, path, line, character)
   local buffer = vim.fn.bufnr(target)
   if buffer == -1 then buffer = vim.fn.bufadd(target) end
   vim.fn.bufload(buffer)
-  vim.api.nvim_set_current_win(editor)
   vim.api.nvim_win_set_buf(editor, buffer)
   local line_count = vim.api.nvim_buf_line_count(buffer)
   line = math.max(1, math.min(line + 1, line_count))
@@ -403,7 +423,6 @@ local function finish_reverse(current, path, line, character)
   end, 1000)
   current.sync.reverse_retry_at = nil
   clear_sync_message()
-  workspace.reveal_async("terminal_" .. (vim.env.ZELLIJ_PANE_ID or ""))
   local queued = current.sync.reverse_queued
   current.sync.reverse_queued = nil
   if queued then start_reverse(current, queued) end
@@ -449,9 +468,14 @@ local function handle_term_event(current, message)
     end
     flush_forward(current)
   elseif message.event == "click" or message.event == "cursor" then
-    clear_sync_message()
     if not available(current) or current.compile_failed
         or current.revision ~= current.exported_revision then return end
+    if not synchronization_visible(current) then
+      if reverse_pending and reverse_pending.current == current then reverse_pending = nil end
+      sync.reverse_queued = nil
+      return
+    end
+    clear_sync_message()
     local generation = message.generation or sync.generation
     if not generation or generation ~= sync.generation or generation ~= current.pdf_digest then return end
     local page_no, x, y = to_source(sync, message.page_index, message.x, message.y,
@@ -570,6 +594,53 @@ function M.prepare(current)
   registered[current.key] = current
 end
 
+function M.shutting_down()
+  return next(shutdown_pending) ~= nil
+end
+
+local function finish_shutdown(sync)
+  if not shutdown_pending[sync] then return end
+  if sync.start_pending or not sync.bridge_done or not sync.kill_done then return end
+  shutdown_pending[sync] = nil
+  local preview = package.loaded["renorm.preview"]
+  if preview and preview.release_service then preview.release_service() end
+end
+
+local function quit_bridge(sync)
+  local job = sync.job
+  if not job then
+    sync.bridge_done = true
+    return
+  end
+  local ok, sent = pcall(vim.fn.chansend, job, '{"command":"quit"}\n')
+  if not ok or not sent or sent <= 0 then
+    pcall(vim.fn.jobstop, job)
+    sync.job = nil
+    sync.bridge_done = true
+  end
+end
+
+local function kill_preview(current, sync)
+  sync.kill_generation = (sync.kill_generation or 0) + 1
+  local generation = sync.kill_generation
+  local function done()
+    if sync.kill_generation ~= generation then return end
+    sync.kill_done = true
+    quit_bridge(sync)
+    finish_shutdown(sync)
+  end
+  if not sync.client_id or not sync.task_id then return done() end
+  local client = vim.lsp.get_client_by_id(sync.client_id)
+  if not client then return done() end
+  sync.kill_done = false
+  local ok, requested = pcall(function()
+    return client:request("workspace/executeCommand", {
+      command = "tinymist.doKillPreview", arguments = { sync.task_id },
+    }, done, current.source)
+  end)
+  if not ok or not requested then done() end
+end
+
 function M.start(current, client)
   local sync = current and current.sync
   if not sync or not current.control_socket or sync.task_id or not client then return end
@@ -584,32 +655,43 @@ function M.start(current, client)
   }
   sync.task_id = task_id
   sync.client_id = client.id
+  sync.start_pending = true
   local ok, requested = pcall(function()
     return client:request("workspace/executeCommand", {
       command = "tinymist.doStartPreview", arguments = { args },
     }, function(err, result)
+      sync.start_pending = false
       if err then
         fail(current, "Tinymist could not start the synchronization preview.")
+        finish_shutdown(sync)
         return
       end
       local port = result and (result.dataPlanePort or result.data_plane_port)
       if not port then
         fail(current, "Tinymist returned no synchronization data-plane port.")
+        finish_shutdown(sync)
         return
       end
-      if current.closed then return end
+      if current.closed then
+        -- The kill request may have raced ahead of task creation.
+        kill_preview(current, sync)
+        return
+      end
       sync.port = port
       M.start_bridge(current, port)
+      finish_shutdown(sync)
     end, current.source)
   end)
   if not ok or not requested then
+    sync.start_pending = false
     fail(current, "Tinymist could not start the synchronization preview.")
+    finish_shutdown(sync)
   end
 end
 
 function M.start_bridge(current, port)
   local sync = current.sync
-  if not sync or sync.job or current.closed then return end
+  if not sync or sync.job or sync.stopping or current.closed then return end
   local root = vim.env.RENORM_ROOT
   local python = vim.env.RENORM_PYTHON or "python3"
   local script = root and (root .. "/bin/renorm_tinymist_sync.py")
@@ -654,16 +736,21 @@ function M.start_bridge(current, port)
     on_exit = function()
       sync.job = nil
       sync.bridge_ready = false
-      if not current.closed and not sync.failed then
+      sync.bridge_done = true
+      if not current.closed and not sync.stopping and not sync.failed then
         fail(current, "The Tinymist synchronization bridge stopped.")
       end
+      finish_shutdown(sync)
     end,
   })
   if job <= 0 then
+    sync.bridge_done = true
     fail(current, "The Tinymist synchronization bridge could not start.")
+    finish_shutdown(sync)
     return
   end
   sync.job = job
+  sync.bridge_done = false
 end
 
 function M.viewer_ready(current)
@@ -767,6 +854,10 @@ function M.on_jump(current, positions)
   local sync = current and current.sync
   local request = sync and sync.forward
   if not request or not sync.forward_attempt or request ~= sync.forward_attempt then return end
+  if not synchronization_visible(current) then
+    clear_forward(current)
+    return
+  end
   if not positions or #positions == 0 then
     sync.forward_attempt = nil
     clear_forward(current)
@@ -826,6 +917,10 @@ function M.jump(path)
   if sync.failed then
     return notify(sync.reason or "TermPDF synchronization is unavailable.",
       vim.log.levels.INFO)
+  end
+  if not synchronization_visible(current) then
+    sync.reverse_queued = nil
+    return
   end
   local now = vim.uv.now()
   if (sync.forward_retry_at and now < sync.forward_retry_at)
@@ -896,25 +991,29 @@ function M.stop(current)
   registered[current.key] = nil
   if reverse_pending and reverse_pending.current == current then reverse_pending = nil end
   local sync = current.sync
-  if not sync then return end
-  if sync.job then
-    pcall(function() vim.fn.jobstop(sync.job) end)
-    sync.job = nil
-  end
+  if not sync or sync.stopping then return end
+  sync.stopping = true
+  shutdown_pending[sync] = true
+  sync.bridge_done = not sync.job
+  sync.kill_done = false
   if sync.pipe then
     pcall(function() sync.pipe:close() end)
     sync.pipe = nil
   end
-  if sync.client_id and sync.task_id then
-    local client = vim.lsp.get_client_by_id(sync.client_id)
-    if client then
-      pcall(function()
-        client:request("workspace/executeCommand", {
-          command = "tinymist.doKillPreview", arguments = { sync.task_id },
-        }, function() end, current.source)
-      end)
+  -- Ask Tinymist to stop the preview first. The bridge learns about the
+  -- server-side close without being killed underneath Tinymist's sink.
+  kill_preview(current, sync)
+  vim.defer_fn(function()
+    if not shutdown_pending[sync] then return end
+    if sync.job then
+      pcall(function() vim.fn.jobstop(sync.job) end)
+      sync.job = nil
     end
-  end
+    sync.start_pending = false
+    sync.bridge_done = true
+    sync.kill_done = true
+    finish_shutdown(sync)
+  end, shutdown_fallback_ms)
   if current.control_socket then
     local stat = vim.uv.fs_lstat(current.control_socket)
     if stat and stat.type == "socket" then pcall(vim.uv.fs_unlink, current.control_socket) end

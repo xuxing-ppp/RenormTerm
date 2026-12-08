@@ -88,7 +88,24 @@ assert(#running() == 1, "closing one of two Typst buffers stopped Tinymist")
 
 vim.api.nvim_buf_delete(first, { force = true })
 wait("closing the last Typst buffer stops Tinymist", function() return #running() == 0 end)
-assert(client.force == 1000 and stops == 1, "Tinymist did not use the normal LSP shutdown")
+assert(client.force == nil and stops == 1, "Tinymist did not use graceful LSP shutdown")
+tinymist.cleanup()
+assert(stops == 1, "duplicate cleanup sent another stop request")
+
+local slow = { id = 8999 }
+function slow:is_stopped() return self.stopped == true end
+function slow:stop(force)
+  if force then
+    self.stopped, self.forced = true, true
+  else
+    self.graceful = true
+  end
+end
+tinymist.shutdown_client(slow)
+tinymist.shutdown_client(slow)
+assert(slow.graceful and not slow.forced, "shutdown did not start gracefully")
+assert(vim.wait(1500, function() return slow.stopped end), "forced shutdown fallback did not run")
+assert(slow.forced, "shutdown fallback did not force a stopped server")
 
 local restarted = edit("restarted.typ")
 wait("reopening a Typst buffer starts Tinymist again", function()
