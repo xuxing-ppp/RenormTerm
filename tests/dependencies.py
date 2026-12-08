@@ -168,6 +168,77 @@ class DependencyTests(unittest.TestCase):
                 self.assertEqual((target / "LICENSE").read_bytes(), files["release/LICENSE"])
                 self.assertEqual((target / notice).read_bytes(), (ROOT / "deps" / notice).read_bytes())
 
+    def test_release_unpack_strips_top_level_and_preserves_nested_licenses(self):
+        files = {
+            "release/termpdf": b"binary",
+            "release/libpdfium.so": b"pdfium",
+            "release/LICENSE": b"upstream license",
+            "release/README.md": b"readme",
+            "release/pdfium-licenses/LICENSE": b"pdfium license",
+        }
+        archive = self.home / "strip-archive"
+        with tarfile.open(archive, "w") as output:
+            for member, data in files.items():
+                info = tarfile.TarInfo(member)
+                info.size = len(data)
+                output.addfile(info, io.BytesIO(data))
+        target = self.home / "strip-installed"
+        notice = "termpdf-PDFIUM-NOTICES.txt"
+        self.deps.releases["termpdf"] = {
+            "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+            "strip": "release", "members": ["termpdf"], "notice": notice,
+        }
+        with patch.object(self.deps, "check", return_value=("unavailable", "")), \
+                patch.object(self.deps, "verify"):
+            entry = self.deps.unpack("termpdf", target, archive)
+        self.assertEqual(entry, target / "termpdf")
+        self.assertEqual(entry.read_bytes(), files["release/termpdf"])
+        self.assertEqual((target / "libpdfium.so").read_bytes(), files["release/libpdfium.so"])
+        self.assertEqual((target / "pdfium-licenses/LICENSE").read_bytes(),
+                         files["release/pdfium-licenses/LICENSE"])
+        self.assertTrue((target / "README.md").is_file())
+        self.assertEqual((target / notice).read_bytes(), (ROOT / "deps" / notice).read_bytes())
+
+    def test_termpdf_control_socket_is_an_optional_capability(self):
+        def termpdf(path, help_text):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"#!/bin/sh\ncase \"$1\" in\n"
+                            f"  --version) exit 2 ;;\n"
+                            f"  --help) printf '%s\\n' '{help_text}' ;;\n"
+                            f"esac\n")
+            path.chmod(0o755)
+            return path
+
+        old = termpdf(self.public / "termpdf", "--watch --force-kitty")
+        self.assertEqual(self.deps.check("termpdf", old), ("unavailable", ""))
+        self.assertFalse(self.deps.capability("termpdf", "control_socket", old))
+
+        current = termpdf(self.runtime / "tools/termpdf/termpdf",
+                          "--watch --force-kitty --control-socket")
+        self.assertTrue(self.deps.capability("termpdf", "control_socket", current))
+
+    def test_termpdf_manifest_pins_the_verified_fork_release(self):
+        releases = json.loads((ROOT / "deps/tools.json").read_text())
+        expected = {
+            "linux-x86_64": (
+                "termpdf-0.5.1-renorm.2-x86_64-unknown-linux-gnu.tar.gz",
+                "3f8d32ebf852d904b838aac38a91d4b2a0e094fe4ff7a89038bc674b31d75bb2",
+                "termpdf-0.5.1-renorm.2-x86_64-unknown-linux-gnu",
+            ),
+            "darwin-arm64": (
+                "termpdf-0.5.1-renorm.2-aarch64-apple-darwin.tar.gz",
+                "e5a391dffca1f9c2a28b20ec42fd55965f835e32ebbbd441de5bacfa89e4f433",
+                "termpdf-0.5.1-renorm.2-aarch64-apple-darwin",
+            ),
+        }
+        for target, (archive, digest, strip) in expected.items():
+            entry = next(item for item in releases[target] if item["name"] == "termpdf")
+            self.assertTrue(entry["url"].endswith(archive))
+            self.assertEqual(entry["sha256"], digest)
+            self.assertEqual(entry["strip"], strip)
+            self.assertEqual(entry["members"][0], "termpdf")
+            self.assertEqual(entry["notice"], "termpdf-PDFIUM-NOTICES.txt")
+
     def test_runtime_swap_failure_restores_previous_runtime(self):
         (self.runtime / "marker").write_text("previous")
         rename = Path.rename

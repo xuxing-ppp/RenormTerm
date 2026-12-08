@@ -6,6 +6,7 @@ function M.setup()
   map("x", "<D-c>", '"+y', { desc = "Copy to system clipboard" })
   map("x", "<C-S-c>", '"+y', { desc = "Copy to system clipboard" })
   terminals.setup()
+  require("renorm.sync").setup()
   if vim.env.RENORM_WORKSPACE then require("renorm.ex").setup() end
   local function create(name, callback, opts)
     vim.api.nvim_create_user_command("Ide" .. name, callback, opts or {})
@@ -35,7 +36,7 @@ function M.setup()
   vim.lsp.config("tinymist", { settings = {
     formatterMode = "typstyle",
     exportPdf = "never",
-    outputPath = require("renorm.preview").export_dir() .. "/$name",
+    outputPath = require("renorm.preview").export_dir() .. "/$dir/$name",
   } })
   vim.lsp.config("ruff", { on_attach = function(client) client.server_capabilities.hoverProvider = false end })
   vim.lsp.config("clangd", { filetypes = { "c", "cpp", "objc", "objcpp", "cuda" } })

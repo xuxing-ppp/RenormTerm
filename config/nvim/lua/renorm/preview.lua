@@ -3,6 +3,7 @@ local workspace = require("renorm.workspace")
 local filetype = require("renorm.filetype")
 local features = require("renorm.features")
 local settings = require("renorm.preview_settings")
+local sync = require("renorm.sync")
 local instances = {}
 local exports = {}
 local sequence = 0
@@ -37,6 +38,15 @@ local function read_state(path)
   if ok and type(state) == "table" then return state end
 end
 
+local function file_sha256(path)
+  local fd = vim.uv.fs_open(path, "r", 438)
+  if not fd then return end
+  local stat = vim.uv.fs_fstat(fd)
+  local data = stat and vim.uv.fs_read(fd, stat.size, 0)
+  vim.uv.fs_close(fd)
+  if data then return vim.fn.sha256(data) end
+end
+
 local function pdf_command(pane, command)
   local args = { "write", "--pane-id", pane }
   for byte = 1, #command do args[#args + 1] = tostring(command:byte(byte)) end
@@ -64,6 +74,17 @@ end
 
 function M.export_dir()
   return preview_dir() .. "/exports"
+end
+
+local function live_output(current)
+  local relative = vim.fs.relpath(current.root, current.path)
+  if not relative or relative == "" then
+    relative = vim.fn.fnamemodify(current.path, ":t")
+  end
+  local directory = vim.fs.dirname(relative)
+  local name = vim.fn.fnamemodify(relative, ":t"):gsub("%.typ$", "")
+  local prefix = directory ~= "." and directory ~= "" and ("/" .. directory) or ""
+  return M.export_dir() .. prefix .. "/" .. name .. ".pdf"
 end
 
 local function cleanup_source(current)
@@ -94,6 +115,7 @@ end
 local function dispose(current)
   instances[current.key] = nil
   current.closed = true
+  sync.stop(current)
   if current.job then
     pcall(function() current.job:kill(9) end)
     current.job = nil
@@ -101,6 +123,7 @@ local function dispose(current)
   if current.timer then current.timer:stop(); current.timer:close() end
   if current.startup then current.startup:stop(); current.startup:close() end
   if current.group then vim.api.nvim_del_augroup_by_id(current.group) end
+  if current.backend == "watch" and current.output then vim.fn.delete(current.output) end
   vim.fn.delete(current.dir, "rf")
   local exporting = false
   for _, current_export in pairs(exports) do
@@ -234,6 +257,7 @@ local function display(current, path)
     return
   end
   current.pane, current.direction = pane, placed or direction
+  if current.control_socket then sync.viewer_ready(current) end
   request_save()
   if not current.restored then
     local _, focus_error = workspace.focus(pane)
@@ -267,6 +291,23 @@ local function canonical(path)
   return vim.uv.fs_realpath(path) or path
 end
 
+local function attach_import(current, buffer)
+  if not buffer or not vim.api.nvim_buf_is_valid(buffer) or not vim.api.nvim_buf_is_loaded(buffer) then
+    return
+  end
+  if buffer == current.source or vim.bo[buffer].buftype ~= "" then return end
+  local name = vim.api.nvim_buf_get_name(buffer)
+  if name:sub(-4) ~= ".typ" or not vim.fs.relpath(current.realroot, canonical(name)) then return end
+  local client = vim.lsp.get_clients({ bufnr = current.source, name = "tinymist" })[1]
+  if client and not vim.lsp.buf_is_attached(buffer, client.id) then
+    pcall(vim.lsp.buf_attach_client, buffer, client.id)
+  end
+end
+
+local function attach_open_imports(current)
+  for _, buffer in ipairs(vim.api.nvim_list_bufs()) do attach_import(current, buffer) end
+end
+
 local function live_failure(current, reason)
   if current.closed or current.live_failure then return end
   current.live_failure = true
@@ -280,7 +321,7 @@ end
 local function retry_live_start(current)
   if current.closed or current.pane then return end
   current.startup:start(live_start_timeout, 0, vim.schedule_wrap(function()
-    if current.closed or current.pane then return end
+    if current.closed or current.pane or current.compile_failed then return end
     live_failure(current, "Tinymist did not produce a preview.")
   end))
 end
@@ -532,6 +573,7 @@ end
 
 refresh = function(current)
   if current.closed then return end
+  if current.compile_failed and current.failed_revision == current.revision then return end
   local source = current.source
   local client = vim.lsp.get_clients({ bufnr = source, name = "tinymist" })[1]
   if not client then
@@ -541,6 +583,8 @@ refresh = function(current)
     return
   end
   current.live_attached = true
+  attach_open_imports(current)
+  sync.start(current, client)
   local output = current.output
   if exports[output] then
     current.pending = true
@@ -548,6 +592,7 @@ refresh = function(current)
   end
   exports[output] = current
   current.pending = false
+  local exported_revision = current.revision or 0
   vim.fn.delete(output)
   local finished, export_timer
   local function finish(error_message)
@@ -563,21 +608,33 @@ refresh = function(current)
       if not error_message and vim.fn.filereadable(output) == 1 and vim.uv.fs_rename(output, current.pdf) then
         current.failed = false
         current.refresh_failed = false
-        if not current.pane then display(current, current.pdf) end
-      elseif not current.pane and not current.failed then
-        current.failed = true
-        if reason then
-          warn_line("Live preview failed for " .. vim.fn.fnamemodify(current.path, ":t")
-            .. ": " .. reason)
-        else
-          notify("Live preview is waiting for a valid document.", vim.log.levels.INFO)
+        current.compile_failed = false
+        current.failed_revision = nil
+        if current.revision == exported_revision then
+          current.exported_revision = exported_revision
+          current.pdf_digest = file_sha256(current.pdf)
         end
-      elseif current.pane and reason then
-        current.failed = true
-        if not current.refresh_failed then
-          current.refresh_failed = true
-          warn_line("Live preview refresh failed for " .. vim.fn.fnamemodify(current.path, ":t")
-            .. ": " .. reason)
+        if not current.pane then display(current, current.pdf) end
+        sync.exported(current)
+      else
+        current.compile_failed = true
+        current.failed_revision = exported_revision
+        sync.export_failed(current, reason)
+        if not current.pane and not current.failed then
+          current.failed = true
+          if reason then
+            warn_line("Live preview failed for " .. vim.fn.fnamemodify(current.path, ":t")
+              .. ": " .. reason)
+          else
+            notify("Live preview is waiting for a valid document.", vim.log.levels.INFO)
+          end
+        elseif current.pane and reason then
+          current.failed = true
+          if not current.refresh_failed then
+            current.refresh_failed = true
+            warn_line("Live preview refresh failed for " .. vim.fn.fnamemodify(current.path, ":t")
+              .. ": " .. reason)
+          end
         end
       end
     end
@@ -688,13 +745,30 @@ function M.open(path, mode, record)
     end
   end
 
+  local project = require("renorm.project")
+  local root = vim.fs.root(path, ".git")
+  if not root then
+    root = project.contains(path) and project.root() or vim.fs.dirname(path)
+  end
   sequence = sequence + 1
   current = { key = key, path = path, backend = backend, dir = preview_dir() .. "/" .. sequence,
-    root = vim.fs.root(path, ".git") or vim.fs.dirname(path), order = sequence,
+    root = root, order = sequence,
     converted = convert or typst_static, typst_static = typst_static, convert = convert,
     restored = record ~= nil, direction = record and record.direction, state = record and record.state }
   current.realpath = canonical(current.path)
   current.realroot = canonical(current.root)
+  if backend == "watch" then
+    current.output = live_output(current)
+    for _, other in pairs(instances) do
+      if (not other.closed and other.backend == "watch" and other.output == current.output
+          and other.realpath ~= current.realpath) then
+        notify("Live preview unavailable: " .. vim.fn.fnamemodify(path, ":t")
+          .. " shares a PDF export path with " .. vim.fn.fnamemodify(other.path, ":t") .. ".",
+          vim.log.levels.WARN)
+        return
+      end
+    end
+  end
   instances[key] = current
   vim.fn.mkdir(current.dir, "p", 448)
   if current.state then
@@ -727,9 +801,16 @@ function M.open(path, mode, record)
     return current
   end
 
-  vim.fn.mkdir(M.export_dir(), "p", 448)
   current.pdf = current.dir .. "/preview.pdf"
-  current.output = M.export_dir() .. "/" .. vim.fn.fnamemodify(path, ":t:r") .. ".pdf"
+  current.revision = 0
+  current.exported_revision = nil
+  current.compile_failed = false
+  current.failed_revision = nil
+  vim.fn.mkdir(vim.fs.dirname(current.output), "p", 448)
+  sync.prepare(current)
+  if current.control_socket then
+    vim.fn.writefile({ current.control_socket }, current.dir .. "/control-socket")
+  end
   current.timer = vim.uv.new_timer()
   current.startup = vim.uv.new_timer()
   current.startup:start(live_start_timeout, 0, vim.schedule_wrap(function()
@@ -748,7 +829,7 @@ function M.open(path, mode, record)
     live_failure(current, acquire_error or "Tinymist did not start.")
     return current
   end
-  local events = { "BufWritePost" }
+  local events = { "BufReadPost", "BufWritePost" }
   if not vim.g.renorm_typst_save_only then vim.list_extend(events, { "TextChanged", "TextChangedI" }) end
   vim.api.nvim_create_autocmd(events, { group = current.group, pattern = "*.typ",
     callback = function(event)
@@ -759,6 +840,12 @@ function M.open(path, mode, record)
       -- and export lock, so their rendered content cannot bleed together.
       local name = canonical(vim.api.nvim_buf_get_name(event.buf))
       if event.buf == current.source or vim.fs.relpath(current.realroot, name) then
+        attach_import(current, event.buf)
+        current.revision = (current.revision or 0) + 1
+        if current.failed_revision and current.revision > current.failed_revision then
+          current.compile_failed = false
+          current.failed_revision = nil
+        end
         schedule(current)
       end
     end })
@@ -839,6 +926,10 @@ function M.command(path, mode)
   if not path then return notify("Select a saved file to preview", vim.log.levels.WARN) end
   if mode == nil or mode == "auto" then return M.open_preferred(path) end
   M.open(path, mode)
+end
+
+function M.refresh_live(current)
+  if current and not current.closed and current.backend == "watch" then refresh(current) end
 end
 
 return M

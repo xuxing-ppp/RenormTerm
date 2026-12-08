@@ -281,7 +281,13 @@ temporary projects.
 ```bash
 bash tests/workspace-ui.sh
 python3 -B tests/project-darwin.py
+python3 -B tests/project-darwin.py --preview-only
+python3 -B tests/project-darwin.py --sync-only
 ```
+
+`--sync-only` runs the source/PDF synchronization checks when the selected
+TermPDF exposes a control socket, plus unsaved rapid-edit and compile-error
+recovery checks. It skips only the synchronization portion for an older viewer.
 
 For the separate multiplexer smoke test, run
 `python3 -B tests/session-smoke.py --zellij /absolute/path/to/private/zellij`.

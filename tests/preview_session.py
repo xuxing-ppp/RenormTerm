@@ -477,6 +477,256 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
     print("Preview coexistence, focus, fullscreen, hide and close checks passed.", flush=True)
 
 
+def preview_sync(manager, project, source, keys, wait):
+    """Targeted live source/PDF synchronization checks when the viewer supports it."""
+    def preview_panes():
+        return [pane for pane in manager.panes(project) or []
+                if manager.is_preview(pane) and not pane["exited"]]
+
+    def editor_focused():
+        editor = next((pane for pane in manager.panes(project) or [] if manager.is_editor(pane)), None)
+        result = manager.zellij("--session", project, "action", "list-clients")
+        return bool(editor and not result.returncode
+                    and re.search(rf"\bterminal_{editor['id']}\b", result.stdout))
+
+    def focus_editor():
+        manager.editor(project, "luaeval(\"require('renorm.workspace').focus('terminal_'..vim.env.ZELLIJ_PANE_ID)\")")
+        wait("The synchronization editor is focused", editor_focused)
+
+    def open_file(path):
+        wait("Open the synchronization fixture", lambda:
+             manager.editor(project, f"execute('IdePreview {path.relative_to(source)}')") is not None)
+
+    def action(verb, pane, *args):
+        return manager.zellij("--session", project, "action", verb,
+                              "--pane-id", f"terminal_{pane['id']}", *args)
+
+    def resource(pane):
+        return Path(pane["terminal_command"].rsplit(" ", 1)[-1])
+
+    def mark(pane, name):
+        action("write", pane, *map(str, b":mark " + name.encode() + b"\r"))
+        def found():
+            for path in resource(pane).rglob("marks.json"):
+                data = manager.read_json(path) or {}
+                for document in (data.get("documents") or {}).values():
+                    value = (document.get("marks") or {}).get(name)
+                    if value:
+                        return value
+        return wait("TermPDF recorded " + name, found)
+
+    with TemporaryDirectory(prefix="preview-sync-", dir=source) as folder:
+        path = Path(folder) / "sync.typ"
+        path.write_text("= Page one\nFirst page.\n#pagebreak()\n= Page two\nSecond page.\n")
+        open_file(path)
+        pane = wait("The synchronization Typst preview opened", lambda:
+                    next((item for item in preview_panes()
+                          if item.get("title") == "Preview · sync.typ"
+                          and "preview.pdf" in (item.get("terminal_command") or "")), None))
+        wait("The synchronization TermPDF viewer started", lambda:
+             "NORMAL" in action("dump-screen", pane).stdout)
+        marker = resource(pane) / "control-socket"
+        if not marker.is_file():
+            action("write-chars", pane, "q")
+            wait("The ordinary synchronization fixture closed", lambda: not preview_panes())
+            print("Synchronization checks skipped: TermPDF has no control socket.", flush=True)
+            return
+
+        wait("TermPDF synchronization is ready", lambda:
+             manager.editor(project, "1") == "1")
+        wait("Open the synchronization source", lambda:
+             manager.editor(project, f"execute('edit {path}')") is not None)
+        manager.editor(project, "luaeval(\"(function() vim.api.nvim_win_set_cursor(require('renorm.terminals').editor_window(), {5, 0}); return 1 end)()\")")
+        wait("The synchronization source cursor moved", lambda:
+             manager.editor(project, "luaeval(\"vim.api.nvim_win_get_cursor(require('renorm.terminals').editor_window())[1]\")") == "5")
+        focus_editor()
+        manager.editor(project, "luaeval(\"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(' pj', true, false, true), 'mx', false)\")")
+        time.sleep(2)
+        forward = mark(pane, "sync-forward")
+        assert forward["page_index"] == 1, (
+            forward, manager.editor(project, "execute('messages')"))
+
+        before = mark(pane, "sync-before")
+        action("write-chars", pane, "s")
+        time.sleep(1)
+        line = int(manager.editor(project, "luaeval(\"vim.api.nvim_win_get_cursor(require('renorm.terminals').editor_window())[1]\")") or 0)
+        assert 4 <= line <= 5, line
+        assert editor_focused(), "PDF-to-source navigation did not focus the editor"
+        after = mark(pane, "sync-after")
+        assert after["page_index"] == before["page_index"], (before, after)
+        assert after.get("zoom_percent") == before.get("zoom_percent"), (before, after)
+
+        editor = next((item for item in manager.panes(project) or []
+                       if manager.is_editor(item)), None)
+        position = manager.editor(
+            project,
+            "luaeval(\"(function() local p=vim.fn.screenpos(require('renorm.terminals').editor_window(), 2, 1); return p.row .. ',' .. p.col end)()\")")
+        row, col = (int(value) for value in position.split(","))
+        keys(f"\x1b[<0;{col + editor['pane_content_x']};{row + editor['pane_content_y']}M".encode())
+        keys(f"\x1b[<0;{col + editor['pane_content_x']};{row + editor['pane_content_y']}m".encode())
+        wait("The source mouse event reached the editor", lambda:
+             manager.editor(project, "getmousepos().screencol") == str(col)
+             and manager.editor(project, "getmousepos().screenrow") == str(row))
+        time.sleep(2)
+        mouse = mark(pane, "sync-mouse")
+        assert mouse["page_index"] == 0, (mouse, position, col, row, editor["pane_content_x"], editor["pane_content_y"])
+
+        action("write-chars", pane, "q")
+        wait("The synchronization preview closed", lambda: not preview_panes())
+        wait("The synchronization socket was removed", lambda: not marker.exists())
+
+        chapter = Path(folder) / "chapter.typ"
+        main = Path(folder) / "import-main.typ"
+        chapter.write_text("Chapter page one.\n")
+        main.write_text('#include "chapter.typ"\n')
+        open_file(main)
+        imported_pane = wait("The imported-file synchronization preview opened", lambda:
+                             next((item for item in preview_panes()
+                                   if item.get("title") == "Preview · import-main.typ"
+                                   and "preview.pdf" in (item.get("terminal_command") or "")), None))
+        imported_pdf = Path(imported_pane["terminal_command"].rsplit(" ", 2)[-2])
+        imported_marker = resource(imported_pane) / "control-socket"
+        wait("The imported synchronization PDF rendered", lambda:
+             "Chapter page one" in pdf_text(imported_pdf))
+        wait("Open the imported synchronization source", lambda:
+             manager.editor(project, f"execute('edit {chapter}')") is not None)
+        assert manager.editor(project, "setline(1, 'Chapter page one.')") == "0"
+        assert manager.editor(project, "setline(2, '#pagebreak()')") == "0"
+        assert manager.editor(project, "setline(3, 'Unsaved imported page two.')") == "0"
+        wait("Unsaved imported edits reached the PDF", lambda:
+             "Unsaved imported page two" in pdf_text(imported_pdf))
+        manager.editor(project, "luaeval(\"(function() vim.api.nvim_win_set_cursor(require('renorm.terminals').editor_window(), {3, 0}); return 1 end)()\")")
+        manager.editor(project, "luaeval(" + json.dumps("require('renorm.sync').jump(_A)")
+                       + "," + json.dumps(str(chapter)) + ")")
+        time.sleep(2)
+        imported_forward = mark(imported_pane, "sync-import-forward")
+        assert imported_forward["page_index"] == 1, imported_forward
+        action("write-chars", imported_pane, "s")
+        time.sleep(1)
+        assert manager.editor(project, "expand('%:t')") == "chapter.typ"
+        imported_line = int(manager.editor(project, "line('.')") or 0)
+        assert 2 <= imported_line <= 3, imported_line
+        action("write-chars", imported_pane, "q")
+        wait("The imported synchronization preview closed", lambda: not preview_panes())
+        wait("The synchronization socket was removed", lambda: not imported_marker.exists())
+
+        multi = [Path(folder) / name for name in ("multi-a.typ", "multi-b.typ")]
+        contents = ("= Multi one\nFirst page.\n#pagebreak()\n= Multi two\nSecond page.\n"
+                    "#pagebreak()\n= Multi three\nThird page.\n")
+        multi_panes = {}
+        for path in multi:
+            path.write_text(contents)
+            open_file(path)
+            multi_panes[path.name] = wait("The " + path.name + " synchronization preview opened",
+                                          lambda path=path:
+                                          next((item for item in preview_panes()
+                                                if item.get("title") == f"Preview · {path.name}"
+                                                and "preview.pdf" in (item.get("terminal_command") or "")), None))
+        assert len({pane["id"] for pane in multi_panes.values()}) == 2
+        lines = {"multi-a.typ": 5, "multi-b.typ": 8}
+        expected = {name: 0 for name in multi_panes}
+        for path in multi:
+            manager.editor(project, f"execute('edit {path}')")
+            manager.editor(project, "luaeval(\"(function() vim.api.nvim_win_set_cursor(require('renorm.terminals').editor_window(), {"
+                           + str(lines[path.name]) + ", 0}); return 1 end)()\")")
+            manager.editor(project, "luaeval(" + json.dumps("require('renorm.sync').jump(_A)")
+                           + "," + json.dumps(str(path)) + ")")
+            time.sleep(2)
+            forward = mark(multi_panes[path.name], "sync-" + path.stem)
+            expected[path.name] = forward["page_index"]
+            assert forward["page_index"] == (1 if path.name == "multi-a.typ" else 2), (path, forward)
+            for other in multi:
+                if other != path:
+                    untouched = mark(multi_panes[other.name], "sync-" + other.stem + "-check")
+                    assert untouched["page_index"] == expected[other.name], (path, other, untouched)
+            action("write-chars", multi_panes[path.name], "s")
+            time.sleep(1)
+            assert manager.editor(project, "expand('%:t')") == path.name, path
+            reverse_line = int(manager.editor(project, "line('.')") or 0)
+            assert reverse_line in ({4, 5} if path.name == "multi-a.typ" else {7, 8}), reverse_line
+        for path in multi:
+            action("write-chars", multi_panes[path.name], "q")
+            wait("The " + path.name + " synchronization preview closed",
+                 lambda name=path.name: not any(
+                     item["id"] == multi_panes[name]["id"] for item in preview_panes()))
+        timeout_source = Path(folder) / "timeout.typ"
+        timeout_source.write_text("= Timeout page\nVisible text.\n#let no_map = 1\n")
+        open_file(timeout_source)
+        timeout_pane = wait("The timeout synchronization preview opened", lambda:
+                            next((item for item in preview_panes()
+                                  if item.get("title") == "Preview · timeout.typ"
+                                  and "preview.pdf" in (item.get("terminal_command") or "")), None))
+        manager.editor(project, f"execute('edit {timeout_source}')")
+        manager.editor(project, "luaeval(\"(function() vim.api.nvim_win_set_cursor(require('renorm.terminals').editor_window(), {3, 0}); return 1 end)()\")")
+        manager.editor(project, "luaeval(" + json.dumps("require('renorm.sync').jump(_A)")
+                       + "," + json.dumps(str(timeout_source)) + ")")
+        wait("The synchronization timeout is reported", lambda:
+             "PDF synchronization timed out" in (manager.editor(project, "execute('messages')") or ""))
+        manager.editor(project, "luaeval(" + json.dumps("require('renorm.sync').jump(_A)")
+                       + "," + json.dumps(str(timeout_source)) + ")")
+        wait("A blocked synchronization request is refused", lambda:
+             "waiting for the previous request" in (manager.editor(project, "execute('messages')") or ""))
+        action("write-chars", timeout_pane, "q")
+        wait("The timeout synchronization preview closed", lambda: not preview_panes())
+
+        wait("The synchronization Tinymist client stopped", lambda:
+             manager.editor(project, "luaeval(\"#vim.lsp.get_clients({name='tinymist'})\")") == "0")
+        bridge = """(function()
+          for _, channel in ipairs(vim.api.nvim_list_chans()) do
+            for _, argument in ipairs(channel.argv or {}) do
+              if argument:find("renorm_tinymist_sync.py", 1, true) then return 1 end
+            end
+          end
+          return 0
+        end)()"""
+        wait("The synchronization bridge stopped", lambda:
+             manager.editor(project, "luaeval(" + json.dumps(bridge) + ")") == "0")
+        print("Typst source/PDF synchronization checks passed.", flush=True)
+
+
+def preview_rapid(manager, project, source, wait):
+    """Unsaved, rapid and failed Typst edits must update or retain the PDF."""
+    def preview_panes():
+        return [pane for pane in manager.panes(project) or []
+                if manager.is_preview(pane) and not pane["exited"]]
+
+    def open_file(path):
+        wait("Open the rapid-edit fixture", lambda:
+             manager.editor(project, f"execute('IdePreview {path.relative_to(source)}')") is not None)
+
+    with TemporaryDirectory(prefix="preview-rapid-", dir=source) as folder:
+        path = Path(folder) / "rapid.typ"
+        path.write_text("= Initial\n")
+        open_file(path)
+        pane = wait("The rapid-edit Typst preview opened", lambda:
+                    next((item for item in preview_panes()
+                          if item.get("title") == "Preview · rapid.typ"
+                          and "preview.pdf" in (item.get("terminal_command") or "")), None))
+        pdf = Path(pane["terminal_command"].rsplit(" ", 2)[-2])
+        wait("The initial rapid-edit PDF rendered", lambda: "Initial" in pdf_text(pdf))
+        wait("Open the rapid-edit source", lambda:
+             manager.editor(project, f"execute('edit {path}')") is not None)
+        assert manager.editor(project, "setline(1, '= First rapid edit')") == "0"
+        assert manager.editor(project, "setline(2, 'Rapid body')") == "0"
+        wait("Unsaved rapid edits reached the PDF",
+             lambda: "First rapid edit" in pdf_text(pdf) and "Rapid body" in pdf_text(pdf))
+        assert manager.editor(project, "setline(1, '= Final rapid edit')") == "0"
+        wait("Rapid edits converged on the latest PDF",
+             lambda: "Final rapid edit" in pdf_text(pdf)
+             and "First rapid edit" not in pdf_text(pdf))
+        assert manager.editor(project, "setline(1, '#let broken = (')") == "0"
+        time.sleep(1)
+        assert "Final rapid edit" in pdf_text(pdf), pdf_text(pdf)
+        assert manager.editor(project, "setline(1, '= Recovered edit')") == "0"
+        wait("A valid edit recovered the rapid-edit PDF",
+             lambda: "Recovered edit" in pdf_text(pdf))
+        assert manager.editor(project, "execute('write')") is not None
+        manager.zellij("--session", project, "action", "write-chars",
+                       "--pane-id", f"terminal_{pane['id']}", "q")
+        wait("The rapid-edit preview closed", lambda: not preview_panes())
+        print("Rapid unsaved and compilation-recovery checks passed.", flush=True)
+
+
 def preview_recovery(manager, project, source, connect, close_client, wait):
     def panes():
         return [pane for pane in manager.panes(project) or [] if manager.is_preview(pane) and not pane["exited"]]

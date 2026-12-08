@@ -8,6 +8,7 @@
     ["p p","preview_pdf","PDF Preview","Saved file"],
     ["p m","preview_markdown","Markdown Preview","Saved document"],
     ["p l","preview_live","Live Preview","Typst document"],
+    ["p j","sync_pdf","Jump to PDF","Typst live preview"],
     ["p s","preview_settings","Preview Settings"],
     ["g g","git","Open Git Panel","Git repository"],
     ["c c","compile","Compile File","Typst document"],

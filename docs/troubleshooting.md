@@ -30,6 +30,12 @@ source file. The same document can have static/live PDF and Markdown previews,
 so close the specific pane before retrying it. A failed `c c` compilation
 leaves the previous PDF in place and reports the first error.
 
+If `p j` or PDF-to-source navigation says synchronization is unavailable,
+check that the selected TermPDF build advertises `--control-socket`. An older
+or shared viewer still provides ordinary PDF viewing. A mapping timeout
+suppresses synchronization for that preview to avoid applying a late response;
+close and reopen the live preview to retry.
+
 ## Clipboard read or `"+p` is unavailable
 
 OSC 52 clipboard reading is intentionally disabled for security and

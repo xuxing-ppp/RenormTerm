@@ -843,6 +843,58 @@ class CliTests(unittest.TestCase):
             self.assertEqual(result.stdout, "")
 
 
+class TermpdfLaunchTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("renorm_entry", str(ROOT / "bin/renorm"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cls.app = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.app)
+
+    def fake(self, directory, body):
+        path = Path(directory) / "termpdf"
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+        return path
+
+    def test_control_socket_failure_retries_without_the_flag(self):
+        with tempfile.TemporaryDirectory(prefix="rt-termpdf-", dir="/tmp") as directory:
+            record = Path(directory) / "args"
+            binary = self.fake(directory,
+                               f'echo "$@" >> {record}\n'
+                               'if [ "$2" = "--control-socket" ]; then\n'
+                               '  echo "control socket unavailable" >&2\n'
+                               '  exit 1\n'
+                               'fi\n'
+                               'exit 0\n')
+            code = self.app.run_termpdf(
+                [str(binary), "--force-kitty", "--control-socket", "/tmp/missing.sock",
+                 "--watch", "doc.pdf"], "/tmp/missing.sock")
+            self.assertEqual(code, 0)
+            calls = record.read_text().splitlines()
+            self.assertEqual(len(calls), 2)
+            self.assertIn("--control-socket", calls[0])
+            self.assertNotIn("--control-socket", calls[1])
+
+    def test_normal_exit_and_unrelated_failure_do_not_reopen(self):
+        for detail, expected in (("", 0), ("failed to read PDF", 1)):
+            with self.subTest(detail=detail), \
+                    tempfile.TemporaryDirectory(prefix="rt-termpdf-", dir="/tmp") as directory:
+                record = Path(directory) / "args"
+                binary = self.fake(directory,
+                                   f'echo "$@" >> {record}\n'
+                                   + (f'echo "{detail}" >&2\n' if detail else "")
+                                   + f"exit {expected}\n")
+                with patch("sys.stderr", new=StringIO()):
+                    code = self.app.run_termpdf(
+                        [str(binary), "--force-kitty", "--control-socket", "/tmp/missing.sock",
+                         "--watch", "doc.pdf"], "/tmp/missing.sock")
+                self.assertEqual(code, expected)
+                self.assertEqual(len(record.read_text().splitlines()), 1)
+
+
 class TerminalTitleTests(unittest.TestCase):
     def test_workspace_title_uses_the_project_folder_name(self):
         self.assertEqual(renorm_title.workspace("/tmp/example/project-a/"),

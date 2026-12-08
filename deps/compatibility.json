@@ -18,7 +18,12 @@
       [["--list-output-formats"], ["typst"]]
     ]
   },
-  "termpdf": {"interfaces": [[["--help"], ["--watch", "--force-kitty"]]]},
+  "termpdf": {
+    "interfaces": [[["--help"], ["--watch", "--force-kitty"]]],
+    "capabilities": {
+      "control_socket": [[["--help"], ["--control-socket"]]]
+    }
+  },
   "tmux": {"version": "-V"},
   "timg": {"interfaces": [[["--help"], ["--frames", "--threads"]]]},
   "lazygit": {"interfaces": [[["--help"], ["--use-config-file"]]]},

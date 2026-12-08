@@ -33,6 +33,21 @@ def probe(argv, env=None, timeout=8, cwd=None):
                   stderr=sp.STDOUT, text=True, errors="replace", timeout=timeout)
 
 
+def tool_capability(requirements, name, capability, path, env=None):
+    """Probe an optional capability without making it a compatibility requirement."""
+    spec = ((requirements.get(name) or {}).get("capabilities") or {}).get(capability)
+    if not spec:
+        return False
+    try:
+        for args, required in spec:
+            result = probe([path, *args], env)
+            if result.returncode or any(value not in result.stdout for value in required):
+                return False
+    except (OSError, sp.TimeoutExpired):
+        return False
+    return True
+
+
 def file_metadata(path):
     info = path.lstat()
     return [info.st_dev, info.st_ino, info.st_mode, info.st_ctime_ns]
@@ -795,6 +810,12 @@ class Dependencies:
             return version, str(error)
         return version, ""
 
+    def capability(self, name, capability, path, env=None):
+        env = self.env if env is None else env
+        return self._observe_probe(
+            "capability", (name, capability), path, env,
+            tool_capability, self.requirements, name, capability, path, env)
+
     def accepts_version(self, name, version):
         floor = self.requirements.get(name, {}).get("minimum")
         if floor is None:
@@ -1364,7 +1385,19 @@ class Dependencies:
             else:
                 with (zipfile.ZipFile(archive) if item.get("zip")
                       else tarfile.open(fileobj=archive)) as source:
-                    if tree := item.get("tree"):
+                    if strip := item.get("strip"):
+                        if item.get("zip"):
+                            raise RuntimeError("Release strip is only supported for tar archives")
+                        members = []
+                        for member in source:
+                            parts = Path(member.name).parts
+                            if parts[:1] != (strip,):
+                                continue
+                            member.name = str(Path(*parts[1:])) if len(parts) > 1 else "."
+                            if member.name != ".":
+                                members.append(member)
+                        source.extractall(target, members=members, filter="data")
+                    elif tree := item.get("tree"):
                         members = [m for m in source if Path(m.name).parts[:1] == (tree,)]
                         source.extractall(target, members=members, filter="data")
                     else:

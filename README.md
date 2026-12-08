@@ -331,6 +331,14 @@ the pane and open it again after changing the document. The read-only Markdown
 pane supports scrolling, `/` search and refreshes when the source file is
 saved.
 
+When TermPDF supports the Control Socket, the live Typst preview also supports
+source/PDF synchronization. Use `p j`, or left-click source text, to move the
+PDF to the current source position. Click rendered PDF text or press `s` in
+TermPDF to open the source at that position. Reverse navigation does not move
+the PDF viewport, zoom, or native cursor. An older TermPDF without Control
+Socket support keeps ordinary PDF viewing; synchronization reports that it is
+unavailable instead of changing the viewer.
+
 Use `q` or `b c` to close the focused preview. In an image preview, Esc also
 closes it. Use `+` or `=` to zoom in, `-` to zoom out, arrows to pan,
 `0` to fit, `1` for original size, or `r` to reload. The mouse wheel also
@@ -460,6 +468,7 @@ F8 as a prefix, with double-F8 passthrough.
 | `p p` | PDF Preview | Saved file |
 | `p m` | Markdown Preview | Saved document |
 | `p l` | Live Preview | Typst document |
+| `p j` | Jump to PDF | Typst live preview |
 | `p s` | Preview Settings |  |
 | `g g` | Open Git Panel | Git repository |
 | `c c` | Compile File | Typst document |

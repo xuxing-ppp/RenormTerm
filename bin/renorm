@@ -222,6 +222,9 @@ def nvim_env(runtime=RUNTIME_DATA):
         env["XDG_RUNTIME_DIR"] = str(RUNTIME)
     else:
         env.pop("XDG_RUNTIME_DIR", None)
+    env["RENORM_PYTHON"] = sys.executable
+    env["RENORM_SOCKETS"] = str(host.socket_root(
+        RUNTIME, xdg("XDG_CACHE_HOME", HOME / ".cache"), True, namespace=STATE))
     for key in ("TMPDIR", "TMP", "TEMP"):
         if key in env and not Path(env[key]).is_absolute():
             env.pop(key)
@@ -430,9 +433,66 @@ def restore_pdf_mark(path, state_path, reader):
         pass
 
 
-def view(kind, path, resource_dir=None):
+def termpdf_control_socket(binary, value):
+    """Return a safe control-socket path only for a capable TermPDF build."""
+    try:
+        candidate = Path(value).absolute()
+        parent = candidate.parent.resolve(strict=True)
+        resolved = parent / candidate.name
+        if len(os.fsencode(resolved)) > 100:
+            return None
+        info = parent.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077):
+            return None
+        if os.path.lexists(resolved):
+            return None
+        requirements = json.loads((ROOT / "deps/compatibility.json").read_text())
+        if not renorm_deps.tool_capability(
+                requirements, "termpdf", "control_socket", binary, os.environ):
+            return None
+        return str(resolved)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def run_termpdf(args, control_socket):
+    """Run TermPDF, retrying once without an unavailable control socket."""
+    with tempfile.TemporaryFile() as errors:
+        process = sp.Popen(args, stderr=errors)
+        try:
+            code = process.wait(timeout=1.0)
+        except sp.TimeoutExpired:
+            code = process.wait()
+        if code == 0:
+            return code
+        errors.seek(0)
+        detail = errors.read().decode("utf-8", "replace")
+        if control_socket and "control socket" in detail.lower():
+            try:
+                os.unlink(control_socket)
+            except OSError:
+                pass
+            try:
+                index = args.index("--control-socket")
+            except ValueError:
+                index = -1
+            fallback = args[:index] + args[index + 2:] if index >= 0 else args
+            return sp.call(fallback)
+        if detail:
+            sys.stderr.write(detail)
+        return code
+
+
+def view(kind, path, resource_dir=None, control_socket=None):
     path = Path(path).absolute()
     state_path = Path(resource_dir) / "state.json" if resource_dir else None
+    if not control_socket and resource_dir:
+        marker = Path(resource_dir) / "control-socket"
+        try:
+            control_socket = marker.read_text().strip()
+        except OSError:
+            pass
     if kind == "markdown":
         env = nvim_env()
         if state_path:
@@ -454,7 +514,16 @@ def view(kind, path, resource_dir=None):
             restore_pdf_mark(path, state_path, reader)
     else:
         os.environ["XDG_STATE_HOME"] = str(STATE)
-    execute(binary, "--force-kitty", *(["--watch"] if kind in ("watch", "pdf") else []), path)
+    socket_path = termpdf_control_socket(binary, control_socket) if control_socket else None
+    args = [binary, "--force-kitty"]
+    if socket_path:
+        args += ["--control-socket", socket_path]
+    if kind in ("watch", "pdf"):
+        args.append("--watch")
+    args.append(str(path))
+    if socket_path:
+        return run_termpdf(args, socket_path)
+    execute(*args)
 
 
 def verify_macos_helper(runtime):

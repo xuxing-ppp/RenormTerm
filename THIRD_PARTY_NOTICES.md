@@ -31,7 +31,7 @@ components under their own terms.
 | Tool | Pinned version | Main upstream terms and source |
 | --- | --- | --- |
 | Zellij | 0.46.1 | MIT. [License](https://github.com/zellij-org/zellij/blob/v0.46.1/LICENSE.md) |
-| TermPDF | 0.5.0 | MIT. [License](https://github.com/NiJingzhe/TermPDF/blob/v0.5.0/LICENSE) |
+| TermPDF | 0.5.1-renorm.2 | MIT. [License](https://github.com/xuxing-ppp/TermPDF/blob/v0.5.1-renorm.2/LICENSE) |
 | PDFium, from TermPDF | chromium/7789 | BSD-style with additional terms for included components. [Exact binary notices](deps/termpdf-PDFIUM-NOTICES.txt) · [Source release](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium/7789) |
 | Typst | 0.15.1 | Apache-2.0 with additional notices. [Source release](https://github.com/typst/typst/tree/v0.15.1) |
 | Pandoc | 3.14 | GPL-2.0-or-later with upstream exceptions. [Exact binary notices](deps/pandoc-NOTICES.txt) · [Source release](https://github.com/jgm/pandoc/tree/3.14) |

@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 import renorm_config
 from renorm_test import Frontend, isolated_directory
-from preview_session import preview_recovery, preview_shortcuts
+from preview_session import preview_rapid, preview_recovery, preview_shortcuts, preview_sync
 
 
 def load_app():
@@ -38,7 +38,7 @@ def load_app():
     return app
 
 
-def smoke(base, runtime, stack, ssh_config=None, preview_only=False):
+def smoke(base, runtime, stack, ssh_config=None, preview_only=False, sync_only=False):
     env = {key: value for key, value in os.environ.items() if not key.startswith(("XDG_", "ZELLIJ", "TMUX", "RENORM_"))}
     env.update({f"XDG_{key}_HOME": str(base / key.lower()) for key in ("CONFIG", "DATA", "STATE", "CACHE")})
     env.update(XDG_RUNTIME_DIR=str(base / "run"), TMPDIR=str(base), TERM="xterm-256color",
@@ -50,7 +50,7 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False):
     app = load_app()
     copy_runtime(runtime, app.RUNTIME_DATA)
     app.RUNTIME.mkdir(mode=0o700)
-    if preview_only:
+    if preview_only or sync_only:
         catalog = renorm_config.Catalog(app.ROOT)
         config = catalog.default_config()
         for feature in ("pdf_preview", "image_preview", "typst_static_preview",
@@ -87,9 +87,9 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False):
         stack.callback(client.cleanup)
         return client
 
-    def wait(message, check):
-        deadline = time.monotonic() + 18
-        if preview_only:
+    def wait(message, check, timeout=18):
+        deadline = time.monotonic() + timeout
+        if preview_only or sync_only:
             # Viewer redraws can fill the client PTY while Neovim's RPC is running.
             with ThreadPoolExecutor(max_workers=1) as executor:
                 while time.monotonic() < deadline:
@@ -125,10 +125,14 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False):
 
     stack.callback(clean)
     first = connect(fixtures[0])
-    if preview_only:
+    if preview_only or sync_only:
         wait("Preview fixture workspace started", lambda: manager.client_count(first_name) == 1
              and manager.editor(first_name, "exists(':IdePreview')") == "2"
              and not any(manager.bootstrap_pane(pane) for pane in manager.panes(first_name) or []))
+        if sync_only:
+            preview_sync(manager, first_name, fixtures[0], lambda keys: os.write(first.fd, keys), wait)
+            preview_rapid(manager, first_name, fixtures[0], wait)
+            return
         preview_shortcuts(manager, first_name, fixtures[0], lambda keys: os.write(first.fd, keys),
                           lambda rows, cols: fcntl.ioctl(first.fd, termios.TIOCSWINSZ,
                                                          struct.pack("HHHH", rows, cols, 0, 0)), wait,
@@ -142,8 +146,10 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False):
 
         fcntl.ioctl(first.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 160, 0, 0))
         def detach_preview():
+            # Zellij can take 10-20s to tear down a client with several preview
+            # panes, so this waits for the client process rather than the session.
             os.write(first.fd, b"\x12wd")
-            wait("The preview client did not detach cleanly", first.exited)
+            wait("The preview client did not detach cleanly", first.exited, timeout=60)
             assert first.status == 0
 
         with patch.object(manager, "pick", return_value="confirm"):
@@ -494,6 +500,7 @@ if __name__ == "__main__":
     parser.add_argument("runtime", type=Path, nargs="?", default=deployed.RUNTIME_DATA)
     parser.add_argument("--ssh-config", type=Path, help="use the renorm-test host in this isolated SSH config")
     parser.add_argument("--preview-only", action="store_true", help="run only the preview pane regression")
+    parser.add_argument("--sync-only", action="store_true", help="run only the Typst synchronization regression")
     options = parser.parse_args()
     with ExitStack() as stack:
         directory = isolated_directory()
@@ -513,4 +520,4 @@ if __name__ == "__main__":
         stack.callback(cleanup_directory)
         base = Path(directory.name)
         runtime = fixture_runtime(options.runtime, base / "runtime-fixture")
-        smoke(base, runtime, stack, options.ssh_config, options.preview_only)
+        smoke(base, runtime, stack, options.ssh_config, options.preview_only, options.sync_only)

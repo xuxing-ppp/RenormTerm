@@ -1,4 +1,4 @@
-PDFium notices for TermPDF v0.5.0
+PDFium notices for TermPDF v0.5.1-renorm.2
 Source: https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium/7789
 These notices accompany the PDFium libraries obtained from the TermPDF releases.
 Identical notice files are listed once. File names are relative to the upstream archives.

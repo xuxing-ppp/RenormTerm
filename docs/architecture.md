@@ -163,6 +163,27 @@ preview and any in-flight export finish. Static preview and persistent
 compilation never start Tinymist. Feature tools only describe packages; they do
 not activate an LSP.
 
+## Typst source/PDF synchronization
+
+Live Typst preview uses the existing `preview.lua` export path. When the
+selected TermPDF advertises `--control-socket`, RenormTerm starts a hidden
+Tinymist preview task for the live source and a short-lived Python WebSocket
+bridge. The viewer receives source-to-page `goto` requests and sends
+click/native-cursor events back through a private Unix socket.
+
+Forward requests wait for the current edit to export, then require the source
+revision and PDF digest to match the TermPDF generation before navigation.
+Reverse requests require the same generation, open the source line, focus the
+editor, and send only a non-navigating `highlight` at the original PDF point.
+Requests are serialized. A timeout suppresses further synchronization for that
+preview instead of allowing an untagged late Tinymist response to satisfy a
+newer request. Closing the preview removes the socket, bridge and hidden task.
+
+Tinymist does not expose a document-generation token for position mappings, so
+this is conservative best-effort synchronization, not a strict compiler/PDF
+identity guarantee. A viewer without Control Socket support, or a viewer whose
+socket fails to start, continues to provide ordinary PDF viewing.
+
 Project identity follows the resolved folder. Symlink aliases reuse the
 same project. A Git subdirectory can be its own project. Use
 `renorm -- <path>` for a folder named like a CLI command.

@@ -11,12 +11,15 @@
     {
       "name": "termpdf",
       "notice": "termpdf-PDFIUM-NOTICES.txt",
-      "url": "https://github.com/NiJingzhe/TermPDF/releases/download/v0.5.0/termpdf-0.5.0-x86_64-unknown-linux-gnu.tar.gz",
-      "sha256": "c8258e39e58d2b3623663f3a2184b7e53e5c780633f2772d1923cd079af24e79",
+      "url": "https://github.com/xuxing-ppp/TermPDF/releases/download/v0.5.1-renorm.2/termpdf-0.5.1-renorm.2-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "3f8d32ebf852d904b838aac38a91d4b2a0e094fe4ff7a89038bc674b31d75bb2",
+      "strip": "termpdf-0.5.1-renorm.2-x86_64-unknown-linux-gnu",
       "members": [
-        "termpdf-0.5.0-x86_64-unknown-linux-gnu/termpdf",
-        "termpdf-0.5.0-x86_64-unknown-linux-gnu/libpdfium.so",
-        "termpdf-0.5.0-x86_64-unknown-linux-gnu/LICENSE"
+        "termpdf",
+        "libpdfium.so",
+        "LICENSE",
+        "README.md",
+        "pdfium-licenses"
       ]
     },
     {
@@ -122,12 +125,15 @@
     {
       "name": "termpdf",
       "notice": "termpdf-PDFIUM-NOTICES.txt",
-      "url": "https://github.com/NiJingzhe/TermPDF/releases/download/v0.5.0/termpdf-0.5.0-aarch64-apple-darwin.tar.gz",
-      "sha256": "da1806002bf20bc523e700ffbf74f8783582f57db5a316e595ac1f09a973e406",
+      "url": "https://github.com/xuxing-ppp/TermPDF/releases/download/v0.5.1-renorm.2/termpdf-0.5.1-renorm.2-aarch64-apple-darwin.tar.gz",
+      "sha256": "e5a391dffca1f9c2a28b20ec42fd55965f835e32ebbbd441de5bacfa89e4f433",
+      "strip": "termpdf-0.5.1-renorm.2-aarch64-apple-darwin",
       "members": [
-        "termpdf-0.5.0-aarch64-apple-darwin/termpdf",
-        "termpdf-0.5.0-aarch64-apple-darwin/libpdfium.dylib",
-        "termpdf-0.5.0-aarch64-apple-darwin/LICENSE"
+        "termpdf",
+        "libpdfium.dylib",
+        "LICENSE",
+        "README.md",
+        "pdfium-licenses"
       ]
     },
     {
