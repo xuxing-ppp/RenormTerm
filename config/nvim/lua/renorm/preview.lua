@@ -992,7 +992,7 @@ function M.open(path, mode, record)
   local current = instances[key]
   if current then
     if record or not current.pane then return end
-    if current.superseded then
+    if current.superseded or current.close_requested then
       -- A predecessor awaiting pane closure must never be focused or reused.
       if release(current) then return M.open(path, mode, record) end
       return

@@ -31,6 +31,8 @@ local alive = {}
 local next_pane = 0
 local promoted = {}
 local focus_result = true
+local focus_calls = 0
+local focus_panes = {}
 local wait_closed_override
 local workspace = {}
 function workspace.available() return true end
@@ -53,7 +55,11 @@ function workspace.open(_name, _args, opts)
   alive[id] = true
   return id, nil, opts.direction or "right"
 end
-function workspace.focus() return focus_result end
+function workspace.focus(pane)
+  focus_calls = focus_calls + 1
+  focus_panes[#focus_panes + 1] = pane
+  return focus_result
+end
 function workspace.close_pane(id) alive[id] = false end
 function workspace.close_pane_forced(id) alive[id] = false end
 function workspace.wait_pane_closed(id)
@@ -290,7 +296,12 @@ wait("closing preview was not verified", function() return closing.started end)
 closing.close_requested = true
 assert(preview.pin(closing.pane) == false, "a closing preview could be pinned")
 assert(snapshot()[closing_path] == nil, "a closing preview was persisted")
-assert(preview.open(closing_path) == nil, "a closing preview was focused or reused")
+local closing_pane = closing.pane
+local focus_before = #focus_panes
+preview.open(closing_path)
+for index = focus_before + 1, #focus_panes do
+  assert(focus_panes[index] ~= closing_pane, "workspace.focus() was called for a closing preview")
+end
 
 vim.fn.delete(cache, "rf")
 print("Preview startup, pinning, concurrency and persistence checks passed.")
