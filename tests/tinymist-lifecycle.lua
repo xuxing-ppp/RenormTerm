@@ -27,10 +27,17 @@ local function fake_start(config)
   end
   starts = starts + 1
   local client = { id = 9000 + starts, name = config.name, root_dir = config.root_dir }
-  function client:is_stopped() return self.stopped == true end
+  -- Match Neovim: is_stopped() is true as soon as shutdown starts, while the
+  -- RPC transport only reports closing once the process has actually exited.
+  client.rpc = { is_closing = function() return client.exited == true end }
+  function client:is_stopped() return self.exited == true or self.stopping == true end
   function client:stop(force)
-    self.stopped, self.force = true, force
     stops = stops + 1
+    if force then
+      self.forced, self.exited = true, true
+    else
+      self.graceful, self.stopping, self.exited = true, true, true
+    end
   end
   clients[#clients + 1] = client
   return client.id
@@ -88,24 +95,28 @@ assert(#running() == 1, "closing one of two Typst buffers stopped Tinymist")
 
 vim.api.nvim_buf_delete(first, { force = true })
 wait("closing the last Typst buffer stops Tinymist", function() return #running() == 0 end)
-assert(client.force == nil and stops == 1, "Tinymist did not use graceful LSP shutdown")
+assert(client.forced == nil and stops == 1, "Tinymist did not use graceful LSP shutdown")
 tinymist.cleanup()
 assert(stops == 1, "duplicate cleanup sent another stop request")
 
 local slow = { id = 8999 }
-function slow:is_stopped() return self.stopped == true end
+slow.rpc = { is_closing = function() return slow.exited == true end }
+function slow:is_stopped() return self.exited == true or self.stopping == true end
 function slow:stop(force)
   if force then
-    self.stopped, self.forced = true, true
+    self.exited, self.forced = true, true
   else
-    self.graceful = true
+    self.graceful, self.stopping = true, true
   end
 end
 tinymist.shutdown_client(slow)
 tinymist.shutdown_client(slow)
 assert(slow.graceful and not slow.forced, "shutdown did not start gracefully")
-assert(vim.wait(1500, function() return slow.stopped end), "forced shutdown fallback did not run")
-assert(slow.forced, "shutdown fallback did not force a stopped server")
+assert(slow:is_stopped() and not slow.rpc.is_closing(),
+  "the fake did not model a shutdown still in progress")
+assert(vim.wait(1500, function() return slow.exited end), "forced shutdown fallback did not run")
+assert(slow.forced, "shutdown fallback did not force a live server")
+assert(client.forced == nil and stops == 1, "the fallback forced an already exited client")
 
 local restarted = edit("restarted.typ")
 wait("reopening a Typst buffer starts Tinymist again", function()

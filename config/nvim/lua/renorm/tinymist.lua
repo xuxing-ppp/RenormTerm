@@ -7,6 +7,13 @@ local function stopped(client)
   return client.is_stopped and client:is_stopped()
 end
 
+-- is_stopped() also reports true while graceful shutdown is still pending, so
+-- the fallback must check the RPC transport to see whether the process exited.
+local function exited(client)
+  local rpc = client.rpc
+  return rpc and rpc.is_closing and rpc.is_closing()
+end
+
 -- Neovim 0.11 treats a numeric stop() argument as "force now"; newer versions
 -- treat it as a timeout. Call stop() without an argument for the graceful path
 -- on both, then force only as a bounded fallback.
@@ -19,7 +26,7 @@ function M.shutdown_client(client)
     return
   end
   vim.defer_fn(function()
-    if not stopped(client) then pcall(function() client:stop(true) end) end
+    if not exited(client) then pcall(function() client:stop(true) end) end
     stopping[client] = nil
   end, 1000)
 end
