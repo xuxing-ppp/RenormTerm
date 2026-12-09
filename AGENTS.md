@@ -1,0 +1,57 @@
+# RenormTerm Agent Instructions
+
+## Testing and Validation Discipline
+
+### Test planning
+
+Before implementation, report a concise test plan to the user:
+
+- Relevant baseline checks.
+- Focused tests to run during development.
+- Regression tests to run after implementation.
+- Final acceptance suites and target platforms.
+- Tests that will not be rerun, with justification when relevant.
+
+Update the plan explicitly if the implementation scope or validation requirements change.
+
+### Test execution
+
+- Prefer the smallest relevant test or reproduction during debugging.
+- Do not use full acceptance suites as iterative debugging tools.
+- Run independent tests in parallel only when their environments and resources are isolated.
+- Preserve meaningful assertions. Never weaken, skip, or mask failures merely to obtain a passing result.
+- Distinguish product defects, historical defects, test-harness defects, and environmental failures.
+- Fix confirmed defects relevant to the task, including historical ones. Do not silently expand the task into a general audit.
+
+### Full acceptance limits
+
+- Run full acceptance only after implementation and focused regression testing are complete.
+- Default to one full acceptance run per required platform.
+- If it fails, identify the failure and validate the fix with a focused reproduction before rerunning the full suite.
+- A second full run requires an explicit, user-visible justification.
+- A third or subsequent full run on the same platform requires explicit user approval.
+- Do not invalidate previous passing results merely because comments, documentation, diagnostic output, metadata, or unrelated code changed.
+- Select revalidation based on the actual impact of subsequent changes, not simply whether files changed.
+
+### Progress reporting
+
+Before starting a long-running test, report:
+
+- Test command and purpose.
+- Whether it is a focused test or full acceptance run.
+- Current run number, if repeated.
+- Why another run is necessary.
+
+During prolonged validation, periodically report completed checks, current activity, confirmed failures, and remaining work. Do not wait until the final report to disclose repeated failures or substantial delays.
+
+### Completion and stopping
+
+Once the agreed implementation and validation requirements are satisfied:
+
+- Run the final relevant checks and git diff --check.
+- Report test results, confirmed root causes, remaining limitations, and any deviations from the original test plan.
+- Stop.
+
+Do not initiate additional broad reviews, speculative investigations, redundant acceptance runs, or unrelated refactoring without user approval.
+
+Explicit task-specific user instructions take precedence over this default workflow.
