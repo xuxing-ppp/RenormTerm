@@ -381,7 +381,10 @@ local function native_checks(terminals)
   end
   local function output(buf, text)
     wait_for("terminal output contains " .. text, function()
-      for _, line in ipairs(api.nvim_buf_get_lines(buf, 0, -1, false)) do
+      local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
+      -- Terminal output wraps at the pane width, so match across the joined text.
+      if table.concat(lines, ""):find(text, 1, true) then return true end
+      for _, line in ipairs(lines) do
         if line:find(text, 1, true) then return true end
       end
     end)
@@ -418,6 +421,10 @@ local function native_checks(terminals)
   assert(native_count() == 1)
   api.nvim_chan_send(vim.bo[buf].channel, "pwd\n")
   output(buf, vim.fn.getcwd())
+  api.nvim_chan_send(vim.bo[buf].channel, "printf 'renorm-root=%s\\n' \"$RENORM_ROOT\"\n")
+  output(buf, "renorm-root=" .. vim.env.RENORM_ROOT)
+  assert(not table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+    :find("init.bash: No such file", 1, true), "native shell did not load RenormTerm startup")
 
   -- Auxiliary terminals are unlisted and stay out of the tab model.
   local aux = api.nvim_create_buf(false, true)

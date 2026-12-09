@@ -161,13 +161,22 @@ class Manager:
     def valid_identifier(identifier):
         return bool(re.fullmatch("[0-9a-f]{32}", identifier))
 
+    def migration_allowed(self):
+        """Only the active deployment may rewrite incompatible project records."""
+        if renorm_test.current():
+            return True
+        manifest = self.app.manifest() if hasattr(self.app, "manifest") else {}
+        return not manifest or manifest.get("root") == str(self.app.ROOT)
+
     def migrate(self):
         existed = self.index.exists()
         with self.locked() as data:
+            if data.get("version") == 3:
+                return
+            if not self.migration_allowed():
+                raise RuntimeError("Open this project from the active RenormTerm deployment")
             if not existed:
                 self.write_index(data)
-                return
-            if data.get("version") == 3:
                 return
             if data.get("version") != 2:
                 raise RuntimeError("Unsupported project index version")
@@ -443,6 +452,25 @@ class Manager:
             del data["terminals"][identifier]
             affected.add(record["workspace"])
         return affected
+
+    def terminal_activity(self):
+        """Return terminals that may still be live without migrating or pruning records."""
+        try:
+            data = self.read_json(self.index) or {}
+        except (OSError, ValueError, UnicodeError):
+            return None
+        records = data.get("terminals") if isinstance(data, dict) else None
+        if not isinstance(records, dict):
+            return None
+        if not records:
+            return []
+        if not self.tmux_available():
+            return sorted(records)
+        live = self.live()
+        if live is None:
+            return sorted(records)
+        return sorted(identifier for identifier in records
+                      if identifier in live or self.terminal_scope(identifier) != set())
 
     def terminals(self, workspace=None):
         try:

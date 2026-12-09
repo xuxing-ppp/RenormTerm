@@ -54,6 +54,9 @@ class FakeManager:
     def terminals(self, workspace=None):
         return []
 
+    def terminal_activity(self):
+        return [row["id"] for row in self.terminals()]
+
     def scope(self, kind, key=""):
         return set()
 

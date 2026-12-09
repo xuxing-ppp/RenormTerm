@@ -303,6 +303,7 @@ class DependencyTests(unittest.TestCase):
         fzf = self.tool(self.public / "fzf", "fzf 0.75.0")
         self.deps.names = ["fzf"]
         self.deps.packages = {"fzf": None}
+        self.deps.releases = {}
         self.deps.libraries = {"utf8proc": "fixture"}
         self.deps.brew = {"fzf": "fzf", "utf8proc": "utf8proc"}
         options = SimpleNamespace(mode="auto", dep=[], update=False, local=False, dry_run=False)

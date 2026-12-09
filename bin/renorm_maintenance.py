@@ -1210,10 +1210,14 @@ def activity(app):
             app, manager, result["sessions"])
     if manager.store.exists():
         try:
-            result["terminals"] = [row["id"] for row in manager.terminals()]
+            terminals = manager.terminal_activity()
+            if terminals is None:
+                result["unknown"] = True
+            else:
+                result["terminals"] = terminals
         except (OSError, RuntimeError, sp.SubprocessError):
             result["unknown"] = True
-    if app.host.MANAGED:
+    if app.host.MANAGED or app.host.DARWIN:
         try:
             if manager.scope("backend") != set():
                 result["terminals"].append("private backend")
@@ -3778,7 +3782,9 @@ def _uninstall_blockers(app):
             else:
                 if records or control.socket.exists():
                     live = control.live()
-                elif app.host.MANAGED:
+                elif app.host.MANAGED or app.host.DARWIN:
+                    # macOS records a live server in tmux-owner.json even when
+                    # the socket is gone; Linux uses the backend scope.
                     members = control.scope("backend")
                     live = None if members is None else control.live() if members else {}
                 else:

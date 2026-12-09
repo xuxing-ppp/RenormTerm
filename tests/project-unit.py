@@ -840,6 +840,85 @@ class ProjectTests(unittest.TestCase):
         with patch.object(self.manager, "capture", return_value="line one\nline two\n\n\n"):
             self.assertEqual(self.manager.history("a" * 32), "line one\nline two\n")
 
+    def test_resource_inspection_does_not_migrate_project_metadata(self):
+        import renorm_maintenance as maintenance
+        name = self.manager.workspace_name(self.project)
+        identifier = "f" * 32
+        self.manager.private(self.manager.store)
+        self.manager.write_json(self.manager.index, {
+            "version": 2, "workspaces": {name: {"path": str(self.project)}},
+            "terminals": {identifier: {"workspace": name, "name": "term", "created": 1}},
+        })
+        layout = self.manager.path(name) / "layout.json"
+        self.manager.private(layout.parent)
+        self.manager.write_json(layout, {"version": 3, "tabs": [["leaf", {"id": identifier}]], "files": []})
+        index_before, layout_before = self.manager.index.read_bytes(), layout.read_bytes()
+        app = SimpleNamespace(manager=lambda: self.manager, CACHE=self.base / "cache",
+                              host=SimpleNamespace(MANAGED=False, DARWIN=False,
+                                                   preview_ended=lambda pid: True))
+        with patch.object(self.manager, "tmux_available", return_value=False), \
+                patch.object(self.manager, "zellij_sessions", return_value={}):
+            report = maintenance.activity(app)
+            blockers = maintenance._uninstall_blockers(app)
+        self.assertEqual(report["terminals"], [identifier])
+        self.assertTrue(any("tmux unavailable" in message for message in blockers), blockers)
+        self.assertEqual(self.manager.index.read_bytes(), index_before)
+        self.assertEqual(layout.read_bytes(), layout_before)
+
+    def test_migration_requires_the_active_deployment(self):
+        name = self.manager.workspace_name(self.project)
+        self.manager.private(self.manager.store)
+        self.manager.write_json(self.manager.index, {
+            "version": 2, "workspaces": {name: {"path": str(self.project)}}, "terminals": {},
+        })
+        before = self.manager.index.read_bytes()
+        self.manager.app.manifest = lambda: {"root": str(self.base / "other")}
+        with patch("renorm_manage.renorm_test.current", return_value=None), \
+                self.assertRaisesRegex(RuntimeError, "active RenormTerm deployment"):
+            self.manager.migrate()
+        self.assertEqual(self.manager.index.read_bytes(), before)
+        self.manager.app.manifest = lambda: {"root": str(ROOT)}
+        self.manager.migrate()
+        self.assertEqual(json.loads(self.manager.index.read_text())["version"], 3)
+
+    def test_macos_owner_backend_blocks_deployment_without_records_or_socket(self):
+        import renorm_maintenance as maintenance
+        self.manager.private(self.manager.store)
+        self.manager.write_json(self.manager.index, {"version": 3, "workspaces": {}, "terminals": {}})
+        self.manager.socket = self.base / "absent-tmux"
+        app = SimpleNamespace(manager=lambda: self.manager, CACHE=self.base / "cache",
+                              host=SimpleNamespace(MANAGED=False, DARWIN=True,
+                                                   preview_ended=lambda pid: True))
+        with patch.object(self.manager, "tmux_available", return_value=True), \
+                patch.object(self.manager, "zellij_sessions", return_value={}), \
+                patch.object(self.manager, "scope",
+                             side_effect=lambda kind, key="": None if kind == "backend" else set()):
+            blockers = maintenance._uninstall_blockers(app)
+        self.assertTrue(any("unverified" in message for message in blockers), blockers)
+
+    def test_darwin_stop_revalidates_its_target_under_the_index_lock(self):
+        from contextlib import contextmanager
+        from renorm_macos import DarwinManager
+        manager = DarwinManager(self.manager.app)
+        target = {"editor": False, "panes": [], "instance": None, "terminals": ["a" * 32],
+                  "legacy": [], "clients": []}
+        changed = dict(target, terminals=[*target["terminals"], "b" * 32])
+
+        @contextmanager
+        def locked():
+            yield {}
+
+        manager.locked = locked
+        with patch.object(manager, "target", side_effect=[target, changed]), \
+                patch.object(manager, "editor") as editor, \
+                patch.object(manager, "end_terminal") as end:
+            with self.assertRaisesRegex(RuntimeError, "project changed"):
+                manager.commit({"operation": "stop", "name": "project", "target": target,
+                                "modified": None, "discard": False, "token": None})
+        editor.assert_not_called()
+        end.assert_not_called()
+
+
 class GithubTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="rt-github-", dir="/tmp")

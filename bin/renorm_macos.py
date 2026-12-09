@@ -319,6 +319,10 @@ class DarwinManager(Manager):
         if target != payload["target"]:
             raise RuntimeError("The project changed. Review it and try again.")
         with self.locked() as data:
+            if operation in ("stop", "forget"):
+                current = self.target(data, operation, name)
+                if current != target:
+                    raise RuntimeError("The project changed. Review it and try again.")
             if operation == "close" and self.close_has_clients(name, departed=bool(payload.get("token"))):
                 return
             if target["editor"]:

@@ -618,6 +618,12 @@ local function switch_tab()
   end)
 end
 
+local function default_shell()
+  local shell = vim.env.SHELL
+  if not shell or shell == "" then shell = vim.o.shell end
+  return shell
+end
+
 local function new_terminal(direction)
   if not workspace then
     vim.notify("Open a RenormTerm workspace to start a persistent terminal", vim.log.levels.WARN)
@@ -637,25 +643,24 @@ local function new_terminal(direction)
   end)
 end
 
-local function default_shell()
-  local shell = vim.env.SHELL
-  if not shell or shell == "" then shell = vim.o.shell end
-  return shell
-end
-
 local function shell_command()
   local shell = default_shell()
-  local root = vim.env.RENORM_CONFIG and vim.fs.dirname(vim.env.RENORM_CONFIG)
+  local config = vim.env.RENORM_CONFIG
+  if config then config = vim.uv.fs_realpath(config) or config end
+  local root = vim.env.RENORM_ROOT
+  if (not root or root == "") and config then
+    root = vim.fs.dirname(vim.fs.dirname(config))
+  end
   local env = {}
   if root then env.RENORM_ROOT = root end
   local name = vim.fs.basename(shell)
   if name == "bash" and root then
-    local rc = root .. "/shell/rc.bash"
+    local rc = root .. "/config/shell/rc.bash"
     if vim.fn.filereadable(rc) == 1 then return { shell, "--rcfile", rc, "-i" }, env end
   elseif name == "zsh" and root then
     env.RENORM_USER_ZDOTDIR = vim.env.ZDOTDIR or ""
     env.RENORM_USER_ZDOTDIR_SET = vim.env.ZDOTDIR and "1" or "0"
-    env.ZDOTDIR = root .. "/shell/zsh"
+    env.ZDOTDIR = root .. "/config/shell/zsh"
   end
   return { shell, "-i" }, env
 end
