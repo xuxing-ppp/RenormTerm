@@ -565,6 +565,10 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
             "--pane-id", f"terminal_{in_place['id']}").stdout)
         keys(b"q")
         wait("In-place preview closed", lambda: not preview_panes())
+        # Temporary source tabs from this scenario must not survive into later
+        # workspace switching, where a deleted file would block the close.
+        assert manager.editor(project, "luaeval(" + json.dumps(cleanup) + ","
+                              + json.dumps(folder + "/") + ")") == "1"
 
     print("Preview coexistence, focus, fullscreen, hide and close checks passed.", flush=True)
 

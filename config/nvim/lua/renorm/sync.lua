@@ -395,14 +395,14 @@ local function finish_reverse(current, path, line, character)
   if ok then
     local height = vim.api.nvim_win_get_height(editor)
     local target_row = math.max(1, math.min(height, math.floor(height * 0.40 + 0.5)))
-    local dead_zone = math.max(1, math.floor(height * 0.06 + 0.5))
-    for _ = 1, 4 do
-      local row = vim.api.nvim_win_call(editor, function() return vim.fn.winline() end)
-      local delta = row - target_row
-      if math.abs(delta) <= dead_zone then break end
-      local key = delta > 0 and "\5" or "\25"
-      vim.api.nvim_win_call(editor, function() vim.cmd("normal! " .. math.abs(delta) .. key) end)
-    end
+    local max_top = math.max(1, line_count - height + 1)
+    local topline = math.max(1, math.min(max_top, line - target_row + 1))
+    -- Place the mapped line without scrolling the cursor itself. `normal! N
+    -- Ctrl-E/Ctrl-Y` can move the cursor when the line is near an edge, which
+    -- would land reverse navigation on a different source line.
+    pcall(vim.api.nvim_win_call, editor, function()
+      vim.fn.winrestview({ topline = topline, lnum = line, col = math.min(column, #text) })
+    end)
   end
   source_generation = source_generation + 1
   local generation = source_generation

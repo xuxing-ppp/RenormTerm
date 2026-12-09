@@ -12,6 +12,7 @@ vim.env.RENORM_ENTRY = "/bin/true"
 local alive = {}
 local next_pane = 0
 local promoted = {}
+local focus_result = true
 local workspace = {}
 function workspace.available() return true end
 function workspace.action() return { code = 0, stdout = "", stderr = "" } end
@@ -27,7 +28,7 @@ function workspace.open(_name, _args, opts)
   alive[id] = true
   return id, nil, opts.direction or "right"
 end
-function workspace.focus() return true end
+function workspace.focus() return focus_result end
 function workspace.close_pane(id) alive[id] = false end
 
 package.loaded["renorm.workspace"] = workspace
@@ -139,6 +140,8 @@ local rapid_one = opened(rapid_one_path)
 assert(rapid_one.predecessor == restored)
 assert(restored.superseded, "pending replacement did not suppress its predecessor")
 assert(preview.pin(rapid_one.pane) == false, "an unverified pending replacement was pinned")
+assert(preview.pin(pinned_new.pane) == false, "Unpin was allowed during a pending replacement")
+assert(pinned_new.pinned, "a rejected Unpin changed the pinned preview")
 local rapid_two_path = write("rapid-two.png")
 local rapid_two = opened(rapid_two_path)
 assert(rapid_one.closed, "the older pending replacement survived")
@@ -183,6 +186,35 @@ assert(rapid_two.closed, "explicit close left the suppressed predecessor behind"
 local closed_snapshot = snapshot()
 assert(not closed_snapshot[closing_path] and not closed_snapshot[rapid_two_path],
   "a closed replacement was persisted")
+
+-- Reopening a committed preview promotes its temporary source tab only when
+-- workspace.focus() explicitly confirms success. An ambiguous focus result
+-- must neither promote nor dispose the preview.
+local focus_path = write("focus.png")
+local focus = opened(focus_path)
+ready(focus)
+wait("focus preview was not verified", function() return focus.started end)
+promoted = {}
+focus_result = nil
+preview.open(focus_path)
+assert(#promoted == 0, "an ambiguous focus promoted the source tab")
+assert(not focus.closed and focus.started, "an ambiguous focus disposed the preview")
+focus_result = true
+preview.open(focus_path)
+assert(#promoted == 1 and promoted[1] == focus_path, "confirmed focus did not promote the source tab")
+assert(preview.pin(focus.pane), "committed preview could not be pinned")
+
+-- A user preview opened while saved previews are still queued takes the single
+-- unpinned slot; the queued restoration is kept pinned.
+vim.env.ZELLIJ_PANE_ID = "0"
+local restore_path = write("restore-during.png")
+preview.restore({ { path = restore_path, kind = "image", pinned = false } })
+local user_path = write("user-during-restore.png")
+local user = opened(user_path)
+assert(not user.pinned)
+local restore_snapshot = snapshot()
+assert(restore_snapshot[restore_path] and restore_snapshot[restore_path].pinned,
+  "queued restoration kept an unpinned slot beside a new preview")
 
 vim.fn.delete(cache, "rf")
 print("Preview startup, pinning, concurrency and persistence checks passed.")

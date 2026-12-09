@@ -179,6 +179,57 @@ local function preview_title(current)
     .. (current.pinned and " ⚑" or "")
 end
 
+local function rename_preview(current)
+  if not current.pane or current.closed then return end
+  local pane, title = current.pane, preview_title(current)
+  vim.schedule(function()
+    if not current.closed and current.pane == pane then
+      workspace.action({ "rename-pane", "--pane-id", pane, title })
+    end
+  end)
+end
+
+-- A restored preview was committed by an earlier session. When a user opens
+-- something new before restoration finishes, keep at most one unpinned preview
+-- by pinning every saved preview that is still queued or already restored.
+local function restoring()
+  if #queued > 0 then return true end
+  for _, current in pairs(instances) do
+    if current.restored and not current.closed and not current.started then return true end
+  end
+  return false
+end
+
+local function pin_restored_unpinned()
+  if not restoring() then return false end
+  local changed = false
+  for _, current in pairs(instances) do
+    if current.restored and not current.closed and not current.pinned then
+      current.pinned = true
+      rename_preview(current)
+      changed = true
+    end
+  end
+  for _, record in ipairs(queued) do
+    if not record.pinned then record.pinned = true; changed = true end
+  end
+  return changed
+end
+
+local function unpinned_instance()
+  for _, current in pairs(instances) do
+    if not current.closed and not current.pinned then return true end
+  end
+  return false
+end
+
+local function replacement_pending()
+  for _, current in pairs(instances) do
+    if not current.closed and (current.starting or current.predecessor) then return true end
+  end
+  return false
+end
+
 local function committed_unpinned(exclude)
   local selected
   for _, current in pairs(instances) do
@@ -907,9 +958,11 @@ function M.open(path, mode, record)
   if current then
     if record or not current.pane then return end
     local focused, err = workspace.focus(current.pane)
-    if focused ~= false then
-      if err then notify(err, vim.log.levels.WARN) end
+    if focused == true then
       if current.started then require("renorm.file_tabs").promote_path(current.path) end
+      return
+    elseif focused == nil then
+      if err then notify(err, vim.log.levels.WARN) end
       return
     end
     if current.predecessor or current.starting then cancel_pending(current) else dispose(current) end
@@ -922,6 +975,7 @@ function M.open(path, mode, record)
       end
     end
     for _, other in ipairs(stale) do cancel_pending(other) end
+    if pin_restored_unpinned() then request_save() end
   end
   if convert then
     if not executable("pandoc") then
@@ -1062,16 +1116,6 @@ local function preview_for_pane(pane)
   end
 end
 
-local function rename_preview(current)
-  if not current.pane or current.closed then return end
-  local pane, title = current.pane, preview_title(current)
-  vim.schedule(function()
-    if not current.closed and current.pane == pane then
-      workspace.action({ "rename-pane", "--pane-id", pane, title })
-    end
-  end)
-end
-
 local function preview_targets()
   local list = {}
   for _, current in pairs(instances) do
@@ -1092,6 +1136,10 @@ function M.pin(pane)
     return false
   end
   if current.pinned then
+    if replacement_pending() then
+      notify("Wait for the pending preview to finish before unpinning.", vim.log.levels.INFO)
+      return false
+    end
     local other
     for _, candidate in pairs(instances) do
       if candidate ~= current and not candidate.closed and not candidate.pinned
@@ -1209,7 +1257,9 @@ end
 
 function M.restore(records)
   if not vim.islist(records) or not vim.env.ZELLIJ_PANE_ID then return end
-  local unpinned
+  -- A user preview opened before restoration must keep the single unpinned
+  -- slot; every saved preview then restores pinned.
+  local unpinned = unpinned_instance()
   for _, record in ipairs(records) do
     if type(record) == "table" and type(record.path) == "string" and record.path:sub(1, 1) == "/"
       and type(record.kind) == "string" then
