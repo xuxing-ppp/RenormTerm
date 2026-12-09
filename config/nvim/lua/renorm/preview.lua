@@ -225,7 +225,9 @@ end
 
 local function replacement_pending()
   for _, current in pairs(instances) do
-    if not current.closed and (current.starting or current.predecessor) then return true end
+    if not current.closed and (current.starting or current.predecessor or current.close_requested) then
+      return true
+    end
   end
   return false
 end
@@ -234,7 +236,8 @@ local function committed_unpinned(exclude)
   local selected
   for _, current in pairs(instances) do
     if current ~= exclude and not current.closed and current.started and not current.starting
-      and not current.pinned and not current.superseded and current.pane then
+      and not current.pinned and not current.superseded and not current.close_requested
+      and current.pane then
       if not selected or current.order < selected.order then selected = current end
     end
   end
@@ -397,7 +400,7 @@ function M.snapshot()
     -- while an unfinished replacement is pending, but the pending request
     -- itself is not a successfully opened preview. Restored records were
     -- already committed by an earlier session.
-    local persistable = not current.closed and not current.starting
+    local persistable = not current.closed and not current.starting and not current.close_requested
       and (current.started or current.restored)
     if persistable and (not live or not current.pane or live[current.pane]) then
       ordered[#ordered + 1] = current
@@ -1149,7 +1152,7 @@ end
 
 local function preview_for_pane(pane)
   for _, current in pairs(instances) do
-    if not current.closed and current.pane == pane then return current end
+    if not current.closed and not current.close_requested and current.pane == pane then return current end
   end
 end
 
@@ -1157,7 +1160,7 @@ local function preview_targets()
   local list = {}
   for _, current in pairs(instances) do
     if not current.closed and current.started and not current.starting
-      and current.pane and not current.superseded then
+      and not current.close_requested and current.pane and not current.superseded then
       list[#list + 1] = current
     end
   end

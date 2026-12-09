@@ -281,5 +281,16 @@ local restore_snapshot = snapshot()
 assert(restore_snapshot[restore_path] and restore_snapshot[restore_path].pinned,
   "queued restoration kept an unpinned slot beside a new preview")
 
+-- A preview awaiting confirmed closure cannot be focused, pinned, used as a
+-- replacement target, or persisted as active.
+local closing_path = write("closing.png")
+local closing = opened(closing_path)
+ready(closing)
+wait("closing preview was not verified", function() return closing.started end)
+closing.close_requested = true
+assert(preview.pin(closing.pane) == false, "a closing preview could be pinned")
+assert(snapshot()[closing_path] == nil, "a closing preview was persisted")
+assert(preview.open(closing_path) == nil, "a closing preview was focused or reused")
+
 vim.fn.delete(cache, "rf")
 print("Preview startup, pinning, concurrency and persistence checks passed.")

@@ -55,6 +55,38 @@ fn compact_path(path: &str, width: usize) -> String {
     format!("…{}", tail.into_iter().rev().collect::<String>())
 }
 
+fn take_width(text: &str, width: usize) -> String {
+    let mut used = 0;
+    let mut result = String::new();
+    for character in text.chars() {
+        let next = used + character.width().unwrap_or(0);
+        if next > width { break; }
+        used = next;
+        result.push(character);
+    }
+    result
+}
+
+fn project_bar_text(path: &str, mode: &str, layout: Option<&str>, cols: usize) -> String {
+    let layout_text = layout.map(|label| format!("  {label}")).unwrap_or_default();
+    let mut status = format!("  {mode}{layout_text} ");
+    if status.width() > cols { status = take_width(&status, cols); }
+    let mut label = if cols >= 18 && " Project  ".width() + status.width() <= cols {
+        " Project  "
+    } else {
+        ""
+    };
+    // Without an active layout mode, preserve the previous path-first
+    // behavior when the whole bar cannot fit.
+    if layout.is_none() && label.width() + path.width() + status.width() > cols {
+        label = if cols >= 18 { " Project  " } else { "" };
+        status.clear();
+    }
+    let path_width = cols.saturating_sub(label.width() + status.width());
+    let path = compact_path(path, path_width);
+    format!("{label}{path}{status}")
+}
+
 fn is_editor(pane: &PaneInfo) -> bool {
     !pane.is_plugin && !pane.exited && pane.terminal_command.as_deref()
         .is_some_and(|command| command.ends_with(" _edit"))
@@ -500,21 +532,7 @@ impl ZellijPlugin for Popup {
             if rows == 0 || cols == 0 { return; }
             let mode = self.hint_mode.to_ascii_uppercase();
             let mode = if mode.is_empty() { "NORMAL" } else { &mode };
-            let layout = layout_indicator(self);
-            let layout_text = layout.map(|label| format!("  {label}")).unwrap_or_default();
-            let status = format!("  {mode}{layout_text} ");
-            let label = if cols >= 18 { " Project  " } else { "" };
-            // Active layout indicators take precedence over the full path. With
-            // no indicator, keep the directory name visible on narrow bars.
-            let status = if layout.is_some()
-                || label.width() + path.width() + status.width() <= cols
-            {
-                status.as_str()
-            } else {
-                ""
-            };
-            let path = compact_path(path, cols - label.width() - status.width());
-            print!("{label}{path}{status}");
+            print!("{}", project_bar_text(path, mode, layout_indicator(self), cols));
             return;
         }
         if let Some(text) = self.config.get("hint_text") {
@@ -533,5 +551,36 @@ impl ZellijPlugin for Popup {
             view.resize_allowed = Some(true);
             set_live_view(Some(view));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_fits(text: &str, cols: usize) {
+        assert!(text.width() <= cols, "{text:?} exceeds {cols}: {}", text.width());
+    }
+
+    #[test]
+    fn narrow_project_bar_never_underflows_or_overflows() {
+        for cols in 1..40 {
+            let text = project_bar_text("/a/very/long/project/path", "NORMAL", None, cols);
+            assert_fits(&text, cols);
+            let text = project_bar_text("/a/very/long/project/path", "NORMAL", Some("Editor Hidden · ln"), cols);
+            assert_fits(&text, cols);
+            let text = project_bar_text("/a/very/long/project/path", "NORMAL", Some("Pane Zoom · lZ"), cols);
+            assert_fits(&text, cols);
+        }
+    }
+
+    #[test]
+    fn layout_indicator_has_priority_over_path() {
+        let text = project_bar_text("/long/project/path", "NORMAL", Some("Pane Zoom · lZ"), 24);
+        assert!(text.contains("Pane Zoom"), "{text:?}");
+        assert!(text.width() <= 24);
+        let text = project_bar_text("/long/project/path", "NORMAL", Some("Pane Zoom · lZ"), 12);
+        assert!(text.contains("NORMAL"), "{text:?}");
+        assert!(text.width() <= 12);
     }
 }
