@@ -12,6 +12,7 @@ local refreshed, scheduled = false, false
 local save_timer
 local pointer, terminal_exit
 local tab_press
+local last_click
 local tab_order = {}
 local history_request
 local focused_win, focused_buf
@@ -524,6 +525,10 @@ local function step_tab(step)
 end
 
 function M.replace_file_tab(old, buf)
+  if not api.nvim_buf_is_valid(old) or vim.bo[old].modified then return false end
+  if old == buf then return true end
+  local tabs = ordered_tabs()
+  local position = vim.fn.index(tabs, old)
   for _, list in pairs(members) do
     local index = vim.fn.index(list, old)
     if index >= 0 then
@@ -532,7 +537,22 @@ function M.replace_file_tab(old, buf)
     end
   end
   for _, win in ipairs(vim.fn.win_findbuf(old)) do api.nvim_win_set_buf(win, buf) end
-  api.nvim_buf_delete(old, { force = true })
+  if position >= 0 then
+    local order, placed = {}, false
+    for _, tab in ipairs(tabs) do
+      if tab == old then
+        if not placed and tab ~= buf then order[#order + 1] = buf end
+        placed = true
+      elseif tab ~= buf then
+        order[#order + 1] = tab
+      end
+    end
+    if not placed then order[#order + 1] = buf end
+    tab_order = order
+  end
+  if not api.nvim_buf_is_valid(old) then return true end
+  local ok = pcall(api.nvim_buf_delete, old, {})
+  return ok or not api.nvim_buf_is_valid(old)
 end
 
 function M.select(id, remote)
@@ -1591,6 +1611,9 @@ function M.menu(buf, mouse)
       add("s", "Save", function()
         save_file(buf, function(ok, err) if not ok and err then vim.notify(err, vim.log.levels.ERROR) end end)
       end)
+      if require("renorm.file_tabs").temporary(buf) then
+        add("k", "Keep Tab", function() require("renorm.file_tabs").promote(buf) end)
+      end
       if path ~= "" then
         if require("renorm.project").contains(path) then
           add("f", "Reveal in File Tree", function() files.reveal(path) end)
@@ -1635,7 +1658,7 @@ function M.tabline()
     line = line:gsub("%%#BufferLineIndicatorSelected#", "%%#RenormSplitInactive#")
   end
   local press = tab_press
-  if not press or not press.dragged then return line end
+  if not press or not press.dragged then return require("renorm.file_tabs").decorate(line) end
 
   local state = require("bufferline.state")
   local icon = require("bufferline.config").options.indicator.icon
@@ -1703,12 +1726,13 @@ function M.tabline()
     end
   end
   parts[#parts + 1] = line:sub(cursor)
-  return table.concat(parts)
+  return require("renorm.file_tabs").decorate(table.concat(parts))
 end
 
 local function cancel_press()
   local press = tab_press
   tab_press = nil
+  last_click = nil
   if press then
     if press.dragged then vim.schedule(vim.cmd.redrawtabline) end
     require("renorm.menu").restore(press.context)
@@ -1760,8 +1784,21 @@ function M.setup()
         vim.schedule(function()
           if press.dragged then vim.cmd.redrawtabline() end
           if api.nvim_get_current_win() == press.context.source and api.nvim_get_current_buf() == press.context.buf then
-            if press.dragged and target then reorder(press.buf, target)
-            elseif not press.dragged and target == press.buf then M.click(press.buf) end
+            if press.dragged then
+              last_click = nil
+              if target then reorder(press.buf, target) end
+            elseif target == press.buf then
+              local now = vim.uv.now()
+              if last_click and last_click.buf == press.buf and now - last_click.time < 500 then
+                last_click = nil
+                require("renorm.file_tabs").promote(press.buf)
+              else
+                last_click = { buf = press.buf, time = now }
+              end
+              M.click(press.buf)
+            else
+              last_click = nil
+            end
           end
           require("renorm.menu").restore(press.context)
         end)

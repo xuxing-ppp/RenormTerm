@@ -23,6 +23,11 @@ function M.panes()
   if ok and type(list) == "table" and vim.islist(list) then return list end
 end
 
+function M.close_pane(id)
+  if not M.available() then return end
+  return M.action({ "close-pane", "--pane-id", id })
+end
+
 function M.pane(id)
   local list = M.panes()
   if not list then return end
@@ -143,8 +148,14 @@ end
 function M.open(name, args, opts)
   local no_focus = opts.background or #clients() > 1
   local function split(direction)
-    local command = { "new-pane", "--name", name, "--cwd", opts.cwd,
-      "--direction", direction, "--near-current-pane" }
+    local command
+    if opts.replace then
+      command = { "new-pane", "--name", name, "--cwd", opts.cwd,
+        "--in-place", "--pane-id", opts.replace }
+    else
+      command = { "new-pane", "--name", name, "--cwd", opts.cwd,
+        "--direction", direction, "--near-current-pane" }
+    end
     if no_focus then command[#command + 1] = "--no-focus" end
     vim.list_extend(command, { "--", vim.env.RENORM_ENTRY })
     local result = M.action(vim.list_extend(command, args))
@@ -162,7 +173,7 @@ function M.open(name, args, opts)
   end
   local direction = opts.direction or "right"
   local id = split(direction)
-  if not id and direction ~= "down" then
+  if not id and not opts.replace and direction ~= "down" then
     direction = "down"
     id = split(direction)
   end

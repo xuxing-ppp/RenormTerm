@@ -75,6 +75,9 @@ HOME="$temp/shellhome" RENORM_TEST_NATIVE=1 \
     nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_LUA)'
 printf '[]\n' >"$temp/state/terminals.json"
 rm -f -- "$temp/state/layout.json"
+HOME="$temp/shellhome" RENORM_TEST_FILE_TABS=1 \
+    nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_LUA)'
+rm -f -- "$temp/state/layout.json"
 mkdir -p "$temp/icons-config/renormterm"
 printf 'on\n' >"$temp/icons-config/renormterm/tab-icons"
 XDG_CONFIG_HOME="$temp/icons-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \

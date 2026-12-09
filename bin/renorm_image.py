@@ -197,6 +197,7 @@ def view(path, helper, state_path=None):
 
     data = bytearray()
     redraw = reload = True
+    ready_written = False
     window = None
     reported_cell = (8, 16)
 
@@ -238,6 +239,12 @@ def view(path, helper, state_path=None):
                 output.write(f"\x1b[2J{cursor}\x1b_Ga=p,i={image_id},q=2,C=1,{placement};\x1b\\".encode())
                 output.flush()
                 save_viewport()
+                if state_path and not ready_written:
+                    try:
+                        state_path.with_name("ready").write_text("")
+                    except OSError:
+                        pass
+                    ready_written = True
                 redraw = False
 
             escape = data == b"\x1b"

@@ -546,7 +546,7 @@ local function edit_file(path, as_text)
   if not ok then vim.notify(err, vim.log.levels.ERROR) end
 end
 
-function M.open_file(path, edit, before_preview)
+function M.open_file(path, edit, before_preview, options)
   local kind = path and filetype.classify(path)
   local editable = kind and filetype.editable(kind)
   local choice = path and not editable and not vim.env.RENORM_BROWSE_RESULT
@@ -568,7 +568,7 @@ function M.open_file(path, edit, before_preview)
   elseif path and not filetype.editable(kind) then
     vim.notify("This file cannot be opened as text.", vim.log.levels.INFO)
   else
-    edit()
+    require("renorm.file_tabs").open(path, edit, options)
   end
 end
 
@@ -604,7 +604,7 @@ function M.search_confirm(picker, item, action)
   end, function()
     protect_finder_close(picker)
     picker:close()
-  end)
+  end, { permanent = #selected > 1 or (action and action.cmd ~= nil) })
 end
 
 local function context_actions(picker, item, mouse)
@@ -837,7 +837,7 @@ local function options(cwd, shell)
           if not Snacks.picker.actions.pick_win(picker, item, action) then
             M.search_confirm(picker, item, action)
           end
-        end)
+        end, nil, { permanent = true })
       end,
       renorm_normal = function() end,
       renorm_preview = function(_, item)

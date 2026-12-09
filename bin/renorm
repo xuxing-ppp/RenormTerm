@@ -455,13 +455,24 @@ def termpdf_control_socket(binary, value):
         return None
 
 
-def run_termpdf(args, control_socket):
+def preview_ready(resource_dir):
+    """Mark that a preview viewer completed its own initialization."""
+    if not resource_dir:
+        return
+    try:
+        (Path(resource_dir) / "ready").write_text("")
+    except OSError:
+        pass
+
+
+def run_termpdf(args, control_socket, resource_dir=None):
     """Run TermPDF, retrying once without an unavailable control socket."""
     with tempfile.TemporaryFile() as errors:
         process = sp.Popen(args, stderr=errors)
         try:
             code = process.wait(timeout=1.0)
         except sp.TimeoutExpired:
+            preview_ready(resource_dir)
             code = process.wait()
         if code == 0:
             return code
@@ -477,7 +488,7 @@ def run_termpdf(args, control_socket):
             except ValueError:
                 index = -1
             fallback = args[:index] + args[index + 2:] if index >= 0 else args
-            return sp.call(fallback)
+            return run_termpdf(fallback, None, resource_dir)
         if detail:
             sys.stderr.write(detail)
         return code
@@ -521,8 +532,8 @@ def view(kind, path, resource_dir=None, control_socket=None):
         args.append("--watch")
     args.append(str(path))
     if socket_path:
-        return run_termpdf(args, socket_path)
-    execute(*args)
+        return run_termpdf(args, socket_path, resource_dir)
+    return run_termpdf(args, None, resource_dir)
 
 
 def verify_macos_helper(runtime):

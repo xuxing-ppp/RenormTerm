@@ -22,6 +22,12 @@ require("renorm.markdown").setup(true)
 -- The pinned plugin registers its FileType handler in this runtime file.
 vim.cmd.runtime("plugin/render-markdown.lua")
 local state_path = vim.env.RENORM_PREVIEW_STATE
+local function mark_ready()
+  if not state_path then return end
+  local ready = vim.fs.dirname(state_path) .. "/ready"
+  local fd = io.open(ready, "w")
+  if fd then fd:close() end
+end
 local function save()
   if not state_path then return end
   local state = { view = vim.fn.winsaveview(), search = vim.fn.getreg("/") }
@@ -46,6 +52,7 @@ vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = function()
     end
   end
   save()
+  mark_ready()
   vim.api.nvim_create_autocmd({ "CursorMoved", "WinScrolled", "CmdlineLeave", "BufReadPost" }, {
     callback = function() vim.schedule(save) end,
   })

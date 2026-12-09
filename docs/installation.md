@@ -421,6 +421,12 @@ in `local.lua` overrides the stored value:
 vim.g.renorm_tab_icons = true
 ```
 
+Temporary file tabs are enabled by default. Run `:IdeFileTabs persistent` to
+open files permanently; `:IdeFileTabs preview` restores the default and
+`:IdeFileTabs` toggles. The choice is stored in `file-tabs` in this
+configuration directory. Switching to Persistent promotes an existing
+temporary tab instead of closing it.
+
 File-type icons come from the bundled, locked internal Neovim plugin
 `nvim-web-devicons`; they are not a Manage dependency. Glyphs are drawn by
 your terminal client's font. Without a Nerd Font, text-only indicators remain

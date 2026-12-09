@@ -213,6 +213,15 @@ including background terminals, and `b h` or `b l` to cycle tabs in the
 focused split. Drag tabs horizontally to reorder them. The order is restored
 when you reopen the project.
 
+Ordinary single-file opens from the tree or search start as one reusable
+temporary file tab, shown in italics. Opening another eligible file replaces
+that tab in place without moving it; the replaced temporary buffer is removed
+only after the new file opens. Editing the file, double-clicking its tab, or
+choosing **Keep Tab** makes it permanent. Tabs restore as permanent tabs.
+`:IdeFileTabs persistent` disables temporary file tabs; `:IdeFileTabs preview`
+restores the default. Switching to Persistent keeps an already-temporary tab
+instead of closing it.
+
 Long file names are cut in the middle so the extension stays visible. When
 the bar is crowded, the active tab keeps more of its name and inactive tabs
 shorten first; terminal type indicators are reserved before the name is
@@ -345,12 +354,18 @@ requested viewer for the same source, including while Neovim is hidden with
 of using another buffer. Right-click a tree file for **Preview as PDF**,
 **Preview as Markdown**, **Live Preview** or **Compile** when it applies.
 
-Each preview opens in its own tiled Zellij pane. New panes open to the right
-when space permits and below in narrow layouts. Reopening the same file with
-the same viewer focuses its existing pane and preserves its reading position.
-Converted files and extracted media stay in the preview's private cache
-directory and are removed with its pane. The same document can have its PDF
-and Markdown previews open at the same time.
+New preview panes open to the right when space permits and below in narrow
+layouts. A workspace keeps one reusable unpinned preview: opening a different
+viewer replaces that pane in place, preserving its position and size. Existing
+unpinned previews are updated only after the requested viewer starts; a failed
+start keeps the previous preview. Pinning with `p P` (or `:IdePreviewPin`)
+protects a preview from replacement and adds `⚑` to its title; pinning any
+number of previews is allowed, and unpinning one while another unpinned
+preview exists pins the other. The same viewer reopens by focusing its existing
+pane and preserves its reading position. Converted files and extracted media
+stay in the preview's private cache directory and are removed with its pane.
+Different viewer modes of the same document are separate preview instances.
+A successfully started preview of a temporary file tab keeps that file tab.
 
 Typst Live Preview updates as you type and keeps the last valid rendering
 after an error. See [local settings](docs/installation.md#local-settings) for
@@ -500,6 +515,7 @@ F8 as a prefix, with double-F8 passthrough.
 | `p m` | Markdown Preview | Saved document |
 | `p l` | Live Preview | Typst document |
 | `p j` | Jump to PDF | Typst live preview |
+| `p P` | Pin/Unpin Preview | Focused or selected preview |
 | `p s` | Preview Settings |  |
 | `g g` | Open Git Panel | Git repository |
 | `c c` | Compile File | Typst document |

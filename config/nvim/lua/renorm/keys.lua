@@ -18,6 +18,7 @@ local actions = {
   preview_pdf = function(path) require("renorm.preview").command(path, "pdf") end,
   preview_markdown = function(path) require("renorm.preview").command(path, "markdown") end,
   preview_live = function(path) require("renorm.preview").command(path, "live") end,
+  preview_pin = function() require("renorm.preview").pin_command() end,
   sync_pdf = function(path) require("renorm.sync").jump(path) end,
   compile = function(path) require("renorm.compile").compile(path) end,
   preview_settings = function() require("renorm.preview_settings").pick() end,
@@ -91,6 +92,10 @@ function M.remote(input)
   if not by_id[message.id] then return 0 end
   vim.schedule(function()
     local path
+    if message.preview_pane then
+      require("renorm.preview").pin(message.preview_pane)
+      return
+    end
     if message.source_pane then
       path = require("renorm.preview").source_for_pane(message.source_pane)
       if not path then

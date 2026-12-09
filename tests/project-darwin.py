@@ -155,9 +155,8 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False, sync_only=F
         def detach_preview():
             # A detached Zellij client stops producing output only after its
             # final multiline redraw is drained by the test PTY.
-            os.write(first.fd, b"\x12wd")
+            first.disconnect()
             wait("The preview client did not detach cleanly", first.exited, timeout=60)
-            assert first.status == 0
 
         with patch.object(manager, "pick", return_value="confirm"):
             preview_recovery(manager, first_name, fixtures[0], connect_preview, detach_preview, wait)

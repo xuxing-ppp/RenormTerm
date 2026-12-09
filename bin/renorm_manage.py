@@ -1252,7 +1252,15 @@ class Manager:
             if focused is not None and self.is_preview(focused):
                 if shortcut == "close_object":
                     # Let the child exit so Zellij can hold the pane until the
-                    # workspace plugin has restored a suppressed editor.
+                    # workspace plugin has restored a suppressed editor. Mark
+                    # this as intentional so a pending replacement closes the
+                    # slot instead of restoring its predecessor.
+                    try:
+                        expression = ('luaeval("require(\'renorm.preview\').mark_close_request(_A)",'
+                                      + json.dumps(pane) + ")")
+                        self.editor(origin, expression)
+                    except (RuntimeError, OSError):
+                        pass
                     viewer = (focused.get("terminal_command") or "").split(" _view ", 1)[-1].split(" ", 1)[0]
                     if viewer != "image":
                         self.zellij("--session", origin, "action", "write", "--pane-id", pane, "27")
@@ -1265,6 +1273,14 @@ class Manager:
                                    and row.get("tab_id") == focused.get("tab_id")), None)
                     if editor:
                         destination = {"source_pane": pane}
+                        focused = editor
+                    else:
+                        return
+                elif shortcut == "preview_pin":
+                    editor = next((row for row in panes if self.is_editor(row)
+                                   and row.get("tab_id") == focused.get("tab_id")), None)
+                    if editor:
+                        destination = {"preview_pane": pane}
                         focused = editor
                     else:
                         return

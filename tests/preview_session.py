@@ -83,6 +83,16 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
     def preview_focused():
         return next((pane for pane in preview_panes() if not pane["exited"] and client_focused(pane)), None)
 
+    def pin(pane):
+        expression = ("luaeval(\"(function() vim.schedule(function() "
+                      f"require('renorm.preview').pin('terminal_{pane['id']}') "
+                      "end); return 1 end)()\")")
+        manager.editor(project, expression)
+        wait("Preview pinned", lambda: next(
+            (item for item in preview_panes() if item["id"] == pane["id"]), {}
+        ).get("title", "").endswith(" ⚑"))
+
+
     def editor_pane():
         return next((pane for pane in manager.panes(project) or [] if manager.is_editor(pane)), {})
 
@@ -106,6 +116,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         wait("The preview command is registered", lambda: manager.editor(project, "exists(':IdePreview')") == "2")
         open_file(image)
         original = wait("Image preview opened", preview_focused)
+        pin(original)
         assert not original["is_fullscreen"]
         focus_flag = "luaeval('vim.g.renorm_editor_focused and 1 or 0')"
         wait("Neovim dims its internal highlight when the preview is focused",
@@ -132,12 +143,15 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         open_file(pdf)
         document = wait("PDF opened beside the image",
                         lambda: (p := preview_focused()) and p["id"] != original["id"] and p)
+        assert manager.editor(project, "1") == "1"
+        pin(document)
         assert len(preview_panes()) == 2
         markdown = image.with_name("reading.md")
         markdown.write_text("# Preview fixture\n\nBefore save\n")
         open_file(markdown)
         reading = wait("Markdown opened in its own pane",
                        lambda: (p := preview_focused()) and "reading.md" in p["title"] and p)
+        pin(reading)
         assert len(preview_panes()) == 3
         assert manager.editor(project, f"bufnr('{markdown}')") == "-1"
 
@@ -253,6 +267,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
             path.write_text(f"= Document {index}\n")
         open_file(same_name[0])
         first_watch = wait("The first same-name Typst preview opens", preview_focused)
+        pin(first_watch)
         open_file(same_name[1])
         second_watch = wait("The second same-name Typst preview opens",
                             lambda: (p := preview_focused()) and p["id"] != first_watch["id"] and p)
@@ -351,6 +366,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
 
             open_file(docx)
             docx_pdf = wait("DOCX defaulted to a PDF preview", lambda: converted("preview.pdf"))
+            pin(docx_pdf)
             assert (resource(docx_pdf) / "converted.typ").is_file()
             assert list((resource(docx_pdf) / "media").glob("*")), "DOCX media was not extracted"
             open_file(docx)
@@ -358,6 +374,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
             keys(b"\x12pm")
             docx_markdown = wait("DOCX Markdown opened from the focused PDF preview",
                                  lambda: converted("converted.md"))
+            pin(docx_markdown)
             assert (resource(docx_markdown) / "converted.md").is_file()
             assert (resource(docx_markdown) / "media").is_dir()
             assert len(preview_panes()) >= 2
@@ -393,6 +410,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
             wait("PPTX defaulted to a second PDF preview", lambda: len(matching("preview.pdf")) == 2)
             pptx_pane = matching("preview.pdf")[-1]
             assert (resource(pptx_pane) / "preview.pdf").is_file()
+            pin(pptx_pane)
 
             open_file(xlsx)
             wait("XLSX defaulted to a second Markdown preview", lambda: len(matching("converted.md")) == 2)
@@ -407,12 +425,13 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
 
             def type_pane(fragment):
                 return next((pane for pane in preview_panes()
-                             if pane.get("title") == f"Preview · {typst_source.name}"
+                             if pane.get("title", "").startswith(f"Preview · {typst_source.name}")
                              and fragment in (pane.get("terminal_command") or "")), None)
 
             open_file(typst_source)
             typst_native = wait("Typst native PDF preview opened", lambda: type_pane("preview.pdf"))
             wait("Typst native PDF preview focused", lambda: client_focused(typst_native))
+            pin(typst_native)
 
             keys(b"\x12pm")
             typst_markdown = wait("Typst Markdown preview opened from the native PDF",
@@ -422,12 +441,13 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
             assert typst_native["id"] != typst_markdown["id"]
             wait("Typst Markdown shows converted content", lambda: "Typst title" in screen(typst_markdown)
                  and "Body text" in screen(typst_markdown))
+            pin(typst_markdown)
             for pane in (docx_pdf, docx_markdown):
                 close_pane(pane)
 
             def static_pane():
                 return next((pane for pane in preview_panes()
-                             if pane.get("title") == f"Preview · {typst_source.name}"
+                             if pane.get("title", "").startswith(f"Preview · {typst_source.name}")
                              and " _view pdf " in (pane.get("terminal_command") or "")), None)
 
             manager.editor(project, f"execute('IdePdfPreview {typst_source.relative_to(source)}')")
@@ -482,6 +502,68 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
           return 1
         end)(_A)"""
         assert manager.editor(project, "luaeval(" + json.dumps(cleanup) + "," + json.dumps(folder + "/") + ")") == "1"
+
+        def lua(expression):
+            return manager.editor(project, "luaeval(" + json.dumps(expression) + ")")
+
+        def open_temp(path):
+            expression = (
+                "(function() local p=" + json.dumps(str(path))
+                + "; require('renorm.files').open_file(p, function() vim.cmd.edit(p) end); "
+                "local b=vim.fn.bufnr(p); return require('renorm.file_tabs').temporary(b) and 1 or 0 end)()"
+            )
+            wait("Temporary source tab opened", lambda: lua(expression) == "1")
+
+        def is_temporary(path):
+            return lua("require('renorm.file_tabs').temporary(vim.fn.bufnr("
+                       + json.dumps(str(path)) + ")) and 1 or 0") == "1"
+
+        promo = Path(folder) / "promote-source.md"
+        promo.write_text("# Promote\n")
+        open_temp(promo)
+        open_file(promo)
+        wait("Existing preview source was promoted", lambda: not is_temporary(promo))
+        keys(b"q")
+        wait("Promoted preview closed", lambda: not preview_panes())
+
+        notes = Path(folder) / "unrelated-notes.txt"
+        notes.write_text("notes\n")
+        open_temp(notes)
+        open_file(image)
+        wait("Unrelated preview opened", preview_focused)
+        assert is_temporary(notes), "an unrelated preview changed the temporary file tab"
+        keys(b"q")
+        wait("Unrelated preview closed", lambda: not preview_panes())
+        assert is_temporary(notes)
+
+        failed = Path(folder) / "failed-preview.md"
+        failed.write_text("# Failed\n")
+        open_temp(failed)
+        original_open = lua("(function() local ws=require('renorm.workspace'); "
+                            "vim.g.__renorm_preview_open=ws.open; "
+                            "ws.open=function() return nil end; return 1 end)()")
+        assert original_open == "1"
+        manager.editor(project, f"execute('IdePreview {failed.relative_to(source)}')")
+        time.sleep(0.5)
+        assert is_temporary(failed), "a failed preview promoted the temporary source tab"
+        assert lua("(function() local ws=require('renorm.workspace'); "
+                   "ws.open=vim.g.__renorm_preview_open; vim.g.__renorm_preview_open=nil; return 1 end)()") == "1"
+
+
+        open_file(image)
+        replaced = wait("Unpinned image preview opened", preview_focused)
+        geometry = {key: replaced[key] for key in ("pane_x", "pane_y", "pane_columns", "pane_rows")}
+        open_file(pdf)
+        in_place = wait("Unpinned preview replaced in place",
+                        lambda: (p := preview_focused()) and p["id"] != replaced["id"] and p)
+        assert {key: in_place[key] for key in geometry} == geometry, (geometry, in_place)
+        wait("Suppressed predecessor was released",
+             lambda: all(item["id"] != replaced["id"] for item in preview_panes()))
+        wait("Replacement viewer is ready", lambda: "NORMAL" in manager.zellij(
+            "--session", project, "action", "dump-screen",
+            "--pane-id", f"terminal_{in_place['id']}").stdout)
+        keys(b"q")
+        wait("In-place preview closed", lambda: not preview_panes())
 
     print("Preview coexistence, focus, fullscreen, hide and close checks passed.", flush=True)
 
@@ -577,7 +659,7 @@ def preview_sync(manager, project, source, keys, wait):
         open_file(path)
         pane = wait("The synchronization Typst preview opened", lambda:
                     next((item for item in preview_panes()
-                          if item.get("title") == "Preview · sync.typ"
+                          if item.get("title", "").startswith("Preview · sync.typ")
                           and "preview.pdf" in (item.get("terminal_command") or "")), None))
         wait("The synchronization TermPDF viewer started", lambda:
              "NORMAL" in action("dump-screen", pane).stdout)
@@ -761,7 +843,7 @@ def preview_sync(manager, project, source, keys, wait):
         open_file(main)
         imported_pane = wait("The imported-file synchronization preview opened", lambda:
                              next((item for item in preview_panes()
-                                   if item.get("title") == "Preview · import-main.typ"
+                                   if item.get("title", "").startswith("Preview · import-main.typ")
                                    and "preview.pdf" in (item.get("terminal_command") or "")), None))
         imported_pdf = Path(imported_pane["terminal_command"].rsplit(" ", 2)[-2])
         imported_marker = resource(imported_pane) / "control-socket"
@@ -801,8 +883,17 @@ def preview_sync(manager, project, source, keys, wait):
             multi_panes[path.name] = wait("The " + path.name + " synchronization preview opened",
                                           lambda path=path:
                                           next((item for item in preview_panes()
-                                                if item.get("title") == f"Preview · {path.name}"
+                                                if item.get("title", "").startswith(f"Preview · {path.name}")
                                                 and "preview.pdf" in (item.get("terminal_command") or "")), None))
+            if path == multi[0]:
+                expression = ("luaeval(\"(function() vim.schedule(function() "
+                              f"require('renorm.preview').pin('terminal_{multi_panes[path.name]['id']}') "
+                              "end); return 1 end)()\")")
+                manager.editor(project, expression)
+                wait("The first multi preview is pinned", lambda: next(
+                    (item for item in preview_panes()
+                     if item["id"] == multi_panes[path.name]["id"]), {}
+                ).get("title", "").endswith(" ⚑"))
         assert len({pane["id"] for pane in multi_panes.values()}) == 2
         lines = {"multi-a.typ": 5, "multi-b.typ": 8}
         expected = {name: 0 for name in multi_panes}
@@ -838,7 +929,7 @@ def preview_sync(manager, project, source, keys, wait):
         open_file(timeout_source)
         timeout_pane = wait("The timeout synchronization preview opened", lambda:
                             next((item for item in preview_panes()
-                                  if item.get("title") == "Preview · timeout.typ"
+                                  if item.get("title", "").startswith("Preview · timeout.typ")
                                   and "preview.pdf" in (item.get("terminal_command") or "")), None))
         manager.editor(project, f"execute('edit {timeout_source}')")
         manager.editor(project, "luaeval(\"(function() vim.api.nvim_win_set_cursor(require('renorm.terminals').editor_window(), {3, 0}); return 1 end)()\")")
@@ -902,7 +993,7 @@ def preview_rapid(manager, project, source, wait):
         open_file(path)
         pane = wait("The rapid-edit Typst preview opened", lambda:
                     next((item for item in preview_panes()
-                          if item.get("title") == "Preview · rapid.typ"
+                          if item.get("title", "").startswith("Preview · rapid.typ")
                           and "preview.pdf" in (item.get("terminal_command") or "")), None))
         pdf = Path(pane["terminal_command"].rsplit(" ", 2)[-2])
         wait("The initial rapid-edit PDF rendered", lambda: "Initial" in pdf_text(pdf))
@@ -934,14 +1025,20 @@ def preview_recovery(manager, project, source, connect, close_client, wait):
         return [pane for pane in manager.panes(project) or [] if manager.is_preview(pane) and not pane["exited"]]
 
     def by_title(name):
-        return next((pane for pane in panes() if pane["title"] == f"Preview · {name}"), None)
+        return next((pane for pane in panes() if pane.get("title", "").startswith(f"Preview · {name}")), None)
 
     def by_viewer(name, fragment):
-        return next((pane for pane in panes() if pane["title"] == f"Preview · {name}"
+        return next((pane for pane in panes() if pane.get("title", "").startswith(f"Preview · {name}")
                      and fragment in (pane.get("terminal_command") or "")), None)
 
     def action(verb, pane, *args):
         return manager.zellij("--session", project, "action", verb, "--pane-id", f"terminal_{pane['id']}", *args)
+
+    def pin(pane):
+        manager.editor(project, f"execute('IdePreviewPin terminal_{pane['id']}')")
+        wait("Preview pinned for recovery", lambda: next(
+            (item for item in panes() if item["id"] == pane["id"]), {}
+        ).get("title", "").endswith(" ⚑"))
 
     def records():
         saved = manager.read_json(manager.path(project) / "layout.json") or {}
@@ -960,17 +1057,22 @@ def preview_recovery(manager, project, source, connect, close_client, wait):
         for path in (markdown, pdf, image):
             wait(f"Open {path.name} for recovery", lambda:
                  manager.editor(project, f"execute('IdePreview {path.relative_to(source)}')") is not None)
-        md_pane = wait("The Markdown reader opens", lambda: by_title(markdown.name))
-        pdf_pane = wait("The PDF reader opens", lambda: by_title(pdf.name))
-        image_pane = wait("The image reader opens", lambda: by_title(image.name))
+            pane = wait(f"The {path.name} reader opens", lambda: by_title(path.name))
+            pin(pane)
+        md_pane = by_title(markdown.name)
+        pdf_pane = by_title(pdf.name)
+        image_pane = by_title(image.name)
+        assert md_pane and pdf_pane and image_pane
         typst = base / "typeset.typ"
         typst.write_text("= Recovery\n\nBody\n")
         wait("Open Typst native preview for recovery", lambda:
              manager.editor(project, f"execute('IdePreview {typst.relative_to(source)}')") is not None)
         typst_native = wait("Typst native preview opens", lambda: by_viewer(typst.name, "preview.pdf"))
+        pin(typst_native)
         wait("Open Typst Markdown preview for recovery", lambda:
              manager.editor(project, f"execute('IdeMarkdownPreview {typst.relative_to(source)}')") is not None)
         typst_markdown = wait("Typst Markdown preview opens", lambda: by_viewer(typst.name, "converted.md"))
+        pin(typst_markdown)
 
         def resource(pane):
             return Path(pane["terminal_command"].rsplit(" ", 1)[-1])

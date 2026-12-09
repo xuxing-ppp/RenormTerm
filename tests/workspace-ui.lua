@@ -945,6 +945,245 @@ local function native_quit_check(terminals, mode)
   vim.cmd.cquit()
 end
 
+local function file_tab_checks(terminals)
+  local files = require("renorm.files")
+  local file_tabs = require("renorm.file_tabs")
+  local settings = require("renorm.settings")
+  local root = vim.fn.getcwd()
+  local function write(name, lines)
+    local path = root .. "/" .. name
+    vim.fn.writefile(lines or { "line" }, path)
+    return path
+  end
+  local function open(path)
+    local win = terminals.editor_window()
+    assert(win)
+    api.nvim_set_current_win(win)
+    files.open_file(path, function()
+      vim.cmd.edit({ args = { path }, magic = { file = false } })
+    end)
+  end
+  local function temporary(buf)
+    return buf and file_tabs.temporary(buf)
+  end
+  local function one_temporary()
+    local found
+    for _, buf in ipairs(api.nvim_list_bufs()) do
+      if temporary(buf) then
+        assert(not found, "more than one temporary file tab")
+        found = buf
+      end
+    end
+    return found
+  end
+  local function component(id)
+    local state = require("bufferline.state")
+    local first = state.left_offset_size + 1
+    for _, item in ipairs(state.visible_components) do
+      if item.id == id then return first, item.length end
+      first = first + item.length
+    end
+  end
+
+  settings.set_file_tabs("preview")
+  local a, b, c, d = write("a-tab.txt"), write("b-tab.txt"), write("c-tab.txt"), write("d-tab.txt")
+  open(a)
+  local buf_a = api.nvim_get_current_buf()
+  assert(buf_a > 0 and temporary(buf_a) and one_temporary() == buf_a)
+  vim.cmd.redrawtabline()
+  local view = api.nvim_eval_statusline(vim.o.tabline, { use_tabline = true, highlights = true })
+  local label = terminals.tab_label(buf_a)
+  local column = assert(view.str:find(label, 1, true))
+  local byte = vim.fn.byteidx(view.str, column - 1)
+  local group
+  for _, item in ipairs(view.highlights) do
+    if item.start > byte then break end
+    group = item.group
+  end
+  assert(group and vim.api.nvim_get_hl(0, { name = group }).italic, "temporary title is not italic")
+  local first_a = component(buf_a)
+  assert(first_a)
+  local order_a = vim.fn.index(vim.tbl_map(function(tab) return tab.id end,
+    require("bufferline.state").visible_components), buf_a)
+  local cancelled
+  local preview_stub = { cancel_pending_for_path = function(path) cancelled = path end }
+  local saved_preview = package.loaded["renorm.preview"]
+  package.loaded["renorm.preview"] = preview_stub
+  open(b)
+  package.loaded["renorm.preview"] = saved_preview
+  assert(cancelled == a, "temporary source replacement did not cancel its pending preview")
+  local buf_b = api.nvim_get_current_buf()
+  assert(buf_b ~= buf_a and temporary(buf_b) and one_temporary() == buf_b)
+  assert(not api.nvim_buf_is_valid(buf_a), "temporary predecessor was kept")
+  local order_b = vim.fn.index(vim.tbl_map(function(tab) return tab.id end,
+    require("bufferline.state").visible_components), buf_b)
+  assert(order_a == order_b, "temporary tab position changed")
+
+  -- An existing permanent tab and an existing temporary tab keep their state.
+  api.nvim_set_current_win(terminals.editor_window())
+  vim.cmd.edit({ args = { c }, magic = { file = false } })
+  local buf_c = api.nvim_get_current_buf()
+  assert(not temporary(buf_c))
+  open(b)
+  assert(temporary(buf_b))
+  open(c)
+  assert(api.nvim_get_current_buf() == buf_c and not temporary(buf_c))
+  assert(temporary(buf_b), "opening a permanent tab changed the temporary tab")
+
+  -- Modification promotes irreversibly.
+  api.nvim_set_current_win(terminals.editor_window())
+  vim.cmd.edit({ args = { a }, magic = { file = false } })
+  local modified = api.nvim_get_current_buf()
+  api.nvim_buf_set_lines(modified, 0, -1, false, { "changed" })
+  assert(not temporary(modified), "modification did not promote")
+  vim.cmd.undo()
+  assert(not temporary(modified), "undo restored temporary status")
+
+  -- Keep Tab menu.
+  open(b)
+  local buf_keep = api.nvim_get_current_buf()
+  assert(temporary(buf_keep))
+  local menu = require("renorm.menu")
+  local menu_open, keep = menu.open, nil
+  menu.open = function(entries)
+    for _, entry in ipairs(entries) do
+      if entry.label == "Keep Tab" then keep = entry.run end
+    end
+  end
+  terminals.menu(buf_keep)
+  wait("Keep Tab menu", function() return keep ~= nil end)
+  menu.open = menu_open
+  keep()
+  assert(not temporary(buf_keep))
+
+  -- Double-click promotes a completed click pair; a drag does not.
+  local click_path = write("click-tab.txt")
+  open(click_path)
+  local click_buf = api.nvim_get_current_buf()
+  assert(temporary(click_buf), "precondition: click target was not temporary")
+  local start, length = component(click_buf)
+  local mouse = vim.fn.getmousepos
+  local pos = {}
+  vim.fn.getmousepos = function() return pos end
+  local function release()
+    api.nvim_feedkeys(api.nvim_replace_termcodes("<LeftRelease>", true, false, true), "mx", false)
+  end
+  local function click()
+    pos = { screenrow = 1, screencol = start + math.floor(length / 2) }
+    terminals.press(click_buf)
+    release()
+    vim.wait(50)
+  end
+  click()
+  click()
+  assert(not temporary(click_buf), "double-click did not promote")
+  local drag_path = write("drag-tab.txt")
+  open(drag_path)
+  local drag_buf = api.nvim_get_current_buf()
+  assert(temporary(drag_buf), "precondition: drag target was not temporary")
+  local drag_start, drag_length = component(drag_buf)
+  pos = { screenrow = 1, screencol = drag_start + 1 }
+  terminals.press(drag_buf)
+  pos = { screenrow = 2, screencol = drag_start + 3 }
+  api.nvim_feedkeys(api.nvim_replace_termcodes("<LeftDrag>", true, false, true), "mx", false)
+  release()
+  vim.wait(100)
+  vim.fn.getmousepos = mouse
+  assert(temporary(drag_buf), "drag promoted a temporary tab")
+
+  -- A hidden temporary buffer is still replaced throughout the workspace.
+  api.nvim_set_current_win(terminals.editor_window())
+  vim.cmd.only()
+  local hidden_path = write("hidden-tab.txt")
+  local hidden_next = write("hidden-next.txt")
+  open(hidden_path)
+  local hidden = api.nvim_get_current_buf()
+  local hidden_win = terminals.editor_window()
+  api.nvim_win_set_buf(hidden_win, require("renorm.welcome").empty())
+  assert(temporary(hidden) and #vim.fn.win_findbuf(hidden) == 0)
+  open(hidden_next)
+  assert(not api.nvim_buf_is_valid(hidden) and temporary(api.nvim_get_current_buf()))
+
+  -- Replacement across two splits preserves the layout and both views.
+  vim.cmd.only()
+  local split_path = write("split-tab.txt")
+  local split_next = write("split-next.txt")
+  open(split_path)
+  local split_buf = api.nvim_get_current_buf()
+  local win = terminals.split("right")
+  assert(win)
+  api.nvim_win_set_buf(win, split_buf)
+  wait("temporary shown in two splits", function() return #vim.fn.win_findbuf(split_buf) == 2 end)
+  local layout = string.gsub(vim.inspect(vim.fn.winlayout()), "%s+", "")
+  open(split_next)
+  local replacement = api.nvim_get_current_buf()
+  wait("temporary replaced in both splits", function()
+    return #vim.fn.win_findbuf(replacement) == 2 and not api.nvim_buf_is_valid(split_buf)
+  end)
+  assert(string.gsub(vim.inspect(vim.fn.winlayout()), "%s+", "") == layout)
+
+  -- Modified tab is never discarded; failed opens keep the old temporary tab.
+  vim.cmd.only()
+  local protected_path = write("protected-tab.txt")
+  open(protected_path)
+  local protected = api.nvim_get_current_buf()
+  assert(temporary(protected), "precondition: fresh file was not temporary")
+  api.nvim_buf_set_lines(protected, 0, -1, false, { "modified" })
+  assert(vim.wait(500, function() return not temporary(protected) end),
+    "precondition: modified preview was promoted")
+  vim.b[protected].renorm_preview = true
+  local after_modified = write("after-modified-tab.txt")
+  open(after_modified)
+  assert(api.nvim_buf_is_valid(protected) and temporary(protected) == false)
+
+  vim.cmd.only()
+  local failed_path = write("failed-tab.txt")
+  open(failed_path)
+  local failed_old = api.nvim_get_current_buf()
+  local unreadable = write("unreadable-tab.txt")
+  vim.uv.fs_chmod(unreadable, 0)
+  if vim.uv.getuid() ~= 0 then
+    open(unreadable)
+    assert(api.nvim_buf_is_valid(failed_old) and temporary(failed_old), "failed open dropped the preview")
+  end
+  vim.uv.fs_chmod(unreadable, 420)
+
+  -- Persistent mode promotes the current preview; Preview mode resumes.
+  settings.set_file_tabs("persistent")
+  assert(not temporary(failed_old))
+  local persistent = write("persistent-tab.txt")
+  open(persistent)
+  assert(not temporary(api.nvim_get_current_buf()))
+  settings.set_file_tabs("preview")
+  local restore_path = write("restore-tab.txt")
+  open(restore_path)
+  assert(temporary(api.nvim_get_current_buf()))
+
+  -- Renaming keeps the marker on the same buffer; workspace save restores it permanent.
+  local renamed = root .. "/renamed-tab.txt"
+  local renamed_buf = api.nvim_get_current_buf()
+  api.nvim_buf_set_name(renamed_buf, renamed)
+  assert(temporary(renamed_buf))
+  assert(terminals.save_layout())
+  local saved = vim.json.decode(table.concat(vim.fn.readfile(
+    vim.env.RENORM_WORKSPACE_STATE .. "/layout.json"), "\n"))
+  assert(vim.tbl_contains(saved.files, renamed))
+  api.nvim_buf_delete(renamed_buf, { force = true })
+  terminals.load_layout()
+  wait("restored file tab", function()
+    local buf = vim.fn.bufnr(renamed)
+    return buf > 0 and vim.bo[buf].buflisted
+  end)
+  assert(not temporary(vim.fn.bufnr(renamed)), "restored tab was temporary")
+
+  for _, path in ipairs({ a, b, c, d, persistent, unreadable, renamed, click_path, drag_path,
+    hidden_path, hidden_next, split_path, split_next, protected_path, failed_path, restore_path,
+    after_modified }) do
+    vim.fn.delete(path)
+  end
+  print("Temporary file tab checks passed.")
+end
+
 local function test()
   -- Tab layout assertions assume a conventional editor width; a headless run
   -- inherits the calling terminal's size.
@@ -960,6 +1199,7 @@ local function test()
   end
   if vim.env.RENORM_TEST_TAB_DRAG == "1" then return tab_drag_feedback(terminals) end
   if vim.env.RENORM_TEST_NATIVE == "1" then return native_checks(terminals) end
+  if vim.env.RENORM_TEST_FILE_TABS == "1" then return file_tab_checks(terminals) end
   local preview_defaults = require("renorm.preview_settings")
   preview_defaults.reset_all()
   local function welcome() return vim.bo.filetype == "renorm_welcome" end
@@ -1323,7 +1563,7 @@ local function test()
 
   local workspace = require("renorm.workspace")
   local action = workspace.action
-  local panes, created, focused = {}, 0
+  local panes, created, focused = {}, 0, nil
   workspace.action = function(args)
     local result = { code = 0, stdout = "", stderr = "" }
     if args[1] == "list-panes" then
@@ -1333,14 +1573,44 @@ local function test()
     elseif args[1] == "new-pane" then
       created = created + 1
       local id = "terminal_" .. created
-      assert(not vim.tbl_contains(args, "--in-place"))
+      local replace, title
+      for index, value in ipairs(args) do
+        if value == "--in-place" then replace = args[index + 2] end
+        if value == "--name" then title = args[index + 1] end
+      end
+      local resource = args[#args]
+      if resource and vim.fn.isdirectory(resource) == 1 then
+        vim.fn.writefile({}, resource .. "/ready")
+      end
+      panes[id] = { pane_id = id, id = created, title = title, is_plugin = false,
+        exited = false, is_suppressed = false }
+      if replace and panes[replace] then
+        panes[replace].is_suppressed = true
+        panes[id].predecessor = replace
+      end
       result.stdout = id
-      panes[id] = { pane_id = id, title = args[3], is_plugin = false }
     elseif args[1] == "focus-pane-id" then
       focused = args[2]
+      if panes[focused] and panes[focused].is_suppressed then
+        panes[focused].is_suppressed = false
+        for _, pane in pairs(panes) do
+          if pane.predecessor == focused then pane.is_suppressed = true end
+        end
+      end
       assert(panes[focused])
     elseif args[1] == "close-pane" then
-      panes[args[3]] = nil
+      local id = args[3]
+      local pane = panes[id]
+      if pane then
+        panes[id] = nil
+        if pane.predecessor and panes[pane.predecessor] then
+          panes[pane.predecessor].is_suppressed = false
+        end
+      end
+    elseif args[1] == "rename-pane" then
+      local id = args[3]
+      assert(panes[id])
+      panes[id].title = args[4]
     elseif args[1] == "write" or args[1] == "write-chars" then
       assert(panes[args[3]])
     else
@@ -1351,29 +1621,56 @@ local function test()
   select_path(picker, pdf)
   for _ = 1, 2 do picker:action(picker.opts.win.list.keys["<2-LeftMouse>"]) end
   assert(created == 1 and focused == "terminal_1")
+  local function settle()
+    vim.wait(400)
+  end
+  local function pin(pane)
+    preview.pin(pane)
+    vim.wait(100)
+  end
+  settle()
   local image = root .. "/preview.png"
   vim.fn.writefile({ "fixture" }, image)
-  preview.open(image, "pdf")
-  assert(created == 1)
   preview.open(image)
-  assert(created == 2 and panes.terminal_2 and panes.terminal_1)
+  settle()
+  assert(created == 2 and panes.terminal_2 and not panes.terminal_2.is_suppressed
+    and panes.terminal_1 == nil)
   preview.open(image)
   assert(created == 2 and focused == "terminal_2")
   -- A viewer's q/Esc exits its pane. Reopening must recreate it even
   -- before the close watcher has run.
   panes.terminal_2 = nil
   preview.open(image)
+  settle()
   assert(created == 3 and panes.terminal_3)
+  pin("terminal_3")
+  assert(panes.terminal_3.title:find("⚑", 1, true))
 
   local markdown = root .. "/inline.md"
   vim.fn.writefile({ "# Preview", "", "Text" }, markdown)
   local active_buffer = api.nvim_get_current_buf()
-  preview.open(markdown, "pdf")
-  assert(created == 3)
+  preview.open(markdown)
+  settle()
+  assert(created == 4 and panes.terminal_3 and not panes.terminal_3.is_suppressed
+    and panes.terminal_4 and not panes.terminal_4.is_suppressed)
+  assert(panes.terminal_3.title:find("⚑", 1, true))
   preview.open(markdown, "markdown")
   assert(created == 4 and api.nvim_get_current_buf() == active_buffer and focused == "terminal_4")
-  preview.open(markdown)
-  assert(created == 4 and api.nvim_get_current_buf() == active_buffer)
+  pin("terminal_3")
+  assert(not panes.terminal_3.title:find("⚑", 1, true))
+  assert(panes.terminal_4.title:find("⚑", 1, true))
+  pin("terminal_4")
+  assert(panes.terminal_3.title:find("⚑", 1, true))
+  assert(not panes.terminal_4.title:find("⚑", 1, true))
+  preview.open(pdf, "pdf")
+  settle()
+  assert(created == 5 and panes.terminal_4 == nil and panes.terminal_5
+    and panes.terminal_3 and not panes.terminal_3.is_suppressed)
+  pin("terminal_5")
+  assert(panes.terminal_5.title:find("⚑", 1, true))
+  pin("terminal_3")
+  assert(not panes.terminal_3.title:find("⚑", 1, true))
+  assert(panes.terminal_5.title:find("⚑", 1, true))
   vim.fn.delete(markdown)
 
   local files = require("renorm.files")
@@ -1542,13 +1839,13 @@ local function test()
   vim.notify = function(message) notices[#notices + 1] = message end
   files.open_file(office, edit)
   preview.open(sheet)
-  assert(created == 4 and edits == 0)
+  assert(created == 5 and edits == 0)
   assert(vim.tbl_contains(notices, "Preview unavailable: Pandoc is not installed."))
   files.open_file(binary, edit)
   local browse = vim.env.RENORM_BROWSE_RESULT
   vim.env.RENORM_BROWSE_RESULT = "fixture"
   files.open_file(pdf, edit)
-  assert(edits == 0 and created == 4)
+  assert(edits == 0 and created == 5)
   files.open_file(plain, edit)
   vim.env.RENORM_BROWSE_RESULT = browse
   assert(edits == 1)
@@ -1643,11 +1940,15 @@ local function test()
 
   local office_text = table.concat(vim.fn.readfile(office), "\n")
   local docx_pdf = preview.open(office)
-  wait("DOCX default PDF conversion", function() return docx_pdf.pane == "terminal_5" end)
+  wait("DOCX default PDF conversion", function() return docx_pdf.pane ~= nil end)
+  local docx_pdf_pane = docx_pdf.pane
+  pin(docx_pdf_pane)
   assert(uv.fs_stat(docx_pdf.dir .. "/preview.pdf") and uv.fs_stat(docx_pdf.dir .. "/converted.typ"))
   assert(uv.fs_stat(docx_pdf.dir .. "/media/pixel.png") and uv.fs_stat(docx_pdf.dir .. "/inline.png"))
   local docx_markdown = preview.open(office, "markdown")
-  wait("DOCX Markdown conversion", function() return docx_markdown.pane == "terminal_6" end)
+  wait("DOCX Markdown conversion", function() return docx_markdown.pane ~= nil
+    and docx_markdown.pane ~= docx_pdf_pane end)
+  pin(docx_markdown.pane)
   assert(uv.fs_stat(docx_markdown.dir .. "/converted.md") and uv.fs_stat(docx_markdown.dir .. "/media/pixel.png")
     and uv.fs_stat(docx_markdown.dir .. "/inline.png"))
   assert(vim.fn.bufnr(office) == -1)
@@ -1671,13 +1972,15 @@ local function test()
   vim.notify = notify
   preview.open = real_open
   local slides_pdf = preview.open(slides)
-  wait("PPTX default PDF conversion", function() return slides_pdf.pane == "terminal_7" end)
+  wait("PPTX default PDF conversion", function() return slides_pdf.pane ~= nil end)
   local sheet_markdown = preview.open(sheet)
-  wait("XLSX default Markdown conversion", function() return sheet_markdown.pane == "terminal_8" end)
+  wait("XLSX default Markdown conversion", function() return sheet_markdown.pane ~= nil end)
   local html_markdown = preview.open(html)
-  wait("HTML default Markdown conversion", function() return html_markdown.pane == "terminal_9" end)
+  wait("HTML default Markdown conversion", function() return html_markdown.pane ~= nil end)
+  pin(html_markdown.pane)
   local html_pdf = preview.open(html, "pdf")
-  wait("HTML explicit PDF conversion", function() return html_pdf.pane == "terminal_10" end)
+  wait("HTML explicit PDF conversion", function() return html_pdf.pane ~= nil end)
+  local pandoc_created = created
 
   do
   -- Pandoc previews reconvert on save and keep the previous artifacts on failure.
@@ -1695,7 +1998,7 @@ local function test()
     local stat = uv.fs_stat(converted)
     return stat and not vim.deep_equal(stat.mtime, first_converted.mtime)
   end)
-  assert(created == 10, "Pandoc refresh opened another pane")
+  assert(created == pandoc_created, "Pandoc refresh opened another pane")
   local pandoc_notices = {}
   local saved_notify, saved_exepath = vim.notify, vim.fn.exepath
   vim.notify = function(message) pandoc_notices[#pandoc_notices + 1] = message end
@@ -1737,6 +2040,7 @@ local function test()
   assert(edits == edits_before + 1)
   local typst_markdown = preview.open(typst_doc, "markdown")
   wait("Typst Markdown conversion", function() return typst_markdown.pane ~= nil end)
+  pin(typst_markdown.pane)
   assert(uv.fs_stat(typst_markdown.dir .. "/converted.md"))
   assert(preview.source_for_pane(typst_markdown.pane) == typst_doc)
 
@@ -1745,6 +2049,7 @@ local function test()
   assert(uv.fs_rename(pandoc_path, pandoc_path .. ".off"))
   local typst_static = preview.open(typst_doc, "pdf")
   wait("Typst static preview", function() return typst_static.pane ~= nil end)
+  pin(typst_static.pane)
   assert(uv.fs_stat(typst_static.dir .. "/preview.pdf"))
   assert(uv.fs_rename(pandoc_path .. ".off", pandoc_path))
 

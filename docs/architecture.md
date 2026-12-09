@@ -129,6 +129,22 @@ treated as the automatic preview choice. The user-level setting file is
 written atomically under Neovim's state directory so separate workspaces do
 not drop each other's changes.
 
+One workspace keeps at most one unpinned preview instance. Opening a
+different preview replaces that pane in place through Zellij's in-place
+pane replacement, keeping its geometry; the old pane is suppressed until the
+new viewer is verified, then closed. A failed startup restores the old pane.
+Pinned previews are never replaced and can be present any number of times.
+Pin state belongs to the instance and is saved with the preview record;
+legacy records restore the first preview unpinned and the rest pinned.
+Different viewer backends for one source remain distinct instances. A preview
+started for a temporary file tab promotes that tab after viewer startup.
+
+Ordinary single-file opens use one buffer-local temporary marker per Neovim
+workspace. A new eligible file replaces the marked buffer in every split,
+split-membership list and the saved tab order, but only after the new buffer
+opens successfully. Modification, double-click, or **Keep Tab** promotes it;
+the state is never serialized, so restored file tabs are permanent.
+
 `c c` compiles a Typst document with the Typst CLI into a persistent PDF beside
 the source. The Typst Compiler language component gates it independently of
 all preview features. Compilation saves a modified buffer after confirmation,

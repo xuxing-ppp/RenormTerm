@@ -137,6 +137,7 @@ local function dispose(current)
   end
   if current.timer then current.timer:stop(); current.timer:close() end
   if current.startup then current.startup:stop(); current.startup:close() end
+  if current.readiness then current.readiness:stop(); current.readiness:close() end
   if current.group then vim.api.nvim_del_augroup_by_id(current.group) end
   if current.backend == "watch" and current.output then vim.fn.delete(current.output) end
   vim.fn.delete(current.dir, "rf")
@@ -164,6 +165,117 @@ local function live_panes()
   pane_states = states
   return live
 end
+
+local function stop_readiness(current)
+  if current.readiness then
+    current.readiness:stop()
+    current.readiness:close()
+    current.readiness = nil
+  end
+end
+
+local function preview_title(current)
+  return "Preview · " .. vim.fn.fnamemodify(current.path, ":t")
+    .. (current.pinned and " ⚑" or "")
+end
+
+local function committed_unpinned(exclude)
+  local selected
+  for _, current in pairs(instances) do
+    if current ~= exclude and not current.closed and current.started and not current.starting
+      and not current.pinned and current.pane then
+      if not selected or current.order < selected.order then selected = current end
+    end
+  end
+  return selected
+end
+
+local function close_predecessor(current)
+  local old = current.predecessor
+  current.predecessor = nil
+  if not old then return end
+  old.superseded = nil
+  if old.pane and not old.closed then workspace.close_pane(old.pane) end
+  if not old.closed then dispose(old) end
+end
+
+local function finish_started(current)
+  if current.closed or current.started then return end
+  stop_readiness(current)
+  current.started = true
+  current.starting = false
+  close_predecessor(current)
+  if not current.restored then
+    require("renorm.file_tabs").promote_path(current.path)
+  end
+  request_save()
+  maybe_release_preview_service()
+end
+
+local function close_slot(current)
+  if current.closed then return end
+  stop_readiness(current)
+  local old = current.predecessor
+  current.predecessor = nil
+  if current.pane then workspace.close_pane(current.pane) end
+  dispose(current)
+  if old and not old.closed then
+    old.superseded = nil
+    if old.pane then workspace.close_pane(old.pane) end
+    dispose(old)
+  end
+end
+
+local function cancel_pending(current)
+  if current.closed then return end
+  stop_readiness(current)
+  local old = current.predecessor
+  current.predecessor = nil
+  if old then old.superseded = nil end
+  if current.pane then workspace.close_pane(current.pane) end
+  dispose(current)
+end
+
+local function fail_started(current, reason)
+  if current.closed then return end
+  stop_readiness(current)
+  local old = current.predecessor
+  current.predecessor = nil
+  if old then old.superseded = nil end
+  if current.pane then workspace.close_pane(current.pane) end
+  dispose(current)
+  if reason then notify("Preview unavailable for " .. vim.fn.fnamemodify(current.path, ":t")
+    .. ": " .. reason, vim.log.levels.WARN) end
+end
+
+local function verify_started(current)
+  if current.closed or current.started then return end
+  if current.restored then
+    current.started = true
+    current.starting = false
+    return
+  end
+  local deadline = vim.uv.now() + 6000
+  local function poll()
+    if current.closed or current.started then return end
+    if vim.fn.filereadable(current.dir .. "/ready") == 1 then
+      return finish_started(current)
+    end
+    if vim.uv.now() >= deadline then
+      local pane = workspace.pane(current.pane)
+      if current.close_requested then return close_slot(current) end
+      if not pane or pane.exited then
+        return fail_started(current, "the viewer did not start")
+      end
+      return fail_started(current, "the viewer startup could not be verified")
+    end
+    current.readiness = current.readiness or vim.uv.new_timer()
+    current.readiness:start(150, 0, vim.schedule_wrap(poll))
+  end
+  current.readiness = current.readiness or vim.uv.new_timer()
+  current.readiness:start(150, 0, vim.schedule_wrap(poll))
+end
+
 
 function M.sync_visible(current)
   local editor = pane_states["terminal_" .. (vim.env.ZELLIJ_PANE_ID or "")]
@@ -194,13 +306,16 @@ function M.snapshot()
   local result, ordered = {}, {}
   local live = next(instances) and live_panes()
   for _, current in pairs(instances) do
-    if not live or not current.pane or live[current.pane] then
+    local persistable = not current.closed
+      and (not current.starting or (not current.predecessor and current.pane ~= nil))
+    if persistable and (not live or not current.pane or live[current.pane]) then
       ordered[#ordered + 1] = current
     end
   end
   table.sort(ordered, function(a, b) return a.order < b.order end)
   for _, current in ipairs(ordered) do
     result[#result + 1] = { path = current.path, kind = current.backend, direction = current.direction,
+      pinned = current.pinned == true,
       state = read_state(current.dir .. "/state.json") or current.state }
   end
   vim.list_extend(result, queued)
@@ -214,7 +329,8 @@ function M.checkpoint(force)
   if not live then return end
   local bookmarks = {}
   for _, current in pairs(instances) do
-    if live[current.pane] and (current.backend == "pdf" or current.backend == "watch") then
+    if current.started and not current.starting and current.pane
+      and live[current.pane] and (current.backend == "pdf" or current.backend == "watch") then
       local reader = current.dir .. "/reader"
       if vim.uv.os_uname().sysname == "Darwin" then reader = reader .. "/Library/Application Support" end
       local path = reader .. "/termpdf/marks.json"
@@ -263,7 +379,7 @@ vim.api.nvim_create_autocmd("VimLeavePre", { group = lifecycle, callback = funct
 end })
 
 local function display(current, path)
-  local title = "Preview · " .. vim.fn.fnamemodify(current.path, ":t")
+  local title = preview_title(current)
   local width = vim.o.columns
   local editor = workspace.pane("terminal_" .. (vim.env.ZELLIJ_PANE_ID or ""))
   if editor then
@@ -273,23 +389,43 @@ local function display(current, path)
       end
     end
   end
-  local direction = current.direction or ((width < 105 or vim.o.columns < 40) and "down" or "right")
+  local old = not current.restored and committed_unpinned(current) or nil
+  if old and old.pinned then old = nil end
+  local direction = current.direction or (old and old.direction)
+    or ((width < 105 or vim.o.columns < 40) and "down" or "right")
   local pane, err, placed = workspace.open(title, { "_view", current.backend, path, current.dir }, {
     cwd = current.root, direction = direction, background = current.restored,
+    replace = old and old.pane,
   })
+  if not pane and old then
+    -- In-place replacement is unavailable or failed: keep the old preview
+    -- visible and use the normal automatic placement as the safe fallback.
+    pane, err, placed = workspace.open(title, { "_view", current.backend, path, current.dir }, {
+      cwd = current.root, direction = direction, background = current.restored,
+    })
+  end
   if not pane then
     dispose(current)
     notify(err, vim.log.levels.WARN)
     return
   end
   current.pane, current.direction = pane, placed or direction
+  if old and old.pane ~= pane then
+    old.superseded = true
+    current.predecessor = old
+  end
   if current.control_socket then sync.viewer_ready(current) end
   request_save()
-  if not current.restored then
+  if current.restored then
+    current.started = true
+    current.starting = false
+    if current.state and current.state.mark then
+      vim.defer_fn(function() resume_pdf(current, 30) end, 150)
+    end
+  else
     local _, focus_error = workspace.focus(pane)
     if focus_error then notify(focus_error, vim.log.levels.WARN) end
-  elseif current.state and current.state.mark then
-    vim.defer_fn(function() resume_pdf(current, 30) end, 150)
+    verify_started(current)
   end
   if sweep then return end
   sweep = vim.uv.new_timer()
@@ -299,7 +435,7 @@ local function display(current, path)
     local live = live_panes()
     if live then
       for _, instance in pairs(instances) do
-        if instance.pane and not live[instance.pane] then dispose(instance) end
+        if instance.pane and not live[instance.pane] and not instance.starting then dispose(instance) end
       end
     end
     if sweep then sweep:start(750, 0, tick) end
@@ -755,9 +891,17 @@ function M.open(path, mode, record)
     local focused, err = workspace.focus(current.pane)
     if focused ~= false then
       if err then notify(err, vim.log.levels.WARN) end
+      if current.started then require("renorm.file_tabs").promote_path(current.path) end
       return
     end
-    dispose(current)
+    if current.predecessor or current.starting then cancel_pending(current) else dispose(current) end
+  end
+  if not record then
+    local stale
+    for other_key, other in pairs(instances) do
+      if other_key ~= key and other.starting and not other.pinned and not other.closed then stale = other end
+    end
+    if stale then cancel_pending(stale) end
   end
   if convert then
     if not executable("pandoc") then
@@ -780,7 +924,9 @@ function M.open(path, mode, record)
   current = { key = key, path = path, backend = backend, dir = preview_dir() .. "/" .. sequence,
     root = root, order = sequence,
     converted = convert or typst_static, typst_static = typst_static, convert = convert,
-    restored = record ~= nil, direction = record and record.direction, state = record and record.state }
+    restored = record ~= nil, direction = record and record.direction, state = record and record.state,
+    pinned = record and record.pinned == true or false,
+    starting = record == nil, started = false, close_requested = false }
   current.realpath = canonical(current.path)
   current.realroot = canonical(current.root)
   if backend == "watch" then
@@ -890,11 +1036,132 @@ function M.focused_path()
   if name ~= "" then return name end
 end
 
+local function preview_for_pane(pane)
+  for _, current in pairs(instances) do
+    if not current.closed and current.pane == pane then return current end
+  end
+end
+
+local function rename_preview(current)
+  if not current.pane or current.closed then return end
+  local pane, title = current.pane, preview_title(current)
+  vim.schedule(function()
+    if not current.closed and current.pane == pane then
+      workspace.action({ "rename-pane", "--pane-id", pane, title })
+    end
+  end)
+end
+
+local function preview_targets()
+  local list = {}
+  for _, current in pairs(instances) do
+    if not current.closed and current.pane and not current.superseded then list[#list + 1] = current end
+  end
+  table.sort(list, function(a, b) return a.order < b.order end)
+  return list
+end
+
+function M.pin(pane)
+  local current = preview_for_pane(pane)
+  if not current then return false end
+  if current.pinned then
+    local other
+    for _, candidate in pairs(instances) do
+      if candidate ~= current and not candidate.closed and not candidate.pinned
+        and not candidate.superseded and candidate.pane then
+        other = candidate
+        break
+      end
+    end
+    if other then other.pinned = true; rename_preview(other) end
+    current.pinned = false
+  else
+    current.pinned = true
+  end
+  rename_preview(current)
+  request_save()
+  return true
+end
+
+function M.pin_command(argument)
+  local current
+  argument = vim.trim(argument or "")
+  if argument ~= "" then
+    if argument:match("^terminal_%d+$") then
+      current = preview_for_pane(argument)
+    else
+      local name = canonical(argument)
+      for _, candidate in pairs(instances) do
+        if not candidate.closed and candidate.pane and canonical(candidate.path) == name then
+          current = candidate
+          break
+        end
+      end
+    end
+  end
+  local targets = preview_targets()
+  if not current then
+    local source = M.focused_path()
+    if source then
+      local name = canonical(source)
+      local matches = vim.tbl_filter(function(candidate)
+        return canonical(candidate.path) == name
+      end, targets)
+      if #matches == 1 then current = matches[1] end
+    end
+  end
+  if not current and #targets == 1 then current = targets[1] end
+  if not current and #targets > 1 then
+    Snacks.picker.select(targets, {
+      prompt = "Pin Preview",
+      format_item = function(target)
+        return preview_title(target) .. (target.pinned and " (pinned)" or "")
+      end,
+    }, function(target)
+      if target then M.pin(target.pane) end
+    end)
+    return
+  end
+  if not current then return notify("Select an open preview to pin.", vim.log.levels.INFO) end
+  M.pin(current.pane)
+end
+
 function M.source_for_pane(pane)
   if not pane then return end
   for _, current in pairs(instances) do
     if not current.closed and current.pane == pane then return current.path end
   end
+end
+
+-- A temporary source buffer may be replaced before its asynchronous preview
+-- has started. Cancel only that unverified preview; a started preview has
+-- already promoted its source tab.
+function M.cancel_pending_for_path(path)
+  if not path or path == "" then return end
+  local name = canonical(path)
+  for _, current in pairs(instances) do
+    if current.starting and not current.started and not current.closed
+      and canonical(current.path) == name then
+      cancel_pending(current)
+    end
+  end
+end
+
+function M.mark_close_request(pane)
+  for _, current in pairs(instances) do
+    if current.pane == pane and not current.closed then
+      current.close_requested = true
+      if current.starting and not current.started then
+        vim.schedule(function()
+          if not current.closed and current.starting and not current.started then
+            close_slot(current)
+          end
+        end)
+      end
+      return true
+    end
+  end
+  return false
 end
 
 function M.open_preferred(path)
@@ -914,11 +1181,18 @@ end
 
 function M.restore(records)
   if not vim.islist(records) or not vim.env.ZELLIJ_PANE_ID then return end
+  local unpinned
   for _, record in ipairs(records) do
     if type(record) == "table" and type(record.path) == "string" and record.path:sub(1, 1) == "/"
       and type(record.kind) == "string" then
+      local pinned = record.pinned == true
+      -- Legacy records have no pin field. Keep every saved preview, but only
+      -- the first of them remains unpinned.
+      if not pinned and unpinned then pinned = true end
+      if not pinned then unpinned = true end
       queued[#queued + 1] = {
-        path = record.path, kind = record.kind, state = type(record.state) == "table" and record.state or nil,
+        path = record.path, kind = record.kind, pinned = pinned,
+        state = type(record.state) == "table" and record.state or nil,
         direction = (record.direction == "right" or record.direction == "down") and record.direction or nil,
       }
     end
