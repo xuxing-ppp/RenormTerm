@@ -95,6 +95,11 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False, sync_only=F
             # Viewer redraws can fill the client PTY while Neovim's RPC is running.
             with ThreadPoolExecutor(max_workers=1) as executor:
                 while time.monotonic() < deadline:
+                    # Always drain terminal output, even when the predicate
+                    # returns immediately. A blocked wrapper write would
+                    # otherwise prevent the detach from completing.
+                    for client in clients:
+                        client.drain()
                     pending = executor.submit(check)
                     while not pending.done() and time.monotonic() < deadline:
                         for client in clients:
@@ -148,20 +153,9 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False, sync_only=F
 
         fcntl.ioctl(first.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 160, 0, 0))
         def detach_preview():
-            # Zellij can take 10-20s to tear down a client with several preview
-            # panes, so this waits for the client process rather than the session.
+            # A detached Zellij client stops producing output only after its
+            # final multiline redraw is drained by the test PTY.
             os.write(first.fd, b"\x12wd")
-            if os.environ.get("RENORM_PREVIEW_DEBUG"):
-                time.sleep(5)
-                import subprocess as _sp
-                print("DETACH DEBUG first", first.pid, "status", first.status,
-                      "clients", manager.client_count(first_name),
-                      "records", manager.client_records(first_name), flush=True)
-                print(_sp.run(["ps", "-o", "pid,ppid,stat,command", "-p", str(first.pid)],
-                              capture_output=True, text=True).stdout, flush=True)
-                print(_sp.run(["pgrep", "-P", str(first.pid)], capture_output=True, text=True).stdout, flush=True)
-                print("OUTPUT", first.output[-2000:], flush=True)
-                raise RuntimeError("detach debug")
             wait("The preview client did not detach cleanly", first.exited, timeout=60)
             assert first.status == 0
 
