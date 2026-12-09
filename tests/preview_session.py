@@ -151,10 +151,13 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         typst = image.with_name("watch.typ")
         typst.write_text("= Typst fixture\n")
         lsp_disabled = manager.editor(
-            project, "luaeval([[require('renorm.features').language('typst', 'lsp') and 0 or 1]])") == "1"
+            project, "luaeval(" + json.dumps(
+                "require('renorm.features').language('typst', 'lsp') and 0 or 1") + ")") == "1"
 
         def tinymist_clients():
-            value = manager.editor(project, "luaeval([[#vim.lsp.get_clients({name='tinymist'})]])")
+            value = manager.editor(
+                project, "luaeval(" + json.dumps(
+                    "#vim.lsp.get_clients({name='tinymist'})") + ")")
             return int(value or 0)
 
         if lsp_disabled:
@@ -528,7 +531,8 @@ def preview_sync(manager, project, source, keys, wait):
 
     def tinymist_clients():
         return int(manager.editor(
-            project, "luaeval([[#vim.lsp.get_clients({name='tinymist'})]])") or 0)
+            project, "luaeval(" + json.dumps(
+                "#vim.lsp.get_clients({name='tinymist'})") + ")") or 0)
 
     def sync_visible(pane):
         expression = f"require('renorm.preview').sync_visible({{pane='terminal_{pane['id']}'}}) and 1 or 0"
