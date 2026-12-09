@@ -1136,8 +1136,8 @@ function M.pin(pane)
     return false
   end
   if current.pinned then
-    if replacement_pending() then
-      notify("Wait for the pending preview to finish before unpinning.", vim.log.levels.INFO)
+    if restoring() or replacement_pending() then
+      notify("Wait for preview restoration or replacement to finish before unpinning.", vim.log.levels.INFO)
       return false
     end
     local other

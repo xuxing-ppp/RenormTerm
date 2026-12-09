@@ -238,7 +238,7 @@ local function send_goto(current, request, with_visual)
     y = request.y,
     expected_generation = sync.generation,
     anchor = 0.40,
-    dead_zone = 0.06,
+    dead_zone = 0.05,
   }
   if with_visual and sync.visual_supported then
     visual_fields(message, forward_color)
@@ -395,14 +395,18 @@ local function finish_reverse(current, path, line, character)
   if ok then
     local height = vim.api.nvim_win_get_height(editor)
     local target_row = math.max(1, math.min(height, math.floor(height * 0.40 + 0.5)))
-    local max_top = math.max(1, line_count - height + 1)
-    local topline = math.max(1, math.min(max_top, line - target_row + 1))
-    -- Place the mapped line without scrolling the cursor itself. `normal! N
-    -- Ctrl-E/Ctrl-Y` can move the cursor when the line is near an edge, which
-    -- would land reverse navigation on a different source line.
-    pcall(vim.api.nvim_win_call, editor, function()
-      vim.fn.winrestview({ topline = topline, lnum = line, col = math.min(column, #text) })
-    end)
+    local dead_zone = math.max(1, math.floor(height * 0.05 + 0.5))
+    local row = vim.api.nvim_win_call(editor, function() return vim.fn.winline() end)
+    if math.abs(row - target_row) > dead_zone then
+      local max_top = math.max(1, line_count - height + 1)
+      local topline = math.max(1, math.min(max_top, line - target_row + 1))
+      -- Place the mapped line without scrolling the cursor itself. `normal! N
+      -- Ctrl-E/Ctrl-Y` can move the cursor when the line is near an edge, which
+      -- would land reverse navigation on a different source line.
+      pcall(vim.api.nvim_win_call, editor, function()
+        vim.fn.winrestview({ topline = topline, lnum = line, col = math.min(column, #text) })
+      end)
+    end
   end
   source_generation = source_generation + 1
   local generation = source_generation
