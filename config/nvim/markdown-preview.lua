@@ -25,16 +25,18 @@ local state_path = vim.env.RENORM_PREVIEW_STATE
 local function mark_ready()
   if not state_path then return end
   local ready = vim.fs.dirname(state_path) .. "/ready"
-  local fd = io.open(ready, "w")
-  if fd then fd:close() end
+  local ok, fd = pcall(io.open, ready, "w")
+  if ok and fd then fd:close() end
 end
 local function save()
   if not state_path then return end
   local state = { view = vim.fn.winsaveview(), search = vim.fn.getreg("/") }
   local temporary = state_path .. ".tmp"
-  if vim.fn.writefile({ vim.json.encode(state) }, temporary) == 0 then
-    vim.uv.fs_rename(temporary, state_path)
-  end
+  -- The owning preview can be disposed while this viewer is shutting down.
+  -- Missing resources are a normal shutdown condition, not an editor error.
+  local ok = pcall(vim.fn.writefile, { vim.json.encode(state) }, temporary)
+  if ok and vim.uv.fs_rename(temporary, state_path) then return end
+  pcall(vim.fn.delete, temporary)
 end
 vim.keymap.set("n", "q", "<Cmd>quit<CR>")
 vim.keymap.set("n", "<Esc>", "<Cmd>nohlsearch<CR>")

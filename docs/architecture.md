@@ -139,6 +139,13 @@ legacy records restore the first preview unpinned and the rest pinned.
 Different viewer backends for one source remain distinct instances. A preview
 started for a temporary file tab promotes that tab after viewer startup.
 
+Editor hide/show and outer pane zoom are exclusive display modes derived from
+the current Zellij pane state. Showing the editor restores its captured tiled
+position and resets fullscreen first; entering pane zoom while the editor is
+suppressed restores it before zooming. The project bar renders the active outer
+mode, while internal split zoom is rendered in the Neovim tab bar from the live
+zoom state.
+
 Ordinary single-file opens use one buffer-local temporary marker per Neovim
 workspace. A new eligible file replaces the marked buffer in every split,
 split-membership list and the saved tab order, but only after the new buffer

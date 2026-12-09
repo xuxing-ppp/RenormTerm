@@ -241,6 +241,12 @@ local function committed_unpinned(exclude)
   return selected
 end
 
+local function close_pane(id)
+  if not id then return end
+  workspace.close_pane_forced(id)
+  workspace.wait_pane_closed(id)
+end
+
 local function close_predecessor(current)
   local old = current.predecessor
   current.predecessor = nil
@@ -249,7 +255,7 @@ local function close_predecessor(current)
   -- A pinned preview is never a replacement target, but a stale callback must
   -- not dispose one that was pinned after it was suppressed.
   if old.pinned then return end
-  if old.pane and not old.closed then workspace.close_pane(old.pane) end
+  if old.pane and not old.closed then close_pane(old.pane) end
   if not old.closed then dispose(old) end
 end
 
@@ -271,12 +277,12 @@ local function close_slot(current)
   stop_readiness(current)
   local old = current.predecessor
   current.predecessor = nil
-  if current.pane then workspace.close_pane(current.pane) end
+  if current.pane then close_pane(current.pane) end
   dispose(current)
   if old and not old.closed then
     old.superseded = nil
     if not old.pinned then
-      if old.pane then workspace.close_pane(old.pane) end
+      if old.pane then close_pane(old.pane) end
       dispose(old)
     end
   end
@@ -288,7 +294,7 @@ local function cancel_pending(current)
   local old = current.predecessor
   current.predecessor = nil
   if old then old.superseded = nil end
-  if current.pane then workspace.close_pane(current.pane) end
+  if current.pane then close_pane(current.pane) end
   dispose(current)
 end
 
@@ -298,7 +304,7 @@ local function fail_started(current, reason)
   local old = current.predecessor
   current.predecessor = nil
   if old then old.superseded = nil end
-  if current.pane then workspace.close_pane(current.pane) end
+  if current.pane then close_pane(current.pane) end
   dispose(current)
   if reason then notify("Preview unavailable for " .. vim.fn.fnamemodify(current.path, ":t")
     .. ": " .. reason, vim.log.levels.WARN) end
@@ -448,6 +454,7 @@ vim.api.nvim_create_autocmd("VimLeavePre", { group = lifecycle, callback = funct
 end })
 
 local function display(current, path)
+  if current.closed or current.pane then return end
   local title = preview_title(current)
   local width = vim.o.columns
   local editor = workspace.pane("terminal_" .. (vim.env.ZELLIJ_PANE_ID or ""))
@@ -1174,32 +1181,30 @@ function M.pin_command(argument)
         end
       end
     end
+    if not current then return notify("Preview is not open.", vim.log.levels.INFO) end
+    return M.pin(current.pane)
   end
-  local targets = preview_targets()
-  if not current then
-    local source = M.focused_path()
-    if source then
-      local name = canonical(source)
-      local matches = vim.tbl_filter(function(candidate)
-        return canonical(candidate.path) == name
-      end, targets)
-      if #matches == 1 then current = matches[1] end
+
+  local source = M.focused_path()
+  local name = source and source ~= "" and canonical(source) or nil
+  local matches = {}
+  if name then
+    for _, target in ipairs(preview_targets()) do
+      if canonical(target.path) == name then matches[#matches + 1] = target end
     end
   end
-  if not current and #targets == 1 then current = targets[1] end
-  if not current and #targets > 1 then
-    Snacks.picker.select(targets, {
-      prompt = "Pin Preview",
-      format_item = function(target)
-        return preview_title(target) .. (target.pinned and " (pinned)" or "")
-      end,
-    }, function(target)
-      if target then M.pin(target.pane) end
-    end)
-    return
+  if #matches == 0 then
+    return notify("Open a preview for the current file first.", vim.log.levels.INFO)
   end
-  if not current then return notify("Select an open preview to pin.", vim.log.levels.INFO) end
-  M.pin(current.pane)
+  if #matches == 1 then return M.pin(matches[1].pane) end
+  Snacks.picker.select(matches, {
+    prompt = "Pin Preview",
+    format_item = function(target)
+      return preview_title(target) .. (target.pinned and " (pinned)" or "")
+    end,
+  }, function(target)
+    if target then M.pin(target.pane) end
+  end)
 end
 
 function M.source_for_pane(pane)

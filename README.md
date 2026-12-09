@@ -391,8 +391,17 @@ closes it. Use `+` or `=` to zoom in, `-` to zoom out, arrows to pan,
 zooms images.
 
 Use `l n` to hide Neovim while previews are open and `Ctrl-r l n` in a
-preview to restore it. Closing the last preview restores the editor
-automatically, including its open files, unsaved edits and terminals.
+preview to restore it. This restores the editor to its original layout
+position. Closing the last preview restores the editor automatically,
+including its open files, unsaved edits and terminals.
+
+Hide/Show Editor and Pane Zoom are mutually exclusive display modes. Entering
+Hide/Show Editor exits outer fullscreen before hiding; entering Pane Zoom from
+the hidden state restores the editor before zooming. Toggling either mode off
+returns to the normal layout, and repeated `l Z` / `l n` combinations do not
+leave the editor on the wrong side. The project bar shows **Editor Hidden · ln**
+or **Pane Zoom · lZ** while active. Internal split zoom (`l z`) stays
+independent and is shown as **Split Zoom · lz** in the tab bar.
 
 Detach leaves preview processes and in-flight document conversions running.
 Closing the Workspace releases preview processes, conversions and temporary files.
@@ -536,7 +545,7 @@ F8 as a prefix, with double-F8 passthrough.
 | `l k` / `l Up` | Focus Up |  |
 | `l l` / `l Right` | Focus Right |  |
 | `l z` | Zoom Split | Focused split |
-| `l n` | Toggle Editor Workspace | Preview open |
+| `l n` | Hide/Show Editor | Preview open |
 | `l Z` | Zoom Pane | Focused pane |
 | `l c` | Close Split and Move Its Tabs | Focused split |
 | `l o` | Keep Only This Split and Merge Tabs | Focused split |

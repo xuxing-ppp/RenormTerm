@@ -18,6 +18,16 @@ struct Popup {
     panes: PaneManifest,
     modal: Option<Modal>,
     generation: usize,
+    editor_restore: Option<EditorRestore>,
+}
+
+#[derive(Clone, Copy)]
+struct EditorRestore {
+    moves: u8,
+    left: bool,
+    right: bool,
+    top: bool,
+    bottom: bool,
 }
 
 struct Modal {
@@ -57,7 +67,7 @@ fn is_preview(pane: &PaneInfo) -> bool {
 }
 
 impl Popup {
-    fn toggle_editor(&self, origin: u32) {
+    fn toggle_editor(&mut self, origin: u32) {
         let Some(panes) = self.panes.panes.values().find(|panes| {
             panes.iter().any(|pane| !pane.is_plugin && pane.id == origin)
         }) else { return };
@@ -65,14 +75,65 @@ impl Popup {
         let id = PaneId::Terminal(editor.id);
         if editor.is_suppressed {
             show_pane_with_id(id, false, true);
+            if let Some(restore) = self.editor_restore {
+                for _ in 0..restore.moves {
+                    if restore.left { move_pane_with_pane_id_in_direction(id, Direction::Left); }
+                    if restore.right { move_pane_with_pane_id_in_direction(id, Direction::Right); }
+                    if restore.top { move_pane_with_pane_id_in_direction(id, Direction::Up); }
+                    if restore.bottom { move_pane_with_pane_id_in_direction(id, Direction::Down); }
+                }
+            }
         } else if panes.iter().any(|pane| is_preview(pane) && !pane.exited
             && !pane.is_suppressed && pane.is_selectable && !pane.is_floating)
         {
-            if editor.is_fullscreen || panes.iter().any(|pane| is_preview(pane) && pane.is_fullscreen) {
+            let fullscreen = editor.is_fullscreen
+                || panes.iter().any(|pane| is_preview(pane) && pane.is_fullscreen);
+            if !fullscreen {
+                let mut ordered: Vec<_> = panes.iter()
+                    .filter(|pane| !pane.is_plugin && !pane.exited && !pane.is_suppressed && pane.is_selectable)
+                    .collect();
+                ordered.sort_by_key(|pane| (pane.pane_x, pane.pane_y));
+                let min_x = ordered.iter().map(|pane| pane.pane_x).min().unwrap_or(editor.pane_x);
+                let max_x = ordered.iter().map(|pane| pane.pane_x).max().unwrap_or(editor.pane_x);
+                let min_y = ordered.iter().map(|pane| pane.pane_y).min().unwrap_or(editor.pane_y);
+                let max_y = ordered.iter().map(|pane| pane.pane_y).max().unwrap_or(editor.pane_y);
+                self.editor_restore = Some(EditorRestore {
+                    moves: ordered.len() as u8,
+                    left: editor.pane_x == min_x,
+                    right: editor.pane_x == max_x,
+                    top: editor.pane_y == min_y,
+                    bottom: editor.pane_y == max_y,
+                });
+            }
+            if fullscreen {
                 toggle_focus_fullscreen();
             }
             hide_pane_with_id(id);
         }
+    }
+
+    fn zoom_pane(&mut self, origin: u32) {
+        let focused = match get_focused_pane_info() {
+            Ok((_, PaneId::Terminal(id))) => id,
+            _ => origin,
+        };
+        let Some(panes) = self.panes.panes.values().find(|panes| {
+            panes.iter().any(|pane| !pane.is_plugin && pane.id == focused)
+        }) else { return };
+        if let Some(editor) = panes.iter().find(|pane| is_editor(pane) && pane.is_suppressed) {
+            show_pane_with_id(PaneId::Terminal(editor.id), false, true);
+            if let Some(restore) = self.editor_restore {
+                let id = PaneId::Terminal(editor.id);
+                for _ in 0..restore.moves {
+                    if restore.left { move_pane_with_pane_id_in_direction(id, Direction::Left); }
+                    if restore.right { move_pane_with_pane_id_in_direction(id, Direction::Right); }
+                    if restore.top { move_pane_with_pane_id_in_direction(id, Direction::Up); }
+                    if restore.bottom { move_pane_with_pane_id_in_direction(id, Direction::Down); }
+                }
+            }
+            focus_terminal_pane(focused, false, false);
+        }
+        toggle_focus_fullscreen();
     }
 
     fn settle_preview_exits(&self) {
@@ -216,6 +277,17 @@ impl Popup {
     }
 }
 
+fn layout_indicator(popup: &Popup) -> Option<&'static str> {
+    let panes = popup.panes.panes.values().flatten();
+    if panes.clone().any(|pane| is_editor(pane) && pane.is_suppressed) {
+        return Some("Editor Hidden · ln");
+    }
+    if panes.clone().any(|pane| !pane.is_plugin && pane.is_fullscreen) {
+        return Some("Pane Zoom · lZ");
+    }
+    None
+}
+
 impl ZellijPlugin for Popup {
     fn load(&mut self, config: BTreeMap<String, String>) {
         self.config = config;
@@ -256,6 +328,7 @@ impl ZellijPlugin for Popup {
             if let Some(id) = message.payload.as_deref().and_then(|id| id.parse::<u32>().ok()) {
                 match message.name.as_str() {
                     "renorm-toggle-editor" => self.toggle_editor(id),
+                    "renorm-close-pane" => close_terminal_pane(id),
                     "renorm-focus-pane" => {
                         let fullscreen = get_focused_pane_info().ok().is_some_and(|(_, focused)| {
                             self.panes.panes.values().flatten().any(|pane|
@@ -342,6 +415,14 @@ impl ZellijPlugin for Popup {
                     } else if let Some(pane) = origin {
                         self.toggle_editor(pane);
                     }
+                } else if command.command.as_os_str() == "/bin/true"
+                    && command.args.as_slice() == ["renorm-zoom-pane"]
+                {
+                    if let Ok((_, PaneId::Terminal(pane))) = get_focused_pane_info() {
+                        self.zoom_pane(pane);
+                    } else if let Some(pane) = origin {
+                        self.zoom_pane(pane);
+                    }
                 } else {
                     self.open(command);
                 }
@@ -355,6 +436,7 @@ impl ZellijPlugin for Popup {
                 } else {
                     self.present();
                 }
+                if self.project_path.is_some() { return true; }
             }
             Event::PaneUpdate(manifest) => {
                 self.project_bars = manifest.panes.iter().filter_map(|(tab, panes)| {
@@ -365,6 +447,7 @@ impl ZellijPlugin for Popup {
                 self.panes = manifest;
                 self.settle_preview_exits();
                 self.present();
+                if self.project_path.is_some() { return true; }
             }
             Event::PermissionRequestResult(PermissionStatus::Granted)
                 if self.config.contains_key("surface") =>
@@ -405,14 +488,13 @@ impl ZellijPlugin for Popup {
             if rows == 0 || cols == 0 { return; }
             let mode = self.hint_mode.to_ascii_uppercase();
             let mode = if mode.is_empty() { "NORMAL" } else { &mode };
-            let status = format!("  {mode} ");
+            let layout = layout_indicator(self)
+                .map(|label| format!("  {label}"))
+                .unwrap_or_default();
+            let status = format!("  {mode}{layout} ");
             let label = if cols >= 18 { " Project  " } else { "" };
-            let status = if label.width() + path.width() + status.width() <= cols {
-                status.as_str()
-            } else {
-                ""
-            };
-            let path = compact_path(path, cols - label.width() - status.width());
+            let room = cols.saturating_sub(label.width() + status.width());
+            let path = compact_path(path, room);
             print!("{label}{path}{status}");
             return;
         }

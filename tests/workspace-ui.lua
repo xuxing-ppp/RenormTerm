@@ -976,6 +976,23 @@ local function file_tab_checks(terminals)
     end
     return found
   end
+  local function rendered()
+    vim.cmd.redrawtabline()
+    return api.nvim_eval_statusline(vim.o.tabline, { use_tabline = true }).str
+  end
+  local function tab_span(id)
+    local line = terminals.tabline()
+    local click = ("%%%d@v:lua.___bufferline_private.handle_click@"):format(id)
+    local first = assert(line:find(click, 1, true))
+    local last = first
+    local scan = first + #click
+    while true do
+      local found = line:find(click, scan, true)
+      if not found then break end
+      last, scan = found, found + #click
+    end
+    return line:sub(first, last + #click - 1)
+  end
   local function component(id)
     local state = require("bufferline.state")
     local first = state.left_offset_size + 1
@@ -1001,6 +1018,12 @@ local function file_tab_checks(terminals)
     group = item.group
   end
   assert(group and vim.api.nvim_get_hl(0, { name = group }).italic, "temporary title is not italic")
+  assert(view.str:find("◇", 1, true), "temporary title has no status indicator")
+  local columns = vim.o.columns
+  vim.o.columns = 48
+  assert(rendered():find("◇", 1, true), "temporary indicator missing in a narrow tab bar")
+  vim.o.columns = columns
+  rendered()
   local first_a = component(buf_a)
   assert(first_a)
   local order_a = vim.fn.index(vim.tbl_map(function(tab) return tab.id end,
@@ -1055,6 +1078,7 @@ local function file_tab_checks(terminals)
   menu.open = menu_open
   keep()
   assert(not temporary(buf_keep))
+  assert(not rendered():find("◇", 1, true), "promotion left the temporary indicator")
 
   -- Double-click promotes a completed click pair; a drag does not.
   local click_path = write("click-tab.txt")
@@ -1131,10 +1155,30 @@ local function file_tab_checks(terminals)
   api.nvim_buf_set_lines(protected, 0, -1, false, { "modified" })
   assert(vim.wait(500, function() return not temporary(protected) end),
     "precondition: modified preview was promoted")
+  local modified_bar = rendered()
+  assert(modified_bar:find("●", 1, true) and not modified_bar:find("◇", 1, true),
+    "modified tab status is incorrect")
+  assert(terminals.tabline():find(("%%%d@v:lua.___bufferline_private.handle_close@"):format(protected), 1, true),
+    "modified tab lost its close control")
   vim.b[protected].renorm_preview = true
   local after_modified = write("after-modified-tab.txt")
   open(after_modified)
   assert(api.nvim_buf_is_valid(protected) and temporary(protected) == false)
+
+  vim.cmd.only()
+  local status_tab = write("status-tab.txt")
+  api.nvim_set_current_win(terminals.editor_window())
+  vim.cmd.edit({ args = { status_tab }, magic = { file = false } })
+  api.nvim_buf_set_lines(0, 0, -1, false, { "changed" })
+  wait("permanent modified tab", function()
+    return rendered():find("●", 1, true) ~= nil
+  end)
+  local status_buf = api.nvim_get_current_buf()
+  assert(tab_span(status_buf):find("●", 1, true), "modified tab status is missing")
+  vim.cmd.write()
+  wait("saved tab cleared its modified indicator", function()
+    return tab_span(status_buf):find("●", 1, true) == nil
+  end)
 
   vim.cmd.only()
   local failed_path = write("failed-tab.txt")
@@ -1213,6 +1257,20 @@ local function file_tab_checks(terminals)
     "a failed deletion lost a tab from the ordering")
   api.nvim_buf_delete(stale_old, { force = true })
   api.nvim_buf_delete(stale_new, { force = true })
+
+  -- Internal split zoom is visible only while active and clears on unzoom.
+  vim.cmd.only()
+  local zoom_a = write("zoom-a.txt")
+  open(zoom_a)
+  local zoom_win = terminals.editor_window()
+  api.nvim_set_current_win(zoom_win)
+  local zoom_split = terminals.split("right")
+  assert(zoom_split)
+  local keys = require("renorm.keys")
+  keys.run("zoom_local")
+  assert(terminals.tabline():find("Split Zoom · lz", 1, true), "split zoom indicator missing")
+  keys.run("zoom_local")
+  assert(not terminals.tabline():find("Split Zoom · lz", 1, true), "split zoom indicator remained")
 
   -- Persistent mode promotes the current preview; Preview mode resumes.
   settings.set_file_tabs("persistent")

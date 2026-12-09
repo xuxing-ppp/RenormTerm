@@ -63,7 +63,7 @@ def bindings(data, entry, session="", token=None, f8=False, quit_graphics=False)
             continue
         alternatives = extra[1] if len(extra) > 1 else []
         if action == "zoom_outer":
-            call = "ToggleFocusFullscreen;"
+            call = "ToggleFocusFullscreen;" if graphics else run("/bin/true", "renorm-zoom-pane")
         elif action == "manager":
             call = run(entry, "_manager-open")
         elif action == "toggle_editor":

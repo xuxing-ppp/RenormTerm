@@ -466,7 +466,8 @@ function M.tab_label(buf)
     if prefix then shown = prefix .. shown end
   end
   if vim.fn.isdirectory(name) == 1 then shown = shown .. "/" end
-  return truncate.file(shown, math.max(1, budget))
+  local reserve = require("renorm.file_tabs").extra(buf)
+  return truncate.file(shown, math.max(1, budget - reserve))
 end
 
 -- Terminal glyphs live in the fitted label. Files keep Bufferline's optional
@@ -1182,6 +1183,7 @@ unzoom = function()
     end
   end
   zoom = nil
+  vim.cmd.redrawtabline()
   for win, size in pairs(state.sizes) do
     if main(win) and win ~= state.win then
       pcall(api.nvim_win_set_width, win, size[1])
@@ -1214,6 +1216,7 @@ local function local_zoom()
       end
     end
   end
+  vim.cmd.redrawtabline()
 end
 
 local function migrate(source, target)
@@ -1245,7 +1248,7 @@ reconcile_layout = function()
           end
         end
       end
-      if not win then zoom = nil end
+      if not win then zoom = nil; vim.cmd.redrawtabline() end
     end
     if not win then
       ok, win = pcall(api.nvim_open_win, welcome.empty(), true, { win = anchor_win, split = "right" })
@@ -1656,10 +1659,17 @@ local function tab_at(pos)
   if vim.o.showtabline == 0 or pos.screenrow ~= 1 then return end
   local state = require("bufferline.state")
   local first = state.left_offset_size + 1
+  local file_state = require("renorm.file_tabs")
   for _, component in ipairs(state.visible_components) do
-    if pos.screencol >= first and pos.screencol < first + component.length then return component.id end
-    first = first + component.length
+    local width = component.length + (file_state.extra(component.id) or 0)
+    if pos.screencol >= first and pos.screencol < first + width then return component.id end
+    first = first + width
   end
+end
+
+local function zoom_status()
+  if not zoom then return "" end
+  return "%#RenormStatusInactive#  Split Zoom · lz "
 end
 
 -- Decorate the pinned Bufferline renderer's buffer spans in place. Its
@@ -1671,7 +1681,9 @@ function M.tabline()
     line = line:gsub("%%#BufferLineIndicatorSelected#", "%%#RenormSplitInactive#")
   end
   local press = tab_press
-  if not press or not press.dragged then return require("renorm.file_tabs").decorate(line) end
+  if not press or not press.dragged then
+    return require("renorm.file_tabs").decorate(line) .. zoom_status()
+  end
 
   local state = require("bufferline.state")
   local icon = require("bufferline.config").options.indicator.icon
@@ -1739,7 +1751,7 @@ function M.tabline()
     end
   end
   parts[#parts + 1] = line:sub(cursor)
-  return require("renorm.file_tabs").decorate(table.concat(parts))
+  return require("renorm.file_tabs").decorate(table.concat(parts)) .. zoom_status()
 end
 
 local function cancel_press()

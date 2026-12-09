@@ -169,33 +169,92 @@ function M.styles()
   for _, group in ipairs(styled) do variant(group) end
 end
 
--- Only preview buffers are decorated, and only inside their click-delimited
--- Bufferline span. No general tabline parsing is involved.
+function M.extra(buf)
+  if temporary(buf) then return 2 end
+  if type(buf) == "number" and api.nvim_buf_is_valid(buf) and vim.bo[buf].modified
+    and vim.bo[buf].buftype == "" and vim.bo[buf].buflisted
+    and api.nvim_buf_get_name(buf) ~= "" then return 1 end
+  return 0
+end
+
+local function close_group(buf)
+  if buf == api.nvim_get_current_buf() then return "BufferLineCloseButtonSelected" end
+  if #vim.fn.win_findbuf(buf) > 0 then return "BufferLineCloseButtonVisible" end
+  return "BufferLineCloseButton"
+end
+
+local function close_marker(buf)
+  local icon = require("bufferline.config").options.buffer_close_icon
+  return ("%%#%s#%%%d@v:lua.___bufferline_private.handle_close@%s%%X")
+    :format(close_group(buf), buf, icon)
+end
+
+local function last_plain(haystack, needle)
+  local position
+  local start = 1
+  while true do
+    local found = haystack:find(needle, start, true)
+    if not found then break end
+    position = found
+    start = found + #needle
+  end
+  return position
+end
+
+-- Only preview buffers and the shared file-tab status slot are decorated,
+-- and only inside their click-delimited Bufferline span. No general tabline
+-- parsing is involved.
 function M.decorate(line)
   local found
   for _, buf in ipairs(api.nvim_list_bufs()) do
-    if temporary(buf) then found = true; break end
+    if M.extra(buf) > 0 then found = true; break end
   end
   if not found then return line end
   local state = require("bufferline.state")
+  local components = state.visible_components
   local cursor, parts, changed = 1, {}, false
-  for _, component in ipairs(state.visible_components) do
+  for index, component in ipairs(components) do
     local id = component.id
-    if temporary(id) then
-      local click = ("%%%d@v:lua.___bufferline_private.handle_click@"):format(id)
-      local _, start = line:find(click, cursor, true)
-      local finish, last
-      if start then finish, last = line:find(click, start + 1, true) end
-      if finish then
-        local body = line:sub(start + 1, finish - 1)
+    if M.extra(id) > 0 then
+      local first = ("%%%d@v:lua.___bufferline_private.handle_click@"):format(id)
+      local start = line:find(first, cursor, true)
+      if start then
+        local stop = #line + 1
+        if components[index + 1] then
+          local next_id = components[index + 1].id
+          local next_click = ("%%%d@v:lua.___bufferline_private.handle_click@"):format(next_id)
+          stop = line:find(next_click, start + #first, true) or stop
+        end
+        local close = ("%%%d@v:lua.___bufferline_private.handle_close@"):format(id)
+        local last = start
+        local scan = start + #first
+        while true do
+          local found_at = line:find(first, scan, true)
+          if not found_at or found_at >= stop then break end
+          last, scan = found_at, found_at + #first
+        end
+        local body = line:sub(start + #first, last - 1)
         local updated = body
-        for _, group in ipairs(styled) do
-          local target = variant(group)
-          if target then updated = updated:gsub("%%#" .. group .. "#", "%%#" .. target .. "#") end
+        if temporary(id) then
+          for _, group in ipairs(styled) do
+            local target = variant(group)
+            if target then updated = updated:gsub("%%#" .. group .. "#", "%%#" .. target .. "#") end
+          end
+          local close_at = updated:find(close, 1, true)
+          if close_at then
+            updated = updated:sub(1, close_at - 1) .. "◇ " .. updated:sub(close_at)
+          end
+        else
+          local modified_icon = require("bufferline.config").options.modified_icon
+          local icon_at = last_plain(updated, modified_icon)
+          if icon_at and not updated:find(close, 1, true) then
+            local after = icon_at + #modified_icon
+            updated = updated:sub(1, after - 1) .. close_marker(id) .. updated:sub(after)
+          end
         end
         if updated ~= body then changed = true end
-        parts[#parts + 1] = line:sub(cursor, start) .. updated
-        cursor = last + 1
+        parts[#parts + 1] = line:sub(cursor, start + #first - 1) .. updated .. first
+        cursor = last + #first
       end
     end
   end

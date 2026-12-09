@@ -30,7 +30,7 @@
     ["l k","up","Focus Up",null,["l Up"]],
     ["l l","right","Focus Right",null,["l Right"]],
     ["l z","zoom_local","Zoom Split","Focused split"],
-    ["l n","toggle_editor","Toggle Editor Workspace","Preview open"],
+    ["l n","toggle_editor","Hide/Show Editor","Preview open"],
     ["l Z","zoom_outer","Zoom Pane","Focused pane"],
     ["l c","close_split","Close Split and Move Its Tabs","Focused split"],
     ["l o","only_split","Keep Only This Split and Merge Tabs","Focused split"],

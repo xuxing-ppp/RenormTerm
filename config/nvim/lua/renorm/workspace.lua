@@ -28,6 +28,18 @@ function M.close_pane(id)
   return M.action({ "close-pane", "--pane-id", id })
 end
 
+function M.wait_pane_closed(id, timeout)
+  for _ = 1, math.max(1, math.floor((timeout or 1500) / 50)) do
+    local found
+    for _, pane in ipairs(M.panes() or {}) do
+      if ("terminal_" .. tostring(pane.id)) == id then found = true; break end
+    end
+    if not found then return true end
+    vim.wait(50)
+  end
+  return false
+end
+
 function M.pane(id)
   local list = M.panes()
   if not list then return end
@@ -53,6 +65,7 @@ local function clients()
   return parse_clients(M.action({ "list-clients" }))
 end
 
+
 local function editor_pane()
   return "terminal_" .. (vim.env.ZELLIJ_PANE_ID or "")
 end
@@ -74,6 +87,18 @@ local function send(name, client, pane)
     "--", pane:match("^terminal_(%d+)$") })
   if argv then return vim.system(argv, { text = true }):wait(1000) end
 end
+
+-- A suppressed or held pane is not reliably removed by close-pane alone.
+-- Route the same request through the popup plugin, which owns pane cleanup.
+function M.close_pane_forced(id)
+  if not M.available() then return end
+  local result = M.close_pane(id)
+  for _, entry in ipairs(clients()) do
+    send("renorm-close-pane", entry.id, id)
+  end
+  return result
+end
+
 
 function M.focus(id, from)
   local target = M.pane(id)
@@ -147,7 +172,23 @@ end
 
 function M.open(name, args, opts)
   local no_focus = opts.background or #clients() > 1
+  local suffix = args[#args] and (" " .. args[#args]) or nil
+  local function existing()
+    if not suffix then return end
+    for _, pane in ipairs(M.panes() or {}) do
+      local command = pane.terminal_command
+      if not pane.is_plugin and not pane.exited and type(command) == "string"
+        and command:sub(-#suffix) == suffix then
+        return "terminal_" .. pane.id
+      end
+    end
+  end
   local function split(direction)
+    -- A repeated or acknowledgement-delayed new-pane must reuse the pane it
+    -- already created instead of allocating a second owner of the same
+    -- preview resource directory.
+    local found = existing()
+    if found then return found end
     local command
     if opts.replace then
       command = { "new-pane", "--name", name, "--cwd", opts.cwd,
@@ -160,15 +201,15 @@ function M.open(name, args, opts)
     vim.list_extend(command, { "--", vim.env.RENORM_ENTRY })
     local result = M.action(vim.list_extend(command, args))
     if result and result.code == 0 then
-      return result.stdout:match("terminal_%d+")
+      local id = result.stdout:match("terminal_%d+")
+      if id then return id end
     end
-    -- A delayed acknowledgement can arrive after the pane is already live.
-    for _, pane in ipairs(M.panes() or {}) do
-      local command = pane.terminal_command
-      if not pane.exited and type(command) == "string"
-        and command:sub(-#args[#args] - 1) == " " .. args[#args] then
-        return "terminal_" .. pane.id
-      end
+    -- Zellij can create the pane before its acknowledgement arrives. Poll
+    -- for the uniquely owned command instead of creating a duplicate.
+    for _ = 1, 20 do
+      found = existing()
+      if found then return found end
+      vim.wait(50)
     end
   end
   local direction = opts.direction or "right"

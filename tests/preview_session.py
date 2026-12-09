@@ -69,6 +69,9 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
     def preview_panes():
         return [pane for pane in manager.panes(project) or [] if manager.is_preview(pane)]
 
+    def all_preview_panes():
+        return [pane for pane in manager.panes(project) or [] if manager.is_preview(pane)]
+
     def preview():
         panes = preview_panes()
         return panes[0] if len(panes) == 1 else None
@@ -82,6 +85,13 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
 
     def preview_focused():
         return next((pane for pane in preview_panes() if not pane["exited"] and client_focused(pane)), None)
+
+    def geometry(pane):
+        return tuple(pane.get(key) for key in ("pane_x", "pane_y", "pane_columns", "pane_rows"))
+
+    def close_viewer(pane):
+        manager.zellij("--session", project, "action", "write-chars",
+                       "--pane-id", f"terminal_{pane['id']}", "q")
 
     def pin(pane):
         expression = ("luaeval(\"(function() local deadline=vim.uv.now()+2000 "
@@ -155,6 +165,14 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         pin(reading)
         assert len(preview_panes()) == 3
         assert manager.editor(project, f"bufnr('{markdown}')") == "-1"
+        editor_three = geometry(editor_pane())
+        for cycle in (1, 2):
+            keys(b"\x12ln")
+            wait(f"Editor hidden with multiple pinned previews ({cycle})",
+                 lambda: editor_pane().get("is_suppressed"))
+            keys(b"\x12ln")
+            wait(f"Editor restored in its normal position ({cycle})", lambda:
+                 editor_focused() and geometry(editor_pane()) == editor_three)
 
         def markdown_screen():
             return manager.zellij("--session", project, "action", "dump-screen",
@@ -209,7 +227,9 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
 
         open_file(image)
         wait("Image remains available after the other panes close", preview_focused)
-        editor = editor_pane()["id"]
+        editor_pane_before = editor_pane()
+        editor = editor_pane_before["id"]
+        editor_geometry = geometry(editor_pane_before)
         live = image.with_name("live.txt")
         live.write_text("on disk\n")
         assert manager.editor(project, f"execute('edit {live}')") is not None
@@ -220,6 +240,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         keys(b"\x12ln")
         wait("Restore the same editor in the tiled layout", lambda: editor_focused()
              and not editor_pane().get("is_floating") and editor_pane().get("id") == editor)
+        assert geometry(editor_pane()) == editor_geometry, "hide/show changed the editor layout"
         keys(b"\x12ln")
         wait("Editor hidden again", lambda: editor_pane().get("is_suppressed"))
         keys(b"\x1b")
@@ -231,7 +252,28 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         keys(b"\x12ln")
         assert not editor_pane().get("is_suppressed")
         open_file(image)
-        wait("Image preview can open after Esc", preview_focused)
+        image_mode = wait("Image preview can open after Esc", preview_focused)
+        editor_geometry = geometry(editor_pane())
+
+        keys(b"\x12lZ")
+        wait("Zoom enters outer fullscreen", lambda: (p := preview_focused()) and p["is_fullscreen"])
+        keys(b"\x12ln")
+        wait("Hide from fullscreen restores the normal layout first", lambda:
+             editor_pane().get("is_suppressed") and not preview_panes()[0].get("is_fullscreen"))
+        keys(b"\x12ln")
+        wait("Editor returns after hide from fullscreen", editor_focused)
+        assert geometry(editor_pane()) == editor_geometry, "hide from fullscreen changed layout"
+
+        keys(b"\x12ln")
+        wait("Editor hidden before zoom", lambda: editor_pane().get("is_suppressed"))
+        keys(b"\x12lZ")
+        wait("Zoom from hidden state restores the editor and zooms the intent", lambda:
+             not editor_pane().get("is_suppressed") and (p := preview_focused()) and p["is_fullscreen"])
+        keys(b"\x12lZ")
+        wait("Second zoom returns to the normal layout", lambda:
+             all(not item.get("is_fullscreen") for item in preview_panes())
+             and geometry(editor_pane()) == editor_geometry)
+
         keys(b"\x12pp")
         keys(b"\x12bn")
         keys(b"\x12bp")
@@ -565,6 +607,73 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
             "--pane-id", f"terminal_{in_place['id']}").stdout)
         keys(b"q")
         wait("In-place preview closed", lambda: not preview_panes())
+
+        # Closing the replacement must not restore its suppressed predecessor.
+        for first, second in ((pdf, markdown), (markdown, pdf)):
+            open_file(first)
+            original_pane = wait("Replacement regression first preview opened",
+                                 lambda: preview_focused())
+            open_file(second)
+            replacement_pane = wait("Replacement regression second preview opened",
+                                    lambda: (p := preview_focused()) and p["id"] != original_pane["id"] and p)
+            wait("Replaced predecessor is fully removed", lambda: all(
+                item["id"] != original_pane["id"] for item in all_preview_panes()))
+            time.sleep(0.8)
+            close_viewer(replacement_pane)
+            wait("Closing the replacement leaves no pane", lambda: not all_preview_panes())
+            time.sleep(0.4)
+            assert not all_preview_panes(), "a closed replacement resurrected its predecessor"
+
+        # Repeated alternating replacements keep one owner and one directory.
+        for cycle in range(2):
+            open_file(pdf)
+            wait(f"Alternating PDF opens ({cycle})", preview_focused)
+            open_file(markdown)
+            wait(f"Alternating Markdown replaces PDF ({cycle})", preview_focused)
+            open_file(pdf)
+            wait(f"Alternating PDF replaces Markdown ({cycle})", preview_focused)
+        dirs = [pane["terminal_command"].rsplit(" ", 1)[-1] for pane in all_preview_panes()]
+        assert len(dirs) == len(set(dirs)), dirs
+        close_viewer(all_preview_panes()[0])
+        wait("Alternating replacement closed", lambda: not all_preview_panes())
+
+        # Rapid Markdown opens cancel older pending requests without creating a
+        # second pane for one resource directory.
+        rapid = []
+        for index in range(4):
+            path = Path(folder) / f"rapid-markdown-{index}.md"
+            path.write_text(f"# Rapid {index}\n")
+            rapid.append(path)
+        for path in rapid:
+            open_file(path)
+        final = wait("Final rapid Markdown preview is visible", preview_focused)
+        time.sleep(0.5)
+        commands = [pane["terminal_command"] for pane in all_preview_panes()]
+        assert len(commands) == len(set(commands)), commands
+        close_viewer(final)
+        wait("Rapid Markdown preview closed", lambda: not all_preview_panes())
+
+        # p P is contextual: an unrelated preview must not be selected.
+        open_file(image)
+        unrelated = wait("Unrelated preview for contextual pin", preview_focused)
+        target = Path(folder) / "context-target.txt"
+        target.write_text("target\n")
+        assert manager.editor(project, f"execute('edit {target.relative_to(source)}')") is not None
+        wait("Contextual target is the current file", lambda:
+             manager.editor(project, "expand('%:t')") == target.name)
+        time.sleep(0.5)
+        manager.editor(project, "execute('messages clear')")
+        manager.editor(project, "luaeval(\"require('renorm.preview').pin_command()\")")
+        time.sleep(0.3)
+        messages = manager.editor(project, "execute('messages')") or ""
+        unrelated_now = next(item for item in all_preview_panes() if item["id"] == unrelated["id"])
+        assert "Open a preview for the current file first." in messages, messages
+        assert not next(item for item in all_preview_panes()
+                        if item["id"] == unrelated["id"])["title"].endswith(" ⚑")
+        assert "E482" not in messages, messages
+        close_viewer(unrelated)
+        wait("Contextual pin regression closed", lambda: not all_preview_panes())
+
         # Temporary source tabs from this scenario must not survive into later
         # workspace switching, where a deleted file would block the close.
         assert manager.editor(project, "luaeval(" + json.dumps(cleanup) + ","

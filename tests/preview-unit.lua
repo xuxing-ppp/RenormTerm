@@ -30,6 +30,8 @@ function workspace.open(_name, _args, opts)
 end
 function workspace.focus() return focus_result end
 function workspace.close_pane(id) alive[id] = false end
+function workspace.close_pane_forced(id) alive[id] = false end
+function workspace.wait_pane_closed(id) return alive[id] == false end
 
 package.loaded["renorm.workspace"] = workspace
 package.loaded["renorm.filetype"] = {
