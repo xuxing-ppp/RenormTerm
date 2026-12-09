@@ -44,7 +44,9 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False, sync_only=F
     env.update(XDG_RUNTIME_DIR=str(base / "run"), TMPDIR=str(base), TERM="xterm-256color",
                RENORM_PYTHON=sys.executable, HOME=str(base / "home"), ZDOTDIR=str(base / "home"))
     (base / "home").mkdir()
-    (base / "home/.zshrc").write_text('HISTFILE="$HOME/.zsh_history"\n')
+    (base / "home/.zshrc").write_text(
+        'HISTFILE="$HOME/.zsh_history"\n'
+        'RENORM_TEST_ZSH_MARKER=user-zshrc-loaded\n')
     os.environ.clear()
     os.environ.update(env)
     app = load_app()
@@ -149,6 +151,17 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False, sync_only=F
             # Zellij can take 10-20s to tear down a client with several preview
             # panes, so this waits for the client process rather than the session.
             os.write(first.fd, b"\x12wd")
+            if os.environ.get("RENORM_PREVIEW_DEBUG"):
+                time.sleep(5)
+                import subprocess as _sp
+                print("DETACH DEBUG first", first.pid, "status", first.status,
+                      "clients", manager.client_count(first_name),
+                      "records", manager.client_records(first_name), flush=True)
+                print(_sp.run(["ps", "-o", "pid,ppid,stat,command", "-p", str(first.pid)],
+                              capture_output=True, text=True).stdout, flush=True)
+                print(_sp.run(["pgrep", "-P", str(first.pid)], capture_output=True, text=True).stdout, flush=True)
+                print("OUTPUT", first.output[-2000:], flush=True)
+                raise RuntimeError("detach debug")
             wait("The preview client did not detach cleanly", first.exited, timeout=60)
             assert first.status == 0
 
@@ -163,6 +176,14 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False, sync_only=F
     pid = manager.live()[identifier][2]
     manager.tmux("send-keys", "-t", "=" + identifier + ":", "printf 'renorm-darwin-history\n'", "Enter")
     wait("Shell command did not run", lambda: "renorm-darwin-history" in command("_terminal_history", identifier))
+    manager.tmux("send-keys", "-t", "=" + identifier + ":",
+                 "printf 'CHECK zsh=%s marker=%s root=%s\\n' \"${ZSH_VERSION:-}\" "
+                 "\"${RENORM_TEST_ZSH_MARKER:-}\" \"${RENORM_ROOT:-}\"", "Enter")
+    def zsh_ready():
+        history = command("_terminal_history", identifier).replace("\n", "")
+        return ("CHECK zsh=" in history and "marker=user-zshrc-loaded" in history
+                and f"root={ROOT}" in history)
+    wait("Persistent terminal did not initialize native Zsh and user rc", zsh_ready)
 
     # Close the current client and reconnect: the persistent session must keep
     # its PID and history.
