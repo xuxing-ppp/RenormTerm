@@ -1667,9 +1667,9 @@ local function tab_at(pos)
   end
 end
 
-local function zoom_status()
-  if not zoom then return "" end
-  return "%#RenormStatusInactive#  Split Zoom · lz "
+function M.zoom_indicator()
+  if not zoom then return end
+  return { text = "  Split Zoom · lz ", link = "RenormStatusInactive" }
 end
 
 -- Decorate the pinned Bufferline renderer's buffer spans in place. Its
@@ -1682,7 +1682,7 @@ function M.tabline()
   end
   local press = tab_press
   if not press or not press.dragged then
-    return require("renorm.file_tabs").decorate(line) .. zoom_status()
+    return require("renorm.file_tabs").decorate(line)
   end
 
   local state = require("bufferline.state")
@@ -1751,7 +1751,7 @@ function M.tabline()
     end
   end
   parts[#parts + 1] = line:sub(cursor)
-  return require("renorm.file_tabs").decorate(table.concat(parts)) .. zoom_status()
+  return require("renorm.file_tabs").decorate(table.concat(parts))
 end
 
 local function cancel_press()

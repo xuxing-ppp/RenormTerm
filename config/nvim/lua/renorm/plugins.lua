@@ -147,6 +147,13 @@ local plugins = {
       name_formatter = function(buf) return require("renorm.terminals").tab_label(buf.bufnr) or buf.name end,
       get_element_icon = function(opts) return require("renorm.terminals").tab_icon(opts) end,
       sort_by = function(a, b) return require("renorm.terminals").sort(a, b) end,
+      custom_areas = {
+        right = function()
+          local terminals = package.loaded["renorm.terminals"]
+          local indicator = terminals and terminals.zoom_indicator()
+          return indicator and { indicator } or {}
+        end,
+      },
       close_command = function(buf)
         require("renorm.menu").close()
         require("renorm.terminals").close(buf)

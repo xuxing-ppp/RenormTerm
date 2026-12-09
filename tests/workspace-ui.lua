@@ -1258,7 +1258,8 @@ local function file_tab_checks(terminals)
   api.nvim_buf_delete(stale_old, { force = true })
   api.nvim_buf_delete(stale_new, { force = true })
 
-  -- Internal split zoom is visible only while active and clears on unzoom.
+  -- Internal split zoom is visible only while active, reserves its width,
+  -- and leaves both Bufferline overflow markers intact.
   vim.cmd.only()
   local zoom_a = write("zoom-a.txt")
   open(zoom_a)
@@ -1266,11 +1267,31 @@ local function file_tab_checks(terminals)
   api.nvim_set_current_win(zoom_win)
   local zoom_split = terminals.split("right")
   assert(zoom_split)
+  local extra_bufs = {}
+  for index = 1, 12 do
+    local name = write("zoom-tab-" .. index .. ".txt")
+    vim.cmd.badd({ args = { name } })
+    extra_bufs[index] = vim.fn.bufnr(name)
+    vim.fn.delete(name)
+  end
+  api.nvim_set_current_buf(extra_bufs[10])
+  local columns = vim.o.columns
+  vim.o.columns = 60
   local keys = require("renorm.keys")
   keys.run("zoom_local")
-  assert(terminals.tabline():find("Split Zoom · lz", 1, true), "split zoom indicator missing")
+  local bar = terminals.tabline()
+  assert(bar:find("Split Zoom · lz", 1, true), "split zoom indicator missing")
+  local options = require("bufferline.config").options
+  assert(bar:find(options.left_trunc_marker, 1, true), "left overflow counter missing")
+  assert(bar:find(options.right_trunc_marker, 1, true), "right overflow counter missing")
+  local width = api.nvim_eval_statusline(vim.o.tabline, { use_tabline = true }).width
+  assert(width <= 60, "tabline exceeds the terminal width: " .. width)
   keys.run("zoom_local")
   assert(not terminals.tabline():find("Split Zoom · lz", 1, true), "split zoom indicator remained")
+  vim.o.columns = columns
+  for _, buf in ipairs(extra_bufs) do
+    if api.nvim_buf_is_valid(buf) then api.nvim_buf_delete(buf, { force = true }) end
+  end
 
   -- Persistent mode promotes the current preview; Preview mode resumes.
   settings.set_file_tabs("persistent")
