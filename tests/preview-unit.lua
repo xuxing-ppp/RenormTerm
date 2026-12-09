@@ -9,14 +9,39 @@ vim.env.RENORM_CACHE = cache
 vim.env.RENORM_WORKSPACE = "test"
 vim.env.RENORM_ENTRY = "/bin/true"
 
+-- wait_pane_closed must distinguish confirmed absence, a live pane at timeout
+-- and an unreadable pane list.
+local source = debug.getinfo(1, "S").source:gsub("^@", "")
+local workspace_path = vim.fs.dirname(vim.fs.dirname(source))
+  .. "/config/nvim/lua/renorm/workspace.lua"
+local workspace_module = assert(loadfile(workspace_path))()
+local original_panes = workspace_module.panes
+local pane_answers
+workspace_module.panes = function() return table.remove(pane_answers, 1) end
+pane_answers = { {} }
+assert(workspace_module.wait_pane_closed("terminal_1", 1) == true, "absence was not confirmed")
+pane_answers = { { { id = 1 } } }
+assert(workspace_module.wait_pane_closed("terminal_1", 1) == false, "live pane was reported closed")
+pane_answers = { nil }
+assert(workspace_module.wait_pane_closed("terminal_1", 1) == nil,
+  "failed pane query was reported closed")
+workspace_module.panes = original_panes
+
 local alive = {}
 local next_pane = 0
 local promoted = {}
 local focus_result = true
+local wait_closed_override
 local workspace = {}
 function workspace.available() return true end
 function workspace.action() return { code = 0, stdout = "", stderr = "" } end
-function workspace.panes() return nil end
+function workspace.panes()
+  local list = {}
+  for id, value in pairs(alive) do
+    if value then list[#list + 1] = { pane_id = id, is_plugin = false, exited = false } end
+  end
+  return list
+end
 function workspace.pane(id)
   local value = alive[id]
   if value == false then return false end
@@ -31,7 +56,10 @@ end
 function workspace.focus() return focus_result end
 function workspace.close_pane(id) alive[id] = false end
 function workspace.close_pane_forced(id) alive[id] = false end
-function workspace.wait_pane_closed(id) return alive[id] == false end
+function workspace.wait_pane_closed(id)
+  if wait_closed_override then return wait_closed_override.value end
+  return alive[id] == false
+end
 
 package.loaded["renorm.workspace"] = workspace
 package.loaded["renorm.filetype"] = {
@@ -205,6 +233,41 @@ focus_result = true
 preview.open(focus_path)
 assert(#promoted == 1 and promoted[1] == focus_path, "confirmed focus did not promote the source tab")
 assert(preview.pin(focus.pane), "committed preview could not be pinned")
+
+-- A failed or timed-out close query must not dispose a predecessor that may
+-- still exist. The sweep releases it only after the pane is confirmed gone.
+local query_old_path = write("query-old.png")
+local query_old = opened(query_old_path)
+ready(query_old)
+wait("query predecessor was not verified", function() return query_old.started end)
+local query_new_path = write("query-new.png")
+local query_new = opened(query_new_path)
+assert(query_new.predecessor == query_old)
+wait_closed_override = { value = nil }
+ready(query_new)
+wait("replacement with an unreadable close query was not verified",
+  function() return query_new.started end)
+assert(not query_old.closed and query_old.superseded,
+  "an unconfirmed close disposed the predecessor")
+alive[query_old.pane] = false
+wait_closed_override = nil
+wait("delayed predecessor cleanup did not run", function() return query_old.closed end)
+
+local timeout_old_path = write("timeout-old.png")
+local timeout_old = opened(timeout_old_path)
+ready(timeout_old)
+wait("timeout predecessor was not verified", function() return timeout_old.started end)
+local timeout_new_path = write("timeout-new.png")
+local timeout_new = opened(timeout_new_path)
+assert(timeout_new.predecessor == timeout_old)
+wait_closed_override = { value = false }
+ready(timeout_new)
+wait("replacement with a close timeout was not verified", function() return timeout_new.started end)
+assert(not timeout_old.closed and timeout_old.superseded,
+  "a close timeout disposed the predecessor")
+alive[timeout_old.pane] = false
+wait_closed_override = nil
+wait("timed-out predecessor cleanup did not run", function() return timeout_old.closed end)
 
 -- A user preview opened while saved previews are still queued takes the single
 -- unpinned slot; the queued restoration is kept pinned.

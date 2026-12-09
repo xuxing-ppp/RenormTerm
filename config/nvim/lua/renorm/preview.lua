@@ -242,21 +242,40 @@ local function committed_unpinned(exclude)
 end
 
 local function close_pane(id)
-  if not id then return end
+  if not id then return true end
   workspace.close_pane_forced(id)
-  workspace.wait_pane_closed(id)
+  return workspace.wait_pane_closed(id)
+end
+
+-- Dispose only after Zellij confirms the pane is gone. A failed query or a
+-- timeout keeps ownership in `instances` so the sweep can release it later.
+local function release(current)
+  if current.closed then return true end
+  if current.pane then
+    local closed = false
+    for _ = 1, 2 do
+      current.close_attempts = (current.close_attempts or 0) + 1
+      closed = close_pane(current.pane)
+      if closed == true then break end
+    end
+    if closed ~= true then
+      current.starting = false
+      current.close_requested = true
+      return false
+    end
+  end
+  dispose(current)
+  return true
 end
 
 local function close_predecessor(current)
   local old = current.predecessor
   current.predecessor = nil
   if not old then return end
-  old.superseded = nil
   -- A pinned preview is never a replacement target, but a stale callback must
   -- not dispose one that was pinned after it was suppressed.
-  if old.pinned then return end
-  if old.pane and not old.closed then close_pane(old.pane) end
-  if not old.closed then dispose(old) end
+  if old.pinned then old.superseded = nil; return end
+  if release(old) then old.superseded = nil end
 end
 
 local function finish_started(current)
@@ -277,13 +296,12 @@ local function close_slot(current)
   stop_readiness(current)
   local old = current.predecessor
   current.predecessor = nil
-  if current.pane then close_pane(current.pane) end
-  dispose(current)
+  release(current)
   if old and not old.closed then
-    old.superseded = nil
-    if not old.pinned then
-      if old.pane then close_pane(old.pane) end
-      dispose(old)
+    if old.pinned then
+      old.superseded = nil
+    elseif release(old) then
+      old.superseded = nil
     end
   end
 end
@@ -294,8 +312,7 @@ local function cancel_pending(current)
   local old = current.predecessor
   current.predecessor = nil
   if old then old.superseded = nil end
-  if current.pane then close_pane(current.pane) end
-  dispose(current)
+  release(current)
 end
 
 local function fail_started(current, reason)
@@ -304,8 +321,7 @@ local function fail_started(current, reason)
   local old = current.predecessor
   current.predecessor = nil
   if old then old.superseded = nil end
-  if current.pane then close_pane(current.pane) end
-  dispose(current)
+  release(current)
   if reason then notify("Preview unavailable for " .. vim.fn.fnamemodify(current.path, ":t")
     .. ": " .. reason, vim.log.levels.WARN) end
 end
@@ -511,7 +527,16 @@ local function display(current, path)
     local live = live_panes()
     if live then
       for _, instance in pairs(instances) do
-        if instance.pane and not live[instance.pane] and not instance.starting then dispose(instance) end
+        if instance.pane and not instance.starting then
+          if not live[instance.pane] then
+            dispose(instance)
+          elseif instance.close_requested and (instance.close_attempts or 0) < 3 then
+            -- A delayed close is retried here; ownership remains until Zellij
+            -- confirms the pane is gone.
+            instance.close_attempts = (instance.close_attempts or 0) + 1
+            workspace.close_pane_forced(instance.pane)
+          end
+        end
       end
     end
     if sweep then sweep:start(750, 0, tick) end
@@ -964,6 +989,11 @@ function M.open(path, mode, record)
   local current = instances[key]
   if current then
     if record or not current.pane then return end
+    if current.superseded then
+      -- A predecessor awaiting pane closure must never be focused or reused.
+      if release(current) then return M.open(path, mode, record) end
+      return
+    end
     local focused, err = workspace.focus(current.pane)
     if focused == true then
       if current.started then require("renorm.file_tabs").promote_path(current.path) end

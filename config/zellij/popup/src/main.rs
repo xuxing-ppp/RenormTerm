@@ -66,6 +66,24 @@ fn is_preview(pane: &PaneInfo) -> bool {
         && pane.title.starts_with("Preview · ")
 }
 
+fn editor_restore_for(editor: &PaneInfo, panes: &[PaneInfo]) -> EditorRestore {
+    let mut ordered: Vec<_> = panes.iter()
+        .filter(|pane| !pane.is_plugin && !pane.exited && !pane.is_suppressed && pane.is_selectable)
+        .collect();
+    ordered.sort_by_key(|pane| (pane.pane_x, pane.pane_y));
+    let min_x = ordered.iter().map(|pane| pane.pane_x).min().unwrap_or(editor.pane_x);
+    let max_x = ordered.iter().map(|pane| pane.pane_x).max().unwrap_or(editor.pane_x);
+    let min_y = ordered.iter().map(|pane| pane.pane_y).min().unwrap_or(editor.pane_y);
+    let max_y = ordered.iter().map(|pane| pane.pane_y).max().unwrap_or(editor.pane_y);
+    EditorRestore {
+        moves: ordered.len() as u8,
+        left: editor.pane_x == min_x,
+        right: editor.pane_x == max_x,
+        top: editor.pane_y == min_y,
+        bottom: editor.pane_y == max_y,
+    }
+}
+
 impl Popup {
     fn toggle_editor(&mut self, origin: u32) {
         let Some(panes) = self.panes.panes.values().find(|panes| {
@@ -88,22 +106,8 @@ impl Popup {
         {
             let fullscreen = editor.is_fullscreen
                 || panes.iter().any(|pane| is_preview(pane) && pane.is_fullscreen);
-            if !fullscreen {
-                let mut ordered: Vec<_> = panes.iter()
-                    .filter(|pane| !pane.is_plugin && !pane.exited && !pane.is_suppressed && pane.is_selectable)
-                    .collect();
-                ordered.sort_by_key(|pane| (pane.pane_x, pane.pane_y));
-                let min_x = ordered.iter().map(|pane| pane.pane_x).min().unwrap_or(editor.pane_x);
-                let max_x = ordered.iter().map(|pane| pane.pane_x).max().unwrap_or(editor.pane_x);
-                let min_y = ordered.iter().map(|pane| pane.pane_y).min().unwrap_or(editor.pane_y);
-                let max_y = ordered.iter().map(|pane| pane.pane_y).max().unwrap_or(editor.pane_y);
-                self.editor_restore = Some(EditorRestore {
-                    moves: ordered.len() as u8,
-                    left: editor.pane_x == min_x,
-                    right: editor.pane_x == max_x,
-                    top: editor.pane_y == min_y,
-                    bottom: editor.pane_y == max_y,
-                });
+            if !fullscreen || (self.editor_restore.is_none() && !editor.is_fullscreen) {
+                self.editor_restore = Some(editor_restore_for(editor, panes));
             }
             if fullscreen {
                 toggle_focus_fullscreen();
@@ -132,6 +136,11 @@ impl Popup {
                 }
             }
             focus_terminal_pane(focused, false, false);
+        }
+        if let Some(editor) = panes.iter().find(|pane| is_editor(pane)) {
+            if !editor.is_suppressed && !editor.is_fullscreen {
+                self.editor_restore = Some(editor_restore_for(editor, panes));
+            }
         }
         toggle_focus_fullscreen();
     }
@@ -278,7 +287,10 @@ impl Popup {
 }
 
 fn layout_indicator(popup: &Popup) -> Option<&'static str> {
-    let panes = popup.panes.panes.values().flatten();
+    let plugin = get_plugin_ids().plugin_id;
+    let tab = popup.project_bars.iter()
+        .find_map(|(tab, bar)| (*bar == plugin).then_some(*tab))?;
+    let panes = popup.panes.panes.get(&tab)?.iter();
     if panes.clone().any(|pane| is_editor(pane) && pane.is_suppressed) {
         return Some("Editor Hidden · ln");
     }
@@ -299,7 +311,7 @@ impl ZellijPlugin for Popup {
             self.project_path = Some(path.to_string_lossy().chars().map(|character|
                 if character.is_control() { '�' } else { character }).collect());
             set_selectable(false);
-            subscribe(&[EventType::ModeUpdate]);
+            subscribe(&[EventType::ModeUpdate, EventType::TabUpdate, EventType::PaneUpdate]);
         } else if self.config.contains_key("hint_text") {
             subscribe(&[EventType::ModeUpdate]);
         } else if self.config.contains_key("surface") {
@@ -429,6 +441,7 @@ impl ZellijPlugin for Popup {
             }
             Event::TabUpdate(tabs) => {
                 self.tab = tabs.into_iter().find(|tab| tab.active);
+                if self.project_path.is_some() { return true; }
                 if self.modal.as_ref().is_some_and(|modal| {
                     self.tab.as_ref().map(|tab| tab.tab_id) != Some(modal.tab)
                 }) {
@@ -436,7 +449,6 @@ impl ZellijPlugin for Popup {
                 } else {
                     self.present();
                 }
-                if self.project_path.is_some() { return true; }
             }
             Event::PaneUpdate(manifest) => {
                 self.project_bars = manifest.panes.iter().filter_map(|(tab, panes)| {
@@ -445,9 +457,9 @@ impl ZellijPlugin for Popup {
                         .map(|pane| (*tab, pane.id))
                 }).collect();
                 self.panes = manifest;
+                if self.project_path.is_some() { return true; }
                 self.settle_preview_exits();
                 self.present();
-                if self.project_path.is_some() { return true; }
             }
             Event::PermissionRequestResult(PermissionStatus::Granted)
                 if self.config.contains_key("surface") =>
@@ -488,13 +500,20 @@ impl ZellijPlugin for Popup {
             if rows == 0 || cols == 0 { return; }
             let mode = self.hint_mode.to_ascii_uppercase();
             let mode = if mode.is_empty() { "NORMAL" } else { &mode };
-            let layout = layout_indicator(self)
-                .map(|label| format!("  {label}"))
-                .unwrap_or_default();
-            let status = format!("  {mode}{layout} ");
+            let layout = layout_indicator(self);
+            let layout_text = layout.map(|label| format!("  {label}")).unwrap_or_default();
+            let status = format!("  {mode}{layout_text} ");
             let label = if cols >= 18 { " Project  " } else { "" };
-            let room = cols.saturating_sub(label.width() + status.width());
-            let path = compact_path(path, room);
+            // Active layout indicators take precedence over the full path. With
+            // no indicator, keep the directory name visible on narrow bars.
+            let status = if layout.is_some()
+                || label.width() + path.width() + status.width() <= cols
+            {
+                status.as_str()
+            } else {
+                ""
+            };
+            let path = compact_path(path, cols - label.width() - status.width());
             print!("{label}{path}{status}");
             return;
         }

@@ -29,15 +29,29 @@ function M.close_pane(id)
 end
 
 function M.wait_pane_closed(id, timeout)
-  for _ = 1, math.max(1, math.floor((timeout or 1500) / 50)) do
-    local found
-    for _, pane in ipairs(M.panes() or {}) do
-      if ("terminal_" .. tostring(pane.id)) == id then found = true; break end
+  -- true: confirmed absent. false: last successful query still found it.
+  -- nil: the pane list could not be read, so absence is unconfirmed.
+  local result = nil
+  local deadline = vim.uv.now() + (timeout or 3000)
+  repeat
+    local list = M.panes()
+    if list then
+      local found
+      for _, pane in ipairs(list) do
+        if ("terminal_" .. tostring(pane.id)) == id then found = pane; break end
+      end
+      if not found then return true end
+      -- An exited pane cannot still own the viewer's resources even while
+      -- Zellij briefly holds its frame.
+      if found.exited then return true end
+      result = false
+    else
+      result = nil
     end
-    if not found then return true end
+    if vim.uv.now() >= deadline then break end
     vim.wait(50)
-  end
-  return false
+  until vim.uv.now() >= deadline
+  return result
 end
 
 function M.pane(id)

@@ -94,7 +94,22 @@ for mode in approved; do
 done
 printf '[]\n' >"$temp/state/terminals.json"
 rm -f -- "$temp/state/layout.json"
-RENORM_TEST_TAB_DRAG=1 nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_LUA)'
+# Tab-drag feedback is its own editor scenario. Give it a clean scenario root so
+# state left by the file-tab/preview scenarios cannot alter drag rendering.
+(
+    drag="$temp/drag"
+    mkdir -m 700 "$drag" "$drag/project" "$drag/state" "$drag/runtime" "$drag/log"
+    git init -q "$drag/project"
+    printf '[]\n' >"$drag/state/terminals.json"
+    cd "$drag/project"
+    RENORM_WORKSPACE_STATE="$drag/state" RENORM_STATE="$drag/state/renormterm" \
+    RENORM_CACHE="$drag/cache/renormterm" XDG_CONFIG_HOME="$drag/config" \
+    XDG_DATA_HOME="$drag/data" XDG_STATE_HOME="$drag/state" \
+    XDG_CACHE_HOME="$drag/cache" XDG_RUNTIME_DIR="$drag/runtime" \
+    TMPDIR="$drag" NVIM_LOG_FILE="$drag/log/nvim.log" \
+    RENORM_TEST_TAB_DRAG=1 nvim --headless -i NONE -n \
+        -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_LUA)'
+)
 if [[ ${RENORM_TEST_TAB_DRAG_ONLY:-} == 1 ]]; then exit; fi
 RENORM_TEST_YANK_LUA="$repo/tests/yank-restore.lua" \
     nvim --headless -i NONE -n -u NONE -c 'lua dofile(vim.env.RENORM_TEST_YANK_LUA)'
