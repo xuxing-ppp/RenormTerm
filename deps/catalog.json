@@ -6,11 +6,19 @@
     {"id": "integrations", "name": "Integrations"}
   ],
   "core": [
-    "nvim", "zellij", "tmux", "fzf", "rg", "fd", "zoxide", "git",
+    "nvim", "zellij", "fzf", "rg", "fd", "zoxide", "git",
     "tree-sitter", "cc", "c++", "make", "curl", "unzip", "gio",
     "systemctl", "systemd-run"
   ],
   "features": [
+    {
+      "id": "persistent_terminals",
+      "group": "integrations",
+      "name": "Persistent Terminals",
+      "description": "Keep terminal sessions and jobs running across project Close and reconnect.",
+      "tools": ["tmux"],
+      "platforms": ["linux", "darwin"]
+    },
     {
       "id": "pdf_preview",
       "group": "preview",
@@ -262,11 +270,11 @@
       "languages": {}
     },
     "recommended": {
-      "features": ["pdf_preview", "image_preview", "git"],
+      "features": ["persistent_terminals", "pdf_preview", "image_preview", "git"],
       "languages": {}
     },
     "full": {
-      "features": ["pdf_preview", "image_preview", "typst_static_preview", "typst_preview", "document_preview", "git", "github"],
+      "features": ["persistent_terminals", "pdf_preview", "image_preview", "typst_static_preview", "typst_preview", "document_preview", "git", "github"],
       "languages": "all"
     }
   }

@@ -357,6 +357,15 @@ local function native_checks(terminals)
     local buf = api.nvim_get_current_buf()
     if vim.bo[buf].buflisted and vim.bo[buf].buftype == "terminal" then return buf end
   end
+  local function native_count()
+    local count = 0
+    for _, candidate in ipairs(api.nvim_list_bufs()) do
+      if vim.b[candidate].renorm_native and not vim.b[candidate].renorm_closed then
+        count = count + 1
+      end
+    end
+    return count
+  end
   local function alive(buf)
     local channel = vim.bo[buf].channel
     return channel and channel > 0 and vim.fn.jobwait({ channel }, 0)[1] == -1
@@ -406,7 +415,7 @@ local function native_checks(terminals)
   assert(vim.bo[buf].scrollback == 10000)
   assert(vim.bo[buf].bufhidden == "hide")
   assert(alive(buf))
-  assert(terminals.native_count() == 1)
+  assert(native_count() == 1)
   api.nvim_chan_send(vim.bo[buf].channel, "pwd\n")
   output(buf, vim.fn.getcwd())
 
@@ -415,12 +424,8 @@ local function native_checks(terminals)
   api.nvim_buf_call(aux, function() vim.fn.termopen({ "sleep", "5" }) end)
   assert(not vim.bo[aux].buflisted and vim.bo[aux].buftype == "terminal")
   assert(terminals.tab_label(aux) == nil)
-  assert(terminals.native_count() == 1)
+  assert(native_count() == 1)
   api.nvim_buf_delete(aux, { force = true })
-
-  -- A quit approved for zero live terminals is rejected before qa runs.
-  local quit_options = { modified = terminals.modified(), discard = true, native = 0 }
-  assert(terminals.quit(vim.json.encode(quit_options)) == 0)
 
   -- Display names: manual > OSC title > stable default.
   assert(terminals.name(buf) == "Terminal")
@@ -443,10 +448,6 @@ local function native_checks(terminals)
   assert(terminals.name(buf) == "Manual again")
   vim.b[buf].renorm_name = nil
   assert(terminals.name(buf) == "Native Title")
-
-  -- Pin is persistent-only.
-  local notices = notify_once(function() terminals.pin(buf) end)
-  assert(#notices == 1 and notices[1]:find("persistent terminals", 1, true), vim.inspect(notices))
 
   -- Menu: shared actions, no Pin.
   terminals.menu(buf)
@@ -523,45 +524,77 @@ local function native_checks(terminals)
   wait_for("native terminal selected again", function() return api.nvim_get_current_buf() == buf end)
   assert(vim.b[buf].renorm_browsing == nil)
 
-  -- Mixed split: saving falls back to the file member and never stores the
-  -- native terminal, while restoring keeps the split.
+  -- Layout stores each temporary terminal identity and manual name, then
+  -- restores a fresh shell in the same position.
+  local file = vim.fn.fnamemodify("native-layout.txt", ":p")
+  vim.fn.writefile({ "seed" }, file)
+  vim.b[buf].renorm_name = "Persisted"
+  local native_id = vim.b[buf].renorm_native_id
+  local old_channel = vim.bo[buf].channel
   vim.cmd.edit({ args = { file } })
   terminals.click(buf)
   assert(terminals.save_layout())
   local saved = layout()
   local encoded = vim.json.encode(saved)
-  assert(#saved.tabs > 0, "mixed split was pruned")
-  assert(not encoded:find("term://", 1, true) and not encoded:find("renorm_native", 1, true))
-  terminals.load_layout()
-  wait_for("saved file restored beside the discarded native view", function()
-    return api.nvim_buf_get_name(api.nvim_get_current_buf()) == file
-  end)
-  assert(alive(buf) and #vim.fn.win_findbuf(buf) == 0)
-
-  -- Native-only view prunes its split and produces no layout reference.
-  terminals.hide_terminal(buf)
-  for _, candidate in ipairs(api.nvim_list_bufs()) do
-    if candidate ~= buf and terminals.file_buffer(candidate) then
-      api.nvim_buf_delete(candidate, { force = true })
+  assert(encoded:find(native_id, 1, true), encoded)
+  assert(encoded:find("Persisted", 1, true), encoded)
+  assert(encoded:find('"native"', 1, true), encoded)
+  api.nvim_buf_delete(buf, { force = true })
+  wait_for("saved native terminal removed for close emulation", function() return not api.nvim_buf_is_valid(buf) end)
+  vim.fn.writefile({ vim.json.encode(saved) }, vim.env.RENORM_WORKSPACE_STATE .. "/layout.json")
+  for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+    if api.nvim_win_get_config(win).relative == "" then
+      api.nvim_set_current_win(win)
+      break
     end
   end
-  terminals.click(buf)
-  assert(#vim.fn.win_findbuf(buf) > 0)
+  vim.cmd.enew()
+  terminals.load_layout()
+  local restored
+  wait_for("fresh temporary shell restored in the saved layout", function()
+    for _, candidate in ipairs(api.nvim_list_bufs()) do
+      if vim.b[candidate].renorm_native_id == native_id and vim.bo[candidate].buftype == "terminal" then
+        restored = candidate
+        return alive(candidate)
+      end
+    end
+  end)
+  assert(restored and vim.bo[restored].channel ~= old_channel)
+  assert(terminals.name(restored) == "Persisted")
+  assert(#vim.fn.win_findbuf(restored) > 0)
+  buf = restored
+
+  -- Background temporary tabs keep their identity in tab_order without a
+  -- split reference.
+  terminals.hide_terminal(buf)
   assert(terminals.save_layout())
   saved = layout()
-  assert(#saved.tabs == 0 and #saved.files == 0, vim.json.encode(saved))
-  assert(not vim.json.encode(saved):find("terminal", 1, true))
+  assert(#saved.tabs == 0, vim.json.encode(saved))
+  assert(vim.json.encode(saved):find(native_id, 1, true))
+  local hidden
+  for _, candidate in ipairs(api.nvim_list_bufs()) do
+    if vim.b[candidate].renorm_native_id == native_id then hidden = candidate; break end
+  end
+  assert(hidden and alive(hidden))
+  buf = hidden
 
   -- Explicit close kills the process and removes the tab once.
   terminals.close(buf)
   wait_for("native terminal closed", function() return not api.nvim_buf_is_valid(buf) end)
-  assert(terminals.native_count() == 0)
+  assert(native_count() == 0)
 
   -- Natural shell exit removes a RenormTerm-created terminal tab.
+  for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+    vim.w[win].snacks_layout = nil
+    if api.nvim_win_get_config(win).relative == "" then
+      api.nvim_set_current_win(win)
+    end
+  end
+  vim.cmd.enew()
   buf = create()
   api.nvim_chan_send(vim.bo[buf].channel, "exit\n")
   wait_for("native terminal removed after shell exit", function() return not api.nvim_buf_is_valid(buf) end)
-  assert(terminals.native_count() == 0)
+  assert(native_count() == 0)
 
   -- Raw :terminal keeps Neovim's own behavior after the process exits.
   vim.cmd.terminal({ args = { "/bin/sh" } })
@@ -579,11 +612,11 @@ local function native_checks(terminals)
   -- Repeated creation and cleanup.
   for _ = 1, 2 do
     buf = create()
-    assert(terminals.native_count() == 1)
+    assert(native_count() == 1)
     terminals.close(buf)
     wait_for("repeated native close", function() return not api.nvim_buf_is_valid(buf) end)
   end
-  assert(terminals.native_count() == 0)
+  assert(native_count() == 0)
 
   -- Mixed persistent and native terminals share the tab model but not state.
   local legacy, dynamic = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccccccccc"
@@ -617,12 +650,12 @@ local function native_checks(terminals)
   terminals.menu(dynamic_buf)
   wait_for("persistent tab menu", function() return vim.bo.filetype == "renorm_context_menu" end)
   local persistent_menu = table.concat(api.nvim_buf_get_lines(0, 0, -1, false), "\n")
-  assert(persistent_menu:find("Pin", 1, true) and persistent_menu:find("Working Directory", 1, true))
+  assert(not persistent_menu:find("Pin", 1, true) and persistent_menu:find("Working Directory", 1, true))
   api.nvim_feedkeys(api.nvim_replace_termcodes("<Esc>", true, false, true), "mx", false)
   wait_for("persistent tab menu closed", function() return vim.bo.filetype ~= "renorm_context_menu" end)
 
   buf = create()
-  assert(terminals.native_count() == 1)
+  assert(native_count() == 1)
   wait_for("persistent tab parked beside the native terminal", function()
     return placeholder(dynamic) ~= nil
   end)
@@ -636,8 +669,13 @@ local function native_checks(terminals)
   local devicons = require("nvim-web-devicons")
   assert(devicons.get_icon("probe.lua", nil, { default = true }))
 
-  -- Tab icons are a persisted setting; the global stays the runtime source.
+  -- Tab icons are enabled by default and remain a persisted setting.
   local settings = require("renorm.settings")
+  settings.load()
+  assert(vim.g.renorm_tab_icons == true)
+  assert(settings.set(false))
+  assert(vim.trim(table.concat(vim.fn.readfile(settings.path()), "\n")) == "off")
+  vim.g.renorm_tab_icons = nil
   settings.load()
   assert(not (vim.g.renorm_tab_icons == true or vim.g.renorm_tab_icons == 1))
   assert(settings.set(true))
@@ -646,25 +684,41 @@ local function native_checks(terminals)
   vim.g.renorm_tab_icons = nil
   settings.load()
   assert(vim.g.renorm_tab_icons == true)
-  assert(settings.set(false))
-  assert(vim.trim(table.concat(vim.fn.readfile(settings.path()), "\n")) == "off")
-  vim.g.renorm_tab_icons = nil
   settings.command({ args = "" })
-  assert(vim.g.renorm_tab_icons == true)
-  settings.command({ args = "off" })
   assert(not (vim.g.renorm_tab_icons == true or vim.g.renorm_tab_icons == 1))
+  settings.command({ args = "on" })
+  assert(vim.g.renorm_tab_icons == true)
   vim.g.renorm_tab_icons = nil
+  settings.load()
+  assert(vim.g.renorm_tab_icons == true)
 
-  -- Tab presentation: text indicators by default, icons only on request.
-  vim.g.renorm_tab_icons = nil
-  assert(terminals.tab_label(buf) == "Terminal")
+  -- Text fallback remains available and terminal tabs are distinguishable.
+  vim.g.renorm_tab_icons = false
+  assert(terminals.tab_label(buf) == terminals.name(buf))
   assert(terminals.tab_label(dynamic_buf):sub(1, 4) == "[P] ")
-  assert(not terminals.tab_label(dynamic_buf):find("⚑", 1, true))
   assert(not terminals.name(dynamic_buf):find("[P]", 1, true))
   assert(terminals.tab_icon({ type = "" }) == "")
   assert(terminals.tab_icon({ type = "terminal" }) == "")
 
-  -- Pin state is independent of the name and survives a long title.
+  -- Icon mode reserves exactly one type icon, including for hidden tabs.
+  vim.g.renorm_tab_icons = true
+  local native_icon = terminals.tab_label(buf)
+  assert(native_icon:sub(1, #"\u{f120} ") == "\u{f120} ", native_icon)
+  local persistent_icon = terminals.tab_label(dynamic_buf)
+  assert(persistent_icon:sub(1, #"\u{f233} ") == "\u{f233} ", persistent_icon)
+  assert(not persistent_icon:find("[P]", 1, true))
+  assert(terminals.tab_icon({ type = "terminal" }) == "")
+  assert(terminals.tab_icon({ bufnr = buf }) == "")
+  assert(terminals.tab_icon({ bufnr = dynamic_buf }) == "")
+  assert(terminals.tab_icon({ path = "renorm-terminal://" .. dynamic, type = "nofile" }) == "")
+  terminals.hide_terminal(dynamic_buf)
+  assert(terminals.tab_icon({ bufnr = dynamic_buf }) == "")
+  assert(terminals.tab_icon({ path = "renorm-terminal://" .. dynamic, type = "nofile" }) == "")
+  vim.cmd.redrawtabline()
+  local rendered = api.nvim_eval_statusline(vim.o.tabline, { use_tabline = true }).str
+  assert(rendered:find("\u{f233} ", 1, true), rendered)
+
+  -- Long titles do not hide type icons or truncation.
   local long_title = "OC | Navigation integration with a very long plan title"
   vim.b[dynamic_buf].term_title = long_title
   api.nvim_exec_autocmds("TermRequest", {
@@ -672,26 +726,17 @@ local function native_checks(terminals)
   })
   vim.fn.writefile({ vim.json.encode({
     { id = legacy, name = "My Task", created = 1 },
-    { id = dynamic, name = "Terminal 2", default_name = "Terminal 2", name_auto = true,
-      pinned = true, created = 2 },
+    { id = dynamic, name = "Terminal 2", default_name = "Terminal 2", name_auto = true, created = 2 },
   }) }, vim.env.RENORM_WORKSPACE_STATE .. "/terminals.json")
   terminals.refresh()
-  wait_for("pinned persistent terminal refreshed", function()
-    return terminals.name(dynamic_buf) ~= nil and terminals.name(dynamic_buf):find("⚑", 1, true)
+  wait_for("persistent terminal refreshed", function()
+    return terminals.name(dynamic_buf) ~= nil
   end)
-  local pinned = terminals.tab_label(dynamic_buf)
-  assert(pinned:sub(1, 4) == "[P] " and vim.endswith(pinned, " ⚑"), pinned)
-  assert(pinned:find("…", 1, true) and vim.fn.strdisplaywidth(pinned) <= 60, pinned)
-  assert(not terminals.name(dynamic_buf):find("[P]", 1, true))
-  vim.cmd.redrawtabline()
-  local rendered = api.nvim_eval_statusline(vim.o.tabline, { use_tabline = true }).str
-  assert(rendered:find("[P] ", 1, true), rendered)
-  assert(rendered:find("⚑", 1, true), rendered)
-  local component = vim.iter(require("bufferline.state").visible_components):find(function(entry)
-    return entry.id == dynamic_buf
-  end)
-  assert(component and component.length >= vim.fn.strdisplaywidth(pinned))
-  -- Rename prompts show the stored name, never the presentation markers.
+  vim.g.renorm_tab_icons = true
+  local fitted = terminals.tab_label(dynamic_buf)
+  assert(fitted:sub(1, #"\u{f233} ") == "\u{f233} ", fitted)
+  assert(fitted:find("…", 1, true) and vim.fn.strdisplaywidth(fitted) <= 60, fitted)
+  -- Rename prompts show the stored name, never presentation markers.
   legacy_buf = placeholder(legacy)
   assert(legacy_buf)
   terminals.rename(legacy_buf)
@@ -701,22 +746,6 @@ local function native_checks(terminals)
   local rename_value = api.nvim_buf_get_lines(0, 0, 1, false)[1]
   assert(rename_value == "My Task", rename_value)
   answer_input(nil)
-
-  -- Icon mode keeps the same fitted structure with type icons.
-  vim.g.renorm_tab_icons = true
-  local native_icon = terminals.tab_label(buf)
-  assert(native_icon:sub(1, #"\u{f120} ") == "\u{f120} ", native_icon)
-  local icon_pinned = terminals.tab_label(dynamic_buf)
-  assert(icon_pinned:sub(1, #"\u{f233} ") == "\u{f233} ", icon_pinned)
-  assert(vim.endswith(icon_pinned, " ⚑"), icon_pinned)
-  assert(icon_pinned:find("…", 1, true) and vim.fn.strdisplaywidth(icon_pinned) <= 60, icon_pinned)
-  assert(not icon_pinned:find("[P]", 1, true))
-  assert(terminals.tab_icon({ type = "terminal" }) == "")
-  assert(terminals.tab_icon({ type = "" }) == nil)
-  vim.cmd.redrawtabline()
-  rendered = api.nvim_eval_statusline(vim.o.tabline, { use_tabline = true }).str
-  assert(rendered:find("\u{f233} ", 1, true), rendered)
-  assert(not rendered:find("[P] ", 1, true), rendered)
 
   -- Files use the bundled provider's icon ahead of the fitted name.
   local icon_path = vim.fn.fnamemodify("icon-check.lua", ":p")
@@ -744,7 +773,6 @@ local function native_checks(terminals)
     return vim.b[api.nvim_get_current_buf()].renorm_terminal_id == dynamic
   end)
   dynamic_buf = api.nvim_get_current_buf()
-  assert(terminals.name(dynamic_buf):find("⚑", 1, true))
   terminals.action("history")
   wait_for("persistent history uses the existing viewer", function()
     return vim.bo.filetype == "renorm_history"
@@ -752,20 +780,33 @@ local function native_checks(terminals)
   vim.api.nvim_feedkeys("q", "mx", false)
   wait_for("persistent history closed", function() return vim.bo.filetype ~= "renorm_history" end)
 
-  -- The layout keeps the persistent reference, not the native buffer.
+  -- The layout keeps both the persistent and temporary terminal references.
   assert(terminals.save_layout())
   saved = layout()
-  assert(vim.json.encode(saved):find('"id":' .. vim.json.encode(dynamic), 1, true)
-    or vim.json.encode(saved):find(dynamic, 1, true))
-  assert(not vim.json.encode(saved):find("term://", 1, true))
+  local mixed = vim.json.encode(saved)
+  assert(mixed:find(dynamic, 1, true))
+  assert(mixed:find(vim.b[buf].renorm_native_id, 1, true))
+  assert(not mixed:find("term://", 1, true))
+  for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+    if api.nvim_win_get_config(win).relative == "" then
+      api.nvim_set_current_win(win)
+      break
+    end
+  end
+  vim.cmd.enew()
   terminals.load_layout()
-  wait_for("persistent terminal restored without the native terminal", function()
-    return vim.b[api.nvim_get_current_buf()].renorm_terminal_id == dynamic
+  local restored_persistent
+  wait_for("persistent terminal restored", function()
+    for _, candidate in ipairs(api.nvim_list_bufs()) do
+      if vim.b[candidate].renorm_terminal_id == dynamic then
+        restored_persistent = candidate
+        return true
+      end
+    end
   end)
-  assert(not vim.b[api.nvim_get_current_buf()].renorm_native)
-  local restored_name = terminals.name(api.nvim_get_current_buf())
+  dynamic_buf = restored_persistent
+  local restored_name = terminals.name(dynamic_buf)
   assert(restored_name:find("OC | Navigation integration", 1, true), restored_name)
-  assert(vim.endswith(restored_name, "⚑"), restored_name)
   assert(alive(buf))
   terminals.close(buf)
   wait_for("native terminal closed after the mixed check", function()
@@ -890,22 +931,8 @@ local function native_quit_check(terminals, mode)
   terminals.refresh()
   wait("terminal state refreshed", function() return terminals.save_layout() end)
   create()
-  if mode == "decreased" then
-    local second = create()
-    terminals.close(second)
-    wait("second native terminal closed", function() return not api.nvim_buf_is_valid(second) end)
-  end
-  local options = { modified = terminals.modified(), discard = true,
-    native = mode == "decreased" and 2 or terminals.native_count() }
+  local options = { modified = terminals.modified(), discard = true }
   assert(terminals.quit(vim.json.encode(options)) == 1)
-  if mode == "late" then
-    -- A terminal created before the scheduled revalidation must abort qa.
-    local late = create()
-    vim.wait(1000, function() return false end)
-    assert(api.nvim_buf_is_valid(late))
-    print("Late terminal blocked the quit.")
-    return
-  end
   vim.wait(5000, function() return false end)
   io.stderr:write("confirmed quit did not exit the editor\n")
   vim.cmd.cquit()

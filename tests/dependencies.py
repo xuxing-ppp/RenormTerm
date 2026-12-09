@@ -300,18 +300,18 @@ class DependencyTests(unittest.TestCase):
             self.assertEqual(shell.read_bytes(), app.HOOK)
 
     def test_brew_plan_installs_each_missing_formula(self):
-        tmux = self.tool(self.public / "tmux", "tmux 3.8")
-        self.deps.names = ["tmux"]
-        self.deps.packages = {"tmux": None}
+        fzf = self.tool(self.public / "fzf", "fzf 0.75.0")
+        self.deps.names = ["fzf"]
+        self.deps.packages = {"fzf": None}
         self.deps.libraries = {"utf8proc": "fixture"}
-        self.deps.brew = {"tmux": "tmux", "utf8proc": "utf8proc"}
+        self.deps.brew = {"fzf": "fzf", "utf8proc": "utf8proc"}
         options = SimpleNamespace(mode="auto", dep=[], update=False, local=False, dry_run=False)
         with patch.object(app.host, "DARWIN", True), \
                 patch.object(app.renorm_deps, "Dependencies", return_value=self.deps), \
                 patch.object(app, "check_multiplexer_switch"), \
                 patch.object(self.deps, "scan", return_value=({"utf8proc": None}, set())), \
-                patch.object(self.deps, "candidates", return_value=[tmux]), \
-                patch.object(self.deps, "check", return_value=("tmux 3.8", "")), \
+                patch.object(self.deps, "candidates", return_value=[fzf]), \
+                patch.object(self.deps, "check", return_value=("fzf 0.75.0", "")), \
                 patch.object(self.deps, "verify"), patch("ctypes.CDLL"), \
                 patch.object(renorm_brew, "available", return_value=True), \
                 patch.object(renorm_brew, "formula_version", return_value="3.8"), \
@@ -319,8 +319,8 @@ class DependencyTests(unittest.TestCase):
                 patch.object(renorm_brew, "install") as install, \
                 patch.object(sys.stdin, "isatty", return_value=False), redirect_stdout(io.StringIO()):
             _, selected, _, _ = app.dependency_plan(options)
-        self.assertEqual([call.args[1] for call in install.call_args_list], ["tmux", "utf8proc"])
-        self.assertEqual(selected.get("tmux"), tmux)
+        self.assertEqual([call.args[1] for call in install.call_args_list], ["fzf", "utf8proc"])
+        self.assertEqual(selected.get("fzf"), fzf)
 
     def test_brew_records_only_planned_new_formulae(self):
         before = {"existing": ["1"]}

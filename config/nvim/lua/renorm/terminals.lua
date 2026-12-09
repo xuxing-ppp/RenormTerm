@@ -3,7 +3,7 @@ local api = vim.api
 local dialog = require("renorm.dialog")
 local welcome = require("renorm.welcome")
 local workspace = vim.env.RENORM_WORKSPACE
-local terminal_buffers, records, order = {}, {}, {}
+local terminal_buffers, native_buffers, records, order = {}, {}, {}, {}
 local attach_pending, restoring, zoom
 local recent, members = {}, {}
 local unzoom, choose_client, reconcile_layout, file_label
@@ -30,6 +30,10 @@ end
 local function native(buf)
   return type(buf) == "number" and api.nvim_buf_is_valid(buf) and vim.bo[buf].buflisted
     and vim.bo[buf].buftype == "terminal" and not vim.b[buf].renorm_terminal_id
+end
+
+local function native_id(buf)
+  return api.nvim_buf_is_valid(buf) and vim.b[buf].renorm_native_id or nil
 end
 
 -- Any live terminal that can accept input. Liveness is tracked from TermClose
@@ -240,7 +244,7 @@ local function sync_views()
       local win = windows[buf]
       if not win then
         if job then reset_view(id, buf) end
-      elseif records[id] and not job and not vim.b[buf].renorm_closed then
+      elseif records[id] and records[id].available ~= false and not job and not vim.b[buf].renorm_closed then
         vim.bo[buf].buftype = ""
         job = api.nvim_buf_call(buf, function()
           return vim.fn.jobstart({ vim.env.RENORM_ENTRY, "_terminal_client", id }, { term = true })
@@ -354,19 +358,17 @@ local function display_name(buf)
     local row = records[id]
     if not row then return nil end
     local manual = not row.name_auto and title_text(row.name)
-    return manual or dynamic_title(buf) or title_text(row.name) or "Terminal", row.pinned
+    return manual or dynamic_title(buf) or title_text(row.name) or "Terminal"
   end
-  if native(buf) then return native_label(buf), false end
+  if native(buf) then return native_label(buf) end
 end
 
 function M.name(buf)
-  local label, pinned = display_name(buf)
-  if not label then return nil end
-  return label .. (pinned and " ⚑" or "")
+  return display_name(buf)
 end
 
--- Presentation only. The terminal type icon/prefix and the Pin flag are never
--- part of the terminal name, records, identifiers or layout references.
+-- Presentation only. The terminal type icon/prefix is never part of the
+-- terminal name, records, identifiers or layout references.
 local NATIVE_ICON = "\u{f120}"
 local PERSISTENT_ICON = "\u{f233}"
 
@@ -446,17 +448,15 @@ function M.tab_label(buf)
   local budget = tab_budget(buf)
   local id = identifier(buf)
   if id or native(buf) then
-    local label, pinned = display_name(buf)
-    label = label or "Terminal"
+    local label = display_name(buf) or "Terminal"
     local prefix = ""
     if id then
       prefix = tab_icons() and (PERSISTENT_ICON .. " ") or "[P] "
     elseif tab_icons() then
       prefix = NATIVE_ICON .. " "
     end
-    local suffix = pinned and " ⚑" or ""
-    local room = math.max(1, budget - vim.fn.strdisplaywidth(prefix) - vim.fn.strdisplaywidth(suffix))
-    return prefix .. truncate.title(label, room) .. suffix
+    local room = math.max(1, budget - vim.fn.strdisplaywidth(prefix))
+    return prefix .. truncate.title(label, room)
   end
   local name = api.nvim_buf_get_name(buf)
   local shown = name ~= "" and vim.fn.fnamemodify(name, ":t") or "[No Name]"
@@ -471,7 +471,12 @@ end
 -- Terminal glyphs live in the fitted label. Files keep Bufferline's optional
 -- icon provider; text-only mode disables icons entirely.
 function M.tab_icon(opts)
-  if not tab_icons() or opts.type == "terminal" then return "" end
+  if not tab_icons() then return "" end
+  if opts.type == "terminal"
+      or (type(opts.path) == "string" and opts.path:sub(1, 18) == "renorm-terminal://")
+      or (type(opts.bufnr) == "number" and (identifier(opts.bufnr) or native(opts.bufnr))) then
+    return ""
+  end
 end
 
 local function default_sort(a, b)
@@ -544,6 +549,11 @@ function M.select(id, remote)
   end
   local buf = terminal_buffers[id]
   if not buf or not api.nvim_buf_is_valid(buf) then return 0 end
+  if records[id] and records[id].available == false then
+    vim.notify("Persistent terminals require tmux. Enable Persistent Terminals in RenormTerm Manager.",
+      vim.log.levels.WARN)
+    return 0
+  end
   if vim.b[buf].renorm_closed and records[id] then
     buf = reset_view(id, buf)
   end
@@ -616,7 +626,7 @@ local function new_terminal(direction)
   local target = editor_window()
   local python = package.loaded["venv-selector"]
   local venv = python and python.venv()
-  call({ "_terminal_new", workspace, venv or "" }, function(id)
+  call({ "_terminal_new", workspace, venv or "", default_shell() }, function(id)
     refresh(function()
       local destination = main(target) and target or editor_window()
       if not destination then return end
@@ -627,17 +637,70 @@ local function new_terminal(direction)
   end)
 end
 
-local function native_command()
-  local config = vim.env.RENORM_CONFIG
-  if config then
-    local rc = vim.fs.dirname(config) .. "/shell/rc.bash"
-    if vim.fn.filereadable(rc) == 1 then return { "bash", "--rcfile", rc, "-i" }, rc end
-  end
-  return vim.split(vim.o.shell, "%s+", { trimempty = true })
+local function default_shell()
+  local shell = vim.env.SHELL
+  if not shell or shell == "" then shell = vim.o.shell end
+  return shell
 end
 
--- A native terminal is an ordinary Neovim terminal buffer. It has no id, no
--- registry record and no Shell marker; only the tab model and display name.
+local function shell_command()
+  local shell = default_shell()
+  local root = vim.env.RENORM_CONFIG and vim.fs.dirname(vim.env.RENORM_CONFIG)
+  local env = {}
+  if root then env.RENORM_ROOT = root end
+  local name = vim.fs.basename(shell)
+  if name == "bash" and root then
+    local rc = root .. "/shell/rc.bash"
+    if vim.fn.filereadable(rc) == 1 then return { shell, "--rcfile", rc, "-i" }, env end
+  elseif name == "zsh" and root then
+    env.RENORM_USER_ZDOTDIR = vim.env.ZDOTDIR or ""
+    env.RENORM_USER_ZDOTDIR_SET = vim.env.ZDOTDIR and "1" or "0"
+    env.ZDOTDIR = root .. "/shell/zsh"
+  end
+  return { shell, "-i" }, env
+end
+
+local function next_native_id()
+  return "n" .. vim.fn.getpid() .. "-" .. vim.uv.hrtime()
+end
+
+local function spawn_native(ref, win, enter)
+  local id = ref.native or next_native_id()
+  local existing = native_buffers[id]
+  if existing and api.nvim_buf_is_valid(existing) then
+    if win then api.nvim_win_set_buf(win, existing) end
+    if enter then vim.cmd.startinsert() end
+    return existing
+  end
+  local buf = api.nvim_create_buf(true, false)
+  vim.b[buf].renorm_native = true
+  vim.b[buf].renorm_native_id = id
+  vim.b[buf].renorm_name = ref.name
+  native_buffers[id] = buf
+  vim.bo[buf].bufhidden = "hide"
+  vim.bo[buf].scrollback = 10000
+  if win then api.nvim_win_set_buf(win, buf) end
+  local command, env = shell_command()
+  env.RENORM_WORKSPACE = workspace
+  local python = package.loaded["venv-selector"]
+  local venv = python and python.venv()
+  if venv and venv ~= "" then env.RENORM_PYTHON_ENV = venv end
+  local options = { cwd = require("renorm.project").root(), env = env }
+  local ok, job = pcall(api.nvim_buf_call, buf, function()
+    return vim.fn.termopen(command, options)
+  end)
+  if not ok or type(job) ~= "number" or job <= 0 then
+    native_buffers[id] = nil
+    if api.nvim_buf_is_valid(buf) then api.nvim_buf_delete(buf, { force = true }) end
+    vim.notify(ok and "Could not start the terminal" or tostring(job), vim.log.levels.ERROR)
+    return
+  end
+  if win then track(win) end
+  M.schedule_save()
+  if enter then vim.cmd.startinsert() end
+  return buf
+end
+
 local function native_terminal(direction)
   if not workspace then
     vim.notify("Open a RenormTerm workspace to start a terminal", vim.log.levels.WARN)
@@ -651,34 +714,7 @@ local function native_terminal(direction)
     win = split(direction, welcome.empty())
     if not win then return end
   end
-  local buf = api.nvim_create_buf(true, false)
-  api.nvim_win_set_buf(win, buf)
-  vim.bo[buf].bufhidden = "hide"
-  vim.bo[buf].scrollback = 10000
-  local command, rc = native_command()
-  local env = {}
-  if rc and not vim.env.RENORM_ROOT then
-    env.RENORM_ROOT = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(rc)))
-  end
-  local python = package.loaded["venv-selector"]
-  local venv = python and python.venv()
-  if venv and venv ~= "" then env.RENORM_PYTHON_ENV = venv end
-  local options = { cwd = require("renorm.project").root() }
-  -- Neovim rejects an empty env table (E475); inherit the editor environment.
-  if next(env) then options.env = env end
-  local ok, job = pcall(api.nvim_buf_call, buf, function()
-    return vim.fn.termopen(command, options)
-  end)
-  if not ok or type(job) ~= "number" or job <= 0 then
-    if api.nvim_buf_is_valid(buf) then api.nvim_buf_delete(buf, { force = true }) end
-    if win ~= target and api.nvim_win_is_valid(win) then pcall(api.nvim_win_close, win, true) end
-    vim.notify(ok and "Could not start the terminal" or tostring(job), vim.log.levels.ERROR)
-    return
-  end
-  vim.b[buf].renorm_native = true
-  track(win)
-  M.schedule_save()
-  vim.cmd.startinsert()
+  spawn_native({}, win, true)
 end
 
 local close_files
@@ -778,15 +814,6 @@ local function history(buf, entry_mode)
     return native_history()
   end
   vim.notify("Terminal history requires a focused terminal", vim.log.levels.INFO)
-end
-
-function M.pin(buf)
-  buf = type(buf) == "number" and buf or api.nvim_get_current_buf()
-  local id = identifier(buf)
-  if id then return call({ "_terminal_pin", id }, M.refresh) end
-  if native(buf) then
-    vim.notify("Pin is available only for persistent terminals.", vim.log.levels.INFO)
-  end
 end
 
 function M.rename(buf)
@@ -891,16 +918,6 @@ function M.modified()
   return vim.json.encode(modified)
 end
 
--- Number of terminal processes whose exit destroys work when the workspace
--- closes. Liveness comes from TermClose, so this never inspects processes.
-function M.native_count()
-  local count = 0
-  for _, buf in ipairs(api.nvim_list_bufs()) do
-    if native(buf) and not vim.b[buf].renorm_closed then count = count + 1 end
-  end
-  return count
-end
-
 function M.save(input)
   local expected = vim.json.decode(input)
   if M.modified() ~= expected then return 0 end
@@ -910,13 +927,8 @@ function M.save(input)
   return 1
 end
 
--- The approved native-terminal count comes from the backend confirmation.
--- Growth after that point aborts the quit; exits are safe.
 local function quit_input_unchanged(options)
-  if M.modified() ~= options.modified then return false end
-  local approved = options.native
-  if approved == nil or approved == vim.NIL then return true end
-  return M.native_count() <= approved
+  return M.modified() == options.modified
 end
 
 function M.quit(input)
@@ -951,6 +963,8 @@ local function reference(buf)
   local id = identifier(buf)
   local name = api.nvim_buf_get_name(buf)
   if id then return { id = id } end
+  local native = native_id(buf)
+  if native then return { native = native, name = title_text(vim.b[buf].renorm_name) } end
   if name ~= "" and M.file_buffer(buf) then return { file = name } end
 end
 
@@ -968,15 +982,7 @@ function M.save_layout()
       local ref = reference(member)
       if ref then refs[#refs + 1] = ref end
     end
-    local data = reference(buf)
-    if not data and native(buf) then
-      -- Native terminals are never restored. Keep the split only when another
-      -- tab can take its place; a native-only view is pruned.
-      local candidate = refs[1]
-      if not candidate then return end
-      data = candidate.id and { id = candidate.id } or { file = candidate.file }
-    end
-    data = data or {}
+    local data = reference(buf) or {}
     if data.file then data.cursor = api.nvim_win_get_cursor(win) end
     data.members = refs
     return { "leaf", data, size and size[1] or api.nvim_win_get_width(win),
@@ -994,14 +1000,11 @@ function M.save_layout()
   end
   vim.fn.mkdir(vim.fs.dirname(file), "p", 448)
   local temp = file .. "." .. vim.fn.getpid()
-  local snapshot = { version = 3, tabs = tabs, files = files, tree = require("renorm.files").snapshot(),
-    previews = require("renorm.preview").snapshot() }
-  if #tab_order > 0 then
-    snapshot.tab_order = {}
-    for _, buf in ipairs(ordered_tabs()) do
-      local ref = reference(buf)
-      if ref then snapshot.tab_order[#snapshot.tab_order + 1] = ref end
-    end
+  local snapshot = { version = 4, tabs = tabs, files = files, tree = require("renorm.files").snapshot(),
+    previews = require("renorm.preview").snapshot(), tab_order = {} }
+  for _, buf in ipairs(ordered_tabs()) do
+    local ref = reference(buf)
+    if ref then snapshot.tab_order[#snapshot.tab_order + 1] = ref end
   end
   local ok = vim.fn.writefile({ vim.json.encode(snapshot) }, temp, "s") == 0 and vim.uv.fs_rename(temp, file)
   if not ok then
@@ -1032,6 +1035,11 @@ function M.load_layout(restore_previews)
   local function resolve(data)
     if type(data) ~= "table" then return end
     if data.id then return terminal_buffers[data.id] end
+    if data.native then
+      local buf = native_buffers[data.native]
+      if buf and api.nvim_buf_is_valid(buf) then return buf end
+      return spawn_native({ native = data.native, name = data.name }, nil, false)
+    end
     return restore_file(data.file)
   end
   local function build(node, win, vertically_split)
@@ -1060,9 +1068,14 @@ function M.load_layout(restore_previews)
     end
     for i, child in ipairs(data) do build(child, wins[i], vertically_split or #data > 1 and kind == "col") end
   end
-  local loaded = pcall(function()
+  local loaded, load_error = pcall(function()
     vim.cmd.tabonly()
     vim.cmd.only()
+    for _, ref in ipairs(type(info.tab_order) == "table" and info.tab_order or {}) do
+      if type(ref) == "table" and ref.native then
+        spawn_native({ native = ref.native, name = ref.name }, nil, false)
+      end
+    end
     for _, name in ipairs(info.files or {}) do restore_file(name) end
     for i, tab in ipairs(info.tabs or {}) do
       if i > 1 then
@@ -1074,6 +1087,7 @@ function M.load_layout(restore_previews)
     tab_order = {}
     for _, ref in ipairs(type(info.tab_order) == "table" and info.tab_order or {}) do
       local buf = type(ref) == "table" and (ref.id and terminal_buffers[ref.id]
+        or ref.native and native_buffers[ref.native]
         or type(ref.file) == "string" and vim.fn.bufnr(ref.file)) or nil
       if buf and buf > 0 and is_tab(buf) and not vim.tbl_contains(tab_order, buf) then
         tab_order[#tab_order + 1] = buf
@@ -1086,7 +1100,7 @@ function M.load_layout(restore_previews)
   if restore_previews then require("renorm.preview").restore(info.previews) end
   restoring = false
   track(editor_window())
-  if not loaded then vim.notify("Could not restore the editor layout", vim.log.levels.WARN) end
+  if not loaded then vim.notify("Could not restore the editor layout: " .. tostring(load_error), vim.log.levels.WARN) end
   welcome.update()
   sync_later()
 end
@@ -1331,7 +1345,6 @@ function M.action(id, token)
     terminal_below = function() native_terminal("below") end,
     terminal_persistent = new_terminal,
     history = function() history() end,
-    terminal_pin = M.pin,
     split_right = function() split("right") end,
     split_below = function() split("below") end,
     save_file = save_current,
@@ -1545,7 +1558,6 @@ function M.menu(buf, mouse)
     local id = identifier(buf)
     if id and records[id] then
       add("r", "Rename", function() M.rename(buf) end)
-      add("p", records[id].pinned and "Unpin" or "Pin", function() M.pin(buf) end)
       add("Y", "Copy Working Directory", function()
         call({ "_terminal_cwd", id }, function(path) if path ~= "" then files.copy(path, false) end end)
       end)
@@ -1833,6 +1845,8 @@ function M.setup()
     end
   end })
   api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, { callback = function(event)
+    local native = native_id(event.buf)
+    if native and native_buffers[native] == event.buf then native_buffers[native] = nil end
     local position = vim.fn.index(tab_order, event.buf)
     if position >= 0 then table.remove(tab_order, position + 1) end
     for _, list in pairs(members) do

@@ -138,7 +138,7 @@ local plugins = {
       persist_buffer_sort = false,
       show_buffer_close_icons = true,
       -- RenormTerm fits every tab label to a display-width budget so the type
-      -- indicator and Pin flag survive; Bufferline's own truncation would cut
+      -- indicator survives; Bufferline's own truncation would cut
       -- them or drop the file extension. Its duplicate-name prefixes are
       -- derived from fitted labels, so duplicate file basenames are
       -- disambiguated in tab_label instead.

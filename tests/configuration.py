@@ -68,10 +68,10 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue({"node", "npm"} <= self.catalog.required_tools(config, "linux"))
 
     def test_tool_usage_includes_core_and_language_runtime(self):
-        config = self.catalog.default_config()
+        config = self.catalog.preset_config("recommended")
         config["languages"]["python"]["lsp"] = True
         usage = self.catalog.tool_usage(config)
-        self.assertIn("Persistent terminals", usage["tmux"])
+        self.assertIn("Persistent Terminals", usage["tmux"])
         self.assertIn("Core editor", usage["nvim"])
         self.assertIn("Python LSP", usage["pyright"])
         self.assertIn("Python LSP runtime", usage["node"])
@@ -125,10 +125,12 @@ class CatalogTests(unittest.TestCase):
             self.assertNotIn(name, required)
         self.assertNotIn("timg", required)
         self.assertNotIn("timg", self.catalog.required_tools(minimal, "linux"))
+        self.assertNotIn("tmux", required)
+        self.assertNotIn("tmux", self.catalog.required_tools(minimal, "linux"))
 
         recommended = self.catalog.preset_config("recommended")
         required = self.catalog.required_tools(recommended, "linux")
-        self.assertTrue({"termpdf", "lazygit", "git"} <= required)
+        self.assertTrue({"termpdf", "lazygit", "git", "tmux"} <= required)
         for name in ("pandoc", "typst", "tinymist", "gh", "pyright"):
             self.assertNotIn(name, required)
         self.assertIn("timg", required)
@@ -136,7 +138,19 @@ class CatalogTests(unittest.TestCase):
         full = self.catalog.preset_config("full")
         required = self.catalog.required_tools(full, "linux")
         self.assertTrue({"pandoc", "pyright", "clangd", "ruff", "node", "npm",
-                         "typst", "tinymist", "gh"} <= required)
+                         "typst", "tinymist", "gh", "tmux"} <= required)
+
+    def test_missing_new_feature_inherits_the_preset_default(self):
+        self.assertTrue(self.catalog.normalized({
+            "version": 1, "preset": "recommended", "features": {},
+        })["features"]["persistent_terminals"])
+        self.assertFalse(self.catalog.normalized({
+            "version": 1, "preset": "minimal", "features": {},
+        })["features"]["persistent_terminals"])
+        self.assertTrue(self.catalog.normalized({
+            "version": 1, "preset": "recommended",
+            "features": {"persistent_terminals": False},
+        })["features"]["persistent_terminals"] is False)
 
     def test_preview_features_keep_their_required_order(self):
         identifiers = list(self.catalog.features)

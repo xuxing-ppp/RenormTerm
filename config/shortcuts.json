@@ -22,7 +22,6 @@
     ["t b","terminal_below","New Terminal Below","Editor workspace"],
     ["t T","terminal_persistent","New Persistent Terminal Tab","Editor workspace"],
     ["t h","history","Terminal History","Focused terminal"],
-    ["t p","terminal_pin","Toggle Terminal Pin","Focused terminal"],
     ["l r","split_right","Split Right","Editor workspace"],
     ["l b","split_below","Split Below","Editor workspace"],
     ["l h","left","Focus Left",null,["l Left"]],

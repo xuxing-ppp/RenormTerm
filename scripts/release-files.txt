@@ -20,10 +20,9 @@ bin/renorm_managed.py
 bin/renorm_manager.py
 bin/renorm_manager_ui.py
 bin/renorm_platform.py
+bin/renorm_process.py
 bin/renorm_prompt.py
 bin/renorm_python.py
-bin/renorm_reclaim.py
-bin/renorm_reclaim_verify.py
 bin/renorm_test.py
 bin/renorm_test_linux.py
 bin/renorm_tinymist_sync.py
@@ -62,8 +61,6 @@ config/nvim/markdown-preview.lua
 config/shell/init.bash
 config/shell/init.zsh
 config/shell/rc.bash
-config/shell/readline_state.c
-config/shell/terminal.bash
 config/shell/zsh/.zshenv
 config/shell/zsh/.zshrc
 config/shortcuts.json

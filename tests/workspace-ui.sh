@@ -80,7 +80,7 @@ printf 'on\n' >"$temp/icons-config/renormterm/tab-icons"
 XDG_CONFIG_HOME="$temp/icons-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
     -c 'lua assert(vim.g.renorm_tab_icons == true); print("Tab icon setting passed.")' -c qa
 rm -rf -- "$temp/icons-config"
-for mode in approved decreased late; do
+for mode in approved; do
     printf '[]\n' >"$temp/state/terminals.json"
     rm -f -- "$temp/state/layout.json"
     HOME="$temp/shellhome" RENORM_TEST_QUIT=$mode \

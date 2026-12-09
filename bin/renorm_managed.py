@@ -17,7 +17,7 @@ import tempfile
 import renorm_deployment as deployment
 
 JOURNAL = "application-activation.json"
-LIFECYCLE = 2
+INDEX_VERSION = 3
 
 
 def private_directory(path, *, create=False):
@@ -380,23 +380,6 @@ def activate(app, current, targets, data, rollback, *, managed=False, runtime=No
     app.replace_file(app.MANIFEST, data, 0o600)
 
 
-def artifact_lifecycle(root):
-    """Return the lifecycle capability declared by the target artifact itself."""
-    try:
-        management = (Path(root) / "bin/renorm_manage.py").read_text()
-        managed = (Path(root) / "bin/renorm_managed.py").read_text()
-    except OSError:
-        return 1
-    match = re.search(r"^LIFECYCLE = (\d+)$", managed, re.M)
-    declared = int(match.group(1)) if match else 1
-    match = re.search(r"^LIFECYCLE = (renorm_managed\.LIFECYCLE|\d+)$", management, re.M)
-    if not match:
-        return 1
-    value = declared if match.group(1) == "renorm_managed.LIFECYCLE" else int(match.group(1))
-    value = min(value, declared)
-    return value if value in (1, LIFECYCLE) else 1
-
-
 @contextmanager
 def using_root(app, root):
     previous = app.ROOT
@@ -427,39 +410,19 @@ def workspace_start(app):
         os.close(fd)
 
 
-def check_inactive(app, maintenance, *, dry_run=False):
+def artifact_index_version(root):
+    """Return the project-index version supported by the target artifact."""
     try:
-        blockers = maintenance._uninstall_blockers(app, defer_eligible=dry_run)
-        if dry_run:
-            for row in maintenance.deployment_eligible(app):
-                reason = maintenance.deployment_reclaim_reason(app, row)
-                if reason:
-                    print(f'Would retain terminal \'{row["name"]}\' '
-                          f'(workspace \'{row["workspace"]}\'): {reason}')
-                elif app.host.DARWIN:
-                    print(f'Would attempt cooperative FIFO release of terminal \'{row["name"]}\' '
-                          f'(workspace \'{row["workspace"]}\') '
-                          f'(final Shell checks required)')
-                else:
-                    print(f'Would attempt to reclaim terminal \'{row["name"]}\' '
-                          f'(workspace \'{row["workspace"]}\') via the installed reaper '
-                          f'(receipt validation and final freeze checks required)')
-        manager = app.manager()
-        if os.path.lexists(manager.store):
-            with manager.locked() as state:
-                for name, record in state["workspaces"].items():
-                    if record.get("operation"):
-                        blockers.append(f"workspace '{name}' has an active operation")
-                        break
-                    if app.host.MANAGED and manager.scope("workspace", name) != set():
-                        blockers.append(f"workspace '{name}' has an active process or unverified scope")
-                        break
-        if app.host.MANAGED:
-            # A verified periodic timer is the normal coordination point. Only
-            # a live worker is a blocker; deployment_reclaim waits for/stops it.
-            result = manager.systemctl("is-active", manager.reaper + ".service")
-            if result.stdout.strip() not in ("inactive", "failed", "unknown"):
-                blockers.append("Linux reaper worker is active or unverified")
+        text = (Path(root) / "bin/renorm_managed.py").read_text()
+    except OSError:
+        return 1
+    match = re.search(r"^INDEX_VERSION = (\d+)$", text, re.M)
+    return int(match.group(1)) if match else 1
+
+
+def check_inactive(app, maintenance):
+    try:
+        blockers = maintenance._uninstall_blockers(app)
     except (OSError, RuntimeError, ValueError, AttributeError) as error:
         raise RuntimeError("Cannot verify workspace activity") from error
     if blockers:
@@ -525,11 +488,9 @@ def deploy_locked(app, source, metadata, options, maintenance):
         if any(link_value(path) != str(target) for path, target in targets.items()):
             raise RuntimeError("Registered application links are incomplete")
         print(f"Already deployed: {destination}")
-        if not options.dry_run:
-            app.verify_reclamation(app)
         return 0
     if current or app.RUNTIME_DATA.exists():
-        check_inactive(app, maintenance, dry_run=True)
+        check_inactive(app, maintenance)
     if current:
         if (options.preset or options.mode or options.dep or options.feature
                 or options.language or options.component or options.archives or options.local):
@@ -553,24 +514,18 @@ def deploy_locked(app, source, metadata, options, maintenance):
             print(f"{path} -> {target}")
         if options.dry_run:
             return 0
-        if not options.dry_run and (current or app.RUNTIME_DATA.exists()):
-            maintenance.deployment_reclaim(app)
-        with maintenance.reaper_quiescence(app):
-            stage(app, source, metadata, dry_run=False)
-            check_inactive(app, maintenance)
-            info = dict(current, root=str(destination), revision=metadata["revision"],
-                        artifact_id=metadata["artifact_id"], application_owner="renormterm",
-                        lifecycle=artifact_lifecycle(source),
-                        links={str(path): str(target) for path, target in targets.items()})
-            with app.RollbackStack() as rollback:
-                activate(app, current, targets, (json.dumps(info, indent=2) + "\n").encode(),
-                         rollback, managed=True)
-                rollback.pop_all()
+        stage(app, source, metadata, dry_run=False)
+        check_inactive(app, maintenance)
+        info = dict(current, root=str(destination), revision=metadata["revision"],
+                    artifact_id=metadata["artifact_id"], application_owner="renormterm",
+                    index_version=INDEX_VERSION,
+                    links={str(path): str(target) for path, target in targets.items()})
+        with app.RollbackStack() as rollback:
+            activate(app, current, targets, (json.dumps(info, indent=2) + "\n").encode(),
+                     rollback, managed=True)
+            rollback.pop_all()
         (app.STATE / JOURNAL).unlink()
-        app.verify_reclamation(app)
         return 0
-    if not options.dry_run and (current or app.RUNTIME_DATA.exists()):
-        maintenance.deployment_reclaim(app)
     stage(app, source, metadata, dry_run=options.dry_run)
     options.managed_targets = targets
     with using_root(app, source if options.dry_run else destination):
@@ -761,18 +716,9 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
     active, old = active_version(app, current)
     if old["artifact_id"] == metadata["artifact_id"]:
         raise RuntimeError("The requested application version is already active")
-    target_lifecycle = artifact_lifecycle(source)
-    if target_lifecycle < LIFECYCLE:
-        control = app.manager()
-        if os.path.lexists(control.store):
-            with control.locked() as state:
-                terminals = sorted(state["terminals"])
-            if terminals:
-                action = "roll back" if rollback_version else "install"
-                raise RuntimeError(
-                    f"Cannot {action} an application without the current terminal history contract "
-                    f"while {len(terminals)} terminal(s) exist")
-    check_inactive(app, maintenance, dry_run=True)
+    if artifact_index_version(source) < INDEX_VERSION:
+        raise RuntimeError("Cannot switch to an application that does not support the current project index")
+    check_inactive(app, maintenance)
     destination = stage(app, source, metadata, dry_run=True)
     deployment.verify_tree(active, old)
     snapshot = renorm_config.snapshot(app)
@@ -822,34 +768,31 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
             raise RuntimeError("Pass --yes for non-interactive application switching")
         if input(f"{verb} the application and apply the reviewed runtime changes? [y/N] ").strip().lower() not in ("y", "yes"):
             raise RuntimeError("Application switch cancelled")
-    if not options.dry_run:
-        maintenance.deployment_reclaim(app)
     temp = None
     try:
-        with maintenance.reaper_quiescence(app):
-            stage(app, source, metadata, dry_run=False)
-            runtime = None
-            with using_root(app, destination):
-                if runtime_plan:
-                    deps, selected, actions, policy, mason, before = runtime_plan
-                    temp = app.setup_runtime(deps, selected, actions, policy, False,
-                                             archives=getattr(options, "archives", None),
-                                             mason_selection=mason, prepare=True)
-                    if temp is not None:
-                        runtime = runtime_evidence(app, temp, staged_receipts(app, deps, temp, mason, before))
-            check_inactive(app, maintenance)
-            info = dict(current, root=str(destination), revision=metadata["revision"],
-                        artifact_id=metadata["artifact_id"], previous_artifact_id=old["artifact_id"],
-                        lifecycle=target_lifecycle,
-                        links={str(path): str(target) for path, target in targets.items()})
-            with renorm_config.locked(app):
-                if renorm_config.snapshot(app) != snapshot:
-                    raise RuntimeError("Configuration changed during staging; review the application switch again")
-                with app.RollbackStack() as rollback:
-                    activate(app, current, targets, deployment.canonical(info), rollback, managed=True,
-                             runtime=runtime)
-                    rollback.pop_all()
-            recover(app)
+        stage(app, source, metadata, dry_run=False)
+        runtime = None
+        with using_root(app, destination):
+            if runtime_plan:
+                deps, selected, actions, policy, mason, before = runtime_plan
+                temp = app.setup_runtime(deps, selected, actions, policy, False,
+                                         archives=getattr(options, "archives", None),
+                                         mason_selection=mason, prepare=True)
+                if temp is not None:
+                    runtime = runtime_evidence(app, temp, staged_receipts(app, deps, temp, mason, before))
+        check_inactive(app, maintenance)
+        info = dict(current, root=str(destination), revision=metadata["revision"],
+                    artifact_id=metadata["artifact_id"], previous_artifact_id=old["artifact_id"],
+                    index_version=INDEX_VERSION,
+                    links={str(path): str(target) for path, target in targets.items()})
+        with renorm_config.locked(app):
+            if renorm_config.snapshot(app) != snapshot:
+                raise RuntimeError("Configuration changed during staging; review the application switch again")
+            with app.RollbackStack() as rollback:
+                activate(app, current, targets, deployment.canonical(info), rollback, managed=True,
+                         runtime=runtime)
+                rollback.pop_all()
+        recover(app)
     finally:
         if temp is not None and not pending(app) and temp.exists():
             shutil.rmtree(temp)
@@ -859,7 +802,6 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
             maintenance._quarantine(app, obsolete)
     except (OSError, ValueError, RuntimeError) as error:
         print(f"Application switched. Cleanup can be retried: {error}", file=sys.stderr)
-    app.verify_reclamation(app)
     return 0
 
 

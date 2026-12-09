@@ -44,11 +44,11 @@ curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.
 
 Install a specific version with `--version 0.1.0`. Use `--yes` for unattended
 installation. A fresh configuration starts with the **Minimal** preset: the
-core workspace, file operations, persistent terminals and Markdown preview.
+core workspace, file operations, temporary terminals and Markdown preview.
 **Auto** is the default dependency policy: it reuses compatible shared tools
 where allowed, then prefers a private release or Mason. Add `--preset
-recommended` for PDF and image previews and the Lazygit panel, or `--preset
-full` for all catalog features and language components.
+recommended` for PDF and image previews, the Lazygit panel and persistent
+terminals, or `--preset full` for all catalog features and language components.
 
 The launcher requires Python 3.11.4 or later with `tarfile` extraction filters.
 On Ubuntu, open a new Bash shell after installing. On macOS, complete the
@@ -215,8 +215,8 @@ when you reopen the project.
 
 Long file names are cut in the middle so the extension stays visible. When
 the bar is crowded, the active tab keeps more of its name and inactive tabs
-shorten first; terminal type indicators and the Pin flag are reserved before
-the name is truncated.
+shorten first; terminal type indicators are reserved before the name is
+truncated.
 
 Use `l r` to split right or `l b` to split below. Use
 `l` followed by an arrow key to move focus. Focus moves within Neovim
@@ -257,15 +257,14 @@ disconnect. Persistent terminals run under RenormTerm's private tmux server,
 keep their identifier and history, and are restored when the project is
 reopened. `b m` moves either kind of tab to another split.
 
-The tab bar marks persistent terminals with `[P]` before the name and keeps
-`⚑` after a pinned terminal's name, so a long title never hides either
-indicator. Run `:IdeTabIcons on` (or `:IdeTabIcons` to toggle) to show type
-icons instead: files use the bundled file-type icon set, native terminals use
-a terminal icon, and persistent terminals use a server icon. The preference
-is stored with RenormTerm's settings and applies immediately and on future
-launches; `vim.g.renorm_tab_icons` in local settings overrides it. Glyph
-rendering depends on your terminal client's font, including over SSH; the
-text indicators remain fully functional without a Nerd Font.
+Type icons are enabled by default: files use the bundled file-type icon set,
+temporary terminals use a terminal icon, and persistent terminals use a
+server icon. Run `:IdeTabIcons off` to use the text fallback (`[P]` for
+persistent terminals). The preference is stored with RenormTerm's settings and
+applies immediately and on future launches; `vim.g.renorm_tab_icons` in local
+settings overrides it. Glyph rendering depends on your terminal client's font,
+including over SSH; the text indicators remain fully functional without a Nerd
+Font.
 
 Selecting a live terminal tab starts input immediately. In a native terminal,
 `Esc` leaves to Normal mode for scrolling and selection, and `i` resumes
@@ -276,8 +275,7 @@ programs such as Codex or OpenCode keep their own scrolling and mouse handling.
 
 Use `b r` to rename a terminal. A manual name overrides the title reported by
 the running program through OSC 0/2; submitting an empty name restores
-automatic naming. Native names are kept in memory only. `t p` pins a
-persistent terminal and has no effect on native terminals.
+automatic naming. Temporary terminal names are saved with the workspace layout.
 
 Local workspaces use the host clipboard, including normal `"+y` and `"+p`.
 Workspaces started over SSH use OSC 52 for writing, so `"+y` reaches the
@@ -289,15 +287,13 @@ returns to terminal input automatically. See
 
 After an SSH drop, reconnect and open the same folder to return to the
 running workspace. An explicit last-client **Close** saves the layout and
-can release idle, unpinned shells. Reopening reconnects live persistent
-terminals and recreates released shells. Pin with `t p` to keep a live shell
-with unsubmitted input or temporary state.
+keeps persistent terminals running; reopening reconnects to them. Temporary
+terminals are recreated as fresh shells in their saved positions. **Detach**
+keeps both terminal types running.
 
-Closing a project that still has running terminals asks once before ending
-them. A busy, pinned or unverified persistent terminal prompts for a decision
-in the same step. Stopping a project can interrupt work. For platform-specific
-behavior, see
-[Terminal reclamation](docs/architecture.md#terminal-reclamation).
+Closing a project never asks a terminal-specific confirmation. Stop and Forget
+confirm because they terminate persistent terminal processes. See
+[persistent terminals](docs/architecture.md#terminal-types).
 
 ## Document previews
 
@@ -459,15 +455,15 @@ tasks and recovery data.
 | Command | Result |
 | --- | --- |
 | `renorm projects` / `rp` | Search and open a project. |
-| `renorm ls` | List live workspaces and projects with busy or unverified terminal work. |
+| `renorm ls` | List live workspaces and projects with persistent terminals. |
 | `renorm ls -a` / `renorm ls --all` | List all retained projects. |
 | `renorm close [path]` | Close this client, or close a project with no clients. The last explicit Close saves the layout. |
-| `renorm stop [path]` | Stop verifiable managed tasks after confirmation and remove terminal recovery records. Keep the file layout. |
-| `renorm forget [path]` | Stop verifiable managed tasks after confirmation and remove project recovery records when safe. Keep project files. |
+| `renorm stop [path]` | Terminate persistent terminals after confirmation and remove their records. Keep the file layout. |
+| `renorm forget [path]` | Terminate persistent terminals after confirmation and remove project records when safe. Keep project files. |
 
 Omitting the path uses the current directory. Unmanaged or unverifiable
 external processes may continue running after Stop or Forget. See
-[project status and recovery](docs/architecture.md#project-status-and-recovery)
+[project status and resources](docs/architecture.md#project-status-and-resources)
 for status labels and confirmation behavior.
 
 ## Renorm Browser
@@ -517,7 +513,6 @@ F8 as a prefix, with double-F8 passthrough.
 | `t b` | New Terminal Below | Editor workspace |
 | `t T` | New Persistent Terminal Tab | Editor workspace |
 | `t h` | Terminal History | Focused terminal |
-| `t p` | Toggle Terminal Pin | Focused terminal |
 | `l r` | Split Right | Editor workspace |
 | `l b` | Split Below | Editor workspace |
 | `l h` / `l Left` | Focus Left |  |
@@ -560,7 +555,6 @@ and [document previews](#document-previews) for their local keys.
 | `renorm manage rollback --dry-run` | Review switching back to the previous successful managed application. |
 | `renorm manage update --dry-run` | Refresh installed, enabled runtime dependencies without changing application code. In a checkout, commit local changes first. Add `--only NAME` to refresh a reviewed subset. |
 | `renorm manage doctor` | Check tool paths, versions, ownership and compatibility. Add `--full` for isolated functional checks. |
-| `renorm manage verify-reclaim` | Re-run isolated host verification for automatic terminal reclamation on Ubuntu. |
 | `renorm manage deps` | Inspect shared/private sources, duplicates, unused private tools and Mason ownership. Add `--json` for scripts. |
 | `renorm manage deps --migrate NAME=shared\|private` | Verify a target copy, switch the policy, then remove the old private or owned shared copy. |
 | `renorm manage deps --relocate-shared NAME` | Verify and reinstall a legacy shared release under `~/.local/opt/<tool>`. |

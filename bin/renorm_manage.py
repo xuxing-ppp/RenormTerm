@@ -1,15 +1,16 @@
 """Manage the RenormTerm workspace and terminal lifecycle."""
 
 import argparse
+import copy
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
-import shlex
 import shutil
 import socket
 import stat
@@ -24,14 +25,11 @@ import renorm_managed
 import renorm_title
 import renorm_display as display
 import renorm_prompt
-import renorm_reclaim as reclaim
+import renorm_process as process_state
 import renorm_test
 
 
 SSH_KEYS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "SSH_AUTH_SOCK")
-LIFECYCLE = renorm_managed.LIFECYCLE
-DEAD_PANE_LINE = re.compile(r"Pane is dead \((?:status|signal) [^)]*\)\s*$")
-
 
 class PromptRequired(RuntimeError):
     pass
@@ -39,6 +37,26 @@ class PromptRequired(RuntimeError):
 
 def command(args, **kwargs):
     return sp.run(args, text=True, errors="replace", capture_output=True, timeout=15, **kwargs)
+
+
+def default_shell():
+    value = os.environ.get("SHELL")
+    if not value:
+        try:
+            value = pwd.getpwuid(os.getuid()).pw_shell
+        except KeyError:
+            value = ""
+    return value or "/bin/sh"
+
+
+def shell_command(root, shell=None):
+    shell = shell or default_shell()
+    name = Path(shell).name
+    if name == "bash":
+        return [shell, "--rcfile", str(Path(root) / "config/shell/rc.bash"), "-i"], {}
+    if name == "zsh":
+        return [shell, "-i"], {"ZDOTDIR": str(Path(root) / "config/shell/zsh")}
+    return [shell, "-i"], {}
 
 
 def menu_theme(config):
@@ -53,7 +71,7 @@ def menu_theme(config):
 
 
 class Manager:
-    from renorm_linux import (reap_service, scope, scope_info, scope_snapshot, scoped,
+    from renorm_linux import (scope, scope_info, scope_snapshot, scoped,
                               stop_scope, systemctl, unit, worker, worker_args, workspace_instance)
     from renorm_linux import process_handle, process_name, raise_walk_error, signal_client
     raise_walk_error = staticmethod(raise_walk_error)
@@ -68,7 +86,6 @@ class Manager:
         self.tag = hashlib.sha256(os.fsencode(app.STATE)).hexdigest()[:10]
         self.socket = Path(app.zellij_env(False)["ZELLIJ_SOCKET_DIR"]) / "tmux"
         self.clients_dir = self.socket.parent / "clients"
-        self.reaper = f"renorm-{self.tag}-reap"
 
     @staticmethod
     def private(path):
@@ -89,7 +106,7 @@ class Manager:
                 if self.index.is_symlink():
                     raise ValueError("Index is a symlink")
                 data = json.loads(self.index.read_text()) if self.index.exists() else {}
-                if data.get("version", 1) not in (1, 2):
+                if self.index.exists() and data.get("version") not in (2, 3):
                     raise ValueError("Unsupported project index version")
                 data.setdefault("workspaces", {})
                 data.setdefault("terminals", {})
@@ -137,6 +154,7 @@ class Manager:
         self.write_file(path, json.dumps(value) + "\n")
 
     def write_index(self, data):
+        data["version"] = 3
         self.write_json(self.index, data)
 
     @staticmethod
@@ -144,17 +162,27 @@ class Manager:
         return bool(re.fullmatch("[0-9a-f]{32}", identifier))
 
     def migrate(self):
+        existed = self.index.exists()
         with self.locked() as data:
-            version = data.get("version", 1)
-            if version == 2:
+            if not existed:
+                self.write_index(data)
                 return
-            if version != 1:
+            if data.get("version") == 3:
+                return
+            if data.get("version") != 2:
                 raise RuntimeError("Unsupported project index version")
-            if self.index.exists():
-                backup = self.store / "index-v1.json"
-                if not backup.exists():
-                    self.write_json(backup, data)
-            data["version"] = 2
+            stopped = set(data["terminals"])
+            data["terminals"] = {}
+            for name in data["workspaces"]:
+                layout = self.path(name) / "layout.json"
+                if not layout.is_file() or layout.is_symlink():
+                    continue
+                try:
+                    previous = self.read_json(layout)
+                except (OSError, ValueError, UnicodeError):
+                    continue
+                if isinstance(previous, dict):
+                    self.write_json(layout, self.file_layout(previous, stopped))
             self.write_index(data)
 
     @staticmethod
@@ -287,57 +315,10 @@ class Manager:
     def path(self, name):
         return self.store / name
 
-    def terminal_marker(self, identifier):
-        return self.store / f"terminal-{identifier}"
-
-    def terminal_input_path(self, identifier):
-        return self.store / f"terminal-{identifier}.input"
-
-    def readline_state_helper(self):
-        """Build the small Readline observer without adding a release binary."""
-        source = self.app.ROOT / "config/shell/readline_state.c"
-        if not source.is_file() or source.is_symlink():
-            return None
-        directory = self.app.CACHE / "readline"
-        try:
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            info = directory.lstat()
-            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_mode & 0o022):
-                return None
-            target = directory / f"readline-{hashlib.sha256(source.read_bytes()).hexdigest()[:16]}.so"
-            if target.is_file() and not target.is_symlink():
-                return str(target)
-            compiler = shutil.which("cc")
-            if not compiler:
-                return None
-            descriptor, temporary = tempfile.mkstemp(prefix=".readline-", suffix=".so", dir=directory)
-            os.close(descriptor)
-            try:
-                result = sp.run([compiler, "-shared", "-fPIC", "-O2", "-o", temporary,
-                                 str(source), "-ldl"], capture_output=True, text=True, timeout=30)
-                if result.returncode:
-                    return None
-                os.chmod(temporary, 0o600)
-                os.replace(temporary, target)
-                for stale in directory.iterdir():
-                    if (stale != target and stale.is_file() and not stale.is_symlink()
-                            and re.fullmatch(r"readline-[0-9a-f]{16}\.so", stale.name)):
-                        try:
-                            stale.unlink()
-                        except OSError:
-                            pass
-            finally:
-                try:
-                    os.unlink(temporary)
-                except FileNotFoundError:
-                    pass
-            return str(target)
-        except (OSError, sp.SubprocessError):
-            return None
-
-    def history_path(self, identifier):
-        return self.store / f"history-{identifier}"
+    def tmux_available(self):
+        tool = self.app.tool_command("tmux") if hasattr(self.app, "tool_command") else "tmux"
+        env = self.app.terminal_env() if hasattr(self.app, "terminal_env") else os.environ
+        return shutil.which(tool, path=env.get("PATH")) is not None
 
     def capture(self, identifier):
         result = self.tmux("capture-pane", "-p", "-S", "-", "-t", "=" + identifier + ":")
@@ -346,147 +327,18 @@ class Manager:
         return result.stdout
 
     @staticmethod
-    def history_text(text, *, dead=False):
-        """Remove viewport padding and tmux's own dead-pane notice."""
+    def history_text(text):
         lines = text.splitlines(keepends=True)
         while lines and not lines[-1].strip():
             lines.pop()
-        if dead:
-            while lines and DEAD_PANE_LINE.match(lines[-1].rstrip("\r\n")):
-                lines.pop()
-                while lines and not lines[-1].strip():
-                    lines.pop()
         return "".join(lines)
 
-    def history_runtime_path(self, identifier):
-        return self.store / f"history-{identifier}.runtime"
+    def history(self, identifier):
+        return self.history_text(self.capture(identifier))
 
-    def history_identity(self, identifier):
-        try:
-            mark = reclaim.checkpoint(self.terminal_marker(identifier))
-            return f"{mark.pid}:{reclaim.process(mark.pid).start}"
-        except (OSError, ValueError, IndexError, RuntimeError, sp.SubprocessError):
-            return None
-
-    def stored_history_state(self, identifier):
-        path = self.history_runtime_path(identifier)
-        if not path.is_file() or path.is_symlink():
-            return None, None
-        try:
-            version, identity, digest = path.read_text().splitlines()
-            return (identity, digest) if version == "1" and identity and digest else (None, None)
-        except (OSError, ValueError):
-            return None, None
-
-    def save_history(self, identifier, *, dead=False):
-        path = self.history_path(identifier)
-        previous = path.read_bytes() if path.is_file() and not path.is_symlink() else b""
-        identity = self.history_identity(identifier)
-        stored_identity, stored_digest = self.stored_history_state(identifier)
-        if (identity is None and stored_identity
-                and stored_digest == hashlib.sha256(previous).hexdigest()
-                and self.same_history_runtime(identifier, None, stored_identity,
-                                              stored_digest, stored_digest)):
-            # The shell is gone but the marker and sidecar still prove this is
-            # the same runtime; keep the identity current for dead-pane capture.
-            identity = stored_identity
-        value = self.history(identifier, dead=dead)
-        self.write_file(path, value)
-        if identity:
-            try:
-                digest = hashlib.sha256(value.encode()).hexdigest()
-                self.write_file(self.history_runtime_path(identifier), f"1\n{identity}\n{digest}\n")
-            except OSError:
-                # The history is already durable. A stale identity only causes a
-                # conservative append on the next capture.
-                pass
-
-    def same_history_runtime(self, identifier, identity, stored_identity, stored_digest, digest):
-        """Require the saved digest and an independent marker before deduplicating."""
-        if not stored_identity or not stored_digest or stored_digest != digest:
-            return False
-        if identity is not None:
-            return identity == stored_identity
-        try:
-            mark = reclaim.checkpoint(self.terminal_marker(identifier))
-        except (OSError, ValueError, IndexError):
-            return False
-        try:
-            return mark.pid == int(stored_identity.split(":", 1)[0])
-        except ValueError:
-            return False
-
-    def history(self, identifier, live=True, *, dead=False):
-        path = self.history_path(identifier)
-        previous = self.history_text(
-            path.read_text() if path.is_file() and not path.is_symlink() else "")
-        if not live:
-            return previous
-        current = self.history_text(self.capture(identifier), dead=dead)
-        if not current:
-            return previous
-        identity = self.history_identity(identifier)
-        stored_identity, stored_digest = self.stored_history_state(identifier)
-        digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() and not path.is_symlink() else ""
-        same_runtime = self.same_history_runtime(identifier, identity, stored_identity, stored_digest, digest)
-        # Never remove text on a prefix match unless the sidecar proves both
-        # captures came from the same shell runtime and the history is the
-        # exact file recorded by that sidecar.
-        if same_runtime:
-            # A prompt saved while a command was finishing can lose its final
-            # newline before the next capture appends `exit`. The same runtime
-            # therefore permits trimming that trailing line ending as well.
-            trimmed = previous.rstrip("\r\n")
-            if current.startswith(trimmed):
-                return "".join(current.splitlines(keepends=True)[-10000:])
-        old, new = previous.splitlines(keepends=True), current.splitlines(keepends=True)
-        if same_runtime:
-            # Successive captures of the same instance can overlap after scrollback wraps.
-            # Find the previous suffix matching the new prefix without scanning
-            # the potentially full scrollback once for every candidate line.
-            prefix = [0] * len(new)
-            match = 0
-            for index in range(1, len(new)):
-                while match and new[index] != new[match]:
-                    match = prefix[match - 1]
-                if new[index] == new[match]:
-                    match += 1
-                prefix[index] = match
-            match = 0
-            if new:
-                for line in old:
-                    while match and (match == len(new) or line != new[match]):
-                        match = prefix[match - 1]
-                    if line == new[match]:
-                        match += 1
-        else:
-            match = 0
-        return "".join((old + new[match:])[-10000:])
-
-    def release_pending(self, identifier, record):
-        return isinstance(record.get("release_requested"), dict)
-
-    def terminal_start_options(self, identifier):
-        return ["set-hook", "-g", "pane-died",
-                "run-shell -b " + shlex.quote(shlex.join([self.entry, "_schedule_reap"])), ";"]
-
-    def configure_terminal(self, identifier):
-        pass
-
-    def terminal_record(self, record, row=None):
-        record.pop("exit", None)
-        record.pop("release_requested", None)
-        record.pop("history_final", None)
-        record.pop("release_error", None)
-        return record
-
-    def terminal_started(self, identifier, row):
-        return self.scope("terminal", identifier)
-
-    def can_restore_terminal(self, identifier, record, row):
-        return self.scope("terminal", identifier) == set()
-
-    def new_terminal(self, workspace, venv=None, identifier=None):
+    def new_terminal(self, workspace, venv=None, shell=None):
+        if not self.tmux_available():
+            raise RuntimeError("Persistent terminals require tmux. Enable Persistent Terminals in RenormTerm Manager.")
         with self.locked() as data:
             project = data["workspaces"].get(workspace)
             live = self.live()
@@ -494,45 +346,16 @@ class Manager:
                 raise RuntimeError("Project is not open")
             if live is None:
                 raise RuntimeError("Cannot verify the private tmux service")
-            if identifier is None:
-                identifier = uuid.uuid4().hex
-                names = {item["name"] for item in data["terminals"].values() if item["workspace"] == workspace}
-                label = next(f"Terminal {number}" for number in range(1, len(names) + 2)
-                             if f"Terminal {number}" not in names)
-                record = self.terminal_record({
-                    "workspace": workspace, "name": label, "default_name": label,
-                    "name_auto": True, "created": time.time_ns(),
-                    "cwd": project["path"], "saved": True,
-                })
-                interpreter = venv or ""
-            else:
-                record = data["terminals"].get(identifier)
-                if not record or record["workspace"] != workspace:
-                    raise RuntimeError("Terminal is no longer available")
-                if self.release_pending(identifier, record):
-                    raise RuntimeError("Terminal release is still in progress")
-                record.pop("environment", None)
-                interpreter = ""
-                row = live.get(identifier)
-                if row and not row[1]:
-                    return identifier
-                if not self.can_restore_terminal(identifier, record, row):
-                    raise RuntimeError("Terminal still has processes or its process state is unknown")
-                if row:
-                    if not record.get("history_final") or not self.history_path(identifier).exists():
-                        self.save_history(identifier, dead=True)
-                    self.remove_pane(identifier, live)
-                    live = self.live()
-                    if live is None:
-                        raise RuntimeError("Cannot verify the private tmux service")
-            cwd = record.get("cwd") or project["path"]
-            if not Path(cwd).is_dir():
-                print(f"Previous terminal directory unavailable: {cwd}", file=sys.stderr)
-                cwd = project["path"]
+            identifier = uuid.uuid4().hex
+            names = {item["name"] for item in data["terminals"].values() if item["workspace"] == workspace}
+            label = next(f"Terminal {number}" for number in range(1, len(names) + 2)
+                         if f"Terminal {number}" not in names)
+            record = {"workspace": workspace, "name": label, "default_name": label,
+                      "name_auto": True, "created": time.time_ns()}
             clients = self.client_records(workspace)
             newest = max(clients.values(), key=lambda client: client.get("opened", 0), default=None)
             connection = newest.get("ssh", {}) if newest else os.environ
-            args = ["new-session", "-d", "-E", "-s", identifier, "-c", cwd,
+            args = ["new-session", "-d", "-E", "-s", identifier, "-c", project["path"],
                     "-e", f"{self.app.SHELL_BASELINE}={self.terminal_shell_baseline(newest)}"]
             for key in SSH_KEYS:
                 if key in connection:
@@ -540,106 +363,49 @@ class Manager:
             for key, value in (newest.get("shell", {}) if newest else self.client_shell_environment()).items():
                 args += ["-e", f"{key}={value}"]
             args += self.scoped("terminal", identifier)
-            args += [self.entry, "_terminal_shell", workspace, identifier, interpreter]
-            args = self.terminal_start_options(identifier) + args
-            if not live:
-                self.tidy_backend(wait=True)
-            self.terminal_marker(identifier).unlink(missing_ok=True)
-            self.terminal_input_path(identifier).unlink(missing_ok=True)
-            data["terminals"][identifier] = record
-            self.write_index(data)
-            result = self.tmux(*args, start=not live)
-            if result.returncode:
-                raise RuntimeError(result.stderr.strip() or "Could not start the terminal")
-            self.configure_terminal(identifier)
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                running = self.live()
-                if running and identifier in running and not running[identifier][1] and self.terminal_started(identifier, running[identifier]):
-                    record["saved"] = False
-                    self.terminal_record(record, running[identifier])
-                    self.write_index(data)
-                    return identifier
-                time.sleep(.05)
-            raise RuntimeError("Terminal did not enter its process scope")
+            args += [self.entry, "_terminal_shell", workspace, identifier, venv or "", shell or ""]
+        if not live:
+            self.tidy_backend(wait=True)
+        result = self.tmux(*args, start=not live)
+        if result.returncode:
+            raise RuntimeError(result.stderr.strip() or "Could not start the terminal")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            running = self.live()
+            if running and identifier in running and not running[identifier][1]:
+                try:
+                    with self.locked() as data:
+                        project = data["workspaces"].get(workspace)
+                        if not project or project.get("operation") or project.get("closed"):
+                            raise RuntimeError("Project is not open")
+                        data["terminals"][identifier] = record
+                        self.write_index(data)
+                except Exception:
+                    self.remove_pane(identifier, running)
+                    raise
+                return identifier
+            time.sleep(.05)
+        try:
+            self.remove_pane(identifier, self.live() or {})
+        finally:
+            pass
+        raise RuntimeError("Terminal did not enter its process scope")
 
     def client(self, identifier):
+        if not self.tmux_available():
+            raise RuntimeError("Persistent terminals require tmux. Enable Persistent Terminals in RenormTerm Manager.")
         with self.locked() as data:
             record = data["terminals"].get(identifier)
             if not record:
                 raise RuntimeError("Terminal is no longer available")
-            if self.release_pending(identifier, record):
-                raise RuntimeError("Terminal release is still in progress")
-            workspace = record["workspace"]
-        self.new_terminal(workspace, identifier=identifier)
+        live = self.live()
+        row = live.get(identifier) if live is not None else None
+        if not row or row[1]:
+            raise RuntimeError("Persistent terminal is no longer running")
         env = self.app.editor_env()
         env.pop("TMUX", None)
         env.pop("TMUX_PANE", None)
-        # Attachment is only possible while the project is open. The collector
-        # verifies no tmux clients again after freezing.
         self.app.execute("tmux", "-N", "-S", self.socket, "attach-session", "-E", "-t", "=" + identifier, env=env)
-
-    def reap(self, dry=False, automatic=False):
-        affected = set()
-        pending = False
-        with self.locked() as data:
-            if not dry:
-                reclaim.thaw(self)
-            live = self.live()
-            if live is None:
-                return
-            enabled = automatic and reclaim.supervised(self) and reclaim.status(self)[0]
-            deadline = time.monotonic() + 5
-            for identifier, record in list(data["terminals"].items()):
-                project = data["workspaces"][record["workspace"]]
-                if project.get("operation"):
-                    continue
-                row = live.get(identifier)
-                scope = self.scope("terminal", identifier)
-                if not row and record.get("saved") and scope == set():
-                    continue
-                if not scope and scope is not None and (not row or row[1]):
-                    if dry:
-                        print(f"Remove ended terminal backend {identifier}")
-                        continue
-                    if row:
-                        try:
-                            if not record.get("history_final") or not self.history_path(identifier).exists():
-                                self.save_history(identifier, dead=True)
-                            self.remove_pane(identifier, live)
-                        except (OSError, RuntimeError, sp.SubprocessError) as error:
-                            print(f"Terminal history cleanup deferred: {error}", file=sys.stderr)
-                            pending = pending or enabled
-                            continue
-                    if (record.get("exit") == "released" or project.get("closed")
-                            or not row):
-                        record["saved"] = True
-                    else:
-                        self.delete_terminal(data, identifier)
-                    self.write_index(data)
-                    affected.add(record["workspace"])
-                elif enabled and project.get("closed") and not record.get("pinned"):
-                    pending = True
-                    if time.monotonic() >= deadline:
-                        break
-                    reason = reclaim.input_retention(self, identifier)
-                    if reason:
-                        print(f"Terminal retained: {reason}", file=sys.stderr)
-                        continue
-                    try:
-                        collected = reclaim.collect(self, identifier, record, row, deadline)
-                    except (OSError, RuntimeError, sp.SubprocessError) as error:
-                        print(f"Terminal retained: {error}", file=sys.stderr)
-                        collected = False
-                    if collected:
-                        self.write_index(data)
-                        # A tmux death event or the next pass releases the dead pane.
-                        break
-            if not dry:
-                self.tidy_backend()
-            if automatic and not pending:
-                self.systemctl("stop", self.reaper + ".timer", timeout=3)
-        self.refresh_editors(affected)
 
     def refresh_editors(self, workspaces):
         for name in workspaces:
@@ -652,13 +418,8 @@ class Manager:
                 remaining = self.live()
                 if remaining is None or identifier in remaining:
                     raise RuntimeError(f"Could not remove terminal {identifier}")
-        self.terminal_marker(identifier).unlink(missing_ok=True)
-        self.terminal_input_path(identifier).unlink(missing_ok=True)
 
     def delete_terminal(self, data, identifier):
-        self.terminal_marker(identifier).unlink(missing_ok=True)
-        self.history_path(identifier).unlink(missing_ok=True)
-        self.history_runtime_path(identifier).unlink(missing_ok=True)
         del data["terminals"][identifier]
 
     def end_terminal(self, data, identifier, live):
@@ -666,23 +427,50 @@ class Manager:
         self.remove_pane(identifier, live)
         self.delete_terminal(data, identifier)
 
-    def working(self, identifier, row):
-        return reclaim.evidence(self, identifier, row)[0]
+    def terminal_scope(self, identifier):
+        scope = self.scope("terminal", identifier)
+        if scope is None and getattr(self.app.host, "DARWIN", False):
+            return set()
+        return scope
+
+    def _settle_terminals(self, data, live):
+        affected = set()
+        for identifier, record in list(data["terminals"].items()):
+            if identifier in live:
+                continue
+            if self.terminal_scope(identifier) != set():
+                continue
+            del data["terminals"][identifier]
+            affected.add(record["workspace"])
+        return affected
 
     def terminals(self, workspace=None):
-        with self.locked() as data:
-            live = self.live()
-            result = []
-            for identifier, record in sorted(data["terminals"].items(), key=lambda item: item[1]["created"]):
-                if workspace is not None and record["workspace"] != workspace:
-                    continue
-                row = live.get(identifier) if live is not None else None
-                saved = live is not None and not row and self.scope("terminal", identifier) == set()
-                state, _, reason = reclaim.diagnose(self, identifier, row)
-                result.append(dict(record, id=identifier,
-                                   task="Saved" if saved else state,
-                                   reason="saved" if saved else reason))
-            return result
+        try:
+            data = self.read_json(self.index) or {}
+        except (OSError, ValueError, UnicodeError):
+            return []
+        if data.get("version") != 3:
+            self.migrate()
+            return self.terminals(workspace)
+        records = sorted(data.get("terminals", {}).items(), key=lambda item: item[1]["created"])
+        if workspace is not None:
+            records = [(key, row) for key, row in records if row["workspace"] == workspace]
+        if not records:
+            return []
+        if not self.tmux_available():
+            return [dict(record, id=identifier, available=False) for identifier, record in records]
+        live = self.live()
+        if live is None:
+            return [dict(record, id=identifier, available=False) for identifier, record in records]
+        dead = [identifier for identifier, _ in records
+                if identifier not in live and self.terminal_scope(identifier) == set()]
+        if dead:
+            with self.locked(write=True) as data:
+                for identifier in dead:
+                    data["terminals"].pop(identifier, None)
+                self.write_index(data)
+            return self.terminals(workspace)
+        return [dict(record, id=identifier, available=True) for identifier, record in records]
 
     @staticmethod
     def project_path(directory, opening=True):
@@ -701,76 +489,15 @@ class Manager:
             if len(names) > 1:
                 raise RuntimeError(f"Conflicting legacy projects for {path}; resolve them in the previous deployment")
             if names:
-                if opening:
-                    self.import_legacy_layout(names[0], path)
                 return names[0]
             name = self.workspace_name(path)
             if name in data["workspaces"]:
                 raise RuntimeError(f"Project identity collision for {path}")
             if not opening:
                 raise RuntimeError(f"No project record for {path}")
-            self.import_legacy_layout(name, path)
             data["workspaces"][name] = {"path": str(path)}
             self.write_index(data)
             return name
-
-    def legacy_layout(self, project):
-        return self.app.STATE / "nvim" / "workspaces" / (hashlib.sha256(os.fsencode(project)).hexdigest() + ".vim")
-
-    def import_legacy_layout(self, name, project):
-        old = self.legacy_layout(project)
-        target = self.path(name) / "layout.json"
-        if not old.is_file() or old.is_symlink() or target.exists():
-            return
-
-        def file_path(value):
-            if re.search(r"(?<!\\)[|*?%#\[\]<>]", value):
-                return None
-            value = re.sub(r"\\([ \\#%|])", r"\1", value)
-            path = Path(value).expanduser()
-            path = path if path.is_absolute() else project / path
-            return str(path) if path.is_file() else None
-
-        files, tabs, leaves, splits = [], [], [], []
-
-        def finish_tab():
-            if leaves:
-                # A generated Vim session with a uniform group of splits has
-                # an unambiguous static layout. Keep all its files either way.
-                if len(set(splits)) == 1 and len(leaves) == len(splits) + 1:
-                    tabs.append(["row" if splits[0] == "vsplit" else "col", leaves.copy()])
-                else:
-                    tabs.append(leaves[0])
-            leaves.clear()
-            splits.clear()
-
-        for line in old.read_text(errors="replace").splitlines():
-            if line == "tabnext":
-                finish_tab()
-            elif line in ("split", "vsplit"):
-                splits.append(line)
-            elif match := re.fullmatch(r"badd \+(\d+) (.+)", line):
-                path = file_path(match[2])
-                if path and path not in files:
-                    files.append(path)
-            elif match := re.fullmatch(r"(edit|tabedit) (.+)", line):
-                if match[1] == "tabedit":
-                    finish_tab()
-                if path := file_path(match[2]):
-                    leaves.append(["leaf", {"file": path}])
-            elif match := re.fullmatch(r'if bufexists\(fnamemodify\(".+", ":p"\)\) \| buffer (.+) \| else \| edit \1 \| endif', line):
-                if path := file_path(match[1]):
-                    leaves.append(["leaf", {"file": path}])
-        finish_tab()
-        for tab in tabs:
-            leaves = tab[1] if tab[0] in ("row", "col") else [tab]
-            for leaf in leaves:
-                path = leaf[1]["file"]
-                if path not in files:
-                    files.append(path)
-        if files:
-            self.private(target.parent)
-            self.write_json(target, {"version": 2, "tabs": tabs or [["leaf", {"file": files[0]}]], "files": files})
 
     def discover(self):
         sessions = self.zellij_sessions()
@@ -825,7 +552,6 @@ class Manager:
                 raise RuntimeError(f"Unknown project: {name}")
             if record.get("operation"):
                 raise RuntimeError("Finish the pending project operation before reopening")
-            reclaim.thaw(self)
             panes = self.panes(name)
             if panes is None:
                 raise RuntimeError(f"Cannot query project: {name}")
@@ -909,7 +635,7 @@ class Manager:
                 return True
             time.sleep(.05)
 
-    client_process = staticmethod(reclaim.process)
+    client_process = staticmethod(process_state.process)
 
     def client_records(self, name):
         records = {}
@@ -1076,51 +802,41 @@ class Manager:
     def workspaces(self, *, all=False):
         self.migrate()
         self.discover()
-        with self.locked() as data:
-            live = self.live()
-            groups = self.workspace_tasks(data, live, all=all)
+        with self.locked(write=True) as data:
+            have_terminals = bool(data["terminals"])
+            available = have_terminals and self.tmux_available()
+            live = self.live() if available else None
+            if live is not None and self._settle_terminals(data, live):
+                self.write_index(data)
             sessions = self.zellij_sessions()
             rows = []
             for name, record in data["workspaces"].items():
                 # A known exited or absent session must not revive stale panes.
                 running = sessions is not None and sessions.get(name) is True
                 panes = [] if sessions is not None and not running else self.panes(name)
+                terminals = [row for row in data["terminals"].values() if row["workspace"] == name]
                 if panes is None:
                     status = "Unknown"
                 elif panes:
                     clients = self.client_count(name)
                     status = "Attached" if clients else "Detached" if clients == 0 else "Unknown"
-                    if self.legacy_panes(panes):
-                        groups.setdefault(name, []).append("Legacy pane UNKNOWN")
                 elif running:
                     # The session is alive, so its UI may only be temporarily unreadable.
                     status = "Unknown"
                 else:
                     status = "Closed"
-                tasks = groups.get(name, [])
-                rows.append(dict(record, id=name, status=status, active=running or bool(panes) or bool(tasks),
-                                 tasks="; ".join(tasks)))
+                if terminals:
+                    if not have_terminals or not self.tmux_available():
+                        tasks = "persistent terminals unavailable"
+                    elif live is None:
+                        tasks = "persistent terminal state unverified"
+                    else:
+                        tasks = f"{len(terminals)} persistent terminal{'s' if len(terminals) > 1 else ''}"
+                else:
+                    tasks = ""
+                rows.append(dict(record, id=name, status=status,
+                                 active=running or bool(panes) or bool(terminals), tasks=tasks))
             return rows
-
-    def workspace_tasks(self, data, live, *, all=False):
-        groups = {}
-        for identifier, terminal in data["terminals"].items():
-            row = live.get(identifier) if live is not None else None
-            saved = live is not None and not row and self.scope("terminal", identifier) == set()
-            task = "Saved" if saved else self.working(identifier, row)
-            if not all and task in ("IDLE", "Saved"):
-                continue
-            names = []
-            if task == "BUSY":
-                for pid in self.scope("terminal", identifier) or ():
-                    try:
-                        names.append(self.process_name(pid))
-                    except OSError:
-                        continue
-            label = ", ".join(sorted(set(names) - {"bash", "systemd-run"}))
-            groups.setdefault(terminal["workspace"], []).append(
-                f'{terminal["name"]} {task}' + (f' ({label})' if label else ""))
-        return groups
 
     def menu_theme(self):
         return menu_theme(self.app.CONFIG)
@@ -1218,15 +934,6 @@ class Manager:
         legacy = [row["id"] for row in self.legacy_panes(panes)]
         if operation == "close" and legacy:
             raise RuntimeError("Project has legacy shell panes. Leave those shells safely before closing the last client.")
-        instances = {}
-        if operation in ("stop", "forget"):
-            for identifier in identifiers:
-                row = live.get(identifier)
-                if row and not row[1]:
-                    try:
-                        instances[identifier] = f"{row[2]}:{reclaim.process(row[2]).start}"
-                    except FileNotFoundError:
-                        raise RuntimeError("A terminal changed. Review the project and try again.") from None
         scope_id, members = None, None
         if operation == "close":
             _, scope_id, members = self.scope_snapshot("workspace", name)
@@ -1236,8 +943,7 @@ class Manager:
         if operation == "close" and panes and not instance:
             raise RuntimeError("Cannot verify the project UI process instance")
         return {"terminals": identifiers, "ui": bool(panes), "editor": any(self.is_editor(row) for row in panes),
-                "instance": instance, "legacy": legacy,
-                "terminal_instances": instances, "scope_id": scope_id}
+                "instance": instance, "legacy": legacy, "scope_id": scope_id}
 
     def stop_client_risks(self, name, token):
         ids = self.client_ids(name)
@@ -1249,50 +955,11 @@ class Manager:
         return set()
 
     def stop_risks(self, data, operation, name, target, live, token):
-        risks = set()
-        idle = []
-        for identifier in target["terminals"]:
-            scope = self.scope("terminal", identifier)
-            row = live.get(identifier)
-            task = "Saved" if not row and scope == set() else reclaim.idle_shell(self, identifier, row)[0]
-            instance = target.get("terminal_instances", {}).get(identifier)
-            tagged = identifier if not instance else f"{identifier}@{instance}"
-            if task == "IDLE":
-                idle.append(identifier)
-            elif task != "Saved":
-                risks.add(f"{task} terminal {tagged}")
-            if data["terminals"][identifier].get("pinned"):
-                risks.add(f"Pinned terminal {tagged}")
+        risks = {f"persistent terminal {identifier}" for identifier in target["terminals"]}
         if operation != "terminal":
             risks.update(self.stop_client_risks(name, token))
             risks.update(f"Legacy terminal {identifier}" for identifier in target["legacy"])
-        return risks, idle
-
-    def native_terminal_count(self, name):
-        """Live native terminal tabs in the workspace editor, or None."""
-        value = self.editor(name, self.editor_expr("native_count"))
-        if value is None:
-            return None
-        value = value.strip()
-        return int(value) if value.isdigit() else None
-
-    def verify_native_terminals(self, name, target, payload):
-        """Approve a quit against the confirmed live native-terminal count.
-
-        A missing editor is authoritative: no process is destroyed, so no
-        Lua quit runs. A live editor must produce a verifiable count; growth
-        above the approved value uses the existing risk-change path.
-        """
-        if not target.get("editor"):
-            return None
-        approved = payload.get("native_terminals")
-        current = self.native_terminal_count(name)
-        if approved is None or current is None:
-            raise RuntimeError("Could not verify live native terminals. Save and quit Neovim first.")
-        if current > approved:
-            raise reclaim.TerminalRiskChanged(
-                "Live terminals changed. Review the project and try again.")
-        return approved
+        return risks
 
     def prepare(self, operation, name, token=None, destination=None):
         count = None
@@ -1307,24 +974,16 @@ class Manager:
             if token and count != 1:
                 raise RuntimeError("Cannot verify the project's client count")
         with self.locked() as data:
-            target = self.target(data, operation, name)
+            snapshot = copy.deepcopy(data)
+        target = self.target(snapshot, operation, name)
         modified, discard = None, False
-        native = 0
-        if target["editor"] and operation in ("close", "stop", "forget"):
-            native = self.native_terminal_count(name)
-            if native is None:
-                raise RuntimeError("Could not check live native terminals. Save and quit Neovim first.")
         if target["editor"]:
             modified = self.editor(name, self.editor_expr("modified"))
             if modified is None:
                 raise RuntimeError("Could not check unsaved files. In a legacy editor, save and quit Neovim first.")
             if json.loads(modified):
-                message = "Unsaved files"
-                if native:
-                    message += (f"\n{native} running terminal{'s' if native > 1 else ''}"
-                                " will also be terminated.")
-                choice = self.pick(message, [("save", "Save all"), ("discard", "Discard changes"),
-                                             ("cancel", "Cancel")], "cancel", dangerous=("discard",))
+                choice = self.pick("Unsaved files", [("save", "Save all"), ("discard", "Discard changes"),
+                                                     ("cancel", "Cancel")], "cancel", dangerous=("discard",))
                 if choice not in ("save", "discard"):
                     return
                 if choice == "save":
@@ -1334,50 +993,42 @@ class Manager:
                     if modified != "[]":
                         raise RuntimeError("Files changed during save")
                 discard = choice == "discard"
-            elif operation == "close" and native:
-                detail = (f"Close the project and terminate {native} running "
-                          f"terminal{'s' if native > 1 else ''}")
-                if self.pick("Confirm: " + detail, [("confirm", "Yes"), ("cancel", "Cancel")],
-                             "cancel", dangerous=("confirm",)) != "confirm":
-                    return
         approved = set()
         confirmed_project_stop = False
         while True:
             if operation in ("stop", "forget", "terminal"):
                 with self.locked() as data:
-                    target = self.target(data, operation, name)
-                    risks, _ = self.stop_risks(data, operation, name, target, self.live() or {}, token)
+                    snapshot = copy.deepcopy(data)
+                target = self.target(snapshot, operation, name)
+                risks = self.stop_risks(snapshot, operation, name, target, self.live() or {}, token)
                 if risks - approved or operation in ("stop", "forget") and not confirmed_project_stop:
                     detail = {
-                        "stop": "Stop the project and remove its terminal recovery records",
-                        "forget": "Stop the project and delete its recovery records",
-                        "terminal": "Close this terminal and remove its recovery records",
+                        "stop": "Stop the project and terminate its persistent terminals",
+                        "forget": "Stop the project and delete its records",
+                        "terminal": "Close this persistent terminal and terminate its process",
                     }[operation]
                     if risks:
                         groups = Counter(risk.lower().rsplit(" ", 1)[0] if risk != "Unverified connected clients"
                                          else risk.lower() for risk in risks)
                         detail += " (" + ", ".join(f"{amount} {kind}{'s' if amount > 1 else ''}"
                                                   for kind, amount in sorted(groups.items())) + ")"
-                    if native and operation != "terminal":
-                        detail += (f"; {native} running terminal{'s' if native > 1 else ''}"
-                                   " will be terminated")
                     if self.pick("Confirm: " + detail, [("confirm", "Yes"), ("cancel", "Cancel")],
                                  "cancel", dangerous=("confirm",)) != "confirm":
                         return
                     approved = risks
                     confirmed_project_stop = True
             payload = dict(operation=operation, name=name, target=target, modified=modified,
-                           discard=discard, approved=sorted(approved), token=token,
-                           native_terminals=native)
+                           discard=discard, approved=sorted(approved), token=token)
             if token and operation == "close":
                 self.leave_client(name, token, count, payload=payload, destination=destination)
                 return
             try:
                 return self.dispatch_commit(payload)
-            except reclaim.TerminalRiskChanged as error:
+            except process_state.RiskChanged as error:
                 with self.locked() as data:
-                    current = self.target(data, operation, name)
-                    risks, _ = self.stop_risks(data, operation, name, current, self.live() or {}, token)
+                    snapshot = copy.deepcopy(data)
+                current = self.target(snapshot, operation, name)
+                risks = self.stop_risks(snapshot, operation, name, current, self.live() or {}, token)
                 if current == target and not risks - approved:
                     raise RuntimeError(str(error)) from error
 
@@ -1385,13 +1036,11 @@ class Manager:
         if payload["operation"] == "close":
             self.commit(payload)
             return
-        post = shlex.quote(str(self.entry))
-        argv = self.worker_args("--wait", "--pipe", "--property=RuntimeMaxSec=50s",
-                                f"--property=ExecStopPost=:{post} _thaw_explicit")
+        argv = self.worker_args("--wait", "--pipe", "--property=RuntimeMaxSec=50s")
         result = sp.run(argv + ["--", self.entry, "_commit", json.dumps(payload)],
                         text=True, errors="replace", capture_output=True, timeout=60)
         if result.returncode == 75:
-            raise reclaim.TerminalRiskChanged(result.stderr.strip() or "The terminal or clients changed")
+            raise process_state.RiskChanged(result.stderr.strip() or "The terminal or clients changed")
         if result.returncode:
             raise RuntimeError(result.stderr.strip() or "Could not complete the management operation")
 
@@ -1415,7 +1064,7 @@ class Manager:
                 remaining = [ref for ref in refs if keep(ref)] if isinstance(refs, list) else []
                 active = value if keep(value) else None
                 if not active and not remaining:
-                    if stopped is not None and "id" not in value:
+                    if stopped is not None and not ({"id", "native"} & set(value)):
                         return node
                     return None
                 cleaned = dict(active or remaining[0])
@@ -1435,7 +1084,7 @@ class Manager:
         old_files = layout.get("files")
         tabs = [tab for item in old_tabs if (tab := filter_node(item)) is not None] if isinstance(old_tabs, list) else []
         files = [path for path in old_files if isinstance(path, str) and path.startswith("/")] if isinstance(old_files, list) else []
-        result = {"version": 3 if layout.get("version") == 3 else 2, "tabs": tabs, "files": files}
+        result = {"version": 4, "tabs": tabs, "files": files}
         if isinstance(layout.get("tab_order"), list):
             result["tab_order"] = [ref for ref in layout["tab_order"] if keep(ref)]
         if isinstance(layout.get("tree"), dict):
@@ -1475,26 +1124,12 @@ class Manager:
                 path.unlink()
             elif path.is_dir():
                 shutil.rmtree(path)
-        project_path = data["workspaces"][name]["path"]
-        for path in {project_path, str(self.project_path(project_path, opening=False))}:
-            layout = self.legacy_layout(path)
-            if not any(parent.is_symlink() for parent in (layout.parent, layout.parent.parent)):
-                layout.unlink(missing_ok=True)
-        old = self.store / "index-v1.json"
-        backup = self.read_json(old)
-        if backup:
-            backup["workspaces"].pop(name, None)
-            backup["terminals"] = {key: value for key, value in backup["terminals"].items()
-                                   if value["workspace"] != name}
-            self.write_json(old, backup)
         del data["workspaces"][name]
 
     def commit(self, payload):
         operation, name = (payload[key] for key in ("operation", "name"))
         affected = set()
-        schedule = False
-        with self.locked() as data, ExitStack() as guards:
-            reclaim.thaw(self)
+        with self.locked() as data:
             if operation == "close" and self.close_has_clients(name, departed=bool(payload.get("token"))):
                 return
             target = self.target(data, operation, name)
@@ -1503,27 +1138,12 @@ class Manager:
                       and not target["ui"] and not target["scope_id"] and not self.editor(name, "1")
                       and target["terminals"] == prepared["terminals"] and payload["modified"] in (None, "[]"))
             if target != prepared and not exited:
-                raise reclaim.TerminalRiskChanged("The target changed. Review the project and try again.")
-            native = self.verify_native_terminals(name, target, payload) if operation != "terminal" else None
+                raise process_state.RiskChanged("The target changed. Review the project and try again.")
             live = self.live()
-            stop_idle = None
-            keep_recovery = operation == "close"
-            if operation != "close":
-                if live is None and target["terminals"]:
-                    raise RuntimeError("Cannot verify the private tmux service")
-                live = live or {}
-                risks, idle = self.stop_risks(data, operation, name, target, live, payload.get("token"))
-                if risks - set(payload["approved"]):
-                    raise reclaim.TerminalRiskChanged("The terminal or clients changed")
-                stop_idle = guards.enter_context(reclaim.guard_idle(self, live, idle))
-                if operation != "terminal":
-                    clients = self.stop_client_risks(name, payload.get("token"))
-                    if clients - set(payload["approved"]):
-                        raise reclaim.TerminalRiskChanged("Connected clients changed")
-                    keep_recovery = (operation == "stop" and not target["terminals"] and not target["legacy"]
-                                     and not clients and not data["workspaces"][name].get("operation"))
+            if operation != "close" and target["terminals"] and live is None:
+                raise RuntimeError("Cannot verify the private tmux service")
+            live = live or {}
             if operation == "terminal":
-                stop_idle()
                 affected.add(data["terminals"][name]["workspace"])
                 self.end_terminal(data, name, live)
                 self.write_index(data)
@@ -1536,8 +1156,7 @@ class Manager:
                 if operation == "close" and self.close_has_clients(name):
                     return
                 if target["editor"]:
-                    args = {"modified": payload["modified"], "discard": payload["discard"],
-                            "native": native}
+                    args = {"modified": payload["modified"], "discard": payload["discard"]}
                     if self.editor(name, self.editor_expr("quit", args)) != "1":
                         raise RuntimeError("The editor changed or could not save the project layout.")
                     deadline = time.monotonic() + 4
@@ -1545,9 +1164,8 @@ class Manager:
                         time.sleep(.05)
                     if self.editor(name, "1"):
                         raise RuntimeError("The editor did not exit")
-                if stop_idle is not None:
-                    stop_idle()
-                if not keep_recovery:
+                previous = None
+                if operation != "close":
                     layout = self.path(name) / "layout.json"
                     self.private(layout.parent)
                     try:
@@ -1559,11 +1177,11 @@ class Manager:
                     self.write_index(data)
                 group, final_scope_id, members = self.scope_snapshot("workspace", name, scope_id)
                 if scope_id is None and final_scope_id is not None:
-                    raise reclaim.TerminalRiskChanged("The project process scope changed")
+                    raise process_state.RiskChanged("The project process scope changed")
                 if operation == "close" and group is not None and target["ui"]:
                     current_instance = self.workspace_instance(name, members)
                     if current_instance != target["instance"] and self.panes(name) != []:
-                        raise reclaim.TerminalRiskChanged("The project UI instance changed")
+                        raise process_state.RiskChanged("The project UI instance changed")
                 if operation == "close" and self.close_has_clients(name):
                     return
                 if target["ui"] and group is not None:
@@ -1572,44 +1190,21 @@ class Manager:
                     self.stop_scope("workspace", name, expected=scope_id)
                 if self.panes(name) != []:
                     raise RuntimeError("Could not verify that the project UI stopped")
-                if keep_recovery:
+                if operation == "close":
                     project["closed"] = True
-                    for identifier in target["terminals"]:
-                        if live and identifier in live:
-                            try:
-                                mark = reclaim.checkpoint(self.terminal_marker(identifier))
-                                if mark.pid in (self.scope("terminal", identifier) or ()):
-                                    data["terminals"][identifier].update(cwd=mark.cwd)
-                            except (OSError, ValueError):
-                                pass
-                            try:
-                                self.save_history(identifier)
-                            except (OSError, RuntimeError, sp.SubprocessError) as error:
-                                print(f"Could not checkpoint terminal history: {error}", file=sys.stderr)
-                    schedule = any(not data["terminals"][identifier].get("pinned")
-                                   for identifier in target["terminals"])
                 else:
                     for identifier in target["terminals"]:
                         self.end_terminal(data, identifier, live)
                         self.write_index(data)
-                        if operation == "stop":
-                            previous = self.file_layout(previous, {identifier})
-                            self.write_json(layout, previous)
                     if operation == "forget":
                         self.forget_recovery(data, name)
                     else:
-                        # A retry also reconciles a layout left by an interrupted Stop.
                         removed = {ref for ref in self.layout_terminal_ids(previous) if ref not in data["terminals"]}
                         self.write_json(layout, self.file_layout(previous, removed))
                         project.pop("operation", None)
                 self.write_index(data)
             self.tidy_backend()
         self.refresh_editors(affected)
-        if schedule:
-            try:
-                self.reap_service(periodic=True)
-            except (RuntimeError, OSError, sp.SubprocessError) as error:
-                print(f"Automatic terminal reclamation unavailable: {error}", file=sys.stderr)
 
     def open_folder(self, origin, directory, token):
         self.switch(origin, self.project_for(directory, opening=True), token)
@@ -1728,6 +1323,10 @@ class Manager:
                 os.close(old_cwd)
 
     def close_terminal(self, identifier, origin, token=None):
+        with self.locked() as data:
+            record = data["terminals"].get(identifier)
+            if not record or (origin and record["workspace"] != origin):
+                raise RuntimeError("Terminal is no longer available in this project")
         try:
             self.prepare("terminal", identifier, token=token)
         except PromptRequired:
@@ -1775,25 +1374,16 @@ class Manager:
 
     def cli(self, action, args):
         descriptions = {
-            "ls": "List live workspaces and projects with terminal work that needs attention.",
-            "close": "Close this client or a detached workspace. Retain running tasks and recovery data.",
-            "stop": "Stop verifiable managed tasks and remove terminal recovery records. Keep the file layout.",
-            "forget": "Stop verifiable managed tasks and remove project recovery records. Keep project files.",
+            "ls": "List live workspaces and projects with persistent terminals.",
+            "close": "Close this client or a detached workspace. Keep persistent terminals running.",
+            "stop": "Terminate the project's persistent terminals and remove their records. Keep the file layout.",
+            "forget": "Terminate the project's persistent terminals and remove project records. Keep project files.",
         }
         safety = ""
-        darwin = bool(getattr(getattr(self.app, "host", None), "DARWIN", False))
         if action in ("close", "stop", "forget"):
-            safety = (
-                "Close can exit idle, unpinned shells cooperatively; Pin keeps a shell running.\n"
-                "Stop, Forget and terminal close can interrupt work in verified tmux panes.\n"
-                "Live workspace terminals end when the project closes. Detached processes can continue "
-                "running. Background automatic reclamation is unavailable."
-                if darwin else
-                "Close can release confirmed idle shells on a verified host. Unsubmitted input may be lost.\n"
-                "Live workspace terminals end when the project closes.\n"
-                "Use :IdeTerminalPin in a terminal tab to keep that shell.")
+            safety = "Close keeps persistent terminals running. Stop and Forget terminate them.\n"
         if action in ("stop", "forget"):
-            safety += "\nUnmanaged or unverifiable external processes may continue running."
+            safety += "Unmanaged or unverifiable external processes may continue running."
         parser = argparse.ArgumentParser(prog=f"renorm {action}",
                                          description=descriptions[action], epilog=safety,
                                          formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1834,20 +1424,14 @@ class Manager:
                 if not record or record["workspace"] != self.origin():
                     raise RuntimeError("Terminal is no longer available in this project")
                 live = self.live()
-                scope = self.scope("terminal", identifier)
-                if live is None or scope is None:
-                    raise RuntimeError("Could not verify the terminal")
-                row = live.get(identifier)
-                if row and not row[1] and row[2] in scope:
-                    result = self.tmux("display-message", "-p", "-t", "=" + identifier + ":", "#{pane_current_path}")
-                    if result.returncode:
-                        raise RuntimeError("Could not read the terminal directory")
-                    print(result.stdout, end="")
-                elif not row and scope == set():
-                    print(record.get("cwd") or data["workspaces"][record["workspace"]]["path"])
-                else:
+                row = live.get(identifier) if live is not None else None
+                if not row or row[1]:
                     raise RuntimeError("Could not verify the terminal directory")
-        elif action in ("_terminal_history", "_terminal_rename", "_terminal_pin"):
+                result = self.tmux("display-message", "-p", "-t", "=" + identifier + ":", "#{pane_current_path}")
+                if result.returncode:
+                    raise RuntimeError("Could not read the terminal directory")
+                print(result.stdout, end="")
+        elif action in ("_terminal_history", "_terminal_rename"):
             identifier = args[0]
             with self.locked(action != "_terminal_history") as data:
                 record = data["terminals"].get(identifier)
@@ -1856,14 +1440,9 @@ class Manager:
                 if action == "_terminal_history":
                     live = self.live()
                     row = live.get(identifier) if live is not None else None
-                    final = bool(record.get("history_final")
-                                 and self.history_path(identifier).is_file())
-                    print(self.history(identifier, live=not final and bool(row),
-                                       dead=bool(row and row[1])), end="")
-                elif action == "_terminal_pin":
-                    if self.release_pending(identifier, record):
-                        raise RuntimeError("Terminal release is still in progress")
-                    record["pinned"] = not record.get("pinned")
+                    if not row or row[1]:
+                        raise RuntimeError("Terminal is no longer running")
+                    print(self.history(identifier), end="")
                 else:
                     label = args[1].strip()
                     if len(label) > 80 or not label.isprintable():
@@ -1872,28 +1451,13 @@ class Manager:
                         record["name"] = label
                         record["name_auto"] = False
                     else:
-                        # Clearing restores automatic naming from the dynamic
-                        # title, then the generated default name.
                         record["name"] = record.get("default_name") or record["name"]
                         record["name_auto"] = True
-        elif action == "_schedule_reap":
-            self.reap_service()
-        elif action == "_reap_terminals":
-            self.reap(automatic=args == ["automatic"])
-        elif action == "_thaw_terminal":
-            invocation = os.environ.get("INVOCATION_ID")
-            if invocation:
-                reclaim.thaw(self, invocation=invocation)
-        elif action == "_thaw_explicit":
-            invocation = os.environ.get("INVOCATION_ID")
-            if invocation:
-                with self.locked():
-                    reclaim.thaw_explicit(self, invocation)
         elif action == "_commit":
             payload = json.loads(args[0])
             try:
                 self.commit(payload)
-            except reclaim.TerminalRiskChanged as error:
+            except process_state.RiskChanged as error:
                 print(str(error), file=sys.stderr)
                 return 75
             except (RuntimeError, OSError, sp.SubprocessError) as error:
@@ -1933,18 +1497,15 @@ class Manager:
                 else:
                     raise
         elif action == "_terminal_shell":
-            workspace, identifier, venv = args
+            workspace, identifier, venv, shell = args
             env = self.app.terminal_env()
-            env.update(RENORM_ROOT=str(self.app.ROOT), RENORM_WORKSPACE=workspace, RENORM_TERMINAL_ID=identifier,
-                       RENORM_TERMINAL_MARKER=str(self.terminal_marker(identifier)), RENORM_PYTHON_ENV=venv)
-            helper = None if self.app.host.DARWIN else self.readline_state_helper()
-            if helper and any(character.isspace() for character in helper):
-                helper = None
-            if helper:
-                original = env.get("LD_PRELOAD")
-                env["LD_PRELOAD"] = f"{helper} {original}" if original else helper
-                env["RENORM_READLINE_STATE"] = str(self.terminal_input_path(identifier))
-                env["RENORM_READLINE_ORIGINAL_LD_PRELOAD"] = original or ""
-            self.app.execute("bash", "--rcfile", self.app.ROOT / "config/shell/rc.bash", "-i", env=env)
+            env.update(RENORM_ROOT=str(self.app.ROOT), RENORM_WORKSPACE=workspace, RENORM_PYTHON_ENV=venv)
+            argv, extra = shell_command(self.app.ROOT, shell)
+            if "ZDOTDIR" in extra:
+                env["RENORM_USER_ZDOTDIR"] = env.get("ZDOTDIR", "")
+                env["RENORM_USER_ZDOTDIR_SET"] = str(int("ZDOTDIR" in env))
+                env.update(extra)
+            self.app.execute(*argv, env=env)
+
         else:
             raise RuntimeError(f"Unknown internal operation: {action}")

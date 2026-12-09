@@ -34,7 +34,6 @@ import renorm_platform as host
 from renorm_python import select_python
 from renorm_manage import Manager, menu_theme
 from renorm_macos import DarwinManager, needs_lua_launcher_repair, repair_lua_launcher
-from renorm_reclaim import status as reclaim_status
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1693,7 +1692,7 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     info = {
         "root": deployment["root"], "revision": source["revision"],
         "application_owner": deployment["owner"],
-        "lifecycle": renorm_managed.artifact_lifecycle(Path(deployment["root"])),
+        "index_version": renorm_managed.INDEX_VERSION,
         "links": {str(path): str(target) for path, target in targets.items()},
     }
     if deployment["artifact"]:
@@ -1849,15 +1848,6 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
             shutil.rmtree(temp)
         except OSError as error:
             print(f"Deployment completed. Could not remove {temp}: {error}", file=sys.stderr)
-    if scope is None and not getattr(options, "update", False):
-        verify_reclamation(application)
-
-
-def verify_reclamation(app):
-    from renorm_reclaim_verify import ensure
-    return ensure(app)
-
-
 def doctor(full=False):
     app = sys.modules[__name__]
     deps = renorm_deps.Dependencies(app)
@@ -1952,7 +1942,7 @@ def _doctor(context, full):
         print(f"{path}: {'ok' if path.is_symlink() and path.readlink() == target and path.exists() else 'not linked'}")
     if deps.records.get("brew"):
         print("Recorded Homebrew additions:", ", ".join(sorted(deps.records["brew"])))
-    missing.update(host.diagnose_processes(env, manager, reclaim_status))
+    missing.update(host.diagnose_processes(env, manager))
     if host.DARWIN:
         print("Python:", sys.executable)
     print(f"TERM: {os.environ.get('TERM', 'unset')}")
@@ -2084,10 +2074,10 @@ Workspace:
   [path]          Open a project (default: current directory)
   projects        Open the project picker
   browse [path]   Open the standalone file browser
-  ls [-a]         List workspaces and terminal work that needs attention
-  close [path]    Close the project UI when no other clients remain, keeping recovery data
-  stop [path]     Stop verifiable managed tasks and remove terminal recovery records
-  forget [path]   Stop verifiable managed tasks and remove project recovery records
+  ls [-a]         List workspaces and persistent terminals
+  close [path]    Close the project UI when no other clients remain, keeping persistent terminals
+  stop [path]     Terminate persistent terminals and remove their records
+  forget [path]   Terminate persistent terminals and remove project records
 
 Management:
   manage          Open the interactive Manager
@@ -2118,7 +2108,6 @@ Dependencies:
 
 Maintenance:
   doctor           Diagnose installation issues
-  verify-reclaim   Verify automatic terminal reclamation on Ubuntu
   clean            Clean unused resources
 
 Advanced diagnostics:
@@ -2128,11 +2117,11 @@ Advanced diagnostics:
 Run renorm manage <command> --help for details."""
 
 MANAGE_COMMANDS = ("install", "deploy", "upgrade", "rollback", "update", "uninstall", "deps", "python", "doctor",
-                   "clean", "graphics-check", "test-reap", "verify-reclaim")
+                   "clean", "graphics-check", "test-reap")
 # Transitional forwarding only: keep for one release cycle so the previous
 # installer/update entry points can reach the new namespace. Remove once
 # upgrades from deployments before this change are no longer supported.
-LEGACY_MANAGE = set(MANAGE_COMMANDS) - {"deploy", "upgrade", "rollback", "verify-reclaim"}
+LEGACY_MANAGE = set(MANAGE_COMMANDS) - {"deploy", "upgrade", "rollback"}
 
 
 def main():
@@ -2456,29 +2445,13 @@ def main():
         from renorm_ignore import main as apply_ignore_rules
         return apply_ignore_rules(*args)
     management = action in ("ls", "close", "stop", "forget")
-    internal = action.startswith("_terminal_") or action in (
-        "_schedule_reap", "_reap_terminals", "_thaw_terminal", "_thaw_explicit", "_commit", "_manage")
-    if management or internal:
-        if host.DARWIN and action in ("_schedule_reap", "_reap_terminals", "_thaw_terminal", "_thaw_explicit"):
-            host.require_managed()
+    internal = action.startswith("_terminal_") or action in ("_commit", "_manage")
     if management or internal or (action == "doctor" and host.LINUX):
         restore_systemd_runtime()
         if management:
             return manager().cli(action, args)
         if internal:
             return manager().internal(action, args)
-    if action == "verify-reclaim":
-        parser = argparse.ArgumentParser(prog="renorm manage verify-reclaim",
-                                         description="Verify automatic terminal reclamation on Ubuntu.")
-        parser.parse_args(args)
-        if not host.LINUX:
-            raise RuntimeError("Automatic terminal reclamation verification is available on Ubuntu")
-        app = sys.modules[__name__]
-        from renorm_reclaim_verify import ensure
-        with renorm_maintenance.locked(app):
-            if not renorm_deployment.inspect(app)["registered"]:
-                raise RuntimeError("Run verification from the active RenormTerm deployment")
-            return int(not ensure(app, force=True))
     if action == "doctor":
         parser = argparse.ArgumentParser(prog="renorm manage doctor",
                                          description="Diagnose installation issues.")

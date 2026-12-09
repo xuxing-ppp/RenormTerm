@@ -217,46 +217,53 @@ single verified connection.
 RenormTerm has two terminal lifecycles behind one tab, split, focus, menu and
 renaming layer.
 
-**Terminal** is an ordinary Neovim terminal buffer, created with the same
-project directory and Python environment as a persistent shell but without
-RenormTerm's Shell markers. It keeps Neovim's own scrollback (10,000 lines),
-application mouse reporting and job control. It is never registered, never
-restored, and its tab is removed when its shell exits. Raw `:terminal`
-buffers are treated as tabs by the same presentation layer, but keep Neovim's
-stock behavior after their process exits.
+**Temporary Terminal** is an ordinary Neovim terminal buffer. It keeps
+Neovim's scrollback (10,000 lines), application mouse reporting and job
+control. Its identity, manual name, tab order and split placement are saved in
+the workspace layout. Close Project terminates the job and discards its
+output; reopening starts one fresh interactive shell per saved identity from
+the project root. Multiple splits referencing the same temporary terminal
+resolve to the same buffer. Raw `:terminal` buffers keep Neovim's stock
+behavior and are not saved.
 
-**Persistent Terminal** is the existing private tmux backend: identifiers,
-background jobs, reattachment, Pin, BUSY/IDLE/UNKNOWN, history capture and
-layout restoration are unchanged. The attach buffer keeps a one-line
-scrollback because tmux renders an alternate screen; raising it would store
-repainted frames rather than history. Full-screen programs also have no tmux
-history: capture reads the normal screen, so their own scrolling is used.
-That limitation is the reason ordinary work uses native terminals.
+**Persistent Terminal** runs under RenormTerm's isolated private tmux server.
+Its identifier, name, project ownership, ordering and layout are recorded in
+the project index. It stays alive across tab switches, Detach and Close, and
+reopening attaches to the same process. Explicit shell exit removes the
+record and tab. Explicit tab closure requires confirmation because it
+terminates the persistent process. Stop and Forget also confirm before
+terminating persistent terminals. There is no Pin state, idle/busy
+classification, automatic release or automatic restart.
 
-Only persistent terminals enter the recovery registry. Closing a workspace
-prunes native-only splits; a split that also contains files or persistent
-terminals keeps those tabs. Native labels, positions and scrollback are never
-saved. Dynamic titles come from OSC 0/2: Neovim exposes them as `b:term_title`
-and RenormTerm refreshes the tab label from the terminal request event. The
-persistent server reports `#{pane_title}` to its attaching client the same
-way, so both types use one display policy. A hidden persistent terminal has no
-attach client and therefore keeps its last known title until it is shown
-again. A manual name always wins; an empty name restores automatic naming.
-Closing a project with running terminals asks once, together with any
-unsaved-file choice; Detach never ends them.
+The attach buffer keeps a one-line scrollback because tmux renders an
+alternate screen. The terminal history viewer reads the live tmux scrollback,
+bounded by the 10,000-line tmux history limit. Full-screen programs use their
+own scrolling. Dynamic titles come from OSC 0/2: Neovim exposes them as
+`b:term_title`, and the persistent server reports `#{pane_title}` to its
+attaching client the same way. A manual name always wins; an empty name
+restores automatic naming.
 
 Tab labels are fitted before Bufferline renders them. File names use a
 middle ellipsis that keeps the extension, terminal titles truncate from the
 end, and the active tab receives any width left after a base share for the
-others. Type indicators and the Pin flag are reserved in that budget, so a
-long title never hides them. Bufferline's duplicate-name prefixes are
-disabled because they group by the fitted label and would treat terminal
-titles as paths; duplicate file basenames are prefixed with the nearest
-unique parent directory from their real paths instead. Tab icons are stored
-as one preference (`:IdeTabIcons`, default off) and use the bundled,
-locked `nvim-web-devicons` provider.
+others. Type indicators are reserved in that budget. Bufferline's
+duplicate-name prefixes are disabled because they group by the fitted label
+and would treat terminal titles as paths; duplicate file basenames are
+prefixed with the nearest unique parent directory from their real paths
+instead. Tab icons are enabled by default and use the bundled, locked
+`nvim-web-devicons` provider. `:IdeTabIcons off` restores the `[P]` text
+prefix for persistent terminals.
 
-## Project status and recovery
+## Shell startup
+
+Both terminal types respect `$SHELL`, then the user's login shell. Bash runs
+interactively with RenormTerm's rc wrapper; Zsh runs interactively with a
+private `ZDOTDIR` wrapper; other shells run natively. The wrappers load normal
+user configuration first, then RenormTerm's shell integration and the selected
+Python environment. `.bashrc` and `.zshrc` apply; startup is interactive
+non-login, so `.bash_profile` and `.zprofile` do not.
+
+## Project status and resources
 
 | Project status | Meaning |
 | --- | --- |
@@ -265,90 +272,44 @@ locked `nvim-web-devicons` provider.
 | Closed | The UI is confirmed to be absent, including after Close or Stop. |
 | Unknown | The UI or its clients could not be verified. |
 
-`renorm ls` lists projects with a live session or busy or unverified terminal work;
-`--all` also lists retained inactive projects. Project lists accept
-`--format table` or `--format tsv`. Terminal status describes observed local
-work. **IDLE** indicates a verified prompt,
-**BUSY** indicates detected work, **UNKNOWN** indicates an unverified
-state and **Saved** indicates terminal recovery data.
+`renorm ls` lists projects with a live workspace or persistent terminals;
+`--all` also lists retained inactive projects. The Tasks column reports the
+number of live persistent terminals, or that the persistent backend is
+unavailable or unverified. It does not classify terminal activity.
 
-The last explicit Close saves file and terminal tabs, splits and focus while
-preserving running tasks and recovery data. Stop removes terminal recovery
-data and keeps the file layout. Forget removes project recovery data and
-keeps project files. Stop and Forget act on verifiable managed tasks.
+The last explicit Close saves file and temporary terminal tabs, splits and
+focus, keeps persistent terminals running, and closes the UI. Stop terminates
+persistent terminals and keeps the file layout. Forget removes project records
+and keeps project files. Close never asks a terminal-specific confirmation.
+Stop and Forget confirm because they terminate persistent terminals.
+Temporary terminals die with Close or Stop. Detach keeps both terminal types
+running.
+
 The tree restores visibility, width, expanded directories, selection and
-scroll position. Its saved browsing directory must still resolve inside
-the project. The tree, Neovim and each terminal may have different working
-directories.
-
-An unexpected SSH disconnect leaves the editor, unsaved buffers, shells
-and tasks running, subject to the host’s [logout requirements](installation.md#ubuntu).
-Recreated shells use the current connection, or the most recent live
-connection in a shared editor, and restore the logical terminal, its layout,
-saved directory and history. Each restoration starts a fresh shell initialized
-by the normal shell rc; previous Conda or virtualenv activation is not replayed.
-Selecting an environment applies only when creating a new logical terminal.
-Pin and Detach keep the live shell and its state. The terminal history view keeps up to
-10,000 lines. A mouse-wheel scroll can open that history when the running
-program leaves mouse events to RenormTerm. Programs with mouse reporting
-receive their own events. Closing a workspace or releasing an idle runtime
-keeps the logical terminal and its history; restoring it starts a fresh
-shell without replaying old output. History is persisted before a runtime is
-released, and a small runtime-identity sidecar prevents captures from
-different shells being deduplicated as if they were the same shell. The
-sidecar is only a merging hint: if it is missing, stale or does not match
-the history digest, the next capture is appended conservatively.
+scroll position. Its saved browsing directory must still resolve inside the
+project.
 
 When the editor needs to close, modified buffers offer **Save**,
-**Discard** and **Cancel**. Stop and Forget require explicit confirmation.
-Confirmations start on **No** or **Cancel**. Use arrows, Tab, Shift-Tab
-or a click to select a choice, then Enter to execute it. A displayed
-choice letter executes that choice directly. Esc cancels.
+**Discard** and **Cancel**. Confirmations start on **No** or **Cancel**.
+Use arrows, Tab, Shift-Tab or a click to select a choice, then Enter to
+execute it. A displayed choice letter executes that choice directly. Esc
+cancels.
 
-## Terminal reclamation
+## Deployment resource checks
 
-On Ubuntu, [host verification](development.md#verify-automatic-terminal-reclamation)
-runs after installation and application switches when the current receipt
-is missing or stale. The verifier uses a private test slice, state and tmux
-socket. If verification fails or becomes stale, Close retains the shells
-and `renorm manage doctor` reports why. An explicit Close can release a verified idle shell with
-text still in its Readline buffer. Pin keeps the live shell for unsubmitted
-input, temporary shell state or work tracked on an external host or scheduler.
-Use the Pin action or `:IdeTerminalPin`. Use `:IdeTerminalRename` to name a tab.
+Deploy, Upgrade, Rollback and uninstall reuse one resource-existence check.
+Application replacement is allowed only when no RenormTerm workspace is
+active and no owned persistent terminal session exists. An idle persistent
+terminal blocks just like a busy one. If the private backend or terminal
+state cannot be verified, the operation fails safely. Unrelated user tmux
+sessions are ignored. No deployment path reclaims, freezes, restarts or
+migrates terminal processes. Application switching also requires the target
+artifact to support the current project index version; older artifacts that
+predate this schema are rejected.
 
-The automatic collector freezes and verifies each idle shell before ending
-it by PID handle. The systemd worker has a time limit and an independent
-cleanup command that thaws on exit. Explicit Stop and terminal close
-recheck risk at commit time. A verified idle shell has its input blocked
-and is frozen while its identity is rechecked before signalling. Cleanup
-releases input and thaws remaining scopes, including on systemd releases
-that refuse to stop frozen scopes.
-
-Ubuntu scope ownership covers local processes that stay in the managed
-scope, including disowned children. External processes with no detectable
-association are outside task detection and project Stop.
-
-Deployment and upgrade preflight observes terminal state without mutating
-it, then uses the installed, verified platform reclamation mechanism for
-closed idle terminals. Pinned, busy or unverified runtimes remain blockers.
-A dry run only reports what it would reclaim. Deployments from a version
-without the current terminal-history contract are blocked while such a
-runtime exists, rather than letting the old release delete history.
-
-On macOS, the last explicit Close requests normal exit from unpinned
-zsh shells. While a release request is pending, reopen, attach and Pin are
-blocked until the shell acknowledges that it declined or the runtime exits. A shell accepts only after checking the prompt, pending input
-and jobs. Shells from older releases gain cooperative exit after they are
-started again. macOS disables background automatic reclamation. Stop and
-Forget close the UI even when there are no terminals. They use the same
-verified private tmux pane closure as explicit terminal close. Closing a
-busy pane can interrupt work. Unverified panes are retained and reported.
-Detached processes can continue running.
-
-Typing `exit` in a project shell removes its terminal tab, history and
-layout entry. Forget removes recovery data and caches once there is no
-terminal recovery left to retain. See [project management](../README.md#project-management)
-for the user commands.
+Exporting a project session or replacing the application version requires
+closing workspaces and persistent terminal tabs first. Stop and Forget are
+the explicit ways to terminate persistent terminals.
 
 ## Neovim command behavior
 

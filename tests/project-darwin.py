@@ -159,349 +159,67 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False, sync_only=F
     wait("Two concurrent clients did not attach", lambda: manager.client_count(first_name) == 2
          and manager.editor(first_name, "1") == "1" and not any(
              manager.bootstrap_pane(pane) for pane in manager.panes(first_name) or []))
-    panes = manager.panes(first_name)
-    assert len({pane["tab_id"] for pane in panes}) == 1, panes
-    editor = next(pane for pane in panes if manager.is_editor(pane))
-    assert editor.get("title") == "Workspace", panes
-    assert sum(manager.is_editor(pane) for pane in panes) == 1, panes
     identifier = command("_terminal_new", first_name)
     pid = manager.live()[identifier][2]
-    manager.tmux("send-keys", "-t", "=" + identifier + ":", "printf 'renorm-darwin-history\\n'", "Enter")
-    wait("Shell command did not run", lambda: "\nrenorm-darwin-history\n" in command("_terminal_history", identifier))
-    # Force a runtime swap using the verified copy while the editor and shell
-    # are live. The CLI's clean-checkout gate is independent of this transaction.
-    (app.RUNTIME_DATA / ".locks").unlink()
-    with (base / "update.log").open("w") as log, redirect_stdout(log):
-        app.install(SimpleNamespace(update=True, local=True, mode=None, dep=[],
-                                    archives=None, pilot=True, dry_run=False))
-    assert manager.live()[identifier][2] == pid
-    assert manager.editor(first_name, "1") == "1"
-    assert "\nrenorm-darwin-history\n" in command("_terminal_history", identifier)
-    assert (app.RUNTIME_DATA / ".locks").read_text() == app.lock_hash()
-    print("Darwin live editor and persistent terminal survived a runtime swap.")
-    tokens = manager.client_records(first_name)
-    token = min(tokens, key=lambda key: tokens[key]["opened"])
+    manager.tmux("send-keys", "-t", "=" + identifier + ":", "printf 'renorm-darwin-history\n'", "Enter")
+    wait("Shell command did not run", lambda: "renorm-darwin-history" in command("_terminal_history", identifier))
+
+    # Close the current client and reconnect: the persistent session must keep
+    # its PID and history.
+    token = min(manager.client_records(first_name),
+                key=lambda key: manager.client_records(first_name)[key]["opened"])
     manager.prepare("close", first_name, token=token)
-    wait("Close did not detach exactly one client", lambda: manager.client_count(first_name) == 1)
+    wait("Close did not detach one client", lambda: manager.client_count(first_name) == 1)
+    assert manager.live()[identifier][2] == pid
     first.disconnect()
     second.disconnect()
     wait("Clients did not detach", lambda: first.exited() and second.exited()
          and manager.client_count(first_name) == 0 and not manager.client_records(first_name))
+    assert manager.live()[identifier][2] == pid
     reconnected = connect(fixtures[0])
     wait("Workspace did not reconnect", lambda: manager.client_count(first_name) == 1)
     assert manager.live()[identifier][2] == pid
-    manager.project_for(fixtures[1], opening=True)
-    wait("Reconnected client token was not registered", lambda: bool(manager.client_records(first_name)))
+    assert "renorm-darwin-history" in command("_terminal_history", identifier)
+
+    # Explicit persistent closure requires confirmation; cancellation retains it.
     token = next(iter(manager.client_records(first_name)))
-    with manager.locked(write=True) as index:
-        index["terminals"][identifier]["pinned"] = True
-    manager.switch(first_name, second_name, token)
-    wait("Client did not switch projects", lambda: manager.client_count(second_name) == 1
-         and manager.editor(second_name, "1") == "1" and manager.editor(first_name, "1") is None)
-    assert not reconnected.exited()
-    assert manager.live()[identifier][2] == pid
+    with patch.object(manager, "pick", return_value="cancel") as pick:
+        manager.close_terminal(identifier, first_name, token=token)
+    assert pick.called
+    assert identifier in (manager.live() or {})
+    with patch.object(manager, "pick", return_value="confirm") as pick:
+        manager.close_terminal(identifier, first_name, token=token)
+    assert pick.called
+    wait("Confirmed persistent terminal close did not remove the session",
+         lambda: identifier not in (manager.live() or {})
+         and command("_terminal_list", first_name) == "[]")
+
+    # Explicit shell exit removes a persistent terminal without confirmation.
+    exited = command("_terminal_new", first_name)
+    wait("Exit fixture did not start", lambda: exited in (manager.live() or {}))
+    manager.tmux("send-keys", "-t", "=" + exited + ":", "exit", "Enter")
+    wait("Explicit shell exit did not remove the terminal",
+         lambda: command("_terminal_list", first_name) == "[]" and not manager.live())
+
+    # Stop requires confirmation, retains the session on cancel, then removes it.
+    keep = command("_terminal_new", first_name)
+    wait("Stop fixture did not start", lambda: keep in (manager.live() or {}))
+    with patch.object(manager, "pick", return_value="cancel") as pick:
+        manager.prepare("stop", first_name)
+    assert pick.called and keep in (manager.live() or {})
+    with patch.object(manager, "pick", return_value="confirm") as pick:
+        manager.prepare("stop", first_name)
+    assert pick.called
+    wait("Stop did not terminate the persistent terminal", lambda: command("_terminal_list", first_name) == "[]")
     assert project_status(fixtures[0]) == "Closed"
-    def state(value):
-        return any(str(fixtures[0]) in line and value in line for line in command("ls", "-a").splitlines())
+    wait("Stop did not detach the final client", reconnected.exited)
+    wait("Stop left client records", lambda: not manager.client_records(first_name))
 
-    wait("The initial shell prompt was not recognized", lambda: state("IDLE"))
-    assert str(fixtures[0]) not in command("ls")
-    with patch.object(manager, "read_terminal_checkpoint", return_value=None):
-        assert manager.task_state(identifier, manager.live()[identifier]) == "UNKNOWN"
-    target = "=" + identifier + ":"
-    manager.tmux("send-keys", "-t", target, "sleep 8", "Enter")
-    wait("Foreground task was not observed", lambda: state("BUSY"))
-    manager.tmux("send-keys", "-t", target, "C-c")
-    wait("Interrupted task did not return to IDLE", lambda: state("IDLE"))
-    manager.tmux("send-keys", "-t", target, "read stage4_answer", "Enter")
-    wait("A foreground shell builtin was not recognized", lambda: state("BUSY"))
-    with patch.object(manager, "pick", return_value="confirm"), patch.object(manager, "pane_targets", return_value={}):
-        assert manager.prepare("stop", first_name) == 1
-        assert project_status(fixtures[0]) == "Closed"
-        assert manager.prepare("forget", first_name) == 1
-        assert project_status(fixtures[0]) == "Closed"
-    assert manager.is_workspace(first_name) and manager.live()[identifier][2] == pid
-    manager.tmux("send-keys", "-t", target, "C-c")
-    wait("Interrupted builtin did not return to IDLE", lambda: state("IDLE"))
-    manager.tmux("send-keys", "-t", target, "sleep 4 &", "Enter")
-    wait("Background task was not observed", lambda: state("BUSY"))
-    assert "BUSY" in command("ls")
-    manager.tmux("send-keys", "-t", target, "wait", "Enter")
-    wait("Completed background task did not return to IDLE", lambda: state("IDLE"))
-    script = base / "detached.py"
-    script.write_text("""import os, time
-from pathlib import Path
-from types import SimpleNamespace
-
-base = Path(__file__).parent
-deadline = time.monotonic() + 35
-branch = os.fork()
-if branch:
-    os.waitpid(branch, 0)
-else:
-    os.setsid()
-    with open(os.devnull, 'r+b') as null:
-        for fd in (0, 1, 2):
-            os.dup2(null.fileno(), fd)
-    if os.fork():
-        while time.monotonic() < deadline and not (base / 'reparent').exists():
-            time.sleep(.05)
-    else:
-        (base / 'detached-ready').touch()
-        while time.monotonic() < deadline and not (base / 'finish-detached').exists():
-            if os.getppid() == 1:
-                (base / 'reparented').touch()
-            time.sleep(.05)
-        (base / 'detached-finished').touch()
-""")
-
-    def release_detached():
-        (base / "finish-detached").touch()
-        (base / "reparent").touch()
-        deadline = time.monotonic() + 3
-        while (base / "detached-ready").exists() and not (base / "detached-finished").exists():
-            if time.monotonic() >= deadline:
-                raise AssertionError("Detached fixture did not exit")
-            time.sleep(.05)
-
-    stack.callback(release_detached)
-    manager.tmux("send-keys", "-t", target, shlex.join([sys.executable, "-B", str(script)]) + " & disown", "Enter")
-    wait("Detached fixture did not start", lambda: (base / "detached-ready").exists())
-
-    (base / "reparent").touch()
-    wait("Detached fixture did not reparent", lambda: (base / "reparented").exists())
-    manager.tmux("send-keys", "-t", target, "exit", "Enter")
-    def exited():
-        return (command("_terminal_list", first_name) == "[]"
-                and manager.live() == {} and not manager.terminal_marker(identifier).exists()
-                and not manager.release_pipe(identifier).exists()
-                and not manager.history_path(identifier).exists())
-    wait("Exited terminal still had recovery", exited)
-    assert str(fixtures[0]) not in command("ls")
-    assert not (base / "detached-finished").exists()
+    # Forget removes project records after confirmation.
     with patch.object(manager, "pick", return_value="confirm"):
-        assert not manager.prepare("stop", first_name)
-        assert not manager.prepare("forget", first_name)
-    assert not (base / "detached-finished").exists()
-    (base / "finish-detached").touch()
-    assert not manager.is_workspace(first_name) and fixtures[0].is_dir()
+        manager.prepare("forget", first_name)
     assert project_status(fixtures[0]) is None
-    assert not (manager.path(first_name) / "layout.json").exists()
-    fresh = base / "never-started"
-    fresh.mkdir()
-    fresh_name = manager.project_for(fresh, opening=True)
-    with patch.object(manager, "pick", return_value="confirm"):
-        manager.prepare("forget", fresh_name)
-    assert fresh.is_dir() and not manager.is_workspace(fresh_name)
-    print("Darwin Forget removed recovery without stopping the detached test process.")
-
-    expression = """luaeval("vim.b.renorm_terminal_id or ''")"""
-    manager.editor(second_name, """luaeval("require('renorm.terminals').action('terminal_persistent')")""")
-    wait("The editor terminal did not open", lambda: manager.editor(second_name, expression))
-    visible = manager.editor(second_name, expression)
-    def pinned():
-        with manager.locked() as index:
-            return bool(index["terminals"][visible].get("pinned"))
-
-    os.write(reconnected.fd, b"\x12tp")
-    wait("Ctrl-r t p did not pin the terminal", pinned)
-    os.write(reconnected.fd, b"\x1c\x0e tp")
-    wait("Space t p did not unpin the terminal", lambda: not pinned())
-    os.write(reconnected.fd, b"\x12tp")
-    wait("Ctrl-r t p did not re-pin the terminal", pinned)
-    manager.editor(second_name, """luaeval("require('renorm.terminals').save_layout()")""")
-    assert visible in manager.layout_terminal_ids(manager.read_json(manager.path(second_name) / "layout.json"))
-    manager.tmux("send-keys", "-t", "=" + visible + ":", "exit", "Enter")
-    def visible_exited():
-        return (manager.editor(second_name, expression) == ""
-                and command("_terminal_list", second_name) == "[]")
-    wait("Exited terminal tab was retained", visible_exited)
-    wait("Exited terminal remained in the layout",
-         lambda: visible not in manager.layout_terminal_ids(manager.read_json(manager.path(second_name) / "layout.json")))
-    manager.editor(second_name, """luaeval("require('renorm.terminals').action('terminal_persistent')")""")
-    wait("Second editor terminal did not open", lambda: manager.editor(second_name, expression))
-    saved_id = manager.editor(second_name, expression)
-    wait("Saved terminal never became idle", lambda: "IDLE" in command("ls", "-a"))
-    prior_pid = manager.live()[saved_id][2]
-    saved_cwd = base / "saved-cwd"
-    saved_venv = base / "saved-venv"
-    saved_cwd.mkdir()
-    (saved_venv / "bin").mkdir(parents=True)
-    (saved_venv / "bin/activate").write_text(
-        f"export VIRTUAL_ENV={shlex.quote(str(saved_venv))}\n"
-        f"export PATH={shlex.quote(str(saved_venv / 'bin'))}:$PATH\n")
-    manager.tmux("send-keys", "-t", "=" + saved_id + ":",
-                 f"cd {shlex.quote(str(saved_cwd))} && source {shlex.quote(str(saved_venv / 'bin/activate'))}"
-                 " && export RENORM_TEST_ZSH_SENTINEL=retained", "Enter")
-    wait("Saved terminal did not record cwd",
-         lambda: (checkpoint := manager.read_terminal_checkpoint(saved_id)) is not None
-         and checkpoint.cwd == str(saved_cwd))
-    target = "=" + saved_id + ":"
-    manager.tmux("send-keys", "-l", "-t", target, "unsubmitted draft")
-    wait("Draft was not displayed", lambda: "unsubmitted draft" in manager.capture(saved_id))
-    token = next(iter(manager.client_records(second_name)))
-    manager.prepare("close", second_name, token=token)
-    wait("Close with pending input did not finish", reconnected.exited)
-    assert manager.live()[saved_id][2] == prior_pid
-    reconnected = connect(fixtures[1])
-    wait("The retained terminal did not reopen", lambda: manager.editor(second_name, expression) == saved_id)
-    manager.tmux("send-keys", "-t", target, "C-u")
-    wait("Draft was not cleared", lambda: "unsubmitted draft" not in manager.capture(saved_id))
-    manager.tmux("send-keys", "-t", target, "printf 'renorm-saved-history\\n'", "Enter")
-    wait("Saved terminal output was not captured", lambda: "renorm-saved-history" in manager.capture(saved_id))
-    token = next(iter(manager.client_records(second_name)))
-    manager.prepare("close", second_name, token=token)
-    wait("Close did not release the idle shell", lambda: reconnected.exited()
-         and saved_id not in (manager.live() or {}) and "Saved" in command("ls", "-a"))
-    reconnected = connect(fixtures[1])
-    wait("The saved terminal layout did not reopen", lambda: manager.editor(second_name, expression) == saved_id
-         and saved_id in (manager.live() or {}) and manager.live()[saved_id][2] != prior_pid)
-    wait("The restored terminal did not recover cwd",
-         lambda: (checkpoint := manager.read_terminal_checkpoint(saved_id)) is not None
-         and checkpoint.cwd == str(saved_cwd))
-    manager.tmux("send-keys", "-t", target,
-                 "printf 'CHECK sentinel=%s venv=%s\\n' \"${RENORM_TEST_ZSH_SENTINEL-}\" \"${VIRTUAL_ENV-}\"", "Enter")
-    wait("Restored shell replayed activation state",
-         lambda: "CHECK sentinel= venv=" in manager.capture(saved_id).splitlines())
-    assert manager.history_path(saved_id).exists()
-    assert "renorm-saved-history" in command("_terminal_history", saved_id)
-    assert "renorm-saved-history" not in manager.capture(saved_id)
-    manager.tmux("send-keys", "-t", "=" + saved_id + ":", "exit", "Enter")
-    def shell_exited():
-        return manager.editor(second_name, expression) == ""
-    wait("The restored shell did not exit", shell_exited)
-    assert command("_terminal_list", second_name) == "[]"
-
-    # Explicit interpreter selection still applies when creating a new terminal.
-    explicit_id = command("_terminal_new", second_name, str(saved_venv))
-    wait("Explicit interpreter terminal did not become idle",
-         lambda: (row := (manager.live() or {}).get(explicit_id)) is not None
-         and manager.task_state(explicit_id, row) == "IDLE")
-    manager.tmux("send-keys", "-t", "=" + explicit_id + ":",
-                 "printf 'CHECK explicit=%s\\n' \"$VIRTUAL_ENV\"", "Enter")
-    wait("Explicit interpreter was not activated",
-         lambda: f"CHECK explicit={saved_venv}" in manager.capture(explicit_id))
-    manager.tmux("send-keys", "-t", "=" + explicit_id + ":", "exit", "Enter")
-    wait("Explicit interpreter terminal did not exit",
-         lambda: command("_terminal_list", second_name) == "[]")
-
-    # Closing a busy terminal uses the verified pane, including when the shell
-    # itself is executing a builtin and has no foreground child.
-    manager.editor(second_name, """luaeval("require('renorm.terminals').action('terminal_persistent')")""")
-    busy_id = wait("Terminal did not open for explicit close", lambda: manager.editor(second_name, expression))
-    manager.tmux("send-keys", "-t", "=" + busy_id + ":", "read batch_answer", "Enter")
-    wait("Terminal did not become busy", lambda: manager.task_state(busy_id, manager.live()[busy_id]) == "BUSY")
-    with patch.object(manager, "pick", return_value="confirm") as confirm:
-        manager.close_terminal(busy_id, second_name)
-    assert confirm.called
-    wait("The confirmed busy terminal did not close", lambda: command("_terminal_list", second_name) == "[]")
-    manager.editor(second_name, """luaeval("require('renorm.terminals').action('terminal_persistent')")""")
-    stop_id = wait("Terminal did not open for Stop", lambda: manager.editor(second_name, expression))
-    manager.tmux("send-keys", "-t", "=" + stop_id + ":", "read batch_answer", "Enter")
-    wait("Stop fixture did not become busy", lambda: manager.task_state(stop_id, manager.live()[stop_id]) == "BUSY")
-
-    draft = fixtures[1] / "draft.txt"
-    draft.write_text("original\n")
-    assert manager.editor(second_name, "execute('edit ' .. fnameescape(" + repr(str(draft)) + "))") == ""
-    assert manager.editor(second_name, "setline(1, 'saved from Close')") == "0"
-
-    another = connect(fixtures[1])
-    wait("Detach fixture did not gain a second client", lambda: manager.client_count(second_name) == 2
-         and len(manager.client_records(second_name)) == 2)
-    os.write(another.fd, b" wd")
-    wait("Shared Space Detach did not offer a client-specific prefix", lambda: b"Use Ctrl-r w d" in another.output)
-    assert manager.client_count(second_name) == 2 and not another.exited() and not reconnected.exited()
-    os.write(another.fd, b"\x12wd")
-    wait("Detach did not leave exactly one client", lambda: another.exited()
-         and manager.client_count(second_name) == 1 and len(manager.client_records(second_name)) == 1)
-    assert another.status == 0 and not reconnected.exited()
-    terminal_pid = manager.live()[stop_id][2]
-    editor_pid = manager.editor(second_name, "getpid()")
-    os.write(reconnected.fd, b" wd")
-    wait("Space Detach did not leave the workspace running", lambda: reconnected.exited()
-         and manager.client_count(second_name) == 0 and project_status(fixtures[1]) == "Detached")
-    assert reconnected.status == 0 and manager.editor(second_name, "getpid()") == editor_pid
-    assert manager.live()[stop_id][2] == terminal_pid
-    assert manager.task_state(stop_id, manager.live()[stop_id]) == "BUSY"
-    assert draft.read_text() == "original\n"
-    reconnected = connect(fixtures[1])
-    wait("Reattach did not preserve the modified buffer", lambda: manager.client_count(second_name) == 1
-         and manager.editor(second_name, "getline(1) . ':' . &modified") == "saved from Close:1")
-
-    def confirm_close(client, keys):
-        client.output = b""
-        os.write(client.fd, keys)
-        wait("Close did not offer Save, Discard, and Cancel", lambda: b"Save all" in client.output
-             and b"Discard changes" in client.output and b"Cancel" in client.output)
-
-    confirm_close(reconnected, b"\x12wc")
-    os.write(reconnected.fd, b"\r")  # Default is Cancel.
-    wait("Cancel did not restore the editor", lambda: b"draft.txt" in reconnected.output
-         and not manager.legacy_panes(manager.panes(second_name) or []))
-    assert manager.editor(second_name, "&modified") == "1"
-    assert draft.read_text() == "original\n"
-
-    confirm_close(reconnected, b" wc")
-    os.write(reconnected.fd, b"s")
-    wait("Save did not close the worktree", lambda: reconnected.exited() and manager.editor(second_name, "1") is None)
-    assert reconnected.status == 0 and draft.read_text() == "saved from Close\n"
-    reopened = connect(fixtures[1])
-    wait("The saved file layout did not reopen", lambda: manager.editor(second_name, "expand('%:t')") == "draft.txt")
-    assert manager.editor(second_name, "setline(1, 'discard from Close')") == "0"
-    confirm_close(reopened, b"\x12wc")
-    os.write(reopened.fd, b"d")
-    wait("Discard did not close the worktree", lambda: reopened.exited() and manager.editor(second_name, "1") is None)
-    assert reopened.status == 0 and draft.read_text() == "saved from Close\n"
-    assert manager.live()[stop_id][2] == terminal_pid
-
-    def lifecycle_cli(action, answer):
-        client = Frontend([str(ROOT / "bin/renorm"), action, str(fixtures[1])], env, base)
-        clients.append(client)
-        stack.callback(client.cleanup)
-        wait(f"{action} did not ask for confirmation", lambda: b"[y/N]" in client.output)
-        os.write(client.fd, answer)
-        wait(f"{action} did not return", client.exited)
-        assert client.status == 0
-
-    lifecycle_cli("stop", b"\r")
-    assert manager.live()[stop_id][2] == terminal_pid
-    lifecycle_cli("stop", b"y\r")
-    assert command("_terminal_list", second_name) == "[]"
-    assert project_status(fixtures[1]) == "Closed"
-    layout = manager.read_json(manager.path(second_name) / "layout.json")
-    assert str(draft) in layout["files"] and not manager.layout_terminal_ids(layout)
-    lifecycle_cli("forget", b"\r")
-    assert project_status(fixtures[1]) == "Closed"
-    lifecycle_cli("forget", b"y\r")
-    assert project_status(fixtures[1]) is None and draft.read_text() == "saved from Close\n"
-
-    # Confirmed Close with a live native terminal and no unsaved files, on a
-    # fresh workspace so no earlier flow is disturbed. qa must exit with the
-    # PTY job still running, and the native tab must not be restored.
-    native_client = connect(fixtures[1])
-    native_count = """luaeval("require('renorm.terminals').native_count()")"""
-    wait("The native Close workspace did not open", lambda: manager.editor(second_name, "1") == "1")
-    wait("Editor modules were not ready", lambda: manager.editor(
-        second_name, """luaeval("type(require('renorm.terminals').native_count)")""") == "function")
-    manager.editor(second_name, """luaeval("require('renorm.terminals').action('terminal')")""")
-    wait("The native terminal did not open", lambda: manager.editor(second_name, native_count) == "1")
-    wait("The native terminal did not enter Terminal mode",
-         lambda: manager.editor(second_name, "mode()") == "t")
-    token = next(iter(manager.client_records(second_name)))
-    with patch.object(manager, "pick", return_value="confirm") as confirm:
-        manager.prepare("close", second_name, token=token)
-    wait("Confirmed Close did not exit the editor with a live native terminal",
-         lambda: native_client.exited() and manager.editor(second_name, "1") is None)
-    assert confirm.called
-    reopening = connect(fixtures[1])
-    wait("Reopen after the native Close did not restore the editor",
-         lambda: manager.editor(second_name, "1") == "1"
-         and manager.editor(second_name, native_count) == "0")
-    with patch.object(manager, "pick", return_value="confirm"):
-        manager.prepare("close", second_name, token=next(iter(manager.client_records(second_name))))
-    wait("Closing the reopened native workspace did not finish", reopening.exited)
-    print("Darwin Close Save, Discard, and Cancel passed.")
-    print("Darwin workspace concurrency, reconnect, Close and exit history passed.")
+    print("Darwin persistent terminal Close/reconnect, explicit close, shell exit, Stop and Forget passed.")
 
 
 def fixture_runtime(source, destination):

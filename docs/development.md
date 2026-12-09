@@ -301,7 +301,7 @@ Run the Ubuntu host regression from the candidate checkout. The test harness
 creates isolated projects, sockets, session identifiers and systemd scopes,
 and gives the tests a copy of the installed editor runtime. The copy rebases
 internal symlinks and rejects links that escape the runtime. Keep the current
-systemd user session and run the regression without `--record` to preserve the deployed receipt.
+systemd user session and run the regression from the candidate checkout.
 
 ```bash
 (
@@ -338,26 +338,9 @@ Do not run from a second worktree. Run the tests from the candidate checkout;
 the harness derives project and session identities from its own temporary
 paths, so the real deployment and recovery records stay untouched.
 
-The archive fixture reports tmux, scope, checkpoint and Readline evidence
-if terminal startup or prompt verification fails. Headless tmux commands
-use detached stdin so the isolated HOME can query panes even when the
-calling terminal's terminfo is installed only in the user's HOME.
-
-## Verify automatic terminal reclamation
-
-Ubuntu deployments check the receipt after activation. To re-run the
-same checks from the active installation, use:
-
-```bash
-renorm manage verify-reclaim
-renorm manage doctor
-```
-
-The published verifier uses isolated tmux sessions, PTYs and systemd scopes
-to check Readline input, process ownership, saved output and recovery after
-freezing. It needs a working user systemd manager and cgroup v2. The
-development host regression also exercises the editor and a real archive
-upgrade. Its `--record` option forwards to the installed verification command.
+Application replacement now requires all workspaces and persistent terminals
+to be closed. Host regression fixtures should verify that an idle persistent
+terminal blocks deployment and that an unrelated tmux session does not.
 
 ## Clipboard acceptance
 

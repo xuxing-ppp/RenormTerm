@@ -79,8 +79,8 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(modules - allowed, set())
         with tarfile.open(self.archive) as tar:
             self.assertIn("renormterm/config/nvim/lua/renorm/clipboard.lua", tar.getnames())
-            self.assertIn("renormterm/config/shell/readline_state.c", tar.getnames())
-            self.assertIn("renormterm/bin/renorm_reclaim_verify.py", tar.getnames())
+            self.assertIn("renormterm/bin/renorm_process.py", tar.getnames())
+            self.assertNotIn("renormterm/config/shell/readline_state.c", tar.getnames())
 
     def test_official_ignores_worktree_and_local_records_dirty_payload(self):
         clean = self.build("local", "clean")
@@ -170,7 +170,6 @@ class DistributionTests(unittest.TestCase):
             sys.modules[loader.name] = app
             loader.exec_module(app)
         self.addCleanup(sys.modules.pop, loader.name)
-        app.verify_reclamation = Mock(return_value=True)
         return app
 
     def test_checkout_legacy_manifest_and_external_ownership(self):
@@ -253,7 +252,7 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(target.parent, Path(env["XDG_DATA_HOME"]) / "renormterm-app/versions")
             self.assertEqual(app.ENTRY.resolve(), target / "bin/renorm")
             self.assertTrue(managed.owned(app, target, app.manifest()["artifact_id"]))
-            self.assertEqual(app.manifest()["lifecycle"], managed.LIFECYCLE)
+            self.assertNotIn("lifecycle", app.manifest())
             self.assertFalse(managed.pending(app))
             with managed.using_root(app, target):
                 self.assertEqual(deployment.inspect(app)["owner"], "renormterm")
@@ -261,6 +260,29 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(app.MANIFEST.read_bytes(), recorded)
             plan.assert_called_once()
             runtime.assert_called_once()
+
+    def test_artifact_index_version_reads_the_target_declaration(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "bin").mkdir()
+            target = root / "bin/renorm_managed.py"
+            target.write_text("INDEX_VERSION = 2\n")
+            self.assertEqual(managed.artifact_index_version(root), 2)
+            target.write_text("no declaration\n")
+            self.assertEqual(managed.artifact_index_version(root), 1)
+
+    def test_change_version_rejects_target_without_current_index(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True):
+            self.lifecycle_fixture(app)
+            current = app.manifest()
+            with patch.object(managed, "artifact_index_version", return_value=2), \
+                    patch.object(managed, "check_inactive") as inactive:
+                with self.assertRaisesRegex(RuntimeError, "current project index"):
+                    managed.change_version(app, current, self.checkout, {"artifact_id": "a" * 64},
+                                           SimpleNamespace(dry_run=False), app.renorm_maintenance)
+            inactive.assert_not_called()
 
     def test_managed_refuses_unowned_links_and_version_directories(self):
         env = self.isolated()
@@ -340,37 +362,6 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(app.manifest()["python"], sys.executable)
             for path in paths:
                 self.assertEqual(path.read_bytes(), original[path])
-
-    def test_linux_migration_checks_detached_and_unverified_scope(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        previous, _paths = self.checkout_fixture(app)
-        manager = SimpleNamespace(store=app.STATE / "managed", reaper="test-reaper")
-        manager.locked = lambda: nullcontext({"workspaces": {"isolated": {}}, "terminals": {}})
-        manager.systemctl = lambda *args: SimpleNamespace(stdout="inactive")
-        migration = SimpleNamespace(_uninstall_blockers=lambda app, **_: [])
-        with patch.object(app, "host", SimpleNamespace(MANAGED=True)), patch.object(
-            app, "manager", return_value=manager
-        ):
-            for result in ({"12345"}, None):
-                manager.scope = lambda *args: result
-                with self.assertRaisesRegex(RuntimeError, "active or unverified"):
-                    managed.check_inactive(app, migration)
-        self.assertEqual(app.ENTRY.readlink(), previous[app.ENTRY])
-
-    def test_verified_periodic_reaper_timer_is_not_a_preflight_blocker(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        app.manager()
-        manager = SimpleNamespace(store=app.STATE / "managed", reaper="test-reaper")
-        manager.store.mkdir(mode=0o700, parents=True, exist_ok=True)
-        manager.locked = lambda: nullcontext({"workspaces": {}, "terminals": {}})
-        manager.systemctl = lambda *args: SimpleNamespace(
-            stdout="active" if args[-1].endswith(".timer") else "inactive")
-        migration = SimpleNamespace(_uninstall_blockers=lambda app, **_: [])
-        with patch.object(app, "host", SimpleNamespace(MANAGED=True)), patch.object(
-                app, "manager", return_value=manager):
-            managed.check_inactive(app, migration)
 
     def test_activation_recovery_uses_manifest_commit_point(self):
         env = self.isolated()
@@ -613,13 +604,6 @@ esac
     def test_application_only_switch_rollback_retention_cleanup_and_uninstall(self):
         env = self.isolated()
         app = self.load_app(env)
-        checked_versions = []
-
-        def verification_failed(active):
-            checked_versions.append(active.manifest()["artifact_id"])
-            return False
-
-        app.verify_reclamation.side_effect = verification_failed
         upgrades = [self.altered_artifact(label, "config/tmux.conf")
                     for label in ("second", "third", "fourth")]
         with patch.dict(os.environ, env, clear=True), patch.object(
@@ -628,7 +612,6 @@ esac
             managed, "runtime_compatible", return_value=True
         ):
             initial = self.lifecycle_fixture(app)
-            self.assertEqual(checked_versions, [initial])
             config = app.renorm_config.snapshot(app)
             runtime = app.RUNTIME_DATA.stat().st_ino
             with patch.object(app, "setup_runtime", side_effect=AssertionError("application-only switch copied runtime")):
@@ -639,7 +622,6 @@ esac
                     self.assertEqual(app.manifest()["artifact_id"], initial)
                     activity.side_effect = None
                     managed.deploy(app, self.managed_options(upgrade=True, dry_run=True))
-                    self.assertEqual(checked_versions, [initial])
                     self.assertEqual(app.manifest()["artifact_id"], initial)
                     managed.deploy(app, self.managed_options(upgrade=True))
                 second = app.manifest()["artifact_id"]
@@ -653,7 +635,6 @@ esac
                     managed.rollback_version(app, self.managed_options())
                 self.assertEqual(app.manifest()["artifact_id"], initial)
                 self.assertEqual(app.manifest()["previous_artifact_id"], second)
-                self.assertEqual(checked_versions, [initial, second, second, initial])
                 for target in upgrades[1:]:
                     with managed.using_root(app, target):
                         managed.deploy(app, self.managed_options(upgrade=True))
@@ -1042,483 +1023,6 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
         self.assertEqual(list(Path(env["TMPDIR"]).glob("renorm-local.*")), [])
 
 
-    def test_preflight_blocker_prevents_any_reclamation(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        self.checkout_fixture(app)
-        with patch.dict(os.environ, env, clear=True), \
-                patch.object(app.renorm_maintenance, "deployment_reclaim") as reclaim, \
-                patch.object(managed, "check_inactive", side_effect=RuntimeError("active workspace")):
-            with self.assertRaisesRegex(RuntimeError, "active workspace"):
-                managed.deploy(app, self.managed_options())
-        reclaim.assert_not_called()
-
-    def test_release_artifact_builds_and_runs_the_readline_helper(self):
-        if not sys.platform.startswith("linux"):
-            self.skipTest("The Readline helper is Linux-only")
-        env = self.isolated()
-        app = self.load_app(env)
-        with patch.dict(os.environ, env, clear=True):
-            manager = app.manager()
-            helper = manager.readline_state_helper()
-        self.assertIsNotNone(helper)
-        self.assertTrue(Path(helper).is_file())
-        state = Path(env["TMPDIR"]) / "readline-state"
-        child_env = dict(env, TERM="xterm-256color", LD_PRELOAD=helper,
-                         RENORM_READLINE_STATE=str(state))
-        pid, descriptor = pty.fork()
-        if not pid:
-            try:
-                os.execvpe("bash", ["bash", "--norc", "--noprofile", "-i"], child_env)
-            finally:
-                os._exit(127)
-        try:
-            def read_state(timeout=10):
-                deadline = time.monotonic() + timeout
-                while time.monotonic() < deadline:
-                    if state.is_file():
-                        fields = state.read_text().split()
-                        if len(fields) == 6 and fields[0] == "3":
-                            return fields
-                    time.sleep(.05)
-                return None
-            def fresh_clean(previous, timeout=10):
-                deadline = time.monotonic() + timeout
-                while time.monotonic() < deadline:
-                    fields = read_state(1)
-                    if (fields and fields[3] == "0" and fields[5] == "0"
-                            and state.is_file() and state.stat().st_mtime_ns > previous):
-                        return fields
-                    time.sleep(.02)
-                return None
-            self.assertIsNotNone(read_state(), "Readline helper did not publish initial state")
-            for _ in range(2):
-                before = state.stat().st_mtime_ns
-                os.write(descriptor, b"\x03")
-                fields = fresh_clean(before)
-                self.assertIsNotNone(fields, "empty-prompt SIGINT did not republish a fresh clean state")
-                self.assertEqual(fields[3], "0")
-                self.assertEqual(fields[5], "0")
-            os.write(descriptor, b"abc")
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                fields = read_state(1)
-                if fields and int(fields[3]) > 0:
-                    break
-                time.sleep(.02)
-            self.assertIsNotNone(fields, "Readline helper did not publish state")
-            self.assertGreater(int(fields[3]), 0)
-            os.write(descriptor, b"\x03")
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                fields = read_state(1)
-                if fields and int(fields[3]) == 0 and int(fields[5]) == 0:
-                    break
-            self.assertIsNotNone(fields, "Readline helper did not clear state")
-            self.assertEqual(fields[3], "0")
-            self.assertEqual(fields[5], "0")
-        finally:
-            try:
-                os.write(descriptor, b"\x15exit\r")
-                time.sleep(.05)
-            except OSError:
-                pass
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                os.waitpid(pid, 0)
-            except ChildProcessError:
-                pass
-            os.close(descriptor)
-
-    def test_fresh_dry_run_does_not_create_management_state(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        with patch.dict(os.environ, env, clear=True), \
-                patch.object(app.Manager, "systemctl",
-                             return_value=SimpleNamespace(stdout="inactive", returncode=0)):
-            managed.check_inactive(app, app.renorm_maintenance, dry_run=True)
-        self.assertFalse((Path(env["XDG_STATE_HOME"]) / "renormterm/managed").exists())
-
-    def test_cancelled_deployment_does_not_reclaim_or_change_reaper(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        self.checkout_fixture(app)
-        with patch.dict(os.environ, env, clear=True), \
-                patch.object(managed, "check_inactive"), \
-                patch.object(app, "runtime_repairs", return_value={}), \
-                patch.object(app.renorm_maintenance, "deployment_reclaim") as reclaim, \
-                patch.object(app.renorm_maintenance, "reaper_quiescence") as quiesce, \
-                patch.object(sys.stdin, "isatty", return_value=True), \
-                patch("builtins.input", return_value="n"):
-            with self.assertRaisesRegex(RuntimeError, "Deployment cancelled"):
-                managed.deploy(app, self.managed_options(yes=False))
-        reclaim.assert_not_called()
-        quiesce.assert_not_called()
-
-    def test_installed_receipt_state_is_reported_before_worker_start(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        row = {"id": "f" * 32, "name": "Terminal", "workspace": "w" * 12,
-               "task": "IDLE"}
-        app.STATE.mkdir(mode=0o700, parents=True)
-        app.MANIFEST.write_text(json.dumps({
-            "root": "/tmp/installed-artifact", "lifecycle": managed.LIFECYCLE,
-            "artifact_id": "a" * 64,
-        }))
-        host = Mock(wraps=app.host)
-        host.DARWIN, host.LINUX, host.MANAGED = False, True, True
-        with patch.dict(os.environ, env, clear=True), patch.object(app, "host", host), \
-                patch.object(maintenance, "installed_reclaim_status",
-                             return_value=("missing", "receipt not recorded", True)), \
-                patch.object(maintenance.reclaim, "status",
-                             side_effect=AssertionError("incoming receipt must not be used")):
-            reason = maintenance.deployment_reclaim_reason(app, row)
-        self.assertIn("installed reaper receipt is missing", reason)
-
-    def test_deployment_reclaim_checks_live_pane_and_checkpoint_under_the_reaper_lock(self):
-        app = self.load_app(self.isolated())
-        control = app.manager()
-        row = {"id": "e" * 32}
-        pane = (False, False, 1, "/dev/null", False)
-        host = SimpleNamespace(DARWIN=False, MANAGED=True)
-
-        def diagnose(*args):
-            fd = os.open(control.store, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                with self.assertRaises(BlockingIOError):
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            finally:
-                os.close(fd)
-            return original_diagnose(*args)
-
-        original_diagnose = maintenance.reclaim.diagnose
-        with patch.object(app, "host", host), patch.object(app, "manager", return_value=control), \
-                patch.object(control, "live", return_value={row["id"]: pane}), \
-                patch.object(control, "scope", create=True, return_value={1}), \
-                patch.object(maintenance.reclaim, "status", return_value=(True, "")), \
-                patch.object(maintenance.reclaim, "diagnose", side_effect=diagnose):
-            self.assertEqual(maintenance.deployment_reclaim_reason(app, row),
-                             "the terminal is UNKNOWN (checkpoint_unreadable)")
-
-    def test_deployment_preflight_only_clears_a_stale_blocker_for_verified_saved_rows(self):
-        app = self.load_app(self.isolated())
-        row = {"id": "f" * 32, "workspace": "project", "task": "IDLE"}
-        store = app.STATE / "managed"
-        store.mkdir(parents=True)
-        control = SimpleNamespace(store=store, socket=store / "socket",
-                                  live=lambda: {}, scope=lambda _: set(),
-                                  locked=lambda: nullcontext({"workspaces": {"project": {"closed": True}}}),
-                                  zellij_sessions=lambda **_: {}, terminals=Mock())
-        host = SimpleNamespace(MANAGED=True)
-        with patch.object(app, "host", host), patch.object(app, "manager", return_value=control), \
-                patch.object(app, "manifest", return_value={"lifecycle": managed.LIFECYCLE}), \
-                patch.object(maintenance, "activity", return_value={"previews": [], "unknown": False}), \
-                patch.object(maintenance, "deployment_reclaim_reason",
-                             return_value="the terminal pane is no longer live"):
-            control.terminals.side_effect = [[row], [dict(row, task="Saved")]]
-            self.assertEqual(maintenance._uninstall_blockers(app, defer_eligible=True), [])
-            control.terminals.side_effect = [[row], []]
-            self.assertIn("the terminal pane is no longer live",
-                          maintenance._uninstall_blockers(app, defer_eligible=True)[0])
-
-    def test_readline_fault_uses_bounded_backoff(self):
-        if not sys.platform.startswith("linux"):
-            self.skipTest("The Readline helper is Linux-only")
-        env = self.isolated()
-        app = self.load_app(env)
-        with patch.dict(os.environ, env, clear=True):
-            manager = app.manager()
-            helper = manager.readline_state_helper()
-        self.assertIsNotNone(helper)
-        folder = Path(env["TMPDIR"]) / "readline-fault"
-        folder.mkdir(mode=0o700)
-        state = folder / "state"
-        child_env = dict(env, TERM="xterm-256color", HOME=str(folder), LD_PRELOAD=helper,
-                         RENORM_READLINE_STATE=str(state))
-        pid, descriptor = pty.fork()
-        if not pid:
-            try:
-                os.execvpe("bash", ["bash", "--norc", "--noprofile", "-i"], child_env)
-            finally:
-                os._exit(127)
-        try:
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and not state.is_file():
-                time.sleep(.05)
-            self.assertTrue(state.is_file(), "Readline helper did not publish initial state")
-            folder.chmod(0o500)
-            os.write(descriptor, b"echo FAULT-INPUT\r")
-            time.sleep(.4)
-            pending_fd = os.open(f"/proc/{pid}/fd/0", os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
-            try:
-                queued = array.array("i", [0])
-                fcntl.ioctl(pending_fd, termios.FIONREAD, queued, True)
-            finally:
-                os.close(pending_fd)
-            self.assertGreater(queued[0], 0, "The fault path consumed pending input")
-            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-            first = int(fields[11]) + int(fields[12])
-            time.sleep(1)
-            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-            second = int(fields[11]) + int(fields[12])
-            self.assertLess(second - first, 30, "EAGAIN path is busy-looping")
-            folder.chmod(0o700)
-            os.write(descriptor, b"\r")
-            deadline = time.monotonic() + 5
-            output = b""
-            while time.monotonic() < deadline and b"FAULT-INPUT" not in output:
-                ready, _, _ = select.select([descriptor], [], [], .1)
-                if ready:
-                    try:
-                        output += os.read(descriptor, 65536)
-                    except OSError:
-                        break
-            self.assertIn(b"FAULT-INPUT", output)
-        finally:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                os.waitpid(pid, 0)
-            except ChildProcessError:
-                pass
-            os.close(descriptor)
-            folder.chmod(0o700)
-
-    def test_darwin_dry_run_uses_fifo_wording(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        row = {"id": "9" * 32, "name": "Terminal", "workspace": "w" * 12,
-               "task": "IDLE"}
-        output = io.StringIO()
-        host = Mock(wraps=app.host)
-        host.DARWIN, host.LINUX, host.MANAGED = True, False, False
-        with patch.dict(os.environ, env, clear=True), patch.object(app, "host", host), \
-                patch.object(maintenance, "_uninstall_blockers", return_value=[]), \
-                patch.object(maintenance, "deployment_eligible", return_value=[row]), \
-                patch.object(maintenance, "deployment_reclaim_reason", return_value=None):
-            with __import__("contextlib").redirect_stdout(output):
-                managed.check_inactive(app, maintenance, dry_run=True)
-        self.assertIn("cooperative FIFO release", output.getvalue())
-        self.assertNotIn("installed reaper", output.getvalue())
-        self.assertNotIn("freeze", output.getvalue())
-
-    def test_installed_reaper_unit_requires_matching_executable_and_arguments(self):
-        installed = "/opt/renorm"
-        entry = installed + "/bin/renorm"
-        output = (
-            f"ExecStart={{ path=/usr/bin/true ; argv[]=/usr/bin/true {entry} _reap_terminals automatic ; }}\n"
-            f"ExecStopPost={{ path=/usr/bin/true ; argv[]=/usr/bin/true {entry} _thaw_terminal ; }}\n"
-        )
-        control = SimpleNamespace(
-            reaper="test-reaper",
-            systemctl=Mock(return_value=SimpleNamespace(returncode=0, stdout=output)))
-        self.assertFalse(maintenance._installed_reaper_unit(control, installed))
-
-        output = (
-            f"ExecStart={{ path={entry} ; argv[]={entry} _reap_terminals automatic ; }}\n"
-            f"ExecStopPost={{ path={entry} ; argv[]={entry} _thaw_terminal ; }}\n"
-        )
-        control.systemctl.return_value.stdout = output
-        self.assertTrue(maintenance._installed_reaper_unit(control, installed))
-
-    def test_reaper_quiescence_does_not_restore_after_manifest_commit(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        control = SimpleNamespace(reaper="test-reaper", store=Path(env["XDG_STATE_HOME"]) / "renormterm/managed",
-                                  systemctl=Mock(return_value=SimpleNamespace(returncode=0, stdout="inactive")),
-                                  worker_args=Mock(return_value=[]))
-        old = {"artifact_id": "a" * 64, "root": str(self.root), "application_owner": "renormterm"}
-        new = {"artifact_id": "b" * 64, "root": str(self.root), "application_owner": "renormterm"}
-        fake = SimpleNamespace(host=SimpleNamespace(DARWIN=False, MANAGED=True),
-                               manager=Mock(return_value=control),
-                               manifest=Mock(side_effect=[old, new]))
-        with patch.object(maintenance, "_unit_active", side_effect=[True, False, False]), \
-                patch.object(maintenance, "_wait_service_inactive", return_value=True), \
-                patch.object(maintenance, "_reaper_timer_snapshot", return_value={
-                    "active": "30s", "inactive": None, "runtime": "8s", "timeout": "2s"}), \
-                patch.object(maintenance, "_installed_reaper_unit", return_value=True), \
-                patch.object(maintenance, "_restore_reaper_timer") as restore:
-            with self.assertRaisesRegex(RuntimeError, "recover"):
-                with maintenance.reaper_quiescence(fake):
-                    raise RuntimeError("recover failed")
-        restore.assert_not_called()
-
-    def test_reaper_quiescence_does_not_restore_with_journal_or_link_drift(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        state = Path(env["XDG_STATE_HOME"]) / "renormterm"
-        state.mkdir(mode=0o700, parents=True)
-        control = SimpleNamespace(reaper="test-reaper", store=state / "managed",
-                                  systemctl=Mock(return_value=SimpleNamespace(returncode=0, stdout="inactive")),
-                                  worker_args=Mock(return_value=[]))
-        old = {"artifact_id": "a" * 64, "root": str(self.root), "application_owner": "renormterm",
-               "links": {"entry": "old"}}
-        fake = SimpleNamespace(host=SimpleNamespace(DARWIN=False, MANAGED=True),
-                               manager=Mock(return_value=control),
-                               manifest=Mock(return_value=old), STATE=state,
-                               paths=Mock(return_value={}))
-        (state / managed.JOURNAL).write_text("{}")
-        with patch.object(maintenance, "_unit_active", side_effect=[True, False, False]), \
-                patch.object(maintenance, "_wait_service_inactive", return_value=True), \
-                patch.object(maintenance, "_reaper_timer_snapshot", return_value={
-                    "active": "30s", "inactive": None, "runtime": "8s", "timeout": "2s"}), \
-                patch.object(maintenance, "_installed_reaper_unit", return_value=True), \
-                patch.object(maintenance.deployment, "read_json",
-                             return_value={"artifact_id": "a" * 64}), \
-                patch.object(maintenance, "_restore_reaper_timer") as restore:
-            with self.assertRaisesRegex(RuntimeError, "recover"):
-                with maintenance.reaper_quiescence(fake):
-                    raise RuntimeError("recover failed")
-        restore.assert_not_called()
-
-        (state / managed.JOURNAL).unlink()
-        with patch.object(maintenance, "_unit_active", side_effect=[True, False, False]), \
-                patch.object(maintenance, "_wait_service_inactive", return_value=True), \
-                patch.object(maintenance, "_reaper_timer_snapshot", return_value={
-                    "active": "30s", "inactive": None, "runtime": "8s", "timeout": "2s"}), \
-                patch.object(maintenance, "_installed_reaper_unit", return_value=True), \
-                patch.object(maintenance.deployment, "read_json",
-                             return_value={"artifact_id": "a" * 64}), \
-                patch.object(maintenance, "_old_deployment_links_match", return_value=False), \
-                patch.object(maintenance, "_restore_reaper_timer") as restore:
-            with self.assertRaisesRegex(RuntimeError, "recover"):
-                with maintenance.reaper_quiescence(fake):
-                    raise RuntimeError("recover failed")
-        restore.assert_not_called()
-
-    def test_closed_idle_and_active_timer_survive_managed_activation(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        target = self.altered_artifact("timer-upgrade", "config/tmux.conf")
-        control = SimpleNamespace(
-            reaper="test-reaper", store=app.STATE / "managed",
-            systemctl=Mock(return_value=SimpleNamespace(returncode=0, stdout="inactive")),
-            worker_args=Mock(return_value=[]))
-        host = Mock(wraps=app.host)
-        host.DARWIN, host.LINUX, host.MANAGED = False, True, True
-        with patch.dict(os.environ, env, clear=True), patch.object(
-                managed, "check_inactive"), patch.object(
-                app, "runtime_repairs", return_value={}), patch.object(
-                managed, "runtime_compatible", return_value=True), patch.object(
-                app, "setup_runtime", return_value=None), patch.object(
-                app, "host", host), patch.object(app, "manager", return_value=control), \
-                patch.object(maintenance, "deployment_reclaim") as reclaim, \
-                patch.object(maintenance, "_unit_active", side_effect=[True, False, False]), \
-                patch.object(maintenance, "_wait_service_inactive", return_value=True), \
-                patch.object(maintenance, "_reaper_timer_snapshot", return_value={
-                    "active": "30s", "inactive": None, "runtime": "8s", "timeout": "2s"}), \
-                patch.object(maintenance, "_installed_reaper_unit", return_value=True), \
-                patch.object(maintenance, "_restore_reaper_timer") as restore:
-            initial = self.lifecycle_fixture(app)
-            with managed.using_root(app, target):
-                managed.deploy(app, self.managed_options(upgrade=True))
-            self.assertNotEqual(app.manifest()["artifact_id"], initial)
-            reclaim.assert_called_once_with(app)
-        restore.assert_not_called()
-
-    def test_artifact_lifecycle_reads_the_target_declaration(self):
-        with TemporaryDirectory() as folder:
-            root = Path(folder)
-            (root / "bin").mkdir()
-            (root / "bin/renorm_managed.py").write_text("LIFECYCLE = 1\n")
-            (root / "bin/renorm_manage.py").write_text("LIFECYCLE = renorm_managed.LIFECYCLE\n")
-            self.assertEqual(managed.artifact_lifecycle(root), 1)
-            (root / "bin/renorm_managed.py").write_text("LIFECYCLE = 2\n")
-            (root / "bin/renorm_manage.py").write_text("LIFECYCLE = 2\n")
-            self.assertEqual(managed.artifact_lifecycle(root), managed.LIFECYCLE)
-
-    def test_deployment_reclaim_without_terminals_never_starts_units(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        with patch.dict(os.environ, env, clear=True):
-            app.STATE.mkdir(mode=0o700, parents=True)
-            app.MANIFEST.write_text(json.dumps({
-                "application_owner": "renormterm", "artifact_id": "a" * 64,
-                "root": str(self.root), "lifecycle": managed.LIFECYCLE,
-            }))
-            with patch.object(maintenance, "deployment_terminal_rows",
-                              return_value=(app.manager(), [])), \
-                    patch.object(maintenance.sp, "run") as run, \
-                    patch.object(app.Manager, "systemctl") as systemctl:
-                maintenance.deployment_reclaim(app)
-            run.assert_not_called()
-            systemctl.assert_not_called()
-
-    def test_darwin_reclaim_reason_skips_linux_evidence(self):
-        app = self.load_app(self.isolated())
-        row = {"id": "d" * 32, "name": "Terminal", "workspace": "w" * 12,
-               "task": "IDLE"}
-        with patch.object(app.host, "DARWIN", True), \
-                patch.object(app.host, "MANAGED", False), \
-                patch.object(maintenance.reclaim, "status",
-                             side_effect=AssertionError("Linux receipt used on macOS")):
-            self.assertIsNone(maintenance.deployment_reclaim_reason(app, row))
-
-    def test_deployment_reclaim_invalid_receipt_is_explicit_without_units(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        row = {"id": "b" * 32, "name": "Terminal", "workspace": "w" * 12,
-               "task": "IDLE"}
-        host = Mock(wraps=app.host)
-        host.DARWIN, host.LINUX, host.MANAGED = False, True, True
-        with patch.dict(os.environ, env, clear=True), patch.object(app, "host", host):
-            app.STATE.mkdir(mode=0o700, parents=True)
-            app.MANIFEST.write_text(json.dumps({
-                "application_owner": "renormterm", "artifact_id": "a" * 64,
-                "root": str(self.root), "lifecycle": managed.LIFECYCLE,
-            }))
-            with patch.object(maintenance, "deployment_terminal_rows",
-                              return_value=(app.manager(), [row])), \
-                    patch.object(maintenance, "deployment_eligible_rows",
-                                 return_value=[row]), \
-                    patch.object(maintenance, "deployment_reclaim_reason",
-                                 return_value="automatic reclamation is unavailable: receipt invalid"), \
-                    patch.object(maintenance.sp, "run") as run, \
-                    patch.object(app.Manager, "systemctl") as systemctl:
-                with self.assertRaisesRegex(RuntimeError, "automatic reclamation is unavailable"):
-                    maintenance.deployment_reclaim(app)
-            run.assert_not_called()
-            systemctl.assert_not_called()
-
-    def test_check_inactive_dry_run_does_not_claim_verified_reclaim(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        row = {"id": "e" * 32, "name": "Terminal", "workspace": "w" * 12,
-               "task": "IDLE"}
-        output = io.StringIO()
-        host = Mock(wraps=app.host)
-        host.DARWIN, host.LINUX, host.MANAGED = False, True, False
-        with patch.dict(os.environ, env, clear=True), patch.object(app, "host", host), \
-                patch.object(maintenance, "_uninstall_blockers", return_value=[]), \
-                patch.object(maintenance, "deployment_eligible", return_value=[row]), \
-                patch.object(maintenance, "deployment_reclaim_reason", return_value=None):
-            with __import__("contextlib").redirect_stdout(output):
-                managed.check_inactive(app, maintenance, dry_run=True)
-        self.assertIn("Would attempt to reclaim terminal", output.getvalue())
-        self.assertIn("receipt validation", output.getvalue())
-
-    def test_check_inactive_dry_run_marks_unverified_reclaim_as_retained(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        row = {"id": "c" * 32, "name": "Terminal", "workspace": "w" * 12,
-               "task": "IDLE"}
-        output = io.StringIO()
-        with patch.dict(os.environ, env, clear=True), \
-                patch.object(maintenance, "_uninstall_blockers", return_value=[]), \
-                patch.object(maintenance, "deployment_eligible", return_value=[row]), \
-                patch.object(maintenance, "deployment_reclaim_reason",
-                             return_value="the Bash Readline editing buffer is not empty"), \
-                patch.object(app.Manager, "systemctl",
-                             return_value=SimpleNamespace(stdout="inactive", returncode=0)):
-            with __import__("contextlib").redirect_stdout(output):
-                managed.check_inactive(app, maintenance, dry_run=True)
-        self.assertIn("Would retain terminal", output.getvalue())
-        self.assertIn("Readline editing buffer", output.getvalue())
 
 
 if __name__ == "__main__":

@@ -51,9 +51,10 @@ application files under the checkout.
 ### Minimal preset and Auto policy
 
 A fresh configuration starts with the **Minimal** preset: the core workspace,
-file operations, persistent terminals and Markdown preview. Use
-`--preset recommended` for PDF and image previews plus the Lazygit panel, or
-`--preset full` for all catalog features and language components.
+file operations, temporary terminals and Markdown preview. Use
+`--preset recommended` for PDF and image previews, the Lazygit panel and
+persistent terminals, or `--preset full` for all catalog features and language
+components. Persistent terminals depend on tmux and remain optional.
 
 The default dependency policy is **Auto**. It reuses a compatible shared tool
 where allowed, then prefers a private release or Mason package. An ordinary
@@ -82,11 +83,10 @@ These are separate operations:
 | Application Upgrade | `renorm manage upgrade` | Replaces the RenormTerm application with a newer verified artifact. Managed releases keep the active and previous versions. |
 | Runtime Update | `renorm manage update` | Refreshes installed, enabled runtime dependencies for the current application. It does not install missing optional tools or change application code. |
 
-On Ubuntu, successful Install, Deploy, Upgrade and Rollback check the
-automatic terminal reclamation receipt. A missing or stale receipt triggers
-isolated host verification with a three-minute limit. If verification fails, the application remains
-usable with automatic reclamation disabled. Run `renorm manage doctor` for
-the status and `renorm manage verify-reclaim` to recheck.
+Application replacement requires all RenormTerm workspaces and persistent
+terminals to be closed. An idle persistent terminal blocks deployment just
+like a running one. If the private terminal backend cannot be verified, the
+operation fails safely. Unrelated tmux sessions do not block deployment.
 
 Review either operation first:
 
@@ -160,7 +160,7 @@ curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.
 Migration requires a compatible private runtime and unchanged dependency
 contract files. It preserves the existing configuration and dependencies,
 rejects configuration or policy overrides, and refuses to run while workspaces
-or reaper state are active or unverified. The Git checkout itself is not
+or persistent terminals are active or unverified. The Git checkout itself is not
 modified. After migration, editing that checkout has no effect until you deploy
 again explicitly.
 
@@ -302,8 +302,8 @@ Install Homebrew separately if you want to use its formulas.
 
 | Preset | Optional features and language components |
 | --- | --- |
-| Minimal | Core workspace, file operations, persistent terminals and Markdown preview. Default for a fresh install. |
-| Recommended | Adds PDF and image previews and the Lazygit panel. |
+| Minimal | Core workspace, file operations, temporary terminals and Markdown preview. Persistent terminals are disabled. Default for a fresh install. |
+| Recommended | Adds PDF and image previews, the Lazygit panel and persistent terminals. |
 | Full | Enables all catalog features and language components. The host and available providers determine which tools can be installed. |
 | Custom | Records individually selected features and language roles, or selections inferred from an older installation. |
 
@@ -411,10 +411,9 @@ With the default XDG paths, add the following to
 vim.g.renorm_typst_save_only = true
 ```
 
-Tab indicators are text by default: persistent terminals use a `[P]` prefix
-and pinned terminals keep the `⚑` suffix. Run `:IdeTabIcons on` to show type
-icons instead (`:IdeTabIcons off` disables them, and the bare command
-toggles). The choice is stored in `tab-icons` in this configuration directory
+Tab icons are enabled by default. Run `:IdeTabIcons off` to use the text
+fallback, where persistent terminals have a `[P]` prefix; the bare command
+toggles. The choice is stored in `tab-icons` in this configuration directory
 and is applied immediately and on future launches. `vim.g.renorm_tab_icons`
 in `local.lua` overrides the stored value:
 
@@ -458,7 +457,7 @@ is released.
 Save work, stop projects and review `renorm manage uninstall --dry-run` from an
 external terminal. Then run `renorm manage uninstall`. Default uninstall removes
 deployment links, the managed application, the private runtime, caches and
-transient state. It keeps saved project and terminal recovery data, user
+transient state. It keeps project and terminal records, user
 configuration and shared dependency ownership records.
 
 Add `--remove recovery`, `--remove config` or `--remove ownership` to remove

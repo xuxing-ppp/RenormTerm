@@ -183,9 +183,13 @@ class Catalog:
             raise RuntimeError("Configuration must be a JSON object")
         if data.get("version", 1) != 1:
             raise RuntimeError("Unsupported configuration version")
+        chosen = data.get("preset", preset)
+        if chosen not in PRESETS:
+            raise RuntimeError(f"Unknown preset: {chosen}")
+        defaults = self.preset_config(chosen)["features"] if chosen in self.presets else {}
         features = {}
         for identifier in self.features:
-            value = data.get("features", {}).get(identifier, False)
+            value = data.get("features", {}).get(identifier, defaults.get(identifier, False))
             if not isinstance(value, bool):
                 raise RuntimeError(f"Feature {identifier} must be enabled or disabled")
             features[identifier] = value
@@ -239,16 +243,13 @@ class Catalog:
                 raise RuntimeError(f"Unknown retained package: {name}")
             if name not in retained:
                 retained.append(name)
-        chosen = data.get("preset", preset)
-        if chosen not in PRESETS:
-            raise RuntimeError(f"Unknown preset: {chosen}")
         return {"version": 1, "preset": chosen, "features": features, "languages": languages,
                 "dependencies": {"default": default, "overrides": dict(overrides)},
                 "retain": sorted(retained),
                 "python": {"mode": python_mode, "path": python_path}}
 
     CORE_USAGE = {
-        "nvim": "Core editor", "zellij": "Workspace", "tmux": "Persistent terminals",
+        "nvim": "Core editor", "zellij": "Workspace",
         "fzf": "File finder", "rg": "Search", "fd": "File finder",
         "zoxide": "Directory navigation", "git": "Version control",
         "tree-sitter": "Syntax highlighting", "cc": "Native builds",

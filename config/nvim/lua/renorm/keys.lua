@@ -130,14 +130,13 @@ local function help()
     "In the Git panel, X opens the GitHub menu. Choose Publish to publish the current repository.",
     "Ctrl-\\ Ctrl-n browses a persistent terminal. i resumes input. t h shows terminal history.",
     "Native terminals browse with Esc and resume with i. t T opens a persistent terminal.",
-    ":IdeTerminalPin keeps a persistent terminal. :IdeTerminalRename names either type.",
+    ":IdeTerminalRename names either type.",
     ":IdeTerminalPersistent opens a persistent terminal tab.",
     ":IdeTabIcons on|off shows or hides tab type icons (no argument toggles).",
   })
   if vim.uv.os_uname().sysname == "Darwin" then
-    vim.list_extend(lines, { "", "macOS Close releases idle, unpinned shells when they can exit normally.",
-      "Stop, Forget and terminal close can interrupt work in verified panes.",
-      "Detached processes can continue. Background automatic reclamation is unavailable." })
+    vim.list_extend(lines, { "", "Stop, Forget and persistent terminal close terminate owned tmux sessions.",
+      "Detached processes can continue." })
   end
   lines[#lines + 1] = "q or Esc closes this help."
   local win = Snacks.win({

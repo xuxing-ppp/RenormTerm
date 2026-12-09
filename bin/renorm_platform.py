@@ -86,21 +86,22 @@ def require_managed():
         raise RuntimeError("Managed project and terminal operations are unavailable on this platform")
 
 
-def diagnose_processes(env, manager, reclaim_status):
+def diagnose_processes(env, manager):
+    if callable(manager):
+        manager = manager()
     if not MANAGED:
         print("Managed workspaces: available (normal Close and persistent terminals)")
-        if DARWIN:
-            print("Close: cooperative shell exit")
-            print("Stop and Forget: close verified tmux panes; detached processes can continue")
-        print("Automatic terminal reclamation: unsupported")
+        print("Stop and Forget: close verified tmux sessions; detached processes can continue")
+        print("Persistent terminals:", "available" if shutil.which(
+            manager.app.tool_command("tmux"), path=env.get("PATH")) else "unavailable (tmux not installed)")
         return set()
     systemd = shutil.which("systemctl", path=env["PATH"])
     available = bool(systemd and subprocess.run(
         [systemd, "--user", "show-environment"], capture_output=True, env=env
     ).returncode == 0 and Path("/sys/fs/cgroup/cgroup.controllers").exists())
     print("User systemd and cgroup v2:", "ok" if available else "unavailable")
-    enabled, reason = reclaim_status(manager())
-    print("Automatic terminal reclamation:", "enabled" if enabled else "disabled", f"({reason})")
+    print("Persistent terminals:", "available" if shutil.which(
+        manager.app.tool_command("tmux"), path=env["PATH"]) else "unavailable (tmux not installed)")
     if shutil.which("loginctl"):
         linger = subprocess.run(["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"],
                                 text=True, capture_output=True)

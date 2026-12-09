@@ -16,6 +16,7 @@ end
 
 function M.load()
   if vim.g.renorm_tab_icons ~= nil then return end
+  apply(true)
   local file = path()
   if vim.fn.filereadable(file) ~= 1 then return end
   local value = vim.trim(table.concat(vim.fn.readfile(file), " ")):lower()

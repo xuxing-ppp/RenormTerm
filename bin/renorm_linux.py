@@ -8,7 +8,7 @@ import signal
 import subprocess as sp
 import time
 
-import renorm_reclaim as reclaim
+import renorm_process as process_state
 import renorm_test
 
 
@@ -46,7 +46,7 @@ def scope_snapshot(self, kind, key="", expected=None):
             if path is None:
                 return None, None, set()
             if identity is not None and identity != instance:
-                raise reclaim.TerminalRiskChanged(f"Process scope changed for {key or kind}")
+                raise process_state.RiskChanged(f"Process scope changed for {key or kind}")
             identity = instance
             members = set()
             for directory, _, _ in os.walk(path, onerror=self.raise_walk_error):
@@ -84,15 +84,6 @@ def scoped(self, kind, key="", stop_timeout="2s"):
 def stop_scope(self, kind, key="", expected=None):
     group, instance, members = self.scope_snapshot(kind, key, expected)
     if members:
-        try:
-            if reclaim.frozen(group):
-                self.systemctl("thaw", self.unit(kind, key))
-                if reclaim.frozen(group):
-                    raise RuntimeError(f"Could not thaw {key or kind} before explicit stop")
-        except FileNotFoundError:
-            pass
-        if not self.scope_snapshot(kind, key, instance)[2]:
-            return
         result = self.systemctl("stop", self.unit(kind, key))
         if self.scope_snapshot(kind, key, instance)[2]:
             raise RuntimeError(result.stderr.strip() or f"Could not stop {key or kind}")
@@ -102,7 +93,7 @@ def stop_scope(self, kind, key="", expected=None):
 def process_handle(record):
     fd = os.pidfd_open(record["pid"])
     try:
-        if reclaim.process(record["pid"]).start != record["start"]:
+        if process_state.process(record["pid"]).start != record["start"]:
             raise RuntimeError("The project client is no longer available")
         yield fd
     finally:
@@ -137,8 +128,6 @@ def worker_args(self, *options):
     argv = [self.app.tool_command("systemd-run"), "--user", "--quiet", "--collect", *options]
     if path := renorm_test.current():
         argv += ["--slice", renorm_test.slice_name(path)]
-        if any(option.startswith("--on-") for option in options):
-            argv += [f"--timer-property=Description={renorm_test.description(path)}"]
     for key in ("RENORM_TEST_RUN", "TMPDIR", "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
                 "RENORM_ORIGINAL_XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
         if key in os.environ:
@@ -152,26 +141,3 @@ def worker(self, *args, options=()):
     result = command(argv + ["--", self.entry, *args])
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or "Could not start the management operation")
-
-
-def reap_service(self, periodic=False):
-    if not reclaim.status(self)[0]:
-        if not periodic:
-            self.worker("_reap_terminals")
-        return
-    timer = self.reaper + ".timer"
-    service = self.reaper + ".service"
-    if self.systemctl("is-active", timer).returncode:
-        post = shlex.join([self.entry.replace("%", "%%"), "_thaw_terminal"])
-        options = ["--unit", self.reaper, "--property=Type=exec", "--property=RuntimeMaxSec=8s",
-                   "--property=TimeoutStopSec=2s", f"--property=ExecStopPost=:{post}",
-                   "--on-active=30s", "--on-unit-inactive=30s", "--timer-property=AccuracySec=1s"]
-        try:
-            self.worker("_reap_terminals", "automatic", options=options)
-        except RuntimeError:
-            if self.systemctl("is-active", timer).returncode:
-                raise
-    result = self.systemctl("start", "--no-block", service)
-    if result.returncode and self.systemctl("is-active", service).returncode:
-        raise RuntimeError(result.stderr.strip() or "Could not start reaper")
-

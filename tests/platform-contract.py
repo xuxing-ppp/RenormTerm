@@ -16,6 +16,7 @@ import termios
 from tempfile import TemporaryDirectory
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -192,7 +193,7 @@ assert termios.tcgetattr(0) == previous
             self.assertEqual(list(base.iterdir()), [])
 
     @unittest.skipUnless(host.DARWIN, "Darwin deployment guard")
-    def test_unknown_tasks_are_retained(self):
+    def test_old_terminal_records_are_cleared_when_project_metadata_migrates(self):
         with TemporaryDirectory(dir="/private/tmp", prefix="rt-contract.") as folder:
             base = Path(folder)
             tools = base / "bin"
@@ -203,60 +204,28 @@ assert termios.tcgetattr(0) == previous
             managed = base / "state/renormterm/managed"
             managed.mkdir(mode=0o700, parents=True)
             workspace = "renormterm-" + hashlib.sha256(os.fsencode(base)).hexdigest()[:12]
-            index = json.dumps({"version": 2, "workspaces": {workspace: {"path": str(base)}},
-                                "terminals": {"f" * 32: {"workspace": workspace, "name": "Unknown", "created": 0}}})
-            (managed / "index.json").write_text(index)
+            (managed / "index.json").write_text(json.dumps({
+                "version": 2, "workspaces": {workspace: {"path": str(base)}},
+                "terminals": {"f" * 32: {"workspace": workspace, "name": "Unknown", "created": 0}}}))
             (managed.parent / "deployment.json").write_text(json.dumps({"root": str(ROOT), "links": {}}))
 
-            def renorm(*args):
-                return subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", *args],
-                                      env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL)
-
-            missing = renorm("stop", str(base))
-            self.assertEqual(missing.returncode, 1)
-            self.assertIn("Zellij is unavailable", missing.stderr)
-            self.assertEqual((managed / "index.json").read_text(), index)
-
-            zellij = tools / "zellij"
-            zellij.write_text(
-                "#!/bin/sh\n"
-                "case \" $* \" in\n"
-                "  *' list-sessions --no-formatting '*) printf 'no active zellij sessions found\\n' ;;\n"
-                "  *' action list-panes --all --json '*) printf '[]\\n' ;;\n"
-                "  *) exit 99 ;;\n"
-                "esac\n"
-            )
-            zellij.chmod(0o700)
-            env["ZELLIJ_SESSION_NAME"] = workspace
-            for args, message in (
-                (("stop", str(base)), "interactive confirmation"),
-                (("forget", str(base)), "interactive confirmation"),
-                (("_terminal_close", "f" * 32), "Could not verify that the managed pane closed; terminal retained"),
-                (("uninstall",), "task state is unverified"),
-            ):
-                result = renorm(*args)
-                self.assertEqual(result.returncode, 1)
-                self.assertIn(message, result.stderr)
-                self.assertEqual((managed / "index.json").read_text(), index)
-
-            saved = json.loads(index)
-            saved["terminals"]["f" * 32].update(saved=True, exit="released")
-            (managed / "index.json").write_text(json.dumps(saved))
-            preview = renorm("uninstall", "--dry-run")
-            self.assertEqual(preview.returncode, 0, preview.stderr)
-            self.assertIn("Retained categories:", preview.stdout)
-            self.assertIn("recovery", preview.stdout)
-            self.assertTrue((managed / "index.json").is_file())
-            result = renorm("uninstall", "--confirm-remove-recovery")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertFalse(managed.exists())
+            result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", "stop", str(base)],
+                                    env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Zellij is unavailable", result.stderr)
+            migrated = json.loads((managed / "index.json").read_text())
+            self.assertEqual(migrated["version"], 3)
+            self.assertEqual(migrated["terminals"], {})
+            self.assertEqual(migrated["workspaces"][workspace]["path"], str(base))
 
     @unittest.skipUnless(host.DARWIN, "Darwin capability status")
     def test_unsupported_is_not_a_missing_systemd_dependency(self):
         with redirect_stdout(io.StringIO()) as output:
-            result = host.diagnose_processes({}, lambda: type("Fixture", (), {"machine_epoch": None})(), None)
+            fixture = type("Fixture", (), {
+                "machine_epoch": None, "app": SimpleNamespace(tool_command=lambda name: name)})()
+            result = host.diagnose_processes({}, fixture)
         self.assertEqual(result, set())
-        self.assertIn("Automatic terminal reclamation: unsupported", output.getvalue())
+        self.assertIn("Persistent terminals:", output.getvalue())
 
 
 if __name__ == "__main__":

@@ -30,7 +30,6 @@ import renorm_deployment
 import renorm_deployment as deployment
 import renorm_managed
 import renorm_python
-import renorm_reclaim as reclaim
 
 
 DEFAULT_REMOVE = {"links", "runtime", "cache", "state"}
@@ -1211,8 +1210,7 @@ def activity(app):
             app, manager, result["sessions"])
     if manager.store.exists():
         try:
-            result["terminals"] = [row["id"] for row in manager.terminals()
-                                   if row["task"] != "Saved"]
+            result["terminals"] = [row["id"] for row in manager.terminals()]
         except (OSError, RuntimeError, sp.SubprocessError):
             result["unknown"] = True
     if app.host.MANAGED:
@@ -3764,423 +3762,64 @@ def print_clean(plan):
     print(f"Total removable: {total} bytes")
 
 
-def deployment_terminal_rows(app):
-    control = app.manager()
-    if not os.path.lexists(control.store):
-        return control, []
-    try:
-        return control, [row for row in control.terminals() if row["task"] != "Saved"]
-    except (OSError, RuntimeError, sp.SubprocessError) as error:
-        raise RuntimeError("Cannot verify terminal state for deployment") from error
-
-
-def deployment_eligible_rows(control, rows):
-    try:
-        with control.locked() as state:
-            closed = {name for name, record in state["workspaces"].items() if record.get("closed")}
-    except (OSError, RuntimeError, sp.SubprocessError) as error:
-        raise RuntimeError("Cannot verify workspace state for deployment") from error
-    return [row for row in rows if row["task"] == "IDLE" and not row.get("pinned")
-            and not row.get("release_requested") and not row.get("release_error")
-            and row["workspace"] in closed]
-
-
-def deployment_eligible(app):
-    try:
-        control, rows = deployment_terminal_rows(app)
-        if not rows:
-            return []
-        return deployment_eligible_rows(control, rows)
-    except (OSError, RuntimeError, sp.SubprocessError, AttributeError):
-        return []
-
-
-def installed_reclaim_status(app):
-    """Validate the installed artifact's receipt with its own read-only code."""
-    manifest = app.manifest()
-    root = manifest.get("root")
-    artifact_id = manifest.get("artifact_id")
-    if (not isinstance(root, str) or not Path(root).is_dir()
-            or not isinstance(artifact_id, str) or not re.fullmatch(r"[0-9a-f]{64}", artifact_id)
-            or Path(root).name != artifact_id):
-        return "unverifiable", "the installed application identity is inconsistent", False
-    entry = Path(root) / "bin/renorm"
-    if not entry.is_file():
-        return "unverifiable", "the installed application entry is unavailable", False
-    receipt = app.manager().store / "reclaim-verified"
-    if receipt.is_symlink() or not receipt.is_file():
-        return "missing", "the installed host receipt has not been recorded", True
-    script = """import importlib.machinery, importlib.util, json, os, sys
-entry = sys.argv[1]
-sys.path.insert(0, os.path.dirname(entry))
-loader = importlib.machinery.SourceFileLoader("renorm_installed_status", entry)
-spec = importlib.util.spec_from_loader(loader.name, loader)
-module = importlib.util.module_from_spec(spec)
-sys.modules[loader.name] = module
-spec.loader.exec_module(module)
-import renorm_reclaim
-valid, reason = renorm_reclaim.status(module.manager())
-print(json.dumps({"valid": bool(valid), "reason": str(reason),
-                  "readline": bool(hasattr(module.Manager, "terminal_input_path")
-                                     and hasattr(renorm_reclaim, "readline_state")
-                                     and os.path.isfile(os.path.join(
-                                         os.path.dirname(os.path.dirname(entry)),
-                                         "config/shell/readline_state.c")))}))
-"""
-    try:
-        result = sp.run([sys.executable, "-B", "-c", script, str(entry)],
-                        capture_output=True, text=True, timeout=10, env=app.editor_env())
-    except (OSError, sp.SubprocessError) as error:
-        return "unverifiable", f"the installed receipt query failed: {error}", False
-    if result.returncode:
-        return "unverifiable", (result.stderr.strip() or "the installed receipt query failed"), False
-    try:
-        answer = json.loads(result.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return "unverifiable", "the installed receipt query returned no result", False
-    readline = bool(answer.get("readline"))
-    if answer.get("valid") is True:
-        return "valid", "", readline
-    reason = str(answer.get("reason") or "the installed host receipt is invalid")
-    if "have not been recorded" in reason:
-        return "missing", reason, readline
-    return "invalid", reason, readline
-
-
-def deployment_reclaim_reason(app, row):
-    """Return why a closed IDLE terminal cannot be reclaimed right now."""
-    if app.host.DARWIN:
-        # macOS reclaims through the cooperative FIFO. Linux receipts, cgroups
-        # and Bash Readline state are not evidence for a macOS runtime.
-        return None
-    if not app.host.MANAGED:
-        return "automatic reclamation is unavailable on this host"
-    control = app.manager()
-    manifest_root = app.manifest().get("root")
-    # During deployment this code runs from the incoming artifact. Its safety
-    # fingerprint is not the installed worker's fingerprint; let the installed
-    # worker validate its own receipt and receipt-bound state.
-    if (not isinstance(manifest_root, str)
-            or os.path.realpath(app.ROOT) == os.path.realpath(manifest_root)):
-        ok, reason = reclaim.status(control)
-        if not ok:
-            return f"automatic reclamation is unavailable: {reason}"
-    else:
-        state, reason, readline = installed_reclaim_status(app)
-        if state != "valid":
-            return f"installed reaper receipt is {state}: {reason}"
-        if not readline:
-            return "installed reaper lacks Readline input safety capability"
-    # Pane removal also unlinks the checkpoint and Readline state. Observe
-    # them under the same project lock used by the periodic reaper.
-    with control.locked():
-        live = control.live()
-        if live is None:
-            return "the private terminal backend is unverifiable"
-        current = live.get(row["id"])
-        if current is None:
-            return "the terminal pane is no longer live"
-        if current[0] or current[1] or current[4]:
-            return "the terminal pane is attached, dead or input-disabled"
-        state, identity, detail = reclaim.diagnose(control, row["id"], current)
-        if state != "IDLE":
-            return f"the terminal is {state} ({detail})"
-        try:
-            if reclaim.pending_input(current[3]):
-                return "the kernel TTY input queue is not empty"
-        except (OSError, IndexError):
-            return "the terminal TTY is unavailable"
-        editing_reason = reclaim.input_retention(control, row["id"], identity)
-        if editing_reason:
-            return editing_reason
-        try:
-            if reclaim.escaped_processes(identity, current[2]):
-                return "an escaped process belongs to the terminal"
-        except (OSError, RuntimeError, sp.SubprocessError):
-            return "escaped processes cannot be verified"
-    return None
-
-
-def _unit_active(control, unit):
-    return control.systemctl("is-active", unit).stdout.strip() in ("active", "activating", "reloading")
-
-
-def _wait_service_inactive(control, service, timeout=12):
-    deadline = time.monotonic() + timeout
-    while _unit_active(control, service):
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(.1)
-    return True
-
-
-def _exec_matches(value, entry, args):
-    commands = re.findall(r"\{([^{}]*)\}", value) or [value]
-    for command in commands:
-        path = re.search(r"(?:^|[;\s])path=([^;\s]+)", command)
-        argv = re.search(r"argv\[\]=(.*?)(?:\s*;\s*|$)", command)
-        if not path or not argv:
-            return False
-        try:
-            actual = shlex.split(argv.group(1).strip())
-        except ValueError:
-            return False
-        if path.group(1) != entry or actual != [entry, *args]:
-            return False
-    return bool(commands)
-
-
-def _installed_reaper_unit(control, installed):
-    service = control.reaper + ".service"
-    result = control.systemctl("show", service, "-p", "ExecStart", "-p", "ExecStopPost")
-    if result.returncode:
-        return False
-    fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
-    entry = str(Path(installed) / "bin/renorm")
-    return (_exec_matches(fields.get("ExecStart", ""), entry, ["_reap_terminals", "automatic"])
-            and _exec_matches(fields.get("ExecStopPost", ""), entry, ["_thaw_terminal"]))
-
-
-def _reaper_timer_snapshot(control, timer, service):
-    timer_result = control.systemctl("show", timer, "-p", "TimersMonotonic")
-    service_result = control.systemctl("show", service, "-p", "ExecStart", "-p", "ExecStopPost",
-                                       "-p", "RuntimeMaxUSec", "-p", "TimeoutStopUSec")
-    fields = {}
-    for result in (timer_result, service_result):
-        if result.returncode:
-            return None
-        fields.update(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
-    timers = fields.get("TimersMonotonic", "")
-    active = re.search(r"OnActiveUSec=([^ ;]+)", timers)
-    inactive = re.search(r"OnUnitInactiveUSec=([^ ;]+)", timers)
-    return {
-        "active": active.group(1) if active else "30s",
-        "inactive": inactive.group(1) if inactive else None,
-        "runtime": fields.get("RuntimeMaxUSec", "8s"),
-        "timeout": fields.get("TimeoutStopUSec", "2s"),
-    }
-
-
-def _restore_reaper_timer(control, installed, snapshot):
-    entry = str(Path(installed) / "bin/renorm")
-    options = ["--no-block", "--unit", control.reaper,
-               f"--on-active={snapshot['active']}",
-               "--timer-property=AccuracySec=1s",
-               "--property=Type=exec", f"--property=RuntimeMaxSec={snapshot['runtime']}",
-               f"--property=TimeoutStopSec={snapshot['timeout']}",
-               f"--property=ExecStopPost=:{entry} _thaw_terminal"]
-    if snapshot.get("inactive"):
-        options += [f"--on-unit-inactive={snapshot['inactive']}"]
-    result = sp.run(control.worker_args(*options) + ["--", entry, "_reap_terminals", "automatic"],
-                    capture_output=True, text=True, timeout=10)
-    return result.returncode == 0 and _unit_active(control, control.reaper + ".timer")
-
-
-def _old_deployment_links_match(app, installed, manifest):
-    links = manifest.get("links")
-    if not isinstance(links, dict) or not links:
-        return False
-    try:
-        expected = {str(path): str(target) for path, target in app.paths(Path(installed)).items()}
-        if links != expected:
-            return False
-        actual = {path: renorm_managed.link_value(Path(path)) for path in expected}
-    except (OSError, RuntimeError, ValueError):
-        return False
-    return actual == expected
-
-
-@contextmanager
-def reaper_quiescence(app):
-    """Stop the installed periodic timer before activation, restoring on failure."""
-    if app.host.DARWIN or not app.host.MANAGED:
-        yield
-        return
-    control = app.manager()
-    timer = control.reaper + ".timer"
-    service = control.reaper + ".service"
-    timer_was_active = _unit_active(control, timer)
-    service_was_active = _unit_active(control, service)
-    baseline = app.manifest()
-    installed = baseline.get("root")
-    snapshot = _reaper_timer_snapshot(control, timer, service) if timer_was_active else None
-    timer_stopped = False
-    try:
-        if service_was_active and not _wait_service_inactive(control, service):
-            raise RuntimeError("The installed reaper worker is still active; wait for it to finish")
-        if timer_was_active or service_was_active:
-            if not isinstance(installed, str) or not Path(installed).is_dir():
-                raise RuntimeError("The installed application root is unavailable for reaper ownership")
-            if not _installed_reaper_unit(control, installed):
-                raise RuntimeError("The installed reaper unit does not belong to the active artifact")
-        if timer_was_active:
-            stopped = control.systemctl("stop", timer, timeout=5)
-            timer_stopped = not _unit_active(control, timer)
-            if stopped.returncode or not timer_stopped:
-                raise RuntimeError(stopped.stderr.strip() or "Could not stop the installed reaper timer")
-            if not _wait_service_inactive(control, service):
-                raise RuntimeError("The installed reaper worker did not exit before activation")
-        if os.path.lexists(control.store / "frozen-terminal.json"):
-            raise RuntimeError("A frozen terminal reclamation is still pending; thaw it before activation")
-        yield
-    except BaseException:
-        try:
-            current = app.manifest()
-        except (OSError, ValueError):
-            current = None
-        committed = not isinstance(current, dict) or (
-            current.get("artifact_id") != baseline.get("artifact_id")
-            or current.get("root") != baseline.get("root"))
-        old_safe = False
-        if isinstance(installed, str) and Path(installed).is_dir() and Path(installed, "bin/renorm").is_file():
-            if baseline.get("application_owner") == "renormterm":
-                try:
-                    owner = deployment.read_json(Path(installed), deployment.OWNER)
-                except (OSError, ValueError):
-                    owner = None
-                old_safe = bool(owner and owner.get("artifact_id") == baseline.get("artifact_id"))
-            else:
-                old_safe = True
-        if old_safe:
-            try:
-                old_safe = not renorm_managed.pending(app)
-            except (OSError, ValueError):
-                old_safe = False
-        if old_safe:
-            old_safe = _old_deployment_links_match(app, installed, baseline)
-        if timer_was_active and timer_stopped and not committed and old_safe:
-            if not snapshot or not _restore_reaper_timer(control, installed, snapshot):
-                raise RuntimeError("Could not restore the previous reaper timer") from sys.exc_info()[1]
-        raise
-
-
-def deployment_reclaim(app):
-    control = app.manager()
-    manifest = app.manifest()
-    if manifest.get("lifecycle", 1) < renorm_managed.LIFECYCLE:
-        return
-    if app.host.DARWIN:
-        if hasattr(control, "reclaim_closed"):
-            control.reclaim_closed()
-        if hasattr(control, "clean_exits"):
-            control.clean_exits()
-        return
-    if not app.host.MANAGED:
-        return
-    root = manifest.get("root")
-    if not isinstance(root, str) or not Path(root).is_dir() or manifest.get("lifecycle", 1) < renorm_managed.LIFECYCLE:
-        return
-    entry = Path(root) / "bin/renorm"
-    service = control.reaper + ".service"
-    timer = control.reaper + ".timer"
-    control, rows = deployment_terminal_rows(app)
-    eligible = deployment_eligible_rows(control, rows)
-    if not rows:
-        return
-    reasons = {row["id"]: deployment_reclaim_reason(app, row) for row in eligible}
-    ready = [row for row in eligible if reasons[row["id"]] is None]
-    unavailable = [text for text in reasons.values()
-                   if text and text.startswith(("automatic reclamation is unavailable",
-                                               "installed reaper receipt is "))]
-    if unavailable:
-        raise RuntimeError("Cannot reclaim closed terminals: " + "; ".join(sorted(set(unavailable))))
-    if ready and (_unit_active(control, timer) or _unit_active(control, service)):
-        installed = manifest.get("root")
-        if not isinstance(installed, str) or not Path(installed).is_dir() or not _installed_reaper_unit(control, installed):
-            raise RuntimeError("The existing reaper unit does not belong to the installed artifact")
-    if ready:
-        before_timer = control.systemctl("is-active", timer).stdout.strip()
-        try:
-            previous = len(ready)
-            for attempt in range(3):
-                result = sp.run([str(entry), "_schedule_reap"], capture_output=True, text=True,
-                                timeout=10, env=app.editor_env())
-                if result.returncode:
-                    raise RuntimeError(result.stderr.strip() or "Could not start the installed reaper")
-                started = control.systemctl("start", "--wait", service, timeout=12)
-                if started.returncode:
-                    raise RuntimeError(started.stderr.strip() or "Installed reaper did not finish")
-                if control.systemctl("show", "-p", "Result", "--value", service).stdout.strip() not in ("success", ""):
-                    raise RuntimeError("Installed reaper failed")
-                control, rows = deployment_terminal_rows(app)
-                remaining = deployment_eligible_rows(control, rows)
-                ready = [row for row in remaining
-                         if deployment_reclaim_reason(app, row) is None]
-                if not ready:
-                    break
-                if len(ready) >= previous:
-                    break
-                previous = len(ready)
-        finally:
-            control.systemctl("stop", service, timeout=3)
-            if before_timer in ("active", "activating"):
-                control.systemctl("start", timer, timeout=3)
-            else:
-                control.systemctl("stop", timer, timeout=3)
-    settled = sp.run([str(entry), "_reap_terminals"], capture_output=True, text=True,
-                     timeout=10, env=app.editor_env())
-    if settled.returncode:
-        raise RuntimeError(settled.stderr.strip() or "Installed reaper settlement failed")
-    control, rows = deployment_terminal_rows(app)
-    remaining = [row for row in rows if row["task"] != "Saved"]
-    if remaining:
-        details = []
-        for row in remaining:
-            if row.get("pinned"):
-                reason = "pinned"
-            elif row.get("release_requested"):
-                reason = "release is still in progress"
-            elif row.get("release_error"):
-                reason = f'release failed: {row["release_error"]}'
-            else:
-                reason = deployment_reclaim_reason(app, row) or "safely reclaimable"
-            details.append(f'{row["name"]} (workspace {row["workspace"]}, id {row["id"]}, '
-                           f'state {row["task"]}: {reason})')
-        raise RuntimeError("Terminal reclamation did not finish: " + "; ".join(details))
-
-
-def _uninstall_blockers(app, *, defer_eligible=False):
+def _uninstall_blockers(app):
     control = app.manager()
     messages = []
-    eligible = []
-    ready = []
-    terminals = []
     if os.path.lexists(control.store):
         try:
-            terminals = [row for row in control.terminals() if row["task"] != "Saved"]
             with control.locked() as state:
-                closed = {name for name, record in state["workspaces"].items() if record.get("closed")}
-            eligible = [row for row in terminals
-                        if row["task"] == "IDLE" and not row.get("pinned")
-                        and not row.get("release_requested") and not row.get("release_error")
-                        and row["workspace"] in closed]
-            reasons = {}
-            if defer_eligible:
-                reasons = {row["id"]: deployment_reclaim_reason(app, row) for row in eligible}
-                ready = [row for row in eligible if reasons[row["id"]] is None]
-                terminals = [row for row in terminals if row not in ready]
+                records = dict(state["terminals"])
+                active = [name for name, record in state["workspaces"].items()
+                          if record.get("operation")]
+                workspaces = list(state["workspaces"])
+            messages.extend(f"workspace '{name}' has an active operation" for name in active)
+            if records and not control.tmux_available():
+                messages.append("persistent terminal state is unverified (tmux unavailable)")
+            else:
+                if records or control.socket.exists():
+                    live = control.live()
+                elif app.host.MANAGED:
+                    members = control.scope("backend")
+                    live = None if members is None else control.live() if members else {}
+                else:
+                    live = {}
+                if live is None:
+                    messages.append("persistent terminal state is unverified")
+                else:
+                    for identifier, record in sorted(records.items()):
+                        row = live.get(identifier)
+                        if row:
+                            messages.append(
+                                f"persistent terminal '{record.get('name', identifier)}' "
+                                f"(workspace '{record['workspace']}', id={identifier}) is live")
+                            continue
+                        if app.host.DARWIN:
+                            continue
+                        scope = control.scope("terminal", identifier)
+                        if scope is None:
+                            messages.append(
+                                f"persistent terminal '{record.get('name', identifier)}' "
+                                f"(workspace '{record['workspace']}', id={identifier}) state is unverified")
+                        elif scope != set():
+                            messages.append(
+                                f"persistent terminal '{record.get('name', identifier)}' "
+                                f"(workspace '{record['workspace']}', id={identifier}) still has processes")
+                    orphans = set(live) - set(records)
+                    if orphans:
+                        messages.append(f"unverified private terminal backend: {len(orphans)} session(s)")
+            if app.host.MANAGED:
+                for name in workspaces:
+                    if control.scope("workspace", name) != set():
+                        messages.append(f"workspace '{name}' has an active process or unverified scope")
+        except (OSError, RuntimeError, sp.SubprocessError, AttributeError):
+            messages.append("persistent terminal state is unverified")
+    elif control.socket.exists():
+        try:
             live = control.live()
-            observed = control.terminals()
-            if defer_eligible:
-                # The periodic reaper may have settled a terminal since the
-                # initial listing. Only verified Saved rows clear blockers.
-                saved = {row["id"] for row in observed if row["task"] == "Saved"}
-                terminals = [row for row in terminals if row["id"] not in saved]
-            for row in terminals:
-                reason = reasons.get(row["id"]) or row.get("reason", "unknown")
-                messages.append(
-                    f'terminal \'{row.get("name", row["id"])}\' '
-                    f'(workspace \'{row["workspace"]}\', id={row["id"]}) '
-                    f'state={row["task"]} reason={reason}'
-                    f' pinned={"true" if row.get("pinned") else "false"} (task state is unverified)')
-            if (terminals or eligible) and app.manifest().get("lifecycle", 1) < renorm_managed.LIFECYCLE:
-                messages.append("installed application predates the current terminal history contract; "
-                                "settle or back up these terminals before switching")
-            known = {row["id"] for row in observed}
             if live is None:
-                messages.append("Could not verify the private terminal backend")
-            elif set(live) - known:
-                messages.append(f"unverified terminal backend: {len(set(live) - known)} pane(s)")
+                messages.append("persistent terminal state is unverified")
+            elif live:
+                messages.append(f"private terminal backend has {len(live)} live session(s)")
         except (OSError, RuntimeError, sp.SubprocessError, AttributeError):
             messages.append("persistent terminal state is unverified")
     try:
@@ -4194,22 +3833,12 @@ def _uninstall_blockers(app, *, defer_eligible=False):
         if active:
             labels, _details = _session_labels(app, control, active)
             messages.append("active workspaces: " + ", ".join(labels))
-    if app.host.MANAGED and control.store.exists():
-        try:
-            backend = control.scope("backend") != set()
-            if ((backend and not (defer_eligible and ready and not terminals))
-                    or any((control.store / file).exists()
-                           for file in ("frozen-terminal.json", "explicit-terminal-guard.json"))):
-                messages.append("private terminal backend or reclamation state is active or unverified")
-        except (OSError, RuntimeError, sp.SubprocessError):
-            messages.append("private terminal backend state is unverified")
     running = activity(app)
     if running["previews"]:
         messages.append("running previews: " + str(len(running["previews"])))
     if running["unknown"] and not messages:
         messages.append("unverified process state")
     return messages
-
 
 def _category_paths(app, selected):
     items = []
@@ -4235,7 +3864,7 @@ def _category_paths(app, selected):
             except (OSError, RuntimeError):
                 pass
             items.append(_clean_item("recovery", store,
-                                     f"Saved project and terminal recovery data ({count} records)"))
+                                     f"Project and terminal records ({count} records)"))
     if "ownership" in selected:
         receipt = app.STATE / "dependencies.json"
         if receipt.is_file() and not receipt.is_symlink():
@@ -4393,13 +4022,6 @@ def apply_uninstall(app, plan, dry_run=False, confirm_shared=False):
         _category_paths(app, set(plan["remove"]))
         return plan
     verify()
-    if app.host.MANAGED and control.store.exists():
-        for suffix in (".timer", ".service"):
-            unit = control.reaper + suffix
-            if control.systemctl("is-active", unit).returncode == 0:
-                result = control.systemctl("stop", unit)
-                if result.returncode:
-                    raise RuntimeError(result.stderr.strip() or f"Could not stop {unit}")
     recorded = app.manifest() if hasattr(app, "manifest") else {}
     applications = [Path(item["path"]) for item in plan["items"] if item["category"] == "application"]
     if applications:

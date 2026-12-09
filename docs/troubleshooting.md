@@ -78,12 +78,13 @@ With multiple clients, use Ctrl-r or enabled F8 before `w d` on the
 connection you want to detach.
 A forwarded agent socket can expire with the originating connection.
 Recreated shells use the connection described in
-[project recovery](architecture.md#project-status-and-recovery).
+[project resources](architecture.md#project-status-and-resources).
 
-On Ubuntu, check `renorm manage doctor` if jobs disappear after the last SSH
-logout or idle shells stay live after Close. It reports user systemd,
-cgroup v2 and reclamation verification status. See [Ubuntu prerequisites](installation.md#ubuntu)
-and [terminal reclamation](architecture.md#terminal-reclamation).
+On Ubuntu, check `renorm manage doctor` for user systemd, cgroup and runtime
+status. Persistent terminals remain alive across Close and Detach while the
+host keeps the private tmux server running. See
+[Ubuntu prerequisites](installation.md#ubuntu) and
+[persistent terminals](architecture.md#terminal-types).
 
 A reboot can restore saved editor state and layout. Running computations
 end when the host reboots.
@@ -140,3 +141,20 @@ it manually; RenormTerm deliberately keeps unknown content.
 
 CUDA completion depends on the project’s compile database and headers.
 GPU tests require a working driver and device.
+
+## Old Ubuntu reaper units after upgrading
+
+This architecture removes automatic terminal reclamation. If an older
+deployment installed a `renorm-<tag>-reap.timer` or `.service` user unit, it is
+no longer used. After closing workspaces and persistent terminals, remove any
+leftover unit explicitly:
+
+```bash
+systemctl --user list-units 'renorm-*-reap.*'
+systemctl --user disable --now 'renorm-<tag>-reap.timer'
+systemctl --user reset-failed 'renorm-<tag>-reap.service' 2>/dev/null || true
+```
+
+The reclamation receipt and freeze/guard files under the RenormTerm state
+directory are also unused and may be removed after confirming no old worker is
+running. RenormTerm does not add compatibility machinery for these old units.

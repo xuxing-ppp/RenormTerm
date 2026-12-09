@@ -20,7 +20,6 @@ function M.setup()
   create("Compile", function(opts) require("renorm.compile").compile(opts.args) end,
     { nargs = "?", complete = "file" })
   create("Git", function() require("renorm.git").open() end)
-  create("TerminalPin", terminals.pin)
   create("TerminalRename", terminals.rename)
   create("TerminalPersistent", function() terminals.action("terminal_persistent") end)
   create("TabIcons", require("renorm.settings").command, { nargs = "?" })

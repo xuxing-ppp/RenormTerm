@@ -1575,7 +1575,7 @@ class ManagerUI:
             "runtime": "Private runtime; use an external terminal",
             "cache": "Caches and compiled Lua",
             "state": "Transient editor state",
-            "recovery": "Saved project and terminal recovery data",
+            "recovery": "Project and terminal records",
             "config": "User configuration; use an external terminal",
             "ownership": "Shared dependency ownership records",
             "manual-mason": "Manual or unverified Mason packages",

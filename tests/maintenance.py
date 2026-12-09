@@ -57,9 +57,6 @@ class FakeManager:
     def scope(self, kind, key=""):
         return set()
 
-    def can_restore_terminal(self, identifier, record, row):
-        return True
-
     def systemctl(self, *args, **kwargs):
         return SimpleNamespace(returncode=1, stderr="")
 
@@ -173,7 +170,9 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(deps.mason_record("ruff"))
 
     def test_status_reports_duplicates_and_protects_manual_mason(self):
-        self.save_config("document_preview")
+        config = self.save_config("document_preview")
+        config["features"]["persistent_terminals"] = True
+        renorm_config.save(self.app, config)
         private = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
         shared = fake_tool(self.app.ENTRY.parent / "typst")
         self.selection({"typst": "tools/typst/typst"})
@@ -195,7 +194,7 @@ class MaintenanceTests(unittest.TestCase):
         typst = next(item for item in report["tools"] if item["name"] == "typst")
         self.assertEqual(typst["backend"], "Official Release")
         tmux = next(item for item in report["tools"] if item["name"] == "tmux")
-        self.assertIn("Persistent terminals", tmux["used_by"])
+        self.assertIn("Persistent Terminals", tmux["used_by"])
         self.assertEqual(typst["policy"], "auto")
         self.assertEqual(report["mason"]["managed_unused"][0]["backend"], "Mason")
         self.assertEqual(report["mason"]["managed_unused"][0]["source"], "private")
