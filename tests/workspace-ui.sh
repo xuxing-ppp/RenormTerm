@@ -78,6 +78,9 @@ rm -f -- "$temp/state/layout.json"
 HOME="$temp/shellhome" RENORM_TEST_FILE_TABS=1 \
     nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_LUA)'
 rm -f -- "$temp/state/layout.json"
+RENORM_TEST_PREVIEW_LUA="$repo/tests/preview-unit.lua" \
+    nvim --headless -i NONE -n -u NONE -c "set rtp+=$repo/config/nvim" \
+    -c 'lua local ok, err = xpcall(dofile, debug.traceback, vim.env.RENORM_TEST_PREVIEW_LUA); if not ok then io.stderr:write(err, "\n"); vim.cmd.cquit() end; vim.cmd("qa!")'
 mkdir -p "$temp/icons-config/renormterm"
 printf 'on\n' >"$temp/icons-config/renormterm/tab-icons"
 XDG_CONFIG_HOME="$temp/icons-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \

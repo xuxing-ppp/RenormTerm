@@ -1148,6 +1148,72 @@ local function file_tab_checks(terminals)
   end
   vim.uv.fs_chmod(unreadable, 420)
 
+  -- A new buffer that already carries edits is never marked temporary.
+  vim.cmd.only()
+  local modified_old_path = write("modified-old-tab.txt")
+  local modified_new_path = write("modified-new-tab.txt")
+  open(modified_old_path)
+  local modified_old = api.nvim_get_current_buf()
+  assert(temporary(modified_old), "precondition: old tab was not temporary")
+  file_tabs.open(modified_new_path, function()
+    vim.cmd.edit({ args = { modified_new_path }, magic = { file = false } })
+    api.nvim_buf_set_lines(api.nvim_get_current_buf(), 0, -1, false, { "already edited" })
+  end)
+  local modified_new = api.nvim_get_current_buf()
+  assert(not temporary(modified_new), "a modified new buffer was marked temporary")
+  assert(temporary(modified_old), "a modified new buffer disturbed the old preview")
+  api.nvim_buf_delete(modified_new, { force = true })
+
+  -- A failed open that leaves no requested buffer is not marked temporary.
+  vim.cmd.only()
+  file_tabs.promote_all()
+  local untouched = api.nvim_get_current_buf()
+  local never_path = root .. "/never-opened-tab.txt"
+  vim.fn.delete(never_path)
+  file_tabs.open(never_path, function() end)
+  assert(api.nvim_get_current_buf() == untouched and not temporary(untouched),
+    "a failed open was marked temporary")
+
+  -- :bd unlists the buffer object; its marker must not survive.
+  vim.cmd.only()
+  local bd_path = write("bd-tab.txt")
+  open(bd_path)
+  local bd_buf = api.nvim_get_current_buf()
+  assert(temporary(bd_buf), "precondition: :bd target was not temporary")
+  vim.cmd.bdelete({ args = { bd_buf }, bang = false })
+  assert(not file_tabs.temporary(bd_buf), "temporary marker survived :bd")
+  if api.nvim_buf_is_valid(bd_buf) then
+    assert(vim.b[bd_buf].renorm_preview == nil, "temporary variable survived :bd")
+  end
+
+  -- If deletion fails, both tabs stay in the membership and ordering lists.
+  vim.cmd.only()
+  local stale_old_path = write("delete-fail-old-tab.txt")
+  local stale_new_path = write("delete-fail-new-tab.txt")
+  open(stale_old_path)
+  local stale_old = api.nvim_get_current_buf()
+  local saved_delete = api.nvim_buf_delete
+  api.nvim_buf_delete = function() error("simulated deletion failure") end
+  local replaced, replace_error = pcall(open, stale_new_path)
+  api.nvim_buf_delete = saved_delete
+  assert(replaced, replace_error)
+  local stale_new = api.nvim_get_current_buf()
+  assert(stale_new ~= stale_old and api.nvim_buf_is_valid(stale_old),
+    "a failed deletion dropped the old tab")
+  assert(not temporary(stale_old) and not temporary(stale_new),
+    "a failed deletion left a temporary marker")
+  assert(terminals.save_layout())
+  local recovered = vim.json.decode(table.concat(vim.fn.readfile(
+    vim.env.RENORM_WORKSPACE_STATE .. "/layout.json"), "\n"))
+  local ordered = {}
+  for _, ref in ipairs(recovered.tab_order or {}) do
+    if ref.file then ordered[ref.file] = true end
+  end
+  assert(ordered[stale_old_path] and ordered[stale_new_path],
+    "a failed deletion lost a tab from the ordering")
+  api.nvim_buf_delete(stale_old, { force = true })
+  api.nvim_buf_delete(stale_new, { force = true })
+
   -- Persistent mode promotes the current preview; Preview mode resumes.
   settings.set_file_tabs("persistent")
   assert(not temporary(failed_old))
@@ -1178,7 +1244,7 @@ local function file_tab_checks(terminals)
 
   for _, path in ipairs({ a, b, c, d, persistent, unreadable, renamed, click_path, drag_path,
     hidden_path, hidden_next, split_path, split_next, protected_path, failed_path, restore_path,
-    after_modified }) do
+    after_modified, modified_old_path, modified_new_path, bd_path, stale_old_path, stale_new_path }) do
     vim.fn.delete(path)
   end
   print("Temporary file tab checks passed.")
@@ -1625,7 +1691,11 @@ local function test()
     vim.wait(400)
   end
   local function pin(pane)
-    preview.pin(pane)
+    local notify = vim.notify
+    vim.notify = function() end
+    local pinned = vim.wait(2000, function() return preview.pin(pane) end, 20)
+    vim.notify = notify
+    assert(pinned, "preview did not become pinnable")
     vim.wait(100)
   end
   settle()

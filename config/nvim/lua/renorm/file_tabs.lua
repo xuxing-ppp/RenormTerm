@@ -16,7 +16,18 @@ end
 
 local function listed(path)
   local buf = vim.fn.bufnr(path)
-  if buf > 0 and api.nvim_buf_is_valid(buf) and vim.bo[buf].buflisted then return buf end
+  if buf > 0 and api.nvim_buf_is_valid(buf) and vim.bo[buf].buflisted
+    and canonical(api.nvim_buf_get_name(buf)) == canonical(path) then return buf end
+end
+
+-- A named, listed buffer alone does not prove the edit succeeded. Require a
+-- loaded regular file buffer for the exact path.
+local function opened(path, buf)
+  return type(buf) == "number" and api.nvim_buf_is_valid(buf) and api.nvim_buf_is_loaded(buf)
+    and vim.bo[buf].buflisted and vim.bo[buf].buftype == ""
+    and require("renorm.terminals").file_buffer(buf)
+    and canonical(api.nvim_buf_get_name(buf)) == canonical(path)
+    and vim.fn.filereadable(path) == 1
 end
 
 local function temporary(buf)
@@ -30,7 +41,6 @@ end
 
 local function watch(buf)
   if vim.b[buf].renorm_preview_watch then return end
-  vim.b[buf].renorm_preview_watch = true
   api.nvim_buf_attach(buf, false, {
     on_lines = function()
       vim.schedule(function()
@@ -40,6 +50,9 @@ local function watch(buf)
       end)
     end,
   })
+  -- nvim_buf_attach() refuses a second attachment for the same buffer, so the
+  -- flag only records that this buffer has already been offered to it.
+  vim.b[buf].renorm_preview_watch = true
 end
 
 local function mark(buf)
@@ -49,7 +62,7 @@ end
 
 local function first_temporary()
   for _, buf in ipairs(api.nvim_list_bufs()) do
-    if temporary(buf) then return buf end
+    if temporary(buf) and vim.bo[buf].buflisted and vim.bo[buf].buftype == "" then return buf end
   end
 end
 
@@ -98,23 +111,23 @@ function M.open(path, edit, options)
   if not old then
     edit()
     local buf = listed(path)
-    if buf and require("renorm.terminals").file_buffer(buf)
-      and normalized(api.nvim_buf_get_name(buf)) == normalized(path) then
+    if opened(path, buf) and not vim.bo[buf].modified then
       mark(buf)
       vim.cmd.redrawtabline()
     end
     return
   end
 
+  -- A failed or cancelled open must leave the current preview tab untouched.
   if vim.fn.filereadable(path) ~= 1 or vim.fn.isdirectory(path) == 1 then
     return edit()
   end
 
   edit()
   local buf = listed(path)
-  if not buf or buf == old or not api.nvim_buf_is_valid(buf)
-    or not require("renorm.terminals").file_buffer(buf)
-    or normalized(api.nvim_buf_get_name(buf)) ~= normalized(path) then return end
+  if buf == old or not opened(path, buf) then return end
+  -- Never turn a buffer that already carries edits into a temporary preview.
+  if vim.bo[buf].modified then return end
 
   -- Revalidate immediately before touching the old buffer. A preview that
   -- became modified is promoted, never discarded.
@@ -201,6 +214,24 @@ function M.setup()
   end })
   api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
     group = group, callback = function(event) promote_modified(event.buf) end,
+  })
+  local function clear(buf)
+    if not api.nvim_buf_is_valid(buf) then return end
+    if not vim.b[buf].renorm_preview and not vim.b[buf].renorm_preview_watch then return end
+    vim.b[buf].renorm_preview = nil
+    vim.b[buf].renorm_preview_watch = nil
+    vim.cmd.redrawtabline()
+  end
+  -- :bd keeps the buffer object while unlisting it, so its marker would
+  -- otherwise survive after it is no longer a tab.
+  api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, {
+    group = group, callback = function(event) clear(event.buf) end,
+  })
+  api.nvim_create_autocmd("BufUnload", {
+    group = group,
+    callback = function(event)
+      if api.nvim_buf_is_valid(event.buf) and not vim.bo[event.buf].buflisted then clear(event.buf) end
+    end,
   })
   local function reset()
     variants = {}

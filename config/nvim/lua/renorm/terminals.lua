@@ -552,7 +552,20 @@ function M.replace_file_tab(old, buf)
   end
   if not api.nvim_buf_is_valid(old) then return true end
   local ok = pcall(api.nvim_buf_delete, old, {})
-  return ok or not api.nvim_buf_is_valid(old)
+  if ok or not api.nvim_buf_is_valid(old) then return true end
+  -- Deletion can fail while the buffer object survives. Keep both tabs in every
+  -- split membership and ordering list instead of leaving the old tab stranded
+  -- outside them while it is still listed.
+  for _, list in pairs(members) do
+    local index = vim.fn.index(list, buf)
+    if index >= 0 and vim.fn.index(list, old) < 0 then table.insert(list, index + 2, old) end
+  end
+  if position >= 0 then
+    local index = vim.fn.index(tab_order, buf)
+    if index >= 0 and vim.fn.index(tab_order, old) < 0 then table.insert(tab_order, index + 2, old) end
+  end
+  vim.cmd.redrawtabline()
+  return false
 end
 
 function M.select(id, remote)

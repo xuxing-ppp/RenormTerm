@@ -183,7 +183,7 @@ local function committed_unpinned(exclude)
   local selected
   for _, current in pairs(instances) do
     if current ~= exclude and not current.closed and current.started and not current.starting
-      and not current.pinned and current.pane then
+      and not current.pinned and not current.superseded and current.pane then
       if not selected or current.order < selected.order then selected = current end
     end
   end
@@ -195,6 +195,9 @@ local function close_predecessor(current)
   current.predecessor = nil
   if not old then return end
   old.superseded = nil
+  -- A pinned preview is never a replacement target, but a stale callback must
+  -- not dispose one that was pinned after it was suppressed.
+  if old.pinned then return end
   if old.pane and not old.closed then workspace.close_pane(old.pane) end
   if not old.closed then dispose(old) end
 end
@@ -221,8 +224,10 @@ local function close_slot(current)
   dispose(current)
   if old and not old.closed then
     old.superseded = nil
-    if old.pane then workspace.close_pane(old.pane) end
-    dispose(old)
+    if not old.pinned then
+      if old.pane then workspace.close_pane(old.pane) end
+      dispose(old)
+    end
   end
 end
 
@@ -250,23 +255,32 @@ end
 
 local function verify_started(current)
   if current.closed or current.started then return end
-  if current.restored then
-    current.started = true
-    current.starting = false
-    return
-  end
   local deadline = vim.uv.now() + 6000
+  local readiness_checked = false
   local function poll()
     if current.closed or current.started then return end
-    if vim.fn.filereadable(current.dir .. "/ready") == 1 then
-      return finish_started(current)
+    -- An explicit close outranks committing the pending preview, even when
+    -- the viewer became ready in the same interval.
+    if current.close_requested then return close_slot(current) end
+    local ready = vim.fn.filereadable(current.dir .. "/ready") == 1
+    -- Query Zellij only when readiness appears and at the deadline. Polling
+    -- the pane list on every tick blocks the editor while a viewer starts.
+    if ready and not readiness_checked then
+      readiness_checked = true
+      local pane = workspace.pane(current.pane)
+      if pane then return finish_started(current) end
+      if pane == false then
+        -- A ready marker can outlive its pane. Never treat that as success or
+        -- release the predecessor it was replacing.
+        return fail_started(current, "the viewer did not start")
+      end
     end
     if vim.uv.now() >= deadline then
       local pane = workspace.pane(current.pane)
-      if current.close_requested then return close_slot(current) end
-      if not pane or pane.exited then
-        return fail_started(current, "the viewer did not start")
-      end
+      if ready and pane then return finish_started(current) end
+      if pane == false then return fail_started(current, "the viewer did not start") end
+      -- An unavailable pane query is ambiguous, not verified success. The
+      -- predecessor stays on screen so a failed replacement loses nothing.
       return fail_started(current, "the viewer startup could not be verified")
     end
     current.readiness = current.readiness or vim.uv.new_timer()
@@ -306,8 +320,12 @@ function M.snapshot()
   local result, ordered = {}, {}
   local live = next(instances) and live_panes()
   for _, current in pairs(instances) do
-    local persistable = not current.closed
-      and (not current.starting or (not current.predecessor and current.pane ~= nil))
+    -- Verified previews persist. A committed predecessor stays recoverable
+    -- while an unfinished replacement is pending, but the pending request
+    -- itself is not a successfully opened preview. Restored records were
+    -- already committed by an earlier session.
+    local persistable = not current.closed and not current.starting
+      and (current.started or current.restored)
     if persistable and (not live or not current.pane or live[current.pane]) then
       ordered[#ordered + 1] = current
     end
@@ -417,16 +435,16 @@ local function display(current, path)
   if current.control_socket then sync.viewer_ready(current) end
   request_save()
   if current.restored then
-    current.started = true
-    current.starting = false
     if current.state and current.state.mark then
       vim.defer_fn(function() resume_pdf(current, 30) end, 150)
     end
   else
     local _, focus_error = workspace.focus(pane)
     if focus_error then notify(focus_error, vim.log.levels.WARN) end
-    verify_started(current)
   end
+  -- Restoration also has to prove the viewer is alive; a pane allocation alone
+  -- is not a successful start. finish_started() skips tab promotion for it.
+  verify_started(current)
   if sweep then return end
   sweep = vim.uv.new_timer()
   local tick
@@ -897,11 +915,13 @@ function M.open(path, mode, record)
     if current.predecessor or current.starting then cancel_pending(current) else dispose(current) end
   end
   if not record then
-    local stale
+    local stale = {}
     for other_key, other in pairs(instances) do
-      if other_key ~= key and other.starting and not other.pinned and not other.closed then stale = other end
+      if other_key ~= key and other.starting and not other.pinned and not other.closed then
+        stale[#stale + 1] = other
+      end
     end
-    if stale then cancel_pending(stale) end
+    for _, other in ipairs(stale) do cancel_pending(other) end
   end
   if convert then
     if not executable("pandoc") then
@@ -1055,7 +1075,10 @@ end
 local function preview_targets()
   local list = {}
   for _, current in pairs(instances) do
-    if not current.closed and current.pane and not current.superseded then list[#list + 1] = current end
+    if not current.closed and current.started and not current.starting
+      and current.pane and not current.superseded then
+      list[#list + 1] = current
+    end
   end
   table.sort(list, function(a, b) return a.order < b.order end)
   return list
@@ -1064,11 +1087,16 @@ end
 function M.pin(pane)
   local current = preview_for_pane(pane)
   if not current then return false end
+  if not current.started or current.starting or current.superseded then
+    notify("Preview is still starting; pin it after it opens.", vim.log.levels.INFO)
+    return false
+  end
   if current.pinned then
     local other
     for _, candidate in pairs(instances) do
       if candidate ~= current and not candidate.closed and not candidate.pinned
-        and not candidate.superseded and candidate.pane then
+        and candidate.started and not candidate.starting and not candidate.superseded
+        and candidate.pane then
         other = candidate
         break
       end

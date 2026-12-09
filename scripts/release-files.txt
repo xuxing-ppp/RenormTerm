@@ -38,6 +38,7 @@ config/nvim/lua/renorm/dialog.lua
 config/nvim/lua/renorm/editor.lua
 config/nvim/lua/renorm/ex.lua
 config/nvim/lua/renorm/features.lua
+config/nvim/lua/renorm/file_tabs.lua
 config/nvim/lua/renorm/files.lua
 config/nvim/lua/renorm/filetype.lua
 config/nvim/lua/renorm/git.lua

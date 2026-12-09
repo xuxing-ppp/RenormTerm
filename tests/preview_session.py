@@ -84,10 +84,11 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         return next((pane for pane in preview_panes() if not pane["exited"] and client_focused(pane)), None)
 
     def pin(pane):
-        expression = ("luaeval(\"(function() vim.schedule(function() "
-                      f"require('renorm.preview').pin('terminal_{pane['id']}') "
-                      "end); return 1 end)()\")")
-        manager.editor(project, expression)
+        expression = ("luaeval(\"(function() local deadline=vim.uv.now()+2000 "
+                      "while vim.uv.now()<deadline do "
+                      f"if require('renorm.preview').pin('terminal_{pane['id']}') then return 1 end "
+                      "vim.wait(50) end return 0 end)()\")")
+        assert manager.editor(project, expression) == "1", "preview did not become pinnable"
         wait("Preview pinned", lambda: next(
             (item for item in preview_panes() if item["id"] == pane["id"]), {}
         ).get("title", "").endswith(" ⚑"))
@@ -178,7 +179,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
             assert tinymist_clients() == 0
         open_file(typst)
         wait("Typst opened beside the other previews",
-                       lambda: (p := preview_focused()) and "watch.typ" in p["title"] and p)
+             lambda: (p := preview_focused()) and "watch.typ" in p["title"] and p)
         assert len(preview_panes()) == 4
         if lsp_disabled:
             wait("Live preview acquired Tinymist without the Typst LSP component",
@@ -886,10 +887,11 @@ def preview_sync(manager, project, source, keys, wait):
                                                 if item.get("title", "").startswith(f"Preview · {path.name}")
                                                 and "preview.pdf" in (item.get("terminal_command") or "")), None))
             if path == multi[0]:
-                expression = ("luaeval(\"(function() vim.schedule(function() "
-                              f"require('renorm.preview').pin('terminal_{multi_panes[path.name]['id']}') "
-                              "end); return 1 end)()\")")
-                manager.editor(project, expression)
+                expression = ("luaeval(\"(function() local deadline=vim.uv.now()+2000 "
+                              "while vim.uv.now()<deadline do "
+                              f"if require('renorm.preview').pin('terminal_{multi_panes[path.name]['id']}') "
+                              "then return 1 end vim.wait(50) end return 0 end)()\")")
+                assert manager.editor(project, expression) == "1", "preview did not become pinnable"
                 wait("The first multi preview is pinned", lambda: next(
                     (item for item in preview_panes()
                      if item["id"] == multi_panes[path.name]["id"]), {}
@@ -1035,7 +1037,11 @@ def preview_recovery(manager, project, source, connect, close_client, wait):
         return manager.zellij("--session", project, "action", verb, "--pane-id", f"terminal_{pane['id']}", *args)
 
     def pin(pane):
-        manager.editor(project, f"execute('IdePreviewPin terminal_{pane['id']}')")
+        expression = ("luaeval(\"(function() local deadline=vim.uv.now()+2000 "
+                      "while vim.uv.now()<deadline do "
+                      f"if require('renorm.preview').pin('terminal_{pane['id']}') then return 1 end "
+                      "vim.wait(50) end return 0 end)()\")")
+        assert manager.editor(project, expression) == "1", "preview did not become pinnable"
         wait("Preview pinned for recovery", lambda: next(
             (item for item in panes() if item["id"] == pane["id"]), {}
         ).get("title", "").endswith(" ⚑"))

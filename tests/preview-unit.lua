@@ -1,0 +1,188 @@
+-- Focused regression checks for preview startup verification, pending
+-- concurrency, pinning and persistence. A stubbed workspace keeps every pane
+-- state deterministic without a real Zellij session.
+local api = vim.api
+
+local cache = vim.fn.tempname()
+vim.fn.mkdir(cache, "p")
+vim.env.RENORM_CACHE = cache
+vim.env.RENORM_WORKSPACE = "test"
+vim.env.RENORM_ENTRY = "/bin/true"
+
+local alive = {}
+local next_pane = 0
+local promoted = {}
+local workspace = {}
+function workspace.available() return true end
+function workspace.action() return { code = 0, stdout = "", stderr = "" } end
+function workspace.panes() return nil end
+function workspace.pane(id)
+  local value = alive[id]
+  if value == false then return false end
+  if value then return { pane_id = id } end
+end
+function workspace.open(_name, _args, opts)
+  next_pane = next_pane + 1
+  local id = "terminal_" .. next_pane
+  alive[id] = true
+  return id, nil, opts.direction or "right"
+end
+function workspace.focus() return true end
+function workspace.close_pane(id) alive[id] = false end
+
+package.loaded["renorm.workspace"] = workspace
+package.loaded["renorm.filetype"] = {
+  preview = function(path)
+    if path:match("%.png$") then return "image", nil, "image" end
+  end,
+}
+package.loaded["renorm.features"] = {
+  enabled = function() return true end,
+  language = function() return true end,
+  notify = function() end,
+}
+package.loaded["renorm.preview_settings"] = { get = function() return "auto" end }
+package.loaded["renorm.sync"] = {
+  stop = function() end, prepare = function() end, start = function() end,
+  viewer_ready = function() end, exported = function() end, export_failed = function() end,
+  shutting_down = function() return false end,
+}
+package.loaded["renorm.project"] = {
+  contains = function() return false end,
+  root = function() return vim.fn.getcwd() end,
+}
+package.loaded["renorm.file_tabs"] = {
+  promote_path = function(path) promoted[#promoted + 1] = path; return true end,
+}
+package.loaded["renorm.tinymist"] = {
+  cleanup = function() end,
+  shutdown_client = function() end,
+}
+
+local preview = require("renorm.preview")
+
+local function write(name)
+  local path = cache .. "/" .. name
+  vim.fn.writefile({ "fixture" }, path)
+  return path
+end
+
+local function opened(path, record)
+  local current = preview.open(path, nil, record)
+  assert(type(current) == "table", "preview did not open: " .. path)
+  return current
+end
+
+local function ready(current)
+  vim.fn.writefile({}, current.dir .. "/ready")
+end
+
+local function wait(description, check, timeout)
+  assert(vim.wait(timeout or 3000, check, 20), description)
+end
+
+local function snapshot()
+  local result = {}
+  for _, item in ipairs(preview.snapshot()) do result[item.path] = item end
+  return result
+end
+
+-- Restoration still has to prove the viewer is alive and must never promote a
+-- source tab.
+local restored_path = write("restored.png")
+local restored = opened(restored_path, {
+  path = restored_path, kind = "image", pinned = false,
+})
+assert(restored.restored and not restored.started, "restored preview started before readiness")
+assert(#promoted == 0, "restoration promoted a source tab")
+ready(restored)
+wait("restored preview was not verified", function() return restored.started end)
+assert(#promoted == 0, "restoration promoted a source tab")
+
+-- An unverified pending preview cannot be pinned and is not persisted.
+local pending_path = write("pending.png")
+local pending = opened(pending_path)
+assert(pending.starting and not pending.started)
+assert(pending.predecessor == restored, "pending preview did not suppress the previous one")
+assert(preview.pin(pending.pane) == false, "an unverified pending preview was pinned")
+assert(not pending.pinned)
+local pending_snapshot = snapshot()
+assert(pending_snapshot[restored_path] and not pending_snapshot[pending_path],
+  "snapshot persisted an unverified pending preview")
+
+-- A ready marker on a dead pane is not success and must not dispose its
+-- predecessor.
+ready(pending)
+alive[pending.pane] = false
+wait("dead pending preview was not rejected", function() return pending.closed end)
+assert(not restored.closed and restored.started, "a dead ready pane disposed its predecessor")
+assert(#promoted == 0, "a failed startup promoted its source tab")
+
+-- A committed pinned preview is never reused as a replacement target.
+assert(preview.pin(restored.pane) == true)
+assert(restored.pinned)
+local pinned_path = write("pinned-new.png")
+local pinned_new = opened(pinned_path)
+assert(pinned_new.predecessor == nil, "a pinned preview was used as a replacement target")
+ready(pinned_new)
+wait("pinned preview was not verified", function() return pinned_new.started end)
+assert(not restored.closed and restored.pinned)
+
+-- Pin/Unpin exchanges the flag between committed previews.
+assert(preview.pin(restored.pane) == true)
+assert(not restored.pinned and pinned_new.pinned, "Pin exchange selected the wrong preview")
+
+-- Rapid requests keep one pending replacement, restore the predecessor it
+-- suppressed, and then release it only after the final viewer is verified.
+local rapid_one_path = write("rapid-one.png")
+local rapid_one = opened(rapid_one_path)
+assert(rapid_one.predecessor == restored)
+assert(restored.superseded, "pending replacement did not suppress its predecessor")
+assert(preview.pin(rapid_one.pane) == false, "an unverified pending replacement was pinned")
+local rapid_two_path = write("rapid-two.png")
+local rapid_two = opened(rapid_two_path)
+assert(rapid_one.closed, "the older pending replacement survived")
+assert(not restored.closed, "cancelling disposed the previous preview")
+assert(rapid_two.predecessor == restored, "a suppressed predecessor was not selected again")
+assert(restored.superseded, "the latest replacement did not suppress its predecessor")
+ready(rapid_two)
+wait("latest replacement was not verified", function() return rapid_two.started end)
+assert(restored.closed, "a verified replacement did not release its predecessor")
+
+-- A zellij query failure is ambiguous, not verified success, and the previous
+-- preview stays available.
+promoted = {}
+local ambiguous_path = write("ambiguous.png")
+local ambiguous = opened(ambiguous_path)
+assert(ambiguous.predecessor == rapid_two)
+ready(ambiguous)
+alive[ambiguous.pane] = nil
+local real_now = vim.uv.now
+local base = real_now()
+local patched = pcall(function() vim.uv.now = function() return base + 7000 end end)
+if not patched then
+  wait("ambiguous startup was not rejected", function() return ambiguous.closed end, 7000)
+else
+  local ok, err = pcall(wait, "ambiguous startup was not rejected",
+    function() return ambiguous.closed end)
+  vim.uv.now = real_now
+  assert(ok, err)
+end
+assert(not rapid_two.closed, "an ambiguous startup disposed the previous preview")
+assert(#promoted == 0, "an ambiguous startup promoted its source tab")
+
+-- An explicit close outranks committing the pending preview; it must not
+-- resurrect the stale predecessor it was replacing.
+local closing_path = write("closing.png")
+local closing = opened(closing_path)
+assert(closing.predecessor == rapid_two)
+ready(closing)
+assert(preview.mark_close_request(closing.pane))
+wait("explicit close did not end the pending preview", function() return closing.closed end)
+assert(rapid_two.closed, "explicit close left the suppressed predecessor behind")
+local closed_snapshot = snapshot()
+assert(not closed_snapshot[closing_path] and not closed_snapshot[rapid_two_path],
+  "a closed replacement was persisted")
+
+vim.fn.delete(cache, "rf")
+print("Preview startup, pinning, concurrency and persistence checks passed.")
