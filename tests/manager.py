@@ -40,6 +40,43 @@ def load_app():
     return module
 
 
+class FakeScreen:
+    def __init__(self, height=24, width=100):
+        self.height, self.width = height, width
+
+    def getmaxyx(self):
+        return self.height, self.width
+
+    def bkgdset(self, *args):
+        pass
+
+    def erase(self):
+        pass
+
+    def refresh(self):
+        pass
+
+    def addstr(self, *args):
+        pass
+
+
+class ScriptedMouse:
+    """Return queued keys, then stop the loop with SystemExit."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.timeouts = []
+
+    def read(self, timeout=-1):
+        self.timeouts.append(timeout)
+        if not self.script:
+            raise SystemExit
+        value = self.script.pop(0)
+        if value == "stop":
+            raise SystemExit
+        return value
+
+
 class FakeManager:
     def __init__(self, base):
         self.base = base
@@ -1034,6 +1071,208 @@ Keep manually installed Mason packages: ruff
             ui._read_query("probe", lambda: 1)
         self.assertIsNone(ui._query)
         self.assertGreater(ui._query_after, time.monotonic())
+
+    def test_query_timeout_fires_on_input_timeout_without_keys(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        pending = Future()
+        ui._draw = lambda *args, **kwargs: None
+        ui._screen = FakeScreen()
+        ui._mouse_input = ScriptedMouse([-1, "stop"])
+        ui._query = (ui._query_generation, "probe", pending)
+        ui._query_started = time.monotonic() - (ui.QUERY_TIMEOUT + 1)
+        with self.assertRaises(SystemExit):
+            ui._event_loop(ui._screen)
+        self.assertIsNone(ui._query)
+        self.assertIs(ui._abandoned_query, pending)
+        self.assertEqual(ui._query_timeout_key, "probe")
+        self.assertIn("timed out", ui.notice)
+        self.assertEqual(ui._mouse_input.timeouts[0], 50)
+
+    def test_abandoned_query_wakes_the_loop_once_then_allows_one_worker(self):
+        from renorm_manager_ui import ManagerUI, QueryPending
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._draw = lambda *args, **kwargs: None
+        ui._screen = FakeScreen()
+        pending = Future()
+        ui._abandoned_query = pending
+        pending.add_done_callback(ui._query_finished)
+        ui._query_timeout_key = "probe"
+
+        class Mouse(ScriptedMouse):
+            def read(self, timeout=-1):
+                self.timeouts.append(timeout)
+                if len(self.timeouts) == 1:
+                    pending.set_result("late")
+                    return -1
+                raise SystemExit
+
+        ui._mouse_input = Mouse([])
+        with self.assertRaises(SystemExit):
+            ui._event_loop(ui._screen)
+        self.assertIsNone(ui._abandoned_query)
+        self.assertFalse(ui._query_wake)
+        self.assertIsNone(ui._query)
+        self.assertEqual(ui._mouse_input.timeouts[0], 50)
+
+        ui._render_read = True
+        with self.assertRaises(QueryPending):
+            ui._read_query("other", lambda: "fresh")
+        self.assertIsNotNone(ui._query)
+        self.assertEqual(len(ui._query), 3)
+
+    def test_draw_does_not_reset_duplicate_validation_state(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.styles = {name: 0 for name in (
+            "body", "title", "hint", "error", "border", "selected",
+            "selected_warning", "warning", "success", "selected_title")}
+        ui._screen = FakeScreen()
+        results = {"candidate": {"ok": True, "error": ""}}
+        ui._duplicate_results = dict(results)
+        ui._duplicate_pending = True
+        ui._duplicate_request = 7
+        ui._draw("Loading…")
+        self.assertEqual(ui._duplicate_results, results)
+        self.assertTrue(ui._duplicate_pending)
+        self.assertEqual(ui._duplicate_request, 7)
+
+    def test_duplicate_validation_click_survives_redraws(self):
+        from renorm_manager_ui import ManagerUI, QueryPending
+        ui = ManagerUI(self.app)
+        ui.session = None
+        candidate = self.base / "shared/nvim"
+        candidate.parent.mkdir(parents=True)
+        candidate.write_text("#!/bin/sh\nexit 0\n")
+        candidate.chmod(0o755)
+        ui._inventory = lambda: {"duplicates": [{"name": "nvim", "candidates": [{
+            "path": str(candidate), "source": "shared", "backend": "External",
+            "active": False, "version": "NVIM v0.13.0", "error": ""}]}]}
+        blocks = ui._maintenance_duplicates_blocks()
+        action = next(block for block in blocks if block.get("label") == "Validate candidates")
+
+        def slow_probe(deps, name, path, *, recheck=False):
+            time.sleep(0.2)
+            return {"ok": True, "version": "NVIM v0.13.0", "error": "", "cached": False}
+
+        with patch.object(renorm_validation, "probe_candidate", side_effect=slow_probe):
+            ui._run_action(action["payload"])
+            self.assertTrue(ui._duplicate_pending)
+            self.assertEqual(ui._duplicate_request, 1)
+            ui._render_read = True
+            for _ in range(3):
+                with self.assertRaises(QueryPending):
+                    ui._maintenance_duplicates_blocks()
+                self.assertTrue(ui._duplicate_pending)
+                self.assertEqual(ui._duplicate_request, 1)
+            future = ui._query[2]
+            deadline = time.monotonic() + 5
+            while not future.done() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(future.done())
+
+        blocks = ui._maintenance_duplicates_blocks()
+        self.assertFalse(ui._duplicate_pending)
+        cells = [row["cells"] for row in blocks if row.get("type") == "table_row"]
+        self.assertEqual(cells[0][4], "Compatible")
+        keys = set(ui._duplicate_results)
+        for _ in range(2):
+            blocks = ui._maintenance_duplicates_blocks()
+            cells = [row["cells"] for row in blocks if row.get("type") == "table_row"]
+            self.assertEqual(cells[0][4], "Compatible")
+            self.assertEqual(set(ui._duplicate_results), keys)
+
+    def test_abandoned_duplicate_worker_keeps_completed_evidence(self):
+        from renorm_manager_ui import ManagerUI, QueryPending
+        ui = ManagerUI(self.app)
+        ui.session = None
+        candidate = self.base / "shared/nvim"
+        candidate.parent.mkdir(parents=True)
+        candidate.write_text("#!/bin/sh\nexit 0\n")
+        candidate.chmod(0o755)
+        ui._inventory = lambda: {"duplicates": [{"name": "nvim", "candidates": [{
+            "path": str(candidate), "source": "shared", "backend": "External",
+            "active": False, "version": "NVIM v0.13.0", "error": ""}]}]}
+        ui._duplicate_batch = [("nvim", str(candidate))]
+        ui._duplicate_pending = True
+        ui._duplicate_request = 3
+        ui._render_read = True
+
+        def slow_probe(deps, name, path, *, recheck=False):
+            time.sleep(0.15)
+            return {"ok": True, "version": "NVIM v0.13.0", "error": "", "cached": False}
+
+        with patch.object(renorm_validation, "probe_candidate", side_effect=slow_probe):
+            with self.assertRaises(QueryPending):
+                ui._maintenance_duplicates_blocks()
+            future = ui._query[2]
+            ui._query_started = time.monotonic() - (ui.QUERY_TIMEOUT + 1)
+            self.assertTrue(ui._query_expired())
+            ui._maintenance_duplicates_blocks()
+            self.assertFalse(ui._duplicate_pending)
+            deadline = time.monotonic() + 5
+            while not future.done() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(future.done())
+
+        blocks = ui._maintenance_duplicates_blocks()
+        cells = [row["cells"] for row in blocks if row.get("type") == "table_row"]
+        self.assertEqual(cells[0][4], "Compatible")
+
+    def test_candidate_evidence_does_not_bypass_execution_target_checks(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        deps = renorm_deps.Dependencies(self.app)
+        candidate = self.base / "shared/rg"
+        candidate.parent.mkdir(parents=True)
+        candidate.write_text("#!/bin/sh\necho 'ripgrep 14.1.0'\n")
+        candidate.chmod(0o755)
+        with patch.object(deps, "check", return_value=("ripgrep 14.1.0", "")):
+            result = renorm_validation.probe_candidate(deps, "rg", candidate, recheck=True)
+        self.assertTrue(result["ok"])
+        self.assertIsNotNone(renorm_validation.cached_candidate(deps, "rg", candidate))
+        self.assertNotEqual(renorm_validation._candidate_kind(deps, "rg", candidate), "check")
+        self.assertEqual(ui._duplicate_candidate_status(
+            deps, "rg", {"path": str(candidate), "error": ""})[0], "Compatible")
+
+        with patch.object(renorm_validation, "execution_target_error",
+                          return_value="execution target changed"):
+            status = renorm_validation.probe_tool(deps, "rg", candidate)
+        self.assertFalse(status["ok"])
+        self.assertIn("execution target", status["error"])
+
+    def test_uninstall_review_action_uses_selected_categories_only(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._uninstall_selected = {"cache"}
+        review = {}
+        with patch.object(ui, "_operation_review",
+                          side_effect=lambda request, label: review.update(
+                              request=request, label=label)):
+            ui._maintenance_action("uninstall")
+        self.assertEqual(review["request"]["remove"], ["cache"])
+        self.assertNotIn("remove_shared", review["request"])
+        self.assertEqual(review["label"], "Uninstall")
+
+    def test_zellij_compatibility_requires_the_behavioral_probe(self):
+        deps = renorm_deps.Dependencies(self.app)
+        path = self.base / "shared/zellij"
+        path.parent.mkdir(parents=True)
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o755)
+        with patch.object(deps, "check", return_value=("zellij 0.43.0", "")), \
+                patch.object(deps, "verify", side_effect=RuntimeError("behavior probe failed")):
+            _version, error = renorm_validation._behavioral_probe(deps, "zellij", path)()
+        self.assertIn("behavior probe failed", error)
+        with patch.object(deps, "check", return_value=("ripgrep 14.1.0", "")), \
+                patch.object(deps, "verify") as verify:
+            renorm_validation._behavioral_probe(deps, "rg", path)()
+        verify.assert_not_called()
 
     def test_primary_navigation_remembers_secondary_tabs(self):
         from renorm_manager_ui import ManagerUI

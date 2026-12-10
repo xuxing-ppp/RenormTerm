@@ -113,6 +113,73 @@ class ManagerZellijTests(unittest.TestCase):
             time.sleep(0.1)
         return None
 
+    def _open_manager(self):
+        result = self.cli("_zellij", "attach", "--create-background", self.session)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.cli("_zellij", "--session", self.session, "action", "new-pane",
+                          "--cwd", str(self.project))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        origin = self.wait_for(lambda: next(
+            (pane for pane in self.panes() if not pane.get("is_plugin")), None))
+        self.assertIsNotNone(origin)
+        env = dict(self.env, ZELLIJ_SESSION_NAME=self.session,
+                   ZELLIJ_PANE_ID=str(origin["id"]),
+                   ZELLIJ_ORIGIN_PANE_ID=f"terminal_{origin['id']}")
+        result = subprocess.run([self.entry, "_manager-open"], env=env, text=True,
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manager = self.wait_for(lambda: next(
+            (pane for pane in self.panes()
+             if "_manager" in (pane.get("terminal_command") or "")), None))
+        self.assertIsNotNone(manager)
+        return f"terminal_{manager['id']}"
+
+    def _key(self, pane, value):
+        result = self.cli("_zellij", "--session", self.session, "action", "write",
+                          "--pane-id", pane, str(value))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def _screen_text(self, pane):
+        result = self.cli("_zellij", "--session", self.session, "action",
+                          "dump-screen", "--pane-id", pane, "--full")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_maintenance_navigation_reaches_uninstall_without_timeout(self):
+        pane = self._open_manager()
+        self.assertTrue(self.wait_for(
+            lambda: "RenormTerm Manager" in self._screen_text(pane), timeout=10))
+        self._key(pane, ord("4"))
+        self.assertTrue(self.wait_for(
+            lambda: "Maintenance" in self._screen_text(pane), timeout=10))
+        for _ in range(12):
+            self._key(pane, 9)
+            time.sleep(0.05)
+
+        clean = False
+        for _ in range(6):
+            if "Review selected cleanup" in self._screen_text(pane):
+                clean = True
+                break
+            self._key(pane, 9)
+            time.sleep(0.2)
+            self.wait_for(lambda: "Loading…" not in self._screen_text(pane), timeout=5)
+        self.assertTrue(clean, self._screen_text(pane))
+
+        self._key(pane, 9)
+        self.assertTrue(self.wait_for(
+            lambda: "Review uninstall" in self._screen_text(pane), timeout=10),
+            self._screen_text(pane))
+        screen = self._screen_text(pane)
+        self.assertIn("Categories", screen)
+        self.assertNotIn("Loading…", screen)
+        self.assertNotIn("timed out", screen)
+
+        self._key(pane, 9)
+        self.assertTrue(self.wait_for(
+            lambda: "Categories" not in self._screen_text(pane), timeout=5),
+            self._screen_text(pane))
+
     def test_manager_pane_focus_duplicate_and_restore(self):
         result = self.cli("_zellij", "attach", "--create-background", self.session)
         self.assertEqual(result.returncode, 0, result.stderr)

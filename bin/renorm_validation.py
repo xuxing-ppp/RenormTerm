@@ -16,7 +16,7 @@ from pathlib import Path
 import tempfile
 import time
 
-PROBE_REVISION = 2
+PROBE_REVISION = 3
 STATUS_VERSION = 2
 MAX_PROBES = 256
 ENV_KEYS = ("PATH", "LC_ALL", "LANG", "HOME", "TERM")
@@ -24,7 +24,7 @@ TRANSIENT_MARKERS = ("timed out", "timeout", "temporarily unavailable", "resourc
 
 # Existing isolated checks which are cheap enough for a first startup.  Heavier
 # acceptance probes stay in doctor --full.
-BEHAVIORAL = {"fzf", "lazygit", "nvim", "pandoc", "termpdf", "typst", "zoxide"}
+BEHAVIORAL = {"fzf", "lazygit", "nvim", "pandoc", "termpdf", "typst", "zellij", "zoxide"}
 
 # Install/build prerequisites and optional shell enhancements are catalogued
 # separately from runtime core dependencies.  Git remains a runtime dependency
@@ -402,8 +402,9 @@ def execution_target_error(deps, name, target, *, require_established=True):
 
 def _candidate_kind(deps, name, path):
     if name in deps.mason:
-        return "mason-private" if deps.managed_resolved(path) else "mason-shared"
-    return "check"
+        return ("candidate-mason-private" if deps.managed_resolved(path)
+                else "candidate-mason-shared")
+    return "candidate"
 
 
 def cached_candidate(deps, name, path):
@@ -430,7 +431,7 @@ def probe_candidate(deps, name, path, *, recheck=False):
             return {"ok": False, "version": "unavailable", "target": str(path),
                     "error": "Mason executable is missing or not executable",
                     "cached": False, "kind": kind}
-        if kind == "mason-private":
+        if deps.managed_resolved(path):
             def run():
                 version, ready = deps._mason_probe(name, path)
                 return version, "" if ready else "Mason executable is not ready"

@@ -55,8 +55,13 @@ class QueryPending(Exception):
     pass
 
 
+class QueryTimedOut(RuntimeError):
+    pass
+
+
 class ManagerUI:
     QUERY_TIMEOUT = 10.0
+    DUPLICATE_VALIDATION_BATCH = 3
 
     def __init__(self, app):
         self.app = app
@@ -96,6 +101,8 @@ class ManagerUI:
         self._query = None
         self._query_started = 0.0
         self._abandoned_query = None
+        self._query_wake = False
+        self._query_timeout_key = None
         self._query_generation = 0
         self._query_after = 0.0
         self._async_reads = False
@@ -121,6 +128,8 @@ class ManagerUI:
         self._duplicate_results = {}
         self._duplicate_pending = False
         self._duplicate_request = 0
+        self._duplicate_batch = []
+        self._duplicate_remaining = 0
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -178,6 +187,7 @@ class ManagerUI:
         self.status = None
         self.status_error = None
         self._query = None
+        self._query_timeout_key = None
         self._query_generation += 1
         self._inventory_cache = None
         self._inventory_key = None
@@ -238,33 +248,31 @@ class ManagerUI:
     def _event_loop(self, screen):
         redraw = True
         while True:
+            if self._query_wake:
+                self._query_wake = False
+                redraw = True
+            if redraw:
+                try:
+                    self._paint(screen)
+                except Exception as error:
+                    # A rendering fault must not turn into a redraw storm.
+                    self._report_exception(error)
+                    self._draw_failure(error)
+                    redraw = False
+                    continue
             try:
-                if redraw:
-                    finished = self._query if self._query and self._query[2].done() else None
-                    self._draw()
-                    if finished is not None and self._query is finished:
-                        self._query = None
-                    screen.refresh()
                 try:
                     if self._query_after:
                         timeout = max(1, int((self._query_after - time.monotonic()) * 1000))
                     else:
-                        timeout = 50 if self._query else -1
+                        timeout = 50 if (self._query or self._abandoned_query
+                                         or self._query_wake) else -1
                     key = self._mouse_input.read(timeout)
                 except curses.error:
-                    redraw = bool(self._query and self._query[2].done())
-                    if redraw and self._query[0] != self._query_generation:
-                        self._query = None
-                    if self._query_after and time.monotonic() >= self._query_after:
-                        self._query_after = 0
-                        redraw = True
-                    if not self._query and not self._query_after:
-                        time.sleep(0.05)
+                    redraw = self._input_idle()
                     continue
                 if key == -1:
-                    redraw = bool(self._query and self._query[2].done())
-                    if not self._query and not self._query_after:
-                        time.sleep(0.05)
+                    redraw = self._input_idle()
                     continue
                 redraw = True
                 previous_view = self._view_key()
@@ -281,13 +289,73 @@ class ManagerUI:
                 self._set_notice(str(error) or error.__class__.__name__, "warning")
             except Exception as error:
                 redraw = True
-                self.last_output = {"title": "Manager error", "code": 1,
-                                    "lines": traceback.format_exc().splitlines()}
-                self._set_notice(f"{error.__class__.__name__}: {error}", "warning")
+                self._report_exception(error)
+
+    def _paint(self, screen):
+        finished = self._query if self._query and self._query[2].done() else None
+        self._draw()
+        if finished is not None and self._query is finished:
+            self._query = None
+        screen.refresh()
+
+    def _report_exception(self, error):
+        self.last_output = {"title": "Manager error", "code": 1,
+                            "lines": traceback.format_exc().splitlines()}
+        self._set_notice(f"{error.__class__.__name__}: {error}", "warning")
+
+    def _draw_failure(self, error):
+        """Render a static error frame so the loop can wait for input."""
+        if self._screen is None:
+            return
+        try:
+            height, width = self._screen.getmaxyx()
+            self._screen.bkgdset(" ", self.styles["body"])
+            self._screen.erase()
+            self._put(0, 1, "RenormTerm Manager error", "error")
+            lines = [f"{error.__class__.__name__}: {error}", "",
+                     "Press o for details; Esc to continue."]
+            for row, line in enumerate(lines[:max(0, height - 2)], start=2):
+                self._put(row, 2, line, "body")
+            self._screen.refresh()
+        except curses.error:
+            pass
+
+    def _input_idle(self):
+        """Handle a read timeout the same way for -1 and curses.error."""
+        redraw = self._query_expired()
+        if not redraw and self._query and self._query[2].done():
+            redraw = True
+            if self._query[0] != self._query_generation:
+                self._query = None
+        if self._query_after and time.monotonic() >= self._query_after:
+            self._query_after = 0
+            redraw = True
+        if not self._query and not self._query_after:
+            time.sleep(0.05)
+        return redraw
+
+    def _query_expired(self):
+        if not self._query:
+            return False
+        generation, key, future = self._query
+        if future.done():
+            return False
+        if time.monotonic() - self._query_started <= self.QUERY_TIMEOUT:
+            return False
+        self._query = None
+        self._query_started = 0.0
+        self._abandoned_query = future
+        future.add_done_callback(self._query_finished)
+        self._query_timeout_key = key
+        self._query_after = time.monotonic() + 2
+        self._set_notice("Manager operation timed out; retry the action", "warning")
+        return True
 
     def _read_query(self, key, read):
         if not self._render_read:
             return read()
+        if key == self._query_timeout_key:
+            raise QueryTimedOut("Manager operation timed out; retry the action")
         if self._abandoned_query is not None:
             if not self._abandoned_query.done():
                 raise QueryPending
@@ -300,8 +368,9 @@ class ManagerUI:
                     self._query_started = 0.0
                     self._abandoned_query = future
                     future.add_done_callback(self._query_finished)
+                    self._query_timeout_key = key
                     self._query_after = time.monotonic() + 2
-                    raise RuntimeError("Manager operation timed out; try again")
+                    raise QueryTimedOut("Manager operation timed out; retry the action")
                 raise QueryPending
             self._query = None
             if generation == self._query_generation and active_key == key:
@@ -324,6 +393,8 @@ class ManagerUI:
 
     def _query_finished(self, future):
         if self._abandoned_query is future:
+            # Wake the loop without starting another worker automatically.
+            self._query_wake = True
             self._abandoned_query = None
 
     def _get_key(self):
@@ -381,6 +452,7 @@ class ManagerUI:
         if self.session:
             self.session = self._session() or self.session
         self._query_generation += 1
+        self._query_timeout_key = None
         self.status = None
         self.status_error = None
         self._staged_status.clear()
@@ -1482,21 +1554,21 @@ class ManagerUI:
 
     def _validate_duplicate_candidates(self):
         deps = renorm_deps.Dependencies(self.app)
-        inventory = self._inventory() or {}
         results = {}
-        for item in inventory.get("duplicates", []):
-            for candidate in item["candidates"]:
-                path = candidate.get("path")
-                if not path:
-                    continue
-                key = self._duplicate_candidate_key(deps, item["name"], path)
-                if Path(path).is_file():
-                    results[key] = renorm_validation.probe_candidate(
-                        deps, item["name"], Path(path), recheck=True)
-                else:
-                    results[key] = {"ok": False,
-                                    "error": "candidate executable is missing or not executable",
-                                    "cached": False}
+        for name, path in list(getattr(self, "_duplicate_batch", ())):
+            if not path:
+                continue
+            key = self._duplicate_candidate_key(deps, name, path)
+            if Path(path).is_file():
+                result = renorm_validation.probe_candidate(
+                    deps, name, Path(path), recheck=True)
+                results[key] = result
+                # Keep completed evidence if a defensive timeout abandons the batch.
+                self._duplicate_results[key] = result
+            else:
+                results[key] = {"ok": False,
+                                "error": "candidate executable is missing or not executable",
+                                "cached": False}
         return results
 
     def _maintenance_duplicates_blocks(self):
@@ -1512,7 +1584,7 @@ class ManagerUI:
                     ("duplicates-validation", self._duplicate_request),
                     self._validate_duplicate_candidates)
             except QueryPending:
-                return [self._status_block("Validating candidates…", "note")]
+                raise
             except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
                 self._duplicate_pending = False
                 self._set_notice("Candidate validation failed: " + str(error), "warning")
@@ -1520,7 +1592,10 @@ class ManagerUI:
             else:
                 self._duplicate_results.update(results)
                 self._duplicate_pending = False
-                self._set_notice("Candidate validation finished", "ok")
+                self._duplicate_batch = []
+                self._set_notice("Candidate validation finished"
+                                 + (f"; {self._duplicate_remaining} candidate(s) remain"
+                                    if self._duplicate_remaining else ""), "ok")
         deps = renorm_deps.Dependencies(self.app)
         columns = [("Tool", 16, 5), ("Installation", 44, 4), ("Version", 10, 3),
                    ("State", 9, 3), ("Compatibility", 28, 2)]
@@ -1543,6 +1618,10 @@ class ManagerUI:
         blocks.append(self._block("action", label="Validate candidates",
                                   action="maintenance-action", sub="duplicates-validate",
                                   button=True, right="Rechecks inactive and active copies"))
+        if self._duplicate_remaining:
+            blocks.append(self._block(
+                "note", text=f"{self._duplicate_remaining} candidate(s) remain; "
+                             "validate again to continue."))
         blocks.append(self._block(
             "note", text="Compatible means the version and required behavior checks passed. "
                          "Not checked means complete evidence is unavailable or stale."))
@@ -1609,10 +1688,10 @@ class ManagerUI:
         selected = set(getattr(self, "_uninstall_selected", set()))
         categories = renorm_maintenance.CATEGORIES
         try:
-            plan = self._read_query(("uninstall", frozenset(selected), frozenset(shared)),
+            plan = self._read_query(("uninstall", frozenset(selected)),
                 lambda: renorm_maintenance.plan_uninstall(
                     self.app, remove=selected, keep=set(categories) - selected,
-                    remove_shared=shared, confirm_shared=True))
+                    confirm_shared=True))
             return plan, None
         except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
             return None, str(error)
@@ -1953,9 +2032,6 @@ class ManagerUI:
             self._put(0, 2 + display_width(title), clip(breadcrumb, width - 4), "hint")
         self._line(1, 0, width)
         self._review_action_hit = None
-        self._duplicate_results = {}
-        self._duplicate_pending = False
-        self._duplicate_request = 0
         if loading:
             self._put(max(3, height // 2), 2, loading, "hint")
             self._put(height - 1, 2, "q Close", "hint")
@@ -2410,6 +2486,10 @@ class ManagerUI:
                 blocks = self._maintenance_blocks()
         except QueryPending:
             return [self._status_block("Loading…", "note")]
+        except QueryTimedOut:
+            # Never cache the timeout notice as a completed page.
+            return [self._status_block(
+                "Manager operation timed out; retry the action", "warning")]
         finally:
             self._render_read = False
         self._rows_cache[key] = blocks
@@ -3233,11 +3313,31 @@ class ManagerUI:
                 return
             self._operation_review({"kind": "clean", "paths": selected}, "Clean up")
         elif action == "duplicates-validate":
-            self._duplicate_results.clear()
-            self._duplicate_pending = True
+            inventory = self._inventory() or {}
+            batch = []
+            deps = renorm_deps.Dependencies(self.app)
+            for item in inventory.get("duplicates", []):
+                for candidate in item["candidates"]:
+                    path = candidate.get("path")
+                    if not path:
+                        continue
+                    key = self._duplicate_candidate_key(deps, item["name"], path)
+                    if key in self._duplicate_results:
+                        continue
+                    batch.append((item["name"], path))
+            if not batch:
+                batch = [(item["name"], candidate.get("path"))
+                         for item in inventory.get("duplicates", [])
+                         for candidate in item["candidates"]
+                         if candidate.get("path")]
+            self._duplicate_batch = batch[:self.DUPLICATE_VALIDATION_BATCH]
+            self._duplicate_remaining = max(0, len(batch) - len(self._duplicate_batch))
+            self._query_timeout_key = None
+            self._duplicate_pending = bool(self._duplicate_batch)
             self._duplicate_request += 1
             self._rows_cache.clear()
-            self._set_notice("Validating candidate installations…")
+            self._set_notice("Validating candidate installations…" if self._duplicate_batch
+                             else "No candidate installations to validate")
         elif action == "uninstall":
             selected = sorted(getattr(self, "_uninstall_selected", set()))
             if not selected:
@@ -3247,8 +3347,7 @@ class ManagerUI:
                 self._set_notice("Run the full uninstall from an external terminal", "warning")
                 return
             request = {"kind": "uninstall", "remove": selected,
-                       "keep": sorted(set(renorm_maintenance.CATEGORIES) - set(selected)),
-                       "remove_shared": shared}
+                       "keep": sorted(set(renorm_maintenance.CATEGORIES) - set(selected))}
             self._operation_review(request, "Uninstall")
 
     # -- apply flows -------------------------------------------------------
