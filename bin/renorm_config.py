@@ -279,13 +279,21 @@ def locked(app, *, create=False, write=False):
         os.close(fd)
 
 
+def normalized_dependencies(app, config):
+    try:
+        import renorm_deps
+        return renorm_deps.Dependencies(app).normalized_config(config)
+    except ImportError:
+        return config
+
+
 def load(app, catalog):
     path = config_path(app)
     data = _read_json(path)
     if data is None:
         return None
     try:
-        return catalog.normalized(data)
+        return normalized_dependencies(app, catalog.normalized(data))
     except RuntimeError as error:
         raise RuntimeError(f"Invalid RenormTerm configuration: {path}: {error}") from error
 
@@ -332,6 +340,8 @@ def _replace(path, data):
 
 
 def save(app, config):
+    catalog = Catalog(app.ROOT)
+    config = normalized_dependencies(app, catalog.normalized(config))
     data = json.dumps(config, indent=2) + "\n"
     with locked(app, create=True, write=True):
         path = config_path(app)
@@ -401,6 +411,23 @@ def _legacy_features(catalog, platform, selected, receipts, detector):
     return features, languages
 
 
+def _legacy_source(value, detector):
+    path = Path(value)
+    if not path.is_absolute():
+        return "private"
+    if detector is not None and detector.managed_resolved(path):
+        return "private"
+    return "shared"
+
+
+def _legacy_supported(name, policy, detector, platform):
+    if policy == "private":
+        return bool(detector is not None and (name in detector.releases or name in detector.mason))
+    if policy == "shared":
+        return not (platform == "darwin" and name == "zellij")
+    return False
+
+
 def _new_default_policy(name, detector, platform):
     if platform == "darwin" and name == "zellij":
         return "private"
@@ -433,6 +460,11 @@ def migrate_legacy(app, catalog, platform):
         detector = renorm_deps.Dependencies(app)
     except (ImportError, OSError, RuntimeError):
         detector = None
+    warnings = []
+    if detector is None:
+        warnings.append("Legacy runtime records could not be read; conservative defaults used")
+    if path.exists() and raw is None:
+        warnings.append("Legacy configuration could not be read; defaults used")
     if raw is None or not isinstance(raw.get("features"), dict):
         features, languages = _legacy_features(
             catalog, platform, selected, receipts, detector)
@@ -456,18 +488,27 @@ def migrate_legacy(app, catalog, platform):
         after = target_default
         reason = ""
         if before == "shared" and target_default == "private":
-            after = "shared"
-            reason = "legacy Shared policy preserved as an override"
+            if _legacy_supported(name, "shared", detector, platform):
+                after = "shared"
+                reason = "legacy Shared policy preserved as an override"
+            else:
+                after = target_default
+                reason = "legacy Shared policy is not supported; new default used"
         elif before == "private" and target_default == "shared":
             after = target_default
             reason = "legacy Private policy is not supported; new default used"
         elif before in ("auto", "manual"):
             selected_path = selected.get(name)
             if selected_path:
-                source = ("shared" if Path(selected_path).is_absolute() else "private")
-                if source == "shared" and target_default == "private":
-                    after = "shared"
-                    reason = "legacy Auto/Manual selection was Shared; override preserved"
+                source = _legacy_source(selected_path, detector)
+                if source == "shared":
+                    if (target_default == "private"
+                            and _legacy_supported(name, "shared", detector, platform)):
+                        after = "shared"
+                        reason = "legacy Auto/Manual selection was Shared; override preserved"
+                    else:
+                        after = target_default
+                        reason = "legacy Shared selection is not supported; new default used"
                 else:
                     after = target_default
                     reason = "legacy Auto/Manual selection was Private"
@@ -482,9 +523,13 @@ def migrate_legacy(app, catalog, platform):
     retained = (raw or {}).get("retain") or []
     if not isinstance(retained, list):
         retained = []
-    external = sorted(set((renorm_deps_records(app).get("files") or {}))
-                      | set((renorm_deps_records(app).get("apt") or {}))
-                      | set((renorm_deps_records(app).get("brew") or {})))
+    records = renorm_deps_records(app)
+    if records is None:
+        records = {}
+        warnings.append("Legacy ownership records could not be read; they were retained")
+    external = sorted(set((records.get("files") or {}))
+                      | set((records.get("apt") or {}))
+                      | set((records.get("brew") or {})))
     config = {
         "version": CONFIG_VERSION,
         "preset": (raw or {}).get("preset", "custom"),
@@ -494,10 +539,13 @@ def migrate_legacy(app, catalog, platform):
         "python": (raw or {}).get("python") or {"mode": "auto", "path": None},
     }
     normalized = catalog.normalized(config)
+    if detector is not None:
+        normalized = detector.normalized_config(normalized)
     return normalized, {
         "policy": report,
         "retained": sorted(name for name in retained if isinstance(name, str)),
         "external": external,
+        "warnings": warnings,
         "config_was_missing": raw is None,
     }
 
@@ -507,7 +555,34 @@ def renorm_deps_records(app):
         import renorm_deps
         return renorm_deps.Dependencies(app).records
     except (ImportError, OSError, RuntimeError):
-        return {}
+        return None
+
+
+def migration_evidence(app):
+    """Hash the legacy inputs a migration plan was derived from."""
+    import hashlib
+    paths = (
+        config_path(app),
+        getattr(app, "MANIFEST", None),
+        getattr(app, "RUNTIME_DATA", None) and app.RUNTIME_DATA / "dependencies.json",
+        getattr(app, "RUNTIME_DATA", None) and app.RUNTIME_DATA / "mason-selected.txt",
+        getattr(app, "STATE", None) and app.STATE / "dependencies.json",
+    )
+    digest = hashlib.sha256()
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            if path.is_symlink():
+                digest.update(b"symlink:" + os.fsencode(path))
+            elif path.is_file():
+                digest.update(b"file:" + os.fsencode(path) + b"\0" + path.read_bytes())
+            else:
+                digest.update(b"missing:" + os.fsencode(path))
+        except OSError:
+            digest.update(b"unreadable:" + os.fsencode(path))
+        digest.update(b"\0")
+    return digest.hexdigest()
 
 
 def load_or_default(app, catalog=None, platform=None):
@@ -574,4 +649,4 @@ def from_options(app, options):
         if policy not in POLICIES:
             raise RuntimeError(f"Unknown dependency policy: {policy}")
         config["dependencies"]["overrides"][name] = policy
-    return catalog.normalized(config)
+    return normalized_dependencies(app, catalog.normalized(config))

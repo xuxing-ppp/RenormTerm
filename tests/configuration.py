@@ -21,6 +21,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 
 import renorm_config
+import renorm_deps
 import renorm_maintenance
 from renorm_config import (Catalog, config_path, from_options, load, migrate_legacy,
                            save)
@@ -451,6 +452,24 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(self.catalog.normalized(config)["dependencies"]["overrides"],
                          {"typst": "shared"})
 
+    def test_configuration_rejects_unsupported_policy_and_omits_default_override(self):
+        options = SimpleNamespace(preset=None, feature=[], language=[], component=[],
+                                  dep=[("tmux", "private")], update=False, local=False,
+                                  dry_run=True)
+        with self.assertRaisesRegex(RuntimeError, "private policy is not supported"):
+            from_options(self.app, options)
+        options = SimpleNamespace(preset=None, feature=[], language=[], component=[],
+                                  dep=[("typst", "private")], update=False, local=False,
+                                  dry_run=True)
+        config = from_options(self.app, options)
+        self.assertNotIn("typst", config["dependencies"]["overrides"])
+        with patch.object(renorm_deps.host, "DARWIN", True):
+            options = SimpleNamespace(preset=None, feature=[], language=[], component=[],
+                                      dep=[("zellij", "shared")], update=False, local=False,
+                                      dry_run=True)
+            with self.assertRaisesRegex(RuntimeError, "shared policy is not supported"):
+                from_options(self.app, options)
+
     def test_migration_reports_retained_and_external_software(self):
         self.app.CONFIG.mkdir(parents=True)
         config_path(self.app).write_text(json.dumps({
@@ -465,6 +484,26 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(report["retained"], ["typst"])
         self.assertEqual(report["external"], ["pandoc", "timg"])
         self.assertNotIn("retain", config)
+
+    def test_migration_uses_managed_identity_and_platform_policy(self):
+        runtime = self.app.RUNTIME_DATA
+        runtime.mkdir(parents=True)
+        managed_path = runtime / "tools/nvim/nvim-macos-arm64/bin/nvim"
+        (runtime / "dependencies.json").write_text(json.dumps({
+            "policy": {"default": "auto"},
+            "selected": {"nvim": str(managed_path)},
+        }))
+        config, report = migrate_legacy(self.app, self.catalog, "linux")
+        self.assertNotIn("nvim", config["dependencies"]["overrides"])
+        zellij = self.app.RUNTIME_DATA / "dependencies.json"
+        zellij.write_text(json.dumps({
+            "policy": {"default": "shared"},
+            "selected": {"zellij": "/opt/homebrew/bin/zellij"},
+        }))
+        config, report = migrate_legacy(self.app, self.catalog, "darwin")
+        self.assertNotIn("zellij", config["dependencies"]["overrides"])
+        mapping = {item["name"]: item for item in report["policy"]}
+        self.assertEqual(mapping["zellij"]["after"], "private")
 
     def test_migration_preserves_legacy_policy_and_available_features(self):
         runtime = self.app.RUNTIME_DATA

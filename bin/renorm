@@ -64,6 +64,7 @@ class RollbackStack(ExitStack):
         super().callback(tracked, *args, **kwargs)
         return callback
 APP = "renormterm"
+LEGACY_MIGRATION = False
 
 def manager():
     return (DarwinManager if host.DARWIN else Manager)(sys.modules[__name__])
@@ -150,12 +151,21 @@ def terminal_env():
 
 
 def tool_command(name):
-    """Return the authoritative wrapper, restoring only an unchanged target."""
+    """Return the authoritative wrapper, restoring only an unchanged target.
+
+    During explicit legacy migration the existing v1 wrappers are the only
+    verified execution evidence. They are used read-only until activation.
+    """
+    entry = RUNTIME_DATA / "commands" / name
     deps = renorm_deps.Dependencies(sys.modules[__name__])
     try:
         config = renorm_config.load(sys.modules[__name__], deps.catalog)
-    except RuntimeError as error:
-        raise RuntimeError(str(error)) from error
+    except RuntimeError:
+        if (LEGACY_MIGRATION and entry.is_file() and not entry.is_symlink()):
+            target = renorm_deps.command_target(RUNTIME_DATA, name)
+            if target is not None and target.is_file() and os.access(target, os.X_OK):
+                return str(entry)
+        raise
     return str(deps.ensure_command(name, config=config))
 
 

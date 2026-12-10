@@ -293,10 +293,32 @@ class DistributionTests(unittest.TestCase):
                 managed.deploy(app, self.managed_options())
             self.assertFalse(app.STATE.exists())
             options = self.managed_options(migrate_legacy=True)
-            managed._legacy_gate(app, options)
+            managed._legacy_gate(app, options, prepare=False)
+            self.assertIsNone(getattr(options, "migrated_config", None))
+            managed._legacy_gate(app, options, prepare=True)
             self.assertEqual(options.migrated_config["version"], 2)
             self.assertEqual(options.migrated_config["dependencies"], {"overrides": {}})
+            first_source = options.migration_source
+            app.RUNTIME_DATA.mkdir(parents=True)
+            (app.RUNTIME_DATA / "dependencies.json").write_text('{"selected": {}}')
+            with self.assertRaisesRegex(RuntimeError, "migration evidence changed"):
+                managed._verify_migration_source(app, options)
+            managed._legacy_gate(app, options, prepare=True)
+            self.assertNotEqual(options.migration_source, first_source)
             self.assertEqual(json.loads((app.CONFIG / "config.json").read_text())["version"], 1)
+
+    def test_legacy_gate_defers_to_pending_activation_recovery(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        app.CONFIG.mkdir(parents=True)
+        (app.CONFIG / "config.json").write_text(json.dumps({
+            "version": 1, "preset": "minimal", "features": {},
+            "languages": {}, "dependencies": {"default": "auto", "overrides": {}},
+            "retain": [], "python": {"mode": "auto", "path": None}}))
+        app.STATE.mkdir(parents=True)
+        (app.STATE / managed.JOURNAL).write_text("{}")
+        with patch.dict(os.environ, env, clear=True):
+            managed._legacy_gate(app, self.managed_options(), prepare=False)
 
     def test_change_version_rejects_target_without_current_index(self):
         env = self.isolated()
@@ -371,6 +393,43 @@ class DistributionTests(unittest.TestCase):
         record.write_text('{"version":2,"workspaces":{},"terminals":{}}')
         return previous, (stamp, app.CONFIG / "config.json", app.STATE / "dependencies.json", record)
 
+    def test_legacy_activity_uses_existing_wrappers_without_v2_config(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        app.CONFIG.mkdir(parents=True)
+        (app.CONFIG / "config.json").write_text(json.dumps({
+            "version": 1, "preset": "minimal", "features": {},
+            "languages": {}, "dependencies": {"default": "auto", "overrides": {}},
+            "retain": [], "python": {"mode": "auto", "path": None}}))
+        app.RUNTIME_DATA.mkdir(parents=True)
+        commands = app.RUNTIME_DATA / "commands"
+        commands.mkdir()
+        wrapper = commands / "zellij"
+        target = app.RUNTIME_DATA / "tools/zellij/zellij"
+        target.parent.mkdir(parents=True)
+        target.write_text("#!/bin/sh\nexit 0\n")
+        target.chmod(0o755)
+        wrapper.write_text(f"#!/bin/sh\ntarget={target}\nprintf '%s\\n' \"$ZELLIJ_TEST_OUTPUT\"\n")
+        wrapper.chmod(0o755)
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(app.host, "DARWIN", False), \
+                patch.object(app.host, "MANAGED", False):
+            with self.assertRaisesRegex(RuntimeError, "--migrate-legacy"):
+                app.tool_command("zellij")
+            options = self.managed_options(migrate_legacy=True)
+            managed._legacy_gate(app, options, prepare=False)
+            self.assertEqual(app.tool_command("zellij"), str(wrapper))
+            manager = app.manager()
+            manager.socket.parent.mkdir(mode=0o700, parents=True)
+            inactive = dict(os.environ, ZELLIJ_TEST_OUTPUT="no active zellij sessions found")
+            with patch.dict(os.environ, inactive, clear=True):
+                self.assertFalse(app.renorm_maintenance._active(
+                    app.renorm_maintenance.activity(app)))
+            active = dict(os.environ, ZELLIJ_TEST_OUTPUT="renormterm-test [Created 1s ago] ")
+            with patch.dict(os.environ, active, clear=True):
+                self.assertTrue(app.renorm_maintenance._active(
+                    app.renorm_maintenance.activity(app)))
+
     def test_checkout_migration_with_migrate_legacy_writes_v2_at_commit(self):
         env = self.isolated()
         app = self.load_app(env)
@@ -394,6 +453,104 @@ class DistributionTests(unittest.TestCase):
         for path in (paths[0], paths[2], paths[3]):
             self.assertEqual(path.read_bytes(), original[path])
         self.assertNotEqual(app.MANIFEST.read_bytes(), original[app.MANIFEST])
+
+    def test_migration_config_rolls_back_before_manifest_commit(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True), patch.object(managed, "check_inactive"):
+            self.lifecycle_fixture(app)
+            current = app.manifest()
+            root = Path(current["root"])
+            targets = app.paths(root)
+            old = json.dumps({
+                "version": 1, "preset": "minimal", "features": {},
+                "languages": {}, "dependencies": {"default": "auto", "overrides": {}},
+                "retain": [], "python": {"mode": "auto", "path": None}}).encode()
+            app.CONFIG.mkdir(parents=True, exist_ok=True)
+            (app.CONFIG / "config.json").write_bytes(old)
+            new = (json.dumps(app.renorm_config.Catalog(app.ROOT).default_config(),
+                              indent=2) + "\n").encode()
+            entry = managed.activation_file(app, "config", new, expected_data=old)
+            info = dict(current, links={str(path): str(dest)
+                                        for path, dest in targets.items()})
+            record = deployment.canonical(info)
+            replace = app.replace_file
+
+            failure = {"done": False}
+
+            def fail_manifest(path, data, mode):
+                if path == app.MANIFEST and not failure["done"]:
+                    failure["done"] = True
+                    raise OSError("manifest write interrupted")
+                replace(path, data, mode)
+
+            with patch.object(app, "replace_file", side_effect=fail_manifest):
+                with app.RollbackStack() as rollback:
+                    with self.assertRaisesRegex(OSError, "manifest write interrupted"):
+                        managed.activate(app, current, targets, record, rollback,
+                                         managed=True, files={"config": entry})
+            self.assertEqual((app.CONFIG / "config.json").read_bytes(), old)
+            self.assertEqual(app.manifest(), current)
+            self.assertFalse(managed.pending(app))
+            self.assertEqual({path: str(path.readlink()) for path in targets},
+                             {path: str(dest) for path, dest in targets.items()})
+
+    def test_migration_config_rejects_changed_source_before_replacement(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True), patch.object(managed, "check_inactive"):
+            self.lifecycle_fixture(app)
+            current = app.manifest()
+            root = Path(current["root"])
+            targets = app.paths(root)
+            old = (json.dumps({
+                "version": 1, "preset": "minimal", "features": {},
+                "languages": {}, "dependencies": {"default": "auto", "overrides": {}},
+                "retain": [], "python": {"mode": "auto", "path": None}}).encode())
+            app.CONFIG.mkdir(parents=True, exist_ok=True)
+            path = app.CONFIG / "config.json"
+            path.write_bytes(old)
+            new = (json.dumps(app.renorm_config.Catalog(app.ROOT).default_config(),
+                              indent=2) + "\n").encode()
+            entry = managed.activation_file(app, "config", new, expected_data=old)
+            path.write_bytes(old + b"\n")
+            info = dict(current, links={str(path): str(dest)
+                                        for path, dest in targets.items()})
+            with self.assertRaisesRegex(RuntimeError, "file changed during activation"):
+                managed.activate(app, current, targets, deployment.canonical(info),
+                                 app.RollbackStack(), managed=True, files={"config": entry})
+            self.assertEqual(path.read_bytes(), old + b"\n")
+            self.assertFalse(managed.pending(app))
+
+    def test_migration_config_commits_through_manifest_recovery(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True), patch.object(managed, "check_inactive"):
+            self.lifecycle_fixture(app)
+            current = app.manifest()
+            root = Path(current["root"])
+            targets = app.paths(root)
+            old = (json.dumps({
+                "version": 1, "preset": "minimal", "features": {},
+                "languages": {}, "dependencies": {"default": "auto", "overrides": {}},
+                "retain": [], "python": {"mode": "auto", "path": None}}).encode())
+            app.CONFIG.mkdir(parents=True, exist_ok=True)
+            (app.CONFIG / "config.json").write_bytes(old)
+            new = (json.dumps(app.renorm_config.Catalog(app.ROOT).default_config(),
+                              indent=2) + "\n").encode()
+            entry = managed.activation_file(app, "config", new, expected_data=old)
+            info = dict(current, links={str(path): str(dest)
+                                        for path, dest in targets.items()})
+            rollback = app.RollbackStack()
+            managed.activate(app, current, targets, deployment.canonical(info), rollback,
+                             managed=True, files={"config": entry})
+            self.assertTrue(managed.pending(app))
+            self.assertEqual((app.CONFIG / "config.json").read_bytes(), new)
+            managed.recover(app)
+            self.assertFalse(managed.pending(app))
+            self.assertEqual((app.CONFIG / "config.json").read_bytes(), new)
+            self.assertEqual(app.manifest()["links"],
+                             {str(path): str(dest) for path, dest in targets.items()})
 
     def test_checkout_migration_blocks_active_state_and_preserves_data(self):
         env = self.isolated()

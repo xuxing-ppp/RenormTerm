@@ -524,6 +524,23 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual(provider["provider"], "unavailable")
         self.assertIn("first Shared installation", provider["reason"])
 
+    def test_mason_first_candidate_probe_error_does_not_advance(self):
+        first = self.home / "first"
+        second = self.home / "second"
+        self.tool(first / "pyright-langserver", "pyright 9.9.9")
+        self.tool(first / "pyright", "pyright 9.9.9")
+        self.tool(second / "pyright-langserver", "pyright 8.8.8")
+        self.tool(second / "pyright", "pyright 8.8.8")
+        self.deps.base_path = [first, second]
+        with self.deps.observation(), patch.object(
+                self.deps, "external_mason_probe",
+                side_effect=[RuntimeError("probe failed"), ("pyright 8.8.8", True)]):
+            state = self.deps.mason_state("pyright")
+            self.assertEqual(self.deps.mason_provider("pyright", "shared")["provider"],
+                             "unavailable")
+        self.assertEqual(state["external"], str(first / "pyright-langserver"))
+        self.assertIsNone(state["shared"])
+
     def test_clangd_versioned_candidate_and_explicit_path_are_validated(self):
         old = self.tool(self.public / "clangd", "clangd version 20.1.0")
         good = self.tool(self.home / "system/clangd-22", "Ubuntu clangd version 22.1.0")

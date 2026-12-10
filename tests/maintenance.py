@@ -342,16 +342,16 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(resolution["configured"], "shared")
         self.assertEqual(resolution["effective"], "shared")
         self.assertFalse(resolution["explicit"])
-        config["dependencies"]["overrides"]["node"] = "private"
+        config["dependencies"]["overrides"]["nvim"] = "shared"
         renorm_config.save(self.app, config)
-        resolution = deps.policy_resolution(config, "node")
-        self.assertEqual(resolution["configured"], "private")
-        self.assertFalse(resolution["supported"])
+        resolution = deps.policy_resolution(config, "nvim")
+        self.assertEqual(resolution["configured"], "shared")
+        self.assertTrue(resolution["supported"])
         report = maintenance.status(self.app)
-        node = next(item for item in report["tools"] if item["name"] == "node")
-        self.assertEqual(node["policy"], resolution["effective"])
+        nvim = next(item for item in report["tools"] if item["name"] == "nvim")
+        self.assertEqual(nvim["policy"], resolution["effective"])
         inventory = maintenance.inventory(self.app)
-        self.assertEqual(inventory["by_name"]["node"]["policy"]["effective"],
+        self.assertEqual(inventory["by_name"]["nvim"]["policy"]["effective"],
                          resolution["effective"])
 
     def test_system_shared_tool_satisfies_shared_policy(self):
@@ -462,7 +462,7 @@ class MaintenanceTests(unittest.TestCase):
         config = self.save_config("pdf_preview")
         config["features"]["document_preview"] = True
         config["languages"]["python"]["lsp"] = True
-        config["dependencies"] = {"default": "shared", "overrides": {}}
+        config["dependencies"] = {"overrides": {}}
         config["preset"] = "custom"
         renorm_config.save(self.app, config)
         shared = fake_tool(self.app.ENTRY.parent / "typst", version="typst 0.15.1")
@@ -608,7 +608,7 @@ class MaintenanceTests(unittest.TestCase):
                 patch.object(renorm_deps.Dependencies, "unpack", unpack):
             maintenance.apply_migration(self.app, plan)
         config = renorm_config.load(self.app, self.catalog)
-        self.assertEqual(config["dependencies"]["overrides"]["typst"], "private")
+        self.assertNotIn("typst", config["dependencies"]["overrides"])
         self.assertTrue((self.app.RUNTIME_DATA / "tools/typst/typst").is_file())
         self.assertTrue(shared.is_file())
         self.assertEqual(self.deps().saved()["selected"]["typst"],

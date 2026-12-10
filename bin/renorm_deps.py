@@ -556,10 +556,9 @@ class Dependencies:
                         break
                 except (OSError, RuntimeError, sp.SubprocessError):
                     continue
-        private = bool(private_existing or release or mason)
-        shared = bool(shared_existing)
+        private = self.policy_supported(name, "private")
+        shared = self.policy_supported(name, "shared")
         if host.DARWIN and name == "zellij":
-            shared = False
             private = bool(private_existing or release)
         return {
             "shared": shared,
@@ -582,6 +581,27 @@ class Dependencies:
         if name in self.releases or name in self.mason:
             return "private"
         return "shared"
+
+    def policy_supported(self, name, policy):
+        """Return whether the platform/backend allows a policy, installed or not."""
+        if policy == "private":
+            return name in self.releases or name in self.mason
+        if policy == "shared":
+            return not (host.DARWIN and name == "zellij")
+        return False
+
+    def normalized_config(self, config):
+        """Validate and remove overrides that merely restate the default."""
+        overrides = (config.get("dependencies") or {}).get("overrides") or {}
+        result = {}
+        for name, policy in overrides.items():
+            if not self.policy_supported(name, policy):
+                raise RuntimeError(f"{name}: the {policy} policy is not supported")
+            if policy != self.default_policy(name):
+                result[name] = policy
+        normalized = dict(config)
+        normalized["dependencies"] = {"overrides": result}
+        return normalized
 
     def policy_resolution(self, config, name, capabilities=None):
         """Resolve the configured policy and whether it is supported."""
@@ -1135,7 +1155,10 @@ class Dependencies:
                         or resolved.is_relative_to(runtime) or resolved in seen):
                     continue
                 seen.add(resolved)
-                version, compatible = self.external_mason_probe(name, path)
+                try:
+                    version, compatible = self.external_mason_probe(name, path)
+                except (OSError, RuntimeError, sp.SubprocessError):
+                    return path, "unavailable", False
                 return path, version, compatible
             except (OSError, RuntimeError, sp.SubprocessError):
                 continue

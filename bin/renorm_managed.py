@@ -430,20 +430,36 @@ def artifact_config_version(root):
     return int(match.group(1)) if match else 1
 
 
-def _legacy_gate(app, options):
+def _legacy_gate(app, options, *, prepare=False):
     import renorm_config
-    if getattr(options, "migrated_config", None) is not None:
+    if not prepare and pending(app):
+        # Let the maintenance lock recover an interrupted activation first.
         return
-    legacy = renorm_config.legacy_evidence(app)
-    if not legacy:
+    if not prepare:
+        if not renorm_config.legacy_evidence(app):
+            return
+        if not getattr(options, "migrate_legacy", False):
+            raise RuntimeError(renorm_config.legacy_error())
+        options.legacy_migration = True
+        app.LEGACY_MIGRATION = True
+        return
+    if not renorm_config.legacy_evidence(app):
         return
     if not getattr(options, "migrate_legacy", False):
         raise RuntimeError(renorm_config.legacy_error())
+    source = renorm_config.migration_evidence(app)
+    if (getattr(options, "migrated_config", None) is not None
+            and getattr(options, "migration_source", None) == source):
+        app.LEGACY_MIGRATION = True
+        return
     platform = "darwin" if app.host.DARWIN else "linux"
     catalog = renorm_config.Catalog(app.ROOT)
     config, report = renorm_config.migrate_legacy(app, catalog, platform)
     options.migrated_config = config
     options.migration_report = report
+    options.migration_source = source
+    options.legacy_migration = True
+    app.LEGACY_MIGRATION = True
     print("Legacy dependency migration:")
     for item in report.get("policy", []):
         if item.get("before") != item.get("after"):
@@ -455,6 +471,8 @@ def _legacy_gate(app, options):
     if report.get("external"):
         print("  Legacy external software left in place: "
               + ", ".join(report["external"]))
+    for warning in report.get("warnings", []):
+        print("  Warning: " + warning)
 
 
 def _migrated_file(app, config):
@@ -466,6 +484,14 @@ def _migrated_file(app, config):
     if current == data:
         return None
     return activation_file(app, "config", data, expected_data=current)
+
+
+def _verify_migration_source(app, options):
+    import renorm_config
+    if getattr(options, "migrated_config", None) is None:
+        return
+    if getattr(options, "migration_source", None) != renorm_config.migration_evidence(app):
+        raise RuntimeError("Legacy migration evidence changed; review the migration again")
 
 
 def check_inactive(app, maintenance):
@@ -481,7 +507,7 @@ def deploy(app, options):
     # Imports stay local because the ordinary Installer also uses activation.
     import renorm_maintenance as maintenance
 
-    _legacy_gate(app, options)
+    _legacy_gate(app, options, prepare=options.dry_run)
     source = app.ROOT
     identity = deployment.inspect(app, {})["artifact"]
     if not identity or os.path.lexists(source / deployment.OWNER):
@@ -500,6 +526,7 @@ def deploy_locked(app, source, metadata, options, maintenance):
     if any(os.path.lexists(path) and path.is_symlink()
            for path in (app.CONFIG, app.DATA, app.STATE, app.CACHE, app.RUNTIME_DATA)):
         raise RuntimeError("An XDG RenormTerm directory is itself a symlink")
+    _legacy_gate(app, options, prepare=True)
     manifest_bytes(app)
     current = app.manifest()
     destination = version_path(app, metadata["artifact_id"])
@@ -563,6 +590,7 @@ def deploy_locked(app, source, metadata, options, maintenance):
             print(f"{path} -> {target}")
         if options.dry_run:
             return 0
+        _verify_migration_source(app, options)
         stage(app, source, metadata, dry_run=False)
         check_inactive(app, maintenance)
         info = dict(current, root=str(destination), revision=metadata["revision"],
@@ -579,10 +607,11 @@ def deploy_locked(app, source, metadata, options, maintenance):
             rollback.pop_all()
         (app.STATE / JOURNAL).unlink()
         return 0
-    stage(app, source, metadata, dry_run=options.dry_run)
-    options.managed_targets = targets
     if getattr(options, "migrated_config", None) is not None:
         options.config_data = options.migrated_config
+    _verify_migration_source(app, options)
+    stage(app, source, metadata, dry_run=options.dry_run)
+    options.managed_targets = targets
     with using_root(app, source if options.dry_run else destination):
         maintenance.install(app, options)
     return 0
@@ -770,7 +799,7 @@ def runtime_compatible(app, config, selection):
 def change_version(app, current, source, metadata, options, maintenance, *, rollback_version=False):
     import renorm_config
 
-    _legacy_gate(app, options)
+    _legacy_gate(app, options, prepare=True)
     if os.path.lexists(maintenance._clean_journal(app)):
         raise RuntimeError("Recover the interrupted cleanup before switching the application")
     if any(path.is_symlink() for path in (app.CONFIG, app.DATA, app.STATE, app.CACHE, app.RUNTIME_DATA)):
@@ -846,6 +875,7 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
                 if temp is not None:
                     runtime = runtime_evidence(app, temp, staged_receipts(app, deps, temp, mason, before))
         check_inactive(app, maintenance)
+        _verify_migration_source(app, options)
         info = dict(current, root=str(destination), revision=metadata["revision"],
                     artifact_id=metadata["artifact_id"], previous_artifact_id=old["artifact_id"],
                     index_version=INDEX_VERSION,

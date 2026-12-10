@@ -949,7 +949,7 @@ Keep manually installed Mason packages: ruff
         if self.app.host.DARWIN:
             self.assertNotIn("shared", zellij)
         self.assertIn("private", ui._policy_options("pyright"))
-        self.assertNotIn("shared", ui._policy_options("pyright"))
+        self.assertIn("shared", ui._policy_options("pyright"))
 
     def test_primary_navigation_remembers_secondary_tabs(self):
         from renorm_manager_ui import ManagerUI
@@ -1009,18 +1009,18 @@ Keep manually installed Mason packages: ruff
         from renorm_manager_ui import ManagerUI
         config = self.catalog.default_config()
         config["languages"]["python"]["lsp"] = True
-        config["dependencies"]["overrides"]["node"] = "private"
+        config["dependencies"]["overrides"]["nvim"] = "shared"
         config["preset"] = "custom"
         renorm_config.save(self.app, config)
         ui = ManagerUI(self.app)
         ui.session = None
         deps = renorm_deps.Dependencies(self.app)
-        resolution = deps.policy_resolution(config, "node")
-        self.assertEqual(ui._effective_policy(ui.stage, "node"), resolution["effective"])
-        self.assertEqual(ui._policy_exception(ui.stage, "node"), resolution["exception"])
+        resolution = deps.policy_resolution(config, "nvim")
+        self.assertEqual(ui._effective_policy(ui.stage, "nvim"), resolution["effective"])
+        self.assertEqual(ui._policy_exception(ui.stage, "nvim"), resolution["exception"])
         report = renorm_maintenance.status(self.app, config)
-        node = next(item for item in report["tools"] if item["name"] == "node")
-        self.assertEqual(node["policy"], resolution["effective"])
+        nvim = next(item for item in report["tools"] if item["name"] == "nvim")
+        self.assertEqual(nvim["policy"], resolution["effective"])
         self.assertNotIn("default", ui.stage["dependencies"])
 
     def test_package_search_input_does_not_trigger_global_shortcuts(self):
