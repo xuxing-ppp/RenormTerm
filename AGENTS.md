@@ -18,7 +18,9 @@ Update the plan explicitly if the implementation scope or validation requirement
 
 - Prefer the smallest relevant test or reproduction during debugging.
 - Do not use full acceptance suites as iterative debugging tools.
-- Run independent tests in parallel only when their environments and resources are isolated.
+- Prefer bounded parallel execution of independent tests when their environments and resources are isolated.
+- Preserve individual exit codes, logs, timeouts, and cleanup guarantees when running tests in parallel.
+- Run performance benchmarks sequentially to avoid resource contention.
 - Preserve meaningful assertions. Never weaken, skip, or mask failures merely to obtain a passing result.
 - Distinguish product defects, historical defects, test-harness defects, and environmental failures.
 - Fix confirmed defects relevant to the task, including historical ones. Do not silently expand the task into a general audit.
@@ -48,10 +50,19 @@ During prolonged validation, periodically report completed checks, current activ
 
 Once the agreed implementation and validation requirements are satisfied:
 
-- Run the final relevant checks and git diff --check.
+- Run the final relevant checks and `git diff --check`.
 - Report test results, confirmed root causes, remaining limitations, and any deviations from the original test plan.
 - Stop.
 
 Do not initiate additional broad reviews, speculative investigations, redundant acceptance runs, or unrelated refactoring without user approval.
+
+## Execution Efficiency
+
+- Prefer parallel tool calls and bounded parallel execution for independent tasks, including repository inspection, read-only analysis, tests, and dependency probes.
+- Avoid unnecessary sequential tool calls when operations can safely execute concurrently.
+- Respect task dependencies, shared state, exclusive resources, and available system capacity.
+- Do not introduce subagents or additional orchestration infrastructure solely to parallelize simple operations.
+
+---
 
 Explicit task-specific user instructions take precedence over this default workflow.
