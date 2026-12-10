@@ -1861,7 +1861,9 @@ def _doctor(context, full, validation=None):
     if not configured and manifest():
         configured = {name: deps.encode(Path(path)) for name in required_names
                       if (path := shutil.which(name, path=env["PATH"]))}
-    selected, _ = deps.scan(configured, full=full, names=required_names)
+    selected, _ = deps.scan(configured, full=full, names=required_names,
+                            policies={name: context.policy(name)["effective"]
+                                      for name in required_names})
     missing = set(required_names) - selected.keys() | {name for name, path in selected.items() if path is None}
     for name, path in configured.items():
         if name in selected and selected[name] is not None and deps.encode(selected[name]) != path:

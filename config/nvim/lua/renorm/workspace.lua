@@ -206,7 +206,7 @@ function M.open(name, args, opts)
     local command
     if opts.replace then
       command = { "new-pane", "--name", name, "--cwd", opts.cwd,
-        "--in-place", "--pane-id", opts.replace }
+        "--in-place", "--close-replaced-pane", "--pane-id", opts.replace }
     else
       command = { "new-pane", "--name", name, "--cwd", opts.cwd,
         "--direction", direction, "--near-current-pane" }
