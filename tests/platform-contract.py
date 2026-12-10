@@ -220,6 +220,39 @@ assert termios.tcgetattr(0) == previous
             self.assertEqual(migrated["terminals"], {})
             self.assertEqual(migrated["workspaces"][workspace]["path"], str(base))
 
+    def test_persistent_terminal_states(self):
+        def fixture(probe):
+            return type("Fixture", (), {
+                "machine_epoch": None,
+                "app": SimpleNamespace(tool_command=probe)})()
+
+        def status(output):
+            return next(line for line in output.getvalue().splitlines()
+                        if line.startswith("Persistent terminals:"))
+
+        def no_probe(_name):
+            raise AssertionError("tmux was probed while disabled")
+
+        disabled = {"version": 2, "features": {"persistent_terminals": False}}
+        with patch.object(host, "MANAGED", False), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(host.diagnose_processes({}, fixture(no_probe), config=disabled), set())
+        self.assertEqual(status(output), "Persistent terminals: disabled")
+
+        enabled = {"version": 2, "features": {"persistent_terminals": True}}
+        available = {"features": {"persistent_terminals": True}, "tools": {}}
+        with patch.object(host, "MANAGED", False), redirect_stdout(io.StringIO()) as output:
+            host.diagnose_processes({}, fixture(no_probe), config=enabled, validation=available)
+        self.assertEqual(status(output), "Persistent terminals: available")
+
+        unavailable = {"features": {"persistent_terminals": False},
+                       "tools": {"tmux": {"error": "tmux 3.0 is incompatible; requires >= 3.4"}}}
+        with patch.object(host, "MANAGED", False), redirect_stdout(io.StringIO()) as output:
+            host.diagnose_processes({}, fixture(no_probe), config=enabled, validation=unavailable)
+        self.assertEqual(status(output),
+                         "Persistent terminals: unavailable "
+                         "(tmux 3.0 is incompatible; requires >= 3.4)")
+        self.assertNotIn("not installed", status(output))
+
     @unittest.skipUnless(host.DARWIN, "Darwin capability status")
     def test_unsupported_is_not_a_missing_systemd_dependency(self):
         with redirect_stdout(io.StringIO()) as output:

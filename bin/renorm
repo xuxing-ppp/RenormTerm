@@ -1932,7 +1932,7 @@ def _doctor(context, full, validation=None):
         print(f"{path}: {'ok' if path.is_symlink() and path.readlink() == target and path.exists() else 'not linked'}")
     if deps.records.get("brew"):
         print("Recorded Homebrew additions:", ", ".join(sorted(deps.records["brew"])))
-    missing.update(host.diagnose_processes(env, manager))
+    missing.update(host.diagnose_processes(env, manager, config=config, validation=validation))
     if host.DARWIN:
         print("Python:", sys.executable)
     print(f"TERM: {os.environ.get('TERM', 'unset')}")

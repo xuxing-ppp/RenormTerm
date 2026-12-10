@@ -86,31 +86,56 @@ def require_managed():
         raise RuntimeError("Managed project and terminal operations are unavailable on this platform")
 
 
-def diagnose_processes(env, manager):
+def diagnose_processes(env, manager, *, config=None, validation=None):
     if callable(manager):
         manager = manager()
 
-    def tmux_available():
-        try:
-            tool = manager.app.tool_command("tmux")
-        except RuntimeError:
-            return False
-        return bool(shutil.which(tool, path=env.get("PATH")))
+    state = persistent_terminal_state(env, manager, config, validation)
 
     if not MANAGED:
-        print("Managed workspaces: available (normal Close and persistent terminals)")
-        print("Stop and Forget: close verified tmux sessions; detached processes can continue")
-        print("Persistent terminals:", "available" if tmux_available() else "unavailable (tmux not installed)")
+        print("Managed workspaces: available (normal Close"
+              + (", persistent terminals)" if state != "disabled" else ")"))
+        if state == "disabled":
+            print("Stop and Forget: clear project recovery records; detached processes can continue")
+        else:
+            print("Stop and Forget: close verified tmux sessions; detached processes can continue")
+        print("Persistent terminals:", state)
         return set()
     systemd = shutil.which("systemctl", path=env["PATH"])
     available = bool(systemd and subprocess.run(
         [systemd, "--user", "show-environment"], capture_output=True, env=env
     ).returncode == 0 and Path("/sys/fs/cgroup/cgroup.controllers").exists())
     print("User systemd and cgroup v2:", "ok" if available else "unavailable")
-    print("Persistent terminals:", "available" if tmux_available() else "unavailable (tmux not installed)")
+    print("Persistent terminals:", state)
     if shutil.which("loginctl"):
         linger = subprocess.run(["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"],
                                 text=True, capture_output=True)
         print("User manager after logout:", "linger enabled" if linger.stdout.strip() == "yes"
               else "verify survival after the last SSH connection closes")
     return set() if available else {"user systemd/cgroup v2"}
+
+
+def persistent_terminal_state(env, manager, config=None, validation=None):
+    """Report the configured persistent-terminal state without extra probes."""
+    if config is not None and config.get("version") != 1:
+        if (config.get("features") or {}).get("persistent_terminals") is not True:
+            return "disabled"
+    if validation is not None:
+        features = validation.get("features")
+        if isinstance(features, dict) and "persistent_terminals" in features:
+            if features["persistent_terminals"] is True:
+                return "available"
+            tool = (validation.get("tools") or {}).get("tmux") or {}
+            return "unavailable (" + (tool.get("error") or "tmux is unavailable") + ")"
+    try:
+        tool = manager.app.tool_command("tmux")
+    except (AttributeError, RuntimeError) as error:
+        return f"unavailable ({error})"
+    if not shutil.which(tool, path=env.get("PATH")):
+        return "unavailable (tmux is not on PATH)"
+    try:
+        import renorm_deps
+        _version, error = renorm_deps.Dependencies(manager.app).check("tmux", Path(tool))
+    except (AttributeError, ImportError, OSError, RuntimeError):
+        return "unavailable (tmux could not be verified)"
+    return "available" if not error else f"unavailable ({error})"
