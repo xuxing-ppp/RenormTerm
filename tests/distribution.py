@@ -488,6 +488,26 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original[path])
         self.assertNotEqual(app.MANIFEST.read_bytes(), original[app.MANIFEST])
 
+    def test_checkout_migration_recovery_install_migrates_legacy(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        self.checkout_fixture(app)
+        (app.CONFIG / "config.json").write_text(json.dumps({
+            "version": 1, "preset": "minimal", "features": {"git": True},
+            "languages": {}, "dependencies": {"default": "private", "overrides": {}},
+            "retain": [], "python": {"mode": "auto", "path": None}}))
+        (app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
+            "selected": {"fzf": "/old/fzf"}}))
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(sys, "argv", [
+                    "renorm", "manage", "install", "--migrate-legacy",
+                    "--dry-run", "--pilot"]), \
+                patch.object(app.renorm_maintenance, "_uninstall_blockers", return_value=[]), \
+                patch.object(app, "runtime_repairs", return_value={}), \
+                patch.object(app.renorm_deployment, "check_install", return_value=None), \
+                patch.object(app, "dependency_plan", return_value=(None, {}, {}, {})):
+            self.assertEqual(app.main(), 0)
+
     def test_checkout_migration_rejects_policy_mismatched_runtime(self):
         env = self.isolated()
         app = self.load_app(env)
@@ -1132,11 +1152,14 @@ esac
         tool.touch(mode=0o700)
         selection = {"selected": {"core": "core-tool", "disabled": "missing"}}
         deps = SimpleNamespace(
-            catalog=SimpleNamespace(required_tools=lambda *args: {"core", "compiler"}),
+            catalog=SimpleNamespace(
+                required_tools=lambda *args: {"core", "compiler"},
+                runtime_tools=lambda *args: {"core", "compiler"}),
             names=["core", "disabled"], mason={"compiler": {"executable": "compiler"}},
             libraries={}, observation=nullcontext, mason_selection=lambda: ["compiler"],
             _mason_probe=lambda *args: ("valid", True),
             policy_resolution=lambda config, name: {"effective": "private"},
+            configured_policy=lambda config, name: "private",
             managed_resolved=lambda path: Path(path).is_relative_to(app.RUNTIME_DATA),
             resolve_target=lambda name, config: (
                 tool if name == "core" else app.RUNTIME_DATA / "mason/bin/compiler"),
@@ -1152,7 +1175,7 @@ esac
             wrapper.write_text(renorm_deps.command_script("core", "core-tool"))
             wrapper.chmod(0o700)
             self.assertTrue(managed.runtime_compatible(app, {}, selection))
-            deps.policy_resolution = lambda config, name: {"effective": "shared"}
+            deps.configured_policy = lambda config, name: "shared"
             self.assertFalse(managed.runtime_compatible(app, {}, selection))
             deps._mason_probe = lambda *args: ("missing", False)
             self.assertFalse(managed.runtime_compatible(app, {}, selection))

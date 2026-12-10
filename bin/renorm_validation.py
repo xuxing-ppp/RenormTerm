@@ -26,11 +26,9 @@ TRANSIENT_MARKERS = ("timed out", "timeout", "temporarily unavailable", "resourc
 # acceptance probes stay in doctor --full.
 BEHAVIORAL = {"fzf", "lazygit", "nvim", "pandoc", "termpdf", "typst", "zoxide"}
 
-# Install/build prerequisites are validated by the installer, not by workspace
-# startup.  fzf and zoxide are optional shell enhancements.  Git remains a real
-# runtime dependency for file and editor operations.
-INSTALL_ONLY_CORE = {"cc", "c++", "make", "curl", "unzip", "tree-sitter"}
-OPTIONAL_CORE = {"fzf", "zoxide"}
+# Install/build prerequisites and optional shell enhancements are catalogued
+# separately from runtime core dependencies.  Git remains a runtime dependency
+# for file and editor operations.
 EDITOR_CORE = {"nvim", "git", "rg", "fd"}
 RUNTIME_COMMANDS = {"workspace", "editor", "browse"}
 
@@ -39,8 +37,10 @@ def cache_root(app):
     return app.STATE / "validation" / "probes"
 
 
-def status_path(app):
-    return app.STATE / "validation.json"
+def status_path(app, context):
+    if not isinstance(context, str) or not context:
+        return None
+    return app.STATE / "validation" / (context + ".json")
 
 
 def _read_json(path):
@@ -155,6 +155,23 @@ def _wrapper_state(deps, name):
         return {"unreadable": True}
 
 
+def _saved_evidence(deps, name):
+    try:
+        saved = deps.saved()
+    except (OSError, RuntimeError, ValueError, AttributeError):
+        return None
+    if not isinstance(saved, dict):
+        return None
+    selected = (saved.get("selected") or {}).get(name)
+    pin = (saved.get("releases") or {}).get(name)
+    verified = (saved.get("verified") or {}).get(name)
+    record = (getattr(deps, "records", {}).get("mason") or {}).get(name)
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest() if value is not None else None
+    return {"selected": selected, "pin": pin,
+            "verified": digest(verified), "record": digest(record)}
+
+
 def identity(deps, name, path):
     """Return cheap installation identity used to invalidate cached probes."""
     path = Path(path)
@@ -182,6 +199,7 @@ def identity(deps, name, path):
         "wrapper": _wrapper_state(deps, name),
         "executable_wrapper": (_wrapper_state(deps, deps.mason[name]["executable"])
                                if name in getattr(deps, "mason", {}) else None),
+        "saved": _saved_evidence(deps, name),
     }
 
 
@@ -234,25 +252,38 @@ def _transient(error):
 
 
 def _private_integrity(deps, name, path):
-    """Verify a Private release pin/signature only when running from a runtime."""
+    """Verify the approved Private installation evidence; fail closed."""
     if name not in deps.releases or not deps.managed_resolved(path):
         return ""
     saved = deps.saved()
+    if not isinstance(saved, dict):
+        return "private release integrity is unverified; run renorm manage install"
     selected = saved.get("selected") or {}
-    if name not in selected:
-        return ""
+    recorded = selected.get(name)
+    if not isinstance(recorded, str):
+        return "private release installation record is missing; run renorm manage install"
+    recorded_path = Path(recorded)
+    if not recorded_path.is_absolute():
+        recorded_path = deps.app.RUNTIME_DATA / recorded_path
+    try:
+        if recorded_path.resolve() != Path(path).resolve():
+            return "private release installation target changed; run renorm manage install"
+    except OSError:
+        return "private release installation target is unverifiable"
+    pin = (saved.get("releases") or {}).get(name)
+    if not pin:
+        return "private release installed pin is missing; run renorm manage install"
+    if pin != deps.releases[name]["sha256"]:
+        return "private release pin changed; run renorm manage install"
     expected = (saved.get("verified") or {}).get(name)
     if expected is None:
-        return "private release integrity is unverified; run renorm manage install"
+        return "private release content signature is missing; run renorm manage install"
     try:
         import renorm_deps
         if not renorm_deps.signature_matches(path, expected):
             return "private release content changed; run renorm manage install"
     except (OSError, RuntimeError, ValueError):
         return "private release integrity could not be verified"
-    pin = (saved.get("releases") or {}).get(name)
-    if pin and pin != deps.releases[name]["sha256"]:
-        return "private release pin changed; run renorm manage install"
     return ""
 
 
@@ -384,7 +415,7 @@ def probe_tool(deps, name, path, *, recheck=False):
 
 def _mason_target(deps, config, name):
     """Return the policy-selected target without running a compatibility probe."""
-    policy = deps.policy_resolution(config, name)["effective"]
+    policy = deps.configured_policy(config, name)
     executable = deps.mason.get(name, {}).get("executable", name)
     if policy == "private":
         path = deps.app.RUNTIME_DATA / "mason/bin" / executable
@@ -418,14 +449,19 @@ def _mason_target(deps, config, name):
 
 def _mason_receipt_error(deps, name):
     pin = _mason_pin(str(deps.app.ROOT), name)
+    if not pin:
+        return "Mason package pin is missing; run renorm manage install"
     receipt = deps.mason_receipt(name)
     if not isinstance(receipt, dict):
         return "Mason receipt is missing or unreadable; reinstall the package"
     source = receipt.get("source")
     identifier = source.get("id") if isinstance(source, dict) else None
     version = identifier.rsplit("@", 1)[1] if isinstance(identifier, str) and "@" in identifier else None
-    if pin and version != pin:
+    if version != pin:
         return f"Mason receipt version {version or 'unknown'} does not match pinned {pin}"
+    packages = deps.mason_receipts()
+    if not deps.mason_owned(name, packages):
+        return "Mason ownership record is missing or changed; run renorm manage install"
     return ""
 
 
@@ -544,7 +580,9 @@ def feature_status(catalog, config, results, platform):
 
 
 def load_status(app, *, context=None, deps=None):
-    value = _read_json(status_path(app))
+    if not isinstance(context, str) or not context:
+        return None
+    value = _read_json(status_path(app, context))
     required = {"version", "config", "context", "environment", "platform",
                 "targets", "status", "features", "components", "tools"}
     if (not isinstance(value, dict) or not required <= set(value)
@@ -557,7 +595,7 @@ def load_status(app, *, context=None, deps=None):
             or not isinstance(value.get("components"), dict)
             or not isinstance(value.get("tools"), dict)):
         return None
-    if context is not None and value["context"] != context:
+    if value["context"] != context:
         return None
     if deps is not None and value["environment"] != _probe_env(deps):
         return None
@@ -571,7 +609,11 @@ def load_status(app, *, context=None, deps=None):
 
 
 def write_status(app, value):
-    _atomic_write(status_path(app), value)
+    context = value.get("context") if isinstance(value, dict) else None
+    path = status_path(app, context)
+    if path is None:
+        raise OSError("validation status has no context")
+    _atomic_write(path, value)
 
 
 def _config_digest(app, config):
@@ -592,14 +634,14 @@ def _context(config_digest, platform, environment, targets):
 
 
 def runtime_core(catalog, command):
-    core = set(catalog.core) - INSTALL_ONLY_CORE - OPTIONAL_CORE
+    core = set(catalog.core)
     if command in ("editor", "browse"):
         core &= EDITOR_CORE
     return core
 
 
 def command_tools(catalog, config, platform, command):
-    required = catalog.required_tools(config, platform)
+    required = catalog.runtime_tools(config, platform)
     if command in RUNTIME_COMMANDS:
         required = (required - set(catalog.core)) | runtime_core(catalog, command)
     return required

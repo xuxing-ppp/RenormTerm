@@ -754,25 +754,6 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(ui._effective_policy(ui.stage, "node"), "shared")
         self.assertNotIn("node", ui.stage["dependencies"]["overrides"])
 
-    def test_migration_targets_use_unified_capabilities_and_installation(self):
-        from renorm_manager_ui import ManagerUI
-        ui = ManagerUI(self.app)
-        ui.session = None
-        ui._deps = lambda: SimpleNamespace(releases={"zellij": {}, "typst": {}})
-        ui._policy_capabilities = lambda name: {
-            "auto": True, "shared": name != "zellij", "private": True,
-            "shared_backend": name != "zellij", "private_backend": True,
-            "shared_existing": False, "private_existing": True,
-            "release": True, "brew": False, "apt": False, "mason": False,
-            "brew_available": False, "apt_available": False}
-        private = {"installed": True, "source": "private"}
-        shared = {"installed": True, "source": "shared"}
-        self.assertEqual(ui._migration_targets("zellij", private), [])
-        self.assertEqual(ui._migration_targets("typst", private), [("shared", "Use Shared")])
-        self.assertEqual(ui._migration_targets("typst", shared), [("private", "Use Private")])
-        self.assertEqual(ui._migration_targets("typst", {"installed": False}), [])
-        self.assertEqual(ui._migration_targets("pyright", private), [])
-
     def test_legacy_invalid_private_policies_can_be_fixed_centrally(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
@@ -1355,7 +1336,7 @@ Keep manually installed Mason packages: ruff
         self.assertNotIn("Actual Provider", rendered)
         self.assertIn("Missing pin: redeploy", rendered)
         self.assertIn("Active", rendered)
-        self.assertIn("Uninstall Package", actions)
+        self.assertNotIn("Uninstall Package", actions)
         self.assertNotIn("Install", actions)
         self.assertNotIn("Repair", actions)
 
@@ -1819,7 +1800,7 @@ Keep manually installed Mason packages: ruff
         self.assertIn("~/runtime/texlab", ui._display_block(path_block, 80, False)[0][0])
         actions = [block.get("label") for block in blocks
                    if block.get("type") == "action"]
-        self.assertIn("Uninstall Package", actions)
+        self.assertNotIn("Uninstall Package", actions)
         self.assertNotIn("Install", actions)
 
     def test_package_actions_follow_install_and_repair_state(self):
@@ -1838,7 +1819,7 @@ Keep manually installed Mason packages: ruff
         ui.detail = {"kind": "package", "name": "texlab"}
         labels = [block.get("label") for block in ui._detail_blocks()
                   if block.get("type") == "action"]
-        self.assertIn("Install", labels)
+        self.assertNotIn("Install", labels)
 
         retained = self.package_record(
             installed=True, compatible=True, evidence=True, source="private",
@@ -1849,7 +1830,7 @@ Keep manually installed Mason packages: ruff
                                  "packages": [retained]}
         labels = [block.get("label") for block in ui._detail_blocks()
                   if block.get("type") == "action"]
-        self.assertIn("Uninstall Package", labels)
+        self.assertNotIn("Uninstall Package", labels)
         self.assertNotIn("Release Retention", labels)
 
         damaged = dict(retained, damaged=True, status="damaged",
@@ -1893,26 +1874,6 @@ Keep manually installed Mason packages: ruff
                 patch.object(ui, "_set_notice") as notice:
             ui._config_review()
         self.assertEqual(notice.call_args.args[0], "Configuration applied")
-
-    def test_install_package_requires_feature_or_component(self):
-        from renorm_manager_ui import ManagerUI
-        ui = ManagerUI(self.app)
-        ui.session = None
-        with patch.object(ui, "_config_review") as review:
-            ui._install_package("texlab")
-        review.assert_not_called()
-        self.assertNotIn("retain", ui.stage)
-        self.assertIn("enabling the feature", ui.notice)
-
-    def test_removal_actions_are_unavailable_without_review(self):
-        ui = renorm_manager_ui.ManagerUI(self.app)
-        installation = {"source": "private", "backend": "Mason", "installation": "/mason/texlab"}
-        with patch.object(ui, "_operation_review") as review:
-            ui._uninstall_package("texlab")
-            self.assertIn("Per-package removal is unavailable", ui.notice)
-            ui._remove_installation("texlab", installation)
-            self.assertIn("Per-installation removal is unavailable", ui.notice)
-            review.assert_not_called()
 
     def test_removal_request_is_rejected_before_planning(self):
         with patch.object(renorm_maintenance, "plan_package_uninstall") as planner:
@@ -2190,7 +2151,7 @@ print(curses.wrapper(check), flush=True)
         self.assertTrue(self.wait_for(client, b"Provider Policy"))
         os.write(client.fd, b"\x1b[F")
         self.assertTrue(self.wait_for(client, b"[ Back ]"), client.output)
-        self.assertIn(b"[ Install ]", client.output)
+        self.assertNotIn(b"[ Install ]", client.output)
         os.write(client.fd, b"\x1b")
         time.sleep(0.2)
         os.write(client.fd, b"q")

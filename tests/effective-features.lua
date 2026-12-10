@@ -14,11 +14,12 @@ local path = features.config_path()
 local directory = vim.fn.fnamemodify(path, ":h")
 vim.fn.mkdir(directory, "p", 448)
 
-local status_path = (vim.env.RENORM_STATE or "") .. "/validation.json"
+vim.env.RENORM_VALIDATION_CONTEXT = "effective-features-test"
+local status_path = (vim.env.RENORM_STATE or "") .. "/validation/" .. vim.env.RENORM_VALIDATION_CONTEXT .. ".json"
+vim.fn.mkdir(vim.fn.fnamemodify(status_path, ":h"), "p", 448)
 local function write(path, value)
   vim.fn.writefile({ vim.json.encode(value) }, path)
 end
-vim.env.RENORM_VALIDATION_CONTEXT = "effective-features-test"
 local function status(features, components, overrides)
   local value = {
     version = 2,

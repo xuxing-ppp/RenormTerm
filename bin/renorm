@@ -2314,6 +2314,9 @@ def main():
             parser.add_argument("--yes", action="store_true", help="approve deployment without prompting")
             parser.add_argument("--migrate-legacy", action="store_true",
                                 help="explicitly migrate a legacy dependency configuration")
+        if action == "install":
+            parser.add_argument("--migrate-legacy", action="store_true",
+                                help="explicitly migrate a legacy dependency configuration")
         if action in ("install", "deploy", "update"):
             parser.add_argument("--preset", choices=("minimal", "recommended", "full"),
                                 help="initial feature preset (default: minimal)")
@@ -2343,8 +2346,11 @@ def main():
         app_module = sys.modules[__name__]
         if action == "deploy":
             return renorm_managed.deploy(app_module, settings)
-        if (action in ("install", "update") and renorm_config.legacy_evidence(app_module)):
-            raise RuntimeError(renorm_config.legacy_error())
+        if action in ("install", "update") and renorm_config.legacy_evidence(app_module):
+            if action != "install" or not getattr(settings, "migrate_legacy", False):
+                raise RuntimeError(renorm_config.legacy_error())
+            renorm_managed._legacy_gate(app_module, settings, prepare=True)
+            settings.config_data = settings.migrated_config
         if settings.dry_run and action in ("install", "update"):
             if action == "update":
                 return renorm_maintenance.update(app_module, settings,

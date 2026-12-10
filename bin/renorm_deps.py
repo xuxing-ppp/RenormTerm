@@ -434,11 +434,15 @@ class Dependencies:
             return self.private_candidates(name)
         return self.shared_candidates(name)
 
+    def configured_policy(self, config, name):
+        """Return the configured policy without probing installation state."""
+        overrides = ((config or {}).get("dependencies", {}) or {}).get("overrides", {}) or {}
+        return overrides.get(name) or self.default_policy(name)
+
     def resolve_target(self, name, config=None):
         """Resolve the authoritative target for the current policy."""
         if config is not None:
-            policy = ((config.get("dependencies", {}) or {}).get("overrides", {}) or {}).get(name)
-            policy = policy or self.default_policy(name)
+            policy = self.configured_policy(config, name)
         else:
             policy = self.default_policy(name)
         paths = self.private_candidates(name) if policy == "private" else self.shared_candidates(name)
@@ -605,11 +609,10 @@ class Dependencies:
 
     def policy_resolution(self, config, name, capabilities=None):
         """Resolve the configured policy and whether it is supported."""
-        capabilities = capabilities if capabilities is not None else self.policy_capabilities(name)
-        policy = config.get("dependencies", {}) or {}
-        overrides = policy.get("overrides", {}) or {}
-        explicit = name in overrides
-        configured = overrides[name] if explicit else self.default_policy(name)
+        configured = self.configured_policy(config, name)
+        explicit = name in (((config.get("dependencies", {}) or {}).get("overrides", {}) or {}))
+        if capabilities is None:
+            capabilities = self.policy_capabilities(name)
         return {
             "name": name,
             "configured": configured,
@@ -1812,7 +1815,6 @@ def write_selection(stage, choices, policy, metadata=None, aliases=None, *, affe
     if metadata:
         payload.update(metadata)
     (stage / "dependencies.json").write_text(json.dumps(payload, indent=2) + "\n")
-
 
 def shared_cleanup(deps, names, dry, confirmed, pick, verify=lambda: None):
     files = deps.records["files"]

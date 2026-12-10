@@ -95,7 +95,12 @@ local function validation()
     validation_cache = false
     return nil
   end
-  local path = state .. "/validation.json"
+  local expected = vim.env.RENORM_VALIDATION_CONTEXT
+  if not expected or expected == "" then
+    validation_cache = false
+    return nil
+  end
+  local path = state .. "/validation/" .. expected .. ".json"
   local stamp = stat_stamp(path) .. "|" .. stat_stamp(config_path())
   if validation_cache ~= nil and validation_stamp == stamp then
     return validation_cache or nil
@@ -111,8 +116,7 @@ local function validation()
     validation_cache = false
     return nil
   end
-  local expected = vim.env.RENORM_VALIDATION_CONTEXT
-  if not expected or expected == "" or expected ~= value.context then
+  if expected ~= value.context then
     validation_cache = false
     return nil
   end

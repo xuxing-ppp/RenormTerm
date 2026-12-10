@@ -6,10 +6,10 @@
     {"id": "integrations", "name": "Integrations"}
   ],
   "core": [
-    "nvim", "zellij", "fzf", "rg", "fd", "zoxide", "git",
-    "tree-sitter", "cc", "c++", "make", "curl", "unzip", "gio",
-    "systemctl", "systemd-run"
+    "nvim", "zellij", "rg", "fd", "git", "gio", "systemctl", "systemd-run"
   ],
+  "install": ["cc", "c++", "make", "curl", "unzip", "tree-sitter"],
+  "optional": ["fzf", "zoxide"],
   "features": [
     {
       "id": "persistent_terminals",

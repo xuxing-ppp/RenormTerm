@@ -140,6 +140,19 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue({"pandoc", "pyright", "clangd", "ruff", "node", "npm",
                          "typst", "tinymist", "gh", "tmux"} <= required)
 
+    def test_runtime_catalog_excludes_install_and_shell_prerequisites(self):
+        config = self.catalog.default_config()
+        runtime = self.catalog.runtime_tools(config, "linux")
+        install = self.catalog.required_tools(config, "linux")
+        for name in ("curl", "unzip", "cc", "c++", "make", "tree-sitter"):
+            self.assertIn(name, install)
+            self.assertNotIn(name, runtime)
+        for name in ("fzf", "zoxide"):
+            self.assertIn(name, install)
+            self.assertNotIn(name, runtime)
+        self.assertIn("git", runtime)
+        self.assertNotIn("tmux", runtime)
+
     def test_missing_new_feature_inherits_the_preset_default(self):
         self.assertTrue(self.catalog.normalized({
             "version": 2, "preset": "recommended", "features": {},

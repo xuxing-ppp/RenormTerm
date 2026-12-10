@@ -356,25 +356,6 @@ class ManagerUI:
     def _policy_options(self, name):
         return self._policy_resolution(self.stage, name)["options"]
 
-    def _migration_targets(self, name, entry=None):
-        if name in self.catalog.mason:
-            return []
-        deps = self._deps()
-        if name not in deps.releases:
-            return []
-        if entry is None:
-            entry = (self._tool_entries(self.base_config)[0].get(name) or {})
-        if not entry.get("installed", entry.get("source") is not None):
-            return []
-        current = entry.get("source")
-        capabilities = self._policy_capabilities(name)
-        options = []
-        if current != "shared" and capabilities["shared"]:
-            options.append(("shared", "Use Shared"))
-        if current != "private" and capabilities["private"]:
-            options.append(("private", "Use Private"))
-        return options
-
     def _policy_suggestions(self, config=None):
         config = config or self.stage
         deps = self._deps()
@@ -744,7 +725,6 @@ class ManagerUI:
                 "update": "Review version, archive, redeploy and synchronization changes.",
                 "diagnostics": "Check the health of your installation.",
                 "duplicates": "Review tools with multiple installations.",
-                "relocate": "Migrate legacy shared installation paths.",
                 "clean": "Reclaim unused storage.",
                 "uninstall": "Remove RenormTerm and selected components.",
             }.get(sub, "")
@@ -783,11 +763,8 @@ class ManagerUI:
             return ("package", payload.get("name"))
         if kind == "python":
             return ("python",)
-        if kind in ("update", "clean", "relocate", "uninstall-category",
-                    "uninstall-shared", "relocate-disabled"):
+        if kind in ("update", "clean", "uninstall-category"):
             return (kind, payload.get("name") or (payload.get("item") or {}).get("path"))
-        if kind == "uninstall-migrate":
-            return ("uninstall-migrate", payload.get("name"))
         if kind == "action":
             return ("action", payload.get("action"), payload.get("sub"),
                     payload.get("name"), payload.get("id"), payload.get("role"),
@@ -1214,7 +1191,7 @@ class ManagerUI:
         if incompatible:
             blocks.append(self._block(
                 "action", label="Fix incompatible policies",
-                detail="Stage Auto for incompatible tool overrides.",
+                detail="Reset unsupported overrides to the supported default.",
                 action="fix-policies", right=f"{incompatible} item(s)"))
         for record in records:
             blocks.append(self._package_row(record))
@@ -1413,31 +1390,6 @@ class ManagerUI:
                                     payload={"kind": "package", "name": item["name"]}))
         return self._table_blocks(columns, rows)
 
-    def _maintenance_relocate_blocks(self):
-        status = self._status()
-        columns = [("Shared release", 24, 5), ("Location", 52, 3), ("State", 18, 2)]
-        blocks = [self._block("action", label="Review selected relocations",
-                              action="maintenance-action", sub="relocate", button=True,
-                              right=f"{len(getattr(self, '_relocate_selected', set()))} selected"),
-                  self._block("table_header", columns=columns)]
-        selected = getattr(self, "_relocate_selected", set())
-        shared = (status or {}).get("shared", [])
-        names = [item["name"] for item in shared]
-        self._relocate_selected = {name for name in selected if name in names}
-        if not shared:
-            return [self._status_block("No Shared Releases are recorded.", "ok")]
-        for item in shared:
-            movable = item.get("relocatable")
-            blocks.append(self._block(
-                "table_row", columns=columns,
-                cells=[self._checkbox("on" if item["name"] in self._relocate_selected else "off")
-                       + " " + item["name"], item.get("directory", ""),
-                       "Legacy" if movable else "Current / not movable"],
-                payload={"kind": "relocate", "name": item["name"]} if movable else
-                        {"kind": "relocate-disabled", "name": item["name"]},
-                role="body" if movable else "warning"))
-        return blocks
-
     def _maintenance_clean_blocks(self):
         plan, error = self._maintenance_plan("clean", lambda: renorm_maintenance.plan_clean(self.app))
         if error:
@@ -1497,7 +1449,6 @@ class ManagerUI:
 
     def _uninstall_plan(self):
         selected = set(getattr(self, "_uninstall_selected", set()))
-        shared = set(getattr(self, "_uninstall_shared", set()))
         categories = renorm_maintenance.CATEGORIES
         try:
             plan = self._read_query(("uninstall", frozenset(selected), frozenset(shared)),
@@ -1513,7 +1464,6 @@ class ManagerUI:
         if error:
             return [self._status_block("Uninstall plan unavailable: " + error, "error")]
         selected = set(getattr(self, "_uninstall_selected", set()))
-        shared = set(getattr(self, "_uninstall_shared", set()))
         blocks = [self._block("action", label="Review uninstall",
                               action="maintenance-action", sub="uninstall", button=True,
                               right=f"{len(selected)} categories")]
@@ -1523,7 +1473,7 @@ class ManagerUI:
             blocks.append(self._block("blank"))
         blocks.append(self._block("section", text="Categories",
                                   note="Application, runtime and configuration require an external terminal."))
-        categories = ("links", "runtime", "cache", "state", "recovery", "config", "ownership", "manual-mason")
+        categories = ("links", "runtime", "cache", "state", "recovery", "config", "ownership")
         if self.deployment["owner"] == "renormterm":
             categories = ("application", *categories)
         for name in categories:
@@ -1535,36 +1485,8 @@ class ManagerUI:
                 right="External terminal" if external else
                       ("Selected" if name in selected else "Retained"),
                 payload={"kind": "uninstall-category", "name": name}))
-        private = list(plan.get("private", []))
-        if not private:
-            try:
-                private = sorted(self._deps().private_tools())
-            except (OSError, RuntimeError, sp.SubprocessError):
-                private = []
-        if private:
-            blocks.append(self._block("blank"))
-            blocks.append(self._block("section", text="Private Dependencies",
-                                      note="Migrate before removing the runtime."))
-            for name in private:
-                if any(target == "shared" for target, _label
-                       in self._migration_targets(name)):
-                    blocks.append(self._block("action", label=f"Migrate {name} to Shared",
-                                              detail="Run the reviewed migration before uninstall.",
-                                              action="uninstall-migrate", name=name))
-        if plan.get("eligible_shared"):
-            blocks.append(self._block("blank"))
-            blocks.append(self._block("section", text="Shared Releases",
-                                      note="Optional verified RenormTerm-owned releases."))
-            for name in plan["eligible_shared"]:
-                blocks.append(self._block(
-                    "check", state="on" if name in shared else "off",
-                    label=name, detail="Remove shared release after uninstall", indent=0,
-                    payload={"kind": "uninstall-shared", "name": name}))
-        if plan.get("manual_mason"):
-            blocks.append(self._block("blank"))
-            blocks.append(self._block("note", text="Manual Mason packages: "
-                                                   + ", ".join(plan["manual_mason"])
-                                                   + ". Select manual-mason explicitly to remove them."))
+        blocks.append(self._block("note", text="Shared software installed outside RenormTerm "
+                                                "is never removed during uninstall."))
         return blocks
 
     @staticmethod
@@ -1578,7 +1500,6 @@ class ManagerUI:
             "recovery": "Project and terminal records",
             "config": "User configuration; use an external terminal",
             "ownership": "Shared dependency ownership records",
-            "manual-mason": "Manual or unverified Mason packages",
         }.get(name, name)
 
     # -- drawing -----------------------------------------------------------
@@ -2397,18 +2318,11 @@ class ManagerUI:
         if kind == "action":
             self._run_action(payload)
             return
-        if kind in ("update", "clean", "relocate", "uninstall-category", "uninstall-shared"):
+        if kind in ("update", "clean", "uninstall-category"):
             self._toggle_selection(payload)
-            return
-        if kind == "uninstall-migrate":
-            self._migrate_uninstall(payload["name"])
             return
         if kind == "detail-action":
             self._detail_action(payload)
-            return
-        if kind == "relocate-disabled":
-            self._set_notice("This shared release is current or cannot be relocated safely",
-                             "warning")
             return
 
     def _toggle_current(self):
@@ -2430,7 +2344,7 @@ class ManagerUI:
         elif kind == "package":
             self._cycle_policy(payload["name"])
             self._rows_cache.clear()
-        elif kind in ("update", "clean", "relocate", "uninstall-category", "uninstall-shared"):
+        elif kind in ("update", "clean", "uninstall-category"):
             self._toggle_selection(payload)
         elif kind == "action":
             return
@@ -2451,10 +2365,6 @@ class ManagerUI:
             selected = set(getattr(self, "_clean_selected", set()))
             selected.symmetric_difference_update({item["path"]})
             self._clean_selected = selected
-        elif kind == "relocate":
-            selected = set(getattr(self, "_relocate_selected", set()))
-            selected.symmetric_difference_update({payload["name"]})
-            self._relocate_selected = selected
         elif kind == "uninstall-category":
             name = payload["name"]
             if name in ("application", "runtime", "config"):
@@ -2463,10 +2373,6 @@ class ManagerUI:
             selected = set(getattr(self, "_uninstall_selected", set()))
             selected.symmetric_difference_update({name})
             self._uninstall_selected = selected
-        elif kind == "uninstall-shared":
-            selected = set(getattr(self, "_uninstall_shared", set()))
-            selected.symmetric_difference_update({payload["name"]})
-            self._uninstall_shared = selected
         self._rows_cache.clear()
 
     def _toggle_expansion(self, identifier):
@@ -2535,18 +2441,10 @@ class ManagerUI:
             self._set_notice("Diagnostics rerun")
         elif action == "fix-policies":
             self._fix_policies()
-        elif action == "migrate":
-            self._migrate_tool(payload["name"])
-        elif action == "install-package":
-            self._install_package(payload["name"])
-        elif action == "uninstall-package":
-            self._uninstall_package(payload["name"])
         elif action == "select-provider":
             self._stage_policy(payload["name"], payload["id"])
         elif action == "provider-path":
             self._text_view("Installation path", [("body", payload["path"])])
-        elif action == "remove-installation":
-            self._remove_installation(payload["name"], payload["installation"])
         elif action == "redeploy-package":
             self._redeploy_package(payload["name"])
         elif action == "repair-package":
@@ -2556,8 +2454,6 @@ class ManagerUI:
         elif action == "back":
             self.detail = None
             self.focus = "content"
-        elif action == "uninstall-migrate":
-            self._migrate_uninstall(payload["name"])
         elif action == "toggle-feature":
             self._toggle_feature(payload["id"])
         elif action == "toggle-component":
@@ -2568,8 +2464,6 @@ class ManagerUI:
             self._maintenance_action("update")
         elif action == "review-clean":
             self._maintenance_action("clean")
-        elif action == "review-relocate":
-            self._maintenance_action("relocate")
         elif action == "review-uninstall":
             self._maintenance_action("uninstall")
 
@@ -2805,10 +2699,6 @@ class ManagerUI:
             return "~/" + str(path.relative_to(home))
         return str(path)
 
-    def _install_package(self, name):
-        self._set_notice("Install packages by enabling the feature or language component "
-                         "that requires them", "hint")
-
     def _redeploy_package(self, name):
         if self._dirty():
             self._set_notice("Apply or discard staged changes before redeploying a package",
@@ -2824,21 +2714,6 @@ class ManagerUI:
             return
         self._operation_review({"kind": "repair", "names": [name]},
                                "Repair " + name)
-
-    def _removal_request(self, name):
-        if self._dirty():
-            self._set_notice("Apply or undo staged changes before removing packages", "warning")
-            return None
-        return {"kind": "package-uninstall", "name": name,
-                "base": self._config_digest()}
-
-    def _uninstall_package(self, name):
-        self._set_notice("Per-package removal is unavailable; disable its feature or component "
-                         "and run Clean Up", "hint")
-
-    def _remove_installation(self, name, installation):
-        self._set_notice("Per-installation removal is unavailable; disable the feature or component "
-                         "and run Clean Up", "hint")
 
     def _package_detail_blocks(self, name):
         data = self._inventory()
@@ -2895,12 +2770,6 @@ class ManagerUI:
                 if candidate.get("path"):
                     blocks.append(self._block("action", action="provider-path",
                                               id=candidate["path"], path=candidate["path"], indent=2))
-                if (name not in self.catalog.core and (backend == "Mason"
-                        or backend == "Official Release" and owner == "renormterm")):
-                    blocks.append(self._block(
-                        "action", label=f"Remove {backend} Installation", button=True,
-                        role="error", indent=2, action="remove-installation", name=name,
-                        installation=renorm_maintenance.package_installation(candidate)))
         else:
             blocks.append(self._block("note", text="No active provider"))
         if policy.get("exception"):
@@ -2961,19 +2830,6 @@ class ManagerUI:
         external = (record.get("ownership") not in ("renormterm",)
                     and record.get("source") in ("shared", "system"))
         blocks.append(self._block("section", text="Package Actions"))
-        if not installed and not core:
-            blocks.append(self._block("action", label="Install", button=True,
-                                      action="install-package", name=name))
-        if installed and not core:
-            blocks.append(self._block("action", label="Uninstall Package", button=True,
-                                      action="uninstall-package", name=name,
-                                      role="error"))
-        capabilities = record["policy"].get("capabilities", {})
-        if (record["installed"] and name in self._deps().releases
-                and any(capabilities.get(target) and record["source"] != target
-                        for target in ("shared", "private"))):
-            blocks.append(self._block("action", label="Migrate", button=True,
-                                      action="migrate", name=name))
         if (record.get("needs_update") and name in self._deps().releases
                 and not record.get("damaged")
                 and record.get("ownership") == "renormterm"):
@@ -2987,17 +2843,16 @@ class ManagerUI:
                                           action="repair-package", name=name))
             elif record.get("backend") == "Mason":
                 blocks.append(self._block(
-                    "note", text="This Mason package is not RenormTerm-owned. It can be "
-                                 "removed explicitly but cannot be repaired automatically."))
+                    "note", text="This Mason package is not RenormTerm-owned and cannot be "
+                                 "repaired automatically. Review it with Recheck or reinstall it."))
         if external:
             blocks.append(self._block(
-                "note", text="This package is managed outside RenormTerm. Uninstall disables "
-                             "the affected RenormTerm components; the external installation "
-                             "is not deleted."))
+                "note", text="This package is managed outside RenormTerm. Change its policy or "
+                             "enable/disable the affected component instead of removing it here."))
         if core:
             blocks.append(self._block(
-                "note", text="Core packages are required by RenormTerm and cannot be "
-                             "uninstalled independently."))
+                "note", text="Runtime-core packages are required by RenormTerm and are not "
+                             "removed individually."))
         blocks.append(self._block("action", label="Back", button=True, action="back"))
         return blocks
 
@@ -3150,8 +3005,6 @@ class ManagerUI:
             return
         payload = rows[state["index"]].get("payload") or {}
         name = payload.get("name") if payload.get("kind") == "package" else None
-        record = ((self._inventory() or {}).get("by_name") or {}).get(name) or {}
-        available = bool(record.get("installed") or record.get("unverified"))
         if key == "p" and name:
             self._open_detail(payload)
             rows = self._rows()
@@ -3159,10 +3012,6 @@ class ManagerUI:
                           if (row.get("payload") or {}).get("action") == "select-provider"), None)
             if index is not None:
                 self._current_state().update(index=index, id=self._block_id(rows[index]))
-        elif key == "m" and name:
-            self._migrate_tool(name)
-        elif key in ("d", "u") and name and available:
-            self._uninstall_package(name)
 
     def _python_picker(self):
         report = (self._status() or {}).get("python") or {}
@@ -3201,29 +3050,6 @@ class ManagerUI:
         self._set_notice("Python Runtime: " + candidate["path"] + " (staged)")
         self._rows_cache.clear()
 
-    def _migrate_tool(self, name):
-        if self._dirty():
-            self._set_notice("Apply or discard staged changes before migrating dependencies", "warning")
-            return
-        deps = self._deps()
-        if name in self.catalog.mason or name not in deps.releases:
-            self._set_notice("Migration is available only for catalogued release-backed tools",
-                             "warning")
-            return
-        entry = (self._tool_entries(self.base_config)[0].get(name) or {})
-        options = self._migration_targets(name, entry)
-        if not options:
-            self._set_notice("No migration target is available", "warning")
-            return
-        target = self._modal("Migrate " + name,
-                             ["Choose the copy to keep. The other verified copy is removed "
-                              "by the existing migration transaction."],
-                             options, default="cancel", dangerous=True)
-        if target is None:
-            return
-        self._operation_review({"kind": "migration", "targets": {name: target}},
-                               "Migrate " + name)
-
     def _maintenance_action(self, action):
         if action == "update":
             selected = sorted(getattr(self, "_update_selected", set()))
@@ -3239,13 +3065,6 @@ class ManagerUI:
                 self._set_notice("Select at least one cleanable item", "warning")
                 return
             self._operation_review({"kind": "clean", "paths": selected}, "Clean up")
-        elif action == "relocate":
-            selected = sorted(getattr(self, "_relocate_selected", set()))
-            if not selected:
-                self._set_notice("Select at least one shared release", "warning")
-                return
-            self._operation_review({"kind": "relocation", "names": selected},
-                                   "Relocate shared releases")
         elif action == "uninstall":
             selected = sorted(getattr(self, "_uninstall_selected", set()))
             if not selected:
@@ -3254,27 +3073,17 @@ class ManagerUI:
             if {"runtime", "config"} & set(selected):
                 self._set_notice("Run the full uninstall from an external terminal", "warning")
                 return
-            shared = sorted(getattr(self, "_uninstall_shared", set()))
             request = {"kind": "uninstall", "remove": selected,
                        "keep": sorted(set(renorm_maintenance.CATEGORIES) - set(selected)),
                        "remove_shared": shared}
             self._operation_review(request, "Uninstall")
 
-    def _migrate_uninstall(self, name):
-        if self._dirty():
-            self._set_notice("Apply or discard staged changes before migrating", "warning")
-            return
-        if not any(target == "shared" for target, _label in self._migration_targets(name)):
-            self._set_notice("No shared migration target is available for " + name, "warning")
-            return
-        self._operation_review({"kind": "migration", "targets": {name: "shared"}},
-                               "Migrate " + name + " to Shared")
     # -- apply flows -------------------------------------------------------
 
     def _review_label(self):
         if (not self._dirty() and self.base_snapshot is not None and self.detail is None
                 and self.section in (("maintenance", "update"), ("maintenance", "clean"),
-                                     ("maintenance", "relocate"), ("maintenance", "uninstall"))):
+                                     ("maintenance", "uninstall"))):
             return "Review Maintenance"
         return "Review & Apply"
 

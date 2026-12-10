@@ -51,9 +51,9 @@ what is installed.
 
 | Layer | Responsibility |
 | --- | --- |
-| Configuration | `config.json` under the XDG config directory records presets, enabled features and languages, dependency policy overrides, retained tools, and Python selection. It is validated and written atomically under a lock. |
-| Catalog | `deps/catalog.json` declares core tools, feature and language tools, Mason packages and presets. It expands a configuration into required tools, including retained tools and their runtime dependencies. |
-| Policy | Resolves the effective `auto`, `shared` or `private` provider per tool from the configuration default, explicit overrides, supported providers and existing candidates. An explicit choice is preserved; an unsupported global default falls back to Auto only for that tool. |
+| Configuration | `config.json` under the XDG config directory records presets, enabled features and languages, Private/Shared dependency overrides, and Python selection. It is validated and written atomically under a lock. |
+| Catalog | `deps/catalog.json` declares runtime-core, install/build prerequisites, optional shell tools, feature and language tools, Mason packages and presets. Installer requirements include prerequisites; startup validation uses only runtime requirements. |
+| Policy | Resolves the effective `private` or `shared` provider per tool from the configuration default and explicit overrides. Installation capabilities are observed separately from configured policy. |
 | Inventory | Joins catalog requirements, runtime observations, package records and saved selections into the package list shown in the Manager. Requirements determine usage and the target provider; they do not rewrite what was observed on disk. |
 
 These records answer different questions and are deliberately separate:
@@ -93,12 +93,12 @@ its journal, token and backup identity prove that restoration is safe.
 Ambiguous evidence is retained and reported in Diagnostics rather than
 guessed at.
 
-`renorm manage clean` and Manager Clean Up skip private tools and Mason packages in
-the required closure, including retained tools and the runtime dependencies
-they pull in. Manual Mason packages and shared tools with external ownership
-are kept with a notice. `renorm manage clean --remove-mason NAME` explicitly requests
-removal. The package stays protected until its feature, component or
-retention requirement is released.
+`renorm manage clean` and Manager Clean Up remove only unused
+RenormTerm-owned private tools and managed Mason packages after activity and
+transaction checks. Required dependencies, active consumers, unverifiable
+ownership evidence and external Shared installations are protected.
+`renorm manage clean --remove-mason NAME` explicitly requests removal of one
+managed package.
 
 ## Workspace components
 

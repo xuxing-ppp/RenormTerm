@@ -7,7 +7,8 @@ end
 local features = load_features()
 local path = features.config_path()
 vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p", 448)
-local status_path = (vim.env.RENORM_STATE or "") .. "/validation.json"
+local status_path = (vim.env.RENORM_STATE or "") .. "/validation/" .. vim.env.RENORM_VALIDATION_CONTEXT .. ".json"
+vim.fn.mkdir(vim.fn.fnamemodify(status_path, ":h"), "p", 448)
 local catalog = vim.json.decode(table.concat(vim.fn.readfile(root .. "/deps/catalog.json"), "\n"))
 local components = {}
 for _, language in ipairs(catalog.languages or {}) do

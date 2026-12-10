@@ -584,7 +584,8 @@ def deploy_locked(app, source, metadata, options, maintenance):
                     and not runtime_compatible(app, migrated, selection)):
                 raise RuntimeError(
                     "Migrated dependency policy requires different runtime targets. "
-                    "Repair the runtime with 'renorm manage install' before migrating.")
+                    "Run 'renorm manage install --migrate-legacy' first to migrate the "
+                    "configuration and reconcile the runtime, then retry this migration.")
     if not options.dry_run:
         stage(app, source, metadata, dry_run=True)
     if not options.dry_run and not options.yes and (current or options.local):
@@ -763,7 +764,7 @@ def runtime_compatible(app, config, selection):
     if not isinstance(selection, dict) or not isinstance(selection.get("selected"), dict):
         return False
     deps = renorm_deps.Dependencies(app)
-    required = deps.catalog.required_tools(config, "darwin" if app.host.DARWIN else "linux")
+    required = deps.catalog.runtime_tools(config, "darwin" if app.host.DARWIN else "linux")
     choices = selection["selected"]
     try:
         with deps.observation():
@@ -777,7 +778,7 @@ def runtime_compatible(app, config, selection):
                 path = Path(value) if Path(value).is_absolute() else app.RUNTIME_DATA / value
                 if not path.is_file() or not os.access(path, os.X_OK) or deps.check(name, path)[1]:
                     return False
-                policy = deps.policy_resolution(config, name)["effective"]
+                policy = deps.configured_policy(config, name)
                 if bool(deps.managed_resolved(path)) != (policy == "private"):
                     return False
                 if path.resolve() != deps.resolve_target(name, config).resolve():
@@ -794,7 +795,7 @@ def runtime_compatible(app, config, selection):
                 if not value:
                     return False
                 path = Path(value) if Path(value).is_absolute() else app.RUNTIME_DATA / value
-                policy = deps.policy_resolution(config, name)["effective"]
+                policy = deps.configured_policy(config, name)
                 if bool(deps.managed_resolved(path)) != (policy == "private"):
                     return False
                 probe = deps._mason_probe if path.is_relative_to(app.RUNTIME_DATA) else deps.external_mason_probe
@@ -860,7 +861,7 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
             if settings.plan_blockers:
                 raise RuntimeError("; ".join(settings.plan_blockers))
             saved = deps.saved()
-            required = deps.catalog.required_tools(config, "darwin" if app.host.DARWIN else "linux")
+            required = deps.catalog.runtime_tools(config, "darwin" if app.host.DARWIN else "linux")
             for name, value in saved.get("selected", {}).items():
                 if name not in required and isinstance(value, str):
                     selected.setdefault(name, app.RUNTIME_DATA / value)

@@ -48,7 +48,7 @@ The existing `deployment.json` records the active application, links and
 Python runtime. A checkout installation that was not migrated keeps its
 application files under the checkout.
 
-### Minimal preset and Auto policy
+### Minimal preset and dependency policies
 
 A fresh configuration starts with the **Minimal** preset: the core workspace,
 file operations, temporary terminals and Markdown preview. Use
@@ -56,11 +56,10 @@ file operations, temporary terminals and Markdown preview. Use
 persistent terminals, or `--preset full` for all catalog features and language
 components. Persistent terminals depend on tmux and remain optional.
 
-The default dependency policy is **Auto**. It reuses a compatible shared tool
-where allowed, then prefers a private release or Mason package. An ordinary
-tool without a private release can use a supported system package manager.
-Existing saved policies and selections are preserved, and Manager Packages can
-set a policy for an individual tool. See [Dependency choices](#dependency-choices).
+**Private** is the default for tools with a RenormTerm release or Mason package;
+other tools use **Shared**. Existing policy overrides and selections are
+preserved, and Manager Packages can set Private or Shared for an individual
+tool. See [Dependency choices](#dependency-choices).
 
 The installer prints the tools it found, their compatibility and the proposed
 changes. Add `--dry-run` to review without applying. An unattended install that
@@ -274,27 +273,60 @@ still use the existing managed transactions.
 ## Install strategies
 
 ```bash
-# Automatic selection (default for fresh installations)
 ./bin/renorm manage install
-
-# Prefer shared dependencies
-./bin/renorm manage install --shared
-
-# Use private dependencies
-./bin/renorm manage install --private
+./bin/renorm manage install --dep lazygit=shared --dry-run
 ```
 
-Auto is the default for a fresh installation. It reuses compatible shared
-tools where allowed, then prefers a private release or Mason; an ordinary
-tool without a private release can use a supported system package manager.
-Available providers depend on the platform and each tool's compatibility.
-Existing saved policies are retained, and Manager Packages can set a Policy
-for an individual tool.
+Private is the default for a tool with a RenormTerm release or Mason package;
+Shared is the default for other tools. Available choices depend on the platform
+and each tool's compatibility. Existing saved policies are retained, and
+Manager Packages can set Private or Shared for an individual tool.
 
-Shared policy prefers an existing compatible tool, then a supported system
-package manager, then a checksum-verified official release. Homebrew or APT is
-used when available and the candidate meets the compatibility requirements.
-Install Homebrew separately if you want to use its formulas.
+Shared means a compatible user-owned installation. RenormTerm verifies and
+executes it but never installs, updates, relocates or removes it. Private means
+a pinned RenormTerm release or an owned Mason package.
+
+## Validation, Recheck and feature availability
+
+Workspace and editor startup verify the dependencies needed by the enabled
+features and components. Each execution context has its own cached validation
+status; one workspace cannot consume another workspace's results. Private
+releases require a recorded target, a matching installed pin and the verified
+content signature. Mason tools require a recorded receipt matching the pinned
+version and RenormTerm ownership. Shared tools must match the actual execution
+wrapper.
+
+A missing or incompatible optional dependency disables only its dependent
+feature or language component. A missing runtime-core dependency produces an
+actionable startup error. Do not edit the validation cache manually. After
+changing an installation, run:
+
+```sh
+renorm manage doctor
+renorm manage doctor --recheck
+```
+
+`--recheck` ignores cached behavioural probes. Probe failures are bounded and
+transient failures are not retained as stable incompatibilities.
+
+## Explicit legacy migration
+
+Ordinary install, upgrade and deployment reject a legacy v1 dependency
+configuration. Back up the configuration and state directories, review the
+migration, then opt in explicitly:
+
+```sh
+renorm manage install --migrate-legacy --dry-run
+renorm manage install --migrate-legacy
+renorm manage deploy --migrate-legacy
+```
+
+The migration writes configuration v2 only as part of the reviewed transaction.
+If a checkout migration reports a runtime-policy mismatch, run
+`renorm manage install --migrate-legacy` first, then retry the checkout
+migration. Direct upgrades from v0.1.0 and cross-format rollback are
+unsupported; install the current release with the documented migration path
+instead.
 
 ## Dependency choices
 
@@ -322,25 +354,18 @@ configuration lives at `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/config.json
 
 | Policy | How the installer handles dependencies |
 | --- | --- |
-| Auto | Fresh configuration default. Reuses compatible shared tools where allowed, then prefers a private release or Mason. An ordinary tool without a private release can use a supported system package manager. |
-| Shared | Reuses a compatible external tool, or installs through APT, Homebrew or a checksum-verified shared release where supported. |
-| Private | Uses a compatible private release or Mason package. APT and Homebrew are shared backends. |
-| Manual | Prints instructions for missing tools. Provide the tools, then rerun the installer. |
+| Private | Uses a pinned RenormTerm release or owned Mason package. |
+| Shared | Reuses a compatible external tool. RenormTerm never installs, updates, relocates or removes Shared software. |
 
-Use `--shared`, `--private` or `--manual` to set the default and request it
-for the current install. Use `--dep NAME=auto|shared|private|manual` to override
-individual tools. Without a mode flag, a saved Shared or Private default
-falls back to Auto where unsupported. Per-tool overrides remain explicit.
-Use Auto for mixed system and private tools. For example,
-`./bin/renorm manage install --dep lazygit=shared` requests a shared Lazygit.
-For an unattended install that adds dependencies, pass an explicit preset,
-mode or selection override.
+Use `--dep NAME=shared|private` to override individual tools. Unsupported,
+missing or unjustified overrides are rejected or removed during configuration
+validation. For an unattended install that adds dependencies, pass an explicit
+preset or selection override.
 
-For C/C++ support, Auto can reuse an existing clangd 21 or newer after checking
-it against C and C++ compilation databases. This includes Xcode or Homebrew
-LLVM on macOS and versioned system executables on Ubuntu. Use **Migrate**
-in Manager Packages to review a provider switch when available. An explicit
-Private choice keeps clangd on the Mason backend.
+For C/C++ support, a Shared clangd 21 or newer is validated against C and C++
+compilation databases. This includes Xcode or Homebrew LLVM on macOS and
+versioned system executables on Ubuntu. An explicit Private choice keeps clangd
+on the Mason backend.
 
 Official shared releases are installed under `~/.local/opt/<tool>/` and linked
 from `~/.local/bin/<tool>`. They do not depend on the RenormTerm checkout or
@@ -445,18 +470,14 @@ Review disposable items and their sizes with `renorm manage clean --dry-run`. Cl
 removes unused private release tools and unused Mason packages whose
 ownership record matches an unchanged receipt, along with incomplete runtime
 swaps, rebuildable caches and rotated logs. `renorm manage clean --select PATH`
-removes only items from a reviewed plan. Manual or unverified Mason
-packages, shared tools and user data are retained. Cleanup also protects
-packages required by enabled features or components, retained packages and
-their runtime dependencies. Live Zellij sessions,
-persistent terminals, private backends and previews block private and Mason
-removal. Interrupted clean transactions are recovered on the next run.
-Manual or unverified Mason packages can be inspected but are never removed by
-the general clean pass. Remove one explicitly after reviewing it with
-`renorm manage clean --remove-mason NAME --dry-run`; the normal command asks for
-confirmation, or use `--yes` in a reviewed script. A package required by a
-feature, component or retained package stays protected until that requirement
-is released.
+removes only items from a reviewed plan. Unverifiable or manual Mason
+packages, external Shared tools and user data are retained. Cleanup protects
+packages required by enabled features or components and their runtime
+dependencies. Live Zellij sessions, persistent terminals, private backends and
+previews block private and Mason removal. Interrupted clean transactions are
+recovered on the next run. A managed Mason package can be removed explicitly
+with `renorm manage clean --remove-mason NAME --dry-run` after reviewing it;
+the normal command asks for confirmation, or use `--yes` in a reviewed script.
 
 ## Uninstall and data retention
 
@@ -470,9 +491,8 @@ Add `--remove recovery`, `--remove config` or `--remove ownership` to remove
 those categories explicitly. `--keep runtime`, `--keep cache` and
 `--keep state` retain individual categories. Scripts can use
 `--confirm-remove-recovery` to request removal of recovery data. Manual or
-unverified Mason packages block runtime removal, whether or not a deployment
-manifest exists, until `--remove manual-mason` explicitly authorizes their
-deletion. Without a deployment manifest, only explicitly requested categories
+unverifiable Mason ownership blocks runtime removal until the evidence is
+resolved. Without a deployment manifest, only explicitly requested categories
 are removed. `--keep` takes precedence over `--remove`. Using `--keep links`
 also preserves the recorded Bash hook and deployment manifest.
 
@@ -487,14 +507,6 @@ managed `bin/renorm manage uninstall` to retry the final removal.
 Remove any manually added shell integration yourself, including the zsh line
 above. Uninstall removes an unchanged Bash hook recorded by the installer.
 Review shell startup files for older installs without a hook record.
-
-Before uninstalling, private releases can be migrated to verified shared
-copies in the same safe transaction:
-
-```bash
-renorm manage uninstall --dry-run --migrate typst=shared
-renorm manage uninstall --migrate typst=shared
-```
 
 Preview removal of recorded shared additions with
 `renorm manage uninstall --dry-run --remove-shared NAME`. Repeat `--remove-shared`

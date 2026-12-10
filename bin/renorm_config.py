@@ -53,6 +53,8 @@ class Catalog:
         self.data = data
         self.groups = {item["id"]: item for item in data.get("groups", [])}
         self.core = list(data.get("core", []))
+        self.install = list(data.get("install", []))
+        self.optional = list(data.get("optional", []))
         self.features = {item["id"]: item for item in data.get("features", [])}
         self.languages = {item["id"]: item for item in data.get("languages", [])}
         self.mason = dict(data.get("mason", {}))
@@ -77,8 +79,9 @@ class Catalog:
         components = {tool for language in self.languages.values()
                       for tools in language.get("components", {}).values()
                       for tool in tools}
-        return (set(self.core) | {tool for feature in self.features.values()
-                                  for tool in feature.get("tools", [])}
+        return (set(self.core) | set(self.install) | set(self.optional)
+                | {tool for feature in self.features.values()
+                   for tool in feature.get("tools", [])}
                 | components | set(self.mason) | runtime)
 
     def component_meta(self, identifier, role):
@@ -135,6 +138,11 @@ class Catalog:
         return tools
 
     def required_tools(self, config, platform):
+        return (set(self.core) | set(self.install) | set(self.optional)
+                | self.feature_tools(config, platform)
+                | self.component_tools(config) | self.language_runtime(config))
+
+    def runtime_tools(self, config, platform):
         return (set(self.core) | self.feature_tools(config, platform)
                 | self.component_tools(config) | self.language_runtime(config))
 

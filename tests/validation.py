@@ -63,8 +63,19 @@ class ValidationTests(unittest.TestCase):
         path.chmod(0o755)
         return path
 
+    def save_evidence(self, name, path):
+        deps = renorm_deps.Dependencies(self.app)
+        receipt = self.runtime / "dependencies.json"
+        saved = json.loads(receipt.read_text()) if receipt.is_file() else {}
+        saved.setdefault("selected", {})[name] = str(path.relative_to(self.runtime))
+        saved.setdefault("verified", {})[name] = renorm_deps.signature(path)
+        saved.setdefault("releases", {})[name] = deps.releases[name]["sha256"]
+        receipt.write_text(json.dumps(saved))
+
     def private(self, name):
-        return self.tool(self.runtime / "tools" / name / name, f"{name} 1.0")
+        path = self.tool(self.runtime / "tools" / name / name, f"{name} 1.0")
+        self.save_evidence(name, path)
+        return path
 
     def validate(self, names=None, **options):
         return renorm_validation.validate_startup(
@@ -80,9 +91,9 @@ class ValidationTests(unittest.TestCase):
         })
 
     def test_cache_hit_miss_invalidation_and_explicit_recheck(self):
-        self.private("fzf")
+        self.private("rg")
         calls = []
-        result = ("fzf 0.75.0", "")
+        result = ("rg 0.75.0", "")
 
         def check(deps, name, path, env=None):
             calls.append(name)
@@ -90,51 +101,50 @@ class ValidationTests(unittest.TestCase):
 
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
                           side_effect=check):
-            first = self.validate({"fzf"})
-            second = self.validate({"fzf"})
-            self.assertFalse(first["tools"]["fzf"]["cached"])
-            self.assertTrue(second["tools"]["fzf"]["cached"])
-            self.assertEqual(calls, ["fzf"])
-            self.private("fzf").write_text("#!/bin/sh\nexit 0\n")
-            self.private("fzf").chmod(0o755)
-            third = self.validate({"fzf"})
-            self.assertFalse(third["tools"]["fzf"]["cached"])
-            self.assertEqual(calls, ["fzf", "fzf"])
-            self.validate({"fzf"}, recheck=True)
-            self.assertEqual(calls, ["fzf", "fzf", "fzf"])
+            first = self.validate({"rg"})
+            second = self.validate({"rg"})
+            self.assertFalse(first["tools"]["rg"]["cached"])
+            self.assertTrue(second["tools"]["rg"]["cached"])
+            self.assertEqual(calls, ["rg"])
+            self.private("rg")
+            third = self.validate({"rg"})
+            self.assertFalse(third["tools"]["rg"]["cached"])
+            self.assertEqual(calls, ["rg", "rg"])
+            self.validate({"rg"}, recheck=True)
+            self.assertEqual(calls, ["rg", "rg", "rg"])
 
     def test_corrupt_cache_is_ignored_and_does_not_block_validation(self):
-        self.private("fzf")
+        self.private("rg")
         cache = renorm_validation.cache_root(self.app)
         cache.mkdir(parents=True)
         (cache / "damaged.json").write_text("{ invalid")
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
-                          return_value=("fzf 0.75.0", "")) as check:
-            status = self.validate({"fzf"})
-        self.assertTrue(status["tools"]["fzf"]["ok"])
+                          return_value=("rg 0.75.0", "")) as check:
+            status = self.validate({"rg"})
+        self.assertTrue(status["tools"]["rg"]["ok"])
         self.assertEqual(check.call_count, 1)
 
     def test_concurrent_writes_keep_unrelated_cache_records(self):
-        self.private("fzf")
         self.private("rg")
+        self.private("fd")
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
                           side_effect=lambda deps, name, path, env=None: (name, "")):
             with ThreadPoolExecutor(max_workers=2) as pool:
-                list(pool.map(lambda name: self.validate({name}), ("fzf", "rg")))
+                list(pool.map(lambda name: self.validate({name}), ("rg", "fd")))
         records = list(renorm_validation.cache_root(self.app).glob("*.json"))
         self.assertGreaterEqual(len(records), 2)
 
     def test_installation_replaced_during_probe_is_discarded(self):
-        path = self.private("fzf")
+        path = self.private("rg")
         deps = renorm_deps.Dependencies(self.app)
 
         def replace(deps, name, target, env=None):
             target.write_text("#!/bin/sh\necho replaced\n")
-            return "fzf 0.75.0", ""
+            return "rg 0.75.0", ""
 
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
                           side_effect=replace):
-            status = renorm_validation.probe_tool(deps, "fzf", path)
+            status = renorm_validation.probe_tool(deps, "rg", path)
         self.assertFalse(status["ok"])
         self.assertIn("changed", status["error"])
         self.assertEqual(list(renorm_validation.cache_root(self.app).glob("*.json")), [])
@@ -172,8 +182,8 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(unavailable, [])
 
     def test_optional_degradation_and_automatic_recovery(self):
-        self.private("fzf")
         self.private("rg")
+        self.private("fd")
         self.config["features"]["pdf_preview"] = True
         failures = {"termpdf"}
 
@@ -202,20 +212,21 @@ class ValidationTests(unittest.TestCase):
                 patch.object(renorm_validation, "probe_tool", side_effect=probe):
             with self.assertRaisesRegex(RuntimeError, "nvim.*renorm manage doctor"):
                 self.validate()
-        status = renorm_validation.load_status(self.app)
+        status = renorm_validation.load_status(
+            self.app, context=os.environ.get("RENORM_VALIDATION_CONTEXT"))
         self.assertEqual(status["status"], "error")
         self.assertTrue(any("nvim" in item for item in status["core_errors"]))
 
     def test_shared_policy_selects_the_shared_target(self):
-        private = self.private("fzf")
-        shared = self.tool(self.public / "fzf", "fzf 0.75.0")
-        self.config["dependencies"]["overrides"]["fzf"] = "shared"
+        private = self.private("rg")
+        shared = self.tool(self.public / "rg", "rg 0.75.0")
+        self.config["dependencies"]["overrides"]["rg"] = "shared"
         with patch.dict(os.environ, {"PATH": str(self.public)}), \
                 patch.object(renorm_deps.Dependencies, "check", autospec=True,
-                             return_value=("fzf 0.75.0", "")):
-            status = self.validate({"fzf"})
-        self.assertEqual(status["tools"]["fzf"]["target"], str(shared))
-        self.assertNotEqual(status["tools"]["fzf"]["target"], str(private))
+                             return_value=("rg 0.75.0", "")):
+            status = self.validate({"rg"})
+        self.assertEqual(status["tools"]["rg"]["target"], str(shared))
+        self.assertNotEqual(status["tools"]["rg"]["target"], str(private))
 
     def mason(self, name, version, executable=None):
         executable = executable or self.catalog.mason[name]["executable"]
@@ -225,8 +236,18 @@ class ValidationTests(unittest.TestCase):
             self.tool(self.runtime / "mason/bin" / info["version_executable"], version)
         package = self.runtime / "mason/packages" / name
         package.mkdir(parents=True)
-        (package / "mason-receipt.json").write_text(json.dumps({
+        receipt = package / "mason-receipt.json"
+        receipt.write_text(json.dumps({
             "source": {"id": f"pkg:github/example/{name}@{version}"}}))
+        records_path = self.app.STATE / "dependencies.json"
+        records_path.parent.mkdir(parents=True, exist_ok=True)
+        records = json.loads(records_path.read_text()) if records_path.is_file() else {}
+        records.setdefault("mason", {})[name] = {
+            "source": f"pkg:github/example/{name}@{version}",
+            "version": version,
+            "receipt_sha256": renorm_deps.file_digest(receipt),
+        }
+        records_path.write_text(json.dumps(records))
         return binary
 
     def test_private_mason_tool_enables_live_preview_consumer(self):
@@ -243,7 +264,7 @@ class ValidationTests(unittest.TestCase):
         nvim = shutil.which("nvim")
         if nvim is None:
             return
-        config_dir = self.base / "editor-config/renormterm/nvim"
+        config_dir = self.base / "editor-config/renormterm"
         config_dir.mkdir(parents=True)
         config = self.catalog.default_config()
         config["features"]["typst_preview"] = True
@@ -256,7 +277,7 @@ class ValidationTests(unittest.TestCase):
         renorm_validation.write_status(SimpleNamespace(STATE=state), status)
         env = dict(os.environ, RENORM_ROOT=str(ROOT), RENORM_STATE=str(state),
                    RENORM_VALIDATION_CONTEXT=status["context"],
-                   XDG_CONFIG_HOME=str(config_dir.parent.parent),
+                   XDG_CONFIG_HOME=str(config_dir.parent),
                    XDG_STATE_HOME=str(state), XDG_RUNTIME_DIR=str(self.base / "run"),
                    NVIM_APPNAME="renormterm/nvim")
         result = subprocess.run(
@@ -288,17 +309,16 @@ class ValidationTests(unittest.TestCase):
         self.assertTrue(status["features"]["typst_preview"])
 
     def test_validated_target_must_match_execution_wrapper(self):
-        self.private("fzf")
-        old = self.tool(self.runtime / "tools/fzf/old", "fzf 0.1.0")
+        self.private("rg")
+        old = self.tool(self.runtime / "tools/rg/old", "rg 0.1.0")
         commands = self.runtime / "commands"
         commands.mkdir()
-        (commands / "fzf").write_text(renorm_deps.command_script("fzf", str(old)))
-        (commands / "fzf").chmod(0o755)
+        (commands / "rg").write_text(renorm_deps.command_script("rg", str(old)))
+        (commands / "rg").chmod(0o755)
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
-                          return_value=("fzf 0.75.0", "")):
-            status = self.validate({"fzf"})
-        self.assertFalse(status["tools"]["fzf"]["ok"])
-        self.assertIn("execution target", status["tools"]["fzf"]["error"])
+                          return_value=("rg 0.75.0", "")):
+            with self.assertRaisesRegex(RuntimeError, "execution target"):
+                self.validate({"rg"})
 
     def test_feature_requires_and_component_order_are_respected(self):
         self.config["features"]["github"] = True
@@ -338,33 +358,33 @@ class ValidationTests(unittest.TestCase):
         self.assertFalse(status["components"]["python"]["lsp"])
 
     def test_structurally_invalid_cache_record_is_ignored(self):
-        path = self.private("fzf")
+        path = self.private("rg")
         deps = renorm_deps.Dependencies(self.app)
-        before = renorm_validation.identity(deps, "fzf", path)
-        key = renorm_validation._key(deps, "fzf", before, "check")
+        before = renorm_validation.identity(deps, "rg", path)
+        key = renorm_validation._key(deps, "rg", before, "check")
         cache = renorm_validation.cache_root(self.app)
         cache.mkdir(parents=True)
         (cache / (key + ".json")).write_text(json.dumps({
             "version": 2, "revision": 2, "identity": before, "env": {},
             "stable": True}))
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
-                          return_value=("fzf 0.75.0", "")) as check:
-            status = renorm_validation.probe_tool(deps, "fzf", path)
+                          return_value=("rg 0.75.0", "")) as check:
+            status = renorm_validation.probe_tool(deps, "rg", path)
         self.assertTrue(status["ok"])
         self.assertEqual(check.call_count, 1)
 
     def test_cache_write_and_prune_failures_do_not_block_validation(self):
-        path = self.private("fzf")
+        path = self.private("rg")
         deps = renorm_deps.Dependencies(self.app)
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
-                          return_value=("fzf 0.75.0", "")), \
+                          return_value=("rg 0.75.0", "")), \
                 patch.object(renorm_validation, "_atomic_write", side_effect=OSError("full")):
-            status = renorm_validation.probe_tool(deps, "fzf", path)
+            status = renorm_validation.probe_tool(deps, "rg", path)
         self.assertTrue(status["ok"])
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
-                          return_value=("fzf 0.75.0", "")), \
+                          return_value=("rg 0.75.0", "")), \
                 patch.object(renorm_validation, "_prune", side_effect=OSError("busy")):
-            status = renorm_validation.probe_tool(deps, "fzf", path)
+            status = renorm_validation.probe_tool(deps, "rg", path)
         self.assertTrue(status["ok"])
 
     def test_cache_tracks_release_companion_and_private_integrity(self):
@@ -379,7 +399,8 @@ class ValidationTests(unittest.TestCase):
         second = renorm_validation.identity(deps, "termpdf", entry)
         self.assertNotEqual(first["companions"], second["companions"])
         saved = {"selected": {"termpdf": "tools/termpdf/termpdf"},
-                 "verified": {"termpdf": {"digest": "wrong"}}, "releases": {}}
+                 "verified": {"termpdf": {"digest": "wrong"}},
+                 "releases": {"termpdf": deps.releases["termpdf"]["sha256"]}}
         with patch.object(renorm_deps.Dependencies, "saved", return_value=saved):
             error = renorm_validation._private_integrity(deps, "termpdf", entry)
         self.assertIn("content changed", error)
@@ -398,15 +419,25 @@ class ValidationTests(unittest.TestCase):
         self.assertIn("git", editor)
 
     def test_relative_execution_wrapper_matches_validated_target(self):
-        self.private("fzf")
+        self.private("rg")
         commands = self.runtime / "commands"
         commands.mkdir()
-        (commands / "fzf").write_text(renorm_deps.command_script("fzf", "tools/fzf/fzf"))
-        (commands / "fzf").chmod(0o755)
+        (commands / "rg").write_text(renorm_deps.command_script("rg", "tools/rg/rg"))
+        (commands / "rg").chmod(0o755)
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
-                          return_value=("fzf 0.75.0", "")):
-            status = self.validate({"fzf"})
-        self.assertTrue(status["tools"]["fzf"]["ok"], status["tools"]["fzf"])
+                          return_value=("rg 0.75.0", "")):
+            status = self.validate({"rg"})
+        self.assertTrue(status["tools"]["rg"]["ok"], status["tools"]["rg"])
+
+    def test_private_release_integrity_fails_closed_without_evidence(self):
+        self.config["features"]["pdf_preview"] = True
+        self.private("termpdf")
+        (self.runtime / "dependencies.json").unlink()
+        with patch.object(renorm_deps.Dependencies, "check", autospec=True,
+                          return_value=("termpdf 1.0", "")):
+            status = self.validate({"termpdf"})
+        self.assertFalse(status["tools"]["termpdf"]["ok"])
+        self.assertIn("installation record is missing", status["tools"]["termpdf"]["error"])
 
     def test_mason_receipt_must_match_pinned_version(self):
         self.config["features"]["typst_preview"] = True
@@ -436,68 +467,103 @@ class ValidationTests(unittest.TestCase):
         self.assertTrue(second["tools"]["tinymist"]["cached"])
         self.assertEqual(calls, ["tinymist"])
 
+    def test_independent_contexts_keep_their_own_consumers(self):
+        import shutil
+        import subprocess
+        nvim = shutil.which("nvim")
+        if nvim is None:
+            self.skipTest("Neovim is required for the context integration test")
+        state = self.base / "context-state"
+        config_dir = self.base / "context-config/renormterm"
+        config_dir.mkdir(parents=True)
+        config = self.catalog.default_config()
+        config["features"]["pdf_preview"] = True
+        path = config_dir / "config.json"
+        path.write_text(json.dumps(config, indent=2) + "\n")
+        digest = __import__("hashlib").sha256(path.read_bytes().rstrip(b"\n")).hexdigest()
+        app = SimpleNamespace(STATE=state)
+        for context, available in (("context-a", True), ("context-b", False)):
+            renorm_validation.write_status(app, {
+                "version": 2, "config": digest, "context": context,
+                "environment": {}, "targets": {}, "platform": "linux",
+                "status": "ok", "features": {"pdf_preview": available},
+                "components": {}, "tools": {},
+            })
+        for context, expected in (("context-a", "on"), ("context-b", "off")):
+            env = dict(os.environ, RENORM_ROOT=str(ROOT), RENORM_STATE=str(state),
+                       RENORM_VALIDATION_CONTEXT=context,
+                       RENORM_TEST_EXPECT=expected,
+                       XDG_CONFIG_HOME=str(config_dir.parent),
+                       XDG_STATE_HOME=str(state), XDG_RUNTIME_DIR=str(self.base / "run"),
+                       NVIM_APPNAME="renormterm/nvim")
+            result = subprocess.run(
+                [nvim, "--headless", "-i", "NONE", "-n", "-u", "NONE",
+                 "-l", str(ROOT / "tests/context-features.lua")],
+                env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_configuration_change_during_validation_is_not_published(self):
-        self.private("fzf")
+        self.private("rg")
         config_path = self.config_dir / "config.json"
 
         def probe(deps, name, path, recheck=False):
             config = dict(self.config)
             config["preset"] = "recommended"
             config_path.write_text(json.dumps(config))
-            return {"ok": True, "version": "fzf 0.75.0", "error": "",
+            return {"ok": True, "version": "rg 0.75.0", "error": "",
                     "target": str(path), "cached": False}
 
         with patch.object(renorm_validation, "probe_tool", side_effect=probe):
             with self.assertRaisesRegex(RuntimeError, "changed during validation"):
-                self.validate({"fzf"})
+                self.validate({"rg"})
 
     def test_status_context_is_scoped_to_environment(self):
-        self.private("fzf")
+        self.private("rg")
         first_path = self.base / "path-one"
         second_path = self.base / "path-two"
         first_path.mkdir(exist_ok=True)
         second_path.mkdir(exist_ok=True)
         with patch.dict(os.environ, {"PATH": str(first_path)}):
-            first = self.validate({"fzf"})
+            first = self.validate({"rg"})
         with patch.dict(os.environ, {"PATH": str(second_path)}):
-            second = self.validate({"fzf"})
+            second = self.validate({"rg"})
         self.assertNotEqual(first["context"], second["context"])
-        self.assertIsNone(renorm_validation.load_status(
+        self.assertIsNotNone(renorm_validation.load_status(
             self.app, context=first["context"]))
         self.assertIsNotNone(renorm_validation.load_status(
             self.app, context=second["context"]))
-        self.private("fzf")
+        self.private("rg")
         first_path = self.base / "path-one"
         second_path = self.base / "path-two"
         first_path.mkdir(exist_ok=True)
         second_path.mkdir(exist_ok=True)
         with patch.dict(os.environ, {"PATH": str(first_path)}):
-            first = self.validate({"fzf"})
+            first = self.validate({"rg"})
         with patch.dict(os.environ, {"PATH": str(second_path)}):
-            second = self.validate({"fzf"})
+            second = self.validate({"rg"})
         self.assertNotEqual(first["context"], second["context"])
-        self.assertIsNone(renorm_validation.load_status(
+        self.assertIsNotNone(renorm_validation.load_status(
             self.app, context=first["context"]))
         self.assertIsNotNone(renorm_validation.load_status(
             self.app, context=second["context"]))
 
     def test_transient_probe_failures_retry_but_stable_errors_cache(self):
-        path = self.private("fzf")
+        path = self.private("rg")
         deps = renorm_deps.Dependencies(self.app)
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
-                          side_effect=[("fzf 0.75.0", "timed out"),
-                                       ("fzf 0.75.0", "timed out"),
-                                       ("fzf 0.75.0", "timed out"),
-                                       ("fzf 0.75.0", "timed out")]) as check:
-            status = renorm_validation.probe_tool(deps, "fzf", path)
+                          side_effect=[("rg 0.75.0", "timed out"),
+                                       ("rg 0.75.0", "timed out"),
+                                       ("rg 0.75.0", "timed out"),
+                                       ("rg 0.75.0", "timed out")]) as check:
+            status = renorm_validation.probe_tool(deps, "rg", path)
             self.assertFalse(status["ok"])
             self.assertEqual(check.call_count, 2)
-            renorm_validation.probe_tool(deps, "fzf", path)
+            renorm_validation.probe_tool(deps, "rg", path)
             self.assertEqual(check.call_count, 4)
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
-                          return_value=("fzf 0.1.0", "requires >= 0.75")) as check:
-            renorm_validation.probe_tool(deps, "fzf", path)
-            renorm_validation.probe_tool(deps, "fzf", path)
+                          return_value=("rg 0.1.0", "requires >= 0.75")) as check:
+            renorm_validation.probe_tool(deps, "rg", path)
+            renorm_validation.probe_tool(deps, "rg", path)
             self.assertEqual(check.call_count, 1)
 
     def test_python_feature_consumer_uses_validation_status(self):

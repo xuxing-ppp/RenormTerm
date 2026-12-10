@@ -45,10 +45,12 @@ curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.
 Install a specific version with `--version 0.1.0`. Use `--yes` for unattended
 installation. A fresh configuration starts with the **Minimal** preset: the
 core workspace, file operations, temporary terminals and Markdown preview.
-**Auto** is the default dependency policy: it reuses compatible shared tools
-where allowed, then prefers a private release or Mason. Add `--preset
-recommended` for PDF and image previews, the Lazygit panel and persistent
-terminals, or `--preset full` for all catalog features and language components.
+**Private** is the default for tools with a RenormTerm release or Mason
+package; other tools use **Shared**. Private installs are pinned and verified.
+Shared installs remain owned by the user and are never modified or removed by
+RenormTerm. Add `--preset recommended` for PDF and image previews, the Lazygit
+panel and persistent terminals, or `--preset full` for all catalog features and
+language components.
 
 The launcher requires Python 3.11.4 or later with `tarfile` extraction filters.
 On Ubuntu, open a new Bash shell after installing. On macOS, complete the
@@ -116,40 +118,37 @@ The Manager has four pages:
   Enter expands one, Space enables or disables the whole language, and expanded
   Language Server, Formatter and Linter rows can be changed independently.
 - **Packages** shows Package, Policy, Source, Status and Version with a fixed
-  table header. Open an item to see its configured policy, active provider,
-  installation copies, ownership and dependencies. Use Provider Policy to
-  stage a change and Review to see the expected executable path. Select a
-  bracketed path to view the full path. Python Runtime has its own
-  Auto/Explicit selection.
+  table header. Open an item to see the configured Private/Shared policy, active
+  provider, compatibility, ownership, dependencies and actionable problems.
+  Use Provider Policy to stage a supported policy change and Review to see the
+  expected executable path. Select a bracketed path to view the full path.
+  Python Runtime has its own Auto/Explicit selection.
 - **Maintenance** is a concise menu for environment-wide work. Runtime Changes
-  coordinates bulk updates, release pins and plugin/Mason lock synchronization;
-  Diagnostics reports runtime, ownership, dependency and unfinished-transaction
-  problems. Find Duplicates opens the same package details as Packages.
-  Relocate Shared and Clean Up review their affected paths, and Uninstall
-  reviews deployment removal. Run a full uninstall
-  from an external terminal. Cleanup protects active
-  packages, retained packages and their runtime dependencies, manual/unknown
-  Mason packages, and external shared tools.
+  coordinates updates and plugin/Mason lock synchronization; Diagnostics
+  reports runtime, ownership, validation and unfinished-transaction problems.
+  Find Duplicates opens the same package details as Packages. Clean Up reviews
+  unused RenormTerm-owned private tools and managed Mason packages. Uninstall
+  reviews deployment removal and must be run from an external terminal.
+  Cleanup protects active and required dependencies, pending transactions,
+  unverifiable ownership evidence and all external Shared installations.
 
-Disabling a feature or language component leaves its packages installed.
-**Install** in Packages retains the package without enabling a feature.
-**Keep Package** protects an installed optional package and its runtime
-dependencies from cleanup. **Release Retention** removes the keep request.
-Cleanup still protects any package required by an enabled feature or
-component.
+Disabling a feature or language component leaves its verified private packages
+installed until Clean Up removes them. Clean Up only removes genuinely unused
+RenormTerm-owned installations; it never updates, relocates or removes external
+Shared software. Use **Recheck** in Diagnostics or
+`renorm manage doctor --recheck` after changing an installation.
 
-An action under an installed provider removes that specific copy. Removing an
-active copy requires a compatible replacement. **Uninstall Package** reviews
-all dependent features and language components, including ones already
-disabled, plus Retention changes and files in one transaction. Enabled
-dependents are disabled by the confirmed removal; review the listed impact
-before applying. External package managers keep ownership of their
-installations. Apply or undo any staged changes before starting either removal.
+**Shared** uses a compatible user-owned tool outside the private runtime.
+**Private** uses a pinned RenormTerm release or Mason package. These are the
+only dependency policies. Missing or incompatible optional dependencies disable
+only their dependent feature or language component; core dependency failures
+produce an actionable startup error. Restoring a dependency recovers the
+feature after the next validation.
 
-**Shared** uses compatible tools outside the private runtime, **Private**
-uses private releases or Mason, and **Auto** can reuse compatible shared tools
-or use a supported private backend. **Manual** requires an existing compatible
-installation. Available choices depend on the tool and host. See [dependency choices](docs/installation.md#dependency-choices).
+Validation is cached per installation and execution context. The cache tracks
+executables, companion files, Private pins, Mason receipts and relevant
+environment inputs. Corrupt or stale derived status is ignored, and a changed
+execution target is never silently substituted.
 
 Package transactions with unclear evidence stay blocked and remain visible in
 Diagnostics with their journal, token and backup paths; the Manager does not
@@ -157,22 +156,22 @@ offer an unverified automatic recovery.
 
 Configuration changes are staged. Use the visible **Review & Apply** action or
 press `a` to inspect a structured summary of enabled/disabled features, policy
-changes, installs, removals, retained dependencies and Python changes. The
-full install plan remains available from the review page. Applying rechecks
-the configuration snapshot and reconstructs the plan under the maintenance
-lock; if the plan changed, the Manager asks for review again instead of
-applying a different plan. Simple confirmations use a centered modal with a
-safe default. Configuration Apply shows progress for the affected dependencies.
-Use `o` to see the full operation output. Language component changes are bound
-when the workspace editor starts: close and reopen existing workspaces to load
-them; detach and reconnect is not enough. Preview feature gates are read on
-demand, so preview-only changes do not require a workspace restart.
+changes, installs, removals and Python changes. The full install plan remains
+available from the review page. Applying rechecks the configuration snapshot
+and reconstructs the plan under the maintenance lock; if the plan changed, the
+Manager asks for review again instead of applying a different plan. Simple
+confirmations use a centered modal with a safe default. Configuration Apply
+shows progress for the affected dependencies. Use `o` to see the full operation
+output. Language component changes are bound when the workspace editor starts:
+close and reopen existing workspaces to load them; detach and reconnect is not
+enough. Preview feature gates are read on demand, so preview-only changes do
+not require a workspace restart.
 
 Use Up and Down to move, Enter to open or activate, and Space to toggle.
 Use `1`–`4` for the primary pages, `i` for details, `r` to reload, `/` to
 search, and `o` for the last operation output. Use Tab, Shift-Tab or the
-overflow arrows to reach secondary tabs. In Packages, `p` opens Provider Policy
-and `k` stages a change to Retention. Esc cancels local interactions or returns to navigation.
+overflow arrows to reach secondary tabs. In Packages, `p` opens Provider Policy.
+Esc cancels local interactions or returns to navigation.
 Use `q` to quit. Mouse clicks and the wheel also work.
 `renorm manage --direct` runs the UI in the current terminal.
 
@@ -582,11 +581,10 @@ and [document previews](#document-previews) for their local keys.
 | `renorm manage doctor` | Check tool paths, versions, ownership and compatibility. Add `--full` for isolated functional checks. |
 | `renorm manage deps` | Inspect shared/private sources, duplicates, unused private tools and Mason ownership. Add `--json` for scripts. |
 | `renorm manage deps --migrate NAME=shared\|private` | Verify a target copy, switch the policy, then remove the old private or owned shared copy. |
-| `renorm manage deps --relocate-shared NAME` | Verify and reinstall a legacy shared release under `~/.local/opt/<tool>`. |
 | `renorm manage python` | Show discovered interpreters, compatibility, stability and the effective runtime. Use `--set auto\|PATH` to persist a selection. |
-| `renorm manage install --prune-unused-private` | Prune unused private releases and unused RenormTerm-managed Mason packages. The default keeps them. |
+| `renorm manage install --prune-unused-private` | Remove unused RenormTerm-owned private releases and managed Mason packages after activity checks. |
 | `renorm manage clean --dry-run` | Review disposable private tools, managed Mason packages, caches and logs with their sizes. Run `renorm manage clean` to remove them. Use `--select PATH` for a reviewed subset. |
-| `renorm manage clean --remove-mason NAME` | Explicitly remove one managed, manual or unverified Mason package after confirming it is not in the required or retained dependency closure. |
+| `renorm manage clean --remove-mason NAME` | Explicitly remove one managed Mason package after confirming it is unused. Manual or unverifiable packages are never removed. |
 | `renorm manage uninstall --dry-run` | Review removable categories. Recovery data, user configuration and ownership records are kept by default. Save work and stop projects first. |
 | `renorm manage graphics-check` | Check terminal graphics support. On macOS, open a preview inside the workspace instead. |
 | `renorm manage test-reap` | Test session cleanup. Add `--dry-run` to review without removing sessions. |
