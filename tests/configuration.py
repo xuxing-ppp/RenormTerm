@@ -22,7 +22,8 @@ from importlib.util import module_from_spec, spec_from_loader
 
 import renorm_config
 import renorm_maintenance
-from renorm_config import Catalog, config_path, from_options, load, migrate, save
+from renorm_config import (Catalog, config_path, from_options, load, migrate_legacy,
+                           save)
 from renorm_deps import Dependencies
 from renorm_manage import Manager
 
@@ -79,7 +80,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_legacy_clipboard_setting_is_ignored(self):
         config = self.catalog.normalized(
-            {"version": 1, "clipboard": {"allow_remote_read": True}})
+            {"version": 2, "clipboard": {"allow_remote_read": True}})
         self.assertNotIn("clipboard", config)
 
     def test_presets_select_expected_features_and_components(self):
@@ -105,17 +106,15 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(all(role for language in full["languages"].values()
                             for role in language.values()))
 
-    def test_retention_is_independent_of_components_and_validated(self):
+    def test_retention_and_global_default_are_rejected(self):
         config = self.catalog.default_config()
-        config["retain"] = ["pyright", "texlab", "pyright"]
-        normalized = self.catalog.normalized(config)
-        self.assertEqual(normalized["retain"], ["pyright", "texlab"])
-        self.assertFalse(normalized["languages"]["python"]["lsp"])
-        required = self.catalog.required_tools(normalized, "linux")
-        self.assertTrue({"pyright", "texlab", "node", "npm"} <= required)
-        self.assertIn("Retained package", self.catalog.tool_usage(normalized)["texlab"])
+        config["retain"] = ["pyright"]
         with self.assertRaises(RuntimeError):
-            self.catalog.normalized({"version": 1, "retain": ["not-a-package"]})
+            self.catalog.normalized(config)
+        config = self.catalog.default_config()
+        config["dependencies"]["default"] = "private"
+        with self.assertRaises(RuntimeError):
+            self.catalog.normalized(config)
 
     def test_required_tools_follow_enabled_features(self):
         minimal = self.catalog.default_config()
@@ -142,13 +141,13 @@ class CatalogTests(unittest.TestCase):
 
     def test_missing_new_feature_inherits_the_preset_default(self):
         self.assertTrue(self.catalog.normalized({
-            "version": 1, "preset": "recommended", "features": {},
+            "version": 2, "preset": "recommended", "features": {},
         })["features"]["persistent_terminals"])
         self.assertFalse(self.catalog.normalized({
-            "version": 1, "preset": "minimal", "features": {},
+            "version": 2, "preset": "minimal", "features": {},
         })["features"]["persistent_terminals"])
         self.assertTrue(self.catalog.normalized({
-            "version": 1, "preset": "recommended",
+            "version": 2, "preset": "recommended",
             "features": {"persistent_terminals": False},
         })["features"]["persistent_terminals"] is False)
 
@@ -231,21 +230,21 @@ class CatalogTests(unittest.TestCase):
     def test_toml_formatter_and_legacy_inheritance(self):
         self.assertEqual(self.catalog.languages["toml"]["components"]["formatter"], ["taplo"])
         normalized = self.catalog.normalized({
-            "version": 1,
+            "version": 2,
             "languages": {"toml": {"lsp": True}},
         })
         self.assertTrue(normalized["languages"]["toml"]["lsp"])
         self.assertTrue(normalized["languages"]["toml"]["formatter"])
 
         explicit = self.catalog.normalized({
-            "version": 1,
+            "version": 2,
             "languages": {"toml": {"lsp": True, "formatter": False}},
         })
         self.assertTrue(explicit["languages"]["toml"]["lsp"])
         self.assertFalse(explicit["languages"]["toml"]["formatter"])
 
         disabled = self.catalog.normalized({
-            "version": 1,
+            "version": 2,
             "languages": {"toml": {"lsp": False}},
         })
         self.assertFalse(disabled["languages"]["toml"]["formatter"])
@@ -259,12 +258,12 @@ class CatalogTests(unittest.TestCase):
     def test_lsp_formatter_metadata_and_legacy_inheritance(self):
         for identifier, tool in (("c", "clangd"), ("json", "json-lsp"), ("typst", "tinymist")):
             normalized = self.catalog.normalized({
-                "version": 1,
+                "version": 2,
                 "languages": {identifier: {"lsp": True}},
             })
             self.assertTrue(normalized["languages"][identifier]["formatter"])
             explicit = self.catalog.normalized({
-                "version": 1,
+                "version": 2,
                 "languages": {identifier: {"lsp": True, "formatter": False}},
             })
             self.assertFalse(explicit["languages"][identifier]["formatter"])
@@ -279,7 +278,7 @@ class CatalogTests(unittest.TestCase):
             self.assertFalse(self.catalog.component_available(enabled, identifier, "formatter"))
 
         config = self.catalog.normalized({
-            "version": 1,
+            "version": 2,
             "languages": {"c": {"lsp": True, "formatter": True}},
         })
         self.assertIn("formatter", config["languages"]["c"])
@@ -308,7 +307,7 @@ class CatalogTests(unittest.TestCase):
         for settings in ({}, {"lsp": True}, {"lsp": False},
                          {"lsp": True, "formatter": False},
                          {"lsp": False, "formatter": True}):
-            config = {"version": 1, "languages": {name: settings for name in languages}}
+            config = {"version": 2, "languages": {name: settings for name in languages}}
             config["languages"]["markdown"] = {"linter": True}
             cases.append({"config": config,
                           "expected": self.catalog.normalized(config)["languages"]})
@@ -371,7 +370,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(self.catalog.languages["latex"]["filetypes"],
                          ["tex", "plaintex", "bib"])
 
-        old = self.catalog.normalized({"version": 1, "languages": {}})
+        old = self.catalog.normalized({"version": 2, "languages": {}})
         self.assertFalse(old["languages"]["latex"]["lsp"])
         self.assertFalse(old["languages"]["latex"]["formatter"])
         self.assertFalse(old["languages"]["latex"]["linter"])
@@ -420,8 +419,52 @@ class ConfigurationTests(unittest.TestCase):
     def test_fresh_configuration_is_minimal_and_is_not_written_by_planning(self):
         config, source = renorm_config.load_or_migrate(self.app, self.catalog, "linux")
         self.assertEqual(source, "default")
+        self.assertEqual(config["version"], 2)
         self.assertEqual(config["preset"], "minimal")
+        self.assertNotIn("retain", config)
+        self.assertNotIn("default", config["dependencies"])
         self.assertFalse(config_path(self.app).exists())
+
+    def test_legacy_configuration_is_rejected_by_normal_loading(self):
+        self.app.CONFIG.mkdir(parents=True)
+        config_path(self.app).write_text(json.dumps({
+            "version": 1, "preset": "minimal", "features": {},
+            "languages": {}, "dependencies": {"default": "auto", "overrides": {}},
+            "retain": [], "python": {"mode": "auto", "path": None}}))
+        with self.assertRaisesRegex(RuntimeError, "--migrate-legacy"):
+            renorm_config.load_or_migrate(self.app, self.catalog, "linux")
+
+    def test_missing_config_with_runtime_evidence_is_legacy(self):
+        self.app.RUNTIME_DATA.mkdir(parents=True)
+        self.assertTrue(renorm_config.legacy_evidence(self.app))
+        with self.assertRaisesRegex(RuntimeError, "--migrate-legacy"):
+            renorm_config.load_or_migrate(self.app, self.catalog, "linux")
+
+    def test_policy_validation_accepts_only_shared_and_private(self):
+        for policy in ("auto", "manual", "invalid"):
+            config = self.catalog.default_config()
+            config["dependencies"]["overrides"]["typst"] = policy
+            with self.assertRaises(RuntimeError):
+                self.catalog.normalized(config)
+        config = self.catalog.default_config()
+        config["dependencies"]["overrides"]["typst"] = "shared"
+        self.assertEqual(self.catalog.normalized(config)["dependencies"]["overrides"],
+                         {"typst": "shared"})
+
+    def test_migration_reports_retained_and_external_software(self):
+        self.app.CONFIG.mkdir(parents=True)
+        config_path(self.app).write_text(json.dumps({
+            "version": 1, "preset": "custom", "features": {},
+            "languages": {}, "dependencies": {"default": "auto", "overrides": {}},
+            "retain": ["typst"], "python": {"mode": "auto", "path": None}}))
+        self.app.STATE.mkdir(parents=True)
+        (self.app.STATE / "dependencies.json").write_text(json.dumps({
+            "files": {"pandoc": {}}, "apt": {"timg": ["installed", "1", False]},
+            "brew": {}, "transactions": []}))
+        config, report = migrate_legacy(self.app, self.catalog, "linux")
+        self.assertEqual(report["retained"], ["typst"])
+        self.assertEqual(report["external"], ["pandoc", "timg"])
+        self.assertNotIn("retain", config)
 
     def test_migration_preserves_legacy_policy_and_available_features(self):
         runtime = self.app.RUNTIME_DATA
@@ -437,16 +480,21 @@ class ConfigurationTests(unittest.TestCase):
         package = runtime / "mason/packages/pyright"
         package.mkdir(parents=True)
         (package / "mason-receipt.json").write_text("{}")
-        config, source = migrate(self.app, self.catalog, "darwin")
-        self.assertEqual(source, "migrated")
+        config, report = migrate_legacy(self.app, self.catalog, "darwin")
         self.assertEqual(config["preset"], "custom")
-        self.assertEqual(config["dependencies"]["default"], "manual")
-        self.assertEqual(config["dependencies"]["overrides"], {"lazygit": "shared"})
+        self.assertNotIn("default", config["dependencies"])
+        self.assertNotIn("retain", config)
+        self.assertEqual(config["dependencies"]["overrides"].get("lazygit"), "shared")
+        self.assertEqual(config["dependencies"]["overrides"].get("typst"), "shared")
         self.assertTrue(config["features"]["pdf_preview"])
         self.assertTrue(config["features"]["document_preview"])
         self.assertTrue(config["features"]["github"])
         self.assertTrue(config["languages"]["python"]["lsp"])
         self.assertFalse(config["languages"]["lua"]["lsp"])
+        self.assertTrue(report["policy"])
+        mapping = {item["name"]: item for item in report["policy"]}
+        self.assertEqual(mapping["typst"]["after"], "shared")
+        self.assertEqual(mapping["termpdf"]["after"], "private")
         self.assertFalse(config_path(self.app).exists())
 
     def test_migration_keeps_recorded_feature_enabled_when_tool_is_temporarily_missing(self):
@@ -457,7 +505,7 @@ class ConfigurationTests(unittest.TestCase):
             "selected": {"nvim": "tools/nvim/nvim", "gh": "tools/gh/gh",
                          "lazygit": "tools/lazygit/lazygit", "git": "/usr/bin/git"},
         }))
-        config, _ = migrate(self.app, self.catalog, "linux")
+        config, _ = migrate_legacy(self.app, self.catalog, "linux")
         self.assertTrue(config["features"]["github"])
 
     def test_migration_does_not_enable_new_typst_capabilities_from_packages(self):
@@ -467,7 +515,7 @@ class ConfigurationTests(unittest.TestCase):
             "policy": {"default": "private"},
             "selected": {"typst": "tools/typst/typst", "termpdf": "tools/termpdf/termpdf"},
         }))
-        config, _ = migrate(self.app, self.catalog, "linux")
+        config, _ = migrate_legacy(self.app, self.catalog, "linux")
         self.assertFalse(config["features"]["typst_static_preview"])
         self.assertFalse(config["languages"]["typst"]["compiler"])
 
@@ -479,7 +527,7 @@ class ConfigurationTests(unittest.TestCase):
             "selected": {"nvim": "tools/nvim/nvim-macos-arm64/bin/nvim",
                          "typst": "/opt/homebrew/bin/typst"},
         }))
-        config, _ = migrate(self.app, self.catalog, "darwin")
+        config, _ = migrate_legacy(self.app, self.catalog, "darwin")
         self.assertEqual(config["dependencies"]["overrides"].get("typst"), "shared")
         self.assertNotIn("nvim", config["dependencies"]["overrides"])
 
@@ -492,7 +540,7 @@ class ConfigurationTests(unittest.TestCase):
                          "termpdf": "tools/termpdf/termpdf",
                          "git": "/usr/bin/git", "lazygit": "/usr/bin/lazygit"},
         }))
-        config, _ = migrate(self.app, self.catalog, "linux")
+        config, _ = migrate_legacy(self.app, self.catalog, "linux")
         self.assertEqual(config["preset"], "custom")
         self.assertTrue(config["features"]["pdf_preview"])
         self.assertTrue(config["features"]["git"])
@@ -516,13 +564,13 @@ class ConfigurationTests(unittest.TestCase):
     def test_explicit_preset_and_customization(self):
         options = SimpleNamespace(preset="recommended", feature=[("document_preview", True)],
                                   language=[("python", True)], component=[],
-                                  mode="private", dep=[("pandoc", "shared")],
+                                  dep=[("pandoc", "shared")],
                                   update=False, local=False, dry_run=True)
         config = from_options(self.app, options)
         self.assertEqual(config["preset"], "custom")
         self.assertTrue(config["features"]["document_preview"])
         self.assertTrue(config["languages"]["python"]["lsp"])
-        self.assertEqual(config["dependencies"]["default"], "private")
+        self.assertNotIn("default", config["dependencies"])
         self.assertEqual(config["dependencies"]["overrides"]["pandoc"], "shared")
 
     def test_configuration_lives_under_config_home(self):
@@ -590,6 +638,7 @@ class OptionalDependencyTests(unittest.TestCase):
         self.app = fake_app(self.base)
         self.app.RUNTIME_DATA.mkdir(parents=True)
         (self.base / "home/.local/bin").mkdir(parents=True)
+        renorm_config.save(self.app, Catalog(ROOT).default_config())
         self.deps = Dependencies(self.app)
 
     def tool(self, path, version):

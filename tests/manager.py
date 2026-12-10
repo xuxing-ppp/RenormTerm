@@ -424,18 +424,22 @@ class ManagerTests(unittest.TestCase):
             with self.assertRaises(renorm_manager.PlanChanged):
                 renorm_manager.apply_config_plan(self.app, value, dry_run=True)
 
-    def test_scope_distinguishes_inherited_policy_and_closes_shared_backend(self):
-        base = {"dependencies": {"default": "shared", "overrides": {}},
+    def test_scope_distinguishes_policy_and_closes_runtime_dependents(self):
+        base = {"dependencies": {"overrides": {}},
                 "tools": {"node", "npm"}}
         catalog = SimpleNamespace(required_tools=lambda config, platform: config["tools"])
-        deps = SimpleNamespace(app=self.app, catalog=catalog, brew={"node": "node", "npm": "node"},
+        deps = SimpleNamespace(app=self.app, catalog=catalog,
+                               brew={"node": "node", "npm": "node"},
                                packages={"node": "node", "npm": "node"},
-                               mason={"lsp": {"runtime": ["node"]}})
+                               mason={"lsp": {"runtime": ["node"]}},
+                               default_policy=lambda name: "shared")
         with patch.object(renorm_config, "load", return_value=base):
-            explicit = dict(base, dependencies={"default": "shared", "overrides": {"node": "shared"}})
+            explicit = {"dependencies": {"overrides": {"node": "private"}},
+                        "tools": {"node", "npm"}}
             self.assertEqual(self.app.config_dependency_scope(deps, explicit, {"selected": {}}, []),
                              {"node", "npm"})
-            added = dict(base, tools={"node", "npm", "lsp"})
+            added = {"dependencies": {"overrides": {}},
+                     "tools": {"node", "npm", "lsp"}}
             self.assertEqual(self.app.config_dependency_scope(deps, added, {"selected": {}}, []),
                              {"lsp", "node", "npm"})
 
@@ -502,7 +506,7 @@ class ManagerTests(unittest.TestCase):
 
     def _scoped_mason_apply(self, repair):
         config = self.catalog.default_config()
-        config["languages"]["c"]["lsp"] = repair
+        config["languages"]["c"]["lsp"] = False
         renorm_config.save(self.app, config)
         runtime = self.app.RUNTIME_DATA
         runtime.mkdir(parents=True)
@@ -747,7 +751,8 @@ Keep manually installed Mason packages: ruff
             "brew_available": False, "apt_available": True}
         ui.stage["dependencies"]["overrides"]["node"] = "private"
         ui._cycle_policy("node")
-        self.assertEqual(ui._effective_policy(ui.stage, "node"), "auto")
+        self.assertEqual(ui._effective_policy(ui.stage, "node"), "shared")
+        self.assertNotIn("node", ui.stage["dependencies"]["overrides"])
 
     def test_migration_targets_use_unified_capabilities_and_installation(self):
         from renorm_manager_ui import ManagerUI
@@ -782,36 +787,28 @@ Keep manually installed Mason packages: ruff
         def policy_resolution(config, name, capabilities=None):
             policy = config.get("dependencies", {}) or {}
             overrides = policy.get("overrides", {}) or {}
-            default = policy.get("default", "auto")
             explicit = name in overrides
-            configured = overrides[name] if explicit else default
-            effective = configured
-            if (not explicit and configured in ("shared", "private")
-                    and not capabilities.get(configured)):
-                effective = "auto"
-            return {"configured": configured, "effective": effective,
+            configured = overrides.get(name) or "shared"
+            return {"configured": configured, "effective": configured,
                     "explicit": explicit, "capabilities": capabilities,
-                    "exception": None}
+                    "supported": bool(capabilities.get(configured)),
+                    "exception": None, "options": ["shared"]}
 
         ui._required = lambda config: {"node"}
         ui._deps = lambda: SimpleNamespace(
             names={"node"}, mason={},
             policy_capabilities=lambda name: capabilities,
             policy_resolution=policy_resolution)
-        ui.stage["dependencies"]["default"] = "private"
-        # A shared-only tool with no explicit override resolves to Auto instead
-        # of producing an impossible default. The global default is unchanged.
-        self.assertEqual(ui._effective_policy(ui.stage, "node"), "auto")
+        self.assertEqual(ui._effective_policy(ui.stage, "node"), "shared")
         self.assertEqual(ui._policy_suggestions(ui.stage)["items"], [])
-        self.assertEqual(ui.stage["dependencies"]["default"], "private")
-        # An explicit incompatible override is preserved and repairable.
+        self.assertNotIn("default", ui.stage["dependencies"])
         ui.stage["dependencies"]["overrides"]["node"] = "private"
         self.assertEqual(ui._effective_policy(ui.stage, "node"), "private")
         suggestions = ui._policy_suggestions(ui.stage)
-        self.assertEqual(suggestions["overrides"], {"node": "auto"})
+        self.assertEqual(suggestions["overrides"], {"node": None})
         ui._fix_policies()
-        self.assertEqual(ui.stage["dependencies"]["overrides"]["node"], "auto")
-        self.assertEqual(ui._effective_policy(ui.stage, "node"), "auto")
+        self.assertNotIn("node", ui.stage["dependencies"]["overrides"])
+        self.assertEqual(ui._effective_policy(ui.stage, "node"), "shared")
 
     def test_fix_policies_preserves_other_staged_changes(self):
         from renorm_manager_ui import ManagerUI
@@ -830,7 +827,7 @@ Keep manually installed Mason packages: ruff
         ui.stage["features"]["git"] = not ui.base_config["features"]["git"]
         ui.stage["dependencies"]["overrides"]["chktex"] = "private"
         ui._fix_policies()
-        self.assertEqual(ui.stage["dependencies"]["overrides"]["chktex"], "auto")
+        self.assertNotIn("chktex", ui.stage["dependencies"]["overrides"])
         self.assertEqual(ui.stage["languages"]["latex"],
                          {"lsp": True, "formatter": True, "linter": True})
         self.assertNotEqual(ui.stage["features"]["git"], ui.base_config["features"]["git"])
@@ -1012,7 +1009,7 @@ Keep manually installed Mason packages: ruff
         from renorm_manager_ui import ManagerUI
         config = self.catalog.default_config()
         config["languages"]["python"]["lsp"] = True
-        config["dependencies"]["default"] = "private"
+        config["dependencies"]["overrides"]["node"] = "private"
         config["preset"] = "custom"
         renorm_config.save(self.app, config)
         ui = ManagerUI(self.app)
@@ -1024,7 +1021,7 @@ Keep manually installed Mason packages: ruff
         report = renorm_maintenance.status(self.app, config)
         node = next(item for item in report["tools"] if item["name"] == "node")
         self.assertEqual(node["policy"], resolution["effective"])
-        self.assertEqual(ui.stage["dependencies"]["default"], "private")
+        self.assertNotIn("default", ui.stage["dependencies"])
 
     def test_package_search_input_does_not_trigger_global_shortcuts(self):
         from renorm_manager_ui import ManagerUI
@@ -1166,7 +1163,7 @@ Keep manually installed Mason packages: ruff
             self.assertEqual(ui._status(), {"tools": []})
             self.assertIsNone(ui.status_error)
 
-    def test_package_k_stages_retention_instead_of_moving_up(self):
+    def test_package_k_does_not_stage_retention(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
@@ -1181,7 +1178,7 @@ Keep manually installed Mason packages: ruff
         ui._rows_cache.clear()
         ui.views[("packages", "all")] = {"index": 1, "offset": 0}
         self.assertFalse(ui._handle("k"))
-        self.assertIn("texlab", ui.stage["retain"])
+        self.assertNotIn("retain", ui.stage)
         self.assertEqual(ui.views[("packages", "all")]["index"], 1)
 
     def test_secondary_tabs_switch_only_in_content_and_esc_returns_nav(self):
@@ -1359,7 +1356,6 @@ Keep manually installed Mason packages: ruff
         self.assertIn("Missing pin: redeploy", rendered)
         self.assertIn("Active", rendered)
         self.assertIn("Uninstall Package", actions)
-        self.assertIn("Keep Package", actions)
         self.assertNotIn("Install", actions)
         self.assertNotIn("Repair", actions)
 
@@ -1824,10 +1820,9 @@ Keep manually installed Mason packages: ruff
         actions = [block.get("label") for block in blocks
                    if block.get("type") == "action"]
         self.assertIn("Uninstall Package", actions)
-        self.assertIn("Keep Package", actions)
         self.assertNotIn("Install", actions)
 
-    def test_package_actions_follow_install_retention_and_repair_state(self):
+    def test_package_actions_follow_install_and_repair_state(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
@@ -1855,7 +1850,7 @@ Keep manually installed Mason packages: ruff
         labels = [block.get("label") for block in ui._detail_blocks()
                   if block.get("type") == "action"]
         self.assertIn("Uninstall Package", labels)
-        self.assertIn("Release Retention", labels)
+        self.assertNotIn("Release Retention", labels)
 
         damaged = dict(retained, damaged=True, status="damaged",
                        status_label="Damaged", error="declared executable missing")
@@ -1899,19 +1894,15 @@ Keep manually installed Mason packages: ruff
             ui._config_review()
         self.assertEqual(notice.call_args.args[0], "Configuration applied")
 
-    def test_install_package_stages_explicit_retention_then_opens_review(self):
+    def test_install_package_requires_feature_or_component(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        ui._policy_capabilities = lambda name: {
-            "shared": False, "private": True, "shared_backend": False,
-            "private_backend": True, "mason": True, "release": False,
-            "brew": False, "apt": False}
         with patch.object(ui, "_config_review") as review:
             ui._install_package("texlab")
-        review.assert_called_once_with()
-        self.assertIn("texlab", ui.stage["retain"])
-        self.assertTrue(ui._package_retained("texlab"))
+        review.assert_not_called()
+        self.assertNotIn("retain", ui.stage)
+        self.assertIn("enabling the feature", ui.notice)
 
     def test_removal_actions_are_unavailable_without_review(self):
         ui = renorm_manager_ui.ManagerUI(self.app)
@@ -1953,9 +1944,9 @@ Keep manually installed Mason packages: ruff
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        ui.stage["retain"] = ["texlab"]
+        ui.stage["features"]["git"] = True
         changed = renorm_config.load(self.app, self.catalog)
-        changed["retain"] = ["typst"]
+        changed["features"]["git"] = True
 
         def commit(_value, _title):
             renorm_config.save(self.app, changed)
@@ -1968,11 +1959,11 @@ Keep manually installed Mason packages: ruff
                 patch.object(ui, "_refresh"), \
                 patch.object(ui, "_set_notice"):
             ui._operation_review({"kind": "update"}, "Update")
-        self.assertEqual(ui.base_config["retain"], ["typst"])
-        self.assertEqual(ui.stage["retain"], ["typst"])
+        self.assertTrue(ui.base_config["features"]["git"])
+        self.assertTrue(ui.stage["features"]["git"])
         self.assertFalse(ui._dirty())
 
-        ui.stage["retain"] = ["texlab"]
+        ui.stage["features"]["git"] = False
         with patch.object(renorm_manager, "build_operation_plan",
                           return_value={"kind": "update"}), \
                 patch.object(ui, "_review", return_value=False), \
@@ -1980,7 +1971,7 @@ Keep manually installed Mason packages: ruff
                 patch.object(ui, "_refresh"), \
                 patch.object(ui, "_set_notice"):
             ui._operation_review({"kind": "update"}, "Update")
-        self.assertEqual(ui.stage["retain"], ["texlab"])
+        self.assertFalse(ui.stage["features"]["git"])
         self.assertTrue(ui._dirty())
 
     def test_package_uninstall_and_repair_review_lines_show_impact(self):
@@ -2026,11 +2017,11 @@ Keep manually installed Mason packages: ruff
         self.assertIn("mason-reinstall", text)
         self.assertIn("Plan taplo", text)
 
-    def test_retention_is_part_of_pending_staged_changes(self):
+    def test_policy_change_is_part_of_pending_staged_changes(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        ui.stage["retain"] = ["texlab"]
+        ui.stage["dependencies"]["overrides"]["typst"] = "shared"
         ui._after_edit()
         self.assertEqual(ui._pending_changes(), 1)
         self.assertTrue(ui._nav_staged(("packages", "all")))
@@ -2038,8 +2029,8 @@ Keep manually installed Mason packages: ruff
                                                              "blockers": []}, None)):
             lines = ui._config_review_lines(False, [], [], [], 100)
         text = "\n".join(line for _role, line in lines)
-        self.assertIn("Package Retention", text)
-        self.assertIn("Keep texlab", text)
+        self.assertIn("Installation Policy Changes", text)
+        self.assertIn("typst", text)
 
 
 class ManagerPTYTests(unittest.TestCase):

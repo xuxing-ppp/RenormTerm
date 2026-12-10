@@ -420,6 +420,54 @@ def artifact_index_version(root):
     return int(match.group(1)) if match else 1
 
 
+def artifact_config_version(root):
+    """Return the dependency-configuration version supported by an artifact."""
+    try:
+        text = (Path(root) / "bin/renorm_config.py").read_text()
+    except OSError:
+        return 1
+    match = re.search(r"^CONFIG_VERSION = (\d+)$", text, re.M)
+    return int(match.group(1)) if match else 1
+
+
+def _legacy_gate(app, options):
+    import renorm_config
+    if getattr(options, "migrated_config", None) is not None:
+        return
+    legacy = renorm_config.legacy_evidence(app)
+    if not legacy:
+        return
+    if not getattr(options, "migrate_legacy", False):
+        raise RuntimeError(renorm_config.legacy_error())
+    platform = "darwin" if app.host.DARWIN else "linux"
+    catalog = renorm_config.Catalog(app.ROOT)
+    config, report = renorm_config.migrate_legacy(app, catalog, platform)
+    options.migrated_config = config
+    options.migration_report = report
+    print("Legacy dependency migration:")
+    for item in report.get("policy", []):
+        if item.get("before") != item.get("after"):
+            print(f"  {item['name']}: {item['before']} -> {item['after']}"
+                  + (f" ({item['reason']})" if item.get("reason") else ""))
+    if report.get("retained"):
+        print("  Retention removed (packages kept installed): "
+              + ", ".join(report["retained"]))
+    if report.get("external"):
+        print("  Legacy external software left in place: "
+              + ", ".join(report["external"]))
+
+
+def _migrated_file(app, config):
+    import renorm_config
+    if config is None:
+        return None
+    data = (json.dumps(config, indent=2) + "\n").encode()
+    current = renorm_config.snapshot(app)
+    if current == data:
+        return None
+    return activation_file(app, "config", data, expected_data=current)
+
+
 def check_inactive(app, maintenance):
     try:
         blockers = maintenance._uninstall_blockers(app)
@@ -433,6 +481,7 @@ def deploy(app, options):
     # Imports stay local because the ordinary Installer also uses activation.
     import renorm_maintenance as maintenance
 
+    _legacy_gate(app, options)
     source = app.ROOT
     identity = deployment.inspect(app, {})["artifact"]
     if not identity or os.path.lexists(source / deployment.OWNER):
@@ -461,7 +510,7 @@ def deploy_locked(app, source, metadata, options, maintenance):
     if upgrading:
         active_version(app, current)
         if not repeat:
-            if (options.preset or options.mode or options.dep or options.feature
+            if (options.preset or options.dep or options.feature
                     or options.language or options.component or options.local):
                 raise RuntimeError("Application upgrades preserve existing configuration and dependency policy")
             return change_version(app, current, source, metadata, options, maintenance)
@@ -492,7 +541,7 @@ def deploy_locked(app, source, metadata, options, maintenance):
     if current or app.RUNTIME_DATA.exists():
         check_inactive(app, maintenance)
     if current:
-        if (options.preset or options.mode or options.dep or options.feature
+        if (options.preset or options.dep or options.feature
                 or options.language or options.component or options.archives or options.local):
             raise RuntimeError("Checkout migration preserves the existing configuration and dependencies")
         stamp = app.RUNTIME_DATA / ".locks"
@@ -520,14 +569,20 @@ def deploy_locked(app, source, metadata, options, maintenance):
                     artifact_id=metadata["artifact_id"], application_owner="renormterm",
                     index_version=INDEX_VERSION,
                     links={str(path): str(target) for path, target in targets.items()})
+        files = {}
+        migrated = _migrated_file(app, getattr(options, "migrated_config", None))
+        if migrated:
+            files["config"] = migrated
         with app.RollbackStack() as rollback:
             activate(app, current, targets, (json.dumps(info, indent=2) + "\n").encode(),
-                     rollback, managed=True)
+                     rollback, managed=True, files=files)
             rollback.pop_all()
         (app.STATE / JOURNAL).unlink()
         return 0
     stage(app, source, metadata, dry_run=options.dry_run)
     options.managed_targets = targets
+    if getattr(options, "migrated_config", None) is not None:
+        options.config_data = options.migrated_config
     with using_root(app, source if options.dry_run else destination):
         maintenance.install(app, options)
     return 0
@@ -610,18 +665,24 @@ def cleanup_candidates(app, *, include_retained=False):
             if root.name not in keep and deletable_version(app, root)]
 
 
-def migrate_config(app, target, source):
+def migrate_config(app, target, source, options=None):
     """Prove that the target still expresses the enabled user configuration."""
     import renorm_config
 
-    with using_root(app, source):
-        old, _ = renorm_config.load_or_migrate(app)
+    migrated = getattr(options, "migrated_config", None) if options is not None else None
+    if migrated is not None:
+        old = migrated
+    else:
+        with using_root(app, source):
+            old = renorm_config.load(app, renorm_config.Catalog(source))
+        if old is None:
+            raise RuntimeError(renorm_config.legacy_error())
     with using_root(app, target):
         new = renorm_config.Catalog(target).normalized(old)
     if (any(enabled and not new["features"].get(name) for name, enabled in old["features"].items())
             or any(enabled and not new["languages"].get(name, {}).get(role)
                    for name, roles in old["languages"].items() for role, enabled in roles.items())
-            or any(new[field] != old[field] for field in ("dependencies", "retain", "python", "preset"))):
+            or any(new[field] != old[field] for field in ("dependencies", "python", "preset"))):
         raise RuntimeError("The target application cannot preserve the current configuration")
     return new
 
@@ -709,6 +770,7 @@ def runtime_compatible(app, config, selection):
 def change_version(app, current, source, metadata, options, maintenance, *, rollback_version=False):
     import renorm_config
 
+    _legacy_gate(app, options)
     if os.path.lexists(maintenance._clean_journal(app)):
         raise RuntimeError("Recover the interrupted cleanup before switching the application")
     if any(path.is_symlink() for path in (app.CONFIG, app.DATA, app.STATE, app.CACHE, app.RUNTIME_DATA)):
@@ -718,11 +780,14 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
         raise RuntimeError("The requested application version is already active")
     if artifact_index_version(source) < INDEX_VERSION:
         raise RuntimeError("Cannot switch to an application that does not support the current project index")
+    if artifact_config_version(source) < renorm_config.CONFIG_VERSION:
+        raise RuntimeError("Cannot switch to an application that does not support the current "
+                           "dependency configuration format; cross-format rollback is unsupported")
     check_inactive(app, maintenance)
     destination = stage(app, source, metadata, dry_run=True)
     deployment.verify_tree(active, old)
     snapshot = renorm_config.snapshot(app)
-    config = migrate_config(app, source, active)
+    config = migrate_config(app, source, active, options=options)
     drift = [name for name in RUNTIME_INPUTS
              if old["files"].get(name) != metadata["files"].get(name)]
     targets = app.paths(destination)
@@ -788,9 +853,13 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
         with renorm_config.locked(app):
             if renorm_config.snapshot(app) != snapshot:
                 raise RuntimeError("Configuration changed during staging; review the application switch again")
+            files = {}
+            migrated = _migrated_file(app, getattr(options, "migrated_config", None))
+            if migrated:
+                files["config"] = migrated
             with app.RollbackStack() as rollback:
                 activate(app, current, targets, deployment.canonical(info), rollback, managed=True,
-                         runtime=runtime)
+                         runtime=runtime, files=files)
                 rollback.pop_all()
         recover(app)
     finally:

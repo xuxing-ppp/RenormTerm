@@ -32,8 +32,8 @@ deployment is upgraded, a checkout deployment is migrated, and the same
 artifact is left unchanged. The current private runtime is reused when the
 build changes only application files.
 
-Installer options include --preset, --shared, --private, --manual, --dep,
---feature, --language, --component, --archives and --pilot.
+Installer options include --preset, --dep, --feature, --language, --component,
+--archives, --pilot and --migrate-legacy.
 HELP
             exit 0
             ;;

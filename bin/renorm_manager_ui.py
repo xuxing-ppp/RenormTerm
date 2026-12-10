@@ -398,8 +398,8 @@ class ManagerUI:
                 continue
             if self._policy_capabilities(name)[policy]:
                 continue
-            result["items"].append((name, policy, "auto"))
-            result["overrides"][name] = "auto"
+            result["items"].append((name, policy, None))
+            result["overrides"][name] = None
         return result
 
     def _tool_entries(self, config):
@@ -472,9 +472,7 @@ class ManagerUI:
     def _pending_changes(self):
         diff = self._config_diff()
         return (len(diff["features"]) + len(diff["components"])
-                + len(diff["policies"]) + len(diff["retention"])
-                + (1 if diff["default"] else 0)
-                + (1 if diff["python"] else 0))
+                + len(diff["policies"]) + (1 if diff["python"] else 0))
 
     def _config_digest(self):
         return renorm_manager.snapshot_digest(self.base_snapshot)
@@ -549,7 +547,7 @@ class ManagerUI:
 
     def _stage_policy(self, name, policy):
         overrides = self.stage["dependencies"]["overrides"]
-        if policy == self.stage["dependencies"]["default"]:
+        if policy == self._deps().default_policy(name):
             overrides.pop(name, None)
         else:
             overrides[name] = policy
@@ -562,15 +560,16 @@ class ManagerUI:
             self._set_notice("All configured policies have a supported backend", "hint")
             return
         overrides = self.stage.setdefault("dependencies", {}).setdefault("overrides", {})
-        overrides.update(suggestions["overrides"])
+        for name in suggestions["overrides"]:
+            overrides.pop(name, None)
         self._after_edit()
         self._capability_cache.clear()
-        self._set_notice(f"{len(suggestions['items'])} incompatible policy item(s) set to Auto "
-                         "(staged)", "warning")
+        self._set_notice(f"{len(suggestions['items'])} incompatible policy override(s) "
+                         "removed to use the default (staged)", "warning")
 
     def _config_diff(self):
-        result = {"features": [], "components": [], "policies": [], "retention": [],
-                  "python": None, "default": None}
+        result = {"features": [], "components": [], "policies": [],
+                  "python": None}
         for identifier, feature in self.catalog.features.items():
             before = bool(self.base_config["features"].get(identifier))
             after = bool(self.stage["features"].get(identifier))
@@ -582,15 +581,6 @@ class ManagerUI:
                 after = bool(self.stage["languages"].get(identifier, {}).get(role))
                 if before != after:
                     result["components"].append((f"{language['name']} {role.upper()}", after))
-        before_retained = self.catalog.retained_tools(self.base_config)
-        after_retained = self.catalog.retained_tools(self.stage)
-        for name in sorted(before_retained | after_retained):
-            if (name in before_retained) != (name in after_retained):
-                result["retention"].append((name, name in after_retained))
-        base_default = self.base_config["dependencies"].get("default", "auto")
-        stage_default = self.stage["dependencies"].get("default", "auto")
-        if base_default != stage_default:
-            result["default"] = (base_default, stage_default)
         base_overrides = self.base_config["dependencies"].get("overrides", {})
         staged_overrides = self.stage["dependencies"].get("overrides", {})
         for name in sorted(base_overrides.keys() | staged_overrides.keys()):
@@ -616,19 +606,16 @@ class ManagerUI:
             return bool(names)
         if page == "packages":
             policy_names = {name for name, _before, _after in diff["policies"]}
-            retained_names = {name for name, _retained in diff["retention"]}
             if sub == "all":
-                return bool(diff["policies"] or diff["default"] or diff["python"]
-                            or diff["retention"])
+                return bool(diff["policies"] or diff["python"])
             if sub == "core":
-                return bool(diff["python"] or diff["default"]
-                            or (policy_names & set(self.catalog.core)))
+                return bool(diff["python"] or (policy_names & set(self.catalog.core)))
             if sub == "optional":
                 return any(self._package_category(name) == "optional"
-                           for name in policy_names | retained_names)
+                           for name in policy_names)
             if sub == "language-tools":
                 return any(self._package_category(name) == "language-tools"
-                           for name in policy_names | retained_names)
+                           for name in policy_names)
         return False
 
     def _package_category(self, name):
@@ -1102,7 +1089,7 @@ class ManagerUI:
             "ownership": effective.get("ownership"), "path": effective.get("path"),
             "version": effective.get("version"), "size": None,
             "policy": {"configured": policy, "effective": policy, "explicit": False,
-                       "exception": None, "options": ["auto"], "capabilities": {}},
+                       "exception": None, "options": ["private", "shared"], "capabilities": {}},
             "candidates": report.get("candidates", []),
             "runtime_dependencies": [], "dependents": [], "features": [], "components": [],
             "used_by": ["RenormTerm launcher"], "used_by_applied": ["RenormTerm launcher"],
@@ -2547,10 +2534,6 @@ class ManagerUI:
             self._text_view("Installation path", [("body", payload["path"])])
         elif action == "remove-installation":
             self._remove_installation(payload["name"], payload["installation"])
-        elif action == "retain-package":
-            self._set_retention(payload["name"], True)
-        elif action == "release-retention":
-            self._set_retention(payload["name"], False)
         elif action == "redeploy-package":
             self._redeploy_package(payload["name"])
         elif action == "repair-package":
@@ -2809,32 +2792,9 @@ class ManagerUI:
             return "~/" + str(path.relative_to(home))
         return str(path)
 
-    def _package_retained(self, name):
-        return name in self.catalog.retained_tools(self.stage)
-
-    def _set_retention(self, name, retained):
-        values = list(self.stage.get("retain") or [])
-        if retained and name not in values:
-            values.append(name)
-        elif not retained:
-            values = [value for value in values if value != name]
-        self.stage["retain"] = sorted(set(values))
-        self._after_edit()
-        self._rows_cache.clear()
-        self._set_notice(f"{name}: {'retained' if retained else 'retention released'} "
-                         "(staged)")
-
     def _install_package(self, name):
-        if name in self.catalog.core:
-            self._set_notice(f"{name} is a core package; review the installation plan instead",
-                             "warning")
-            return
-        capabilities = self._policy_capabilities(name)
-        if not (capabilities.get("private") or capabilities.get("shared")):
-            self._set_notice(f"No installation backend is available for {name}", "warning")
-            return
-        self._set_retention(name, True)
-        self._config_review()
+        self._set_notice("Install packages by enabling the feature or language component "
+                         "that requires them", "hint")
 
     def _redeploy_package(self, name):
         if self._dirty():
@@ -2885,14 +2845,11 @@ class ManagerUI:
         effective = str(policy["effective"]).title()
         installed = bool(record.get("installed") or record.get("unverified"))
         candidates = record.get("candidates") or []
-        if name not in self.catalog.core:
-            blocks.append(self._block("text", text="Retention  " +
-                          ("Retained" if record.get("retained") else "Not retained"), role="hint"))
         if record.get("supported", True):
             blocks.append(self._block("section", text="Provider Policy"))
             dependencies = self.base_config["dependencies"]
-            applied = dependencies["overrides"].get(name, dependencies["default"])
-            options = policy.get("options") or ("auto",)
+            applied = dependencies["overrides"].get(name) or self._deps().default_policy(name)
+            options = policy.get("options") or ()
             for value in dict.fromkeys((*options, policy["configured"])):
                 label = ("Mason (Private)" if value == "private" and name in self.catalog.mason
                          else value.title())
@@ -2998,12 +2955,6 @@ class ManagerUI:
             blocks.append(self._block("action", label="Uninstall Package", button=True,
                                       action="uninstall-package", name=name,
                                       role="error"))
-            if record.get("retained"):
-                blocks.append(self._block("action", label="Release Retention", button=True,
-                                          action="release-retention", name=name))
-            else:
-                blocks.append(self._block("action", label="Keep Package", button=True,
-                                          action="retain-package", name=name))
         capabilities = record["policy"].get("capabilities", {})
         if (record["installed"] and name in self._deps().releases
                 and any(capabilities.get(target) and record["source"] != target
@@ -3199,9 +3150,6 @@ class ManagerUI:
             self._migrate_tool(name)
         elif key in ("d", "u") and name and available:
             self._uninstall_package(name)
-        elif key == "k" and name and name not in self.catalog.core and (
-                available or record.get("retained")):
-            self._set_retention(name, not self._package_retained(name))
 
     def _python_picker(self):
         report = (self._status() or {}).get("python") or {}
@@ -3447,9 +3395,6 @@ class ManagerUI:
             for name, enabled in diff["components"]:
                 lines.append((("success" if enabled else "warning"),
                               ("+ " if enabled else "- ") + name))
-        if diff["default"]:
-            lines.append(("section", "Installation Policy"))
-            lines.append(("body", f"Default: {diff['default'][0]} -> {diff['default'][1]}"))
         if diff["policies"]:
             lines.append(("section", "Installation Policy Changes"))
             table = self._plain_table(
@@ -3457,11 +3402,6 @@ class ManagerUI:
                 [[name, before or "Inherit", after or "Inherit"]
                  for name, before, after in diff["policies"]], table_width)
             lines.extend(("pre", line) for line in table)
-        if diff["retention"]:
-            lines.append(("section", "Package Retention"))
-            for name, retained in diff["retention"]:
-                lines.append((("success" if retained else "warning"),
-                              ("+ Keep " if retained else "- Release ") + name))
         suggestions = self._policy_suggestions(self.stage)
         if suggestions["items"]:
             lines.append(("section", "Policy Compatibility"))
@@ -3469,8 +3409,8 @@ class ManagerUI:
                                      + ", ".join(f"{name}={policy}" for name, policy, _suggest
                                                  in suggestions["items"])))
             lines.append(("body", "Open Packages, choose Fix incompatible policies at the "
-                                  "top (or select the package and press Space), stage Auto for "
-                                  "these entries, then review again."))
+                                  "top (or select the package and press Space), remove the "
+                                  "incompatible override, then review again."))
         if diff["python"]:
             before, after = diff["python"]
             lines.append(("section", "Python Runtime"))
@@ -3484,8 +3424,6 @@ class ManagerUI:
             plan["output"] if plan else "")
         paths = (plan or {}).get("paths", {})
         changed_tools = {name for name, _before, _after in diff["policies"]}
-        if diff["default"]:
-            changed_tools.update(paths)
         expected = sorted(changed_tools & paths.keys())
         if expected:
             lines.append(("section", "Expected Provider Paths"))
@@ -3525,8 +3463,8 @@ class ManagerUI:
                 lines.append(("warning", blocker))
         for note in notes:
             lines.append(("warning", note))
-        if not any((diff["features"], diff["components"], diff["default"],
-                    diff["policies"], diff["retention"], diff["python"])):
+        if not any((diff["features"], diff["components"],
+                    diff["policies"], diff["python"])):
             lines.append(("hint", "No configuration changes are staged."))
         return lines
 
@@ -4101,13 +4039,11 @@ class ManagerUI:
             ("body", "Esc       back one level; content returns to primary navigation"),
             ("body", "q         close Manager"),
             ("section", "Packages"),
-            ("body", "p         change Auto / Shared / Private policy"),
+            ("body", "p         change Shared / Private policy"),
             ("body", "m         migrate a release-backed tool Shared ↔ Private"),
             ("body", "u / d     review an explicit package uninstall"),
-            ("body", "k         retain or release a package (Packages content only)"),
             ("hint", "Outside the Packages content area, j and k keep their normal "
-                     "navigation meaning. Independent installs and retention use Review "
-                     "& Apply. Targets, ownership, paths and running state are rechecked "
-                     "before execution."),
+                     "navigation meaning. Targets, ownership, paths and running state are "
+                     "rechecked before execution."),
         ]
         self._text_view("Help", lines)

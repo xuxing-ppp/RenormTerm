@@ -434,35 +434,43 @@ class Dependencies:
             return self.private_candidates(name)
         return self.shared_candidates(name)
 
-    def resolve_target(self, name):
-        """Resolve a valid execution target without consulting PATH for Private."""
-        saved = (self.saved().get("selected") or {}).get(name)
-        if saved:
-            path = Path(saved)
-            if not path.is_absolute():
-                path = self.app.RUNTIME_DATA / path
+    def resolve_target(self, name, config=None):
+        """Resolve the authoritative target for the current policy."""
+        if config is not None:
+            policy = ((config.get("dependencies", {}) or {}).get("overrides", {}) or {}).get(name)
+            policy = policy or self.default_policy(name)
+        else:
+            policy = self.default_policy(name)
+        paths = self.private_candidates(name) if policy == "private" else self.shared_candidates(name)
+        for path in paths:
             try:
                 if path.is_file() and os.access(path, os.X_OK):
                     return path
             except OSError:
-                pass
-        for path in self.private_candidates(name):
-            try:
-                if path.is_file() and os.access(path, os.X_OK):
-                    return path
-            except OSError:
-                pass
-        if host.DARWIN and name == "zellij":
-            raise RuntimeError("Zellij is unavailable; run renorm manage install to repair")
-        if name in self.releases or name in self.mason:
-            # A declared Private dependency never falls back to PATH.
-            raise RuntimeError(f"{name} is unavailable; run renorm manage install to repair")
-        for path in self.shared_candidates(name):
-            return path
-        raise RuntimeError(f"{name} is unavailable; run renorm manage install to repair")
+                continue
+        if policy == "private":
+            label = "Zellij" if name == "zellij" else name
+            raise RuntimeError(f"{label} is unavailable; run renorm manage install to repair")
+        raise RuntimeError(f"no Shared {name} installation is available")
 
-    def ensure_command(self, name, target=None):
-        """Regenerate one derived command wrapper without reinstalling the tool."""
+    def previous_target(self, name):
+        """Return evidence for the wrapper's current execution target, if any."""
+        parsed = command_target(self.app.RUNTIME_DATA, name)
+        if parsed is not None:
+            return parsed
+        saved = (self.saved().get("selected") or {}).get(name)
+        if not saved:
+            return None
+        path = Path(saved)
+        if not path.is_absolute():
+            path = self.app.RUNTIME_DATA / path
+        try:
+            return path if path.is_file() and os.access(path, os.X_OK) else None
+        except OSError:
+            return None
+
+    def ensure_command(self, name, target=None, config=None):
+        """Repair a wrapper, refusing to change an unknown implicit target."""
         commands = self.app.RUNTIME_DATA / "commands"
         if commands.is_symlink():
             raise RuntimeError(f"Unsafe commands directory: {commands}")
@@ -470,9 +478,23 @@ class Dependencies:
         path = commands / name
         if path.is_symlink():
             raise RuntimeError(f"Unsafe command wrapper: {path}")
-        target = Path(target) if target is not None else self.resolve_target(name)
+        explicit = target is not None
+        if target is None:
+            target = self.resolve_target(name, config)
+        target = Path(target)
         if not target.is_file() or not os.access(target, os.X_OK):
             raise RuntimeError(f"{name} is unavailable; run renorm manage install to repair")
+        previous = self.previous_target(name)
+        if previous is not None:
+            try:
+                same = previous.resolve() == target.resolve()
+            except OSError:
+                same = False
+            if not same:
+                raise RuntimeError(
+                    f"{name} execution target changed; run renorm manage install or switch policy")
+        elif not explicit:
+            raise RuntimeError(f"{name} has no established execution target; run renorm manage install")
         if command_matches(self.app.RUNTIME_DATA, name, str(target)):
             return path
         content = command_script(name, str(target))
@@ -540,7 +562,6 @@ class Dependencies:
             shared = False
             private = bool(private_existing or release)
         return {
-            "auto": True,
             "shared": shared,
             "private": private,
             "shared_backend": False,
@@ -555,42 +576,28 @@ class Dependencies:
             "apt_available": False,
         }
 
-    def policy_resolution(self, config, name, capabilities=None):
-        """Resolve Configured and Effective policy for one tool.
+    def default_policy(self, name):
+        if host.DARWIN and name == "zellij":
+            return "private"
+        if name in self.releases or name in self.mason:
+            return "private"
+        return "shared"
 
-        This is the single policy rule shared by the CLI, the Manager and the
-        maintenance reports. An explicit per-tool override is always preserved.
-        A global default that has no backend for this tool resolves to Auto so a
-        newly added tool does not start with an impossible installation plan.
-        Auto still selects only providers that are available for the tool.
-        """
+    def policy_resolution(self, config, name, capabilities=None):
+        """Resolve the configured policy and whether it is supported."""
         capabilities = capabilities if capabilities is not None else self.policy_capabilities(name)
         policy = config.get("dependencies", {}) or {}
         overrides = policy.get("overrides", {}) or {}
-        default = policy.get("default", "auto")
         explicit = name in overrides
-        configured = overrides[name] if explicit else default
-        effective = configured
-        supported = capabilities.get(configured)
-        exception = None
-        if not explicit and configured in ("shared", "private") and not supported:
-            effective = "auto"
-            exception = (f"Default {configured.title()} is not supported by {name}; "
-                         f"Auto is used for this tool.")
-        options = ["auto"]
-        for candidate in ("shared", "private"):
-            if capabilities.get(candidate):
-                options.append(candidate)
-        options.append("manual")
+        configured = overrides[name] if explicit else self.default_policy(name)
         return {
             "name": name,
             "configured": configured,
-            "effective": effective,
+            "effective": configured,
             "explicit": explicit,
-            "default": default,
-            "supported": bool(supported) if configured in ("shared", "private") else True,
-            "exception": exception,
-            "options": options,
+            "supported": bool(capabilities.get(configured)),
+            "exception": None,
+            "options": [value for value in ("private", "shared") if capabilities.get(value)],
             "capabilities": capabilities,
         }
 
@@ -599,57 +606,28 @@ class Dependencies:
         return self.policy_resolution(config, name)["effective"]
 
     def policy_exception(self, config, name):
-        """Describe a global default that was not usable for this specific tool."""
-        return self.policy_resolution(config, name)["exception"]
+        return None
 
-    def mason_provider(self, name, policy, stable=False, *, prefer=None):
-        """Resolve the provider for one Mason language tool.
-
-        ``stable`` keeps an already installed provider across ordinary updates:
-        Auto does not switch a working private package to a newly appeared
-        shared candidate. A missing or damaged provider is reported instead of
-        being silently replaced.
-        """
-        saved = (self.saved().get("selected") or {}).get(name) if name == "clangd" and stable else None
-        if saved and (not Path(saved).is_absolute() or policy == "private"):
-            saved = None
-        selected = prefer or saved
-        state = self.mason_state(name, selected) if selected else self.mason_state(name)
+    def mason_provider(self, name, policy):
+        """Resolve the provider for one Mason language tool under v2 policy."""
+        state = self.mason_state(name)
         private = state["private"]
         shared = state["shared"]
-        installed = bool(state.get("package"))
         reason = ""
-        if prefer:
-            local = Path(prefer).is_relative_to(self.app.RUNTIME_DATA)
-            provider = ("private" if local and private and policy != "shared" else
-                        "shared" if not local and shared and policy != "private" else "unavailable")
-            if provider == "unavailable":
-                reason = f"The active provider is unavailable or conflicts with the policy ({prefer})"
-        elif saved:
-            provider = "shared" if shared else "unavailable"
-            if not shared:
-                reason = f"selected clangd is missing or incompatible ({saved}); review dependencies"
-        elif stable and installed and not private and policy != "shared":
-            provider = "unavailable"
-            reason = "private Mason executable is missing or not executable; run renorm manage install to repair"
-        elif stable and private and policy != "shared":
-            provider = "private"
-        elif policy == "private":
+        if policy == "private":
             provider = "private" if private else "mason"
         elif policy == "shared":
-            provider = "shared" if shared else "unavailable"
-            if not shared:
-                reason = "configured shared Mason provider is missing or incompatible"
-        elif policy == "manual":
-            provider = "shared" if shared else "private" if private else "unavailable"
-            if provider == "unavailable":
-                reason = "no compatible shared or private Mason provider is installed"
-        elif stable and installed:
-            provider = "private" if private else "unavailable"
-            if not private:
-                reason = "private Mason executable is missing or not executable; run renorm manage install to repair"
+            if shared:
+                provider = "shared"
+            else:
+                provider = "unavailable"
+                if state.get("external"):
+                    reason = (f"the first Shared installation is incompatible "
+                              f"({state['external']})")
+                else:
+                    reason = "no compatible Shared installation is installed"
         else:
-            provider = "shared" if shared else "private" if private else "mason"
+            raise RuntimeError(f"Unknown dependency policy for {name}: {policy}")
         return {
             "name": name,
             "policy": policy,
@@ -657,7 +635,7 @@ class Dependencies:
             "private": str(private) if private else None,
             "shared": str(shared) if shared else None,
             "install": provider == "mason",
-            "version": (state.get("shared_version") if name == "clangd" and provider == "shared"
+            "version": (state.get("shared_version") if provider == "shared"
                         else state.get("version")),
             "label": state.get("label", name),
             "reason": reason,
@@ -1117,15 +1095,17 @@ class Dependencies:
                     paths = (explicit,)
             except (OSError, RuntimeError):
                 private, paths = None, ()
-        shared, version = next(self._external_mason_candidates(name, paths),
-                               (None, "unavailable"))
+        shared, version, compatible = self._first_external_mason(name, paths)
         package_dir = self.app.RUNTIME_DATA / "mason/packages" / name
         return {
             "name": name,
             "label": info.get("label", name),
             "executable": executable,
             "private": private,
-            "shared": shared,
+            "shared": shared if compatible else None,
+            "external": str(shared) if shared else None,
+            "external_version": version,
+            "external_compatible": compatible,
             "package": package_dir.is_dir() and not package_dir.is_symlink(),
             "version": self.mason_version(name, private, private=True) if private else version,
             "shared_version": version,
@@ -1141,6 +1121,25 @@ class Dependencies:
         paths = (directory / executable for directory in self.base_path)
         return list(self._external_mason_candidates(
             name, self._clangd_paths(paths) if name == "clangd" else paths))
+
+    def _first_external_mason(self, name, paths):
+        """Return the first eligible external installation before compatibility."""
+        runtime = self.app.RUNTIME_DATA.resolve()
+        seen = set()
+        for path in paths:
+            try:
+                if not path.is_file() or not os.access(path, os.X_OK):
+                    continue
+                resolved = path.resolve()
+                if (path.is_relative_to(self.app.RUNTIME_DATA)
+                        or resolved.is_relative_to(runtime) or resolved in seen):
+                    continue
+                seen.add(resolved)
+                version, compatible = self.external_mason_probe(name, path)
+                return path, version, compatible
+            except (OSError, RuntimeError, sp.SubprocessError):
+                continue
+        return None, "unavailable", False
 
     def _external_mason_candidates(self, name, paths):
         runtime = self.app.RUNTIME_DATA.resolve()
@@ -1292,7 +1291,7 @@ class Dependencies:
         policies = policies or {}
         selected, conflicts = {}, set()
         for name in (self.names if names is None else names):
-            policy = policies.get(name) or "auto"
+            policy = policies.get(name) or self.default_policy(name)
             attempted = set()
             for path in self.resolution_paths(name, policy):
                 if exclude is not None and exclude(name, path):
@@ -1728,6 +1727,31 @@ def command_script(name, target):
             f'if [ ! -x "$target" ]; then\n'
             f'    printf "%s\\n" "RenormTerm: selected {name} is unavailable: $target. Run renorm manage doctor." >&2\n'
             f'    exit 127\nfi\nexec "$target" "$@"\n')
+
+
+def command_target(runtime, name):
+    """Return the wrapper's current target path, or None when unreadable."""
+    script = Path(runtime) / "commands" / name
+    try:
+        if script.is_symlink() or not script.is_file():
+            return None
+        text = script.read_text()
+    except (OSError, UnicodeError):
+        return None
+    match = re.search(r"^target=(.+)$", text, re.MULTILINE)
+    if not match:
+        return None
+    try:
+        value = shlex.split(match[1])[0]
+    except (ValueError, IndexError):
+        return None
+    prefix = "${0%/*}/../"
+    if value.startswith(prefix):
+        value = value[len(prefix):]
+    path = Path(value)
+    if not path.is_absolute():
+        path = Path(runtime) / path
+    return path
 
 
 def command_matches(runtime, name, target):

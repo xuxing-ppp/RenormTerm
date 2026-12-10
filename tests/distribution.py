@@ -146,7 +146,7 @@ class DistributionTests(unittest.TestCase):
         for name in (".git", "tests", "scripts"):
             self.assertFalse((self.root / name).exists())
         for args in (("--help",), ("manage", "--help"),
-                     ("manage", "install", "--dry-run", "--manual", "--pilot")):
+                     ("manage", "install", "--dry-run", "--pilot")):
             result = subprocess.run(
                 [sys.executable, "-B", self.root / "bin/renorm", *args], env=env, cwd=env["HOME"],
                 capture_output=True, text=True,
@@ -212,6 +212,8 @@ class DistributionTests(unittest.TestCase):
             self.assertFalse(app.MANIFEST.exists())
             with app.renorm_maintenance.locked(app):
                 app.renorm_maintenance.install(app, options)
+            from renorm_config import Catalog, save
+            save(app, Catalog(self.root).default_config())
             self.assertEqual(app.ENTRY.resolve(), self.root / "bin/renorm")
             self.assertEqual(app.manifest()["application_owner"], "user")
             self.assertTrue(deployment.inspect(app)["registered"])
@@ -256,6 +258,8 @@ class DistributionTests(unittest.TestCase):
             self.assertFalse(managed.pending(app))
             with managed.using_root(app, target):
                 self.assertEqual(deployment.inspect(app)["owner"], "renormterm")
+            from renorm_config import Catalog, save
+            save(app, Catalog(app.ROOT).default_config())
             managed.deploy(app, self.managed_options())
             self.assertEqual(app.MANIFEST.read_bytes(), recorded)
             plan.assert_called_once()
@@ -270,6 +274,29 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(managed.artifact_index_version(root), 2)
             target.write_text("no declaration\n")
             self.assertEqual(managed.artifact_index_version(root), 1)
+            config = root / "bin/renorm_config.py"
+            config.write_text("CONFIG_VERSION = 2\n")
+            self.assertEqual(managed.artifact_config_version(root), 2)
+            config.write_text("no declaration\n")
+            self.assertEqual(managed.artifact_config_version(root), 1)
+
+    def test_legacy_gate_rejects_before_state_creation_and_migrates_only_explicitly(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        app.CONFIG.mkdir(parents=True)
+        (app.CONFIG / "config.json").write_text(json.dumps({
+            "version": 1, "preset": "minimal", "features": {},
+            "languages": {}, "dependencies": {"default": "auto", "overrides": {}},
+            "retain": [], "python": {"mode": "auto", "path": None}}))
+        with patch.dict(os.environ, env, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "--migrate-legacy"):
+                managed.deploy(app, self.managed_options())
+            self.assertFalse(app.STATE.exists())
+            options = self.managed_options(migrate_legacy=True)
+            managed._legacy_gate(app, options)
+            self.assertEqual(options.migrated_config["version"], 2)
+            self.assertEqual(options.migrated_config["dependencies"], {"overrides": {}})
+            self.assertEqual(json.loads((app.CONFIG / "config.json").read_text())["version"], 1)
 
     def test_change_version_rejects_target_without_current_index(self):
         env = self.isolated()
@@ -280,6 +307,20 @@ class DistributionTests(unittest.TestCase):
             with patch.object(managed, "artifact_index_version", return_value=2), \
                     patch.object(managed, "check_inactive") as inactive:
                 with self.assertRaisesRegex(RuntimeError, "current project index"):
+                    managed.change_version(app, current, self.checkout, {"artifact_id": "a" * 64},
+                                           SimpleNamespace(dry_run=False), app.renorm_maintenance)
+            inactive.assert_not_called()
+
+    def test_change_version_rejects_unsupported_config_format_before_activity(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True):
+            self.lifecycle_fixture(app)
+            current = app.manifest()
+            with patch.object(managed, "artifact_index_version", return_value=3), \
+                    patch.object(managed, "artifact_config_version", return_value=1), \
+                    patch.object(managed, "check_inactive") as inactive:
+                with self.assertRaisesRegex(RuntimeError, "dependency configuration format"):
                     managed.change_version(app, current, self.checkout, {"artifact_id": "a" * 64},
                                            SimpleNamespace(dry_run=False), app.renorm_maintenance)
             inactive.assert_not_called()
@@ -320,11 +361,39 @@ class DistributionTests(unittest.TestCase):
         }))
         app.MANIFEST.chmod(0o600)
         for path in (app.CONFIG / "config.json", app.STATE / "dependencies.json"):
-            path.write_text('{"preserve": true}')
+            if path.name == "config.json":
+                from renorm_config import Catalog
+                path.write_text(json.dumps(Catalog(self.checkout).default_config(), indent=2) + "\n")
+            else:
+                path.write_text('{"preserve": true}')
         (app.STATE / "managed").mkdir(mode=0o700)
         record = app.STATE / "managed/index.json"
         record.write_text('{"version":2,"workspaces":{},"terminals":{}}')
         return previous, (stamp, app.CONFIG / "config.json", app.STATE / "dependencies.json", record)
+
+    def test_checkout_migration_with_migrate_legacy_writes_v2_at_commit(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        previous, paths = self.checkout_fixture(app)
+        (app.CONFIG / "config.json").write_text(json.dumps({
+            "version": 1, "preset": "minimal", "features": {"git": True},
+            "languages": {}, "dependencies": {"default": "private", "overrides": {}},
+            "retain": [], "python": {"mode": "auto", "path": None}}))
+        original = {path: path.read_bytes() for path in (*paths, app.MANIFEST)}
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            app.renorm_maintenance, "_uninstall_blockers", return_value=[]), \
+                patch.object(app, "runtime_repairs", return_value={}), \
+                patch.object(app, "setup_runtime", side_effect=AssertionError("must reuse runtime")), \
+                patch.object(app.Manager, "systemctl", return_value=SimpleNamespace(stdout="inactive")):
+            managed.deploy(app, self.managed_options(migrate_legacy=True))
+        config = json.loads((app.CONFIG / "config.json").read_text())
+        self.assertEqual(config["version"], 2)
+        self.assertTrue(config["features"]["git"])
+        self.assertEqual(config["dependencies"], {"overrides": {}})
+        self.assertNotIn("retain", config)
+        for path in (paths[0], paths[2], paths[3]):
+            self.assertEqual(path.read_bytes(), original[path])
+        self.assertNotEqual(app.MANIFEST.read_bytes(), original[app.MANIFEST])
 
     def test_checkout_migration_blocks_active_state_and_preserves_data(self):
         env = self.isolated()
@@ -440,7 +509,7 @@ esac
             conflict = run("--archive", str(self.archive), *flags)
             self.assertIn("conflicting interaction options", conflict.stderr)
         for options in ([], ["--version", "0.1.0"], ["--archive", str(self.archive)]):
-            result = run("--preset", "minimal", *options, "--dry-run", "--manual", "--pilot")
+            result = run("--preset", "minimal", *options, "--dry-run", "--pilot")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("renormterm-app/versions/", result.stdout)
         failed = run("--dry-run", MOCK_DOWNLOAD_FAILURE="1")
@@ -948,7 +1017,7 @@ esac
         overlay.write_text(overlay.read_text() + "\n# local deploy\n")
         env = self.isolated()
         result = subprocess.run(
-            ["/bin/sh", checkout / "scripts/deploy-local.sh", "--dry-run", "--manual", "--pilot"],
+            ["/bin/sh", checkout / "scripts/deploy-local.sh", "--dry-run", "--pilot"],
             env=env, cwd=checkout, capture_output=True, text=True,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -981,7 +1050,7 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
 
         def run():
             result = subprocess.run(
-                ["/bin/sh", script, "--dry-run", "--manual", "--pilot"],
+                ["/bin/sh", script, "--dry-run", "--pilot"],
                 env=env, cwd=checkout, capture_output=True, text=True,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -452,8 +452,7 @@ def _planned_provider(deps, name, resolution):
     """
     if name in deps.mason:
         try:
-            return deps.mason_provider(name, resolution["effective"],
-                                       stable=False)["provider"]
+            return deps.mason_provider(name, resolution["effective"])["provider"]
         except (OSError, RuntimeError):
             return None
     effective = resolution["effective"]
@@ -544,8 +543,8 @@ def _inventory(context, base_config, report=None, *, names=None):
             "missing": False,
             "unused": False,
             "unverified": False,
-            "retained": bool(name in catalog.retained_tools(active_config)),
-            "retained_applied": bool(name in catalog.retained_tools(base_config)),
+            "retained": False,
+            "retained_applied": False,
             "policy_satisfied": False,
             "policy_pending": False,
             "selected": False,
@@ -827,8 +826,8 @@ def _inventory(context, base_config, report=None, *, names=None):
         record["missing"] = bool(record["staged_required"] and not record["installed"]
                                  and not record["damaged"])
         record["unused"] = bool(record["installed"] and not record["staged_required"])
-        record["retained"] = bool(name in catalog.retained_tools(active_config))
-        record["retained_applied"] = bool(name in catalog.retained_tools(base_config))
+        record["retained"] = False
+        record["retained_applied"] = False
         previously_selected = [item for item in candidates if item["selected"]]
         preferred = next(iter(healthy_active or active or previously_selected or healthy or candidates), None)
         if preferred is not None:
@@ -953,7 +952,7 @@ def _inventory(context, base_config, report=None, *, names=None):
         },
         "applied_required": sorted(applied_required),
         "staged_required": sorted(staged_required),
-        "retained": sorted(catalog.retained_tools(active_config)),
+        "retained": [],
     }
 
 
@@ -1456,7 +1455,7 @@ def _plan_update(context, only):
     # Shared software is user-managed. RenormTerm never refreshes or replaces it.
     refresh_shared = []
     providers = {name: context.deps.mason_provider(
-        name, context.deps.effective_policy(context.config, name), stable=True)
+        name, context.deps.effective_policy(context.config, name))
         for name in context.required_mason}
     selection = context.deps.mason_selection()
     if selection is None:
@@ -1652,7 +1651,7 @@ def _link_items(links, names):
 
 
 def _config_changes(base, staged):
-    features, components, retention, policies = [], [], [], []
+    features, components, policies = [], [], []
     for identifier, feature in ((staged.get("features") or {})).items():
         before = bool((base.get("features") or {}).get(identifier))
         after = bool(feature)
@@ -1665,12 +1664,6 @@ def _config_changes(base, staged):
             if before != bool(after):
                 components.append({"language": identifier, "role": role,
                                    "before": before, "after": bool(after)})
-    base_retained = set(base.get("retain") or ())
-    staged_retained = set(staged.get("retain") or ())
-    for name in sorted(base_retained | staged_retained):
-        if (name in base_retained) != (name in staged_retained):
-            retention.append({"name": name, "before": name in base_retained,
-                              "after": name in staged_retained})
     base_overrides = (base.get("dependencies") or {}).get("overrides") or {}
     staged_overrides = (staged.get("dependencies") or {}).get("overrides") or {}
     for name in sorted(set(base_overrides) | set(staged_overrides)):
@@ -1679,7 +1672,7 @@ def _config_changes(base, staged):
         if before != after:
             policies.append({"name": name, "before": before, "after": after})
     return {"features": features, "components": components,
-            "retention": retention, "policies": policies}
+            "retention": [], "policies": policies}
 
 
 def package_installation(candidate):
@@ -1866,8 +1859,7 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False, i
                 item["role"])),
             enabled_staged=bool((((staged.get("languages") or {}).get(item["language"])) or {}).get(
                 item["role"])))
-    retained = sorted(target for target in targets
-                      if target in catalog.retained_tools(staged)) if candidate is None else []
+    retained = []
     if candidate is not None:
         affected_features, affected_components = {}, {}
         dependents = []
@@ -1889,8 +1881,6 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False, i
             staged.setdefault("features", {})[identifier] = False
         for (identifier, role) in affected_components:
             staged.setdefault("languages", {}).setdefault(identifier, {})[role] = False
-        staged["retain"] = [item for item in (staged.get("retain") or [])
-                            if item not in set(targets)]
         if newly_staged and not resolve:
             conflicts.extend(
                 item.get("label") or item.get("name") or item.get("id")
@@ -3530,10 +3520,6 @@ def plan_clean(app):
     for name in context.deps.mason_unknown():
         if name not in context.required_mason:
             notices.append(f"Keep Mason package with unverified ownership {name}")
-    for name in sorted(context.catalog.retained_tools(context.config)):
-        notices.append(f"Keep retained package {name} and its runtime dependencies")
-    for name in sorted(context.catalog.retention_runtime(context.config)):
-        notices.append(f"Keep runtime dependency used by retained packages: {name}")
     cache = app.CACHE
     if not cache.is_symlink():
         for name in ("nvim", "npm", "zellij-home", "zellij-runtime"):

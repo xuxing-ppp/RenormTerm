@@ -150,12 +150,13 @@ def terminal_env():
 
 
 def tool_command(name):
-    """Return a derived wrapper, regenerating it for an already valid install."""
-    entry = RUNTIME_DATA / "commands" / name
-    if entry.is_file() and not entry.is_symlink():
-        return str(entry)
+    """Return the authoritative wrapper, restoring only an unchanged target."""
     deps = renorm_deps.Dependencies(sys.modules[__name__])
-    return str(deps.ensure_command(name))
+    try:
+        config = renorm_config.load(sys.modules[__name__], deps.catalog)
+    except RuntimeError as error:
+        raise RuntimeError(str(error)) from error
+    return str(deps.ensure_command(name, config=config))
 
 
 def prepare_nvim_log(directory, names):
@@ -741,12 +742,10 @@ def config_dependency_scope(deps, config, saved, mason_selection, extra=()):
     old_policy = base["dependencies"]
     new_policy = config["dependencies"]
     old_overrides, new_overrides = old_policy["overrides"], new_policy["overrides"]
-    policy_names = old_overrides.keys() | new_overrides.keys()
-    if old_policy["default"] != new_policy["default"]:
-        policy_names |= required
+    policy_names = old_overrides.keys() | new_overrides.keys() | required
     scope.update(name for name in policy_names if
-                 (name in old_overrides, old_overrides.get(name, old_policy["default"]))
-                 != (name in new_overrides, new_overrides.get(name, new_policy["default"])))
+                 (old_overrides.get(name) or deps.default_policy(name))
+                 != (new_overrides.get(name) or deps.default_policy(name)))
     backends = deps.brew if host.DARWIN else deps.packages
     runtime = {name: set(values.get("runtime", ())) for name, values in deps.mason.items()}
     while True:
@@ -798,7 +797,6 @@ def _dependency_plan(deps, options, refresh, refresh_shared):
     options.scope = scope
     options.prior_mason = prior_mason
     policy = config.get("dependencies", {})
-    default = getattr(options, "mode", None) or policy.get("default", "auto")
     overrides = dict(policy.get("overrides", {}))
     overrides.update(getattr(options, "dep", []) or [])
     known = set(deps.catalog.tool_names()) | set(deps.libraries)
@@ -808,27 +806,17 @@ def _dependency_plan(deps, options, refresh, refresh_shared):
     promote = {name for name, mode in overrides.items() if mode == "shared"}
     application_upgrade = getattr(options, "application_upgrade", False)
     stable = bool(options.update or options.local)
-    cli_default = getattr(options, "mode", None)
 
     def tool_policy(name):
-        # An explicit --shared/--private/--manual run is authoritative for
-        # every tool. Otherwise the dependency service resolves the configured
-        # policy, including the Auto fallback for a global default without a
-        # backend for this tool. Explicit per-tool overrides are preserved.
         if name in overrides:
             return overrides[name]
-        if cli_default:
-            return cli_default
         return deps.policy_resolution(config, name)["effective"]
 
     providers = {}
     if mason_names:
         with deps.observation():
             for name in mason_names:
-                preference = ({"prefer": preserved} if preserved and installation["name"] == name
-                              else {})
-                providers[name] = deps.mason_provider(name, tool_policy(name), stable=stable,
-                                                      **preference)
+                providers[name] = deps.mason_provider(name, tool_policy(name))
     options.mason_selection = sorted(
         name for name, provider in providers.items()
         if provider["provider"] == "private"
@@ -890,9 +878,6 @@ def _dependency_plan(deps, options, refresh, refresh_shared):
     print(f"Configuration: {config.get('preset', 'custom')}"
           + (f" | Features: {', '.join(features)}" if features else " | No optional features")
           + (f" | Components: {', '.join(components)}" if components else ""))
-    retained = sorted(config.get("retain") or ())
-    if retained:
-        print("Retained packages: " + ", ".join(retained))
     reused = sorted(name for name, path in selected.items()
                     if path is not None and not path.is_relative_to(RUNTIME_DATA))
     if reused:
@@ -1115,7 +1100,7 @@ def _dependency_plan(deps, options, refresh, refresh_shared):
             "prune_private": getattr(options, "prune_private", []),
             "prune_mason": getattr(options, "prune_mason", []),
             "prune_identity": prune_identities(deps, options),
-            "policy": {"default": default, "overrides": overrides},
+            "policy": {"overrides": overrides},
             "pins": review_pins(deps, actions),
             "selection": saved,
             "repair": runtime_repairs(
@@ -1133,16 +1118,16 @@ def _dependency_plan(deps, options, refresh, refresh_shared):
                          for name, value in (saved.get("selected") or {}).items()
                          if name not in scope and value is not None})
     if options.dry_run:
-        return deps, selected, actions, {"default": default, "overrides": overrides}
+        return deps, selected, actions, {"overrides": overrides}
     if blockers:
         raise RuntimeError("Dependencies need attention: " + "; ".join(blockers))
-    explicit = bool(getattr(options, "yes", False) or getattr(options, "mode", None) or getattr(options, "dep", None)
+    explicit = bool(getattr(options, "yes", False) or getattr(options, "dep", None)
                     or getattr(options, "preset", None) or getattr(options, "feature", None)
                     or getattr(options, "language", None) or getattr(options, "component", None))
     if not options.update and actions and not sys.stdin.isatty() and not explicit:
-        raise RuntimeError("Specify a preset, --shared, --private or --manual for unattended dependency installation")
+        raise RuntimeError("Specify a preset or per-dependency policy for unattended installation")
     if not options.local and not options.update and sys.stdin.isatty() and not getattr(options, "yes", False):
-        if input(f"Apply the {default} installation plan? [y/N] ").strip().lower() not in ("y", "yes"):
+        if input("Apply the dependency installation plan? [y/N] ").strip().lower() not in ("y", "yes"):
             raise RuntimeError("Installation cancelled")
     check_multiplexer_switch(saved, selected, actions)
     if getattr(options, "manager_progress", False) and actions:
@@ -1152,7 +1137,7 @@ def _dependency_plan(deps, options, refresh, refresh_shared):
             import ctypes
             ctypes.CDLL(library)
             selected.pop(package, None)
-    return deps, selected, actions, {"default": default, "overrides": overrides}
+    return deps, selected, actions, {"overrides": overrides}
 
 def prune_identities(deps, options):
     result = {}
@@ -1222,18 +1207,13 @@ def dependency_backend(deps, name, package, release, mode, conflicts):
     """
     if mode == "manual":
         return "manual"
-    if host.DARWIN and name == "zellij":
-        return "private" if release and mode in ("auto", "private") else "manual"
     if mode == "private":
         return "private" if release else "manual"
     if mode == "shared":
         # A compatible Shared copy would already be selected. Reaching this
         # point means it is missing; never install or replace it.
         return "manual"
-    # Auto/legacy default: Private when the artifact declares a release.
-    if release:
-        return "private"
-    return "manual"
+    raise RuntimeError(f"Unknown dependency policy: {mode}")
 
 
 def mason_executable_ready(path):
@@ -1597,6 +1577,9 @@ def feature_enabled(identifier):
 
 
 def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
+    app = sys.modules[__name__]
+    if renorm_config.legacy_evidence(app) and not getattr(options, "migrate_legacy", False):
+        raise RuntimeError(renorm_config.legacy_error())
     if any(path.is_symlink() for path in (CONFIG, DATA, CACHE, STATE, RUNTIME_DATA)):
         raise RuntimeError("An XDG RenormTerm directory is itself a symlink")
     if MANIFEST.is_symlink():
@@ -1636,6 +1619,19 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     plan = dependency_plan(options, refresh, refresh_shared)
     if options.dry_run:
         return
+    deps, selected, actions, policy = plan
+    if deps is not None and hasattr(deps, "saved"):
+        saved_selection = deps.saved().get("selected") or {}
+        changed_targets = {
+            name for name, path in selected.items()
+            if path is not None and saved_selection.get(name) != deps.encode(path)
+        }
+        if actions or changed_targets:
+            running = renorm_maintenance.activity(sys.modules[__name__])
+            if renorm_maintenance._active(running):
+                raise RuntimeError("Close running RenormTerm work before changing dependency "
+                                   "execution targets: "
+                                   + renorm_maintenance._activity_message(running))
     info = {
         "root": deployment["root"], "revision": source["revision"],
         "application_owner": deployment["owner"],
@@ -1899,8 +1895,7 @@ def _doctor(context, full):
           else "differs from application")
     expected_private = {name for name in mason_names
                         if deps.mason_provider(
-                            name, deps.effective_policy(config, name),
-                            stable=True)["provider"] == "private"}
+                            name, deps.effective_policy(config, name))["provider"] == "private"}
     mason_expected = bool(selection) if selection is not None else bool(mason_names)
     if selection is not None:
         stale = sorted(set(selection) - set(mason_names))
@@ -1993,8 +1988,8 @@ def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_
 
 def dependency_override(value):
     name, separator, mode = value.partition("=")
-    if not name or not separator or mode not in ("auto", "shared", "private", "manual"):
-        raise argparse.ArgumentTypeError("expected NAME=auto|shared|private|manual")
+    if not name or not separator or mode not in ("shared", "private"):
+        raise argparse.ArgumentTypeError("expected NAME=shared|private")
     return name, mode
 
 
@@ -2220,6 +2215,8 @@ def main():
             source.add_argument("--archive", type=Path, help="use a local verified application archive")
             source.add_argument("--version", help="download a specific release (default: latest stable)")
             parser.add_argument("--interactive", action="store_true")
+        parser.add_argument("--migrate-legacy", action="store_true",
+                            help="explicitly migrate a legacy dependency configuration")
         options = parser.parse_args(args)
         app = sys.modules[__name__]
         if action == "rollback":
@@ -2273,10 +2270,9 @@ def main():
         if action == "deploy":
             parser.add_argument("--upgrade", action="store_true", help="switch an existing managed application")
             parser.add_argument("--yes", action="store_true", help="approve deployment without prompting")
+            parser.add_argument("--migrate-legacy", action="store_true",
+                                help="explicitly migrate a legacy dependency configuration")
         if action in ("install", "deploy", "update"):
-            modes = parser.add_mutually_exclusive_group()
-            for mode in ("shared", "private", "manual"):
-                modes.add_argument("--" + mode, dest="mode", action="store_const", const=mode)
             parser.add_argument("--preset", choices=("minimal", "recommended", "full"),
                                 help="initial feature preset (default: minimal)")
             parser.add_argument("--feature", action="append", default=[], type=state_toggle,
@@ -2297,14 +2293,16 @@ def main():
                                     help="remove private dependencies no longer used by enabled features")
         settings = parser.parse_args(args)
         settings.update = action == "update"
-        if settings.update and (settings.mode or settings.dep or settings.preset
+        if settings.update and (settings.dep or settings.preset
                                 or settings.feature or settings.language or settings.component):
-            parser.error("Use renorm manage install to change features or dependency strategies")
+            parser.error("Use renorm manage install to change features or dependency policies")
         if action == "clean" and settings.remove_mason and settings.select:
             parser.error("Use either --remove-mason or --select for a single clean operation")
         app_module = sys.modules[__name__]
         if action == "deploy":
             return renorm_managed.deploy(app_module, settings)
+        if (action in ("install", "update") and renorm_config.legacy_evidence(app_module)):
+            raise RuntimeError(renorm_config.legacy_error())
         if settings.dry_run and action in ("install", "update"):
             if action == "update":
                 return renorm_maintenance.update(app_module, settings,

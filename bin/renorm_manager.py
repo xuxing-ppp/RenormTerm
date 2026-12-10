@@ -521,6 +521,8 @@ def apply_operation(app, request, plan):
     if problems:
         raise RuntimeError("; ".join(problems))
     kind = request.get("kind")
+    if kind in ("relocation", "package-uninstall"):
+        raise RuntimeError("This dependency-management operation is not supported")
     if kind == "update":
         blockers = renorm_maintenance.locked_update_blockers(app)
         if blockers:

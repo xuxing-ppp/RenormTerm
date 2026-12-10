@@ -7,7 +7,9 @@ import os
 from pathlib import Path
 import tempfile
 
-POLICIES = ("auto", "shared", "private", "manual")
+POLICIES = ("shared", "private")
+CONFIG_VERSION = 2
+LEGACY_CONFIG_VERSION = 1
 PRESETS = ("minimal", "recommended", "full", "custom")
 ROLES = ("lsp", "formatter", "linter", "debugger", "compiler")
 
@@ -132,30 +134,9 @@ class Catalog:
             tools.update(self.mason.get(identifier, {}).get("runtime", []))
         return tools
 
-    def retained_tools(self, config):
-        """Return packages the user explicitly asked RenormTerm to keep."""
-        return set((config or {}).get("retain") or ())
-
-    def retention_runtime(self, config):
-        """Runtime dependencies needed by retained packages, including transitively.
-
-        Retention is independent of feature or language enablement. The same
-        declared runtime links used by components protect these dependencies
-        from automatic cleanup.
-        """
-        tools, pending = set(), list(self.retained_tools(config))
-        while pending:
-            name = pending.pop()
-            for runtime in self.mason.get(name, {}).get("runtime", []):
-                if runtime not in tools:
-                    tools.add(runtime)
-                    pending.append(runtime)
-        return tools
-
     def required_tools(self, config, platform):
         return (set(self.core) | self.feature_tools(config, platform)
-                | self.component_tools(config) | self.language_runtime(config)
-                | self.retained_tools(config) | self.retention_runtime(config))
+                | self.component_tools(config) | self.language_runtime(config))
 
     def preset_config(self, name):
         if name not in self.presets:
@@ -171,9 +152,9 @@ class Catalog:
             else:
                 roles = set((wanted or {}).get(identifier, []))
             languages[identifier] = {role: role in roles for role in language.get("components", {})}
-        return {"version": 1, "preset": name, "features": features, "languages": languages,
-                "dependencies": {"default": "auto", "overrides": {}},
-                "retain": [], "python": {"mode": "auto", "path": None}}
+        return {"version": CONFIG_VERSION, "preset": name, "features": features,
+                "languages": languages, "dependencies": {"overrides": {}},
+                "python": {"mode": "auto", "path": None}}
 
     def default_config(self):
         return self.preset_config("minimal")
@@ -181,8 +162,12 @@ class Catalog:
     def normalized(self, data, preset="custom"):
         if not isinstance(data, dict):
             raise RuntimeError("Configuration must be a JSON object")
-        if data.get("version", 1) != 1:
-            raise RuntimeError("Unsupported configuration version")
+        if data.get("version") != CONFIG_VERSION:
+            raise RuntimeError(
+                f"Unsupported configuration version: {data.get('version')!r}; "
+                "run the explicit --migrate-legacy workflow")
+        if "retain" in data:
+            raise RuntimeError("Retained packages were removed from the configuration format")
         chosen = data.get("preset", preset)
         if chosen not in PRESETS:
             raise RuntimeError(f"Unknown preset: {chosen}")
@@ -210,9 +195,10 @@ class Catalog:
                     raise RuntimeError(f"Language component {identifier}.{role} is invalid")
                 languages[identifier][role] = value
         dependencies = data.get("dependencies", {})
-        default = dependencies.get("default", "auto")
-        if default not in POLICIES:
-            raise RuntimeError(f"Unknown dependency policy: {default}")
+        unknown_fields = set(dependencies) - {"overrides"}
+        if unknown_fields:
+            raise RuntimeError("Unsupported dependency configuration: "
+                               + ", ".join(sorted(unknown_fields)))
         overrides = dependencies.get("overrides", {})
         if not isinstance(overrides, dict):
             raise RuntimeError("Dependency overrides must be a JSON object")
@@ -234,18 +220,8 @@ class Catalog:
                 raise RuntimeError("An explicit Python runtime requires an absolute path")
         else:
             python_path = None
-        retention = data.get("retain", [])
-        if not isinstance(retention, list):
-            raise RuntimeError("Retained packages must be a JSON list")
-        retained = []
-        for name in retention:
-            if not isinstance(name, str) or name not in known:
-                raise RuntimeError(f"Unknown retained package: {name}")
-            if name not in retained:
-                retained.append(name)
-        return {"version": 1, "preset": chosen, "features": features, "languages": languages,
-                "dependencies": {"default": default, "overrides": dict(overrides)},
-                "retain": sorted(retained),
+        return {"version": CONFIG_VERSION, "preset": chosen, "features": features,
+                "languages": languages, "dependencies": {"overrides": dict(overrides)},
                 "python": {"mode": python_mode, "path": python_path}}
 
     CORE_USAGE = {
@@ -280,11 +256,6 @@ class Catalog:
                     add(tool, f"{self.languages[identifier]['name']} {role.upper()}")
                     for runtime in self.mason.get(tool, {}).get("runtime", []):
                         add(runtime, f"{self.languages[identifier]['name']} {role.upper()} runtime")
-        for name in sorted(self.retained_tools(config)):
-            add(name, "Retained package")
-            label = self.mason.get(name, {}).get("label", name)
-            for runtime in self.mason.get(name, {}).get("runtime", []):
-                add(runtime, f"Retained package runtime ({label})")
         return usage
 
 
@@ -374,34 +345,47 @@ def save(app, config):
         _replace(path, data.encode())
 
 
-def migrate(app, catalog, platform):
-    """Preserve an existing deployment without applying a new preset."""
-    saved = _read_json(app.RUNTIME_DATA / "dependencies.json") or {}
-    selected = saved.get("selected", {})
-    receipts = {path.parent.name for path in (app.RUNTIME_DATA / "mason/packages").glob("*/mason-receipt.json")}
-    deployment = bool(getattr(app, "MANIFEST", None) and app.MANIFEST.is_file())
-    deployment = deployment or bool(saved) or bool(getattr(app, "STATE", None)
-                                                   and (app.STATE / "dependencies.json").is_file())
-    if not deployment:
-        return catalog.default_config(), "default"
+def legacy_evidence(app):
+    """Return True when the installation predates configuration v2."""
+    path = config_path(app)
+    try:
+        data = _read_json(path)
+    except (OSError, RuntimeError, ValueError):
+        return True
+    if data is not None:
+        if data.get("version") != CONFIG_VERSION:
+            return True
+        if "retain" in data:
+            return True
+        dependencies = data.get("dependencies") or {}
+        if isinstance(dependencies, dict) and "default" in dependencies:
+            return True
+        return False
+    if getattr(app, "MANIFEST", None) is not None and app.MANIFEST.is_file():
+        return True
+    if getattr(app, "RUNTIME_DATA", None) is not None and app.RUNTIME_DATA.exists():
+        return True
+    if getattr(app, "STATE", None) is not None and (app.STATE / "dependencies.json").exists():
+        return True
+    return False
 
-    detector = None
-    if getattr(app, "Manager", None) is not None:
-        try:
-            import renorm_deps
-            detector = renorm_deps.Dependencies(app)
-        except (ImportError, OSError, RuntimeError):
-            detector = None
 
+def legacy_error():
+    return ("This installation uses the legacy dependency configuration. "
+            "Run the explicit migration with --migrate-legacy after reviewing it with "
+            "--dry-run. Back up the RenormTerm configuration and state directories first. "
+            "Ordinary install, upgrade and deployment do not modify legacy installations.")
+
+
+def _legacy_features(catalog, platform, selected, receipts, detector):
     features = {}
     for identifier, feature in catalog.features.items():
         applies = catalog.feature_applies(feature, platform)
         tools = feature.get("tools", [])
         builtin = platform in feature.get("builtin", [])
         inferred = bool(applies and (
-            builtin or (tools and all(_evidence(selected, receipts, tool, detector) for tool in tools))))
-        # Newly introduced capabilities stay opt-in when an old deployment is
-        # migrated. Installed evidence must not enable them without consent.
+            builtin or (tools and all(_evidence(selected, receipts, tool, detector)
+                                      for tool in tools))))
         if identifier == "typst_static_preview":
             inferred = False
         features[identifier] = inferred
@@ -414,45 +398,131 @@ def migrate(app, catalog, platform):
             if (identifier, role) == ("typst", "compiler"):
                 inferred = False
             languages[identifier][role] = inferred
+    return features, languages
 
-    dependencies = saved.get("policy", {})
-    if not isinstance(dependencies, dict):
-        dependencies = {}
-    default = dependencies.get("default", "auto")
-    overrides = dict(dependencies.get("overrides", {}))
-    if detector is not None and default in ("auto", "shared", "private"):
-        for name, path in selected.items():
-            if name not in detector.releases or name in overrides:
-                continue
-            source = "private" if not Path(path).is_absolute() else "shared"
-            if source != default:
-                overrides[name] = source
+
+def _new_default_policy(name, detector, platform):
+    if platform == "darwin" and name == "zellij":
+        return "private"
+    if detector is not None and (name in detector.releases or name in detector.mason):
+        return "private"
+    return "shared"
+
+
+def migrate_legacy(app, catalog, platform):
+    """Build a v2 configuration from legacy evidence without writing anything."""
+    if not legacy_evidence(app):
+        raise RuntimeError("No legacy RenormTerm dependency configuration was found")
+    path = config_path(app)
+    raw = None
+    try:
+        raw = _read_json(path)
+    except (OSError, ValueError):
+        raw = None
+    if raw is not None and raw.get("version") != LEGACY_CONFIG_VERSION:
+        raise RuntimeError("Unsupported legacy configuration format")
+    saved = _read_json(app.RUNTIME_DATA / "dependencies.json") or {}
+    selected = saved.get("selected", {}) if isinstance(saved, dict) else {}
+    if not isinstance(selected, dict):
+        selected = {}
+    receipts = {item.parent.name for item in
+                (app.RUNTIME_DATA / "mason/packages").glob("*/mason-receipt.json")}
+    detector = None
+    try:
+        import renorm_deps
+        detector = renorm_deps.Dependencies(app)
+    except (ImportError, OSError, RuntimeError):
+        detector = None
+    if raw is None or not isinstance(raw.get("features"), dict):
+        features, languages = _legacy_features(
+            catalog, platform, selected, receipts, detector)
+    else:
+        features = raw.get("features") or {}
+        languages = raw.get("languages") or {}
+    old_dependencies = (raw or {}).get("dependencies") or {}
+    if not isinstance(old_dependencies, dict):
+        old_dependencies = {}
+    old_default = old_dependencies.get("default", "auto")
+    old_overrides = old_dependencies.get("overrides") or {}
+    if not isinstance(old_overrides, dict):
+        old_overrides = {}
+    overrides = {}
+    report = []
+    names = (set(old_overrides) | set(catalog.tool_names()) | set(catalog.mason))
+    names &= set(catalog.tool_names()) | set(catalog.mason)
+    for name in sorted(names):
+        target_default = _new_default_policy(name, detector, platform)
+        before = old_overrides.get(name, old_default)
+        after = target_default
+        reason = ""
+        if before == "shared" and target_default == "private":
+            after = "shared"
+            reason = "legacy Shared policy preserved as an override"
+        elif before == "private" and target_default == "shared":
+            after = target_default
+            reason = "legacy Private policy is not supported; new default used"
+        elif before in ("auto", "manual"):
+            selected_path = selected.get(name)
+            if selected_path:
+                source = ("shared" if Path(selected_path).is_absolute() else "private")
+                if source == "shared" and target_default == "private":
+                    after = "shared"
+                    reason = "legacy Auto/Manual selection was Shared; override preserved"
+                else:
+                    after = target_default
+                    reason = "legacy Auto/Manual selection was Private"
+            else:
+                after = target_default
+                reason = "no recoverable legacy installation; new default used"
+        if after != target_default:
+            overrides[name] = after
+        if before != after or reason:
+            report.append({"name": name, "before": before, "after": after,
+                           "reason": reason or "matches the new default"})
+    retained = (raw or {}).get("retain") or []
+    if not isinstance(retained, list):
+        retained = []
+    external = sorted(set((renorm_deps_records(app).get("files") or {}))
+                      | set((renorm_deps_records(app).get("apt") or {}))
+                      | set((renorm_deps_records(app).get("brew") or {})))
     config = {
-        "version": 1,
-        "preset": "custom",
+        "version": CONFIG_VERSION,
+        "preset": (raw or {}).get("preset", "custom"),
         "features": features,
         "languages": languages,
-        "dependencies": {
-            "default": default,
-            "overrides": overrides,
-        },
-        "retain": [],
+        "dependencies": {"overrides": overrides},
+        "python": (raw or {}).get("python") or {"mode": "auto", "path": None},
     }
+    normalized = catalog.normalized(config)
+    return normalized, {
+        "policy": report,
+        "retained": sorted(name for name in retained if isinstance(name, str)),
+        "external": external,
+        "config_was_missing": raw is None,
+    }
+
+
+def renorm_deps_records(app):
     try:
-        return catalog.normalized(config), "migrated"
-    except RuntimeError:
-        # A damaged legacy policy should not block migration or trigger installs.
-        config["dependencies"] = {"default": "auto", "overrides": {}}
-        return catalog.normalized(config), "migrated"
+        import renorm_deps
+        return renorm_deps.Dependencies(app).records
+    except (ImportError, OSError, RuntimeError):
+        return {}
 
 
-def load_or_migrate(app, catalog=None, platform=None):
+def load_or_default(app, catalog=None, platform=None):
     catalog = catalog or Catalog(app.ROOT)
-    platform = platform or ("darwin" if getattr(getattr(app, "host", None), "DARWIN", False) else "linux")
     current = load(app, catalog)
     if current is not None:
         return current, "existing"
-    return migrate(app, catalog, platform)
+    if legacy_evidence(app):
+        raise RuntimeError(legacy_error())
+    return catalog.default_config(), "default"
+
+
+def load_or_migrate(app, catalog=None, platform=None):
+    """Compatibility alias for callers; legacy migration is explicit only."""
+    return load_or_default(app, catalog, platform)
 
 
 def _set_preset(config, catalog, preset):
@@ -466,7 +536,7 @@ def _set_preset(config, catalog, preset):
 def from_options(app, options):
     """Build the in-memory configuration for an install/update invocation."""
     catalog = Catalog(app.ROOT)
-    config, source = load_or_migrate(app, catalog)
+    config, source = load_or_default(app, catalog)
     config = catalog.normalized(config)
     preset = getattr(options, "preset", None)
     customized = False
@@ -497,7 +567,7 @@ def from_options(app, options):
         config["preset"] = "custom"
 
     if getattr(options, "mode", None):
-        config["dependencies"]["default"] = options.mode
+        raise RuntimeError("Global dependency policy selection was removed; use --dep NAME=shared|private")
     for name, policy in getattr(options, "dep", []) or []:
         if name not in set(catalog.tool_names()) | set(catalog.mason):
             raise RuntimeError(f"Unknown dependency: {name}")
