@@ -497,8 +497,7 @@ def _inventory(context, base_config, report=None, *, names=None):
     staged_links = _package_relations(catalog, active_config, platform)
     catalog_links = _catalog_relations(catalog, platform)
     refresh_private = set(report.get("update", {}).get("refresh_private", []))
-    refresh_shared = set(report.get("update", {}).get("refresh_shared", []))
-    refresh_names = refresh_private | refresh_shared
+    refresh_names = refresh_private
 
     supported_names = (set(deps.names) | set(deps.mason) | set(deps.releases)
                        | set(deps.libraries))
@@ -866,9 +865,8 @@ def _inventory(context, base_config, report=None, *, names=None):
                                         and not record["policy_satisfied"]
                                         and not record["policy_incompatible"])
         if record["needs_update"] and name in refresh_names:
-            shared = name in refresh_shared
             try:
-                reason = update_reason(app, name, shared=shared, deps=deps,
+                reason = update_reason(app, name, deps=deps,
                                        installed=record["version"])
             except (OSError, RuntimeError, sp.SubprocessError):
                 reason = None
@@ -1065,7 +1063,6 @@ def _status(context, *, include_python=True):
             "directory": str(directory) if directory else "",
             "target": str(context.deps.shared_destination(name)),
             "legacy": legacy,
-            "relocatable": bool(legacy and owned and name in context.deps.releases),
             "size": context.deps.observed_size(directory) if directory else 0,
             "source": "shared",
             "backend": "Official Release",
@@ -1131,7 +1128,6 @@ def _status(context, *, include_python=True):
     report["update"] = {
         "refresh_private": sorted(name for name in context.deps.release_refresh_names(context.choices)
                                   if name in context.required_names),
-        "refresh_shared": [],
     }
     return _json(report)
 
@@ -1412,18 +1408,12 @@ def print_update_plan(app, plan):
     """Print the reviewed update plan used by the CLI and Manager."""
     deps = renorm_deps.Dependencies(app)
     private = list(plan.get("refresh_private", []))
-    shared = list(plan.get("refresh_shared", []))
-    if private or shared:
+    if private:
         print("Update plan:")
         for name in private:
             reason = update_reason(app, name, deps=deps)
             print(f"Refresh {name}: {update_change_label(reason)} "
                   f"({_installed_version(deps, app, name)} -> {_release_version(deps, name)})")
-        for name in shared:
-            reason = update_reason(app, name, shared=True, deps=deps)
-            print(f"Refresh shared {name}: {update_change_label(reason)} "
-                  f"({_installed_version(deps, app, name, shared=True)} -> "
-                  f"{_release_version(deps, name)})")
     else:
         print("No installed components need a refresh.")
     if plan.get("plugins_sync"):
@@ -1484,8 +1474,6 @@ def _plan_update(context, only):
                               - set(missing_core))
     refresh_private = sorted(name for name in context.deps.release_refresh_names(context.choices)
                              if name in context.required_names)
-    # Shared software is user-managed. RenormTerm never refreshes or replaces it.
-    refresh_shared = []
     providers = {name: context.deps.mason_provider(
         name, context.deps.effective_policy(context.config, name))
         for name in context.required_mason}
@@ -1507,27 +1495,21 @@ def _plan_update(context, only):
         plugins_sync = True
     running = activity(app)
     blocked = list(locked_update_blockers(app))
-    if refresh_shared and _active(running):
-        blocked.append("Close running RenormTerm work before replacing shared releases: "
-                       + _activity_message(running))
     if only is not None:
         chosen = set(only)
-        unknown = chosen - set(refresh_private) - set(refresh_shared)
+        unknown = chosen - set(refresh_private)
         if unknown:
             raise RuntimeError("Cannot update: " + ", ".join(sorted(unknown)))
         refresh_private = [name for name in refresh_private if name in chosen]
-        refresh_shared = [name for name in refresh_shared if name in chosen]
-    versions, reasons = {}, {}
-    for source, names in (("private", refresh_private), ("shared", refresh_shared)):
-        shared = source == "shared"
-        versions[source] = {name: _installed_version(context.deps, app, name, shared)
-                            for name in names}
-        reasons[source] = {name: update_reason(app, name, shared, deps=context.deps,
-                                                installed=versions[source][name]) for name in names}
+    versions = {"private": {
+        name: _installed_version(context.deps, app, name) for name in refresh_private}}
+    reasons = {"private": {
+        name: update_reason(app, name, deps=context.deps,
+                            installed=versions["private"][name])
+        for name in refresh_private}}
     return _json({
         "kind": "update",
         "refresh_private": refresh_private,
-        "refresh_shared": refresh_shared,
         "reasons": reasons,
         "versions": versions,
         "missing_core": missing_core,
@@ -1556,16 +1538,13 @@ def update(app, options, plan=None, only=None):
                            + ". Run renorm manage install to repair the runtime")
     local = bool(getattr(options, "local", False))
     private = plan["refresh_private"]
-    shared = plan["refresh_shared"]
     if only is not None:
         chosen = set(only)
-        unknown = chosen - set(private) - set(shared)
+        unknown = chosen - set(private)
         if unknown:
             raise RuntimeError("Cannot update: " + ", ".join(sorted(unknown)))
         private = [name for name in private if name in chosen]
-        shared = [name for name in shared if name in chosen]
-    return app.install(options, refresh=[] if local else private,
-                       refresh_shared=[] if local else shared)
+    return app.install(options, refresh=[] if local else private)
 
 
 def install(app, options):
@@ -1632,10 +1611,10 @@ def _install_options(config, *, update=False, local=False, dry_run=False,
     return options
 
 
-def _capture_install(app, options, refresh=(), refresh_shared=()):
+def _capture_install(app, options, refresh=()):
     buffer = io.StringIO()
     with redirect_stdout(buffer):
-        app.install(options, refresh=refresh, refresh_shared=refresh_shared)
+        app.install(options, refresh=refresh)
     return "\n".join(line.rstrip() for line in buffer.getvalue().splitlines()).strip()
 
 
@@ -2816,7 +2795,7 @@ def plan_package_repair(app, names, config=None):
         app, context.catalog, context.platform)[0])
     deps = context.deps
     items, errors = [], []
-    refresh_private, refresh_shared = [], []
+    refresh_private = []
     for name in sorted(dict.fromkeys(names or ())):
         record = report["by_name"].get(name)
         if record is None:
@@ -2856,17 +2835,16 @@ def plan_package_repair(app, names, config=None):
         else:
             errors.append(f"{name}: this package has no supported automatic repair")
     options = _install_options(context.config,
-                               update=bool(refresh_private or refresh_shared),
+                               update=bool(refresh_private),
                                dry_run=True, repair=names)
     output = ""
     if not errors:
         try:
-            output = _capture_install(app, options, refresh=refresh_private,
-                                      refresh_shared=refresh_shared)
+            output = _capture_install(app, options, refresh=refresh_private)
         except (OSError, RuntimeError, sp.SubprocessError) as error:
             errors.append(str(error))
     blockers = list(getattr(options, "plan_blockers", []) or [])
-    if (refresh_private or refresh_shared):
+    if refresh_private:
         running = activity(app)
         if _active(running):
             blockers.append("Close running RenormTerm work before replacing packages: "
@@ -2875,8 +2853,7 @@ def plan_package_repair(app, names, config=None):
         "kind": "repair",
         "items": items,
         "refresh_private": refresh_private,
-        "refresh_shared": refresh_shared,
-        "update": bool(refresh_private or refresh_shared),
+        "update": bool(refresh_private),
         "errors": errors,
         "blockers": blockers,
         "output": output,
@@ -2899,8 +2876,7 @@ def apply_package_repair(app, plan):
         config, update=bool(plan.get("update")), expected_config=current,
         pilot=True, repair=[item["name"] for item in plan.get("items") or []])
     options.yes = True
-    app.install(options, refresh=list(plan.get("refresh_private") or []),
-                refresh_shared=list(plan.get("refresh_shared") or []))
+    app.install(options, refresh=list(plan.get("refresh_private") or []))
     return plan
 
 
@@ -3135,65 +3111,6 @@ def apply_migration(app, plan, archives=None):
             with suppress(OSError):
                 shutil.rmtree(temp)
     return plan["items"]
-
-
-def plan_shared_relocation(app, names=None):
-    """Validate moving legacy official releases to ~/.local/opt/<tool>."""
-    context = Context(app)
-    if names is None:
-        names = context.deps.shared_legacy_names()
-    items, errors = [], []
-    for name in sorted(dict.fromkeys(names)):
-        bundle = (context.deps.records.get("files") or {}).get(name)
-        if not bundle:
-            errors.append(f"{name}: no recorded shared release")
-            continue
-        directory = Path(bundle.get("directory", ""))
-        legacy = context.deps.legacy_shared_destination(name)
-        target = context.deps.shared_destination(name)
-        link = app.ENTRY.parent / name
-        if directory != legacy:
-            errors.append(f"{name}: already outside the legacy shared path")
-            continue
-        if name not in context.deps.releases:
-            errors.append(f"{name}: no verified release archive to reinstall")
-            continue
-        if not context.deps.bundle_unchanged(name):
-            errors.append(f"{name}: ownership or contents changed; relocation refused")
-            continue
-        if os.path.lexists(target):
-            errors.append(f"{name}: destination already exists: {target}")
-            continue
-        try:
-            if not link.is_symlink() or not link.resolve().is_relative_to(directory.resolve()):
-                errors.append(f"{name}: command entry does not point into the legacy directory")
-                continue
-            _, problem = context.deps.check(name, link)
-            if problem:
-                raise RuntimeError(problem)
-            context.deps.verify(name, link)
-        except (OSError, RuntimeError, sp.SubprocessError) as error:
-            errors.append(f"{name}: legacy tool failed verification: {error}")
-            continue
-        items.append({
-            "name": name, "legacy": str(directory), "target": str(target),
-            "link": str(link), "size": _size(directory),
-            "description": "Reinstall the verified pinned release at the new public path",
-        })
-    return _json({"kind": "shared-relocation", "items": items, "errors": errors,
-                  "names": sorted(dict.fromkeys(names))})
-
-
-def print_shared_relocation(plan):
-    for item in plan["items"]:
-        print(f"Relocate shared {item['name']}: {item['legacy']} -> {item['target']}"
-              f" ({item['size']} bytes)")
-    for error in plan["errors"]:
-        print("Cannot relocate: " + error)
-
-
-def apply_shared_relocation(app, plan):
-    raise RuntimeError("RenormTerm no longer relocates Shared software; manage it outside RenormTerm")
 
 
 def plan_mason_removal(app, names, owned_only=False):
@@ -3920,17 +3837,13 @@ def _prune_application_store(app):
         print(f"Remove {path}")
 
 
-def plan_uninstall(app, remove=(), keep=(), remove_shared=(), confirm_shared=False):
+def plan_uninstall(app, remove=(), keep=()):
     remove = set(remove or ())
     keep = set(keep or ())
     unknown = (remove | keep) - CATEGORIES
     if unknown:
         raise RuntimeError("Unknown uninstall categories: " + ", ".join(sorted(unknown)))
     deps = renorm_deps.Dependencies(app)
-    if remove_shared:
-        raise RuntimeError("RenormTerm does not remove Shared software; remove it with its own "
-                           "package manager")
-    shared = []
     current = app.manifest() if hasattr(app, "manifest") else {}
     deployment = renorm_deployment.inspect(app, current)
     if current and not deployment["registered"]:
@@ -3968,7 +3881,6 @@ def plan_uninstall(app, remove=(), keep=(), remove_shared=(), confirm_shared=Fal
         "kind": "uninstall", "registered": bool(current), "items": items,
         "retained": sorted(CATEGORIES - selected), "remove": sorted(selected),
         "blockers": blockers,
-        "shared": shared, "eligible_shared": [],
         "private": private, "manual_mason": manual_mason,
         "bash_hook": current.get("bash_hook"),
     })
@@ -3990,7 +3902,7 @@ def print_uninstall(plan, dry_run=True):
         print("Uninstall blocked: " + "; ".join(plan["blockers"]))
 
 
-def apply_uninstall(app, plan, dry_run=False, confirm_shared=False):
+def apply_uninstall(app, plan, dry_run=False):
     deps = renorm_deps.Dependencies(app)
     control = app.manager()
     if plan["blockers"]:
@@ -4080,13 +3992,12 @@ def apply_uninstall(app, plan, dry_run=False, confirm_shared=False):
     return plan
 
 
-def uninstall(app, dry_run, remove=(), keep=(), remove_shared=(), confirm_shared=False,
-              remove_recovery=False):
+def uninstall(app, dry_run, remove=(), keep=(), remove_recovery=False):
     remove = set(remove or ())
     if remove_recovery:
         remove.add("recovery")
-    plan = plan_uninstall(app, remove, keep, remove_shared, confirm_shared)
+    plan = plan_uninstall(app, remove, keep)
     print_uninstall(plan, dry_run)
     if dry_run:
         return plan
-    return apply_uninstall(app, plan, False, confirm_shared)
+    return apply_uninstall(app, plan, False)

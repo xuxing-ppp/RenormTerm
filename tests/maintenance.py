@@ -218,7 +218,7 @@ class MaintenanceTests(unittest.TestCase):
             ]}],
             "unused_private": [],
             "mason": {"managed_unused": [], "manual": []},
-            "update": {"refresh_private": [], "refresh_shared": []},
+            "update": {"refresh_private": []},
         }
         with patch.object(self.app.renorm_validation, "validate_startup",
                           side_effect=RuntimeError(error)), \
@@ -1303,24 +1303,6 @@ with patch.object(Path, "rename", interrupted):
         self.assertTrue(link.resolve().is_file())
         self.assertIn("typst", subprocess.check_output([str(link)], text=True))
 
-    def test_shared_bundle_cleanup_is_retryable_after_partial_deletion(self):
-        self.save_config()
-        self.selection({})
-        deps = self.deps()
-
-        def unpack(instance, name, target, archive=None):
-            target.mkdir()
-            return fake_tool(target / name)
-
-        with patch.object(renorm_deps.Dependencies, "unpack", unpack):
-            link = deps.publish("typst")
-        directory = deps.shared_destination("typst")
-        (directory / "typst").unlink()
-        deps.remove_shared_bundle("typst")
-        self.assertFalse(directory.exists())
-        self.assertFalse(link.is_symlink())
-        self.assertNotIn("typst", deps.records.get("files", {}))
-
     def test_uninstall_requires_explicit_manual_mason_confirmation(self):
         self.save_config()
         self.selection({})
@@ -1359,20 +1341,6 @@ with patch.object(Path, "rename", interrupted):
         self.assertFalse(plan["blockers"])
         maintenance.apply_uninstall(self.app, plan)
         self.assertFalse(self.app.RUNTIME_DATA.exists())
-
-    def test_uninstall_rejects_shared_removal_without_side_effects(self):
-        self.runtime()
-        manual, _receipt = self.receipt("ruff")
-        for registered in (False, True):
-            with self.subTest(registered=registered):
-                if registered:
-                    self.app.MANIFEST.write_text(json.dumps({"root": str(ROOT), "links": {}}))
-                with self.assertRaisesRegex(RuntimeError, "does not remove Shared software"):
-                    maintenance.plan_uninstall(
-                        self.app, remove={"runtime"}, remove_shared={"typst"})
-                self.assertTrue(manual.is_dir())
-                self.assertEqual(self.app.MANIFEST.exists(), registered)
-        shutil.rmtree(manual)
 
     def test_uninstall_checks_mason_before_migrating_a_private_release(self):
         self.receipt("ruff")
@@ -1771,7 +1739,7 @@ with patch.object(Path, "rename", interrupted):
         options = SimpleNamespace(dry_run=True, update=True, local=False, archives=None,
                                   pilot=True)
         plan = {
-            "refresh_private": ["typst"], "refresh_shared": [], "reasons": {},
+            "refresh_private": ["typst"], "reasons": {},
             "missing_core": [], "missing_optional": [], "mason_selection": [],
             "mason_install": [], "mason_shared": [], "provider_issues": [],
             "plugins_sync": False, "blocked": ["Commit local changes before applying a locked update."],
@@ -2197,39 +2165,6 @@ with patch.object(Path, "rename", interrupted):
         deps.store()
         return deps, legacy, link
 
-    def test_shared_relocation_is_not_supported(self):
-        self.save_config()
-        _deps, legacy, link = self.legacy_shared_bundle()
-        with self.assertRaisesRegex(RuntimeError, "no longer relocates Shared software"):
-            maintenance.apply_shared_relocation(self.app, {"items": [{"name": "typst"}], "errors": []})
-        self.assertTrue(link.resolve().is_relative_to(legacy.resolve()))
-        self.assertTrue((legacy / "typst").is_file())
-
-    def test_shared_release_refresh_requires_unchanged_ownership(self):
-        deps = self.deps()
-
-        def unpack(instance, name, target, archive=None):
-            target.mkdir()
-            path = target / name
-            fake_tool(path, version="typst 0.16.0")
-            return path
-
-        with patch.object(renorm_deps.Dependencies, "unpack", unpack):
-            link = deps.publish("typst")
-        self.assertTrue(deps.bundle_unchanged("typst"))
-        deps.releases["typst"] = dict(deps.releases["typst"], sha256="1" * 64)
-        self.assertEqual(deps.shared_refresh_names({"typst"}, {"typst": str(link)}), {"typst"})
-        with patch.object(renorm_deps.Dependencies, "unpack", unpack):
-            deps.refresh_shared("typst")
-        self.assertTrue(link.is_symlink())
-        self.assertIn("0.16.0", subprocess.check_output([str(link)], text=True))
-        self.assertEqual(deps.records["files"]["typst"]["sha256"], "1" * 64)
-        self.assertTrue(deps.bundle_unchanged("typst"))
-        fake_tool(link.resolve(), version="tampered")
-        self.assertFalse(deps.bundle_unchanged("typst"))
-        with self.assertRaisesRegex(RuntimeError, "changed outside RenormTerm"):
-            deps.refresh_shared("typst")
-
     def test_install_prune_plan_is_explicit_and_keeps_manual_tools(self):
         self.save_config()
         catalog = Catalog(ROOT)
@@ -2323,20 +2258,20 @@ with patch.object(Path, "rename", interrupted):
                                   language=[], component=[], prune_unused_private=False)
         with patch.object(maintenance, "plan_update", return_value={
                 "missing_core": [], "blocked": [], "refresh_private": ["typst"],
-                "refresh_shared": ["gh"], "missing_optional": ["pandoc"],
-                "duplicates": []}), patch.object(self.app, "install") as install:
+                "missing_optional": ["pandoc"], "duplicates": []}), \
+                patch.object(self.app, "install") as install:
             maintenance.update(self.app, options)
-        install.assert_called_once_with(options, refresh=["typst"], refresh_shared=["gh"])
+        install.assert_called_once_with(options, refresh=["typst"])
 
     def test_update_only_filters_the_reviewed_refresh_scope(self):
         options = SimpleNamespace(dry_run=False, update=True, local=False, archives=None,
                                   pilot=True)
         with patch.object(maintenance, "plan_update", return_value={
                 "missing_core": [], "blocked": [], "refresh_private": ["typst", "pandoc"],
-                "refresh_shared": ["gh"], "missing_optional": [],
-                "duplicates": []}), patch.object(self.app, "install") as install:
-            maintenance.update(self.app, options, only=["pandoc", "gh"])
-        install.assert_called_once_with(options, refresh=["pandoc"], refresh_shared=["gh"])
+                "missing_optional": [], "duplicates": []}), \
+                patch.object(self.app, "install") as install:
+            maintenance.update(self.app, options, only=["pandoc"])
+        install.assert_called_once_with(options, refresh=["pandoc"])
 
     # -- Phase 4.5.3 package lifecycle ------------------------------------
 
@@ -2494,7 +2429,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertEqual([item["kind"] for item in plan["remove"]], ["mason"])
         self.assertFalse(plan["remove"][0]["manual"])
 
-        def fake_plan(options, refresh=(), refresh_shared=()):
+        def fake_plan(options, refresh=()):
             options.mason_selection = []
             return self.deps(), {}, {}, {"default": "auto", "overrides": {}}
 
@@ -2520,7 +2455,7 @@ with patch.object(Path, "rename", interrupted):
         package = self.owned_mason("taplo")
         plan = maintenance.plan_package_uninstall(self.app, "taplo", config=config)
 
-        def fake_plan(options, refresh=(), refresh_shared=()):
+        def fake_plan(options, refresh=()):
             options.mason_selection = []
             return self.deps(), {}, {}, {"default": "auto", "overrides": {}}
 
@@ -2752,7 +2687,7 @@ with patch.object(Path, "rename", interrupted):
             self.assertEqual(plan["config"]["languages"]["python"]["lsp"], False)
             self.assertFalse(plan["errors"])
 
-            def fake_plan(options, refresh=(), refresh_shared=()):
+            def fake_plan(options, refresh=()):
                 options.mason_selection = []
                 return self.deps(), {}, {}, {"default": "auto", "overrides": {}}
 
@@ -2967,50 +2902,6 @@ with patch.object(Path, "rename", interrupted):
         self.assertTrue(maintenance._package_token(self.app).exists())
         self.assertTrue(Path(data["root"]).is_dir())
 
-    def test_recovery_validates_identity_before_shared_cleanup(self):
-        for state in ("installed", "cleanup"):
-            with self.subTest(state=state):
-                self.save_config()
-                self.selection({})
-                deps = self.deps()
-
-                def unpack(instance, name, target, archive=None):
-                    target.mkdir()
-                    return fake_tool(target / name)
-
-                with patch.object(renorm_deps.Dependencies, "unpack", unpack):
-                    link = deps.publish("typst")
-                base = maintenance._config_digest_value(renorm_config.snapshot(self.app))
-                txid = ("a" if state == "installed" else "b") * 32
-                root = self.app.DATA / f"{maintenance.PACKAGE_TRANSACTION_PREFIX}{txid}"
-                root.mkdir(parents=True)
-                data = {
-                    "version": maintenance.PACKAGE_JOURNAL_VERSION, "state": state,
-                    "txid": txid, "root": str(root), "base": base, "target": base,
-                    "entries": [], "shared": ["typst"], "private": [], "mason": [],
-                    "shared_refs": maintenance._shared_references(
-                        self.app, renorm_deps.Dependencies(self.app), ["typst"]),
-                    "shared_done": [],
-                }
-                maintenance._write_package_journal(self.app, data)
-                maintenance._write_package_token(self.app, {
-                    "version": 1, "state": "committed", "base": base,
-                    "target": base, "txid": "c" * 32, "manifest": None})
-                with patch.object(renorm_deps.Dependencies, "remove_shared_bundle",
-                                  side_effect=AssertionError("cleanup ran before identity validation")):
-                    with self.assertRaisesRegex(RuntimeError, "does not belong"):
-                        maintenance._recover_package_transaction(self.app)
-                self.assertTrue(link.is_symlink())
-                self.assertIn("typst", self.deps().records.get("files", {}))
-                self.assertEqual(json.loads(
-                    maintenance._package_journal(self.app).read_text())["state"], state)
-                self.assertTrue(maintenance._package_token(self.app).exists())
-                self.assertTrue(root.is_dir())
-                maintenance._remove_package_token(self.app)
-                maintenance._package_journal(self.app).unlink()
-                self.deps().remove_shared_bundle("typst")
-                root.rmdir()
-
     def test_shared_cleanup_refuses_a_replaced_bundle(self):
         self.save_config()
         self.selection({})
@@ -3034,7 +2925,10 @@ with patch.object(Path, "rename", interrupted):
             "shared_done": [],
         }
         maintenance._write_package_journal(self.app, data)
-        deps.remove_shared_bundle("typst")
+        bundle = deps.records["files"].pop("typst")
+        deps.store()
+        link.unlink()
+        shutil.rmtree(Path(bundle["directory"]))
         with patch.object(renorm_deps.Dependencies, "unpack", unpack):
             replacement = deps.publish("typst")
         self.assertTrue(replacement.is_symlink())
@@ -3161,7 +3055,10 @@ with patch.object(Path, "rename", interrupted):
             "shared_done": [],
         }
         maintenance._write_package_journal(self.app, data)
-        deps.remove_shared_bundle("typst")
+        bundle = deps.records["files"].pop("typst")
+        deps.store()
+        link.unlink()
+        shutil.rmtree(Path(bundle["directory"]))
         self.assertFalse(link.is_symlink())
         maintenance._recover_package_transaction(self.app)
         self.assertFalse(maintenance._package_journal(self.app).exists())

@@ -446,14 +446,13 @@ def build_operation_plan(app, request):
             if blocker not in plan.setdefault("blocked", []):
                 plan["blocked"].append(blocker)
         only = sorted(set(request.get("only") or []))
-        available = set(plan["refresh_private"]) | set(plan["refresh_shared"])
+        available = set(plan["refresh_private"])
         unknown = set(only) - available
         if unknown:
             raise RuntimeError("Cannot update: " + ", ".join(sorted(unknown)))
         if not only and not plan.get("plugins_sync"):
             raise RuntimeError("Select at least one update")
         plan["refresh_private"] = [name for name in plan["refresh_private"] if name in only]
-        plan["refresh_shared"] = [name for name in plan["refresh_shared"] if name in only]
         plan["selected"] = only
         return plan
     if kind == "migration":
@@ -461,8 +460,6 @@ def build_operation_plan(app, request):
         if not targets:
             raise RuntimeError("Select at least one dependency to migrate")
         return renorm_maintenance.plan_migration(app, targets)
-    if kind == "relocation":
-        raise RuntimeError("RenormTerm no longer relocates Shared software; manage it outside RenormTerm")
     if kind == "package-uninstall":
         raise RuntimeError("Per-package removal is not supported; disable the feature or "
                            "component and run Clean Up")
@@ -536,12 +533,6 @@ def apply_operation(app, request, plan):
         renorm_maintenance.print_migration(plan)
         renorm_maintenance.apply_migration(app, plan)
         return
-    if kind == "relocation":
-        if plan.get("errors"):
-            raise RuntimeError("; ".join(plan["errors"]))
-        renorm_maintenance.print_shared_relocation(plan)
-        renorm_maintenance.apply_shared_relocation(app, plan)
-        return
     if kind == "package-uninstall":
         renorm_maintenance.print_package_uninstall(plan)
         renorm_maintenance.apply_package_uninstall(app, plan)
@@ -557,7 +548,7 @@ def apply_operation(app, request, plan):
         if plan.get("blockers"):
             raise RuntimeError("; ".join(plan["blockers"]))
         renorm_maintenance.print_uninstall(plan, dry_run=False)
-        renorm_maintenance.apply_uninstall(app, plan, dry_run=False, confirm_shared=True)
+        renorm_maintenance.apply_uninstall(app, plan, dry_run=False)
         return
     raise RuntimeError(f"Unknown Manager operation: {kind}")
 

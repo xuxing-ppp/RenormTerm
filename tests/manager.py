@@ -11,6 +11,7 @@ from pathlib import Path
 import stat
 import sys
 from tempfile import TemporaryDirectory
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -309,7 +310,7 @@ class ManagerTests(unittest.TestCase):
                 "kind": "package-uninstall", "name": "texlab"})
 
     def test_relocation_is_rejected(self):
-        with self.assertRaisesRegex(RuntimeError, "no longer relocates Shared software"):
+        with self.assertRaisesRegex(RuntimeError, "Unknown Manager operation"):
             renorm_manager.build_operation_plan(self.app, {
                 "kind": "relocation", "names": ["typst"]})
 
@@ -606,7 +607,7 @@ class ManagerTests(unittest.TestCase):
 
     def test_dirty_git_worktree_blocks_update_review_apply(self):
         blocker = "Commit local changes before applying a locked update."
-        plan = {"kind": "update", "refresh_private": ["nvim"], "refresh_shared": [],
+        plan = {"kind": "update", "refresh_private": ["nvim"],
                 "missing_core": [], "missing_optional": [], "duplicates": [],
                 "blocked": [], "running": {}, "mason_selection": [],
                 "mason_install": [], "mason_shared": [], "plugins_sync": False}
@@ -645,7 +646,7 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual([item["path"] for item in selected["items"]], ["/tmp/a"])
 
     def test_update_digest_includes_selected_scope(self):
-        plan = {"refresh_private": ["a"], "refresh_shared": ["b"], "missing_core": [],
+        plan = {"refresh_private": ["a", "b"], "missing_core": [],
                 "missing_optional": [], "duplicates": [], "blocked": [], "running": {}}
         with patch.object(renorm_maintenance, "plan_update", return_value=plan):
             left = renorm_manager.build_operation_plan(
@@ -760,7 +761,7 @@ Keep manually installed Mason packages: ruff
         ui.session = None
         ui._update_selected = set()
         ui.plan_cache["update"] = ({
-            "refresh_private": [], "refresh_shared": [], "missing_core": ["git"],
+            "refresh_private": [], "missing_core": ["git"],
             "missing_optional": ["pandoc"], "blocked": [], "plugins_sync": False,
             "mason_selection": [],
         }, None)
@@ -1140,87 +1141,194 @@ Keep manually installed Mason packages: ruff
         self.assertTrue(ui._duplicate_pending)
         self.assertEqual(ui._duplicate_request, 7)
 
-    def test_duplicate_validation_click_survives_redraws(self):
-        from renorm_manager_ui import ManagerUI, QueryPending
+    def _duplicate_candidates(self, names):
+        folder = self.base / "shared"
+        folder.mkdir(parents=True, exist_ok=True)
+        candidates = []
+        for name in names:
+            path = folder / name
+            path.write_text("#!/bin/sh\nexit 0\n")
+            path.chmod(0o755)
+            candidates.append((name, str(path)))
+        return candidates
+
+    @staticmethod
+    def _manager_threads():
+        return [thread for thread in threading.enumerate()
+                if thread.name == "manager-query"]
+
+    def _wait_duplicate_worker(self, ui, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if ui._query and ui._query[2].done():
+                ui._drain_duplicate_events()
+                return
+            time.sleep(0.01)
+        self.fail("duplicate validation worker did not finish")
+
+    def _wait_manager_threads(self, timeout=2):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not self._manager_threads():
+                return
+            time.sleep(0.01)
+        self.fail("duplicate validation worker thread leaked")
+
+    def test_duplicate_validation_checks_every_candidate_and_rechecks_on_retry(self):
+        from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        candidate = self.base / "shared/nvim"
-        candidate.parent.mkdir(parents=True)
-        candidate.write_text("#!/bin/sh\nexit 0\n")
-        candidate.chmod(0o755)
-        ui._inventory = lambda: {"duplicates": [{"name": "nvim", "candidates": [{
-            "path": str(candidate), "source": "shared", "backend": "External",
-            "active": False, "version": "NVIM v0.13.0", "error": ""}]}]}
-        blocks = ui._maintenance_duplicates_blocks()
-        action = next(block for block in blocks if block.get("label") == "Validate candidates")
+        candidates = self._duplicate_candidates(["nvim", "rg", "fzf", "fd", "typst"])
+        ui._inventory = lambda: {"duplicates": [
+            {"name": name, "candidates": [{
+                "path": path, "source": "shared", "backend": "External",
+                "active": False, "version": "v", "error": ""}]}
+            for name, path in candidates]}
+        calls = []
 
-        def slow_probe(deps, name, path, *, recheck=False):
-            time.sleep(0.2)
-            return {"ok": True, "version": "NVIM v0.13.0", "error": "", "cached": False}
+        def probe(deps, name, path, *, recheck=False):
+            calls.append((name, str(path)))
+            time.sleep(0.08)
+            return {"ok": True, "version": "v", "error": "", "cached": False}
 
-        with patch.object(renorm_validation, "probe_candidate", side_effect=slow_probe):
+        with patch.object(renorm_validation, "probe_candidate", side_effect=probe):
+            blocks = ui._maintenance_duplicates_blocks()
+            action = next(block for block in blocks
+                          if block.get("label") == "Validate candidates")
             ui._run_action(action["payload"])
             self.assertTrue(ui._duplicate_pending)
-            self.assertEqual(ui._duplicate_request, 1)
+            self.assertEqual(len(ui._duplicate_candidates), 5)
             ui._render_read = True
             for _ in range(3):
-                with self.assertRaises(QueryPending):
-                    ui._maintenance_duplicates_blocks()
+                blocks = ui._maintenance_duplicates_blocks()
                 self.assertTrue(ui._duplicate_pending)
-                self.assertEqual(ui._duplicate_request, 1)
-            future = ui._query[2]
-            deadline = time.monotonic() + 5
-            while not future.done() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertTrue(future.done())
-
-        blocks = ui._maintenance_duplicates_blocks()
-        self.assertFalse(ui._duplicate_pending)
-        cells = [row["cells"] for row in blocks if row.get("type") == "table_row"]
-        self.assertEqual(cells[0][4], "Compatible")
-        keys = set(ui._duplicate_results)
-        for _ in range(2):
+                self.assertTrue(any(block.get("label") == "Cancel validation"
+                                    for block in blocks))
+            self._wait_duplicate_worker(ui)
             blocks = ui._maintenance_duplicates_blocks()
+            self.assertFalse(ui._duplicate_pending)
             cells = [row["cells"] for row in blocks if row.get("type") == "table_row"]
-            self.assertEqual(cells[0][4], "Compatible")
-            self.assertEqual(set(ui._duplicate_results), keys)
+            self.assertEqual([cell[4] for cell in cells], ["Compatible"] * 5)
+            self.assertEqual(len(calls), 5)
+            self.assertEqual({name for name, _path in calls},
+                             {"nvim", "rg", "fzf", "fd", "typst"})
 
-    def test_abandoned_duplicate_worker_keeps_completed_evidence(self):
-        from renorm_manager_ui import ManagerUI, QueryPending
+            blocks = ui._maintenance_duplicates_blocks()
+            action = next(block for block in blocks
+                          if block.get("label") == "Validate candidates")
+            ui._run_action(action["payload"])
+            self.assertEqual(ui._duplicate_results, {})
+            self.assertEqual(len(ui._duplicate_candidates), 5)
+            ui._maintenance_duplicates_blocks()
+            self._wait_duplicate_worker(ui)
+            ui._maintenance_duplicates_blocks()
+            self.assertEqual(len(calls), 10)
+        self._wait_manager_threads()
+
+    def test_duplicate_validation_continues_after_a_failed_candidate(self):
+        from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        candidate = self.base / "shared/nvim"
-        candidate.parent.mkdir(parents=True)
-        candidate.write_text("#!/bin/sh\nexit 0\n")
-        candidate.chmod(0o755)
-        ui._inventory = lambda: {"duplicates": [{"name": "nvim", "candidates": [{
-            "path": str(candidate), "source": "shared", "backend": "External",
-            "active": False, "version": "NVIM v0.13.0", "error": ""}]}]}
-        ui._duplicate_batch = [("nvim", str(candidate))]
-        ui._duplicate_pending = True
-        ui._duplicate_request = 3
-        ui._render_read = True
+        candidates = self._duplicate_candidates(["nvim", "rg", "fzf", "fd"])
+        ui._inventory = lambda: {"duplicates": [
+            {"name": name, "candidates": [{
+                "path": path, "source": "shared", "backend": "External",
+                "active": False, "version": "v", "error": ""}]}
+            for name, path in candidates]}
+        calls = []
+
+        def probe(deps, name, path, *, recheck=False):
+            calls.append(name)
+            if name == "rg":
+                raise RuntimeError("behavior probe failed")
+            return {"ok": True, "version": "v", "error": "", "cached": False}
+
+        with patch.object(renorm_validation, "probe_candidate", side_effect=probe):
+            ui._maintenance_action("duplicates-validate")
+            ui._render_read = True
+            ui._maintenance_duplicates_blocks()
+            self._wait_duplicate_worker(ui)
+            blocks = ui._maintenance_duplicates_blocks()
+        self.assertEqual(calls, ["nvim", "rg", "fzf", "fd"])
+        cells = [row["cells"] for row in blocks if row.get("type") == "table_row"]
+        self.assertEqual([cell[4] for cell in cells],
+                         ["Compatible", "Incompatible — behavior probe failed",
+                          "Compatible", "Compatible"])
+
+    def test_duplicate_validation_ignores_the_page_deadline(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        candidates = self._duplicate_candidates(["nvim"])
+        ui._inventory = lambda: {"duplicates": [
+            {"name": "nvim", "candidates": [{
+                "path": candidates[0][1], "source": "shared", "backend": "External",
+                "active": False, "version": "v", "error": ""}]}]}
 
         def slow_probe(deps, name, path, *, recheck=False):
-            time.sleep(0.15)
-            return {"ok": True, "version": "NVIM v0.13.0", "error": "", "cached": False}
+            time.sleep(0.1)
+            return {"ok": True, "version": "v", "error": "", "cached": False}
 
         with patch.object(renorm_validation, "probe_candidate", side_effect=slow_probe):
-            with self.assertRaises(QueryPending):
-                ui._maintenance_duplicates_blocks()
-            future = ui._query[2]
-            ui._query_started = time.monotonic() - (ui.QUERY_TIMEOUT + 1)
-            self.assertTrue(ui._query_expired())
+            ui._maintenance_action("duplicates-validate")
+            ui._render_read = True
             ui._maintenance_duplicates_blocks()
-            self.assertFalse(ui._duplicate_pending)
-            deadline = time.monotonic() + 5
-            while not future.done() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertTrue(future.done())
-
-        blocks = ui._maintenance_duplicates_blocks()
+            ui.QUERY_TIMEOUT = 0.01
+            ui._query_started = time.monotonic() - 1
+            self.assertIsNone(ui._query_deadline(("duplicates-validation", 1)))
+            self.assertFalse(ui._query_expired())
+            self._wait_duplicate_worker(ui)
+            blocks = ui._maintenance_duplicates_blocks()
         cells = [row["cells"] for row in blocks if row.get("type") == "table_row"]
         self.assertEqual(cells[0][4], "Compatible")
+
+    def test_duplicate_validation_cancel_ignores_late_results(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        candidates = self._duplicate_candidates(["nvim", "rg", "fzf"])
+        ui._inventory = lambda: {"duplicates": [
+            {"name": name, "candidates": [{
+                "path": path, "source": "shared", "backend": "External",
+                "active": False, "version": "v", "error": ""}]}
+            for name, path in candidates]}
+        calls = []
+        second_started = threading.Event()
+        release = threading.Event()
+
+        def probe(deps, name, path, *, recheck=False):
+            calls.append(name)
+            if name == "rg":
+                second_started.set()
+                release.wait(5)
+            return {"ok": True, "version": "v", "error": "", "cached": False}
+
+        with patch.object(renorm_validation, "probe_candidate", side_effect=probe):
+            ui._maintenance_action("duplicates-validate")
+            ui._render_read = True
+            ui._maintenance_duplicates_blocks()
+            self.assertTrue(second_started.wait(5))
+            deadline = time.monotonic() + 2
+            while len(ui._duplicate_results) < 1 and time.monotonic() < deadline:
+                ui._drain_duplicate_events()
+                time.sleep(0.01)
+            self.assertEqual(len(ui._duplicate_results), 1)
+            old_request = ui._duplicate_request
+            ui._maintenance_action("duplicates-cancel")
+            self.assertFalse(ui._duplicate_pending)
+            self.assertNotEqual(ui._duplicate_request, old_request)
+            release.set()
+            self._wait_duplicate_worker(ui)
+            ui._drain_duplicate_events()
+            self.assertEqual(calls, ["nvim", "rg"])
+
+        self.assertEqual(len(ui._duplicate_results), 1)
+        key = next(iter(ui._duplicate_results))
+        ui._duplicate_events.put((old_request, key,
+                                  {"ok": False, "error": "stale", "cached": False}))
+        self.assertFalse(ui._drain_duplicate_events())
+        self.assertTrue(ui._duplicate_results[key]["ok"])
+        self._wait_manager_threads()
 
     def test_candidate_evidence_does_not_bypass_execution_target_checks(self):
         from renorm_manager_ui import ManagerUI

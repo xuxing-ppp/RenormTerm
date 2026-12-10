@@ -736,14 +736,14 @@ def relocate_links(stage):
                 path.symlink_to(os.path.relpath(target, path.parent))
 
 
-def dependency_plan(options, refresh=(), refresh_shared=()):
+def dependency_plan(options, refresh=()):
     deps = renorm_deps.Dependencies(sys.modules[__name__])
     if options.dry_run and getattr(options, "review_observation", False):
         with deps.observation():
-            return _dependency_plan(deps, options, refresh, refresh_shared)
+            return _dependency_plan(deps, options, refresh)
     if getattr(options, "manager_apply", False):
-        return _dependency_plan(deps, options, refresh, refresh_shared)
-    return _dependency_plan(deps, options, refresh, refresh_shared)
+        return _dependency_plan(deps, options, refresh)
+    return _dependency_plan(deps, options, refresh)
 
 
 def config_dependency_scope(deps, config, saved, mason_selection, extra=()):
@@ -838,7 +838,7 @@ def interactive_dependency_choices(deps, names):
     return overrides
 
 
-def _dependency_plan(deps, options, refresh, refresh_shared):
+def _dependency_plan(deps, options, refresh):
     config = getattr(options, "config_data", None)
     provided_config = config is not None
     if config is None:
@@ -1110,9 +1110,6 @@ def _dependency_plan(deps, options, refresh, refresh_shared):
             raise RuntimeError(f"Cannot refresh {name}: it is not installed privately")
         actions[name] = ("private", None)
         print(f"Update {name}: refresh the pinned private release")
-
-    for name in sorted(set(refresh_shared)):
-        raise RuntimeError("Shared dependency updates are not supported; update Shared software yourself")
 
     mason_repairs = set()
     mason_receipts = None
@@ -1775,7 +1772,7 @@ def startup_validation(command=None, recheck=False):
         sys.modules[__name__], command=command, recheck=recheck)
 
 
-def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
+def install(options, refresh=(), drop=(), prune_mason=None):
     app = sys.modules[__name__]
     if renorm_config.legacy_evidence(app) and not getattr(options, "migrate_legacy", False):
         raise RuntimeError(renorm_config.legacy_error())
@@ -1815,7 +1812,7 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     before_config = renorm_config.snapshot(application) if managed else None
     if managed and not options.dry_run and os.path.lexists(renorm_maintenance._clean_journal(application)):
         raise RuntimeError("Recover the interrupted cleanup before installing")
-    plan = dependency_plan(options, refresh, refresh_shared)
+    plan = dependency_plan(options, refresh)
     if options.dry_run:
         return
     deps, selected, actions, policy = plan
@@ -2163,8 +2160,6 @@ def _doctor(context, full, validation=None):
                 item["name"] for item in report["mason"]["manual"]))
         if report["update"]["refresh_private"]:
             print("Private releases needing refresh: " + ", ".join(report["update"]["refresh_private"]))
-        if report["update"]["refresh_shared"]:
-            print("Shared releases needing refresh: " + ", ".join(report["update"]["refresh_shared"]))
     if full:
         editor_check(RUNTIME_DATA)
     return int(bool(missing) or validation_failed(validation))
@@ -2183,8 +2178,7 @@ def clean(dry_run, select=()):
     return renorm_maintenance.clean(app, dry_run, select)
 
 
-def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_remove_shared=False,
-              remove=(), keep=(), migrate=()):
+def uninstall(dry_run, confirm_remove_recovery=False, remove=(), keep=(), migrate=()):
     remove = set(remove or ())
     if confirm_remove_recovery:
         remove.add("recovery")
@@ -2204,9 +2198,7 @@ def uninstall(dry_run, confirm_remove_recovery=False, remove_shared=(), confirm_
             if uninstall_plan["blockers"]:
                 raise RuntimeError("; ".join(uninstall_plan["blockers"]))
             renorm_maintenance.apply_migration(app, plan)
-    return renorm_maintenance.uninstall(sys.modules[__name__], dry_run, remove=remove, keep=keep,
-                                        remove_shared=remove_shared,
-                                        confirm_shared=confirm_remove_shared)
+    return renorm_maintenance.uninstall(sys.modules[__name__], dry_run, remove=remove, keep=keep)
 
 def dependency_override(value):
     name, separator, mode = value.partition("=")

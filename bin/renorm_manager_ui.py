@@ -10,6 +10,7 @@ import curses
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import signal
 import subprocess as sp
@@ -61,7 +62,6 @@ class QueryTimedOut(RuntimeError):
 
 class ManagerUI:
     QUERY_TIMEOUT = 10.0
-    DUPLICATE_VALIDATION_BATCH = 3
 
     def __init__(self, app):
         self.app = app
@@ -128,8 +128,8 @@ class ManagerUI:
         self._duplicate_results = {}
         self._duplicate_pending = False
         self._duplicate_request = 0
-        self._duplicate_batch = []
-        self._duplicate_remaining = 0
+        self._duplicate_candidates = []
+        self._duplicate_events = queue.SimpleQueue()
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -248,6 +248,8 @@ class ManagerUI:
     def _event_loop(self, screen):
         redraw = True
         while True:
+            if self._drain_duplicate_events():
+                redraw = True
             if self._query_wake:
                 self._query_wake = False
                 redraw = True
@@ -340,7 +342,8 @@ class ManagerUI:
         generation, key, future = self._query
         if future.done():
             return False
-        if time.monotonic() - self._query_started <= self.QUERY_TIMEOUT:
+        deadline = self._query_deadline(key)
+        if deadline is None or time.monotonic() - self._query_started <= deadline:
             return False
         self._query = None
         self._query_started = 0.0
@@ -348,14 +351,21 @@ class ManagerUI:
         future.add_done_callback(self._query_finished)
         self._query_timeout_key = key
         self._query_after = time.monotonic() + 2
-        self._set_notice("Manager operation timed out; retry the action", "warning")
+        self._set_notice("Manager operation timed out; press r to retry", "warning")
         return True
+
+    def _query_deadline(self, key):
+        if isinstance(key, tuple) and key and key[0] == "duplicates-validation":
+            # Individual probes have their own subprocess timeouts; progress is
+            # reported while the full sequence runs, so do not cap it at 10s.
+            return None
+        return self.QUERY_TIMEOUT
 
     def _read_query(self, key, read):
         if not self._render_read:
             return read()
         if key == self._query_timeout_key:
-            raise QueryTimedOut("Manager operation timed out; retry the action")
+            raise QueryTimedOut("Manager operation timed out; press r to retry")
         if self._abandoned_query is not None:
             if not self._abandoned_query.done():
                 raise QueryPending
@@ -363,14 +373,8 @@ class ManagerUI:
         if self._query:
             generation, active_key, future = self._query
             if not future.done():
-                if time.monotonic() - self._query_started > self.QUERY_TIMEOUT:
-                    self._query = None
-                    self._query_started = 0.0
-                    self._abandoned_query = future
-                    future.add_done_callback(self._query_finished)
-                    self._query_timeout_key = key
-                    self._query_after = time.monotonic() + 2
-                    raise QueryTimedOut("Manager operation timed out; retry the action")
+                if self._query_expired():
+                    raise QueryTimedOut("Manager operation timed out; press r to retry")
                 raise QueryPending
             self._query = None
             if generation == self._query_generation and active_key == key:
@@ -390,6 +394,26 @@ class ManagerUI:
         self._query_started = time.monotonic()
         Thread(target=run, name="manager-query", daemon=True).start()
         raise QueryPending
+
+    def _invalidate_duplicates(self):
+        for key in list(self._rows_cache):
+            if key[:2] == ("maintenance", "duplicates"):
+                self._rows_cache.pop(key, None)
+
+    def _drain_duplicate_events(self):
+        changed = False
+        while True:
+            try:
+                request, key, result = self._duplicate_events.get_nowait()
+            except queue.Empty:
+                break
+            if request != self._duplicate_request:
+                continue
+            self._duplicate_results[key] = result
+            changed = True
+        if changed:
+            self._invalidate_duplicates()
+        return changed
 
     def _query_finished(self, future):
         if self._abandoned_query is future:
@@ -471,6 +495,8 @@ class ManagerUI:
             if self.status is None and self.status_error is None:
                 try:
                     self.status = self._read_query("status", lambda: renorm_maintenance.status(self.app))
+                except QueryTimedOut:
+                    raise
                 except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
                     self.status_error = str(error)
             return self.status
@@ -480,6 +506,8 @@ class ManagerUI:
                 snapshot = json.loads(key)
                 self._staged_status[key] = (self._read_query(("status", key),
                     lambda: renorm_maintenance.status(self.app, snapshot)), None)
+            except QueryTimedOut:
+                raise
             except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
                 self._staged_status[key] = (None, str(error))
         return self._staged_status[key][0]
@@ -1028,8 +1056,7 @@ class ManagerUI:
                 items.append(("note", f"{len(manual)} retained manual/unknown Mason package(s): "
                                       + ", ".join(manual[:3])
                                       + (" …" if len(manual) > 3 else "")))
-            updates = sorted(set(status.get("update", {}).get("refresh_private", []))
-                             | set(status.get("update", {}).get("refresh_shared", [])))
+            updates = sorted(status.get("update", {}).get("refresh_private", []))
             if updates:
                 items.append(("note", f"{len(updates)} runtime component(s) require review: "
                                       + ", ".join(updates)))
@@ -1039,7 +1066,7 @@ class ManagerUI:
             if python.get("environment"):
                 items.append(("note", "RENORM_PYTHON override is active"))
             for item in status.get("shared", []):
-                if item.get("relocatable"):
+                if item.get("legacy"):
                     items.append(("note", f"Legacy shared release: {item['name']}"))
         elif self.status_error:
             items.append(("error", "Dependency status unavailable: " + self.status_error))
@@ -1065,6 +1092,8 @@ class ManagerUI:
                 return status, self._measure_sizes(status)
             try:
                 self.status, self.sizes = self._read_query("overview", read)
+            except QueryTimedOut:
+                raise
             except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
                 self.status_error = str(error)
         status = self._status()
@@ -1198,6 +1227,8 @@ class ManagerUI:
                 self._inventory_cache = self._read_query(("inventory", key),
                     lambda: renorm_maintenance.inventory(self.app, stage, base, observe=True))
                 self._inventory_error = None
+            except QueryTimedOut:
+                raise
             except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
                 self._inventory_cache = None
                 self._inventory_error = str(error)
@@ -1389,7 +1420,7 @@ class ManagerUI:
         plan, error = self._maintenance_plan("update", lambda: renorm_maintenance.plan_update(self.app))
         if error:
             return [self._status_block("Update plan unavailable: " + error, "error")]
-        names = list(plan["refresh_private"]) + list(plan["refresh_shared"])
+        names = list(plan["refresh_private"])
         selected = getattr(self, "_update_selected", None)
         if selected is None or not set(selected).issubset(set(names)):
             selected = set(names)
@@ -1413,17 +1444,15 @@ class ManagerUI:
                                   action="maintenance-action", sub="update", button=True,
                                   right=f"{len(self._update_selected)} selected"))
         blocks.append(self._block("table_header", columns=columns))
-        for source in ("private", "shared"):
-            versions = plan.get("versions", {}).get(source, {})
-            reasons = plan.get("reasons", {}).get(source, {})
-            for name in plan["refresh_" + source]:
-                blocks.append(self._block(
-                    "table_row", columns=columns,
-                    cells=[self._checkbox("on" if name in self._update_selected else "off") + " " + name,
-                           renorm_maintenance.update_change_label(reasons.get(name)),
-                           versions.get(name, "Unknown"), self._release_version(name)],
-                    payload={"kind": "update", "name": name,
-                             "shared": source == "shared"}))
+        versions = plan.get("versions", {}).get("private", {})
+        reasons = plan.get("reasons", {}).get("private", {})
+        for name in plan["refresh_private"]:
+            blocks.append(self._block(
+                "table_row", columns=columns,
+                cells=[self._checkbox("on" if name in self._update_selected else "off") + " " + name,
+                       renorm_maintenance.update_change_label(reasons.get(name)),
+                       versions.get(name, "Unknown"), self._release_version(name)],
+                payload={"kind": "update", "name": name}))
         if not names:
             blocks.append(self._block("note", text="No installed components need a refresh."))
         for name in plan["missing_core"]:
@@ -1554,22 +1583,27 @@ class ManagerUI:
 
     def _validate_duplicate_candidates(self):
         deps = renorm_deps.Dependencies(self.app)
+        request = self._duplicate_request
+        candidates = list(self._duplicate_candidates)
         results = {}
-        for name, path in list(getattr(self, "_duplicate_batch", ())):
-            if not path:
-                continue
+        for name, path in candidates:
+            if self._duplicate_request != request:
+                break
             key = self._duplicate_candidate_key(deps, name, path)
             if Path(path).is_file():
-                result = renorm_validation.probe_candidate(
-                    deps, name, Path(path), recheck=True)
-                results[key] = result
-                # Keep completed evidence if a defensive timeout abandons the batch.
-                self._duplicate_results[key] = result
+                try:
+                    result = renorm_validation.probe_candidate(
+                        deps, name, Path(path), recheck=True)
+                except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+                    result = {"ok": False, "error": str(error), "cached": False}
             else:
-                results[key] = {"ok": False,
-                                "error": "candidate executable is missing or not executable",
-                                "cached": False}
-        return results
+                result = {"ok": False,
+                          "error": "candidate executable is missing or not executable",
+                          "cached": False}
+            results[key] = result
+            self._duplicate_events.put((request, key, result))
+        return {"checked": len(results), "total": len(candidates),
+                "canceled": self._duplicate_request != request}
 
     def _maintenance_duplicates_blocks(self):
         inventory = self._inventory()
@@ -1580,22 +1614,24 @@ class ManagerUI:
             return [self._status_block("No duplicate installations detected.", "ok")]
         if self._duplicate_pending:
             try:
-                results = self._read_query(
+                summary = self._read_query(
                     ("duplicates-validation", self._duplicate_request),
                     self._validate_duplicate_candidates)
             except QueryPending:
+                pass
+            except QueryTimedOut:
                 raise
             except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
                 self._duplicate_pending = False
                 self._set_notice("Candidate validation failed: " + str(error), "warning")
-                results = {}
             else:
-                self._duplicate_results.update(results)
                 self._duplicate_pending = False
-                self._duplicate_batch = []
-                self._set_notice("Candidate validation finished"
-                                 + (f"; {self._duplicate_remaining} candidate(s) remain"
-                                    if self._duplicate_remaining else ""), "ok")
+                summary = summary or {}
+                self._set_notice(
+                    f"Candidate validation finished: "
+                    f"{summary.get('checked', len(self._duplicate_results))}"
+                    f"/{summary.get('total', len(self._duplicate_candidates))} checked", "ok")
+                self._invalidate_duplicates()
         deps = renorm_deps.Dependencies(self.app)
         columns = [("Tool", 16, 5), ("Installation", 44, 4), ("Version", 10, 3),
                    ("State", 9, 3), ("Compatibility", 28, 2)]
@@ -1615,13 +1651,18 @@ class ManagerUI:
                     role="warning" if status == "Incompatible" else
                          "hint" if status == "Not checked" else "body"))
         blocks = self._table_blocks(columns, rows)
-        blocks.append(self._block("action", label="Validate candidates",
-                                  action="maintenance-action", sub="duplicates-validate",
-                                  button=True, right="Rechecks inactive and active copies"))
-        if self._duplicate_remaining:
-            blocks.append(self._block(
-                "note", text=f"{self._duplicate_remaining} candidate(s) remain; "
-                             "validate again to continue."))
+        if self._duplicate_pending:
+            checked = len(self._duplicate_results)
+            blocks.append(self._status_block(
+                f"Validating {checked}/{len(self._duplicate_candidates)} candidates…", "note"))
+            blocks.append(self._block("action", label="Cancel validation",
+                                      action="maintenance-action", sub="duplicates-cancel",
+                                      button=True,
+                                      right="Stops after the current candidate"))
+        else:
+            blocks.append(self._block("action", label="Validate candidates",
+                                      action="maintenance-action", sub="duplicates-validate",
+                                      button=True, right="Rechecks every discovered copy"))
         blocks.append(self._block(
             "note", text="Compatible means the version and required behavior checks passed. "
                          "Not checked means complete evidence is unavailable or stale."))
@@ -1690,9 +1731,10 @@ class ManagerUI:
         try:
             plan = self._read_query(("uninstall", frozenset(selected)),
                 lambda: renorm_maintenance.plan_uninstall(
-                    self.app, remove=selected, keep=set(categories) - selected,
-                    confirm_shared=True))
+                    self.app, remove=selected, keep=set(categories) - selected))
             return plan, None
+        except QueryTimedOut:
+            raise
         except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
             return None, str(error)
 
@@ -2489,7 +2531,7 @@ class ManagerUI:
         except QueryTimedOut:
             # Never cache the timeout notice as a completed page.
             return [self._status_block(
-                "Manager operation timed out; retry the action", "warning")]
+                "Manager operation timed out; press r to retry", "warning")]
         finally:
             self._render_read = False
         self._rows_cache[key] = blocks
@@ -3213,6 +3255,8 @@ class ManagerUI:
         if key not in self.plan_cache:
             try:
                 self.plan_cache[key] = (self._read_query(("maintenance", key), builder), None)
+            except QueryTimedOut:
+                raise
             except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
                 self.plan_cache[key] = (None, str(error))
         return self.plan_cache[key]
@@ -3314,30 +3358,24 @@ class ManagerUI:
             self._operation_review({"kind": "clean", "paths": selected}, "Clean up")
         elif action == "duplicates-validate":
             inventory = self._inventory() or {}
-            batch = []
-            deps = renorm_deps.Dependencies(self.app)
-            for item in inventory.get("duplicates", []):
-                for candidate in item["candidates"]:
-                    path = candidate.get("path")
-                    if not path:
-                        continue
-                    key = self._duplicate_candidate_key(deps, item["name"], path)
-                    if key in self._duplicate_results:
-                        continue
-                    batch.append((item["name"], path))
-            if not batch:
-                batch = [(item["name"], candidate.get("path"))
-                         for item in inventory.get("duplicates", [])
-                         for candidate in item["candidates"]
-                         if candidate.get("path")]
-            self._duplicate_batch = batch[:self.DUPLICATE_VALIDATION_BATCH]
-            self._duplicate_remaining = max(0, len(batch) - len(self._duplicate_batch))
-            self._query_timeout_key = None
-            self._duplicate_pending = bool(self._duplicate_batch)
+            candidates = [(item["name"], candidate.get("path"))
+                          for item in inventory.get("duplicates", [])
+                          for candidate in item["candidates"]
+                          if candidate.get("path")]
             self._duplicate_request += 1
-            self._rows_cache.clear()
-            self._set_notice("Validating candidate installations…" if self._duplicate_batch
+            self._duplicate_candidates = candidates
+            self._duplicate_results.clear()
+            self._query_timeout_key = None
+            self._duplicate_pending = bool(candidates)
+            self._invalidate_duplicates()
+            self._set_notice("Validating candidate installations…" if candidates
                              else "No candidate installations to validate")
+        elif action == "duplicates-cancel":
+            self._duplicate_request += 1
+            self._duplicate_pending = False
+            self._invalidate_duplicates()
+            self._set_notice("Cancellation requested; the current candidate may still finish",
+                             "warning")
         elif action == "uninstall":
             selected = sorted(getattr(self, "_uninstall_selected", set()))
             if not selected:
@@ -3612,16 +3650,14 @@ class ManagerUI:
         table_width = max(24, width - 8)
         lines = []
         if kind == "update":
-            names = list(plan.get("refresh_private", [])) + list(plan.get("refresh_shared", []))
+            names = list(plan.get("refresh_private", []))
             lines.append(("section", "Refresh"))
             if names:
                 table = self._plain_table(
                     [("Component", 18, 5), ("Installed", 11, 4), ("Target", 11, 4),
                      ("Reason", 38, 3)],
-                    [[name, self._installed_version(
-                        name, shared=name in plan.get("refresh_shared", [])),
-                      self._release_version(name),
-                      self._refresh_reason(name, shared=name in plan.get("refresh_shared", []))]
+                    [[name, self._installed_version(name),
+                      self._release_version(name), self._refresh_reason(name)]
                      for name in names], table_width)
                 lines.extend(("pre", line) for line in table)
             else:
@@ -3646,21 +3682,15 @@ class ManagerUI:
                                          f"(policy {issue['policy']})"))
             for message in plan.get("blocked", []):
                 lines.append(("warning", "Blocked: " + message))
-        elif kind in ("migration", "relocation"):
+        elif kind == "migration":
             lines.append(("section", "Reviewed items"))
-            columns = ([("Tool", 20, 5), ("From", 14, 3), ("To", 14, 3)]
-                       if kind == "migration" else
-                       [("Tool", 20, 5), ("Location", 38, 3), ("State", 16, 2)])
-            rows = []
-            for item in plan.get("items", []):
-                if kind == "migration":
-                    rows.append([item["name"], item["current_source"], item["target"]])
-                else:
-                    rows.append([item["name"], item["legacy"], "Relocate"])
+            columns = [("Tool", 20, 5), ("From", 14, 3), ("To", 14, 3)]
+            rows = [[item["name"], item["current_source"], item["target"]]
+                    for item in plan.get("items", [])]
             table = self._plain_table(columns, rows, table_width)
             lines.extend(("pre", line) for line in table)
             for item in plan.get("items", []):
-                if kind == "migration" and item.get("retain_shared"):
+                if item.get("retain_shared"):
                     lines.append(("hint", "Keep shared copy: " + item["retain_shared"]))
             for error in plan.get("errors", []):
                 lines.append(("error", "Cannot apply: " + error))
@@ -3689,8 +3719,6 @@ class ManagerUI:
                                          + ", ".join(plan["private"])))
             if plan.get("manual_mason"):
                 lines.append(("warning", "Manual Mason removed: " + ", ".join(plan["manual_mason"])))
-            if plan.get("shared"):
-                lines.append(("body", "Shared removal: " + ", ".join(plan["shared"])))
             for blocker in plan.get("blockers", []):
                 lines.append(("warning", "Blocked: " + blocker))
         elif kind == "package-uninstall":

@@ -384,13 +384,10 @@ compilation databases. This includes Xcode or Homebrew LLVM on macOS and
 versioned system executables on Ubuntu. An explicit Private choice keeps clangd
 on the Mason backend.
 
-Official shared releases are installed under `~/.local/opt/<tool>/` and linked
-from `~/.local/bin/<tool>`. They do not depend on the RenormTerm checkout or
-private runtime, so they keep working when uninstall keeps shared tools. Older
-`~/.local/opt/renormterm/<tool>/` installations remain usable. Use
-`renorm manage deps --relocate-shared NAME --dry-run` to review relocation to the
-new path. Relocation requires unchanged ownership, available destinations
-and a verified replacement.
+Legacy RenormTerm-owned Shared releases may exist under `~/.local/opt/<tool>/`
+or `~/.local/opt/renormterm/<tool>/`. RenormTerm discovers and uses them but
+never updates, relocates or removes them. The one-time legacy migration
+preserves compatible Shared policies as explicit overrides.
 
 The [compatibility manifest](../deps/compatibility.json) lists required
 interfaces and minimum versions. The [release manifest](../deps/tools.json)
@@ -527,13 +524,9 @@ Remove any manually added shell integration yourself, including the zsh line
 above. Uninstall removes an unchanged Bash hook recorded by the installer.
 Review shell startup files for older installs without a hook record.
 
-Preview removal of recorded shared additions with
-`renorm manage uninstall --dry-run --remove-shared NAME`. Repeat `--remove-shared`
-for multiple tools. APT removals are simulated and checked for reverse
-dependencies. Scripts use `--confirm-remove-shared` to approve these
-removals. Recorded Homebrew additions stay installed and can be inspected
-with Homebrew. Uninstall preserves the checkout, project files and shared
-tools with unknown ownership.
+Uninstall never removes Shared software; remove it with its own package
+manager. Uninstall preserves the checkout, project files and shared tools with
+unknown ownership.
 
 ## Interrupted operations and recovery
 

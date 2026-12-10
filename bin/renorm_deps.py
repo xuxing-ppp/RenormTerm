@@ -1,6 +1,6 @@
 """Discover, verify and record the tools used by a RenormTerm deployment."""
 
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 import ctypes
 import gzip
 import hashlib
@@ -17,7 +17,6 @@ import tarfile
 import tempfile
 import time
 import urllib.request
-import uuid
 import zipfile
 
 import renorm_platform as host
@@ -130,30 +129,6 @@ def package_identity(name):
         return file_metadata(Path("/var/lib/dpkg/info") / (name + ".list"))
     except OSError:
         return None
-
-
-def installed(state):
-    return bool(state and state[0] == "installed")
-
-
-def apt_plan(action, packages):
-    args = ["apt-get", "-s"]
-    if action == "install":
-        args += ["--no-upgrade", "--no-remove"]
-    command = [*args, action, "--", *packages]
-    result = probe(command, dict(os.environ, LC_ALL="C"), timeout=60)
-    print(result.stdout.rstrip(), flush=True)
-    if result.returncode:
-        raise RuntimeError("APT simulation failed")
-    return [line.split() for line in result.stdout.splitlines() if line.startswith(("Inst ", "Remv ", "Purg "))]
-
-
-def apt_apply(action, packages):
-    flags = ["--no-upgrade", "--no-remove"] if action == "install" else []
-    sudo = ["sudo"] if os.geteuid() else []
-    if sudo and not os.isatty(0):
-        sudo += ["-n"]
-    return sp.run([*sudo, "apt-get", "-y", *flags, action, "--", *packages], check=False).returncode
 
 
 class Dependencies:
@@ -756,117 +731,6 @@ class Dependencies:
             return all(identity(Path(path)) == info for path, info in recorded.items())
         except (OSError, KeyError, TypeError):
             return False
-
-    def shared_eligible_names(self):
-        eligible = set(self.apt_owned())
-        eligible.update(name for name in (self.records.get("files") or {}) if self.bundle_unchanged(name))
-        return eligible
-
-    def shared_refresh_names(self, required, selected):
-        """Owned shared releases whose pin changed and which are still actively selected."""
-        refresh = set()
-        for name, bundle in (self.records.get("files") or {}).items():
-            if name not in required or name not in self.releases:
-                continue
-            link = self.app.ENTRY.parent / name
-            value = (selected or {}).get(name)
-            if not value or Path(value) != link:
-                continue
-            if not self.bundle_unchanged(name):
-                continue
-            if bundle.get("sha256") != self.releases[name]["sha256"]:
-                refresh.add(name)
-        return refresh
-
-    def refresh_shared(self, name):
-        """Replace an unchanged RenormTerm-owned shared release with the pinned archive."""
-        if name not in self.releases:
-            raise RuntimeError(f"{name} has no shared release")
-        if not self.bundle_unchanged(name):
-            raise RuntimeError(f"Shared {name} changed outside RenormTerm; refusing to replace it")
-        bundle = self.records["files"][name]
-        directory = Path(bundle["directory"])
-        link = self.app.ENTRY.parent / name
-        parent = directory.parent
-        staging = parent / f".{name}.new-{uuid.uuid4().hex}"
-        backup = parent / f".{name}.old-{uuid.uuid4().hex}"
-        try:
-            path = self.unpack(name, staging)
-            if directory.exists():
-                directory.rename(backup)
-            staging.rename(directory)
-            target = directory / path.relative_to(staging)
-            with tempfile.TemporaryDirectory(prefix=".renorm-link-", dir=link.parent) as tmp:
-                replacement = Path(tmp) / name
-                replacement.symlink_to(target)
-                os.replace(replacement, link)
-            files = [link, *path_list(directory)]
-            self.records["files"][name] = {
-                "directory": str(directory), "sha256": self.releases[name]["sha256"],
-                "files": {str(entry): identity(entry) for entry in files},
-            }
-            self.store()
-        except BaseException:
-            if backup.exists():
-                if directory.exists():
-                    shutil.rmtree(directory)
-                backup.rename(directory)
-            raise
-        finally:
-            if staging.exists():
-                shutil.rmtree(staging)
-            if backup.exists():
-                shutil.rmtree(backup)
-        return link
-
-    def remove_shared_bundle(self, name):
-        """Remove one recorded shared bundle, resuming a partially finished removal.
-
-        Only paths recorded as part of the owned bundle may be removed.  A
-        missing directory/link is a valid finalization state after interruption,
-        but an unknown path or changed identity still blocks removal.
-        """
-        bundle = (self.records.get("files") or {}).get(name)
-        if not bundle:
-            raise RuntimeError(f"Shared {name} has no RenormTerm ownership record")
-        directory = Path(bundle["directory"])
-        allowed_directories = {self.shared_destination(name), self.legacy_shared_destination(name)}
-        if directory not in allowed_directories:
-            raise RuntimeError(f"Shared {name} is outside the managed shared directory; "
-                               "refusing to remove it")
-        for parent in (self.app.HOME / ".local", self.app.HOME / ".local/opt",
-                       self.app.HOME / ".local/opt/renormterm", directory.parent):
-            if parent.is_symlink():
-                raise RuntimeError(f"Shared {name} has a symlinked parent; refusing to remove it")
-        link = self.app.ENTRY.parent / name
-        if link.parent.is_symlink():
-            raise RuntimeError(f"Shared {name} command parent is a symlink; refusing to remove it")
-        recorded = set(bundle.get("files") or {})
-        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
-            raise RuntimeError(f"Shared {name} directory changed; refusing to remove it")
-        current = set(map(str, path_list(directory))) if directory.is_dir() else set()
-        allowed = recorded - {str(link)}
-        if not current.issubset(allowed):
-            raise RuntimeError(f"Shared {name} has unrecorded files; refusing to remove it")
-        for path in current:
-            if identity(Path(path)) != bundle["files"].get(path):
-                raise RuntimeError(f"Shared {name} changed outside RenormTerm; refusing to "
-                                   "remove it")
-        if link.is_symlink():
-            try:
-                target = link.resolve(strict=False)
-            except OSError as error:
-                raise RuntimeError(f"Could not validate shared link {link}: {error}") from error
-            if not target.is_relative_to(directory.resolve(strict=False)):
-                raise RuntimeError(f"Shared {name} link points outside its bundle; refusing "
-                                   "to remove it")
-            link.unlink()
-        elif link.exists():
-            raise RuntimeError(f"Shared {name} command link was replaced; refusing to remove it")
-        if directory.exists():
-            shutil.rmtree(directory)
-        self.records["files"].pop(name, None)
-        self.store()
 
     def origin(self, name, path):
         resolved = path.resolve()
@@ -1558,18 +1422,12 @@ class Dependencies:
     def legacy_shared_destination(self, name):
         return self.app.HOME / ".local/opt/renormterm" / name
 
-    def shared_legacy_names(self):
-        result = []
-        for name, bundle in (self.records.get("files") or {}).items():
-            try:
-                directory = Path(bundle["directory"])
-            except (KeyError, TypeError):
-                continue
-            if directory == self.legacy_shared_destination(name):
-                result.append(name)
-        return sorted(result)
-
     def publish(self, name):
+        """Legacy-owned Shared bundle fixture; no production caller.
+
+        Retained for ownership and recovery tests until the one-time legacy
+        migration has completed.
+        """
         link = self.app.ENTRY.parent / name
         destination = self.shared_destination(name)
         parent = destination.parent
@@ -1598,73 +1456,6 @@ class Dependencies:
         self.store()
         return link
 
-    def relocate_shared(self, name):
-        """Reinstall a verified legacy shared release at the new public location."""
-        bundle = (self.records.get("files") or {}).get(name)
-        if not bundle:
-            raise RuntimeError(f"{name} is not a recorded shared release")
-        if name not in self.releases:
-            raise RuntimeError(f"{name} has no verified release archive to relocate")
-        directory = Path(bundle.get("directory", ""))
-        legacy = self.legacy_shared_destination(name)
-        target = self.shared_destination(name)
-        link = self.app.ENTRY.parent / name
-        if directory != legacy:
-            raise RuntimeError(f"{name} is already outside the legacy shared path")
-        if not self.bundle_unchanged(name):
-            raise RuntimeError(f"Shared {name} changed outside RenormTerm; refusing to relocate it")
-        if not link.is_symlink() or not link.resolve().is_relative_to(directory.resolve()):
-            raise RuntimeError(f"Shared {name} command entry does not point into its legacy directory")
-        if os.path.lexists(target):
-            raise RuntimeError(f"Shared destination already exists: {target}")
-        parent = target.parent
-        if parent.is_symlink():
-            raise RuntimeError(f"Unsafe shared installation directory: {parent}")
-        parent.mkdir(parents=True, exist_ok=True)
-        staging = parent / f".{name}.new-{uuid.uuid4().hex}"
-        old_target = str(link.resolve())
-        switched = False
-        created = False
-        try:
-            path = self.unpack(name, staging)
-            staging.rename(target)
-            created = True
-            entry = target / path.relative_to(staging)
-            with tempfile.TemporaryDirectory(prefix=".renorm-link-", dir=link.parent) as tmp:
-                replacement = Path(tmp) / name
-                replacement.symlink_to(entry)
-                os.replace(replacement, link)
-            switched = True
-            files = [link, *path_list(target)]
-            self.records["files"][name] = {
-                "directory": str(target), "sha256": self.releases[name]["sha256"],
-                "files": {str(item): identity(item) for item in files},
-            }
-            self.store()
-        except BaseException:
-            if switched:
-                with suppress(OSError):
-                    with tempfile.TemporaryDirectory(prefix=".renorm-link-", dir=link.parent) as tmp:
-                        replacement = Path(tmp) / name
-                        replacement.symlink_to(old_target)
-                        os.replace(replacement, link)
-            if created and target.exists() and not target.is_symlink():
-                shutil.rmtree(target, ignore_errors=True)
-            if staging.exists():
-                shutil.rmtree(staging, ignore_errors=True)
-            raise
-        # The new link and ownership record are already valid. Removing the
-        # old copy is best-effort so a cleanup failure cannot break the tool.
-        try:
-            if directory.exists() and not directory.is_symlink():
-                shutil.rmtree(directory)
-            with suppress(OSError):
-                directory.parent.rmdir()
-        except OSError as error:
-            print(f"Shared {name} relocated; old copy retained at {directory}: {error}",
-                  file=sys.stderr)
-        return link
-
     def apt_owned(self):
         if host.DARWIN:
             return set()
@@ -1674,36 +1465,6 @@ class Dependencies:
                                    if state.get(name) == recorded and (current := package_identity(name)) is not None
                                    and current == self.records.get("apt_identity", {}).get(name)}
         return self.owned_packages
-
-    def install_apt(self, packages, operations):
-        before = package_state()
-        expected = {}
-        for kind, name, *details in operations:
-            if kind != "Inst" or details[0].startswith("[") or installed(before.get(name)):
-                raise RuntimeError("APT would modify an existing package; resolve this manually")
-            expected[name] = details[0].removeprefix("(")
-        transaction = {"result": "pending", "packages": packages, "changes": {
-            name: [before.get(name), None] for name in set(expected) | set(packages)}}
-        self.records["transactions"].append(transaction)
-        self.store()
-        result = apt_apply("install", packages)
-        after = package_state()
-        changed = set(before) ^ set(after) | {name for name in before.keys() & after.keys()
-                                               if before[name] != after[name]}
-        tracked = changed | set(packages)
-        transaction.update(result=result, changes={
-            name: [before.get(name), after.get(name)] for name in sorted(tracked)})
-        for name, version in expected.items():
-            matches = [key for key, state in after.items() if
-                       (key == name or key.split(":")[0] == name)
-                       and not installed(before.get(key)) and installed(state) and state[1] == version]
-            for key in matches:
-                self.records["apt"][key] = after[key]
-                self.records.setdefault("apt_identity", {})[key] = package_identity(key)
-        self.store()
-        if result:
-            raise RuntimeError("APT failed. Changes were recorded; system packages were left in place")
-
 
 def write_pdf(path):
     content = [b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -1842,71 +1603,3 @@ def write_selection(stage, choices, policy, metadata=None, aliases=None, *, affe
     if metadata:
         payload.update(metadata)
     (stage / "dependencies.json").write_text(json.dumps(payload, indent=2) + "\n")
-
-def shared_cleanup(deps, names, dry, confirmed, pick, verify=lambda: None):
-    files = deps.records["files"]
-    packages = deps.apt_owned()
-    all_names = set(files) | deps.records["apt"].keys() | deps.records.get("brew", {}).keys()
-    eligible = deps.shared_eligible_names()
-    print("Retained by default: existing shared software and " +
-          (", ".join(sorted(all_names)) or "no recorded shared additions"))
-    if eligible:
-        print("Optional shared cleanup (--remove-shared NAME): " + ", ".join(sorted(eligible)))
-    if all_names - eligible:
-        print("Shared additions with changed or unverified identity: " + ", ".join(sorted(all_names - eligible)))
-    if not dry and not names and eligible and os.isatty(0):
-        answer = pick("Also remove shared dependencies?", [("keep", "Keep all"), ("select", "Select by name")], "keep")
-        if answer == "select":
-            names = input("Shared names to remove (space-separated): ").split()
-    if not set(names) <= eligible:
-        raise RuntimeError("Shared removal is unavailable for: " + ", ".join(sorted(set(names) - eligible)))
-    apt = sorted(set(names) & packages)
-
-    def check_apt():
-        for package in apt:
-            result = probe(["apt-cache", "rdepends", "--installed", package], deps.env)
-            if result.returncode:
-                raise RuntimeError(f"Could not inspect reverse dependencies for {package}")
-            print(result.stdout.rstrip())
-        actions = apt_plan("remove", apt)
-        removed = {row[1] for row in actions if row[0] in ("Remv", "Purg")}
-        if removed != set(apt) or any(row[0] == "Inst" for row in actions):
-            raise RuntimeError("APT would change packages outside the selected removal")
-        deps.owned_packages = None
-        if not set(apt) <= deps.apt_owned():
-            raise RuntimeError("APT ownership changed; review the removal again")
-
-    if apt:
-        check_apt()
-    bundles = sorted(set(names) & files.keys())
-    for name in bundles:
-        for path in files[name]["files"]:
-            print(f"Remove shared file {path}")
-    if dry or not names:
-        return
-    if not confirmed:
-        if not os.isatty(0):
-            raise RuntimeError("Use --confirm-remove-shared to approve optional shared removal")
-        if pick("Apply the shared removal shown above?", [("keep", "Keep shared dependencies"),
-                                                           ("remove", "Remove selected")], "keep") != "remove":
-            return
-    verify()
-    if apt:
-        check_apt()
-        if apt_apply("remove", apt):
-            raise RuntimeError("APT removal failed; rerun doctor to inspect the current package state")
-    for name in bundles:
-        bundle = files[name]
-        directory = Path(bundle["directory"])
-        link = deps.app.ENTRY.parent / name
-        try:
-            unchanged = not directory.is_symlink() and set(map(str, path_list(directory))) == (
-                set(bundle["files"]) - {str(link)}) and all(
-                    identity(Path(path)) == info for path, info in bundle["files"].items())
-        except OSError:
-            unchanged = False
-        if unchanged:
-            link.unlink()
-            shutil.rmtree(directory)
-        else:
-            print(f"Keeping {name}: shared files changed after confirmation")

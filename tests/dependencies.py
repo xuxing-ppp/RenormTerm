@@ -25,7 +25,7 @@ spec = spec_from_loader("renorm", SourceFileLoader("renorm", str(ROOT / "bin/ren
 app = module_from_spec(spec)
 sys.modules["renorm"] = app
 spec.loader.exec_module(app)
-from renorm_deps import Dependencies, command_matches, shared_cleanup, write_selection
+from renorm_deps import Dependencies, command_matches, write_selection
 
 
 class DependencyTests(unittest.TestCase):
@@ -200,28 +200,6 @@ class DependencyTests(unittest.TestCase):
         self.assertTrue(os.access(wrapper, os.X_OK))
         self.assertTrue(command_matches(self.runtime, "nvim", str(target)))
 
-    def test_default_retains_shared_tool_and_replaced_tool_is_ineligible(self):
-        with patch.object(self.deps, "unpack", side_effect=lambda n, p: self.tool(p / n, "original")):
-            path = self.deps.publish("typst")
-        with patch("renorm_deps.os.isatty", return_value=False), redirect_stdout(io.StringIO()):
-            shared_cleanup(self.deps, [], False, False, None)
-            self.assertEqual(subprocess.check_output([path], text=True).strip(), "original")
-            self.tool(path.resolve(), "replacement")
-            with self.assertRaisesRegex(RuntimeError, "Shared removal is unavailable"):
-                shared_cleanup(self.deps, ["typst"], True, True, None)
-        self.assertTrue(path.is_symlink())
-
-    def test_explicit_shared_cleanup_removes_unchanged_bundle(self):
-        with patch.object(self.deps, "unpack", side_effect=lambda n, p: self.tool(p / n, "original")):
-            path = self.deps.publish("typst")
-        entry = path.resolve()
-        with redirect_stdout(io.StringIO()):
-            shared_cleanup(self.deps, ["typst"], True, False, None)
-            self.assertTrue(path.is_symlink())
-            shared_cleanup(self.deps, ["typst"], False, True, None)
-        self.assertFalse(path.is_symlink())
-        self.assertFalse(entry.exists())
-
     def test_reject_bad_release_hash_before_installing_member(self):
         self.deps.releases["typst"] = {"url": "https://example.invalid/typst", "sha256": "0" * 64}
         target = self.home / "candidate"
@@ -393,27 +371,6 @@ class DependencyTests(unittest.TestCase):
     def test_apt_probe_missing_is_unavailable(self):
         with patch("renorm_deps.probe", side_effect=FileNotFoundError):
             self.assertFalse(self.deps._apt_available("tool", "tool"))
-
-    def test_apt_collateral_removal_is_rejected(self):
-        self.deps.records["apt"]["tool"] = ["installed", "2", False]
-        result = SimpleNamespace(returncode=0, stdout="Reverse Depends:\n  user-package")
-        with patch.object(self.deps, "apt_owned", return_value={"tool"}), patch(
-                "renorm_deps.probe", return_value=result), patch(
-                "renorm_deps.apt_plan", return_value=[["Remv", "tool"], ["Remv", "user-package"]]), patch(
-                "renorm_deps.apt_apply") as apply, redirect_stdout(io.StringIO()):
-            with self.assertRaisesRegex(RuntimeError, "outside the selected removal"):
-                shared_cleanup(self.deps, ["tool"], False, True, None)
-            apply.assert_not_called()
-
-    def test_apt_partial_changes_are_recorded(self):
-        before = {"user-tool": ["installed", "1", False]}
-        after = dict(before, tool=["installed", "2", False], indirect=["installed", "3", True])
-        with patch("renorm_deps.package_state", side_effect=[before, after]), patch(
-                "renorm_deps.apt_apply", return_value=1):
-            with self.assertRaisesRegex(RuntimeError, "APT failed"):
-                self.deps.install_apt(["tool"], [["Inst", "tool", "(2"], ["Inst", "indirect", "(3"]])
-        self.assertEqual(self.deps.records["apt"], {key: after[key] for key in ("tool", "indirect")})
-        self.assertTrue(self.deps.receipt.is_file())
 
     def test_dependency_backend_never_provisions_shared_software(self):
         deps = SimpleNamespace(
