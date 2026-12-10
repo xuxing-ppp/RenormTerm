@@ -1128,7 +1128,7 @@ def _status(context, *, include_python=True):
     report["update"] = {
         "refresh_private": sorted(name for name in context.deps.release_refresh_names(context.choices)
                                   if name in context.required_names),
-        "refresh_shared": sorted(context.deps.shared_refresh_names(context.required_names, context.choices)),
+        "refresh_shared": [],
     }
     return _json(report)
 
@@ -1453,8 +1453,8 @@ def _plan_update(context, only):
                               - set(missing_core))
     refresh_private = sorted(name for name in context.deps.release_refresh_names(context.choices)
                              if name in context.required_names)
-    refresh_shared = sorted(context.deps.shared_refresh_names(
-        context.required_names, context.choices))
+    # Shared software is user-managed. RenormTerm never refreshes or replaces it.
+    refresh_shared = []
     providers = {name: context.deps.mason_provider(
         name, context.deps.effective_policy(context.config, name), stable=True)
         for name in context.required_mason}
@@ -2474,7 +2474,8 @@ def _finalize_package_cleanup(app, data):
                     f"bundle ({changed}); refusing to remove it")
                 continue
             try:
-                deps.remove_shared_bundle(name)
+                raise RuntimeError("Shared cleanup is no longer supported; resolve this "
+                                   "interrupted legacy transaction manually")
             except (OSError, RuntimeError, sp.SubprocessError) as error:
                 errors.append(f"{name}: {error}")
                 continue
@@ -2807,20 +2808,16 @@ def plan_package_repair(app, names, config=None):
                 continue
             shared = record.get("source") == "shared"
             if shared:
-                if record.get("ownership") != "renormterm":
-                    errors.append(f"{name}: an external shared release cannot be redeployed by "
-                                  "RenormTerm")
-                    continue
-                refresh_shared.append(name)
-                action = "shared-refresh"
-            else:
-                # A damaged but still pinned release can be reinstalled through
-                # the repair target itself.  Only a content/pin refresh needs
-                # the refresh list; requiring it for a damaged executable made
-                # an otherwise valid repair fail as "not installed privately".
-                if record.get("needs_update"):
-                    refresh_private.append(name)
-                action = "private-redeploy"
+                errors.append(f"{name}: external Shared software is managed by the user; "
+                              "repair it outside RenormTerm")
+                continue
+            # A damaged but still pinned release can be reinstalled through
+            # the repair target itself.  Only a content/pin refresh needs
+            # the refresh list; requiring it for a damaged executable made
+            # an otherwise valid repair fail as "not installed privately".
+            if record.get("needs_update"):
+                refresh_private.append(name)
+            action = "private-redeploy"
             items.append({"name": name, "action": action,
                           "reason": reason or ("damaged installation" if not installed
                                                else "redeploy")})
@@ -3014,55 +3011,45 @@ def plan_migration(app, targets):
             errors.append(f"{name}: already uses the {target} copy")
             continue
         item = {"name": name, "target": target, "current": str(current),
-                "current_source": current_source, "publish": False,
-                "install_private": False, "shared": None,
-                "cleanup_shared": False, "size": None}
+                "current_source": current_source,
+                "install_private": False, "shared": None, "size": None}
         if target == "shared":
             if app.host.DARWIN and name == "zellij":
                 errors.append(f"{name}: macOS keeps Zellij private for workspace isolation")
                 continue
-            shared = [entry for entry in candidates
-                      if entry["source"] == "shared" and entry["compatible"]
-                      and not Path(entry["path"]).is_relative_to(app.RUNTIME_DATA)]
-            if shared:
-                item["shared"] = shared[0]["path"]
-                try:
-                    context.deps.verify(name, Path(shared[0]["path"]))
-                except (OSError, RuntimeError, sp.SubprocessError) as error:
-                    errors.append(f"{name}: shared target failed verification: {error}")
+            shared = next(iter(context.deps.shared_candidates(name)), None)
+            if shared is None:
+                errors.append(f"{name}: no compatible Shared installation was found; install one "
+                              "outside RenormTerm and rerun. RenormTerm does not install or "
+                              "relocate Shared software.")
+                continue
+            try:
+                if context.deps.check(name, shared)[1]:
+                    errors.append(f"{name}: Shared installation is incompatible: {shared}")
                     continue
-            else:
-                destination = context.deps.shared_destination(name)
-                link = app.ENTRY.parent / name
-                if os.path.lexists(destination) or os.path.lexists(link):
-                    errors.append(f"{name}: a shared destination exists but is not a verified candidate")
-                    continue
-                item["publish"] = True
-            item["description"] = ("Publish the pinned shared release, verify it, then remove the "
-                                   "private copy" if item["publish"] else
-                                   "Verify the shared copy, switch the policy, then remove the private copy")
+                context.deps.verify(name, shared)
+            except (OSError, RuntimeError, sp.SubprocessError) as error:
+                errors.append(f"{name}: Shared target failed verification: {error}")
+                continue
+            item["shared"] = str(shared)
+            item["description"] = ("Verify the Shared copy and switch the wrapper; "
+                                   "keep the Private copy")
         else:
-            private = [entry for entry in candidates
-                       if entry["source"] == "private" and entry["compatible"]]
-            if private:
-                item["private"] = private[0]["path"]
+            private = next(iter(context.deps.private_candidates(name)), None)
+            if private is not None and private.is_file():
                 try:
-                    context.deps.verify(name, Path(private[0]["path"]))
+                    context.deps.verify(name, private)
                 except (OSError, RuntimeError, sp.SubprocessError) as error:
-                    errors.append(f"{name}: private target failed verification: {error}")
+                    errors.append(f"{name}: Private target failed verification: {error}")
                     continue
+                item["private"] = str(private)
             else:
                 item["install_private"] = True
-            cleanup = context.deps.records.get("files", {}).get(name)
-            if cleanup and context.deps.bundle_unchanged(name):
-                item["cleanup_shared"] = True
-            elif cleanup:
-                item["retain_shared"] = "shared release changed outside RenormTerm"
-            item["description"] = ("Install and verify the pinned private release, then switch the policy"
+            item["description"] = ("Install and verify the pinned Private release, then switch "
+                                   "the wrapper; keep the external Shared copy"
                                    if item["install_private"] else
-                                   "Verify the private copy, switch the policy, then remove the owned shared copy")
-        if target == "private" and item["install_private"]:
-            item["size"] = None
+                                   "Verify the Private copy and switch the wrapper; "
+                                   "keep the external Shared copy")
         items.append(item)
     return _json({"kind": "migration", "items": items, "errors": errors,
                   "targets": dict(targets)})
@@ -3074,16 +3061,14 @@ def apply_migration(app, plan, archives=None):
     context = Context(app)
     if not plan.get("items"):
         return []
-    if any(item.get("cleanup_shared") or item["current_source"] == "private"
-           for item in plan["items"]):
-        running = activity(app)
-        if _active(running):
-            raise RuntimeError("Close running RenormTerm work before migrating away from a private copy: "
-                               + _activity_message(running))
+    running = activity(app)
+    if _active(running):
+        raise RuntimeError("Close running RenormTerm work before switching a dependency: "
+                           + _activity_message(running))
     config = json.loads(json.dumps(context.config))
     overrides = config.setdefault("dependencies", {}).setdefault("overrides", {})
     selected = {name: value for name, value in context.choices.items() if value is not None}
-    actions, drop = {}, set()
+    actions = {}
     mason_selection = current_mason_selection(context)
     before_packages = context.deps.mason_receipts()
     with ExitStack() as rollback:
@@ -3091,14 +3076,7 @@ def apply_migration(app, plan, archives=None):
             name, target = item["name"], item["target"]
             overrides[name] = target
             if target == "shared":
-                drop.add(name)
-                selected.pop(name, None)
-                if item.get("publish"):
-                    link = context.deps.publish(name)
-                    rollback.callback(context.deps.remove_shared_bundle, name)
-                    selected[name] = str(link)
-                else:
-                    selected[name] = str(item["shared"])
+                selected[name] = str(item["shared"])
             elif item.get("install_private"):
                 actions[name] = ("private", None)
                 selected.pop(name, None)
@@ -3108,8 +3086,7 @@ def apply_migration(app, plan, archives=None):
         policy = config["dependencies"]
         selected_paths = {name: Path(value) for name, value in selected.items()}
         temp = app.setup_runtime(context.deps, selected_paths, actions, policy, False, archives, rollback,
-                                 mason_selection=mason_selection, mason_update_only=True,
-                                 drop=drop)
+                                 mason_selection=mason_selection, mason_update_only=True)
         for item in plan["items"]:
             if item["target"] == "shared":
                 path = Path(selected[item["name"]])
@@ -3123,13 +3100,6 @@ def apply_migration(app, plan, archives=None):
         rollback.callback(renorm_config.restore, app, previous_config)
         rollback.pop_all()
     try:
-        for item in plan["items"]:
-            if item.get("cleanup_shared"):
-                try:
-                    context.deps.remove_shared_bundle(item["name"])
-                except (OSError, RuntimeError) as error:
-                    print(f"Migration completed; shared {item['name']} was retained: {error}",
-                          file=sys.stderr)
         context.deps.sync_mason_records(mason_selection, before=before_packages)
     finally:
         if temp is not None and Path(temp).exists():
@@ -3194,18 +3164,7 @@ def print_shared_relocation(plan):
 
 
 def apply_shared_relocation(app, plan):
-    if plan.get("errors"):
-        raise RuntimeError("; ".join(plan["errors"]))
-    if not plan.get("items"):
-        return []
-    running = activity(app)
-    if _active(running):
-        raise RuntimeError("Close running RenormTerm work before relocating shared releases: "
-                           + _activity_message(running))
-    deps = renorm_deps.Dependencies(app)
-    for item in plan["items"]:
-        deps.relocate_shared(item["name"])
-    return plan["items"]
+    raise RuntimeError("RenormTerm no longer relocates Shared software; manage it outside RenormTerm")
 
 
 def plan_mason_removal(app, names):
@@ -3912,11 +3871,10 @@ def plan_uninstall(app, remove=(), keep=(), remove_shared=(), confirm_shared=Fal
     if unknown:
         raise RuntimeError("Unknown uninstall categories: " + ", ".join(sorted(unknown)))
     deps = renorm_deps.Dependencies(app)
-    shared = sorted(set(remove_shared or ()))
-    eligible = deps.shared_eligible_names()
-    if not set(shared) <= eligible:
-        raise RuntimeError("Shared removal is unavailable for: "
-                           + ", ".join(sorted(set(shared) - eligible)))
+    if remove_shared:
+        raise RuntimeError("RenormTerm does not remove Shared software; remove it with its own "
+                           "package manager")
+    shared = []
     current = app.manifest() if hasattr(app, "manifest") else {}
     deployment = renorm_deployment.inspect(app, current)
     if current and not deployment["registered"]:
@@ -3954,7 +3912,7 @@ def plan_uninstall(app, remove=(), keep=(), remove_shared=(), confirm_shared=Fal
         "kind": "uninstall", "registered": bool(current), "items": items,
         "retained": sorted(CATEGORIES - selected), "remove": sorted(selected),
         "blockers": blockers,
-        "shared": shared, "eligible_shared": sorted(eligible),
+        "shared": shared, "eligible_shared": [],
         "private": private, "manual_mason": manual_mason,
         "bash_hook": current.get("bash_hook"),
     })
@@ -3972,8 +3930,6 @@ def print_uninstall(plan, dry_run=True):
     if plan.get("manual_mason"):
         print("Manual Mason packages: " + ", ".join(plan["manual_mason"])
               + " (retained unless --remove manual-mason is confirmed)")
-    if plan.get("eligible_shared"):
-        print("Optional shared cleanup (--remove-shared NAME): " + ", ".join(plan["eligible_shared"]))
     if plan.get("blockers"):
         print("Uninstall blocked: " + "; ".join(plan["blockers"]))
 
@@ -3996,12 +3952,9 @@ def apply_uninstall(app, plan, dry_run=False, confirm_shared=False):
             raise RuntimeError("; ".join(messages))
 
     if not dry_run:
-        if plan["registered"] or plan["items"] or plan["shared"]:
+        if plan["registered"] or plan["items"]:
             verify()
         _recover_clean(app)
-    if plan["shared"]:
-        renorm_deps.shared_cleanup(deps, plan["shared"], dry_run, confirm_shared,
-                                   control.pick, verify)
     if not plan["registered"]:
         if dry_run or not plan["items"]:
             return plan

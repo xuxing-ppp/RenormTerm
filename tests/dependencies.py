@@ -25,8 +25,7 @@ spec = spec_from_loader("renorm", SourceFileLoader("renorm", str(ROOT / "bin/ren
 app = module_from_spec(spec)
 sys.modules["renorm"] = app
 spec.loader.exec_module(app)
-from renorm_deps import Dependencies, shared_cleanup, write_selection
-import renorm_brew
+from renorm_deps import Dependencies, command_matches, shared_cleanup, write_selection
 
 
 class DependencyTests(unittest.TestCase):
@@ -87,18 +86,20 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual([call.args for call in verify.call_args_list],
                          [("fixture", path), ("fixture", path)])
 
-    def test_reuse_compatible_candidate_and_preserve_update_selection(self):
-        old = self.tool(self.public / "nvim", "NVIM v0.10.0")
-        shared = self.tool(self.home / "other/nvim", "NVIM v0.12.0")
-        private = self.tool(self.runtime / "bin/nvim", "NVIM v0.11.6")
+    def test_auto_prefers_private_and_shared_policy_uses_first_match(self):
+        old = self.tool(self.public / "nvim", "NVIM v0.12.0")
+        shared = self.tool(self.home / "other/nvim", "NVIM v0.12.1")
+        private = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
+                            "NVIM v0.12.0")
         self.deps.base_path = [old.parent, shared.parent]
         self.deps.names = ["nvim"]
         self.deps.libraries = {}
         with redirect_stdout(io.StringIO()):
             selected, _ = self.deps.scan()
-            self.assertEqual(selected["nvim"], shared)
-            selected, _ = self.deps.scan({"nvim": self.deps.encode(private)})
             self.assertEqual(selected["nvim"], private)
+            selected, _ = self.deps.scan(policies={"nvim": "shared"})
+            self.assertEqual(selected["nvim"], old)
+            self.assertNotEqual(selected["nvim"], shared)
 
     def test_selection_is_relocatable_and_does_not_fall_through(self):
         path = self.tool(self.runtime / "bin/typst", "selected")
@@ -109,6 +110,54 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual(subprocess.check_output(["typst"], env=env, text=True).strip(), "selected")
         (new_runtime / path.relative_to(self.runtime)).unlink()
         self.assertNotEqual(subprocess.run(["typst"], env=env, capture_output=True).returncode, 0)
+
+    def test_private_resolution_never_selects_shared_when_private_is_missing(self):
+        self.tool(self.public / "nvim", "NVIM v0.12.0")
+        self.deps.base_path = [self.public]
+        self.deps.names = ["nvim"]
+        self.deps.libraries = {}
+        with redirect_stdout(io.StringIO()):
+            selected, _ = self.deps.scan(policies={"nvim": "private"})
+        self.assertNotIn("nvim", selected)
+
+    def test_shared_resolution_does_not_fall_through_an_incompatible_first_match(self):
+        first = self.tool(self.home / "first/rg", "ripgrep 16.0.0")
+        second = self.home / "second/rg"
+        second.parent.mkdir(parents=True, exist_ok=True)
+        second.write_text("#!/bin/sh\n"
+                          "case \"$1\" in --version) echo 'ripgrep 16.0.0' ;; "
+                          "--help) echo '--files --json' ;; esac\n")
+        second.chmod(0o755)
+        self.deps.base_path = [first.parent, second.parent]
+        self.deps.names = ["rg"]
+        self.deps.libraries = {}
+        with redirect_stdout(io.StringIO()):
+            selected, conflicts = self.deps.scan(policies={"rg": "shared"})
+        self.assertNotIn("rg", selected)
+        self.assertIn("rg", conflicts)
+
+    def test_shared_resolution_excludes_aliases_into_the_private_runtime(self):
+        private = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
+                            "NVIM v0.12.0")
+        alias = self.public / "nvim"
+        alias.parent.mkdir(parents=True, exist_ok=True)
+        alias.symlink_to(private)
+        self.deps.base_path = [self.public]
+        self.deps.names = ["nvim"]
+        self.deps.libraries = {}
+        with redirect_stdout(io.StringIO()):
+            selected, _ = self.deps.scan(policies={"nvim": "shared"})
+        self.assertNotIn("nvim", selected)
+
+    def test_missing_wrapper_is_regenerated_without_reinstalling(self):
+        target = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
+                           "NVIM v0.12.0")
+        wrapper = self.runtime / "commands/nvim"
+        self.assertFalse(wrapper.exists())
+        self.deps.ensure_command("nvim", target)
+        self.assertTrue(wrapper.is_file())
+        self.assertTrue(os.access(wrapper, os.X_OK))
+        self.assertTrue(command_matches(self.runtime, "nvim", str(target)))
 
     def test_default_retains_shared_tool_and_replaced_tool_is_ineligible(self):
         with patch.object(self.deps, "unpack", side_effect=lambda n, p: self.tool(p / n, "original")):
@@ -299,41 +348,6 @@ class DependencyTests(unittest.TestCase):
             app.remove_bash_hook(None, False)
             self.assertEqual(shell.read_bytes(), app.HOOK)
 
-    def test_brew_plan_installs_each_missing_formula(self):
-        fzf = self.tool(self.public / "fzf", "fzf 0.75.0")
-        self.deps.names = ["fzf"]
-        self.deps.packages = {"fzf": None}
-        self.deps.releases = {}
-        self.deps.libraries = {"utf8proc": "fixture"}
-        self.deps.brew = {"fzf": "fzf", "utf8proc": "utf8proc"}
-        options = SimpleNamespace(mode="auto", dep=[], update=False, local=False, dry_run=False)
-        with patch.object(app.host, "DARWIN", True), \
-                patch.object(app.renorm_deps, "Dependencies", return_value=self.deps), \
-                patch.object(app, "check_multiplexer_switch"), \
-                patch.object(self.deps, "scan", return_value=({"utf8proc": None}, set())), \
-                patch.object(self.deps, "candidates", return_value=[fzf]), \
-                patch.object(self.deps, "check", return_value=("fzf 0.75.0", "")), \
-                patch.object(self.deps, "verify"), patch("ctypes.CDLL"), \
-                patch.object(renorm_brew, "available", return_value=True), \
-                patch.object(renorm_brew, "formula_version", return_value="3.8"), \
-                patch.object(renorm_brew, "state", return_value={}), \
-                patch.object(renorm_brew, "install") as install, \
-                patch.object(sys.stdin, "isatty", return_value=False), redirect_stdout(io.StringIO()):
-            _, selected, _, _ = app.dependency_plan(options)
-        self.assertEqual([call.args[1] for call in install.call_args_list], ["fzf", "utf8proc"])
-        self.assertEqual(selected.get("fzf"), fzf)
-
-    def test_brew_records_only_planned_new_formulae(self):
-        before = {"existing": ["1"]}
-        after = dict(before, tmux=["3.8"], libevent=["2.1.13"])
-        response = SimpleNamespace(returncode=0, stdout="", stderr="")
-        with patch.object(renorm_brew, "state", side_effect=[before, after]), \
-                patch.object(renorm_brew, "plan", return_value={"tmux", "libevent"}), \
-                patch.object(renorm_brew, "run", return_value=response), redirect_stdout(io.StringIO()):
-            renorm_brew.install(self.deps, "tmux")
-        self.assertEqual(self.deps.records["brew"], {"tmux": ["3.8"], "libevent": ["2.1.13"]})
-        self.assertEqual(self.deps.records["transactions"][0]["result"], 0)
-
     def test_apt_probe_missing_is_unavailable(self):
         with patch("renorm_deps.probe", side_effect=FileNotFoundError):
             self.assertFalse(self.deps._apt_available("tool", "tool"))
@@ -359,32 +373,21 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual(self.deps.records["apt"], {key: after[key] for key in ("tool", "indirect")})
         self.assertTrue(self.deps.receipt.is_file())
 
-    def test_shared_backend_priority_and_auto_semantics(self):
+    def test_dependency_backend_never_provisions_shared_software(self):
         deps = SimpleNamespace(
             brew={}, packages={"gh": "gh"}, releases={"gh": {"url": "fixture"}},
             shared_destination=lambda name: self.home / ".local/opt" / name,
             accepts_version=lambda name, version: True,
             apt_available=lambda name, package: True,
         )
-        with patch.object(app, "installed_package", return_value=False), \
-                patch.object(app.host, "DARWIN", False), patch.object(app.host, "LINUX", True):
+        with patch.object(app.host, "DARWIN", False), patch.object(app.host, "LINUX", True):
             self.assertEqual(app.dependency_backend(deps, "gh", "gh", deps.releases["gh"],
                                                     "auto", set()), "private")
             self.assertEqual(app.dependency_backend(deps, "gh", "gh", deps.releases["gh"],
-                                                    "shared", set()), "apt")
+                                                    "shared", set()), "manual")
             self.assertEqual(app.dependency_backend(deps, "gh", "gh", deps.releases["gh"],
                                                     "private", set()), "private")
-            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None, "auto", set()), "apt")
-
-        deps.brew = {"fzf": "fzf"}
-        with patch.object(app.host, "DARWIN", True), patch.object(app.host, "LINUX", False), \
-                patch.object(app.renorm_brew, "available", return_value=True), \
-                patch.object(app.renorm_brew, "state", return_value={}), \
-                patch.object(app.renorm_brew, "formula_version", return_value="0.60.0"):
-            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None, "shared", set()), "brew")
-            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None, "auto", set()), "brew")
-            self.assertEqual(app.dependency_backend(deps, "gh", "gh", deps.releases["gh"],
-                                                    "shared", set()), "shared")
+            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None, "auto", set()), "manual")
 
     def test_private_policy_never_falls_back_to_a_shared_backend(self):
         deps = SimpleNamespace(
@@ -393,32 +396,35 @@ class DependencyTests(unittest.TestCase):
             accepts_version=lambda name, version: True,
             apt_available=lambda name, package: True,
         )
-        with patch.object(app.host, "DARWIN", True), patch.object(app.host, "LINUX", False), \
-                patch.object(app.renorm_brew, "available", return_value=True), \
-                patch.object(app.renorm_brew, "state", return_value={}), \
-                patch.object(app.renorm_brew, "formula_version", return_value="0.75.0"):
+        with patch.object(app.host, "DARWIN", True), patch.object(app.host, "LINUX", False):
             self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None,
                                                     "private", set()), "manual")
-        with patch.object(app.host, "DARWIN", False), patch.object(app.host, "LINUX", True), \
-                patch.object(app, "installed_package", return_value=False), \
-                patch.object(deps, "apt_available", return_value=True):
+        with patch.object(app.host, "DARWIN", False), patch.object(app.host, "LINUX", True):
             self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None,
                                                     "private", set()), "manual")
 
-    def test_macos_private_release_does_not_replace_existing_shared_tool(self):
+    def test_macos_auto_prefers_private_and_shared_policy_keeps_external(self):
         shared = self.public / "fzf"
         shared.parent.mkdir(parents=True, exist_ok=True)
         shared.write_text("#!/bin/sh\n"
                           "case \"$1\" in --version) echo 0.75.0 ;; "
                           "--help) echo --bash ;; *) echo ok ;; esac\n")
         shared.chmod(0o755)
+        private = self.runtime / "tools/fzf" / self.deps.release_entry("fzf")
+        private.parent.mkdir(parents=True, exist_ok=True)
+        private.write_text("#!/bin/sh\n"
+                           "case \"$1\" in --version) echo 0.75.0 ;; "
+                           "--help) echo --bash ;; *) echo ok ;; esac\n")
+        private.chmod(0o755)
         self.deps.base_path = [self.public]
         self.deps.names = ["fzf"]
         self.deps.libraries = {}
         with patch.object(app.host, "DARWIN", True), patch.object(app.host, "LINUX", False):
             self.assertIn("fzf", self.deps.releases)
             selected, _ = self.deps.scan()
-        self.assertEqual(selected["fzf"], shared)
+            self.assertEqual(selected["fzf"], private)
+            selected, _ = self.deps.scan(policies={"fzf": "shared"})
+            self.assertEqual(selected["fzf"], shared)
 
     def test_mason_shared_compatibility_and_versions_are_independent(self):
         self.deps.base_path = [self.public]
@@ -559,17 +565,16 @@ class DependencyTests(unittest.TestCase):
         if app.host.DARWIN:
             self.assertFalse(zellij["shared"])
 
-    def test_no_homebrew_or_apt_still_supports_shared_release_and_auto_private(self):
+    def test_no_shared_provisioning_backend(self):
         deps = SimpleNamespace(
             brew={"nvim": "neovim", "fzf": "fzf"}, packages={}, releases={"nvim": {"url": "fixture"}},
             shared_destination=lambda name: self.home / ".local/opt" / name,
             accepts_version=lambda name, version: True,
             apt_available=lambda name, package: False,
         )
-        with patch.object(app.host, "DARWIN", True), patch.object(app.host, "LINUX", False), \
-                patch.object(app.renorm_brew, "available", return_value=False):
+        with patch.object(app.host, "DARWIN", True), patch.object(app.host, "LINUX", False):
             self.assertEqual(app.dependency_backend(deps, "nvim", "neovim", deps.releases["nvim"],
-                                                    "shared", set()), "shared")
+                                                    "shared", set()), "manual")
             self.assertEqual(app.dependency_backend(deps, "nvim", "neovim", deps.releases["nvim"],
                                                     "auto", set()), "private")
             self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None,
@@ -628,7 +633,7 @@ esac
         self.deps.base_path = [path.parent]
         self.deps.libraries = {}
         with redirect_stdout(io.StringIO()):
-            selected, conflicts = self.deps.scan()
+            selected, conflicts = self.deps.scan(policies={"pandoc": "shared"})
         self.assertEqual(selected["pandoc"], path)
         self.assertEqual(conflicts, set())
         path.write_text("""#!/bin/sh
@@ -639,7 +644,7 @@ case "$1" in
 esac
 """)
         with redirect_stdout(io.StringIO()):
-            selected, conflicts = self.deps.scan()
+            selected, conflicts = self.deps.scan(policies={"pandoc": "shared"})
         self.assertNotIn("pandoc", selected)
         self.assertIn("pandoc", conflicts)
 

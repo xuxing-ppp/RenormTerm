@@ -462,23 +462,10 @@ def build_operation_plan(app, request):
             raise RuntimeError("Select at least one dependency to migrate")
         return renorm_maintenance.plan_migration(app, targets)
     if kind == "relocation":
-        names = sorted(set(request.get("names") or []))
-        plan = renorm_maintenance.plan_shared_relocation(app, names)
-        return plan
+        raise RuntimeError("RenormTerm no longer relocates Shared software; manage it outside RenormTerm")
     if kind == "package-uninstall":
-        snapshot = renorm_config.snapshot(app)
-        if snapshot_digest(snapshot) != request.get("base"):
-            raise RuntimeError("Configuration changed in another session; reload before uninstalling")
-        if request.get("config") is not None:
-            catalog = renorm_config.Catalog(app.ROOT)
-            base, _source = renorm_config.load_or_migrate(app, catalog)
-            if catalog.normalized(request["config"]) != base:
-                raise RuntimeError("Apply or undo staged changes before removing packages")
-        if request.get("switch") and not request.get("installation"):
-            raise RuntimeError("Select the installation to remove before choosing a replacement")
-        return renorm_maintenance.plan_package_uninstall(
-            app, request.get("name"), switch=request.get("switch"),
-            installation=request.get("installation"))
+        raise RuntimeError("Per-package removal is not supported; disable the feature or "
+                           "component and run Clean Up")
     if kind == "repair":
         names = sorted(set(request.get("names") or []))
         return renorm_maintenance.plan_package_repair(
@@ -494,8 +481,7 @@ def build_operation_plan(app, request):
                                "RenormTerm Manager cannot remove the application, runtime or "
                                "configuration it is currently using.")
         return renorm_maintenance.plan_uninstall(
-            app, remove=remove, keep=set(request.get("keep") or ()),
-            remove_shared=request.get("remove_shared") or (), confirm_shared=True)
+            app, remove=remove, keep=set(request.get("keep") or ()))
     raise RuntimeError(f"Unknown Manager operation: {kind}")
 
 

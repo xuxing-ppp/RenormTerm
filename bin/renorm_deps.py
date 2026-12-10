@@ -20,7 +20,6 @@ import urllib.request
 import uuid
 import zipfile
 
-import renorm_brew
 import renorm_platform as host
 from renorm_config import Catalog
 from renorm_test import Frontend
@@ -390,73 +389,170 @@ class Dependencies:
                 elif path.exists() or path.is_symlink():
                     path.unlink()
 
-    def policy_capabilities(self, name):
-        """Return the install backends that are meaningful for one tool.
-
-        Private means a RenormTerm-owned private release or Mason package.
-        Homebrew and APT are shared system backends and never satisfy an
-        explicit Private policy.
-        """
-        mason = name in self.mason
-        release = name in self.releases
-        brew = name in self.brew
-        apt = name in self.packages
-        package = self.packages.get(name) or self.brew.get(name)
-        shared_existing = False
-        private_existing = False
+    def managed_resolved(self, path):
+        """True when a path or its real target belongs to the private runtime."""
         try:
-            for path in (() if name == "clangd" else self.candidates(name, None)):
+            return (Path(path).is_relative_to(self.app.RUNTIME_DATA)
+                    or Path(path).resolve().is_relative_to(self.app.RUNTIME_DATA.resolve()))
+        except (OSError, RuntimeError):
+            return False
+
+    def private_candidates(self, name):
+        """Yield the installation paths declared by the private manifests."""
+        if name in self.releases:
+            yield self.app.RUNTIME_DATA / "tools" / name / self.release_entry(name)
+        if name in self.mason:
+            yield self.app.RUNTIME_DATA / "mason/bin" / self.mason[name]["executable"]
+
+    def shared_candidates(self, name):
+        """Yield public installations in PATH order, excluding managed copies."""
+        aliases = (name, *self.requirements.get(name, {}).get("aliases", []))
+        seen = set()
+        for directory in (*self.base_path, self.app.RUNTIME_DATA / "bin"):
+            for alias in aliases:
+                path = directory / alias
                 try:
                     if not path.is_file() or not os.access(path, os.X_OK):
                         continue
-                    _version, error = self.check(name, path)
-                except (OSError, RuntimeError, sp.SubprocessError):
+                    resolved = path.resolve()
+                except OSError:
                     continue
-                if error:
+                if resolved in seen or self.managed_resolved(path):
                     continue
-                resolved = path.resolve()
-                if resolved.is_relative_to(self.app.RUNTIME_DATA.resolve()):
-                    private_existing = True
-                else:
-                    shared_existing = True
-        except (OSError, RuntimeError):
-            pass
+                seen.add(resolved)
+                yield path
+
+    def resolution_paths(self, name, policy):
+        """Return the only installation candidates that policy may use."""
+        if policy == "shared":
+            return self.shared_candidates(name)
+        if policy == "private":
+            return self.private_candidates(name)
+        if name in self.releases or name in self.mason:
+            # Auto and Manual prefer a managed installation when one is
+            # declared. They never fall through to an external copy.
+            return self.private_candidates(name)
+        return self.shared_candidates(name)
+
+    def resolve_target(self, name):
+        """Resolve a valid execution target without consulting PATH for Private."""
+        saved = (self.saved().get("selected") or {}).get(name)
+        if saved:
+            path = Path(saved)
+            if not path.is_absolute():
+                path = self.app.RUNTIME_DATA / path
+            try:
+                if path.is_file() and os.access(path, os.X_OK):
+                    return path
+            except OSError:
+                pass
+        for path in self.private_candidates(name):
+            try:
+                if path.is_file() and os.access(path, os.X_OK):
+                    return path
+            except OSError:
+                pass
+        if host.DARWIN and name == "zellij":
+            raise RuntimeError("Zellij is unavailable; run renorm manage install to repair")
+        if name in self.releases or name in self.mason:
+            # A declared Private dependency never falls back to PATH.
+            raise RuntimeError(f"{name} is unavailable; run renorm manage install to repair")
+        for path in self.shared_candidates(name):
+            return path
+        raise RuntimeError(f"{name} is unavailable; run renorm manage install to repair")
+
+    def ensure_command(self, name, target=None):
+        """Regenerate one derived command wrapper without reinstalling the tool."""
+        commands = self.app.RUNTIME_DATA / "commands"
+        if commands.is_symlink():
+            raise RuntimeError(f"Unsafe commands directory: {commands}")
+        commands.mkdir(parents=True, exist_ok=True)
+        path = commands / name
+        if path.is_symlink():
+            raise RuntimeError(f"Unsafe command wrapper: {path}")
+        target = Path(target) if target is not None else self.resolve_target(name)
+        if not target.is_file() or not os.access(target, os.X_OK):
+            raise RuntimeError(f"{name} is unavailable; run renorm manage install to repair")
+        if command_matches(self.app.RUNTIME_DATA, name, str(target)):
+            return path
+        content = command_script(name, str(target))
+        with tempfile.NamedTemporaryFile(mode="w", dir=commands, prefix=".renorm-command-",
+                                         delete=False) as staged:
+            temporary = Path(staged.name)
+            try:
+                staged.write(content)
+                os.fchmod(staged.fileno(), 0o755)
+                staged.flush()
+                os.fsync(staged.fileno())
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        return path
+
+    def ensure_commands(self, choices, aliases=None):
+        """Repair stale wrappers for an already selected runtime."""
+        entries = {name: target for name, target in choices.items() if target is not None}
+        for alias, target in (aliases or {}).items():
+            if alias and target:
+                entries[alias] = target
+        for name, target in entries.items():
+            path = Path(target)
+            if not path.is_absolute():
+                path = self.app.RUNTIME_DATA / path
+            self.ensure_command(name, path)
+
+    def policy_capabilities(self, name):
+        """Return the ownership choices that are actually possible.
+
+        Private means a RenormTerm-owned release or Mason package. Shared means
+        an existing user installation. No Shared installation or provisioning
+        backend exists.
+        """
+        mason = name in self.mason
+        release = name in self.releases
+        private_existing = False
+        shared_existing = False
         if mason:
-            # Mason tools have a declared executable that can differ from the
-            # logical package name (for example pyright-langserver). Use the
-            # existing Mason state probe instead of the generic name scan.
             try:
                 state = self.mason_state(name)
             except (OSError, RuntimeError, sp.SubprocessError):
                 state = {"private": None, "shared": None}
             private_existing = bool(state.get("private"))
             shared_existing = bool(state.get("shared"))
-        release_install = bool(release and not os.path.lexists(self.shared_destination(name))
-                               and not os.path.lexists(self.app.ENTRY.parent / name))
-        brew_available = bool(brew and host.DARWIN and renorm_brew.available())
-        apt_available = bool(apt and package and host.LINUX
-                             and self.apt_available(name, package))
-        shared_install = release_install or brew_available or apt_available
-        shared = bool(shared_existing or shared_install)
+        else:
+            for path in self.private_candidates(name):
+                try:
+                    if path.is_file() and os.access(path, os.X_OK) and not self.check(name, path)[1]:
+                        private_existing = True
+                        break
+                except (OSError, RuntimeError, sp.SubprocessError):
+                    continue
+            for path in self.shared_candidates(name):
+                try:
+                    if not self.check(name, path)[1]:
+                        shared_existing = True
+                        break
+                except (OSError, RuntimeError, sp.SubprocessError):
+                    continue
         private = bool(private_existing or release or mason)
+        shared = bool(shared_existing)
         if host.DARWIN and name == "zellij":
             shared = False
-            shared_install = False
             private = bool(private_existing or release)
         return {
             "auto": True,
             "shared": shared,
             "private": private,
-            "shared_backend": bool(shared_install),
+            "shared_backend": False,
             "private_backend": bool(release or mason),
             "shared_existing": shared_existing,
             "private_existing": private_existing,
             "release": release,
-            "brew": brew,
-            "apt": apt,
+            "brew": False,
+            "apt": False,
             "mason": mason,
-            "brew_available": brew_available,
-            "apt_available": apt_available,
+            "brew_available": False,
+            "apt_available": False,
         }
 
     def policy_resolution(self, config, name, capabilities=None):
@@ -837,10 +933,6 @@ class Dependencies:
         return bool(not result.returncode and version and version[1] != "(none)"
                     and self.accepts_version(name, version[1]))
 
-    def brew_formula_version(self, formula):
-        return self._observe_probe("brew formula", formula, host.homebrew(), os.environ,
-                                   renorm_brew.formula_version, formula)
-
     def candidates(self, name, saved):
         if self._observation is None:
             return self._candidate_paths(name, saved)
@@ -1200,15 +1292,14 @@ class Dependencies:
         policies = policies or {}
         selected, conflicts = {}, set()
         for name in (self.names if names is None else names):
+            policy = policies.get(name) or "auto"
             attempted = set()
-            for path in self.candidates(name, choices.get(name)):
+            for path in self.resolution_paths(name, policy):
                 if exclude is not None and exclude(name, path):
                     continue
-                if (host.DARWIN and name == "zellij"
-                        and not path.resolve().is_relative_to(self.app.RUNTIME_DATA.resolve())):
+                if (host.DARWIN and name == "zellij" and not self.managed_resolved(path)):
                     continue
-                private = path.is_relative_to(self.app.RUNTIME_DATA)
-                policy = policies.get(name)
+                private = self.managed_resolved(path)
                 if policy == "shared" and private:
                     continue
                 if policy == "private" and not private:
@@ -1228,7 +1319,10 @@ class Dependencies:
                 if error:
                     if origin != "private":
                         conflicts.add(name)
-                elif name not in promote or origin != "private":
+                    # The installation is selected before compatibility is
+                    # checked. Never silently switch to a later PATH entry.
+                    break
+                if name not in promote or origin != "private":
                     selected[name] = path
                     break
             if name not in selected and not quiet:

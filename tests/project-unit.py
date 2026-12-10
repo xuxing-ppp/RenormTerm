@@ -970,7 +970,7 @@ class GithubTests(unittest.TestCase):
         success = SimpleNamespace(returncode=0)
         with patch.object(github, "lookup", side_effect=[None, self.remote, self.remote]), \
                 patch.object(github, "command", return_value=success) as run, \
-                patch.object(github.shutil, "which", return_value="/bin/gh"):
+                patch.object(github, "GH", "/bin/gh"):
             github.publish(self.approved())
         push = run.call_args_list[-1].args[0]
         self.assertIn("credential.https://github.com.helper=", push)

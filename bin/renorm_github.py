@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import subprocess as sp
 import sys
 import tempfile
@@ -15,6 +14,8 @@ from urllib.parse import urlsplit
 
 
 HOST = "github.com"
+GIT = os.environ.get("RENORM_GIT", "git")
+GH = os.environ.get("RENORM_GH", "gh")
 
 
 def ssh_session():
@@ -34,7 +35,7 @@ def checked(result, description):
 
 
 def git(*args):
-    return checked(command(["git", *args]), f"Git could not {args[0]}")
+    return checked(command([GIT, *args]), f"Git could not {args[0]}")
 
 
 def gh_env():
@@ -44,7 +45,7 @@ def gh_env():
 
 
 def gh(*args):
-    return command(["gh", *args], env=gh_env())
+    return command([GH, *args], env=gh_env())
 
 
 def lookup(endpoint):
@@ -66,9 +67,9 @@ def current(name, visibility, protocol):
     if protocol not in ("ssh", "https"):
         raise RuntimeError("Choose SSH or HTTPS as the publishing transport.")
     root = git("rev-parse", "--show-toplevel")
-    branch = checked(command(["git", "symbolic-ref", "--quiet", "--short", "HEAD"]),
+    branch = checked(command([GIT, "symbolic-ref", "--quiet", "--short", "HEAD"]),
                      "Switch to a local branch before publishing.")
-    commit = checked(command(["git", "rev-parse", "--verify", "HEAD^{commit}"]),
+    commit = checked(command([GIT, "rev-parse", "--verify", "HEAD^{commit}"]),
                      "Create the first commit in Lazygit before publishing.")
     account = lookup("user")["login"]
     return dict(root=root, name=name, visibility=visibility, branch=branch, commit=commit,
@@ -168,7 +169,7 @@ def open_url():
         return target[0].casefold(), target[1].casefold()
 
     for name in git("remote").splitlines():
-        result = command(["git", "remote", "get-url", "--all", name])
+        result = command([GIT, "remote", "get-url", "--all", name])
         if result.returncode:
             continue
         for url in result.stdout.splitlines():
@@ -260,7 +261,7 @@ def publish(value):
                 raise RuntimeError("The repository selected for recovery is no longer available.")
             write_journal(path, {"target": target_key(spec)})
             env = dict(gh_env(), GH_HOST=HOST, GH_PROMPT_DISABLED="1")
-            result = command(["gh", "repo", "create", repo, "--" + spec["visibility"]], env=env)
+            result = command([GH, "repo", "create", repo, "--" + spec["visibility"]], env=env)
             if result.returncode:
                 if not record and re.search(r"\b(already exists|already taken|HTTP (401|403|422))\b",
                                             result.stderr, re.I):
@@ -278,10 +279,10 @@ def publish(value):
             git("remote", "add", "origin", remote_url(spec))
         check_remotes(spec, True)
         branch = "refs/heads/" + spec["branch"]
-        push = ["git", "-c", "push.followTags=false"]
+        push = [GIT, "-c", "push.followTags=false"]
         if spec["protocol"] == "https":
             # Authenticate this push with gh without changing the repository's stored helpers.
-            helper = "!" + shlex.quote(shutil.which("gh") or "gh") + " auth git-credential"
+            helper = "!" + shlex.quote(GH) + " auth git-credential"
             push += ["-c", f"credential.https://{HOST}.helper=",
                      "-c", f"credential.https://{HOST}.helper={helper}"]
         # Push the confirmed commit even if an external process advances the ref.
@@ -296,10 +297,10 @@ def publish(value):
 
 
 def login_arguments():
-    args = ["gh", "auth", "login", "--hostname", HOST, "--web"]
+    args = [GH, "auth", "login", "--hostname", HOST, "--web"]
     if ssh_session():
         # Older gh versions do not know --clipboard; keep the device code in the terminal.
-        help_text = command(["gh", "auth", "login", "--help"], env=gh_env()).stdout
+        help_text = command([GH, "auth", "login", "--help"], env=gh_env()).stdout
         if "--clipboard" in help_text:
             args.append("--clipboard=false")
     return args
@@ -321,7 +322,7 @@ def main(action, *args):
         print("Open the device URL on your local machine and enter the one-time code.", flush=True)
         return command(login_arguments(), interactive=True, env=env, timeout=900).returncode
     elif action in ("status", "switch", "logout"):
-        return command(["gh", "auth", action, "--hostname", HOST],
+        return command([GH, "auth", action, "--hostname", HOST],
                        interactive=True, env=gh_env(), timeout=300).returncode
     elif action == "open":
         open_url()
@@ -334,7 +335,7 @@ def main(action, *args):
         env = gh_env()
         if ssh_session():
             env["GH_BROWSER"] = "true"
-        return command(["gh", "pr", "create", "--head", branch], interactive=True,
+        return command([GH, "pr", "create", "--head", branch], interactive=True,
                        env=env, timeout=900).returncode
     else:
         raise RuntimeError("Unknown GitHub action")

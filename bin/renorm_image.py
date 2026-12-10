@@ -25,7 +25,7 @@ KITTY_CHUNK = re.compile(rb"\x1b_G[^;]*;([A-Za-z0-9+/=]*)\x1b\\")
 IMAGE_LIMIT = 4096
 
 
-def load_image(path, helper):
+def load_image(path, helper, timg=None):
     if helper:
         output = sp.check_output([helper, "image", path, str(IMAGE_LIMIT), str(IMAGE_LIMIT)],
                                  stdin=sp.DEVNULL, env=dict(os.environ, RENORM_IMAGE_SIZE="1"))
@@ -36,7 +36,7 @@ def load_image(path, helper):
     else:
         # With all streams redirected, timg uses 9x18 cells and leaves our TTY alone.
         geometry = f"-g{IMAGE_LIMIT // 9}x{IMAGE_LIMIT // 18}"
-        result = sp.run(["timg", "-pk", "-I", "-E", "--frames=1", "--threads=2",
+        result = sp.run([timg or "timg", "-pk", "-I", "-E", "--frames=1", "--threads=2",
                          "--title=RenormTerm:%wx%h", geometry, path],
                         stdin=sp.DEVNULL, capture_output=True, start_new_session=True)
         if result.returncode:
@@ -164,7 +164,7 @@ class Viewport:
         return f"\x1b[{row};{col}H", f"x={x},y={y},w={width},h={height}{sizing}"
 
 
-def view(path, helper, state_path=None):
+def view(path, helper, state_path=None, timg=None):
     fd = sys.stdin.fileno()
     if not os.isatty(fd):
         raise RuntimeError("Image preview requires a terminal")
@@ -227,7 +227,7 @@ def view(path, helper, state_path=None):
             cell_pixels = (max(1, width // cols), max(1, height // rows)) \
                 if width and height and cols and rows else reported_cell
             if reload:
-                png, raster, original = load_image(path, helper)
+                png, raster, original = load_image(path, helper, timg)
                 output.write(delete_image)
                 transmit_png(output, png, image_id)
                 del png

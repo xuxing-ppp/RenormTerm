@@ -89,19 +89,25 @@ def require_managed():
 def diagnose_processes(env, manager):
     if callable(manager):
         manager = manager()
+
+    def tmux_available():
+        try:
+            tool = manager.app.tool_command("tmux")
+        except RuntimeError:
+            return False
+        return bool(shutil.which(tool, path=env.get("PATH")))
+
     if not MANAGED:
         print("Managed workspaces: available (normal Close and persistent terminals)")
         print("Stop and Forget: close verified tmux sessions; detached processes can continue")
-        print("Persistent terminals:", "available" if shutil.which(
-            manager.app.tool_command("tmux"), path=env.get("PATH")) else "unavailable (tmux not installed)")
+        print("Persistent terminals:", "available" if tmux_available() else "unavailable (tmux not installed)")
         return set()
     systemd = shutil.which("systemctl", path=env["PATH"])
     available = bool(systemd and subprocess.run(
         [systemd, "--user", "show-environment"], capture_output=True, env=env
     ).returncode == 0 and Path("/sys/fs/cgroup/cgroup.controllers").exists())
     print("User systemd and cgroup v2:", "ok" if available else "unavailable")
-    print("Persistent terminals:", "available" if shutil.which(
-        manager.app.tool_command("tmux"), path=env["PATH"]) else "unavailable (tmux not installed)")
+    print("Persistent terminals:", "available" if tmux_available() else "unavailable (tmux not installed)")
     if shutil.which("loginctl"):
         linger = subprocess.run(["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"],
                                 text=True, capture_output=True)

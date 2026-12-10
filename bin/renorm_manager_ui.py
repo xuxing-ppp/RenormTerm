@@ -666,7 +666,7 @@ class ManagerUI:
                     ("language-tools", "Language Tools")]
         if page == "maintenance":
             return [("update", "Runtime Changes"), ("diagnostics", "Diagnostics"),
-                    ("duplicates", "Find Duplicates"), ("relocate", "Relocate Shared"),
+                    ("duplicates", "Find Duplicates"),
                     ("clean", "Clean Up"), ("uninstall", "Uninstall")]
         return []
 
@@ -2860,47 +2860,12 @@ class ManagerUI:
                 "base": self._config_digest()}
 
     def _uninstall_package(self, name):
-        if name in self.catalog.core:
-            self._set_notice("Core packages cannot be uninstalled independently", "warning")
-            return
-        request = self._removal_request(name)
-        if request:
-            self._operation_review(request, f"Uninstall {name} Package")
+        self._set_notice("Per-package removal is unavailable; disable its feature or component "
+                         "and run Clean Up", "hint")
 
     def _remove_installation(self, name, installation):
-        request = self._removal_request(name)
-        if request is None:
-            return
-        inventory = self._inventory() or {}
-        record = (inventory.get("by_name") or {}).get(name) or {}
-        candidates = record.get("candidates", [])
-        selected = next((item for item in candidates
-                         if renorm_maintenance.package_installation(item) == installation), None)
-        if selected is None:
-            self._set_notice("The installation changed; refresh Packages", "warning")
-            return
-        body = [str(selected["path"]),
-                "Ownership: " + str(selected["ownership"]).title()]
-        if selected["backend"] == "Mason" and selected["ownership"] != "renormterm":
-            body.append("This is a manually installed Mason package.")
-        switch = None
-        if selected["active"]:
-            available = {("shared" if item["source"] == "system" else item["source"])
-                         for item in candidates if item is not selected and item["ready"]}
-            alternatives = [(value, "Review switch to " + value.title() + " and remove")
-                            for value in record["policy"]["options"] if value in available]
-            if not alternatives:
-                self._set_notice("No replacement provider is available. Review Uninstall Package to disable dependents.",
-                                 "warning")
-                return
-            body.append("Choose the replacement policy. Review shows the path the resolver selects.")
-            switch = self._modal("Remove active installation", body,
-                                 alternatives + [("cancel", "Cancel")],
-                                 default="cancel", dangerous=True)
-            if switch in (None, "cancel"):
-                return
-        request.update(installation=installation, switch=switch)
-        self._operation_review(request, "Remove " + name + " installation")
+        self._set_notice("Per-installation removal is unavailable; disable the feature or component "
+                         "and run Clean Up", "hint")
 
     def _package_detail_blocks(self, name):
         data = self._inventory()

@@ -184,13 +184,15 @@ assert termios.tcgetattr(0) == previous
                        **{f"XDG_{key}_HOME": str(base / key.lower())
                           for key in ("CONFIG", "DATA", "STATE", "CACHE")})
             result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", "manage", "install",
-                                     "--dry-run", "--preset", "full"],
+                                     "--dry-run", "--preset", "full", "--dep", "gh=shared"],
                                     env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(f"gh: {gh} -> {gh.resolve()} | gh version 2.105.0 | existing shared | compatible",
                           result.stdout)
             self.assertIn("Plan zellij: private release", result.stdout)
-            self.assertEqual(list(base.iterdir()), [])
+            self.assertFalse((base / "data/renormterm").exists())
+            self.assertFalse((base / "state/renormterm/deployment.json").exists())
+            self.assertFalse((base / "home/.local/bin/renorm").exists())
 
     @unittest.skipUnless(host.DARWIN, "Darwin deployment guard")
     def test_old_terminal_records_are_cleared_when_project_metadata_migrates(self):

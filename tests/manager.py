@@ -263,17 +263,15 @@ class ManagerTests(unittest.TestCase):
             with self.assertRaises(renorm_manager.PlanChanged):
                 renorm_manager.apply_config_plan(self.app, plan)
 
-    def test_package_uninstall_rejects_a_stale_base_before_review(self):
-        config = self.catalog.default_config()
-        renorm_config.save(self.app, config)
-        base = renorm_maintenance._config_digest_value(renorm_config.snapshot(self.app))
-        changed = self.catalog.default_config()
-        changed["features"]["git"] = True
-        renorm_config.save(self.app, changed)
-        with self.assertRaisesRegex(RuntimeError, "Configuration changed"):
+    def test_package_uninstall_is_rejected_before_review(self):
+        with self.assertRaisesRegex(RuntimeError, "Per-package removal is not supported"):
             renorm_manager.build_operation_plan(self.app, {
-                "kind": "package-uninstall", "name": "texlab",
-                "config": config, "base": base})
+                "kind": "package-uninstall", "name": "texlab"})
+
+    def test_relocation_is_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "no longer relocates Shared software"):
+            renorm_manager.build_operation_plan(self.app, {
+                "kind": "relocation", "names": ["typst"]})
 
     def test_config_apply_passes_snapshot_and_prune_to_install(self):
         config = self.catalog.default_config()
@@ -323,51 +321,6 @@ class ManagerTests(unittest.TestCase):
             renorm_manager.apply_config_plan(self.app, value)
         self.assertEqual(captured["options"].config_data["dependencies"]["overrides"],
                          {"node": "shared", "npm": "shared"})
-
-    def test_review_reuses_formula_version_but_apply_checks_again(self):
-        config = self.catalog.default_config()
-        config["languages"]["python"]["lsp"] = True
-        config["dependencies"]["overrides"].update({"node": "shared", "npm": "shared"})
-        version = "24.0.0"
-        dependencies = renorm_deps.Dependencies
-
-        def fixture(app):
-            deps = dependencies(app)
-            deps.names = ["node", "npm"]
-            deps.requirements = {"node": {"minimum": "20.0.0"}}
-            deps.brew = {"node": "node", "npm": "node"}
-            deps.packages = deps.releases = deps.libraries = deps.mason = {}
-            deps.base_path = []
-            return deps
-
-        def formula_info(*args, **kwargs):
-            return SimpleNamespace(returncode=0, stdout=json.dumps({
-                "formulae": [{"versions": {"stable": version}}]}))
-
-        brew = self.app.renorm_brew
-        with patch.object(self.app.host, "DARWIN", True), \
-                patch.object(self.app.host, "LINUX", False), \
-                patch.object(renorm_deps.host, "DARWIN", True), \
-                patch.object(renorm_deps, "Dependencies", side_effect=fixture), \
-                patch.object(brew, "available", return_value=True), \
-                patch.object(brew, "state", return_value={}), \
-                patch.object(brew, "run", side_effect=formula_info) as run:
-            review = renorm_manager.config_plan(self.app, config)
-            self.assertEqual(run.call_count, 1)
-            options = renorm_manager.config_install_options(self.app, config, False, True)
-            self.assertEqual(renorm_manager.capture_install(self.app, options), review["output"])
-            self.assertEqual(renorm_maintenance._plan_providers(options), review["providers"])
-            self.assertEqual(options.plan_blockers, review["blockers"])
-            self.assertEqual(review["providers"], {"node": "shared", "npm": "shared"})
-
-            value = dict(review, config=config, base=renorm_manager.snapshot_digest(
-                renorm_config.snapshot(self.app)))
-            self.assertEqual(renorm_manager.apply_config_plan(self.app, value, dry_run=True), 0)
-            self.assertEqual(run.call_count, 3)
-            version = "18.0.0"
-            with self.assertRaises(renorm_manager.PlanChanged):
-                renorm_manager.apply_config_plan(self.app, value, dry_run=True)
-            self.assertEqual(run.call_count, 4)
 
     def test_manager_config_apply_rolls_back_after_manifest_failure(self):
         config = self.catalog.default_config()
@@ -1298,7 +1251,7 @@ Keep manually installed Mason packages: ruff
         hits = ui._tab_hits[4]
         self.assertEqual([sub for _start, _end, sub in hits],
                          ["update", "diagnostics", "duplicates",
-                          "relocate", "clean", "uninstall"])
+                          "clean", "uninstall"])
         for start, end, sub in hits:
             ui.section = ("maintenance", "update")
             with patch.object(curses, "getmouse",
@@ -1960,31 +1913,21 @@ Keep manually installed Mason packages: ruff
         self.assertIn("texlab", ui.stage["retain"])
         self.assertTrue(ui._package_retained("texlab"))
 
-    def test_removal_requires_clean_stage_and_reviews_from_saved_config(self):
+    def test_removal_actions_are_unavailable_without_review(self):
         ui = renorm_manager_ui.ManagerUI(self.app)
         installation = {"source": "private", "backend": "Mason", "installation": "/mason/texlab"}
         with patch.object(ui, "_operation_review") as review:
-            ui.stage["retain"] = ["texlab"]
             ui._uninstall_package("texlab")
+            self.assertIn("Per-package removal is unavailable", ui.notice)
             ui._remove_installation("texlab", installation)
+            self.assertIn("Per-installation removal is unavailable", ui.notice)
             review.assert_not_called()
-            self.assertIn("Apply or undo staged changes", ui.notice)
-            self.assertEqual(ui.stage["retain"], ["texlab"])
-            ui.stage["retain"] = []
-            ui._uninstall_package("texlab")
-        request, title = review.call_args.args
-        self.assertEqual(request, {"kind": "package-uninstall", "name": "texlab",
-                                   "base": ui._config_digest()})
-        self.assertIn("Uninstall", title)
 
-    def test_removal_request_rejects_staged_config_before_planning(self):
-        ui = renorm_manager_ui.ManagerUI(self.app)
-        ui.stage["retain"] = ["texlab"]
+    def test_removal_request_is_rejected_before_planning(self):
         with patch.object(renorm_maintenance, "plan_package_uninstall") as planner:
-            with self.assertRaisesRegex(RuntimeError, "Apply or undo"):
+            with self.assertRaisesRegex(RuntimeError, "Per-package removal is not supported"):
                 renorm_manager.build_operation_plan(self.app, {
-                    "kind": "package-uninstall", "name": "texlab",
-                    "base": ui._config_digest(), "config": ui.stage})
+                    "kind": "package-uninstall", "name": "texlab"})
             planner.assert_not_called()
 
     def test_path_action_preserves_filename_and_shows_full_path(self):

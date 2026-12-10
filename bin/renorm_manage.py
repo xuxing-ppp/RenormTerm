@@ -325,7 +325,10 @@ class Manager:
         return self.store / name
 
     def tmux_available(self):
-        tool = self.app.tool_command("tmux") if hasattr(self.app, "tool_command") else "tmux"
+        try:
+            tool = self.app.tool_command("tmux") if hasattr(self.app, "tool_command") else "tmux"
+        except RuntimeError:
+            return False
         env = self.app.terminal_env() if hasattr(self.app, "terminal_env") else os.environ
         return shutil.which(tool, path=env.get("PATH")) is not None
 
@@ -414,7 +417,7 @@ class Manager:
         env = self.app.editor_env()
         env.pop("TMUX", None)
         env.pop("TMUX_PANE", None)
-        self.app.execute("tmux", "-N", "-S", self.socket, "attach-session", "-E", "-t", "=" + identifier, env=env)
+        self.app.execute(self.app.tool_command("tmux"), "-N", "-S", self.socket, "attach-session", "-E", "-t", "=" + identifier, env=env)
 
     def refresh_editors(self, workspaces):
         for name in workspaces:
@@ -547,8 +550,12 @@ class Manager:
                     except (OSError, RuntimeError):
                         continue
                     candidates = [path]
-                    git = command(["git", "-C", path, "rev-parse", "--show-toplevel"])
-                    if git.returncode == 0:
+                    try:
+                        git = command([self.app.tool_command("git"), "-C", path,
+                                       "rev-parse", "--show-toplevel"])
+                    except RuntimeError:
+                        git = None
+                    if git is not None and git.returncode == 0:
                         candidates.append(Path(git.stdout.rstrip("\n")))
                     registered = next((candidate for candidate in candidates
                                        if self.workspace_name(candidate) == name), None)
@@ -568,7 +575,7 @@ class Manager:
         if not path.is_socket():
             return None
         env = self.app.nvim_env()
-        result = command(["nvim", "--server", path, "--remote-expr", expression], env=env, stdin=sp.DEVNULL)
+        result = command([self.app.tool_command("nvim"), "--server", path, "--remote-expr", expression], env=env, stdin=sp.DEVNULL)
         if result.returncode:
             return None
         return result.stdout.strip()

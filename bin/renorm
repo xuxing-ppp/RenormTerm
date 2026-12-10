@@ -19,7 +19,6 @@ import uuid
 # The installed entry point runs directly from the application directory.
 sys.dont_write_bytecode = True
 
-import renorm_brew
 import renorm_config
 import renorm_deps
 import renorm_deployment
@@ -151,8 +150,12 @@ def terminal_env():
 
 
 def tool_command(name):
+    """Return a derived wrapper, regenerating it for an already valid install."""
     entry = RUNTIME_DATA / "commands" / name
-    return str(entry) if entry.is_file() else name
+    if entry.is_file() and not entry.is_symlink():
+        return str(entry)
+    deps = renorm_deps.Dependencies(sys.modules[__name__])
+    return str(deps.ensure_command(name))
 
 
 def prepare_nvim_log(directory, names):
@@ -251,12 +254,7 @@ def name_workspace_pane():
     if not pane:
         return
     env = dict(os.environ)
-    executable = shutil.which("zellij", path=env.get("PATH"))
-    if not executable:
-        candidate = DATA / "runtime/tools/zellij/zellij"
-        executable = str(candidate) if candidate.is_file() else None
-    if not executable:
-        return
+    executable = tool_command("zellij")
     pane_id = pane if pane.startswith("terminal_") else f"terminal_{pane}"
     with suppress(OSError, sp.SubprocessError):
         sp.run([executable, "action", "rename-pane", "--pane-id", pane_id, "Workspace"],
@@ -333,7 +331,7 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
                 Manager.write_file(permissions, grants.rstrip("\n") + "\n" + new_grant)
         if target.is_symlink() or not target.is_file() or target.read_text() != contents:
             Manager.write_file(target, contents)
-    command = ["zellij", "--config-dir", config, "--data-dir", DATA / "zellij"]
+    command = [tool_command("zellij"), "--config-dir", config, "--data-dir", DATA / "zellij"]
     if layout:
         command += ["--layout", source / "layouts" / (layout + ".kdl")]
     if client_token:
@@ -507,14 +505,13 @@ def view(kind, path, resource_dir=None, control_socket=None):
         env = nvim_env()
         if state_path:
             env["RENORM_PREVIEW_STATE"] = str(state_path)
-        execute("nvim", "-R", "-n", "-i", "NONE", "-u", ROOT / "config/nvim/markdown-preview.lua",
+        execute(tool_command("nvim"), "-R", "-n", "-i", "NONE", "-u", ROOT / "config/nvim/markdown-preview.lua",
                 "--", path, env=env)
     if kind == "image":
-        renorm_image.view(path, RUNTIME_DATA / "native/renorm-macos" if host.DARWIN else None, state_path)
+        renorm_image.view(path, RUNTIME_DATA / "native/renorm-macos" if host.DARWIN else None,
+                          state_path, None if host.DARWIN else tool_command("timg"))
         return
-    binary = shutil.which("termpdf")
-    if not binary:
-        raise RuntimeError("TermPDF is missing")
+    binary = tool_command("termpdf")
     if resource_dir:
         reader = Path(resource_dir) / "reader"
         os.environ["XDG_STATE_HOME"] = str(reader)
@@ -725,12 +722,9 @@ def dependency_plan(options, refresh=(), refresh_shared=()):
     deps = renorm_deps.Dependencies(sys.modules[__name__])
     if options.dry_run and getattr(options, "review_observation", False):
         with deps.observation():
-            return _dependency_plan(deps, options, refresh, refresh_shared,
-                                    formula_version=deps.brew_formula_version)
+            return _dependency_plan(deps, options, refresh, refresh_shared)
     if getattr(options, "manager_apply", False):
-        from functools import cache
-        return _dependency_plan(deps, options, refresh, refresh_shared,
-                                formula_version=cache(deps.brew_formula_version))
+        return _dependency_plan(deps, options, refresh, refresh_shared)
     return _dependency_plan(deps, options, refresh, refresh_shared)
 
 
@@ -769,7 +763,7 @@ def config_dependency_scope(deps, config, saved, mason_selection, extra=()):
         scope = affected
 
 
-def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=None):
+def _dependency_plan(deps, options, refresh, refresh_shared):
     config = getattr(options, "config_data", None)
     if config is None:
         config = renorm_config.from_options(sys.modules[__name__], options)
@@ -918,13 +912,10 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
             choice = input(f"{name} is incompatible. Use [p]rivate or [m]anual (m): ").strip().lower()
             mode = "private" if choice == "p" else "manual"
             overrides[name] = mode
-        if name in deps.brew:
-            package = deps.brew[name]
         if options.update or options.local or mode == "manual":
             method = "manual"
         else:
-            method = dependency_backend(deps, name, package, release, mode, conflicts,
-                                        formula_version=formula_version)
+            method = dependency_backend(deps, name, package, release, mode, conflicts)
         if options.update and method == "manual":
             # Updating never restores a tool the user removed or declined.
             if name in catalog.core:
@@ -933,30 +924,29 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
                 print(f"Not installed: {name}. Update does not install optional tools; "
                       "use renorm manage install to add it")
             continue
-        if method == "brew":
-            print(f"Plan {name}: shared Homebrew formula {package}")
-        elif method == "apt":
-            print(f"Plan {name}: shared APT package {package}")
-        elif method in ("private", "shared"):
-            destination = (RUNTIME_DATA / "tools" / name if method == "private"
-                           else deps.shared_destination(name))
+        if method == "private":
+            destination = RUNTIME_DATA / "tools" / name
             source = release["url"]
-            if method == "private" and options.archives:
+            if options.archives:
                 archive = options.archives / source.rsplit("/", 1)[-1]
                 if archive.is_file():
                     source = str(archive)
-            print(f"Plan {name}: {method} release {source} -> {destination}")
+            print(f"Plan {name}: private release {source} -> {destination}")
         else:
-            print(f"Plan {name}: install a compatible version and rerun"
-                  + (f"; Homebrew: brew install {package}" if name in deps.brew else
-                     f"; Ubuntu package: sudo apt-get install {package}" if package else "")
-                  + (f"; verified release: {release['url']}" if release else ""))
+            hint = (f"Homebrew: brew install {package}" if name in deps.brew else
+                    f"Ubuntu package: sudo apt-get install {package}" if package else
+                    f"verified release: {release['url']}" if release else
+                    f"install {name} outside RenormTerm or disable the component that requires it")
+            print(f"Plan {name}: install a compatible version yourself; RenormTerm does not "
+                  f"install Shared software"
+                  + (f" ({hint})" if hint else ""))
         actions[name] = (method, package)
         if method == "manual" and not (options.update or options.local):
             if mode == "private" and not (release or name in deps.mason):
                 blockers.append(f"{name}: private installation is not provided by RenormTerm")
-            elif mode == "shared" and not (release or name in deps.brew or package):
-                blockers.append(f"{name}: no compatible shared installation backend is available")
+            elif mode == "shared":
+                blockers.append(f"{name}: install a compatible Shared installation yourself; "
+                                "RenormTerm does not install or replace Shared software")
             elif mode == "manual":
                 blockers.append(f"{name}: manual installation is required")
             else:
@@ -965,7 +955,7 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
                         f"verified release: {release['url']}" if release else
                         f"install {name} outside RenormTerm or disable the component that requires it")
                 used_by = ", ".join(catalog.tool_usage(config).get(name, []) or [])
-                blockers.append(f"{name}: install a compatible version and rerun"
+                blockers.append(f"{name}: install a compatible version yourself"
                                 + (f" ({hint})" if hint else "")
                                 + (f"; required by {used_by}" if used_by else ""))
     options.plan_blockers = blockers
@@ -984,10 +974,7 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
         print(f"Update {name}: refresh the pinned private release")
 
     for name in sorted(set(refresh_shared)):
-        if name not in deps.releases or name not in required_names:
-            raise RuntimeError(f"Cannot refresh unknown or disabled dependency: {name}")
-        actions[name] = ("shared-refresh", None)
-        print(f"Update {name}: replace the unchanged shared release with the pinned archive")
+        raise RuntimeError("Shared dependency updates are not supported; update Shared software yourself")
 
     mason_repairs = set()
     mason_receipts = None
@@ -1109,11 +1096,10 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
             options.plan_paths[name] = f"mason/bin/{executable}"
 
     if actions:
-        print("Install size: unknown for release, Homebrew and Mason additions"
-              if any(method in ("private", "shared", "brew", "mason")
-                     for method, _ in actions.values()) else "Install size: see the APT plan above")
-    apt = sorted({package for method, package in actions.values() if method == "apt"})
-    operations = renorm_deps.apt_plan("install", apt) if apt and not application_upgrade else []
+        print("Install size: unknown for release and Mason additions"
+              if any(method in ("private", "mason") for method, _ in actions.values())
+              else "Install size: see the plan above")
+    operations = []
     if getattr(options, "manager_apply", False):
         identities = {}
         for name, path in options.plan_paths.items():
@@ -1130,7 +1116,7 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
             "prune_mason": getattr(options, "prune_mason", []),
             "prune_identity": prune_identities(deps, options),
             "policy": {"default": default, "overrides": overrides},
-            "pins": review_pins(deps, actions, formula_version),
+            "pins": review_pins(deps, actions),
             "selection": saved,
             "repair": runtime_repairs(
                 scope, removed_mason_names(getattr(options, "prune_mason", ()), installation)),
@@ -1161,30 +1147,6 @@ def _dependency_plan(deps, options, refresh, refresh_shared, *, formula_version=
     check_multiplexer_switch(saved, selected, actions)
     if getattr(options, "manager_progress", False) and actions:
         print(renorm_manager.APPLY_INSTALLING, flush=True)
-    if apt:
-        deps.install_apt(apt, operations)
-    for name, (method, package) in actions.items():
-        if method == "brew":
-            if package not in renorm_brew.state():
-                renorm_brew.install(deps, package)
-            if name in deps.names:
-                selected[name] = next((path for path in deps.candidates(name, None)
-                                       if path.is_file() and not deps.check(name, path)[1]), None)
-                if selected[name] is None:
-                    raise RuntimeError(f"No compatible {name} after Homebrew installation")
-                deps.verify(name, selected[name])
-        if method == "shared":
-            selected[name] = deps.publish(name)
-        elif method == "shared-refresh":
-            selected[name] = deps.refresh_shared(name)
-        elif method == "apt" and name in deps.names:
-            for path in deps.candidates(name, None):
-                if not path.is_relative_to(RUNTIME_DATA) and path.is_file() and not deps.check(name, path)[1]:
-                    deps.verify(name, path)
-                    selected[name] = path
-                    break
-            else:
-                raise RuntimeError(f"APT installed a package but no compatible {name} was found")
     for package, library in deps.libraries.items():
         if package in actions:
             import ctypes
@@ -1207,14 +1169,12 @@ def prune_identities(deps, options):
     return result
 
 
-def review_pins(deps, actions, formula_version):
+def review_pins(deps, actions):
     result = {}
     mason_pins = None
     for name, (method, package) in actions.items():
-        if method in ("private", "shared", "shared-refresh"):
+        if method == "private":
             result[name] = deps.releases.get(name, {})
-        elif method == "brew":
-            result[name] = (formula_version or deps.brew_formula_version)(package)
         elif method == "mason":
             if mason_pins is None:
                 files = (ROOT / "deps/mason.txt", ROOT / "deps/mason-optional.txt")
@@ -1230,7 +1190,12 @@ def check_multiplexer_switch(saved, selected, actions):
     env = editor_env()
     control = manager()
     for name in ("zellij", "tmux"):
-        current = saved.get("selected", {}).get(name) or shutil.which(name, path=env["PATH"])
+        current = saved.get("selected", {}).get(name)
+        if current is None:
+            try:
+                current = tool_command(name)
+            except RuntimeError:
+                current = None
         target = selected.get(name)
         if current and target and (RUNTIME_DATA / current).resolve() == target.resolve():
             continue
@@ -1248,68 +1213,26 @@ def check_multiplexer_switch(saved, selected, actions):
             raise RuntimeError(f"Close active RenormTerm sessions before switching {name}")
 
 
-def installed_package(package):
-    result = renorm_deps.probe(["dpkg-query", "-W", "-f=${db:Status-Status}", package])
-    return result.stdout == "installed"
+def dependency_backend(deps, name, package, release, mode, conflicts):
+    """Choose only a Private installation or a manual Shared instruction.
 
-
-def dependency_backend(deps, name, package, release, mode, conflicts, *, formula_version=None):
-    """Choose Shared/Auto installation backends without upgrading user tools."""
+    RenormTerm no longer provisions Shared software through APT, Homebrew or a
+    self-published release bundle. An existing Shared installation is selected
+    by the resolver before this function is called.
+    """
     if mode == "manual":
         return "manual"
-    capabilities = (deps.policy_capabilities(name)
-                    if hasattr(deps, "policy_capabilities") else None)
-    if capabilities is not None:
-        if mode == "private" and not capabilities["private"]:
-            return "manual"
-        if mode == "shared" and not capabilities["shared"]:
-            return "manual"
     if host.DARWIN and name == "zellij":
         return "private" if release and mode in ("auto", "private") else "manual"
-    if release and mode in ("auto", "private"):
-        return "private"
-    apt_ok = (host.LINUX and name not in conflicts and package is not None
-              and not installed_package(package) and deps.apt_available(name, package))
-    brew_ok = False
-    brew_present = False
-    if host.DARWIN and name not in conflicts and name in deps.brew \
-            and renorm_brew.available():
-        try:
-            brew_present = deps.brew[name] in renorm_brew.state()
-        except (OSError, RuntimeError, sp.SubprocessError):
-            brew_present = True
-        if not brew_present:
-            version = (formula_version or renorm_brew.formula_version)(deps.brew[name])
-            brew_ok = bool(version and deps.accepts_version(name, version))
-    shared_slot = bool(release and name not in conflicts
-                       and not os.path.lexists(deps.shared_destination(name))
-                       and not os.path.lexists(ENTRY.parent / name))
     if mode == "private":
-        # Private must never silently select a shared Homebrew or APT package.
         return "private" if release else "manual"
     if mode == "shared":
-        if apt_ok:
-            return "apt"
-        if brew_ok:
-            return "brew"
-        if brew_present:
-            return "manual"
-        if shared_slot:
-            return "shared"
+        # A compatible Shared copy would already be selected. Reaching this
+        # point means it is missing; never install or replace it.
         return "manual"
-    # Auto keeps its historical meaning: reuse an existing shared tool, then
-    # prefer a private release, and only use a package manager for tools with
-    # no private release.
+    # Auto/legacy default: Private when the artifact declares a release.
     if release:
         return "private"
-    if brew_ok:
-        return "brew"
-    if brew_present:
-        return "manual"
-    if apt_ok:
-        return "apt"
-    if shared_slot:
-        return "shared"
     return "manual"
 
 
@@ -1416,6 +1339,19 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
                            else stamp.is_file() and stamp.read_text() == digest)
     if (selection_unchanged and not private and not drop and not prune_mason and not mason_work
             and not repair and not native_stale and unchanged and not sync):
+        aliases = {"clangd": clangd_command} if clangd_command else {}
+        for name, value in choices.items():
+            if name not in deps.mason:
+                continue
+            info = deps.mason[name]
+            aliases[info["executable"]] = value
+            version_tool = info.get("version_executable")
+            if version_tool:
+                sibling = (Path(value) if Path(value).is_absolute() else RUNTIME_DATA / value).parent / version_tool
+                if sibling.is_file():
+                    aliases[version_tool] = (str(sibling) if sibling.is_absolute()
+                                             else str(sibling.relative_to(RUNTIME_DATA)))
+        deps.ensure_commands(choices, aliases)
         if not scoped or "nvim" in scope:
             editor_check(RUNTIME_DATA)
         return
@@ -2186,38 +2122,10 @@ def main():
         parser.add_argument("--duplicates", action="store_true")
         parser.add_argument("--migrate", action="append", default=[], type=dependency_override,
                             metavar="NAME=shared|private")
-        parser.add_argument("--relocate-shared", action="append", default=[], metavar="NAME")
-        parser.add_argument("--relocate-shared-all", action="store_true")
         parser.add_argument("--dry-run", action="store_true")
         parser.add_argument("--yes", action="store_true")
         settings = parser.parse_args(args)
         app_module = sys.modules[__name__]
-        if settings.relocate_shared or settings.relocate_shared_all:
-            if settings.migrate:
-                parser.error("Use separate commands for dependency and shared-path migration")
-            names = None if settings.relocate_shared_all else settings.relocate_shared
-            if settings.dry_run:
-                plan = renorm_maintenance.plan_shared_relocation(app_module, names)
-                if settings.json:
-                    print(json.dumps(plan, indent=2))
-                else:
-                    renorm_maintenance.print_shared_relocation(plan)
-                return int(bool(plan["errors"]))
-            with renorm_maintenance.locked(app_module):
-                plan = renorm_maintenance.plan_shared_relocation(app_module, names)
-                if settings.json:
-                    print(json.dumps(plan, indent=2))
-                else:
-                    renorm_maintenance.print_shared_relocation(plan)
-                if plan["errors"]:
-                    raise RuntimeError("; ".join(plan["errors"]))
-                if not plan["items"]:
-                    return 0
-                if not settings.yes and sys.stdin.isatty():
-                    if input("Apply the shared relocation plan? [y/N] ").strip().lower() not in ("y", "yes"):
-                        return 0
-                renorm_maintenance.apply_shared_relocation(app_module, plan)
-            return 0
         if settings.migrate:
             targets = {}
             for name, mode in settings.migrate:
@@ -2360,8 +2268,6 @@ def main():
                                 choices=sorted(renorm_maintenance.CATEGORIES), metavar="CATEGORY")
             parser.add_argument("--migrate", action="append", default=[], type=dependency_override,
                                 metavar="NAME=shared")
-            parser.add_argument("--remove-shared", action="append", default=[], metavar="NAME")
-            parser.add_argument("--confirm-remove-shared", action="store_true")
             parser.add_argument("--confirm-remove-recovery", action="store_true",
                                 help="approve removing saved RenormTerm recovery data")
         if action == "deploy":
@@ -2415,8 +2321,7 @@ def main():
                     clean(True, settings.select)
             else:
                 uninstall(True, settings.confirm_remove_recovery,
-                          remove_shared=settings.remove_shared, remove=settings.remove,
-                          keep=settings.keep, migrate=settings.migrate)
+                          remove=settings.remove, keep=settings.keep, migrate=settings.migrate)
             return 0
         with renorm_maintenance.locked(app_module):
             if action in ("install", "update"):
@@ -2434,9 +2339,8 @@ def main():
                 else:
                     clean(settings.dry_run, settings.select)
             else:
-                uninstall(False, settings.confirm_remove_recovery, settings.remove_shared,
-                          settings.confirm_remove_shared, remove=settings.remove,
-                          keep=settings.keep, migrate=settings.migrate)
+                uninstall(False, settings.confirm_remove_recovery,
+                          remove=settings.remove, keep=settings.keep, migrate=settings.migrate)
         return 0
     if host.DARWIN and action.startswith("_graphics"):
         raise RuntimeError("The standalone graphics check is unavailable on macOS. Open a preview inside the workspace.")
@@ -2449,9 +2353,10 @@ def main():
     if action == "_github":
         if not feature_enabled("github"):
             raise RuntimeError("GitHub Integration is disabled. Enable it in RenormTerm Manager")
-        if args[:1] != ["open"] and not shutil.which("gh"):
-            raise RuntimeError("GitHub CLI is not installed. Install GitHub Integration in RenormTerm Manager")
-        execute(sys.executable, ROOT / "bin/renorm_github.py", *args, env=editor_env())
+        env = editor_env()
+        env["RENORM_GH"] = tool_command("gh")
+        env["RENORM_GIT"] = tool_command("git")
+        execute(sys.executable, ROOT / "bin/renorm_github.py", *args, env=env)
     if action == "_apply-ignore-rules":
         from renorm_ignore import main as apply_ignore_rules
         return apply_ignore_rules(*args)
@@ -2506,7 +2411,7 @@ def main():
         if action == "_browse":
             env["RENORM_BROWSE_RESULT"], env["RENORM_BROWSE_START"] = args[:2]
             env["RENORM_BROWSE_MODE"] = args[2] if len(args) > 2 else "shell"
-        command = ["nvim", "-u", ROOT / "config/nvim/init.lua"]
+        command = [tool_command("nvim"), "-u", ROOT / "config/nvim/init.lua"]
         workspace = os.environ.get("ZELLIJ_SESSION_NAME")
         if action == "_browse" and not workspace:
             workspace = os.environ.get("RENORM_WORKSPACE")
