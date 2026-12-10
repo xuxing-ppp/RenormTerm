@@ -1,5 +1,53 @@
 # RenormTerm Agent Instructions
 
+## Lightweight Architecture and Simplicity
+
+RenormTerm is a lightweight, composable development environment. Prefer simple, maintainable implementations over feature accumulation and unnecessary infrastructure.
+
+### Architecture
+
+- Reuse existing mechanisms before introducing new ones.
+- Prefer direct implementations over speculative abstractions, generic frameworks, or unnecessary extension points.
+- Maintain a single authoritative source for each configuration, policy, and runtime state.
+- Avoid redundant state variables, caches, validation paths, and synchronization mechanisms.
+- Prefer removing obsolete functionality over preserving unnecessary backward compatibility.
+- Do not introduce new configuration options or modes without a concrete user requirement.
+
+### Runtime Efficiency
+
+- Keep startup and interactive operations responsive.
+- Perform expensive work only when needed, and reuse valid results where appropriate.
+- Avoid unnecessary subprocesses, background services, polling, filesystem scans, and repeated dependency probes.
+- Keep UI rendering separate from expensive operations.
+- Allocate resources on demand and release them when no longer needed.
+- Prefer existing platform and dependency capabilities over custom infrastructure when they satisfy the requirements.
+
+### Dependencies
+
+- Keep mandatory dependencies to a minimum.
+- Make dependencies optional when their absence does not prevent core functionality.
+- Reuse compatible external software through the Shared policy.
+- Keep Private dependencies pinned and reproducible.
+- Never install, update, remove, or modify user-managed Shared software.
+- Prefer current stable dependency baselines over maintaining unnecessary compatibility branches for older versions.
+
+### Change Discipline
+
+- Consider whether a proposed change can simplify or remove existing code instead of adding another mechanism.
+- Fix confirmed root causes rather than relying solely on retries, timeouts, or defensive workarounds.
+- Retain defensive protections where they provide meaningful reliability.
+- Remove obsolete code, configuration fields, documentation, and tests when retiring a feature.
+- Keep temporary migration and compatibility mechanisms explicitly scoped, and remove them once their purpose is fulfilled.
+- Avoid unrelated refactoring and feature expansion.
+
+### Safety and Correctness
+
+Simplicity must not come at the expense of correctness, security, data integrity, or recoverability.
+
+Preserve necessary ownership verification, transactional operations, rollback, unsaved-buffer protection, process identity checks, resource isolation, and meaningful validation.
+
+Evaluate complexity by its actual maintenance and runtime cost, not source line count alone.
+
 ## Testing and Validation Discipline
 
 ### Test planning
