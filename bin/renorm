@@ -779,6 +779,21 @@ def config_dependency_scope(deps, config, saved, mason_selection, extra=()):
         scope = affected
 
 
+def dependency_auto_policy(deps, name):
+    if name in deps.mason:
+        provider = deps.mason_provider(name, "shared")
+        return "shared" if provider["provider"] == "shared" else "private"
+    shared = deps.policy_supported(name, "shared")
+    private = deps.policy_supported(name, "private")
+    if shared and deps.shared_available(name, verify=True)[0]:
+        return "shared"
+    if private:
+        return "private"
+    if shared:
+        return "shared"
+    raise RuntimeError(f"{name}: no supported dependency provider is available")
+
+
 def interactive_dependency_mode():
     print("Dependency installation mode:")
     print("  1. Auto (Recommended)")
@@ -796,19 +811,21 @@ def interactive_dependency_mode():
 
 
 def interactive_dependency_choices(deps, names):
-    print("Advanced: press Enter to keep the Auto choice, or enter p/s.")
+    print("Advanced: press Enter to keep the Auto recommendation, or enter p/s.")
     overrides = {}
     for name in names:
+        recommendation = dependency_auto_policy(deps, name)
         if name in deps.mason:
             private = True
             shared = deps.mason_provider(name, "shared")["provider"] == "shared"
         else:
             private = deps.policy_supported(name, "private")
-            shared = deps.policy_supported(name, "shared")
+            shared = (deps.policy_supported(name, "shared")
+                      and deps.shared_available(name, verify=True)[0])
         if not (private and shared):
             continue
         while True:
-            answer = input(f"  {name} [auto]: ").strip().lower()
+            answer = input(f"  {name} [auto: {recommendation}]: ").strip().lower()
             if answer in ("", "a", "auto"):
                 break
             if answer in ("p", "private") and private:
@@ -867,6 +884,9 @@ def _dependency_plan(deps, options, refresh, refresh_shared):
         raise RuntimeError("Unknown dependencies: " + ", ".join(sorted(unknown)))
 
     mode = getattr(options, "dependency_mode", None)
+    application_upgrade = getattr(options, "application_upgrade", False)
+    if application_upgrade and mode is not None:
+        raise RuntimeError("--dependency-mode is not supported for application-only upgrades")
     base_config = None
     base_app = getattr(deps, "app", None)
     if base_app is not None:
@@ -879,18 +899,7 @@ def _dependency_plan(deps, options, refresh, refresh_shared):
     initial = base_config is None and not saved
 
     def auto_policy(name):
-        if name in deps.mason:
-            provider = deps.mason_provider(name, "shared")
-            return "shared" if provider["provider"] == "shared" else "private"
-        shared = deps.policy_supported(name, "shared")
-        private = deps.policy_supported(name, "private")
-        if shared and deps.shared_available(name)[0]:
-            return "shared"
-        if private:
-            return "private"
-        if shared:
-            return "shared"
-        raise RuntimeError(f"{name}: no supported dependency provider is available")
+        return dependency_auto_policy(deps, name)
 
     def mode_policy(name):
         if name in deps.mason:
@@ -950,7 +959,6 @@ def _dependency_plan(deps, options, refresh, refresh_shared):
     config["dependencies"] = {"overrides": chosen}
     options.config_data = config
     promote = {name for name, value in overrides.items() if value == "shared"}
-    application_upgrade = getattr(options, "application_upgrade", False)
     stable = bool(options.update or options.local)
 
     def tool_policy(name):

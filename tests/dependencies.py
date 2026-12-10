@@ -611,6 +611,29 @@ class DependencyTests(unittest.TestCase):
         self.assertIn("incompatible", reason)
         self.assertEqual(checked, [bad])
 
+    def test_nvim_behavior_check_requires_supported_autocmd_events(self):
+        calls = []
+
+        def probe(args, *unused, **kwargs):
+            calls.append(args)
+            unsupported = any("BufModifiedSet" in str(item) for item in args)
+            return SimpleNamespace(returncode=1 if unsupported else 0, stdout="")
+
+        with patch("renorm_deps.probe", side_effect=probe):
+            with self.assertRaises(RuntimeError):
+                self.deps.verify("nvim", Path("/fake/nvim"))
+        self.assertTrue(any("BufModifiedSet" in " ".join(map(str, args)) for args in calls))
+
+    def test_shared_availability_runs_behavioral_verification(self):
+        candidate = Path("/shared/nvim")
+        with patch.object(self.deps, "shared_candidates", return_value=[candidate]), \
+                patch.object(self.deps, "check", return_value=("NVIM v0.13.0", "")), \
+                patch.object(self.deps, "verify",
+                             side_effect=RuntimeError("behavior requires newer Lua API")):
+            available, reason = self.deps.shared_available("nvim", verify=True)
+        self.assertFalse(available)
+        self.assertIn("newer Lua API", reason)
+
     def test_default_policy_is_private_when_supported_else_shared(self):
         fallback = {"shared": True, "private": False,
                     "shared_backend": False, "private_backend": False,

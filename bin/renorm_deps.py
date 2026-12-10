@@ -594,15 +594,18 @@ class Dependencies:
             return not (host.DARWIN and name == "zellij")
         return False
 
-    def shared_available(self, name):
+    def shared_available(self, name, verify=False):
         """Return whether the first eligible Shared candidate is compatible.
 
         PATH precedence is preserved: an incompatible first candidate is not
-        skipped in favour of a later installation.
+        skipped in favour of a later installation. ``verify`` also runs the
+        tool's behavioral checks before the candidate is selected.
         """
         for path in self.shared_candidates(name):
             try:
                 version, error = self.check(name, path)
+                if not error and verify:
+                    self.verify(name, path)
             except (OSError, RuntimeError, sp.SubprocessError) as failure:
                 return False, f"{path}: {failure}"
             if error:
@@ -1403,7 +1406,13 @@ class Dependencies:
 
             if name == "nvim":
                 checked("--headless", "-u", "NONE", "-i", "NONE",
-                        "+lua assert(vim.lsp.enable and vim.system and vim.treesitter.language.add)", "+qa")
+                        "+lua local ok,err=pcall(function() assert(vim.lsp.enable and vim.system "
+                        "and vim.treesitter.language.add) end); if not ok then "
+                        "io.stderr:write(tostring(err)..'\\n'); vim.cmd('cquit') end", "+qa")
+                checked("--headless", "-u", "NONE", "-i", "NONE",
+                        "+lua local ok,err=pcall(vim.api.nvim_create_autocmd, 'BufModifiedSet', "
+                        "{callback=function() end}); if not ok then "
+                        "io.stderr:write(tostring(err)..'\\n'); vim.cmd('cquit') end", "+qa")
             elif name == "tmux":
                 socket = temp / "tmux"
                 env.pop("TMUX", None)

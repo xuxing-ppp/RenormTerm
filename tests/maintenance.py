@@ -1477,7 +1477,7 @@ with patch.object(Path, "rename", interrupted):
         def supported(_self, name, policy):
             return policy in capabilities.get(name, set())
 
-        def shared_available(_self, name):
+        def shared_available(_self, name, verify=False):
             return (name in shared,
                     "" if name in shared else "no compatible Shared installation is installed")
 
@@ -1574,6 +1574,32 @@ with patch.object(Path, "rename", interrupted):
         self.assertEqual(policy["overrides"], {"fzf": "shared", "nvim": "private"})
         self.assertEqual(actions["nvim"][0], "private")
         self.assertTrue(any("Mode" in prompt for prompt in prompts))
+        self.assertTrue(any("nvim [auto: shared]" in prompt for prompt in prompts))
+
+        config = self.catalog.default_config()
+        prompts = []
+
+        def unavailable(prompt):
+            prompts.append(prompt)
+            if "Mode" in prompt:
+                return "3"
+            return "y"
+
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+                patch("builtins.input", side_effect=unavailable):
+            (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+                config, shared={"fzf"}, dry_run=False)
+        self.assertEqual(policy["overrides"]["nvim"], "private")
+        self.assertFalse(any("nvim [auto" in prompt for prompt in prompts))
+
+    def test_application_only_upgrade_rejects_dependency_mode(self):
+        config = self.catalog.default_config()
+        options = self.dependency_options(config, "auto")
+        options.application_upgrade = True
+        with patch.object(renorm_config.Catalog, "required_tools",
+                          lambda _catalog, _config, _platform: {"nvim"}), \
+                self.assertRaisesRegex(RuntimeError, "not supported for application-only upgrades"):
+            self.app.dependency_plan(options)
 
     def test_unattended_auto_plan_has_no_prompt(self):
         config = self.catalog.default_config()
@@ -2195,7 +2221,7 @@ with patch.object(Path, "rename", interrupted):
             mason_unknown=lambda: [],
             encode=lambda path: str(path),
             policy_supported=lambda name, policy: policy == "shared",
-            shared_available=lambda name: (True, ""),
+            shared_available=lambda name, verify=False: (True, ""),
             policy_resolution=lambda config, name, capabilities=None: {
                 "effective": "auto"},
         )
