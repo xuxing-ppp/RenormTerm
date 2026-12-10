@@ -308,6 +308,74 @@ class WorkspaceRuntimeTests(unittest.TestCase):
             rows = self.manager.workspaces(all=True)
         return {row["id"]: row for row in rows}, calls
 
+    def test_manager_pane_is_internal_but_user_shells_remain_legacy(self):
+        entry = self.manager.entry
+        panes = [
+            {"id": 1, "terminal_command": f"{entry} _edit"},
+            {"id": 2, "terminal_command": f"{entry} _manager", "is_floating": True},
+            {"id": 3, "terminal_command": f"{entry} _manage"},
+            {"id": 4, "terminal_command": "/bin/zsh -l"},
+            {"id": 5, "terminal_command": "/bin/zsh -l", "exited": True},
+        ]
+        self.assertTrue(self.manager.is_renorm_internal(panes[1]))
+        self.assertTrue(self.manager.is_renorm_internal(panes[2]))
+        self.assertFalse(self.manager.is_renorm_internal(panes[3]))
+        self.assertEqual([row["id"] for row in self.manager.legacy_panes(panes)], [4])
+
+    def test_darwin_manager_pane_is_not_a_user_shell(self):
+        from renorm_macos import DarwinManager
+        manager = DarwinManager(self.manager.app)
+        entry = manager.entry
+        panes = [
+            {"id": 1, "terminal_command": f"{entry} _edit"},
+            {"id": 2, "terminal_command": f"{entry} _manager", "is_floating": True},
+            {"id": 3, "terminal_command": "/bin/zsh -l"},
+        ]
+        self.assertEqual([row["id"] for row in manager.legacy_panes(panes)], [3])
+
+    def test_darwin_stop_target_ignores_manager_pane_but_not_user_shells(self):
+        from renorm_macos import DarwinManager
+        manager = DarwinManager(self.manager.app)
+        name = self.names["detached"]
+        data = {"workspaces": {name: {"path": str(self.paths["detached"])}}, "terminals": {}}
+        manager_pane = {"id": 2, "terminal_command": f"{manager.entry} _manager",
+                        "is_floating": True}
+        with patch.object(manager, "panes", return_value=[manager_pane]), \
+                patch.object(manager, "client_records", return_value=[]), \
+                patch.object(manager, "client_count", return_value=0):
+            target = manager.target(data, "stop", name)
+            self.assertEqual(target["legacy"], [])
+        shell = {"id": 3, "terminal_command": "/bin/zsh -l"}
+        with patch.object(manager, "panes", return_value=[shell]):
+            with self.assertRaisesRegex(RuntimeError, "user shell panes"):
+                manager.target(data, "stop", name)
+
+    def test_darwin_commit_closes_manager_pane_before_waiting(self):
+        from renorm_macos import DarwinManager
+        from unittest.mock import MagicMock
+        manager = DarwinManager(self.manager.app)
+        name = self.names["detached"]
+        plugin = {"id": 1, "is_plugin": True, "tab_id": 1,
+                  "plugin_url": "renorm-project-bar", "is_selectable": False}
+        panel = {"id": 2, "terminal_command": f"{manager.entry} _manager",
+                 "tab_id": 1, "is_floating": True}
+        target = {"editor": False, "panes": [], "instance": None,
+                  "terminals": [], "legacy": []}
+        payload = {"operation": "close", "name": name, "target": target,
+                   "modified": None, "discard": False, "token": None}
+        panes = [[panel, plugin], [plugin], [plugin], []]
+        calls = []
+        with patch.object(manager, "target", return_value=target), \
+                patch.object(manager, "close_has_clients", return_value=False), \
+                patch.object(manager, "panes", side_effect=lambda _name: panes.pop(0)), \
+                patch.object(manager, "wait_for", side_effect=lambda check, message: check()), \
+                patch.object(manager, "zellij", side_effect=lambda *args: calls.append(args) or
+                             SimpleNamespace(returncode=0, stdout="", stderr="")):
+            manager.commit(payload)
+        self.assertIn("close-pane", calls[0])
+        self.assertIn("terminal_2", calls[0])
+        self.assertIn("close-tab", calls[1])
+
     def test_tmux_control_commands_detach_stdin(self):
         app = self.manager.app
         with patch("renorm_manage.command") as command:

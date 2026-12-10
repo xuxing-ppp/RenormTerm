@@ -269,7 +269,7 @@ class DarwinManager(Manager):
         if project.get("operation") not in (None, operation):
             raise RuntimeError(f'Finish the pending {project["operation"]} first.')
         if self.legacy_panes(panes):
-            raise RuntimeError("Exit the standalone shell panes before closing the project")
+            raise RuntimeError("Exit the user shell panes before closing the project")
         editors = [pane["id"] for pane in panes if self.is_editor(pane)]
         instance = None
         if editors:
@@ -339,6 +339,19 @@ class DarwinManager(Manager):
             panes = self.panes(name)
             if panes is None:
                 raise RuntimeError("Could not verify the remaining project panes")
+            managers = self.manager_panes(panes)
+            for pane in managers:
+                result = self.zellij("--session", name, "action", "close-pane",
+                                     "--pane-id", f"terminal_{pane['id']}")
+                if result.returncode:
+                    raise RuntimeError("Could not close the RenormTerm Manager pane")
+            if managers:
+                self.wait_for(
+                    lambda: not self.manager_panes(self.panes(name) or []),
+                    "The RenormTerm Manager pane did not close")
+                panes = self.panes(name)
+                if panes is None:
+                    raise RuntimeError("Could not verify the remaining project panes")
             for tab in {pane["tab_id"] for pane in panes}:
                 group = [pane for pane in panes if pane["tab_id"] == tab]
                 if ((operation in ("stop", "forget")

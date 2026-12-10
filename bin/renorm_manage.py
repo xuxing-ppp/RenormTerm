@@ -12,6 +12,7 @@ from pathlib import Path
 import pwd
 import re
 import shutil
+import shlex
 import socket
 import stat
 import subprocess as sp
@@ -950,10 +951,34 @@ class Manager:
         return "luaeval(" + json.dumps(code + ("()" if argument is None else "(_A)")) + (
             "" if argument is None else "," + json.dumps(json.dumps(argument))) + ")"
 
+    def internal_command(self, row):
+        """Return the internal RenormTerm command name, after verifying its entry."""
+        command = row.get("terminal_command") or ""
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            return None
+        if len(argv) < 2 or not argv[1].startswith("_"):
+            return None
+        try:
+            if Path(argv[0]).resolve() != Path(self.entry).resolve():
+                return None
+        except OSError:
+            return None
+        return argv[1]
+
+    def is_renorm_internal(self, row):
+        """Identify panes whose command is an internal RenormTerm entry point."""
+        return self.internal_command(row) is not None
+
+    def manager_panes(self, panes):
+        return [row for row in panes if not row.get("exited")
+                and self.internal_command(row) in ("_manager", "_manage")]
+
     def legacy_panes(self, panes):
         return [row for row in panes if not row.get("is_plugin") and not row.get("exited")
                 and not self.is_editor(row) and not self.is_preview(row)
-                and " _manage " not in (row.get("terminal_command") or "")]
+                and not self.is_renorm_internal(row)]
 
     def target(self, data, operation, name):
         live = self.live()
@@ -971,7 +996,7 @@ class Manager:
             raise RuntimeError("Cannot verify the private tmux service")
         legacy = [row["id"] for row in self.legacy_panes(panes)]
         if operation == "close" and legacy:
-            raise RuntimeError("Project has legacy shell panes. Leave those shells safely before closing the last client.")
+            raise RuntimeError("Project has user shell panes. Exit those shells safely before closing the last client.")
         scope_id, members = None, None
         if operation == "close":
             _, scope_id, members = self.scope_snapshot("workspace", name)
