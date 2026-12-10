@@ -104,8 +104,15 @@ local function validation()
   local ok, value = pcall(function()
     return vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
   end)
-  if not ok or type(value) ~= "table" or value.version ~= 1
+  if not ok or type(value) ~= "table" or value.version ~= 2
+      or type(value.context) ~= "string" or type(value.environment) ~= "table"
+      or type(value.targets) ~= "table"
       or type(value.features) ~= "table" or type(value.components) ~= "table" then
+    validation_cache = false
+    return nil
+  end
+  local expected = vim.env.RENORM_VALIDATION_CONTEXT
+  if not expected or expected == "" or expected ~= value.context then
     validation_cache = false
     return nil
   end

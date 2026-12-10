@@ -18,6 +18,21 @@ local status_path = (vim.env.RENORM_STATE or "") .. "/validation.json"
 local function write(path, value)
   vim.fn.writefile({ vim.json.encode(value) }, path)
 end
+vim.env.RENORM_VALIDATION_CONTEXT = "effective-features-test"
+local function status(features, components, overrides)
+  local value = {
+    version = 2,
+    config = vim.fn.sha256(table.concat(vim.fn.readfile(path), "\n")),
+    context = vim.env.RENORM_VALIDATION_CONTEXT,
+    environment = {},
+    targets = {},
+    platform = "darwin",
+    features = features,
+    components = components,
+  }
+  for key, item in pairs(overrides or {}) do value[key] = item end
+  write(status_path, value)
+end
 
 local config = {
   version = 2,
@@ -28,11 +43,8 @@ local config = {
   python = { mode = "auto", path = nil },
 }
 write(path, config)
-write(status_path, {
-  version = 1,
-  features = { pdf_preview = false, typst_preview = true },
-  components = { python = { lsp = false } },
-})
+status({ pdf_preview = false, typst_preview = true },
+  { python = { lsp = false } })
 reload()
 
 assert(features.enabled("pdf_preview") == false, "unavailable PDF preview stayed enabled")
@@ -46,11 +58,8 @@ assert(preview.allowed(typst, "live") == true,
   "preview consumer rejected available live Typst feature")
 
 -- Restoring availability recovers without changing the user preference.
-write(status_path, {
-  version = 1,
-  features = { pdf_preview = true, typst_preview = true },
-  components = { python = { lsp = true } },
-})
+status({ pdf_preview = true, typst_preview = true },
+  { python = { lsp = true } })
 reload()
 assert(features.enabled("pdf_preview") == true, "restored availability did not recover")
 assert(features.language("python", "lsp") == true, "restored LSP availability did not recover")
@@ -58,12 +67,8 @@ assert(preview.allowed("/tmp/renorm-validation.pdf", "pdf") == true,
   "preview consumer ignored restored PDF availability")
 
 -- A status record for a different configuration is not reused.
-write(status_path, {
-  version = 1,
-  config = "different-configuration",
-  features = { pdf_preview = true, typst_preview = true },
-  components = { python = { lsp = true } },
-})
+status({ pdf_preview = true, typst_preview = true },
+  { python = { lsp = true } }, { config = "different-configuration" })
 reload()
 assert(features.enabled("pdf_preview") == false, "stale status enabled a changed feature")
 assert(features.language("python", "lsp") == false, "stale status enabled a changed component")

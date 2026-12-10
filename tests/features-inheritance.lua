@@ -7,8 +7,24 @@ end
 local features = load_features()
 local path = features.config_path()
 vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p", 448)
+local status_path = (vim.env.RENORM_STATE or "") .. "/validation.json"
+local catalog = vim.json.decode(table.concat(vim.fn.readfile(root .. "/deps/catalog.json"), "\n"))
+local components = {}
+for _, language in ipairs(catalog.languages or {}) do
+  components[language.id] = {}
+  for role in pairs(language.components or {}) do
+    components[language.id][role] = true
+  end
+end
 local function write_config(value)
   vim.fn.writefile({ vim.json.encode(value) }, path)
+  vim.fn.writefile({ vim.json.encode({
+    version = 2,
+    config = vim.fn.sha256(table.concat(vim.fn.readfile(path), "\n")),
+    context = vim.env.RENORM_VALIDATION_CONTEXT,
+    environment = {}, targets = {}, platform = "darwin",
+    features = {}, components = components,
+  }) }, status_path)
 end
 
 local cases = vim.json.decode(table.concat(vim.fn.readfile(fixture .. "/cases.json"), "\n"))

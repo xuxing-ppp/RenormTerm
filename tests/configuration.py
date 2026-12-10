@@ -317,7 +317,14 @@ class CatalogTests(unittest.TestCase):
             (base / "cases.json").write_text(json.dumps(cases))
             catalog = json.loads((ROOT / "deps/catalog.json").read_text())
             status = {
-                "version": 1,
+                "version": 2,
+                "config": __import__("hashlib").sha256(
+                    (base / "config.json").read_bytes().rstrip(b"\n")).hexdigest()
+                if (base / "config.json").is_file() else "",
+                "context": "inheritance-test",
+                "environment": {},
+                "targets": {},
+                "platform": "darwin",
                 "features": {item["id"]: True for item in catalog.get("features", [])},
                 "components": {
                     item["id"]: {role: True for role in item.get("components", {})}
@@ -327,6 +334,7 @@ class CatalogTests(unittest.TestCase):
             (base / "validation.json").write_text(json.dumps(status))
             env = dict(os.environ, RENORM_ROOT=str(ROOT), NVIM_APPNAME="renormterm/nvim",
                        RENORM_STATE=directory,
+                       RENORM_VALIDATION_CONTEXT="inheritance-test",
                        NVIM_LOG_FILE=str(base / "nvim.log"), XDG_RUNTIME_DIR=directory)
             for name in ("CONFIG", "DATA", "STATE", "CACHE"):
                 env[f"XDG_{name}_HOME"] = directory

@@ -1594,15 +1594,17 @@ def feature_enabled(identifier):
         return True
     if config.get("features", {}).get(identifier) is not True:
         return False
-    status = renorm_validation.load_status(sys.modules[__name__])
+    status = renorm_validation.load_status(
+        sys.modules[__name__], context=os.environ.get("RENORM_VALIDATION_CONTEXT"))
     if (config.get("version") or 0) >= 2 and status is None:
         return False
     return status is None or status.get("features", {}).get(identifier) is True
 
 
 def startup_validation(command=None, recheck=False):
-    """Validate the dependencies needed before this workspace starts."""
-    return renorm_validation.validate_startup(sys.modules[__name__], recheck=recheck)
+    """Validate the dependencies needed before this execution path starts."""
+    return renorm_validation.validate_startup(
+        sys.modules[__name__], command=command, recheck=recheck)
 
 
 def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
@@ -1887,7 +1889,7 @@ def _doctor(context, full, validation=None):
               + (" (cached probes reused)" if any(
                   item.get("cached") for item in validation.get("tools", {}).values()) else ""))
         if validation.get("unavailable"):
-            print("Unavailable components: " + ", ".join(validation["unavailable"]))
+            print("Unavailable features/components: " + ", ".join(validation["unavailable"]))
     selection = deps.mason_selection()
     for name in mason_names:
         if name == "clangd" and (path := context.choices.get(name)):
@@ -2443,7 +2445,7 @@ def main():
         os.environ.update(editor_env())
         return view(*args)
     if action in ("_edit", "_browse"):
-        startup_validation(action.removeprefix("_"))
+        startup_validation("editor" if action == "_edit" else "browse")
         env = nvim_env()
         if action == "_edit":
             name_workspace_pane()

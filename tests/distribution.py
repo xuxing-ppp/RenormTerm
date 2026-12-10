@@ -488,6 +488,23 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original[path])
         self.assertNotEqual(app.MANIFEST.read_bytes(), original[app.MANIFEST])
 
+    def test_checkout_migration_rejects_policy_mismatched_runtime(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        self.checkout_fixture(app)
+        (app.CONFIG / "config.json").write_text(json.dumps({
+            "version": 1, "preset": "minimal", "features": {"git": True},
+            "languages": {}, "dependencies": {"default": "private", "overrides": {}},
+            "retain": [], "python": {"mode": "auto", "path": None}}))
+        (app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
+            "selected": {"fzf": "/old/fzf"}}))
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(app.renorm_maintenance, "_uninstall_blockers", return_value=[]), \
+                patch.object(app, "runtime_repairs", return_value={}), \
+                patch.object(managed, "runtime_compatible", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "Migrated dependency policy"):
+                managed.deploy(app, self.managed_options(migrate_legacy=True))
+
     def test_migration_config_rolls_back_before_manifest_commit(self):
         env = self.isolated()
         app = self.load_app(env)

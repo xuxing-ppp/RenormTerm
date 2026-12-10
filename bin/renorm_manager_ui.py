@@ -891,7 +891,7 @@ class ManagerUI:
                     items.append(("error", "Dependency validation failed: " + ", ".join(
                         validation.get("core_errors") or [])))
                 if validation.get("unavailable"):
-                    items.append(("warning", "Unavailable components: " + ", ".join(
+                    items.append(("warning", "Unavailable features/components: " + ", ".join(
                         validation["unavailable"])))
             elif (self.base_config.get("version") or 0) >= 2:
                 items.append(("warning", "Dependency validation has not run; reopen a workspace"))

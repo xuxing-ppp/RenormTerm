@@ -49,13 +49,17 @@ class ValidationTests(unittest.TestCase):
         self.catalog = renorm_config.Catalog(ROOT)
         self.config = self.catalog.default_config()
         (self.config_dir / "config.json").write_text(json.dumps(self.config, indent=2) + "\n")
+        requirements = json.loads((ROOT / "deps/compatibility.json").read_text())
+        self.interfaces = " ".join(
+            value for spec in requirements.values()
+            for _, required in spec.get("interfaces", []) for value in required)
 
     def tool(self, path, version="fixture 1.0"):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             "#!/bin/sh\n"
-            f"case \"$1\" in --version) echo '{version}';; "
-            "--help) echo '--bash';; *) echo '--bash';; esac\n")
+            f"case \"$1\" in --version) echo '{version} {self.interfaces}';; "
+            f"*) echo '--bash {self.interfaces}';; esac\n")
         path.chmod(0o755)
         return path
 
@@ -65,6 +69,15 @@ class ValidationTests(unittest.TestCase):
     def validate(self, names=None, **options):
         return renorm_validation.validate_startup(
             self.app, self.config, platform="linux", names=names, **options)
+
+    def write_status(self, features, components, context="manual"):
+        data = (self.config_dir / "config.json").read_bytes().rstrip(b"\n")
+        renorm_validation.write_status(self.app, {
+            "version": 2, "config": __import__("hashlib").sha256(data).hexdigest(),
+            "context": context, "environment": {}, "targets": {},
+            "platform": "linux", "status": "ok", "features": features,
+            "components": components, "tools": {},
+        })
 
     def test_cache_hit_miss_invalidation_and_explicit_recheck(self):
         self.private("fzf")
@@ -180,18 +193,18 @@ class ValidationTests(unittest.TestCase):
 
     def test_core_failure_is_actionable_and_recorded(self):
         def probe(deps, name, path, recheck=False):
-            ok = name != "fzf"
+            ok = name != "nvim"
             return {"ok": ok, "version": name, "error": "" if ok else "missing",
                     "target": str(path), "cached": False}
 
         with patch.object(renorm_deps.Dependencies, "resolve_target",
-                          autospec=True, return_value=self.private("fzf")), \
+                          autospec=True, return_value=self.private("nvim")), \
                 patch.object(renorm_validation, "probe_tool", side_effect=probe):
-            with self.assertRaisesRegex(RuntimeError, "fzf.*renorm manage doctor"):
+            with self.assertRaisesRegex(RuntimeError, "nvim.*renorm manage doctor"):
                 self.validate()
         status = renorm_validation.load_status(self.app)
         self.assertEqual(status["status"], "error")
-        self.assertTrue(any("fzf" in item for item in status["core_errors"]))
+        self.assertTrue(any("nvim" in item for item in status["core_errors"]))
 
     def test_shared_policy_selects_the_shared_target(self):
         private = self.private("fzf")
@@ -203,6 +216,270 @@ class ValidationTests(unittest.TestCase):
             status = self.validate({"fzf"})
         self.assertEqual(status["tools"]["fzf"]["target"], str(shared))
         self.assertNotEqual(status["tools"]["fzf"]["target"], str(private))
+
+    def mason(self, name, version, executable=None):
+        executable = executable or self.catalog.mason[name]["executable"]
+        info = self.catalog.mason[name]
+        binary = self.tool(self.runtime / "mason/bin" / executable, version)
+        if info.get("version_executable"):
+            self.tool(self.runtime / "mason/bin" / info["version_executable"], version)
+        package = self.runtime / "mason/packages" / name
+        package.mkdir(parents=True)
+        (package / "mason-receipt.json").write_text(json.dumps({
+            "source": {"id": f"pkg:github/example/{name}@{version}"}}))
+        return binary
+
+    def test_private_mason_tool_enables_live_preview_consumer(self):
+        import shutil
+        import subprocess
+        self.config["features"]["typst_preview"] = True
+        self.private("termpdf")
+        self.mason("tinymist", "v0.15.12")
+        with patch.dict(os.environ, {"PATH": str(self.public)}):
+            status = self.validate({"tinymist", "termpdf"})
+        self.assertTrue(status["tools"]["tinymist"]["ok"], status["tools"]["tinymist"])
+        self.assertEqual(status["tools"]["tinymist"]["provider"], "private")
+        self.assertTrue(status["features"]["typst_preview"])
+        nvim = shutil.which("nvim")
+        if nvim is None:
+            return
+        config_dir = self.base / "editor-config/renormterm/nvim"
+        config_dir.mkdir(parents=True)
+        config = self.catalog.default_config()
+        config["features"]["typst_preview"] = True
+        config_path = config_dir / "config.json"
+        config_path.write_text(json.dumps(config, indent=2) + "\n")
+        data = config_path.read_bytes().rstrip(b"\n")
+        status = dict(status, config=__import__("hashlib").sha256(data).hexdigest())
+        state = self.base / "editor-state"
+        state.mkdir()
+        renorm_validation.write_status(SimpleNamespace(STATE=state), status)
+        env = dict(os.environ, RENORM_ROOT=str(ROOT), RENORM_STATE=str(state),
+                   RENORM_VALIDATION_CONTEXT=status["context"],
+                   XDG_CONFIG_HOME=str(config_dir.parent.parent),
+                   XDG_STATE_HOME=str(state), XDG_RUNTIME_DIR=str(self.base / "run"),
+                   NVIM_APPNAME="renormterm/nvim")
+        result = subprocess.run(
+            [nvim, "--headless", "-i", "NONE", "-n", "-u", "NONE",
+             "-l", str(ROOT / "tests/live-preview-feature.lua")],
+            env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_private_mason_language_server_and_runtime(self):
+        self.config["languages"]["python"]["lsp"] = True
+        self.mason("pyright", "1.1.414")
+        self.tool(self.public / "node", "v22.0.0")
+        self.tool(self.public / "npm", "10.0.0")
+        with patch.dict(os.environ, {"PATH": str(self.public)}):
+            status = self.validate({"pyright", "node", "npm"})
+        self.assertTrue(status["tools"]["pyright"]["ok"], status["tools"]["pyright"])
+        self.assertEqual(status["tools"]["pyright"]["provider"], "private")
+        self.assertTrue(status["components"]["python"]["lsp"])
+
+    def test_shared_mason_provider_uses_first_external_match(self):
+        self.config["features"]["typst_preview"] = True
+        self.config["dependencies"]["overrides"]["tinymist"] = "shared"
+        self.private("termpdf")
+        self.tool(self.public / "tinymist", "tinymist 1.0")
+        with patch.dict(os.environ, {"PATH": str(self.public)}):
+            status = self.validate({"tinymist", "termpdf"})
+        self.assertTrue(status["tools"]["tinymist"]["ok"], status["tools"]["tinymist"])
+        self.assertEqual(status["tools"]["tinymist"]["provider"], "shared")
+        self.assertTrue(status["features"]["typst_preview"])
+
+    def test_validated_target_must_match_execution_wrapper(self):
+        self.private("fzf")
+        old = self.tool(self.runtime / "tools/fzf/old", "fzf 0.1.0")
+        commands = self.runtime / "commands"
+        commands.mkdir()
+        (commands / "fzf").write_text(renorm_deps.command_script("fzf", str(old)))
+        (commands / "fzf").chmod(0o755)
+        with patch.object(renorm_deps.Dependencies, "check", autospec=True,
+                          return_value=("fzf 0.75.0", "")):
+            status = self.validate({"fzf"})
+        self.assertFalse(status["tools"]["fzf"]["ok"])
+        self.assertIn("execution target", status["tools"]["fzf"]["error"])
+
+    def test_feature_requires_and_component_order_are_respected(self):
+        self.config["features"]["github"] = True
+        self.config["languages"]["c"]["lsp"] = True
+        self.config["languages"]["c"]["formatter"] = True
+        results = {name: {"ok": True} for name in self.catalog.tool_names()}
+        results["lazygit"] = {"ok": False}
+        results["clangd"] = {"ok": False}
+        features, components, unavailable = renorm_validation.feature_status(
+            self.catalog, self.config, results, "linux")
+        self.assertFalse(features["git"])
+        self.assertFalse(features["github"])
+        self.assertFalse(components["c"]["lsp"])
+        self.assertFalse(components["c"]["formatter"])
+        self.assertIn("feature.github", unavailable)
+        self.assertIn("c.formatter", unavailable)
+
+    def test_mason_runtime_failure_degrades_only_its_component(self):
+        self.config["languages"]["python"]["lsp"] = True
+        self.mason("pyright", "1.1.414")
+        self.tool(self.public / "node", "v22.0.0")
+        self.tool(self.public / "npm", "10.0.0")
+        failures = {"node"}
+        original = renorm_validation.probe_tool
+
+        def probe(deps, name, path, recheck=False):
+            result = original(deps, name, path, recheck=recheck)
+            if name in failures:
+                result = dict(result, ok=False, error="missing")
+            return result
+
+        with patch.dict(os.environ, {"PATH": str(self.public)}), \
+                patch.object(renorm_validation, "probe_tool", side_effect=probe):
+            status = self.validate({"pyright", "node", "npm"})
+        self.assertFalse(status["tools"]["pyright"]["ok"])
+        self.assertIn("runtime", status["tools"]["pyright"]["error"])
+        self.assertFalse(status["components"]["python"]["lsp"])
+
+    def test_structurally_invalid_cache_record_is_ignored(self):
+        path = self.private("fzf")
+        deps = renorm_deps.Dependencies(self.app)
+        before = renorm_validation.identity(deps, "fzf", path)
+        key = renorm_validation._key(deps, "fzf", before, "check")
+        cache = renorm_validation.cache_root(self.app)
+        cache.mkdir(parents=True)
+        (cache / (key + ".json")).write_text(json.dumps({
+            "version": 2, "revision": 2, "identity": before, "env": {},
+            "stable": True}))
+        with patch.object(renorm_deps.Dependencies, "check", autospec=True,
+                          return_value=("fzf 0.75.0", "")) as check:
+            status = renorm_validation.probe_tool(deps, "fzf", path)
+        self.assertTrue(status["ok"])
+        self.assertEqual(check.call_count, 1)
+
+    def test_cache_write_and_prune_failures_do_not_block_validation(self):
+        path = self.private("fzf")
+        deps = renorm_deps.Dependencies(self.app)
+        with patch.object(renorm_deps.Dependencies, "check", autospec=True,
+                          return_value=("fzf 0.75.0", "")), \
+                patch.object(renorm_validation, "_atomic_write", side_effect=OSError("full")):
+            status = renorm_validation.probe_tool(deps, "fzf", path)
+        self.assertTrue(status["ok"])
+        with patch.object(renorm_deps.Dependencies, "check", autospec=True,
+                          return_value=("fzf 0.75.0", "")), \
+                patch.object(renorm_validation, "_prune", side_effect=OSError("busy")):
+            status = renorm_validation.probe_tool(deps, "fzf", path)
+        self.assertTrue(status["ok"])
+
+    def test_cache_tracks_release_companion_and_private_integrity(self):
+        entry = self.private("termpdf")
+        deps = renorm_deps.Dependencies(self.app)
+        member = next(item for item in deps.releases["termpdf"]["members"]
+                      if "libpdfium" in item)
+        companion = self.runtime / "tools/termpdf" / member
+        companion.write_bytes(b"one")
+        first = renorm_validation.identity(deps, "termpdf", entry)
+        companion.write_bytes(b"two")
+        second = renorm_validation.identity(deps, "termpdf", entry)
+        self.assertNotEqual(first["companions"], second["companions"])
+        saved = {"selected": {"termpdf": "tools/termpdf/termpdf"},
+                 "verified": {"termpdf": {"digest": "wrong"}}, "releases": {}}
+        with patch.object(renorm_deps.Dependencies, "saved", return_value=saved):
+            error = renorm_validation._private_integrity(deps, "termpdf", entry)
+        self.assertIn("content changed", error)
+
+    def test_command_specific_runtime_core_excludes_installer_tools(self):
+        editor = renorm_validation.command_tools(
+            self.catalog, self.config, "linux", "editor")
+        workspace = renorm_validation.command_tools(
+            self.catalog, self.config, "linux", "workspace")
+        self.assertIn("nvim", editor)
+        self.assertNotIn("zellij", editor)
+        self.assertIn("zellij", workspace)
+        self.assertNotIn("fzf", editor)
+        self.assertNotIn("zoxide", workspace)
+        self.assertNotIn("cc", editor)
+        self.assertIn("git", editor)
+
+    def test_relative_execution_wrapper_matches_validated_target(self):
+        self.private("fzf")
+        commands = self.runtime / "commands"
+        commands.mkdir()
+        (commands / "fzf").write_text(renorm_deps.command_script("fzf", "tools/fzf/fzf"))
+        (commands / "fzf").chmod(0o755)
+        with patch.object(renorm_deps.Dependencies, "check", autospec=True,
+                          return_value=("fzf 0.75.0", "")):
+            status = self.validate({"fzf"})
+        self.assertTrue(status["tools"]["fzf"]["ok"], status["tools"]["fzf"])
+
+    def test_mason_receipt_must_match_pinned_version(self):
+        self.config["features"]["typst_preview"] = True
+        self.private("termpdf")
+        self.mason("tinymist", "v0.0.0")
+        with patch.dict(os.environ, {"PATH": str(self.public)}):
+            status = self.validate({"tinymist", "termpdf"})
+        self.assertFalse(status["tools"]["tinymist"]["ok"])
+        self.assertIn("does not match pinned", status["tools"]["tinymist"]["error"])
+
+    def test_mason_probe_cache_avoids_repeated_startup_probes(self):
+        self.config["features"]["typst_preview"] = True
+        self.private("termpdf")
+        self.mason("tinymist", "v0.15.12")
+        calls = []
+
+        def probe(deps, name, path, env=None):
+            calls.append(name)
+            return "tinymist 1.0", True
+
+        with patch.dict(os.environ, {"PATH": str(self.public)}), \
+                patch.object(renorm_deps.Dependencies, "_mason_probe", autospec=True,
+                             side_effect=probe):
+            first = self.validate({"tinymist", "termpdf"})
+            second = self.validate({"tinymist", "termpdf"})
+        self.assertTrue(first["tools"]["tinymist"]["ok"])
+        self.assertTrue(second["tools"]["tinymist"]["cached"])
+        self.assertEqual(calls, ["tinymist"])
+
+    def test_configuration_change_during_validation_is_not_published(self):
+        self.private("fzf")
+        config_path = self.config_dir / "config.json"
+
+        def probe(deps, name, path, recheck=False):
+            config = dict(self.config)
+            config["preset"] = "recommended"
+            config_path.write_text(json.dumps(config))
+            return {"ok": True, "version": "fzf 0.75.0", "error": "",
+                    "target": str(path), "cached": False}
+
+        with patch.object(renorm_validation, "probe_tool", side_effect=probe):
+            with self.assertRaisesRegex(RuntimeError, "changed during validation"):
+                self.validate({"fzf"})
+
+    def test_status_context_is_scoped_to_environment(self):
+        self.private("fzf")
+        first_path = self.base / "path-one"
+        second_path = self.base / "path-two"
+        first_path.mkdir(exist_ok=True)
+        second_path.mkdir(exist_ok=True)
+        with patch.dict(os.environ, {"PATH": str(first_path)}):
+            first = self.validate({"fzf"})
+        with patch.dict(os.environ, {"PATH": str(second_path)}):
+            second = self.validate({"fzf"})
+        self.assertNotEqual(first["context"], second["context"])
+        self.assertIsNone(renorm_validation.load_status(
+            self.app, context=first["context"]))
+        self.assertIsNotNone(renorm_validation.load_status(
+            self.app, context=second["context"]))
+        self.private("fzf")
+        first_path = self.base / "path-one"
+        second_path = self.base / "path-two"
+        first_path.mkdir(exist_ok=True)
+        second_path.mkdir(exist_ok=True)
+        with patch.dict(os.environ, {"PATH": str(first_path)}):
+            first = self.validate({"fzf"})
+        with patch.dict(os.environ, {"PATH": str(second_path)}):
+            second = self.validate({"fzf"})
+        self.assertNotEqual(first["context"], second["context"])
+        self.assertIsNone(renorm_validation.load_status(
+            self.app, context=first["context"]))
+        self.assertIsNotNone(renorm_validation.load_status(
+            self.app, context=second["context"]))
 
     def test_transient_probe_failures_retry_but_stable_errors_cache(self):
         path = self.private("fzf")
@@ -224,19 +501,17 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(check.call_count, 1)
 
     def test_python_feature_consumer_uses_validation_status(self):
-        config_path = self.base / "config/renormterm"
-        config_path.mkdir(parents=True)
+        config_path = self.config_dir
         config = self.catalog.default_config()
         config["features"]["github"] = True
         (config_path / "config.json").write_text(json.dumps(config))
         with patch.multiple(app_module, CONFIG=config_path, STATE=self.app.STATE,
                             RUNTIME_DATA=self.runtime):
             self.assertFalse(app_module.feature_enabled("github"))
-            renorm_validation.write_status(self.app, {
-                "version": 1, "features": {"github": False}, "components": {}})
+            os.environ["RENORM_VALIDATION_CONTEXT"] = "manual"
+            self.write_status({"github": False}, {})
             self.assertFalse(app_module.feature_enabled("github"))
-            renorm_validation.write_status(self.app, {
-                "version": 1, "features": {"github": True}, "components": {}})
+            self.write_status({"github": True}, {})
             self.assertTrue(app_module.feature_enabled("github"))
 
     def test_editor_consumers_respect_effective_availability(self):

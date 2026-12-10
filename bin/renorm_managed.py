@@ -576,6 +576,15 @@ def deploy_locked(app, source, metadata, options, maintenance):
         for name in ("deps/catalog.json", "deps/compatibility.json", "deps/tools.json", "deps/apt.txt"):
             if (Path(old_root) / name).read_bytes() != (source / name).read_bytes():
                 raise RuntimeError(f"Runtime dependency contract changed: {name}")
+        migrated = getattr(options, "migrated_config", None)
+        if migrated is not None:
+            selection = app.Manager.read_json(app.RUNTIME_DATA / "dependencies.json")
+            if (isinstance(selection, dict)
+                    and isinstance(selection.get("selected"), dict)
+                    and not runtime_compatible(app, migrated, selection)):
+                raise RuntimeError(
+                    "Migrated dependency policy requires different runtime targets. "
+                    "Repair the runtime with 'renorm manage install' before migrating.")
     if not options.dry_run:
         stage(app, source, metadata, dry_run=True)
     if not options.dry_run and not options.yes and (current or options.local):

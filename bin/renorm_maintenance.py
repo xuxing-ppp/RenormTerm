@@ -982,7 +982,9 @@ def status(app, config=None, context=None):
 
 def _status_with_duplicates(context, *, include_python=True):
     report = _status(context, include_python=include_python)
-    report["validation"] = renorm_validation.load_status(context.app)
+    report["validation"] = renorm_validation.load_status(
+        context.app, context=os.environ.get("RENORM_VALIDATION_CONTEXT"),
+        deps=context.deps)
     names = context.required | set(context.deps.private_tools())
     duplicates = _inventory(context, context.config, report, names=names)["duplicates"]
     report["duplicates"] = duplicates
