@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """RenormTerm Manager entry, reviewed plans and curses smoke tests."""
 
+from concurrent.futures import Future
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import os
+import time
 from pathlib import Path
 import stat
 import sys
@@ -26,6 +28,7 @@ import renorm_maintenance
 import renorm_manager
 import renorm_manager_ui
 import renorm_platform
+import renorm_validation
 
 
 def load_app():
@@ -919,6 +922,78 @@ Keep manually installed Mason packages: ruff
         ui._package_status = "not-installed"
         self.assertEqual([item["name"] for item in ui._filtered_packages()], ["feroxbuster"])
 
+    def test_duplicate_candidate_evidence_and_cache_invalidation(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        deps = renorm_deps.Dependencies(self.app)
+        good = self.base / "shared/nvim"
+        good.parent.mkdir(parents=True)
+        good.write_text("#!/bin/sh\ncase \"$1\" in --version) echo 'NVIM v0.13.0';; *) exit 0;; esac\n")
+        good.chmod(0o755)
+        candidate = {"path": str(good), "source": "shared", "backend": "External",
+                     "active": False, "ready": True, "version": "NVIM v0.13.0",
+                     "error": ""}
+        before = renorm_config.snapshot(self.app)
+        result = renorm_validation.probe_candidate(deps, "nvim", good, recheck=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(renorm_config.snapshot(self.app), before)
+        key = ui._duplicate_candidate_key(deps, "nvim", good)
+        ui._duplicate_results[key] = result
+        self.assertEqual(ui._duplicate_candidate_status(deps, "nvim", candidate)[0], "Compatible")
+
+        # A changed executable invalidates both the session result and cache.
+        good.write_text(good.read_text() + "# changed\n")
+        self.assertIsNone(renorm_validation.cached_candidate(deps, "nvim", good))
+        self.assertEqual(ui._duplicate_candidate_status(deps, "nvim", candidate)[0], "Not checked")
+
+        bad = self.base / "shared/bad-nvim"
+        bad.write_text("#!/bin/sh\ncase \"$1\" in --version) echo 'NVIM v0.13.0';; *) exit 1;; esac\n")
+        bad.chmod(0o755)
+        failed = renorm_validation.probe_candidate(deps, "nvim", bad, recheck=True)
+        self.assertFalse(failed["ok"])
+        ui._duplicate_results[ui._duplicate_candidate_key(deps, "nvim", bad)] = failed
+        self.assertEqual(ui._duplicate_candidate_status(
+            deps, "nvim", {"path": str(bad), "error": ""})[0], "Incompatible")
+
+        unverified = {"path": str(self.base / "shared/unverified"), "unverified": True,
+                      "error": "package entry is unverified"}
+        self.assertEqual(ui._duplicate_candidate_status(
+            deps, "nvim", unverified)[0], "Not checked")
+
+    def test_duplicates_page_distinguishes_active_inactive_and_unverified(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        deps = renorm_deps.Dependencies(self.app)
+        good = self.base / "shared/good"
+        bad = self.base / "shared/bad"
+        good.parent.mkdir(parents=True)
+        for path, text in ((good, "good"), (bad, "bad")):
+            path.write_text(text)
+        candidates = [
+            {"name": "nvim", "path": str(good), "source": "shared", "backend": "External",
+             "active": True, "version": "NVIM v0.13.0", "ready": True, "error": ""},
+            {"name": "nvim", "path": str(bad), "source": "shared", "backend": "External",
+             "active": False, "version": "NVIM v0.13.0", "ready": True, "error": ""},
+            {"name": "nvim", "path": str(self.base / "shared/missing"),
+             "source": "private", "backend": "Mason", "active": False,
+             "version": "unknown", "ready": False, "unverified": True,
+             "error": "package entry is unverified"},
+        ]
+        ui._inventory = lambda: {"duplicates": [{"name": "nvim", "candidates": candidates}]}
+        ui._duplicate_results[ui._duplicate_candidate_key(deps, "nvim", good)] = {
+            "ok": True, "error": ""}
+        ui._duplicate_results[ui._duplicate_candidate_key(deps, "nvim", bad)] = {
+            "ok": False, "error": "behavioral check failed"}
+        blocks = ui._maintenance_duplicates_blocks()
+        cells = [row["cells"] for row in blocks if row.get("type") == "table_row"]
+        self.assertEqual(cells[0][3], "Active")
+        self.assertEqual(cells[0][4], "Compatible")
+        self.assertEqual(cells[1][3], "Inactive")
+        self.assertEqual(cells[1][4], "Incompatible — behavioral check failed")
+        self.assertEqual(cells[2][4], "Not checked — package entry is unverified")
+
     def test_policy_options_follow_unified_backend_capabilities(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
@@ -927,10 +1002,38 @@ Keep manually installed Mason packages: ruff
         self.assertNotIn("private", ui._policy_options("tmux"))
         zellij = ui._policy_options("zellij")
         self.assertIn("private", zellij)
-        if self.app.host.DARWIN:
-            self.assertNotIn("shared", zellij)
+        self.assertIn("shared", zellij)
         self.assertIn("private", ui._policy_options("pyright"))
         self.assertIn("shared", ui._policy_options("pyright"))
+
+    def test_timed_out_query_blocks_another_worker_until_it_finishes(self):
+        from renorm_manager_ui import ManagerUI, QueryPending
+        ui = ManagerUI(self.app)
+        ui.session = None
+        pending = Future()
+        ui._render_read = True
+        ui._query = (ui._query_generation, "probe", pending)
+        ui._query_started = time.monotonic() - (ui.QUERY_TIMEOUT + 1)
+        with self.assertRaisesRegex(RuntimeError, "operation timed out"):
+            ui._read_query("probe", lambda: 1)
+        self.assertIs(ui._abandoned_query, pending)
+        with self.assertRaises(QueryPending):
+            ui._read_query("next", lambda: 2)
+        pending.set_result(1)
+        self.assertIsNone(ui._abandoned_query)
+
+    def test_manager_query_timeout_is_bounded_and_recoverable(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        future = Future()
+        ui._render_read = True
+        ui._query = (ui._query_generation, "probe", future)
+        ui._query_started = time.monotonic() - (ui.QUERY_TIMEOUT + 1)
+        with self.assertRaisesRegex(RuntimeError, "operation timed out"):
+            ui._read_query("probe", lambda: 1)
+        self.assertIsNone(ui._query)
+        self.assertGreater(ui._query_after, time.monotonic())
 
     def test_primary_navigation_remembers_secondary_tabs(self):
         from renorm_manager_ui import ManagerUI
@@ -971,7 +1074,7 @@ Keep manually installed Mason packages: ruff
             "name": "nvim", "label": "Neovim", "kind": "package", "category": "core",
             "supported": True, "applied_required": True, "staged_required": True,
             "installed": True, "source": "private", "backend": "Official Release",
-            "ownership": "renormterm", "version": "0.12.6", "status": "installed",
+            "ownership": "renormterm", "version": "0.13.0", "status": "installed",
             "status_label": "Installed", "retained_manual": False,
             "policy": {"configured": "shared", "effective": "shared", "explicit": True,
                        "exception": None, "capabilities": {}},
@@ -1636,7 +1739,7 @@ Keep manually installed Mason packages: ruff
             "name": "nvim", "label": "Neovim", "kind": "package", "category": "core",
             "supported": True, "applied_required": True, "staged_required": True,
             "installed": True, "source": "private", "backend": "Official Release",
-            "ownership": "renormterm", "version": "0.12.6", "status": "installed",
+            "ownership": "renormterm", "version": "0.13.0", "status": "installed",
             "status_label": "Installed", "retained_manual": False,
             "policy": {"configured": "auto", "effective": "auto", "explicit": False,
                        "exception": None, "capabilities": {}},

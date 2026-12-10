@@ -49,8 +49,8 @@
     },
     {
       "name": "nvim",
-      "url": "https://github.com/neovim/neovim/releases/download/v0.12.6/nvim-linux-x86_64.tar.gz",
-      "sha256": "474430d53e6264f6d6dd18db42d6dc9df3a1b56ca9e88a325bbf860e1a811d87",
+      "url": "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-linux-x86_64.tar.gz",
+      "sha256": "c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0",
       "members": [
         "nvim-linux-x86_64/bin/nvim"
       ],
@@ -164,8 +164,8 @@
     },
     {
       "name": "nvim",
-      "url": "https://github.com/neovim/neovim/releases/download/v0.12.6/nvim-macos-arm64.tar.gz",
-      "sha256": "1dbd148222b051ba6c307c4d17a318ed083df018a4f6a5a0ce46955ffc9ab87b",
+      "url": "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-macos-arm64.tar.gz",
+      "sha256": "e7370c530d093f0e3091fb49a0251f541bfa2dcadc09f39acc78521e0f011c47",
       "members": [
         "nvim-macos-arm64/bin/nvim"
       ],

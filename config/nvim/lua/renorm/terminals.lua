@@ -1905,7 +1905,7 @@ function M.setup()
     end
   end })
   api.nvim_create_autocmd({ "FocusLost", "VimResized" }, { callback = cancel_press })
-  api.nvim_create_autocmd("BufModifiedSet", { callback = function(event)
+  api.nvim_create_autocmd("OptionSet", { pattern = "modified", callback = function(event)
     if restoring then return end
     for _, win in ipairs(vim.fn.win_findbuf(event.buf)) do
       if main(win) then assign(win, event.buf) end

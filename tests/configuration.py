@@ -525,8 +525,8 @@ class ConfigurationTests(unittest.TestCase):
             options = SimpleNamespace(preset=None, feature=[], language=[], component=[],
                                       dep=[("zellij", "shared")], update=False, local=False,
                                       dry_run=True)
-            with self.assertRaisesRegex(RuntimeError, "shared policy is not supported"):
-                from_options(self.app, options)
+            config = from_options(self.app, options)
+            self.assertEqual(config["dependencies"]["overrides"]["zellij"], "shared")
 
     def test_migration_reports_retained_and_external_software(self):
         self.app.CONFIG.mkdir(parents=True)
@@ -559,9 +559,9 @@ class ConfigurationTests(unittest.TestCase):
             "selected": {"zellij": "/opt/homebrew/bin/zellij"},
         }))
         config, report = migrate_legacy(self.app, self.catalog, "darwin")
-        self.assertNotIn("zellij", config["dependencies"]["overrides"])
+        self.assertEqual(config["dependencies"]["overrides"]["zellij"], "shared")
         mapping = {item["name"]: item for item in report["policy"]}
-        self.assertEqual(mapping["zellij"]["after"], "private")
+        self.assertEqual(mapping["zellij"]["after"], "shared")
 
     def test_migration_preserves_legacy_policy_and_available_features(self):
         runtime = self.app.RUNTIME_DATA
@@ -773,7 +773,7 @@ class OptionalDependencyTests(unittest.TestCase):
         private = self.app.RUNTIME_DATA / "tools/nvim" / self.deps.release_entry("nvim")
         for path in (shared, private):
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("#!/bin/sh\nprintf '%s\\n' 'NVIM v0.12.0'\n")
+            path.write_text("#!/bin/sh\nprintf '%s\\n' 'NVIM v0.13.0'\n")
             path.chmod(0o755)
         self.deps.base_path = [shared.parent]
         self.deps.names = ["nvim"]

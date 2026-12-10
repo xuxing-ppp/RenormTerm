@@ -222,8 +222,9 @@ removes Python, uv, Homebrew or Conda environments.
 ./bin/renorm manage install
 ```
 
-RenormTerm keeps Zellij private. With Auto, it can use Homebrew for missing
-tmux or utf8proc. It uses your existing zsh configuration. Add the following
+Auto can reuse a compatible Shared Zellij, including Homebrew Zellij, or a
+pinned Private Zellij. It can also use Homebrew for missing tmux or utf8proc.
+It uses your existing zsh configuration. Add the following
 line to `~/.zshrc` and open a new shell to enable `renorm`, `rp` and `rb`. To
 enable them immediately, run the line in the current zsh session.
 
@@ -294,8 +295,8 @@ prompt, while `advanced` opens the adjustment prompts unless `--dep` is also
 given. `--dep` or `--yes` skips the prompts; without a terminal the run is
 non-interactive.
 
-Private is the only option for tools with no supported Shared backend, such as
-Zellij on macOS. Shared means a compatible user-owned installation. RenormTerm
+Private is required only for tools with no supported Shared backend. Shared
+means a compatible user-owned installation. RenormTerm
 verifies and executes it but never installs, updates, relocates or removes it.
 Private means a pinned RenormTerm release or an owned Mason package. Existing
 saved policies are retained by later installs, repairs, updates, deployments
@@ -420,9 +421,11 @@ Live Typst preview uses Tinymist and TermPDF. The standalone Typst CLI is
 required for Extended Document Preview, which uses it to compile converted PDF
 documents.
 
-Neovim plugins, parsers, Mason language tools and the bundled Zellij popup
-stay private. Manage project environments, repositories and GPU tools
-separately.
+Neovim 0.13.0 or newer is the supported editor baseline. Private installations
+use the pinned 0.13.0 release; Shared Neovim must satisfy the same minimum and
+behavioral checks. Neovim plugins, parsers, Mason language tools and the
+bundled Zellij popup stay private. Manage project environments, repositories
+and GPU tools separately.
 
 ## Ownership boundaries
 

@@ -449,13 +449,11 @@ def _legacy_supported(name, policy, detector, platform):
     if policy == "private":
         return bool(detector is not None and (name in detector.releases or name in detector.mason))
     if policy == "shared":
-        return not (platform == "darwin" and name == "zellij")
+        return True
     return False
 
 
 def _new_default_policy(name, detector, platform):
-    if platform == "darwin" and name == "zellij":
-        return "private"
     if detector is not None and (name in detector.releases or name in detector.mason):
         return "private"
     return "shared"

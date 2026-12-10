@@ -1093,14 +1093,20 @@ def _dependency_plan(deps, options, refresh, refresh_shared):
     options.plan_blockers = blockers
 
     if application_upgrade:
-        refresh = set(refresh) | (deps.release_refresh_names(previous) & required_names & selected.keys())
+        refresh = set(refresh) | (deps.release_refresh_names(previous) & required_names)
         for name in actions:
             if actions[name][0] not in ("private", "manual"):
                 blockers.append(f"{name}: prepare the compatible Shared dependency before switching the application")
     for name in sorted(set(refresh)):
         if name not in deps.releases or name not in required_names:
             raise RuntimeError(f"Cannot refresh unknown or disabled dependency: {name}")
-        if name not in selected or not deps._private_selection(name, deps.encode(selected[name])):
+        installed = selected.get(name)
+        prior = previous.get(name)
+        if installed is not None:
+            private = deps._private_selection(name, deps.encode(installed))
+        else:
+            private = bool(prior and deps._private_selection(name, prior))
+        if not private:
             raise RuntimeError(f"Cannot refresh {name}: it is not installed privately")
         actions[name] = ("private", None)
         print(f"Update {name}: refresh the pinned private release")

@@ -400,6 +400,53 @@ def execution_target_error(deps, name, target, *, require_established=True):
         return f"execution target could not be verified: {error}"
 
 
+def _candidate_kind(deps, name, path):
+    if name in deps.mason:
+        return "mason-private" if deps.managed_resolved(path) else "mason-shared"
+    return "check"
+
+
+def cached_candidate(deps, name, path):
+    """Return complete cached evidence for one candidate without probing."""
+    path = Path(path)
+    kind = _candidate_kind(deps, name, path)
+    before = identity(deps, name, path)
+    if before is None:
+        return None
+    record = load_record(deps.app, _key(deps, name, before, kind))
+    if record is None or not record.get("stable"):
+        return None
+    version, error = record["result"]
+    return {"ok": not error, "version": version, "error": error,
+            "cached": True, "checked": record.get("checked"), "kind": kind}
+
+
+def probe_candidate(deps, name, path, *, recheck=False):
+    """Validate an explicit candidate without changing policy or selection."""
+    path = Path(path)
+    kind = _candidate_kind(deps, name, path)
+    if name in deps.mason:
+        if not path.is_file() or not os.access(path, os.X_OK):
+            return {"ok": False, "version": "unavailable", "target": str(path),
+                    "error": "Mason executable is missing or not executable",
+                    "cached": False, "kind": kind}
+        if kind == "mason-private":
+            def run():
+                version, ready = deps._mason_probe(name, path)
+                return version, "" if ready else "Mason executable is not ready"
+        else:
+            def run():
+                version, ready = deps.external_mason_probe(name, path)
+                return version, "" if ready else "Shared Mason installation is incompatible"
+    else:
+        def run():
+            integrity = _private_integrity(deps, name, path)
+            if integrity:
+                return "unavailable", integrity
+            return _behavioral_probe(deps, name, path)()
+    return {**_run_probe(deps, name, path, kind, run, recheck=recheck), "kind": kind}
+
+
 def probe_tool(deps, name, path, *, recheck=False):
     """Return the cached validation result for one ordinary installation."""
     def run():

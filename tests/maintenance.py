@@ -145,11 +145,11 @@ class MaintenanceTests(unittest.TestCase):
             renorm_config.save(self.app, self.catalog.default_config())
         return self.app.RUNTIME_DATA
 
-    def selection(self, selected, policy=None, releases=None):
+    def selection(self, selected, policy=None, releases=None, verified=None):
         runtime = self.runtime()
         (runtime / "dependencies.json").write_text(json.dumps({
             "policy": policy or {"default": "private", "overrides": {}},
-            "selected": selected, "verified": {},
+            "selected": selected, "verified": verified or {},
             "releases": releases or {},
         }))
         return runtime
@@ -1450,6 +1450,25 @@ with patch.object(Path, "rename", interrupted):
             plan = maintenance.plan_update(self.app)
         self.assertIn("nvim", plan["missing_core"])
 
+    def test_application_upgrade_refreshes_an_old_private_nvim_pin(self):
+        config = self.catalog.default_config()
+        path = self.app.RUNTIME_DATA / "tools/nvim/nvim-macos-arm64/bin/nvim"
+        path.parent.mkdir(parents=True)
+        path.write_text("#!/bin/sh\nprintf '%s\n' 'NVIM v0.12.6'\n")
+        path.chmod(0o755)
+        self.selection({"nvim": str(path.relative_to(self.app.RUNTIME_DATA))},
+                       releases={"nvim": "0" * 64},
+                       verified={"nvim": renorm_deps.signature(path)})
+        options = self.dependency_options(config)
+        options.application_upgrade = True
+        with patch.object(renorm_config.Catalog, "required_tools",
+                          lambda _catalog, _config, _platform: {"nvim"}), \
+                patch.object(renorm_config, "load", return_value=None), \
+                redirect_stdout(io.StringIO()):
+            _deps, selected, actions, policy = self.app.dependency_plan(options)
+        self.assertIn("nvim", actions)
+        self.assertEqual(actions["nvim"][0], "private")
+
     def test_policy_only_change_keeps_an_existing_provider_without_reinstall(self):
         config = self.save_config("document_preview")
         config["dependencies"]["overrides"]["typst"] = "auto"
@@ -1472,7 +1491,7 @@ with patch.object(Path, "rename", interrupted):
                             names=("nvim", "fzf"), base_names=("nvim",), provided=True,
                             dry_run=True):
         capabilities = {"nvim": {"private", "shared"}, "fzf": {"shared"},
-                        "zellij": {"private"}}
+                        "zellij": {"private", "shared"}}
 
         def supported(_self, name, policy):
             return policy in capabilities.get(name, set())
@@ -1632,6 +1651,14 @@ with patch.object(Path, "rename", interrupted):
             base_names=())
         self.assertEqual(captured["policies"], {"fzf": "shared", "zellij": "private"})
         self.assertEqual(actions["zellij"][0], "private")
+
+    def test_auto_reuses_a_compatible_shared_zellij(self):
+        config = self.catalog.default_config()
+        (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+            config, mode="auto", shared={"zellij", "fzf"}, names=("zellij", "fzf"),
+            base_names=())
+        self.assertEqual(captured["policies"], {"fzf": "shared", "zellij": "shared"})
+        self.assertEqual(actions, {})
 
     def test_established_policies_are_not_switched_by_availability(self):
         base = self.catalog.default_config()

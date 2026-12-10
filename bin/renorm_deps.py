@@ -562,8 +562,6 @@ class Dependencies:
                     continue
         private = self.policy_supported(name, "private")
         shared = self.policy_supported(name, "shared")
-        if host.DARWIN and name == "zellij":
-            private = bool(private_existing or release)
         return {
             "shared": shared,
             "private": private,
@@ -580,8 +578,6 @@ class Dependencies:
         }
 
     def default_policy(self, name):
-        if host.DARWIN and name == "zellij":
-            return "private"
         if name in self.releases or name in self.mason:
             return "private"
         return "shared"
@@ -591,7 +587,7 @@ class Dependencies:
         if policy == "private":
             return name in self.releases or name in self.mason
         if policy == "shared":
-            return not (host.DARWIN and name == "zellij")
+            return True
         return False
 
     def shared_available(self, name, verify=False):
@@ -1340,8 +1336,6 @@ class Dependencies:
             for path in self.resolution_paths(name, policy):
                 if exclude is not None and exclude(name, path):
                     continue
-                if (host.DARWIN and name == "zellij" and not self.managed_resolved(path)):
-                    continue
                 private = self.managed_resolved(path)
                 if policy == "shared" and private:
                     continue
@@ -1410,8 +1404,8 @@ class Dependencies:
                         "and vim.treesitter.language.add) end); if not ok then "
                         "io.stderr:write(tostring(err)..'\\n'); vim.cmd('cquit') end", "+qa")
                 checked("--headless", "-u", "NONE", "-i", "NONE",
-                        "+lua local ok,err=pcall(vim.api.nvim_create_autocmd, 'BufModifiedSet', "
-                        "{callback=function() end}); if not ok then "
+                        "+lua local ok,err=pcall(vim.api.nvim_create_autocmd, 'OptionSet', "
+                        "{pattern='modified',callback=function() end}); if not ok then "
                         "io.stderr:write(tostring(err)..'\\n'); vim.cmd('cquit') end", "+qa")
             elif name == "tmux":
                 socket = temp / "tmux"

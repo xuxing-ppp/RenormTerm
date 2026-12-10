@@ -1,5 +1,5 @@
 {
-  "nvim": {"minimum": "0.11.6"},
+  "nvim": {"minimum": "0.13.0"},
   "zellij": {
     "minimum": "0.46.1",
     "interfaces": [

@@ -136,8 +136,9 @@ function M.setup(actions)
       api.nvim_win_set_buf(0, M.empty())
     end
   end })
-  api.nvim_create_autocmd({ "BufEnter", "BufAdd", "BufWinEnter", "WinClosed", "WinEnter", "WinNew", "TabEnter", "BufModifiedSet" },
+  api.nvim_create_autocmd({ "BufEnter", "BufAdd", "BufWinEnter", "WinClosed", "WinEnter", "WinNew", "TabEnter" },
     { group = group, callback = M.update })
+  api.nvim_create_autocmd("OptionSet", { group = group, pattern = "modified", callback = M.update })
   api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, { group = group, callback = function(ev)
     if not actual(ev.buf) then return end
     local wins = vim.fn.win_findbuf(ev.buf)

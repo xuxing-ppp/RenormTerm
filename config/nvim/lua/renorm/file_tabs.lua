@@ -268,7 +268,7 @@ function M.setup()
   local function promote_modified(buf)
     if api.nvim_buf_is_valid(buf) and vim.bo[buf].modified then M.promote(buf) end
   end
-  api.nvim_create_autocmd("BufModifiedSet", { group = group, callback = function(event)
+  api.nvim_create_autocmd("OptionSet", { group = group, pattern = "modified", callback = function(event)
     if vim.bo[event.buf].modified then M.promote(event.buf) end
   end })
   api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {

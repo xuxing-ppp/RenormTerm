@@ -87,10 +87,10 @@ class DependencyTests(unittest.TestCase):
                          [("fixture", path), ("fixture", path)])
 
     def test_auto_prefers_private_and_shared_policy_uses_first_match(self):
-        old = self.tool(self.public / "nvim", "NVIM v0.12.0")
-        shared = self.tool(self.home / "other/nvim", "NVIM v0.12.1")
+        old = self.tool(self.public / "nvim", "NVIM v0.13.0")
+        shared = self.tool(self.home / "other/nvim", "NVIM v0.13.1")
         private = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
-                            "NVIM v0.12.0")
+                            "NVIM v0.13.0")
         self.deps.base_path = [old.parent, shared.parent]
         self.deps.names = ["nvim"]
         self.deps.libraries = {}
@@ -112,7 +112,7 @@ class DependencyTests(unittest.TestCase):
         self.assertNotEqual(subprocess.run(["typst"], env=env, capture_output=True).returncode, 0)
 
     def test_private_resolution_never_selects_shared_when_private_is_missing(self):
-        self.tool(self.public / "nvim", "NVIM v0.12.0")
+        self.tool(self.public / "nvim", "NVIM v0.13.0")
         self.deps.base_path = [self.public]
         self.deps.names = ["nvim"]
         self.deps.libraries = {}
@@ -122,8 +122,8 @@ class DependencyTests(unittest.TestCase):
 
     def test_private_target_ignores_a_stale_shared_selection(self):
         private = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
-                            "NVIM v0.12.0")
-        shared = self.tool(self.public / "nvim", "NVIM v0.12.0")
+                            "NVIM v0.13.0")
+        shared = self.tool(self.public / "nvim", "NVIM v0.13.0")
         write_selection(self.runtime, {"nvim": str(shared)},
                         {"overrides": {}}, {"selected": {"nvim": str(shared)}})
         config = {"dependencies": {"overrides": {"nvim": "private"}}}
@@ -131,7 +131,7 @@ class DependencyTests(unittest.TestCase):
 
     def test_shared_target_never_falls_back_to_a_private_copy(self):
         private = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
-                            "NVIM v0.12.0")
+                            "NVIM v0.13.0")
         self.deps.base_path = []
         (self.runtime / "dependencies.json").write_text(json.dumps({
             "selected": {"nvim": self.deps.encode(private)}}))
@@ -141,7 +141,7 @@ class DependencyTests(unittest.TestCase):
 
     def test_automatic_wrapper_repair_uses_the_unchanged_saved_target(self):
         private = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
-                            "NVIM v0.12.0")
+                            "NVIM v0.13.0")
         (self.runtime / "dependencies.json").write_text(json.dumps({
             "selected": {"nvim": self.deps.encode(private)}}))
         wrapper = self.runtime / "commands/nvim"
@@ -152,9 +152,9 @@ class DependencyTests(unittest.TestCase):
         self.assertTrue(command_matches(self.runtime, "nvim", str(private)))
 
     def test_automatic_wrapper_change_is_rejected(self):
-        old = self.tool(self.runtime / "tools/nvim/old/nvim", "NVIM v0.12.0")
+        old = self.tool(self.runtime / "tools/nvim/old/nvim", "NVIM v0.13.0")
         new = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
-                        "NVIM v0.12.0")
+                        "NVIM v0.13.0")
         self.deps.ensure_command("nvim", old)
         config = {"dependencies": {"overrides": {}}}
         with self.assertRaisesRegex(RuntimeError, "execution target changed"):
@@ -179,7 +179,7 @@ class DependencyTests(unittest.TestCase):
 
     def test_shared_resolution_excludes_aliases_into_the_private_runtime(self):
         private = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
-                            "NVIM v0.12.0")
+                            "NVIM v0.13.0")
         alias = self.public / "nvim"
         alias.parent.mkdir(parents=True, exist_ok=True)
         alias.symlink_to(private)
@@ -192,7 +192,7 @@ class DependencyTests(unittest.TestCase):
 
     def test_missing_wrapper_is_regenerated_without_reinstalling(self):
         target = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
-                           "NVIM v0.12.0")
+                           "NVIM v0.13.0")
         wrapper = self.runtime / "commands/nvim"
         self.assertFalse(wrapper.exists())
         self.deps.ensure_command("nvim", target)
@@ -611,18 +611,22 @@ class DependencyTests(unittest.TestCase):
         self.assertIn("incompatible", reason)
         self.assertEqual(checked, [bad])
 
+    def test_nvim_baseline_requires_013_or_newer(self):
+        self.assertFalse(self.deps.accepts_version("nvim", "NVIM v0.12.6"))
+        self.assertTrue(self.deps.accepts_version("nvim", "NVIM v0.13.0"))
+
     def test_nvim_behavior_check_requires_supported_autocmd_events(self):
         calls = []
 
         def probe(args, *unused, **kwargs):
             calls.append(args)
-            unsupported = any("BufModifiedSet" in str(item) for item in args)
+            unsupported = any("OptionSet" in str(item) for item in args)
             return SimpleNamespace(returncode=1 if unsupported else 0, stdout="")
 
         with patch("renorm_deps.probe", side_effect=probe):
             with self.assertRaises(RuntimeError):
                 self.deps.verify("nvim", Path("/fake/nvim"))
-        self.assertTrue(any("BufModifiedSet" in " ".join(map(str, args)) for args in calls))
+        self.assertTrue(any("OptionSet" in " ".join(map(str, args)) for args in calls))
 
     def test_shared_availability_runs_behavioral_verification(self):
         candidate = Path("/shared/nvim")
@@ -662,8 +666,7 @@ class DependencyTests(unittest.TestCase):
         self.assertFalse(tmux["private"])
         zellij = self.deps.policy_capabilities("zellij")
         self.assertTrue(zellij["private"])
-        if app.host.DARWIN:
-            self.assertFalse(zellij["shared"])
+        self.assertTrue(zellij["shared"])
 
     def test_no_shared_provisioning_backend(self):
         deps = SimpleNamespace(

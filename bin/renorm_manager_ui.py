@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess as sp
 import sys
 import time
@@ -23,6 +24,7 @@ import renorm_deps
 import renorm_maintenance
 import renorm_managed
 import renorm_manager
+import renorm_validation
 from renorm_display import clip, display_width, graphemes, wrap
 from renorm_prompt import (ESCAPE, PALETTES, MouseInput, Prompt, clean, terminal_ui,
                            wheel_delta)
@@ -54,6 +56,8 @@ class QueryPending(Exception):
 
 
 class ManagerUI:
+    QUERY_TIMEOUT = 10.0
+
     def __init__(self, app):
         self.app = app
         self.catalog = renorm_config.Catalog(app.ROOT)
@@ -90,6 +94,8 @@ class ManagerUI:
         self._screen = None
         self._mouse_input = None
         self._query = None
+        self._query_started = 0.0
+        self._abandoned_query = None
         self._query_generation = 0
         self._query_after = 0.0
         self._async_reads = False
@@ -112,6 +118,9 @@ class ManagerUI:
         self.expanded_languages = set()
         self.nav_last = {}
         self._review_action_hit = None
+        self._duplicate_results = {}
+        self._duplicate_pending = False
+        self._duplicate_request = 0
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -134,9 +143,24 @@ class ManagerUI:
         except RuntimeError as error:
             print(str(error), file=sys.stderr)
             return 1
+        previous = {}
+
+        def stop(signum, _frame):
+            raise SystemExit(128 + signum)
+
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            try:
+                previous[signum] = signal.signal(signum, stop)
+            except (OSError, ValueError):
+                pass
         try:
             return terminal_ui(self._main)
         finally:
+            for signum, handler in previous.items():
+                try:
+                    signal.signal(signum, handler)
+                except (OSError, ValueError):
+                    pass
             self._leave_instance()
 
     def _validate_context(self, recheck=False):
@@ -171,6 +195,13 @@ class ManagerUI:
             self.instance_lock.__enter__()
         except RuntimeError:
             self.instance_lock = None
+            record = (renorm_manager.read_record(self.app, self.session)
+                      if self.session else None)
+            if record and renorm_manager.process_live(record.get("pid")):
+                raise RuntimeError(
+                    "RenormTerm Manager is already open in this workspace "
+                    f"(PID {record['pid']}). If it is unresponsive, terminate "
+                    "that process and retry.") from None
             raise
         if self.session:
             renorm_manager.write_record(
@@ -227,6 +258,13 @@ class ManagerUI:
                     if self._query_after and time.monotonic() >= self._query_after:
                         self._query_after = 0
                         redraw = True
+                    if not self._query and not self._query_after:
+                        time.sleep(0.05)
+                    continue
+                if key == -1:
+                    redraw = bool(self._query and self._query[2].done())
+                    if not self._query and not self._query_after:
+                        time.sleep(0.05)
                     continue
                 redraw = True
                 previous_view = self._view_key()
@@ -250,9 +288,20 @@ class ManagerUI:
     def _read_query(self, key, read):
         if not self._render_read:
             return read()
+        if self._abandoned_query is not None:
+            if not self._abandoned_query.done():
+                raise QueryPending
+            self._abandoned_query = None
         if self._query:
             generation, active_key, future = self._query
             if not future.done():
+                if time.monotonic() - self._query_started > self.QUERY_TIMEOUT:
+                    self._query = None
+                    self._query_started = 0.0
+                    self._abandoned_query = future
+                    future.add_done_callback(self._query_finished)
+                    self._query_after = time.monotonic() + 2
+                    raise RuntimeError("Manager operation timed out; try again")
                 raise QueryPending
             self._query = None
             if generation == self._query_generation and active_key == key:
@@ -269,8 +318,13 @@ class ManagerUI:
                 future.set_exception(error)
 
         self._query = self._query_generation, key, future
+        self._query_started = time.monotonic()
         Thread(target=run, name="manager-query", daemon=True).start()
         raise QueryPending
+
+    def _query_finished(self, future):
+        if self._abandoned_query is future:
+            self._abandoned_query = None
 
     def _get_key(self):
         return self._mouse_input.read() if self._mouse_input else self._screen.get_wch()
@@ -1403,6 +1457,48 @@ class ManagerUI:
                                   action="diagnostics-recheck", button=True))
         return blocks
 
+    def _duplicate_candidate_key(self, deps, name, path):
+        identity = renorm_validation.identity(deps, name, Path(path))
+        return (name, str(path), json.dumps(identity, sort_keys=True) if identity else None)
+
+    def _duplicate_candidate_status(self, deps, name, candidate):
+        path = candidate.get("path")
+        if not path:
+            return "Not checked", "candidate executable is unavailable"
+        key = self._duplicate_candidate_key(deps, name, path)
+        result = self._duplicate_results.get(key)
+        if result is None:
+            result = renorm_validation.cached_candidate(deps, name, Path(path))
+        if result is not None:
+            if result.get("ok"):
+                return "Compatible", ""
+            return "Incompatible", result.get("error") or "behavioral validation failed"
+        error = candidate.get("error") or ""
+        if candidate.get("unverified") or "unverified" in error.lower():
+            return "Not checked", error or "complete validation evidence is unavailable"
+        if error:
+            return "Incompatible", error
+        return "Not checked", "validation evidence is unavailable"
+
+    def _validate_duplicate_candidates(self):
+        deps = renorm_deps.Dependencies(self.app)
+        inventory = self._inventory() or {}
+        results = {}
+        for item in inventory.get("duplicates", []):
+            for candidate in item["candidates"]:
+                path = candidate.get("path")
+                if not path:
+                    continue
+                key = self._duplicate_candidate_key(deps, item["name"], path)
+                if Path(path).is_file():
+                    results[key] = renorm_validation.probe_candidate(
+                        deps, item["name"], Path(path), recheck=True)
+                else:
+                    results[key] = {"ok": False,
+                                    "error": "candidate executable is missing or not executable",
+                                    "cached": False}
+        return results
+
     def _maintenance_duplicates_blocks(self):
         inventory = self._inventory()
         if inventory is None:
@@ -1410,14 +1506,47 @@ class ManagerUI:
         matches = inventory["duplicates"]
         if not matches:
             return [self._status_block("No duplicate installations detected.", "ok")]
-        columns = [("Tool", 24, 5), ("Installed Providers", 60, 3)]
+        if self._duplicate_pending:
+            try:
+                results = self._read_query(
+                    ("duplicates-validation", self._duplicate_request),
+                    self._validate_duplicate_candidates)
+            except QueryPending:
+                return [self._status_block("Validating candidates…", "note")]
+            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+                self._duplicate_pending = False
+                self._set_notice("Candidate validation failed: " + str(error), "warning")
+                results = {}
+            else:
+                self._duplicate_results.update(results)
+                self._duplicate_pending = False
+                self._set_notice("Candidate validation finished", "ok")
+        deps = renorm_deps.Dependencies(self.app)
+        columns = [("Tool", 16, 5), ("Installation", 44, 4), ("Version", 10, 3),
+                   ("State", 9, 3), ("Compatibility", 28, 2)]
         rows = []
         for item in matches:
-            candidates = "; ".join(f"{entry['backend']} {entry['path']}"
-                                   for entry in item["candidates"])
-            rows.append(self._block("table_row", columns=columns, cells=[item["name"], candidates],
-                                    payload={"kind": "package", "name": item["name"]}))
-        return self._table_blocks(columns, rows)
+            for candidate in item["candidates"]:
+                status, reason = self._duplicate_candidate_status(deps, item["name"], candidate)
+                installation = (f"{candidate.get('source', 'unknown')} "
+                                f"{candidate.get('backend', 'unknown')} · {candidate.get('path', '')}")
+                rows.append(self._block(
+                    "table_row", columns=columns,
+                    cells=[item["name"], installation,
+                           self._short_version(candidate.get("version")),
+                           "Active" if candidate.get("active") else "Inactive",
+                           status + ((" — " + reason) if reason else "")],
+                    payload={"kind": "package", "name": item["name"]},
+                    role="warning" if status == "Incompatible" else
+                         "hint" if status == "Not checked" else "body"))
+        blocks = self._table_blocks(columns, rows)
+        blocks.append(self._block("action", label="Validate candidates",
+                                  action="maintenance-action", sub="duplicates-validate",
+                                  button=True, right="Rechecks inactive and active copies"))
+        blocks.append(self._block(
+            "note", text="Compatible means the version and required behavior checks passed. "
+                         "Not checked means complete evidence is unavailable or stale."))
+        return blocks
 
     def _maintenance_clean_blocks(self):
         plan, error = self._maintenance_plan("clean", lambda: renorm_maintenance.plan_clean(self.app))
@@ -1824,6 +1953,9 @@ class ManagerUI:
             self._put(0, 2 + display_width(title), clip(breadcrumb, width - 4), "hint")
         self._line(1, 0, width)
         self._review_action_hit = None
+        self._duplicate_results = {}
+        self._duplicate_pending = False
+        self._duplicate_request = 0
         if loading:
             self._put(max(3, height // 2), 2, loading, "hint")
             self._put(height - 1, 2, "q Close", "hint")
@@ -2790,9 +2922,11 @@ class ManagerUI:
                     blocks.append(self._block("blank"))
                 backend = candidate.get("backend") or "Provider"
                 source = str(candidate.get("source") or "unknown").title()
+                deps = renorm_deps.Dependencies(self.app)
+                status, reason = self._duplicate_candidate_status(deps, name, candidate)
                 title = join(backend, source,
                              "Active" if candidate.get("active") else "",
-                             "Unavailable" if not candidate.get("ready") else "")
+                             status)
                 blocks.append(self._block("text", text=title, role="title"))
                 owner = candidate.get("ownership") or "unknown"
                 blocks.append(self._block("text", text="  " + join(
@@ -2801,6 +2935,8 @@ class ManagerUI:
                 if candidate.get("path"):
                     blocks.append(self._block("action", action="provider-path",
                                               id=candidate["path"], path=candidate["path"], indent=2))
+                if reason:
+                    blocks.append(self._block("text", text="  " + reason, role="hint"))
         else:
             blocks.append(self._block("note", text="No active provider"))
         if policy.get("exception"):
@@ -3096,6 +3232,12 @@ class ManagerUI:
                 self._set_notice("Select at least one cleanable item", "warning")
                 return
             self._operation_review({"kind": "clean", "paths": selected}, "Clean up")
+        elif action == "duplicates-validate":
+            self._duplicate_results.clear()
+            self._duplicate_pending = True
+            self._duplicate_request += 1
+            self._rows_cache.clear()
+            self._set_notice("Validating candidate installations…")
         elif action == "uninstall":
             selected = sorted(getattr(self, "_uninstall_selected", set()))
             if not selected:

@@ -3046,9 +3046,6 @@ def plan_migration(app, targets):
                 "current_source": current_source,
                 "install_private": False, "shared": None, "size": None}
         if target == "shared":
-            if app.host.DARWIN and name == "zellij":
-                errors.append(f"{name}: macOS keeps Zellij private for workspace isolation")
-                continue
             shared = next(iter(context.deps.shared_candidates(name)), None)
             if shared is None:
                 errors.append(f"{name}: no compatible Shared installation was found; install one "
