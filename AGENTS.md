@@ -25,6 +25,17 @@ Update the plan explicitly if the implementation scope or validation requirement
 - Distinguish product defects, historical defects, test-harness defects, and environmental failures.
 - Fix confirmed defects relevant to the task, including historical ones. Do not silently expand the task into a general audit.
 
+### Test resource lifecycle
+
+- Reuse persistent toolchains, installed compilation targets, and dependency caches. Isolate test environments and build outputs without unnecessarily duplicating reusable dependencies.
+- Register cleanup handlers before starting test-owned processes or allocating temporary resources.
+- Use bounded timeouts for potentially hanging tests and subprocesses, and ensure timeout handling triggers cleanup.
+- Reliably clean up test-owned processes, tmux/Zellij sessions, sockets, and disposable test directories on success, failure, timeout, and interruption.
+- Scope cleanup to resources owned by the current test run. Protect real user workspaces, persistent resources, and concurrent tests.
+- Preserve useful failure diagnostics when necessary and report their locations.
+- Verify cleanup behavior, including failure and timeout paths, when modifying test infrastructure.
+- Do not automatically purge historical test resources whose ownership or active status is uncertain.
+
 ### Full acceptance limits
 
 - Run full acceptance only after implementation and focused regression testing are complete.
