@@ -587,6 +587,9 @@ class Manager:
                 raise RuntimeError(f"Unknown project: {name}")
             if record.get("operation"):
                 raise RuntimeError("Finish the pending project operation before reopening")
+            validate = getattr(self.app, "startup_validation", None)
+            if validate is not None:
+                validate("workspace")
             panes = self.panes(name)
             if panes is None:
                 raise RuntimeError(f"Cannot query project: {name}")

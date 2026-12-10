@@ -407,9 +407,9 @@ class DistributionTests(unittest.TestCase):
         wrapper = commands / "zellij"
         target = app.RUNTIME_DATA / "tools/zellij/zellij"
         target.parent.mkdir(parents=True)
-        target.write_text("#!/bin/sh\nexit 0\n")
+        target.write_text("#!/bin/sh\nprintf '%s\\n' \"$ZELLIJ_TEST_OUTPUT\"\n")
         target.chmod(0o755)
-        wrapper.write_text(f"#!/bin/sh\ntarget={target}\nprintf '%s\\n' \"$ZELLIJ_TEST_OUTPUT\"\n")
+        wrapper.write_text(app.renorm_deps.command_script("zellij", str(target)))
         wrapper.chmod(0o755)
         with patch.dict(os.environ, env, clear=True), \
                 patch.object(app.host, "DARWIN", False), \
@@ -418,7 +418,10 @@ class DistributionTests(unittest.TestCase):
                 app.tool_command("zellij")
             options = self.managed_options(migrate_legacy=True)
             managed._legacy_gate(app, options, prepare=False)
-            self.assertEqual(app.tool_command("zellij"), str(wrapper))
+            with self.assertRaisesRegex(RuntimeError, "--migrate-legacy"):
+                app.tool_command("zellij")
+            with app.renorm_maintenance.legacy_activity(app):
+                self.assertEqual(app.tool_command("zellij"), str(wrapper))
             manager = app.manager()
             manager.socket.parent.mkdir(mode=0o700, parents=True)
             inactive = dict(os.environ, ZELLIJ_TEST_OUTPUT="no active zellij sessions found")
@@ -429,6 +432,37 @@ class DistributionTests(unittest.TestCase):
             with patch.dict(os.environ, active, clear=True):
                 self.assertTrue(app.renorm_maintenance._active(
                     app.renorm_maintenance.activity(app)))
+
+    def test_legacy_activity_uses_missing_config_but_rejects_modified_wrapper(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        app.RUNTIME_DATA.mkdir(parents=True)
+        target = app.RUNTIME_DATA / "tools/zellij/zellij"
+        target.parent.mkdir(parents=True)
+        target.write_text("#!/bin/sh\nexit 0\n")
+        target.chmod(0o755)
+        wrapper = app.RUNTIME_DATA / "commands/zellij"
+        wrapper.parent.mkdir()
+        wrapper.write_text(app.renorm_deps.command_script("zellij", str(target)))
+        wrapper.chmod(0o755)
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(app.host, "DARWIN", False), \
+                patch.object(app.host, "MANAGED", False):
+            with app.renorm_maintenance.legacy_activity(app):
+                self.assertEqual(app.tool_command("zellij"), str(wrapper))
+            app.CONFIG.mkdir(parents=True)
+            (app.CONFIG / "config.json").write_text("{ damaged")
+            with app.renorm_maintenance.legacy_activity(app):
+                with self.assertRaisesRegex(RuntimeError, "Preserve the file"):
+                    app.tool_command("zellij")
+            (app.CONFIG / "config.json").unlink()
+            wrapper.write_text(wrapper.read_text().replace("tools/zellij/zellij",
+                                                           "tools/other/zellij"))
+            modified = wrapper.read_text()
+            with app.renorm_maintenance.legacy_activity(app):
+                with self.assertRaises(RuntimeError):
+                    app.tool_command("zellij")
+            self.assertEqual(wrapper.read_text(), modified)
 
     def test_checkout_migration_with_migrate_legacy_writes_v2_at_commit(self):
         env = self.isolated()
@@ -1085,6 +1119,10 @@ esac
             names=["core", "disabled"], mason={"compiler": {"executable": "compiler"}},
             libraries={}, observation=nullcontext, mason_selection=lambda: ["compiler"],
             _mason_probe=lambda *args: ("valid", True),
+            policy_resolution=lambda config, name: {"effective": "private"},
+            managed_resolved=lambda path: Path(path).is_relative_to(app.RUNTIME_DATA),
+            resolve_target=lambda name, config: (
+                tool if name == "core" else app.RUNTIME_DATA / "mason/bin/compiler"),
         )
         with patch.object(renorm_deps, "Dependencies", return_value=deps):
             deps.check = lambda *args: ("invalid", "requires a newer version")
@@ -1097,6 +1135,8 @@ esac
             wrapper.write_text(renorm_deps.command_script("core", "core-tool"))
             wrapper.chmod(0o700)
             self.assertTrue(managed.runtime_compatible(app, {}, selection))
+            deps.policy_resolution = lambda config, name: {"effective": "shared"}
+            self.assertFalse(managed.runtime_compatible(app, {}, selection))
             deps._mason_probe = lambda *args: ("missing", False)
             self.assertFalse(managed.runtime_compatible(app, {}, selection))
 

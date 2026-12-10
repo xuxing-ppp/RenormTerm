@@ -81,11 +81,65 @@ function M.config_path()
   return config_path()
 end
 
+local validation_cache
+local validation_stamp
+local function stat_stamp(path)
+  local stat = vim.uv.fs_stat(path)
+  if not stat then return "missing" end
+  return tostring(stat.mtime.sec) .. ":" .. tostring(stat.mtime.nsec) .. ":" .. tostring(stat.size)
+end
+
+local function validation()
+  local state = vim.env.RENORM_STATE
+  if not state or state == "" then
+    validation_cache = false
+    return nil
+  end
+  local path = state .. "/validation.json"
+  local stamp = stat_stamp(path) .. "|" .. stat_stamp(config_path())
+  if validation_cache ~= nil and validation_stamp == stamp then
+    return validation_cache or nil
+  end
+  validation_stamp = stamp
+  local ok, value = pcall(function()
+    return vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
+  end)
+  if not ok or type(value) ~= "table" or value.version ~= 1
+      or type(value.features) ~= "table" or type(value.components) ~= "table" then
+    validation_cache = false
+    return nil
+  end
+  if type(value.config) == "string" then
+    local read, raw = pcall(function()
+      return table.concat(vim.fn.readfile(config_path()), "\n")
+    end)
+    if not read or vim.fn.sha256(raw) ~= value.config then
+      validation_cache = false
+      return nil
+    end
+  end
+  validation_cache = value
+  return value
+end
+
+local function validated(kind, identifier, role)
+  local value, state = config()
+  if state == "missing" then return true end
+  if state == "invalid" then return false end
+  if type(value.version) ~= "number" or value.version < 2 then return true end
+  local data = validation()
+  if not data then return false end
+  if kind == "feature" then return data.features[identifier] == true end
+  local language = data.components[identifier]
+  return type(language) == "table" and language[role] == true
+end
+
 function M.enabled(identifier)
   local value, state = config()
   if state == "missing" then return true end
   if state == "invalid" then return false end
   return type(value.features) == "table" and value.features[identifier] == true
+    and validated("feature", identifier)
 end
 
 function M.language(identifier, role)
@@ -95,7 +149,9 @@ function M.language(identifier, role)
   local languages = type(value.languages) == "table" and value.languages or {}
   local language = languages[identifier]
   if type(language) ~= "table" then return false end
-  if language[role] ~= nil then return language[role] == true end
+  if language[role] ~= nil then
+    return language[role] == true and validated("component", identifier, role)
+  end
 
   local data = catalog()
   if not data or type(data.languages) ~= "table" then return false end
@@ -104,6 +160,7 @@ function M.language(identifier, role)
       local meta = type(entry.component_meta) == "table" and entry.component_meta[role]
       local inherited = type(meta) == "table" and meta.legacy_inherit
       return type(inherited) == "string" and language[inherited] == true
+        and validated("component", identifier, role)
     end
   end
   return false
@@ -210,7 +267,7 @@ function M.lsp_servers()
     local roles = value.languages and value.languages[language.id]
     if type(roles) == "table" then
       for _, role in ipairs({ "lsp", "linter" }) do
-        if roles[role] then
+        if roles[role] and validated("component", language.id, role) then
           for _, tool in ipairs((language.components or {})[role] or {}) do
             local lsp = mason[tool] and mason[tool].lsp
             if lsp then servers[lsp] = true end

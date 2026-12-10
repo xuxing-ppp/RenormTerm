@@ -30,6 +30,7 @@ import renorm_deployment
 import renorm_deployment as deployment
 import renorm_managed
 import renorm_python
+import renorm_validation
 
 
 DEFAULT_REMOVE = {"links", "runtime", "cache", "state"}
@@ -981,6 +982,7 @@ def status(app, config=None, context=None):
 
 def _status_with_duplicates(context, *, include_python=True):
     report = _status(context, include_python=include_python)
+    report["validation"] = renorm_validation.load_status(context.app)
     names = context.required | set(context.deps.private_tools())
     duplicates = _inventory(context, context.config, report, names=names)["duplicates"]
     report["duplicates"] = duplicates
@@ -1189,7 +1191,35 @@ def _session_labels(app, manager, sessions):
     return labels, details
 
 
+def _legacy_activity(app):
+    import renorm_config
+    if getattr(app, "CONFIG", None) is None:
+        return False
+    try:
+        return bool(renorm_config.legacy_evidence(app))
+    except (OSError, RuntimeError, ValueError, AttributeError):
+        return False
+
+
+@contextmanager
+def legacy_activity(app):
+    """Allow read-only legacy wrappers for activity inspection only."""
+    previous = getattr(app, "LEGACY_ACTIVITY", 0)
+    app.LEGACY_ACTIVITY = previous + 1
+    try:
+        yield
+    finally:
+        app.LEGACY_ACTIVITY = previous
+
+
 def activity(app):
+    if _legacy_activity(app):
+        with legacy_activity(app):
+            return _activity(app)
+    return _activity(app)
+
+
+def _activity(app):
     """Describe running components without changing them."""
     manager = app.manager()
     result = {"sessions": [], "terminals": [], "previews": [],
@@ -3712,6 +3742,13 @@ def print_clean(plan):
 
 
 def _uninstall_blockers(app):
+    if _legacy_activity(app):
+        with legacy_activity(app):
+            return _uninstall_blockers_impl(app)
+    return _uninstall_blockers_impl(app)
+
+
+def _uninstall_blockers_impl(app):
     control = app.manager()
     messages = []
     if os.path.lexists(control.store):

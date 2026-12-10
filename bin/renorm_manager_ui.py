@@ -885,6 +885,16 @@ class ManagerUI:
             if status.get("duplicates"):
                 items.append(("warning", "Duplicate installations: " + ", ".join(
                     item["name"] for item in status["duplicates"])))
+            validation = status.get("validation")
+            if validation:
+                if validation.get("status") == "error":
+                    items.append(("error", "Dependency validation failed: " + ", ".join(
+                        validation.get("core_errors") or [])))
+                if validation.get("unavailable"):
+                    items.append(("warning", "Unavailable components: " + ", ".join(
+                        validation["unavailable"])))
+            elif (self.base_config.get("version") or 0) >= 2:
+                items.append(("warning", "Dependency validation has not run; reopen a workspace"))
             if status.get("unused_private"):
                 items.append(("note", "Unused private tools: " + ", ".join(
                     item["name"] for item in status["unused_private"])))
@@ -959,6 +969,9 @@ class ManagerUI:
                 ("Revision", self.revision),
                 ("Platform", platform),
                 ("Profile", preset.title()),
+                ("Dependency validation",
+                 "Validated" if ((status or {}).get("validation") or {}).get("status") == "ok"
+                 else "Unverified"),
             ]},
             {"title": "Python Runtime", "pairs": [
                 ("Version", effective.get("version") or "Unknown"),

@@ -29,6 +29,7 @@ import renorm_managed
 import renorm_manager
 import renorm_title
 import renorm_test
+import renorm_validation
 import renorm_platform as host
 from renorm_python import select_python
 from renorm_manage import Manager, menu_theme
@@ -64,7 +65,7 @@ class RollbackStack(ExitStack):
         super().callback(tracked, *args, **kwargs)
         return callback
 APP = "renormterm"
-LEGACY_MIGRATION = False
+LEGACY_ACTIVITY = 0
 
 def manager():
     return (DarwinManager if host.DARWIN else Manager)(sys.modules[__name__])
@@ -153,19 +154,25 @@ def terminal_env():
 def tool_command(name):
     """Return the authoritative wrapper, restoring only an unchanged target.
 
-    During explicit legacy migration the existing v1 wrappers are the only
-    verified execution evidence. They are used read-only until activation.
+    Legacy activity inspection may execute an already verified v1 wrapper
+    read-only when the installed configuration predates v2.  Ordinary workspace
+    execution never takes this path.
     """
     entry = RUNTIME_DATA / "commands" / name
     deps = renorm_deps.Dependencies(sys.modules[__name__])
+    failed = None
     try:
         config = renorm_config.load(sys.modules[__name__], deps.catalog)
-    except RuntimeError:
-        if (LEGACY_MIGRATION and entry.is_file() and not entry.is_symlink()):
-            target = renorm_deps.command_target(RUNTIME_DATA, name)
-            if target is not None and target.is_file() and os.access(target, os.X_OK):
-                return str(entry)
-        raise
+    except RuntimeError as error:
+        config, failed = None, error
+    if (LEGACY_ACTIVITY and (failed is not None or config is None)
+            and renorm_config.legacy_activity_evidence(sys.modules[__name__])):
+        target = renorm_deps.command_target(RUNTIME_DATA, name)
+        if (target is not None and target.is_file() and os.access(target, os.X_OK)
+                and renorm_deps.command_matches(RUNTIME_DATA, name, str(target))):
+            return str(entry)
+    if failed is not None:
+        raise failed
     return str(deps.ensure_command(name, config=config))
 
 
@@ -1583,7 +1590,19 @@ def replace_deployment_link(path, target):
 def feature_enabled(identifier):
     catalog = renorm_config.Catalog(ROOT)
     config = renorm_config.load(sys.modules[__name__], catalog)
-    return config is None or config.get("features", {}).get(identifier) is True
+    if config is None:
+        return True
+    if config.get("features", {}).get(identifier) is not True:
+        return False
+    status = renorm_validation.load_status(sys.modules[__name__])
+    if (config.get("version") or 0) >= 2 and status is None:
+        return False
+    return status is None or status.get("features", {}).get(identifier) is True
+
+
+def startup_validation(command=None, recheck=False):
+    """Validate the dependencies needed before this workspace starts."""
+    return renorm_validation.validate_startup(sys.modules[__name__], recheck=recheck)
 
 
 def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
@@ -1801,14 +1820,19 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
             shutil.rmtree(temp)
         except OSError as error:
             print(f"Deployment completed. Could not remove {temp}: {error}", file=sys.stderr)
-def doctor(full=False):
+def doctor(full=False, recheck=False):
     app = sys.modules[__name__]
+    try:
+        validation = renorm_validation.validate_startup(app, recheck=recheck)
+    except RuntimeError as error:
+        validation = {"status": "error", "core_errors": [str(error)],
+                      "unavailable": [], "tools": {}}
     deps = renorm_deps.Dependencies(app)
     with deps.observation():
-        return _doctor(renorm_maintenance.Context(app, deps=deps), full)
+        return _doctor(renorm_maintenance.Context(app, deps=deps), full, validation)
 
 
-def _doctor(context, full):
+def _doctor(context, full, validation=None):
     env = editor_env()
     deployment = renorm_deployment.inspect(context.app)
     source = renorm_deployment.revision_info(context.app, deployment)
@@ -1858,6 +1882,12 @@ def _doctor(context, full):
         print("RENORM_PYTHON override:", runtime["environment"])
     enabled = sorted(deps.catalog.enabled_features(config))
     print("Enabled features:", ", ".join(enabled) or "none")
+    if validation is not None:
+        print("Dependency validation:", validation.get("status", "unknown")
+              + (" (cached probes reused)" if any(
+                  item.get("cached") for item in validation.get("tools", {}).values()) else ""))
+        if validation.get("unavailable"):
+            print("Unavailable components: " + ", ".join(validation["unavailable"]))
     selection = deps.mason_selection()
     for name in mason_names:
         if name == "clangd" and (path := context.choices.get(name)):
@@ -2380,7 +2410,10 @@ def main():
         parser = argparse.ArgumentParser(prog="renorm manage doctor",
                                          description="Diagnose installation issues.")
         parser.add_argument("--full", action="store_true", help="run isolated functional checks")
-        return doctor(parser.parse_args(args).full)
+        parser.add_argument("--recheck", action="store_true",
+                            help="ignore cached dependency probes and revalidate")
+        settings = parser.parse_args(args)
+        return doctor(settings.full, settings.recheck)
     if action == "graphics-check":
         parser = argparse.ArgumentParser(prog="renorm manage graphics-check",
                                          description="Check terminal graphics support.")
@@ -2410,6 +2443,7 @@ def main():
         os.environ.update(editor_env())
         return view(*args)
     if action in ("_edit", "_browse"):
+        startup_validation(action.removeprefix("_"))
         env = nvim_env()
         if action == "_edit":
             name_workspace_pane()

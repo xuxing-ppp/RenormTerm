@@ -441,7 +441,6 @@ def _legacy_gate(app, options, *, prepare=False):
         if not getattr(options, "migrate_legacy", False):
             raise RuntimeError(renorm_config.legacy_error())
         options.legacy_migration = True
-        app.LEGACY_MIGRATION = True
         return
     if not renorm_config.legacy_evidence(app):
         return
@@ -450,7 +449,6 @@ def _legacy_gate(app, options, *, prepare=False):
     source = renorm_config.migration_evidence(app)
     if (getattr(options, "migrated_config", None) is not None
             and getattr(options, "migration_source", None) == source):
-        app.LEGACY_MIGRATION = True
         return
     platform = "darwin" if app.host.DARWIN else "linux"
     catalog = renorm_config.Catalog(app.ROOT)
@@ -459,7 +457,6 @@ def _legacy_gate(app, options, *, prepare=False):
     options.migration_report = report
     options.migration_source = source
     options.legacy_migration = True
-    app.LEGACY_MIGRATION = True
     print("Legacy dependency migration:")
     for item in report.get("policy", []):
         if item.get("before") != item.get("after"):
@@ -768,8 +765,13 @@ def runtime_compatible(app, config, selection):
                 value = choices.get(name)
                 if not isinstance(value, str):
                     return False
-                path = app.RUNTIME_DATA / value
+                path = Path(value) if Path(value).is_absolute() else app.RUNTIME_DATA / value
                 if not path.is_file() or not os.access(path, os.X_OK) or deps.check(name, path)[1]:
+                    return False
+                policy = deps.policy_resolution(config, name)["effective"]
+                if bool(deps.managed_resolved(path)) != (policy == "private"):
+                    return False
+                if path.resolve() != deps.resolve_target(name, config).resolve():
                     return False
                 if not renorm_deps.command_matches(app.RUNTIME_DATA, name, value):
                     return False
@@ -782,7 +784,10 @@ def runtime_compatible(app, config, selection):
                 value = value or shutil.which(executable, path=deps.env["PATH"])
                 if not value:
                     return False
-                path = app.RUNTIME_DATA / value
+                path = Path(value) if Path(value).is_absolute() else app.RUNTIME_DATA / value
+                policy = deps.policy_resolution(config, name)["effective"]
+                if bool(deps.managed_resolved(path)) != (policy == "private"):
+                    return False
                 probe = deps._mason_probe if path.is_relative_to(app.RUNTIME_DATA) else deps.external_mason_probe
                 if not probe(name, path)[1]:
                     return False

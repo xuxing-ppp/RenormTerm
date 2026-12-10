@@ -26,6 +26,7 @@ bin/renorm_test.py
 bin/renorm_test_linux.py
 bin/renorm_tinymist_sync.py
 bin/renorm_title.py
+bin/renorm_validation.py
 config/lazygit/config.yml
 config/lazygit/ssh.yml
 config/nvim/init.lua

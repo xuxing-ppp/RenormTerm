@@ -289,7 +289,12 @@ def normalized_dependencies(app, config):
 
 def load(app, catalog):
     path = config_path(app)
-    data = _read_json(path)
+    try:
+        data = _read_json(path)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise RuntimeError(
+            f"Invalid RenormTerm configuration: {path}: {error}. Preserve the file and "
+            "repair or restore it before continuing.") from error
     if data is None:
         return None
     try:
@@ -387,6 +392,18 @@ def legacy_error():
             "Ordinary install, upgrade and deployment do not modify legacy installations.")
 
 
+def legacy_activity_evidence(app):
+    """True only for a missing or intact v1 configuration, never damaged data."""
+    path = config_path(app)
+    if not os.path.lexists(path):
+        return True
+    try:
+        data = _read_json(path)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return data is not None and data.get("version") == LEGACY_CONFIG_VERSION
+
+
 def _legacy_features(catalog, platform, selected, receipts, detector):
     features = {}
     for identifier, feature in catalog.features.items():
@@ -436,22 +453,49 @@ def _new_default_policy(name, detector, platform):
     return "shared"
 
 
+def _legacy_json(path, label):
+    """Read migration evidence, refusing to replace damaged user data."""
+    if not os.path.lexists(path):
+        return None
+    try:
+        value = _read_json(path)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise RuntimeError(
+            f"{label} could not be read: {path}. Preserve this evidence and repair or "
+            f"restore the file before running --migrate-legacy ({error})") from error
+    if value is None:
+        raise RuntimeError(
+            f"{label} could not be read: {path}. Preserve this evidence and repair or "
+            "restore the file before running --migrate-legacy")
+    return value
+
+
 def migrate_legacy(app, catalog, platform):
     """Build a v2 configuration from legacy evidence without writing anything."""
     if not legacy_evidence(app):
         raise RuntimeError("No legacy RenormTerm dependency configuration was found")
     path = config_path(app)
-    raw = None
-    try:
-        raw = _read_json(path)
-    except (OSError, ValueError):
-        raw = None
+    raw = _legacy_json(path, "Legacy configuration")
     if raw is not None and raw.get("version") != LEGACY_CONFIG_VERSION:
         raise RuntimeError("Unsupported legacy configuration format")
-    saved = _read_json(app.RUNTIME_DATA / "dependencies.json") or {}
+    state = app.STATE / "dependencies.json"
+    runtime = app.RUNTIME_DATA / "dependencies.json"
+    _legacy_json(state, "Legacy dependency transaction records")
+    saved = _legacy_json(runtime, "Legacy runtime selection") or {}
     selected = saved.get("selected", {}) if isinstance(saved, dict) else {}
     if not isinstance(selected, dict):
         selected = {}
+    selection = app.RUNTIME_DATA / "mason-selected.txt"
+    if os.path.lexists(selection):
+        try:
+            if selection.is_symlink() or not selection.is_file():
+                raise OSError("not a regular file")
+            selection.read_text()
+        except (OSError, UnicodeError) as error:
+            raise RuntimeError(
+                f"Legacy Mason selection could not be read: {selection}. Preserve this "
+                f"evidence and repair or restore it before running --migrate-legacy ({error})"
+            ) from error
     receipts = {item.parent.name for item in
                 (app.RUNTIME_DATA / "mason/packages").glob("*/mason-receipt.json")}
     detector = None
@@ -463,8 +507,6 @@ def migrate_legacy(app, catalog, platform):
     warnings = []
     if detector is None:
         warnings.append("Legacy runtime records could not be read; conservative defaults used")
-    if path.exists() and raw is None:
-        warnings.append("Legacy configuration could not be read; defaults used")
     if raw is None or not isinstance(raw.get("features"), dict):
         features, languages = _legacy_features(
             catalog, platform, selected, receipts, detector)
@@ -523,10 +565,16 @@ def migrate_legacy(app, catalog, platform):
     retained = (raw or {}).get("retain") or []
     if not isinstance(retained, list):
         retained = []
-    records = renorm_deps_records(app)
+    try:
+        records = renorm_deps_records(app)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise RuntimeError(
+            "Legacy ownership or dependency transaction evidence could not be read. "
+            "Preserve this evidence and repair or restore it before running "
+            f"--migrate-legacy ({error})") from error
     if records is None:
         records = {}
-        warnings.append("Legacy ownership records could not be read; they were retained")
+        warnings.append("Legacy ownership records could not be read; conservative defaults used")
     external = sorted(set((records.get("files") or {}))
                       | set((records.get("apt") or {}))
                       | set((records.get("brew") or {})))
@@ -553,9 +601,9 @@ def migrate_legacy(app, catalog, platform):
 def renorm_deps_records(app):
     try:
         import renorm_deps
-        return renorm_deps.Dependencies(app).records
-    except (ImportError, OSError, RuntimeError):
+    except ImportError:
         return None
+    return renorm_deps.Dependencies(app).records
 
 
 def migration_evidence(app):

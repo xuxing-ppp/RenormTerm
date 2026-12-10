@@ -315,7 +315,18 @@ class CatalogTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             base = Path(directory)
             (base / "cases.json").write_text(json.dumps(cases))
+            catalog = json.loads((ROOT / "deps/catalog.json").read_text())
+            status = {
+                "version": 1,
+                "features": {item["id"]: True for item in catalog.get("features", [])},
+                "components": {
+                    item["id"]: {role: True for role in item.get("components", {})}
+                    for item in catalog.get("languages", [])
+                },
+            }
+            (base / "validation.json").write_text(json.dumps(status))
             env = dict(os.environ, RENORM_ROOT=str(ROOT), NVIM_APPNAME="renormterm/nvim",
+                       RENORM_STATE=directory,
                        NVIM_LOG_FILE=str(base / "nvim.log"), XDG_RUNTIME_DIR=directory)
             for name in ("CONFIG", "DATA", "STATE", "CACHE"):
                 env[f"XDG_{name}_HOME"] = directory
@@ -440,6 +451,32 @@ class ConfigurationTests(unittest.TestCase):
         self.assertTrue(renorm_config.legacy_evidence(self.app))
         with self.assertRaisesRegex(RuntimeError, "--migrate-legacy"):
             renorm_config.load_or_migrate(self.app, self.catalog, "linux")
+        config, report = migrate_legacy(self.app, self.catalog, "linux")
+        self.assertTrue(report["config_was_missing"])
+        self.assertEqual(config["version"], 2)
+
+    def test_damaged_configuration_is_preserved_and_blocks_migration(self):
+        self.app.CONFIG.mkdir(parents=True)
+        path = config_path(self.app)
+        path.write_text("{ damaged user configuration")
+        with self.assertRaisesRegex(RuntimeError, "could not be read"):
+            migrate_legacy(self.app, self.catalog, "linux")
+        self.assertEqual(path.read_text(), "{ damaged user configuration")
+        with self.assertRaisesRegex(RuntimeError, "repair or restore"):
+            renorm_config.load(self.app, self.catalog)
+
+    def test_damaged_legacy_transaction_evidence_blocks_migration(self):
+        self.app.CONFIG.mkdir(parents=True)
+        config_path(self.app).write_text(json.dumps({
+            "version": 1, "preset": "minimal", "features": {},
+            "languages": {}, "dependencies": {"default": "auto", "overrides": {}},
+            "retain": [], "python": {"mode": "auto", "path": None}}))
+        self.app.STATE.mkdir(parents=True)
+        evidence = self.app.STATE / "dependencies.json"
+        evidence.write_text("{ damaged transaction")
+        with self.assertRaisesRegex(RuntimeError, "transaction records could not be read"):
+            migrate_legacy(self.app, self.catalog, "linux")
+        self.assertEqual(evidence.read_text(), "{ damaged transaction")
 
     def test_policy_validation_accepts_only_shared_and_private(self):
         for policy in ("auto", "manual", "invalid"):
