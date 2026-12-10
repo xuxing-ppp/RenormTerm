@@ -1614,11 +1614,6 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
     app = sys.modules[__name__]
     if renorm_config.legacy_evidence(app) and not getattr(options, "migrate_legacy", False):
         raise RuntimeError(renorm_config.legacy_error())
-    if getattr(options, "explicit_legacy_migration", False):
-        renorm_managed._legacy_gate(app, options, prepare=True)
-        options.config_data = getattr(options, "migrated_config", None)
-        if options.config_data is None:
-            raise RuntimeError(renorm_config.legacy_error())
     if any(path.is_symlink() for path in (CONFIG, DATA, CACHE, STATE, RUNTIME_DATA)):
         raise RuntimeError("An XDG RenormTerm directory is itself a symlink")
     if MANIFEST.is_symlink():
@@ -1746,8 +1741,6 @@ def install(options, refresh=(), refresh_shared=(), drop=(), prune_mason=None):
             if (renorm_config.snapshot(application) != before_config
                     or getattr(options, "expected_config", before_config) != before_config):
                 raise RuntimeError("Configuration changed in another session; reload before applying")
-        if getattr(options, "explicit_legacy_migration", False):
-            renorm_managed._verify_migration_source(application, options)
         if config_data is not None:
             if not managed and hasattr(options, "expected_config"):
                 if renorm_config.snapshot(application) != options.expected_config:
@@ -2324,9 +2317,6 @@ def main():
             parser.add_argument("--yes", action="store_true", help="approve deployment without prompting")
             parser.add_argument("--migrate-legacy", action="store_true",
                                 help="explicitly migrate a legacy dependency configuration")
-        if action == "install":
-            parser.add_argument("--migrate-legacy", action="store_true",
-                                help="explicitly migrate a legacy dependency configuration")
         if action in ("install", "deploy", "update"):
             parser.add_argument("--preset", choices=("minimal", "recommended", "full"),
                                 help="initial feature preset (default: minimal)")
@@ -2357,9 +2347,7 @@ def main():
         if action == "deploy":
             return renorm_managed.deploy(app_module, settings)
         if action in ("install", "update") and renorm_config.legacy_evidence(app_module):
-            if action != "install" or not getattr(settings, "migrate_legacy", False):
-                raise RuntimeError(renorm_config.legacy_error())
-            settings.explicit_legacy_migration = True
+            raise RuntimeError(renorm_config.legacy_error())
         if settings.dry_run and action in ("install", "update"):
             if action == "update":
                 return renorm_maintenance.update(app_module, settings,

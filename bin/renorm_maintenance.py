@@ -1571,11 +1571,6 @@ def update(app, options, plan=None, only=None):
 def install(app, options):
     if getattr(options, "update", False):
         return update(app, options)
-    if getattr(options, "explicit_legacy_migration", False):
-        # Migration planning and activation share the maintenance lock and
-        # pending-recovery path already used by deployment.
-        with locked(app):
-            return app.install(options)
     if getattr(options, "prune_unused_private", False) and not getattr(options, "dry_run", False):
         running = activity(app)
         if _active(running):

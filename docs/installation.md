@@ -316,17 +316,16 @@ configuration. Back up the configuration and state directories, review the
 migration, then opt in explicitly:
 
 ```sh
-renorm manage install --migrate-legacy --dry-run
-renorm manage install --migrate-legacy
+renorm manage deploy --migrate-legacy --dry-run
 renorm manage deploy --migrate-legacy
+# Published/managed installations:
+renorm manage upgrade --migrate-legacy
 ```
 
 The migration writes configuration v2 only as part of the reviewed transaction.
-If a checkout migration reports a runtime-policy mismatch, run
-`renorm manage install --migrate-legacy` first, then retry the checkout
-migration. Direct upgrades from v0.1.0 and cross-format rollback are
-unsupported; install the current release with the documented migration path
-instead.
+Direct upgrades from v0.1.0 and cross-format rollback are unsupported. Use the
+explicit deployment or upgrade migration command with the candidate artifact.
+Direct checkout deployment reconciles the runtime transactionally.
 
 ## Dependency choices
 

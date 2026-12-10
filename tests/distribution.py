@@ -488,26 +488,6 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original[path])
         self.assertNotEqual(app.MANIFEST.read_bytes(), original[app.MANIFEST])
 
-    def test_checkout_migration_recovery_install_migrates_legacy(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        self.checkout_fixture(app)
-        (app.CONFIG / "config.json").write_text(json.dumps({
-            "version": 1, "preset": "minimal", "features": {"git": True},
-            "languages": {}, "dependencies": {"default": "private", "overrides": {}},
-            "retain": [], "python": {"mode": "auto", "path": None}}))
-        (app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
-            "selected": {"fzf": "/old/fzf"}}))
-        with patch.dict(os.environ, env, clear=True), \
-                patch.object(sys, "argv", [
-                    "renorm", "manage", "install", "--migrate-legacy",
-                    "--dry-run", "--pilot"]), \
-                patch.object(app.renorm_maintenance, "_uninstall_blockers", return_value=[]), \
-                patch.object(app, "runtime_repairs", return_value={}), \
-                patch.object(app.renorm_deployment, "check_install", return_value=None), \
-                patch.object(app, "dependency_plan", return_value=(None, {}, {}, {})):
-            self.assertEqual(app.main(), 0)
-
     def test_checkout_migration_failure_preserves_legacy_installation(self):
         env = self.isolated()
         app = self.load_app(env)
