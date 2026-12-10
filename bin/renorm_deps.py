@@ -1188,7 +1188,7 @@ class Dependencies:
     def source(self, name, path, origin):
         if origin == "private":
             return "private"
-        system = {"cc", "c++", "make", "git", "curl", "unzip", "gio", "systemctl",
+        system = {"cc", "c++", "make", "git", "curl", "gio", "systemctl",
                   "systemd-run", "bash"}
         if name in system or (path.parent.resolve() == Path("/usr/bin") and origin == "existing shared"
                               and name not in self.records.get("apt", {})):
@@ -1781,12 +1781,21 @@ def command_target(runtime, name):
 
 
 def command_matches(runtime, name, target):
-    script = runtime / "commands" / name
+    script = Path(runtime) / "commands" / name
     try:
-        return (not script.is_symlink() and script.is_file() and os.access(script, os.X_OK)
-                and script.read_text() == command_script(name, target))
+        if script.is_symlink() or not script.is_file() or not os.access(script, os.X_OK):
+            return False
+        text = script.read_text()
     except (OSError, UnicodeError):
         return False
+    values = [str(target)]
+    path = Path(target)
+    try:
+        if path.is_relative_to(runtime):
+            values.append(str(path.relative_to(runtime)))
+    except (OSError, ValueError):
+        pass
+    return any(text == command_script(name, value) for value in values)
 
 
 def write_selection(stage, choices, policy, metadata=None, aliases=None, *, affected=None):

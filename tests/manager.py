@@ -986,6 +986,24 @@ Keep manually installed Mason packages: ruff
                             for part, role in segments))
         self.assertNotIn("Neovim " + ui._glyph("●", "*"), text)
 
+    def test_manager_recheck_refreshes_validation_without_other_contexts(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        with patch.object(ui.app, "startup_validation", return_value={"status": "ok"}) as validate:
+            ui._recheck_validation()
+        validate.assert_called_once_with("workspace", recheck=True)
+        self.assertIn("refreshed", ui.notice)
+
+    def test_manager_remains_usable_when_validation_fails(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        with patch.object(ui.app, "startup_validation",
+                          side_effect=RuntimeError("core unavailable")):
+            self.assertIsNone(ui._validate_context())
+        self.assertTrue(ui._nav())
+
     def test_manager_matches_dependency_policy_resolution(self):
         from renorm_manager_ui import ManagerUI
         config = self.catalog.default_config()

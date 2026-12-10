@@ -8,7 +8,7 @@
   "core": [
     "nvim", "zellij", "rg", "fd", "git", "gio", "systemctl", "systemd-run"
   ],
-  "install": ["cc", "c++", "make", "curl", "unzip", "tree-sitter"],
+  "install": ["cc", "c++", "make", "curl", "tree-sitter"],
   "optional": ["fzf", "zoxide"],
   "features": [
     {

@@ -559,6 +559,37 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(managed, ["ruff"])
         self.assertEqual(manual_names, ["marksman"])
 
+    def test_prune_plan_uses_configured_provider_not_only_name(self):
+        config = self.save_config("document_preview")
+        config["dependencies"]["overrides"]["typst"] = "shared"
+        self.selection({"typst": "tools/typst/typst"})
+        fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
+        deps = self.deps()
+        required = {"typst"}
+        private, managed, manual_names = maintenance.prune_plan(
+            deps, required, set(), config)
+        self.assertIn("typst", private)
+        required_private = {"typst"}
+        config["dependencies"]["overrides"]["typst"] = "private"
+        private, _managed, _manual = maintenance.prune_plan(
+            deps, required_private, set(), config)
+        self.assertNotIn("typst", private)
+
+        package, _ = self.receipt("ruff")
+        deps = self.deps()
+        meta = deps.mason_receipts()["ruff"]
+        deps.records["mason"] = {"ruff": {key: meta[key] for key in
+                                          ("source", "version", "receipt_sha256")}}
+        deps.store()
+        config["dependencies"]["overrides"]["ruff"] = "shared"
+        _private, managed, _manual = maintenance.prune_plan(
+            deps, {"ruff"}, {"ruff"}, config)
+        self.assertIn("ruff", managed)
+        config["dependencies"]["overrides"]["ruff"] = "private"
+        _private, managed, _manual = maintenance.prune_plan(
+            deps, {"ruff"}, {"ruff"}, config)
+        self.assertNotIn("ruff", managed)
+
     def test_private_to_shared_migration_verifies_then_switches_and_keeps_private_copy(self):
         self.save_config("document_preview")
         self.selection({"typst": "tools/typst/typst"})
@@ -653,6 +684,25 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(manual.is_dir())
         self.assertNotIn("ruff", self.deps().records.get("mason", {}))
         self.assertFalse((self.app.STATE / "clean-journal.json").exists())
+
+    def test_shared_policy_clean_removes_private_copy_and_keeps_wrapper(self):
+        config = self.save_config("document_preview")
+        config["dependencies"]["overrides"]["typst"] = "shared"
+        renorm_config.save(self.app, config)
+        private = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
+        shared = fake_tool(self.app.ENTRY.parent / "typst")
+        self.selection({"typst": str(shared)})
+        wrapper = self.app.RUNTIME_DATA / "commands/typst"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text(renorm_deps.command_script("typst", str(shared)))
+        wrapper.chmod(0o755)
+        before = wrapper.read_bytes()
+        plan = maintenance.plan_clean(self.app)
+        self.assertIn("typst", {item["name"] for item in plan["items"]})
+        maintenance.apply_clean(self.app, plan)
+        self.assertFalse(private.exists())
+        self.assertTrue(shared.exists())
+        self.assertEqual(wrapper.read_bytes(), before)
 
     def test_running_workspace_blocks_private_cleanup(self):
         self.save_config()
@@ -891,7 +941,7 @@ with patch.object(Path, "rename", interrupted):
             self.assertTrue((self.app.RUNTIME_DATA / "mason/staging" / name).is_dir())
         self.assertFalse(maintenance._clean_journal(self.app).exists())
 
-    def test_named_mason_removal_handles_manual_and_managed_packages(self):
+    def test_named_mason_removal_rejects_manual_and_removes_managed_packages(self):
         self.save_config()
         self.selection({})
         manual, _ = self.receipt("marksman", "2026-02-08")
@@ -901,12 +951,10 @@ with patch.object(Path, "rename", interrupted):
         deps.records["mason"] = {"ruff": {key: meta[key] for key in
                                           ("source", "version", "receipt_sha256")}}
         deps.store()
-        plan = maintenance.plan_mason_removal(self.app, ["marksman", "ruff"])
+        plan = maintenance.plan_mason_removal(self.app, ["ruff"], owned_only=True)
         self.assertEqual(plan["errors"], [])
-        ownership = {item["name"]: item["ownership"] for item in plan["items"]}
-        self.assertEqual(ownership, {"marksman": "user", "ruff": "renormterm"})
         maintenance.apply_mason_removal(self.app, plan)
-        self.assertFalse(manual.exists())
+        self.assertTrue(manual.exists())
         self.assertFalse(managed.exists())
         self.assertNotIn("ruff", self.deps().records.get("mason", {}))
 
@@ -920,6 +968,8 @@ with patch.object(Path, "rename", interrupted):
         plan = maintenance.plan_mason_removal(self.app, ["pyright"])
         self.assertTrue(any("enabled feature" in error for error in plan["errors"]))
         self.receipt("marksman", "2026-02-08")
+        deps = self.deps()
+        deps.sync_mason_records(["marksman"])
         plan = maintenance.plan_mason_removal(self.app, ["marksman"])
         self.assertEqual(plan["errors"], [])
         self.manager.socket.parent.mkdir(parents=True)

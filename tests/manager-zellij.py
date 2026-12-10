@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 sys.path.insert(0, str(ROOT / "bin"))
 
 from renorm_test import Frontend
+import renorm_config
 
 
 def runtime_source():
@@ -56,6 +57,10 @@ class ManagerZellijTests(unittest.TestCase):
         data = self.base / "data/renormterm"
         data.mkdir(parents=True, mode=0o700)
         (data / "runtime").symlink_to(self.source)
+        config_dir = self.base / "config/renormterm"
+        config_dir.mkdir(parents=True, mode=0o700)
+        config = renorm_config.Catalog(ROOT).default_config()
+        (config_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n")
         self.project = self.base / "project"
         self.project.mkdir(mode=0o700)
         subprocess.run(["git", "init", "-q", str(self.project)], check=True)

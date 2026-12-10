@@ -144,7 +144,7 @@ class CatalogTests(unittest.TestCase):
         config = self.catalog.default_config()
         runtime = self.catalog.runtime_tools(config, "linux")
         install = self.catalog.required_tools(config, "linux")
-        for name in ("curl", "unzip", "cc", "c++", "make", "tree-sitter"):
+        for name in ("curl", "cc", "c++", "make", "tree-sitter"):
             self.assertIn(name, install)
             self.assertNotIn(name, runtime)
         for name in ("fzf", "zoxide"):

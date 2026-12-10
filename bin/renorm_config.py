@@ -238,7 +238,7 @@ class Catalog:
         "zoxide": "Directory navigation", "git": "Version control",
         "tree-sitter": "Syntax highlighting", "cc": "Native builds",
         "c++": "Native builds", "make": "Native builds", "curl": "Downloads",
-        "unzip": "Archives", "gio": "Linux integration", "systemctl": "Linux integration",
+        "gio": "Linux integration", "systemctl": "Linux integration",
         "systemd-run": "Linux integration",
     }
 

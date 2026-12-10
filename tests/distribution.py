@@ -508,7 +508,7 @@ class DistributionTests(unittest.TestCase):
                 patch.object(app, "dependency_plan", return_value=(None, {}, {}, {})):
             self.assertEqual(app.main(), 0)
 
-    def test_checkout_migration_rejects_policy_mismatched_runtime(self):
+    def test_checkout_migration_failure_preserves_legacy_installation(self):
         env = self.isolated()
         app = self.load_app(env)
         self.checkout_fixture(app)
@@ -521,9 +521,12 @@ class DistributionTests(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True), \
                 patch.object(app.renorm_maintenance, "_uninstall_blockers", return_value=[]), \
                 patch.object(app, "runtime_repairs", return_value={}), \
-                patch.object(managed, "runtime_compatible", return_value=False):
-            with self.assertRaisesRegex(RuntimeError, "Migrated dependency policy"):
+                patch.object(managed, "runtime_compatible", return_value=False), \
+                patch.object(app, "dependency_plan",
+                             side_effect=RuntimeError("runtime reconciliation failed")):
+            with self.assertRaisesRegex(RuntimeError, "runtime reconciliation failed"):
                 managed.deploy(app, self.managed_options(migrate_legacy=True))
+            self.assertEqual(json.loads((app.CONFIG / "config.json").read_text())["version"], 1)
 
     def test_migration_config_rolls_back_before_manifest_commit(self):
         env = self.isolated()

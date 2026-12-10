@@ -447,7 +447,7 @@ def _installation_path(runtime, name, backend, path):
 def _planned_provider(deps, name, resolution):
     """Describe the provider the target policy explicitly requires.
 
-    Auto and Manual do not predict a provider here. The Manager reads the real
+    The Manager reads the real
     dependency plan for those cases instead of running a second selection rule
     next to the installer.
     """
@@ -1571,6 +1571,11 @@ def update(app, options, plan=None, only=None):
 def install(app, options):
     if getattr(options, "update", False):
         return update(app, options)
+    if getattr(options, "explicit_legacy_migration", False):
+        # Migration planning and activation share the maintenance lock and
+        # pending-recovery path already used by deployment.
+        with locked(app):
+            return app.install(options)
     if getattr(options, "prune_unused_private", False) and not getattr(options, "dry_run", False):
         running = activity(app)
         if _active(running):
@@ -1579,16 +1584,26 @@ def install(app, options):
     return app.install(options)
 
 
-def prune_plan(deps, required, required_mason):
-    """Return unused owned private releases, unused managed Mason packages, and manual packages."""
+def prune_plan(deps, required, required_mason, config=None):
+    """Return unused owned installations by configured provider, not just name."""
     tools = deps.private_tools()
     packages = deps.mason_receipts()
-    private = sorted(name for name in tools if name not in required)
+    def policy_for(name):
+        if config is not None and hasattr(deps, "configured_policy"):
+            return deps.configured_policy(config, name)
+        if hasattr(deps, "default_policy"):
+            return deps.default_policy(name)
+        if hasattr(deps, "policy_resolution"):
+            return deps.policy_resolution(config, name)["effective"]
+        return "shared"
+    private_required = {name for name in required if policy_for(name) == "private"}
+    mason_required = {name for name in required_mason if policy_for(name) == "private"}
+    private = sorted(name for name in tools if name not in private_required)
     mason = sorted(name for name in packages
-                   if name not in required_mason and deps.mason_owned(name, packages))
+                   if name not in mason_required and deps.mason_owned(name, packages))
     manual = {name for name in packages
-              if name not in required_mason and not deps.mason_owned(name, packages)}
-    manual.update(name for name in deps.mason_unknown() if name not in required_mason)
+              if name not in mason_required and not deps.mason_owned(name, packages)}
+    manual.update(name for name in deps.mason_unknown() if name not in mason_required)
     return private, mason, sorted(manual)
 
 
@@ -2981,15 +2996,14 @@ def print_status(report):
     for item in report["mason"]["manual"]:
         print(f"Manual Mason package (retained) {item['name']}: {item['version']}")
     if report["mason"]["manual"]:
-        print("Remove a specific Mason package with: renorm manage clean --remove-mason NAME")
+        print("Unverifiable Mason packages are retained: "
+              + ", ".join(item["name"] for item in report["mason"]["manual"]))
     for item in report["mason"]["required"]:
         print(f"Mason {item}: " + ("installed" if item not in report["missing_mason"] else "missing"))
     for item in report["shared"]:
         state = "owned, unchanged" if item["owned"] else "changed or unverified"
         print(f"Shared release {item['name']}: {item['directory']} ({item['size']} bytes)"
               f" | {state}")
-        if item.get("relocatable"):
-            print(f"  legacy location; use renorm manage deps --relocate-shared {item['name']}")
     if report["missing"]:
         print("Missing tools: " + ", ".join(report["missing"]))
     if report["missing_mason"]:
@@ -3189,8 +3203,8 @@ def apply_shared_relocation(app, plan):
     raise RuntimeError("RenormTerm no longer relocates Shared software; manage it outside RenormTerm")
 
 
-def plan_mason_removal(app, names):
-    """Plan explicit removal of named Mason packages, including manual/unknown ones."""
+def plan_mason_removal(app, names, owned_only=False):
+    """Plan explicit removal of named Mason packages."""
     context = Context(app)
     packages = context.deps.mason_receipts(with_size=True)
     unknown = set(context.deps.mason_unknown())
@@ -3201,12 +3215,19 @@ def plan_mason_removal(app, names):
             continue
         package = packages.get(name)
         if package:
-            ownership = "renormterm" if context.deps.mason_owned(name, packages) else "user"
+            owned = context.deps.mason_owned(name, packages)
+            if owned_only and not owned:
+                errors.append(f"{name}: manual or unverified Mason package; preserve it")
+                continue
             items.append({"name": name, "path": package["path"],
                           "version": package["version"], "size": package["size"],
                           "receipt_sha256": package["receipt_sha256"],
-                          "backend": "Mason", "source": "private", "ownership": ownership})
+                          "backend": "Mason", "source": "private",
+                          "ownership": "renormterm" if owned else "user"})
         elif name in unknown:
+            if owned_only:
+                errors.append(f"{name}: Mason ownership is unverified; preserve it")
+                continue
             path = app.RUNTIME_DATA / "mason/packages" / name
             items.append({"name": name, "path": str(path), "version": "unverified",
                           "size": _size(path), "receipt_sha256": None,
@@ -3283,7 +3304,7 @@ def apply_mason_removal(app, plan):
 def clean_mason(app, names, dry_run, confirmed=False):
     if not dry_run:
         _recover_clean(app)
-    plan = plan_mason_removal(app, names)
+    plan = plan_mason_removal(app, names, owned_only=True)
     print_mason_removal(plan)
     if plan["errors"]:
         return plan
@@ -3529,26 +3550,41 @@ def plan_clean(app):
                     and (path / ".git").exists()):
                 items.append(_clean_item("runtime", path, "Plugin not in the current lock",
                                          blocked=blocked))
-    for name, info in sorted(context.deps.private_tools(with_size=True).items()):
-        if name in context.required:
+    private_names, managed_names, manual_names = prune_plan(
+        context.deps, context.required, context.required_mason, context.config)
+    private_tools = context.deps.private_tools(with_size=True)
+    for name in private_names:
+        info = private_tools.get(name)
+        if info is None:
             continue
         items.append(_clean_item("private", Path(info["directory"]),
-                                 f"Private {name} is not used by enabled features",
+                                 f"Private {name} is not used by the configured provider",
                                  blocked=blocked, name=name))
         command = app.RUNTIME_DATA / "commands" / name
         if command.is_file() or command.is_symlink():
-            items.append(_clean_item("private", command, f"Stale command wrapper for {name}",
-                                     blocked=blocked, name=name))
+            target = renorm_deps.command_target(app.RUNTIME_DATA, name)
+            if target is not None:
+                try:
+                    active = target.resolve()
+                    private_root = Path(info["directory"]).resolve()
+                    if active.is_relative_to(private_root):
+                        items.append(_clean_item(
+                            "private", command, f"Stale command wrapper for {name}",
+                            blocked=blocked, name=name))
+                except (OSError, RuntimeError):
+                    items.append(_clean_item(
+                        "private", command, f"Unverifiable command wrapper for {name}",
+                        blocked=blocked, name=name))
     packages = context.deps.mason_receipts(with_size=True)
-    for name, package in sorted(packages.items()):
-        if name in context.required_mason:
+    for name in managed_names:
+        package = packages.get(name)
+        if package is None:
             continue
-        if context.deps.mason_owned(name, packages):
-            items.append(_clean_item("mason", Path(package["path"]),
-                                     f"Managed Mason package {name} is no longer selected",
-                                     blocked=blocked, name=name))
-        else:
-            notices.append(f"Keep manual Mason package {name}")
+        items.append(_clean_item("mason", Path(package["path"]),
+                                 f"Managed Mason package {name} is no longer selected",
+                                 blocked=blocked, name=name))
+    for name in manual_names:
+        notices.append(f"Keep manual Mason package {name}")
     for name in context.deps.mason_unknown():
         if name not in context.required_mason:
             notices.append(f"Keep Mason package with unverified ownership {name}")
@@ -3651,7 +3687,7 @@ def apply_clean(app, plan):
                 return plan
     _recover_clean(app)
     deps = renorm_deps.Dependencies(app)
-    required = Context(app).required
+    context = Context(app)
     packages = deps.mason_receipts()
     paths, mason, private = [], [], set()
     applications = None
@@ -3662,8 +3698,10 @@ def apply_clean(app, plan):
         if item["category"] == "recovery":
             continue  # Existing journal entries have already been handled by recovery.
         path = Path(item["path"])
-        if item["category"] in ("private", "mason") and item.get("name") in required:
-            print(f"Keep {path}: now required by enabled features")
+        if (item["category"] in ("private", "mason")
+                and context.deps.configured_policy(context.config, item.get("name")) == "private"
+                and item.get("name") in context.required):
+            print(f"Keep {path}: now required by the configured provider")
             item["skipped"] = True
             continue
         if item["category"] == "application":

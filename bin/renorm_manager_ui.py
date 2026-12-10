@@ -94,6 +94,7 @@ class ManagerUI:
         self._query_after = 0.0
         self._async_reads = False
         self._render_read = False
+        self._validation_ready = False
         self._prompt = None
         self._theme = "dark"
         self._rows_cache = {}
@@ -137,6 +138,30 @@ class ManagerUI:
             return terminal_ui(self._main)
         finally:
             self._leave_instance()
+
+    def _validate_context(self, recheck=False):
+        validate = getattr(self.app, "startup_validation", None)
+        if validate is None:
+            return None
+        try:
+            return validate("workspace", recheck=recheck)
+        except (OSError, RuntimeError, ValueError, sp.SubprocessError):
+            return None
+
+    def _recheck_validation(self):
+        status = self._validate_context(recheck=True)
+        self._validation_ready = True
+        self.status = None
+        self.status_error = None
+        self._query = None
+        self._query_generation += 1
+        self._inventory_cache = None
+        self._inventory_key = None
+        self._rows_cache.clear()
+        if status is None:
+            self._set_notice("Dependency validation failed; see Diagnostics", "warning")
+        else:
+            self._set_notice("Dependency validation refreshed", "ok")
 
     def _enter_instance(self):
         key = self.session or "standalone"
@@ -369,9 +394,6 @@ class ManagerUI:
             if name not in names and name not in mason:
                 continue
             # Only explicit per-tool policies are preserved and repaired here.
-            # A global default without a backend for this tool resolves to Auto
-            # during provider selection, so it is an explained exception rather
-            # than a blocking incompatibility.
             if name not in overrides:
                 continue
             policy = overrides[name]
@@ -619,7 +641,7 @@ class ManagerUI:
             deps = renorm_deps.Dependencies(self.app)
             required = self._required(config)
             required_mason = {name for name in required if name in deps.mason}
-            return renorm_maintenance.prune_plan(deps, required, required_mason)
+            return renorm_maintenance.prune_plan(deps, required, required_mason, config)
         except (OSError, RuntimeError, sp.SubprocessError):
             return ([], [], [])
 
@@ -910,6 +932,9 @@ class ManagerUI:
     def _overview_blocks(self):
         if self._render_read and self.status is None and self.status_error is None:
             def read():
+                if not self._validation_ready:
+                    self._validate_context()
+                    self._validation_ready = True
                 status = renorm_maintenance.status(self.app)
                 return status, self._measure_sizes(status)
             try:
@@ -1300,7 +1325,9 @@ class ManagerUI:
             return [self._status_block("Diagnostics have not been run.", "warning"),
                     self._block("blank"),
                     self._block("action", label="Run Diagnostics",
-                                action="diagnostics-run", button=True)]
+                                action="diagnostics-run", button=True),
+                    self._block("action", label="Recheck Dependencies",
+                                action="diagnostics-recheck", button=True)]
         code, output, summary = self._diagnostics
         status = self._status() or {}
         python = status.get("python", {})
@@ -1365,13 +1392,15 @@ class ManagerUI:
                              "Manager does not offer an unverified automatic recovery."))
         blocks.append(self._block("blank"))
         blocks.append(self._block(
-            "note", text="Use Packages to inspect, repair or uninstall an individual "
-                         "tool; maintenance operations only act across the environment."))
+            "note", text="Use Packages to inspect providers, choose Private or Shared, "
+                         "and review supported repair actions."))
         blocks.append(self._block("blank"))
         blocks.append(self._block("action", label="View Full Output",
                                   action="diagnostics-output", button=True))
         blocks.append(self._block("action", label="Run Again",
                                   action="diagnostics-run", button=True))
+        blocks.append(self._block("action", label="Recheck Dependencies",
+                                  action="diagnostics-recheck", button=True))
         return blocks
 
     def _maintenance_duplicates_blocks(self):
@@ -2433,6 +2462,8 @@ class ManagerUI:
             ])
         elif action == "diagnostics-output":
             self._show_diagnostics_output()
+        elif action == "diagnostics-recheck":
+            self._recheck_validation()
         elif action == "diagnostics-run":
             self._draw("Running diagnostics…")
             self._screen.refresh()
@@ -3275,7 +3306,7 @@ class ManagerUI:
                     lines.append(("body", "Keep managed Mason " + name))
         if manual:
             lines.append(("section", "Keep Dependencies"))
-            lines.append(("hint", "Manual or unverified Mason packages are retained: "
+            lines.append(("hint", "Unverifiable Mason packages are retained: "
                                   + ", ".join(manual)))
         if error:
             lines.append(("warning", "Plan unavailable: " + error))

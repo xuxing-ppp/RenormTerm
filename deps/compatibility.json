@@ -32,6 +32,5 @@
   "rg": {"interfaces": [[["--help"], ["--files", "--json"]]]},
   "fd": {"aliases": ["fdfind"], "interfaces": [[["--help"], ["--hidden"]]]},
   "zoxide": {"interfaces": [[["init", "--help"], ["shell"]]]},
-  "unzip": {"version": "-v"},
   "chktex": {"version": "--version"}
 }
