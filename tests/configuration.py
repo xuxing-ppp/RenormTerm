@@ -510,7 +510,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(self.catalog.normalized(config)["dependencies"]["overrides"],
                          {"typst": "shared"})
 
-    def test_configuration_rejects_unsupported_policy_and_omits_default_override(self):
+    def test_configuration_rejects_unsupported_policy_and_retains_explicit_default(self):
         options = SimpleNamespace(preset=None, feature=[], language=[], component=[],
                                   dep=[("tmux", "private")], update=False, local=False,
                                   dry_run=True)
@@ -520,7 +520,7 @@ class ConfigurationTests(unittest.TestCase):
                                   dep=[("typst", "private")], update=False, local=False,
                                   dry_run=True)
         config = from_options(self.app, options)
-        self.assertNotIn("typst", config["dependencies"]["overrides"])
+        self.assertEqual(config["dependencies"]["overrides"]["typst"], "private")
         with patch.object(renorm_deps.host, "DARWIN", True):
             options = SimpleNamespace(preset=None, feature=[], language=[], component=[],
                                       dep=[("zellij", "shared")], update=False, local=False,

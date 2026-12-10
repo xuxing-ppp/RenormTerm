@@ -259,8 +259,8 @@ Only tracked, allowlisted files are included. `git add` a new file and list it
 in `scripts/release-files.txt` before building. Editing source does not affect the running
 managed application; only an explicit deploy does. A pure application change
 reuses the private runtime. `--dry-run`, `--yes`, `--non-interactive`,
-`--interactive` and installer options such as `--preset`, `--shared`,
-`--private`, `--manual`, `--dep`, `--feature`, `--language`, `--component`,
+`--interactive` and installer options such as `--preset`,
+`--dependency-mode`, `--dep`, `--feature`, `--language`, `--component`,
 `--archives` and `--pilot` are forwarded. `--archive`, `--version` and
 `--upgrade` are selected by the wrapper and cannot be passed through.
 
@@ -273,18 +273,34 @@ still use the existing managed transactions.
 ## Install strategies
 
 ```bash
-./bin/renorm manage install
-./bin/renorm manage install --dep lazygit=shared --dry-run
+./bin/renorm manage install --dependency-mode auto --dry-run
+./bin/renorm manage install --dependency-mode private --dry-run
+./bin/renorm manage install --dependency-mode advanced --dep lazygit=shared --dry-run
 ```
 
-Private is the default for a tool with a RenormTerm release or Mason package;
-Shared is the default for other tools. Available choices depend on the platform
-and each tool's compatibility. Existing saved policies are retained, and
-Manager Packages can set Private or Shared for an individual tool.
+Dependency installation modes plan the initial selection; the configuration
+stores only the resulting concrete Private/Shared policies.
 
-Shared means a compatible user-owned installation. RenormTerm verifies and
-executes it but never installs, updates, relocates or removes it. Private means
-a pinned RenormTerm release or an owned Mason package.
+| Mode | Behaviour |
+| --- | --- |
+| Auto | Reuse a compatible Shared installation when supported, otherwise install Private. Shared-only tools remain Shared. This is the default for new installations. |
+| Private | Prefer Private wherever Private is supported; shared-only tools remain Shared. |
+| Advanced | Use the Auto plan, then apply `--dep NAME=shared\|private` adjustments. |
+
+Interactive installations prompt for the mode on a terminal; Advanced then
+offers a per-dependency adjustment prompt (leave blank to keep Auto). On a
+terminal, an explicit `--dependency-mode auto` or `private` skips the mode
+prompt, while `advanced` opens the adjustment prompts unless `--dep` is also
+given. `--dep` or `--yes` skips the prompts; without a terminal the run is
+non-interactive.
+
+Private is the only option for tools with no supported Shared backend, such as
+Zellij on macOS. Shared means a compatible user-owned installation. RenormTerm
+verifies and executes it but never installs, updates, relocates or removes it.
+Private means a pinned RenormTerm release or an owned Mason package. Existing
+saved policies are retained by later installs, repairs, updates, deployments
+and application upgrades; only dependencies without an established policy use
+Auto planning. Manager Packages can set Private or Shared for an individual tool.
 
 ## Validation, Recheck and feature availability
 
@@ -356,10 +372,11 @@ configuration lives at `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/config.json
 | Private | Uses a pinned RenormTerm release or owned Mason package. |
 | Shared | Reuses a compatible external tool. RenormTerm never installs, updates, relocates or removes Shared software. |
 
-Use `--dep NAME=shared|private` to override individual tools. Unsupported,
-missing or unjustified overrides are rejected or removed during configuration
-validation. For an unattended install that adds dependencies, pass an explicit
-preset or selection override.
+Use `--dep NAME=shared|private` to override individual tools. Unsupported or
+unknown overrides are rejected during configuration validation; explicit
+policies are retained, including when they match the catalog default. For an
+unattended install that adds dependencies, pass an explicit preset, a
+dependency mode, or a per-tool override.
 
 For C/C++ support, a Shared clangd 21 or newer is validated against C and C++
 compilation databases. This includes Xcode or Homebrew LLVM on macOS and

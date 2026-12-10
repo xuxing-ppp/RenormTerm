@@ -594,15 +594,30 @@ class Dependencies:
             return not (host.DARWIN and name == "zellij")
         return False
 
+    def shared_available(self, name):
+        """Return whether the first eligible Shared candidate is compatible.
+
+        PATH precedence is preserved: an incompatible first candidate is not
+        skipped in favour of a later installation.
+        """
+        for path in self.shared_candidates(name):
+            try:
+                version, error = self.check(name, path)
+            except (OSError, RuntimeError, sp.SubprocessError) as failure:
+                return False, f"{path}: {failure}"
+            if error:
+                return False, f"{path}: {error}"
+            return True, ""
+        return False, "no compatible Shared installation is installed"
+
     def normalized_config(self, config):
-        """Validate and remove overrides that merely restate the default."""
+        """Validate overrides, including explicit policies equal to the default."""
         overrides = (config.get("dependencies") or {}).get("overrides") or {}
         result = {}
         for name, policy in overrides.items():
             if not self.policy_supported(name, policy):
                 raise RuntimeError(f"{name}: the {policy} policy is not supported")
-            if policy != self.default_policy(name):
-                result[name] = policy
+            result[name] = policy
         normalized = dict(config)
         normalized["dependencies"] = {"overrides": result}
         return normalized

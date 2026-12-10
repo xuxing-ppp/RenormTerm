@@ -42,8 +42,8 @@ Usage: install.sh [--version VERSION | --archive PATH] [--dry-run] [--upgrade]
                   [--interactive | --yes | --non-interactive] [installer options]
 
 Defaults to the latest stable GitHub Release. --archive requires a matching
-.tar.gz.sha256 file. Installer options include --preset, --dep, --feature,
---language, --component, --archives, --local, --pilot and --migrate-legacy.
+.tar.gz.sha256 file. Installer options include --preset, --dependency-mode, --dep,
+--feature, --language, --component, --archives, --local, --pilot and --migrate-legacy.
 HELP
             exit 0
             ;;

@@ -157,6 +157,12 @@ class MaintenanceTests(unittest.TestCase):
     def deps(self):
         return renorm_deps.Dependencies(self.app)
 
+    def dependency_options(self, config, mode=None, dep=(), dry_run=True):
+        return SimpleNamespace(config_data=config, update=False, local=False, dry_run=dry_run,
+                               mode=None, dependency_mode=mode, dep=list(dep), preset=None,
+                               feature=[], language=[], component=[], archives=None,
+                               prune_unused_private=False)
+
     def receipt(self, name, version="0.17.6"):
         package = self.app.RUNTIME_DATA / "mason/packages" / name
         package.mkdir(parents=True)
@@ -173,6 +179,66 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse(deps.mason_record("ruff"))
         deps.sync_mason_records(["ruff"], before={})
         self.assertTrue(deps.mason_record("ruff"))
+
+    def test_status_reports_coexistence_and_termpdf_version_without_false_availability(self):
+        report = {
+            "configuration": {"path": "/tmp/config.json", "preset": "custom",
+                              "source": "default", "features": [], "components": []},
+            "python": {},
+            "tools": [
+                {"name": "termpdf", "installed": True, "version": "unavailable",
+                 "source": "Official Release", "backend": "Private",
+                 "ownership": "renormterm", "path": "/tmp/termpdf", "policy": "private",
+                 "used_by": []},
+                {"name": "missing-tool", "installed": False, "version": "unavailable",
+                 "used_by": []},
+            ],
+            "duplicates": [{"name": "fzf", "candidates": [
+                {"source": "private", "path": "/tmp/private/fzf", "backend": "Official Release"},
+                {"source": "shared", "path": "/tmp/shared/fzf", "backend": "Official Release"},
+            ]}],
+            "unused_private": [],
+            "mason": {"managed_unused": [], "manual": [], "required": []},
+            "shared": [], "missing": [], "missing_mason": [],
+        }
+        maintenance.print_status(report)
+        output = sys.stdout.getvalue()
+        self.assertIn("termpdf: version unavailable |", output)
+        self.assertNotIn("termpdf: unavailable", output)
+        self.assertIn("missing-tool: not installed", output)
+        self.assertIn("Dependency coexistence: fzf has multiple copies", output)
+        self.assertNotIn("--migrate", output)
+
+    def test_doctor_reports_core_validation_errors_and_coexistence(self):
+        error = "nvim: simulated core validation failure"
+        report = {
+            "duplicates": [{"name": "fzf", "candidates": [
+                {"source": "private", "path": "/tmp/private/fzf", "backend": "Official Release"},
+                {"source": "shared", "path": "/tmp/shared/fzf", "backend": "Official Release"},
+            ]}],
+            "unused_private": [],
+            "mason": {"managed_unused": [], "manual": []},
+            "update": {"refresh_private": [], "refresh_shared": []},
+        }
+        with patch.object(self.app.renorm_validation, "validate_startup",
+                          side_effect=RuntimeError(error)), \
+                patch.object(self.app.host, "diagnose_processes", return_value=set(), create=True), \
+                patch.object(maintenance, "_status_with_duplicates", return_value=report):
+            code = self.app.doctor()
+        output = sys.stdout.getvalue()
+        self.assertIn("Dependency validation: error", output)
+        self.assertIn("Dependency validation error: " + error, output)
+        self.assertIn("Dependency coexistence: fzf has multiple copies", output)
+        self.assertNotIn("--migrate", output)
+        self.assertNotEqual(code, 0)
+
+    def test_validation_failure_alone_marks_doctor_failed(self):
+        self.assertTrue(self.app.validation_failed(
+            {"status": "error", "core_errors": ["nvim: missing"]}))
+        self.assertFalse(self.app.validation_failed(
+            {"status": "ok", "core_errors": [],
+             "unavailable": ["feature.typst_preview"]}))
+        self.assertFalse(self.app.validation_failed(None))
 
     def test_status_reports_duplicates_and_protects_manual_mason(self):
         config = self.save_config("document_preview")
@@ -639,7 +705,7 @@ class MaintenanceTests(unittest.TestCase):
                 patch.object(renorm_deps.Dependencies, "unpack", unpack):
             maintenance.apply_migration(self.app, plan)
         config = renorm_config.load(self.app, self.catalog)
-        self.assertNotIn("typst", config["dependencies"]["overrides"])
+        self.assertEqual(config["dependencies"]["overrides"].get("typst"), "private")
         self.assertTrue((self.app.RUNTIME_DATA / "tools/typst/typst").is_file())
         self.assertTrue(shared.is_file())
         self.assertEqual(self.deps().saved()["selected"]["typst"],
@@ -1402,6 +1468,199 @@ with patch.object(Path, "rename", interrupted):
         self.assertEqual(selected["typst"], private)
         self.assertNotIn("typst", actions)
 
+    def dependency_plan_with(self, config, *, mode=None, dep=(), shared=(), base=None,
+                            names=("nvim", "fzf"), base_names=("nvim",), provided=True,
+                            dry_run=True):
+        capabilities = {"nvim": {"private", "shared"}, "fzf": {"shared"},
+                        "zellij": {"private"}}
+
+        def supported(_self, name, policy):
+            return policy in capabilities.get(name, set())
+
+        def shared_available(_self, name):
+            return (name in shared,
+                    "" if name in shared else "no compatible Shared installation is installed")
+
+        captured = {}
+
+        def scan(_self, *args, **kwargs):
+            policies = kwargs.get("policies") or {}
+            captured["policies"] = dict(policies)
+            return ({name: Path("/shared") / name for name in kwargs.get("names", ())
+                     if policies.get(name) == "shared" and name in shared}, set())
+
+        def required(_catalog, cfg, _platform):
+            if cfg is config:
+                return set(names)
+            if base is not None and cfg is base:
+                return set(base_names)
+            return set()
+
+        options = self.dependency_options(config, mode, dep, dry_run=dry_run)
+        if not provided:
+            options.config_data = None
+        with patch.object(renorm_deps.Dependencies, "policy_supported", supported), \
+                patch.object(renorm_deps.Dependencies, "shared_available", shared_available), \
+                patch.object(renorm_deps.Dependencies, "scan", scan), \
+                patch.object(renorm_config.Catalog, "required_tools", required), \
+                patch.object(renorm_config, "load", return_value=base), \
+                patch.object(renorm_config, "from_options", return_value=config), \
+                redirect_stdout(io.StringIO()) as output:
+            result = self.app.dependency_plan(options)
+        return result, captured, output.getvalue()
+
+    def test_auto_mode_reuses_shared_then_falls_back_to_private(self):
+        config = self.catalog.default_config()
+        (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+            config, mode="auto", shared={"nvim", "fzf"})
+        self.assertEqual(captured["policies"], {"fzf": "shared", "nvim": "shared"})
+        self.assertEqual(actions, {})
+        self.assertIn("Reused Shared: fzf, nvim", output)
+        self.assertEqual(policy["overrides"], {"fzf": "shared", "nvim": "shared"})
+
+        config = self.catalog.default_config()
+        (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+            config, mode="auto", shared={"fzf"})
+        self.assertEqual(captured["policies"], {"fzf": "shared", "nvim": "private"})
+        self.assertEqual(actions["nvim"][0], "private")
+        self.assertIn("New Private: nvim", output)
+        self.assertEqual(policy["overrides"]["nvim"], "private")
+
+    def test_auto_mode_reuses_a_compatible_shared_mason_tool(self):
+        config = self.catalog.default_config()
+
+        def provider(_self, name, policy):
+            return {"policy": policy, "provider": "shared" if policy == "shared" else "private",
+                    "private": None, "shared": f"/shared/{name}", "version": "1.0",
+                    "label": name, "reason": "", "install": False}
+
+        with patch.object(renorm_config.Catalog, "required_tools",
+                          lambda _catalog, _config, _platform: {"ruff"}), \
+                patch.object(renorm_config, "load", return_value=None), \
+                patch.object(renorm_deps.Dependencies, "mason_provider", provider), \
+                patch.object(renorm_deps.Dependencies, "scan", return_value=({}, set())), \
+                redirect_stdout(io.StringIO()) as output:
+            _deps, selected, actions, policy = self.app.dependency_plan(
+                self.dependency_options(config, "auto"))
+        self.assertEqual(policy["overrides"]["ruff"], "shared")
+        self.assertNotIn("ruff", actions)
+        self.assertIn("Reused Shared: ruff", output.getvalue())
+
+    def test_interactive_install_offers_modes_and_advanced_adjustments(self):
+        config = self.catalog.default_config()
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+                patch("builtins.input", side_effect=["1", "y"]):
+            (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+                config, shared={"nvim", "fzf"}, dry_run=False)
+        self.assertEqual(policy["overrides"], {"fzf": "shared", "nvim": "shared"})
+
+        config = self.catalog.default_config()
+        prompts = []
+
+        def answer(prompt):
+            prompts.append(prompt)
+            if "Mode" in prompt:
+                return "3"
+            if "Apply" in prompt:
+                return "y"
+            if "fzf" in prompt:
+                return ""
+            return "p"
+
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+                patch("builtins.input", side_effect=answer):
+            (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+                config, shared={"nvim", "fzf"}, dry_run=False)
+        self.assertEqual(policy["overrides"], {"fzf": "shared", "nvim": "private"})
+        self.assertEqual(actions["nvim"][0], "private")
+        self.assertTrue(any("Mode" in prompt for prompt in prompts))
+
+    def test_unattended_auto_plan_has_no_prompt(self):
+        config = self.catalog.default_config()
+        (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+            config, mode="auto", shared={"fzf"}, dry_run=False)
+        self.assertEqual(actions["nvim"][0], "private")
+
+    def test_private_mode_prefers_private_and_keeps_shared_only_shared(self):
+        config = self.catalog.default_config()
+        (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+            config, mode="private", shared={"nvim", "fzf"})
+        self.assertEqual(captured["policies"], {"fzf": "shared", "nvim": "private"})
+        self.assertEqual(actions["nvim"][0], "private")
+        self.assertIn("New Private: nvim", output)
+
+    def test_advanced_mode_applies_explicit_overrides_without_prompts(self):
+        config = self.catalog.default_config()
+        (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+            config, mode="advanced", dep=[("nvim", "shared")], shared=set())
+        self.assertEqual(captured["policies"]["nvim"], "shared")
+        self.assertEqual(actions["nvim"][0], "manual")
+        self.assertIn("Missing Shared (prepare manually): fzf, nvim", output)
+        self.assertIn("install a compatible version yourself", output)
+        self.assertNotIn("private", {method for method, _ in actions.values()})
+
+    def test_private_only_and_shared_only_restrictions(self):
+        config = self.catalog.default_config()
+        (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+            config, mode="auto", shared={"fzf"}, names=("zellij", "fzf"),
+            base_names=())
+        self.assertEqual(captured["policies"], {"fzf": "shared", "zellij": "private"})
+        self.assertEqual(actions["zellij"][0], "private")
+
+    def test_established_policies_are_not_switched_by_availability(self):
+        base = self.catalog.default_config()
+        base["dependencies"]["overrides"] = {"nvim": "private"}
+        config = self.catalog.default_config()
+        config["dependencies"]["overrides"] = {"nvim": "private"}
+        (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+            config, base=base, shared={"nvim"}, provided=False)
+        self.assertEqual(captured["policies"]["nvim"], "private")
+
+        base = self.catalog.default_config()
+        base["dependencies"]["overrides"] = {"nvim": "shared"}
+        config = self.catalog.default_config()
+        config["dependencies"]["overrides"] = {"nvim": "shared"}
+        (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+            config, base=base, shared=set())
+        self.assertEqual(captured["policies"]["nvim"], "shared")
+        self.assertEqual(actions["nvim"][0], "manual")
+
+    def test_explicit_auto_replans_established_policies(self):
+        base = self.catalog.default_config()
+        base["dependencies"]["overrides"] = {"nvim": "private"}
+        config = self.catalog.default_config()
+        config["dependencies"]["overrides"] = {"nvim": "private"}
+        (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+            config, mode="auto", base=base, shared={"nvim"})
+        self.assertEqual(captured["policies"]["nvim"], "shared")
+        self.assertIn("Dependency plan: auto", output)
+
+    def test_established_selection_without_override_is_preserved(self):
+        self.selection({"nvim": "/shared/nvim"})
+        base = self.catalog.default_config()
+        config = self.catalog.default_config()
+        (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+            config, base=base, shared={"nvim"}, provided=False)
+        self.assertEqual(captured["policies"]["nvim"], "shared")
+
+        self.selection({"nvim": "tools/nvim/nvim-macos-arm64/bin/nvim"})
+        base = self.catalog.default_config()
+        config = self.catalog.default_config()
+        (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+            config, base=base, shared={"nvim"}, provided=False)
+        self.assertEqual(captured["policies"]["nvim"], "private")
+
+    def test_new_dependency_uses_auto_and_persists_concrete_policy(self):
+        base = self.catalog.default_config()
+        base["dependencies"]["overrides"] = {"nvim": "private"}
+        config = self.catalog.default_config()
+        config["dependencies"]["overrides"] = {"nvim": "private"}
+        (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+            config, base=base, base_names=("nvim",), names=("nvim", "fzf"),
+            shared={"fzf"})
+        self.assertEqual(captured["policies"], {"fzf": "shared", "nvim": "private"})
+        self.assertEqual(policy["overrides"], {"fzf": "shared", "nvim": "private"})
+
     def test_update_does_not_switch_a_missing_private_tool_to_shared(self):
         config = self.save_config("document_preview")
         self.selection({"typst": "tools/typst/typst"})
@@ -1935,6 +2194,8 @@ with patch.object(Path, "rename", interrupted):
             mason_owned=lambda name, packages=None: name == "ruff",
             mason_unknown=lambda: [],
             encode=lambda path: str(path),
+            policy_supported=lambda name, policy: policy == "shared",
+            shared_available=lambda name: (True, ""),
             policy_resolution=lambda config, name, capabilities=None: {
                 "effective": "auto"},
         )

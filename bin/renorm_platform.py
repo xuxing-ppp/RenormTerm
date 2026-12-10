@@ -94,7 +94,7 @@ def diagnose_processes(env, manager, *, config=None, validation=None):
 
     if not MANAGED:
         print("Managed workspaces: available (normal Close"
-              + (", persistent terminals)" if state != "disabled" else ")"))
+              + (", persistent terminals)" if state == "available" else ")"))
         if state == "disabled":
             print("Stop and Forget: clear project recovery records; detached processes can continue")
         else:

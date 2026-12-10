@@ -2970,7 +2970,11 @@ def print_status(report):
         print("Python runtime: unavailable | " + runtime["error"])
     for tool in report["tools"]:
         if tool.get("installed"):
-            detail = (f"{tool.get('version', 'unavailable')} | {tool.get('source', 'unknown')}"
+            version = str(tool.get("version") or "").strip()
+            if not version or version.lower() in ("unavailable", "unknown", "not installed",
+                                                 "unverified"):
+                version = "version unavailable"
+            detail = (f"{version} | {tool.get('source', 'unknown')}"
                       f" | backend {tool.get('backend', 'External')}"
                       f" | {tool.get('ownership', 'unknown')} | {tool.get('path', '')}")
         else:
@@ -2980,10 +2984,7 @@ def print_status(report):
               + (f" | used by: {', '.join(tool['used_by'])}" if tool["used_by"] else ""))
     for item in report["duplicates"]:
         sources = ", ".join(f"{entry['source']} {entry['path']}" for entry in item["candidates"])
-        print(f"Duplicate {item['name']}: {sources}")
-        if (not any(entry["backend"] == "Mason" for entry in item["candidates"])
-                and {"private", "shared"} <= {entry["source"] for entry in item["candidates"]}):
-            print(f"  renorm manage deps --migrate {item['name']}=shared|private")
+        print(f"Dependency coexistence: {item['name']} has multiple copies ({sources})")
     for item in report["unused_private"]:
         print(f"Unused private {item['name']}: {item['path']} ({item['size']} bytes)")
     for item in report["mason"]["managed_unused"]:

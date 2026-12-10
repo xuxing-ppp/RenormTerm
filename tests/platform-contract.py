@@ -230,6 +230,10 @@ assert termios.tcgetattr(0) == previous
             return next(line for line in output.getvalue().splitlines()
                         if line.startswith("Persistent terminals:"))
 
+        def workspace(output):
+            return next(line for line in output.getvalue().splitlines()
+                        if line.startswith("Managed workspaces:"))
+
         def no_probe(_name):
             raise AssertionError("tmux was probed while disabled")
 
@@ -237,12 +241,15 @@ assert termios.tcgetattr(0) == previous
         with patch.object(host, "MANAGED", False), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(host.diagnose_processes({}, fixture(no_probe), config=disabled), set())
         self.assertEqual(status(output), "Persistent terminals: disabled")
+        self.assertEqual(workspace(output), "Managed workspaces: available (normal Close)")
 
         enabled = {"version": 2, "features": {"persistent_terminals": True}}
         available = {"features": {"persistent_terminals": True}, "tools": {}}
         with patch.object(host, "MANAGED", False), redirect_stdout(io.StringIO()) as output:
             host.diagnose_processes({}, fixture(no_probe), config=enabled, validation=available)
         self.assertEqual(status(output), "Persistent terminals: available")
+        self.assertEqual(workspace(output),
+                         "Managed workspaces: available (normal Close, persistent terminals)")
 
         unavailable = {"features": {"persistent_terminals": False},
                        "tools": {"tmux": {"error": "tmux 3.0 is incompatible; requires >= 3.4"}}}
@@ -251,6 +258,7 @@ assert termios.tcgetattr(0) == previous
         self.assertEqual(status(output),
                          "Persistent terminals: unavailable "
                          "(tmux 3.0 is incompatible; requires >= 3.4)")
+        self.assertEqual(workspace(output), "Managed workspaces: available (normal Close)")
         self.assertNotIn("not installed", status(output))
 
     @unittest.skipUnless(host.DARWIN, "Darwin capability status")

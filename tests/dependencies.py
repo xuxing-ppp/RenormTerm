@@ -596,6 +596,21 @@ class DependencyTests(unittest.TestCase):
                                             self.deps.releases["fzf"], "shared", set())
         self.assertEqual(method, "manual")
 
+    def test_shared_availability_stops_at_the_first_incompatible_candidate(self):
+        bad, good = Path("/first/fzf"), Path("/later/fzf")
+        checked = []
+
+        def check(_name, path, env=None):
+            checked.append(path)
+            return ("", "incompatible") if path == bad else ("fzf 0.75.0", "")
+
+        with patch.object(self.deps, "shared_candidates", return_value=[bad, good]), \
+                patch.object(self.deps, "check", side_effect=check):
+            available, reason = self.deps.shared_available("fzf")
+        self.assertFalse(available)
+        self.assertIn("incompatible", reason)
+        self.assertEqual(checked, [bad])
+
     def test_default_policy_is_private_when_supported_else_shared(self):
         fallback = {"shared": True, "private": False,
                     "shared_backend": False, "private_backend": False,
