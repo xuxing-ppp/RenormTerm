@@ -37,11 +37,14 @@ function M.setup()
       end
     end,
   })
-  vim.lsp.config("tinymist", { settings = {
-    formatterMode = "typstyle",
-    exportPdf = "never",
-    outputPath = require("renorm.preview").export_dir() .. "/$dir/$name",
-  } })
+  vim.lsp.config("tinymist", {
+    root_dir = require("renorm.project").root(),
+    settings = {
+      formatterMode = "typstyle",
+      exportPdf = "never",
+      outputPath = require("renorm.preview").export_dir() .. "/$dir/$name",
+    },
+  })
   vim.lsp.config("ruff", { on_attach = function(client) client.server_capabilities.hoverProvider = false end })
   vim.lsp.config("clangd", { filetypes = { "c", "cpp", "objc", "objcpp", "cuda" } })
   local servers = require("renorm.features").lsp_servers()

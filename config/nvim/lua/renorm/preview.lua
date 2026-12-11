@@ -1030,10 +1030,10 @@ function M.open(path, mode, record)
   end
 
   local project = require("renorm.project")
-  local root = vim.fs.root(path, ".git")
-  if not root then
-    root = project.contains(path) and project.root() or vim.fs.dirname(path)
-  end
+  -- Tinymist expands $dir relative to the client's root_dir, which is the
+  -- workspace root configured above. Keep the same root here so both sides
+  -- derive one export path for root-level and nested documents.
+  local root = project.contains(path) and project.root() or vim.fs.dirname(path)
   sequence = sequence + 1
   current = { key = key, path = path, backend = backend, dir = preview_dir() .. "/" .. sequence,
     root = root, order = sequence,
