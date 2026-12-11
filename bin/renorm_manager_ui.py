@@ -722,8 +722,17 @@ class ManagerUI:
         self._stage_policy(name, target)
 
     def _stage_policy(self, name, policy):
+        default = self._deps().default_policy(name)
         overrides = self.stage["dependencies"]["overrides"]
-        if policy == self._deps().default_policy(name):
+        if policy == (overrides.get(name) or default):
+            self._set_notice(f"{name}: {policy} (unchanged)", "hint")
+            return
+        base_overrides = self.base_config["dependencies"]["overrides"]
+        base = base_overrides.get(name) or default
+        if policy == base and base_overrides.get(name) is not None:
+            # Restore the original explicit override when reverting a change.
+            overrides[name] = policy
+        elif policy == default:
             overrides.pop(name, None)
         else:
             overrides[name] = policy
@@ -759,9 +768,10 @@ class ManagerUI:
                     result["components"].append((f"{language['name']} {role.upper()}", after))
         base_overrides = self.base_config["dependencies"].get("overrides", {})
         staged_overrides = self.stage["dependencies"].get("overrides", {})
+        default_policy = self._deps().default_policy
         for name in sorted(base_overrides.keys() | staged_overrides.keys()):
-            before = base_overrides.get(name)
-            after = staged_overrides.get(name)
+            before = base_overrides.get(name) or default_policy(name)
+            after = staged_overrides.get(name) or default_policy(name)
             if before != after:
                 result["policies"].append((name, before, after))
         if self.base_config.get("python") != self.stage.get("python"):
@@ -1363,8 +1373,9 @@ class ManagerUI:
         if record.get("kind") == "python":
             staged = bool(record.get("staged_python"))
         else:
-            staged = (self.base_config["dependencies"]["overrides"].get(name)
-                      != self.stage["dependencies"]["overrides"].get(name))
+            default = self._deps().default_policy(name)
+            staged = ((self.base_config["dependencies"]["overrides"].get(name) or default)
+                      != (self.stage["dependencies"]["overrides"].get(name) or default))
             if record["applied_required"] != record["staged_required"]:
                 staged = True
                 staged_field = 0
@@ -3431,7 +3442,8 @@ class ManagerUI:
     # -- apply flows -------------------------------------------------------
 
     def _review_label(self):
-        if (not self._dirty() and self.base_snapshot is not None and self.detail is None
+        if (self._pending_changes() == 0 and self.base_snapshot is not None
+                and self.detail is None
                 and self.section in (("maintenance", "update"), ("maintenance", "clean"),
                                      ("maintenance", "uninstall"))):
             return "Review Maintenance"
@@ -3455,6 +3467,9 @@ class ManagerUI:
         return self.plan_cache[key]
 
     def _config_review(self):
+        if self.base_snapshot is not None and self._pending_changes() == 0:
+            self._set_notice("No pending changes", "hint")
+            return
         prune = False
         private, mason, manual = self._prune_items(self.stage)
         can_prune = bool(private or mason)
@@ -3571,7 +3586,7 @@ class ManagerUI:
             lines.append(("section", "Installation Policy Changes"))
             table = self._plain_table(
                 [("Tool", 22, 5), ("From", 12, 4), ("To", 12, 4)],
-                [[name, before or "Inherit", after or "Inherit"]
+                [[name, str(before).title(), str(after).title()]
                  for name, before, after in diff["policies"]], table_width)
             lines.extend(("pre", line) for line in table)
         suggestions = self._policy_suggestions(self.stage)

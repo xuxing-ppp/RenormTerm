@@ -2192,7 +2192,7 @@ Keep manually installed Mason packages: ruff
         self.assertTrue(any(role == "warning" and ui._glyph("●", "*") in text
                             for _y, _x, text, role in calls))
 
-    def test_review_apply_is_disabled_without_staged_or_derived_config(self):
+    def test_review_requires_pending_or_derived_configuration(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
@@ -2205,20 +2205,25 @@ Keep manually installed Mason packages: ruff
         with patch.object(ui, "_review", side_effect=review), \
                 patch.object(ui, "_prune_items", return_value=([], [], [])):
             ui._config_review()
-        self.assertFalse(captured["apply"](False))
+        self.assertEqual(captured, {})
+        self.assertIn("No pending changes", ui.notice)
+
         ui.base_snapshot = None
         with patch.object(ui, "_review", side_effect=review), \
                 patch.object(ui, "_prune_items", return_value=([], [], [])), \
                 patch.object(ui, "_config_plan", return_value=({"blockers": []}, None)):
             ui._config_review()
             self.assertTrue(captured["apply"](False))
+
         ui.base_snapshot = b"{}"
+        ui.stage["dependencies"]["overrides"]["pandoc"] = "shared"
+        captured = {}
         with patch.object(ui, "_review", side_effect=review), \
                 patch.object(ui, "_prune_items", return_value=(["pandoc"], [], [])), \
                 patch.object(ui, "_config_plan", return_value=({"blockers": []}, None)):
             ui._config_review()
             self.assertTrue(captured["apply"](True))
-            self.assertFalse(captured["apply"](False))
+            self.assertTrue(captured["apply"](False))
 
     def test_diagnostics_derived_configuration_is_informational(self):
         from renorm_manager_ui import ManagerUI
@@ -2362,6 +2367,110 @@ Keep manually installed Mason packages: ruff
         reverted = ui._package_row(record)
         self.assertFalse(reverted.get("staged"))
         self.assertEqual(reverted["cells"][1], "Auto")
+
+    def test_staging_the_current_policy_is_a_no_op_and_revert_restores_override(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.base_config["dependencies"]["overrides"]["pandoc"] = "private"
+        ui.stage = json.loads(json.dumps(ui.base_config))
+        self.assertEqual(ui._deps().default_policy("pandoc"), "private")
+
+        ui._stage_policy("pandoc", "private")
+        self.assertEqual(ui.stage["dependencies"]["overrides"].get("pandoc"), "private")
+        self.assertEqual(ui._pending_changes(), 0)
+        self.assertIn("unchanged", ui.notice)
+
+        ui._stage_policy("pandoc", "shared")
+        self.assertEqual(ui.stage["dependencies"]["overrides"].get("pandoc"), "shared")
+        self.assertEqual(ui._pending_changes(), 1)
+        self.assertEqual(ui._config_diff()["policies"],
+                         [("pandoc", "private", "shared")])
+        with patch.object(ui, "_config_plan",
+                          return_value=({"output": "", "blockers": []}, None)):
+            lines = ui._config_review_lines(False, [], [], [], 100)
+        text = "\n".join(value for _role, value in lines)
+        self.assertIn("Installation Policy Changes", text)
+        self.assertIn("Private", text)
+        self.assertIn("Shared", text)
+        self.assertNotIn("Inherit", text)
+
+        ui._stage_policy("pandoc", "private")
+        self.assertEqual(ui.stage["dependencies"]["overrides"].get("pandoc"), "private")
+        self.assertEqual(ui._pending_changes(), 0)
+        self.assertEqual(ui._config_diff()["policies"], [])
+
+    def test_staging_default_policy_without_override_is_a_no_op(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.base_config["dependencies"]["overrides"].pop("pandoc", None)
+        ui.stage = json.loads(json.dumps(ui.base_config))
+        self.assertEqual(ui._deps().default_policy("pandoc"), "private")
+        ui._stage_policy("pandoc", "private")
+        self.assertNotIn("pandoc", ui.stage["dependencies"]["overrides"])
+        self.assertEqual(ui._pending_changes(), 0)
+
+    def test_cycle_policy_reverts_to_the_original_override_without_pending_change(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.base_config["dependencies"]["overrides"]["pandoc"] = "private"
+        ui.stage = json.loads(json.dumps(ui.base_config))
+        self.assertIn("shared", ui._policy_options("pandoc"))
+        ui._cycle_policy("pandoc")
+        self.assertEqual(ui.stage["dependencies"]["overrides"].get("pandoc"), "shared")
+        self.assertEqual(ui._pending_changes(), 1)
+        ui._cycle_policy("pandoc")
+        self.assertEqual(ui.stage["dependencies"]["overrides"].get("pandoc"), "private")
+        self.assertEqual(ui._pending_changes(), 0)
+
+    def test_package_staged_marker_uses_resolved_policy(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        record = {
+            "name": "pandoc", "label": "Pandoc", "kind": "package", "category": "optional",
+            "supported": True, "applied_required": True, "staged_required": True,
+            "installed": True, "source": "private", "backend": "Official Release",
+            "ownership": "renormterm", "version": "3.14", "status": "installed",
+            "status_label": "Installed", "retained_manual": False,
+            "policy": {"configured": "private", "effective": "private", "explicit": True,
+                       "exception": None, "capabilities": {}},
+        }
+        ui.base_config["dependencies"]["overrides"]["pandoc"] = "private"
+        ui.stage = json.loads(json.dumps(ui.base_config))
+        self.assertFalse(ui._package_row(record).get("staged"))
+        ui.stage["dependencies"]["overrides"].pop("pandoc")
+        self.assertFalse(ui._package_row(record).get("staged"))
+        ui.stage["dependencies"]["overrides"]["pandoc"] = "shared"
+        self.assertTrue(ui._package_row(record).get("staged"))
+
+    def test_config_review_does_not_open_without_pending_changes(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.base_config["dependencies"]["overrides"]["pandoc"] = "private"
+        ui.stage = json.loads(json.dumps(ui.base_config))
+        self.assertEqual(ui._pending_changes(), 0)
+        called = []
+        with patch.object(ui, "_review", side_effect=lambda *args, **kwargs: called.append(1)):
+            ui._config_review()
+        self.assertEqual(called, [])
+        self.assertIn("No pending changes", ui.notice)
+
+    def test_maintenance_review_label_ignores_representation_only_differences(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.section = ("maintenance", "update")
+        ui.detail = None
+        ui.base_config["dependencies"]["overrides"]["pandoc"] = "private"
+        ui.stage = json.loads(json.dumps(ui.base_config))
+        ui.stage["dependencies"]["overrides"].pop("pandoc")
+        self.assertTrue(ui._dirty())
+        self.assertEqual(ui._pending_changes(), 0)
+        self.assertEqual(ui._review_label(), "Review Maintenance")
 
     def test_pending_language_marker_uses_component_diff(self):
         from renorm_manager_ui import ManagerUI
