@@ -251,6 +251,8 @@ class ManagerUI:
         while True:
             if self._drain_duplicate_events():
                 redraw = True
+            if self._schedule_duplicate_validation():
+                redraw = True
             if self._query_wake:
                 self._query_wake = False
                 redraw = True
@@ -370,10 +372,14 @@ class ManagerUI:
             return None
         return self.QUERY_TIMEOUT
 
-    def _read_query(self, key, read):
-        if not self._render_read:
+    def _read_query(self, key, read, *, background=False):
+        if not self._render_read and not background:
             return read()
         self._drain_duplicate_events()
+        if (isinstance(key, tuple) and key and key[0] == "duplicates-validation"
+                and not self._duplicate_pending):
+            # The final event may have completed between scheduling and here.
+            return None
         if self._is_duplicate_query(self._query) and self._query[2].done():
             query = self._query
             self._query = None
@@ -409,6 +415,44 @@ class ManagerUI:
         self._query_started = time.monotonic()
         Thread(target=run, name="manager-query", daemon=True).start()
         raise QueryPending
+
+    def _schedule_duplicate_validation(self):
+        """Start one validation worker for the current request, from any page."""
+        if not self._duplicate_pending:
+            return False
+        key = ("duplicates-validation", self._duplicate_request)
+        if self._query:
+            # A different query owns the single Manager worker slot. The loop
+            # retries after it finishes.
+            if not self._is_duplicate_query(self._query):
+                return False
+            if self._query[1] != key or self._query[2].done():
+                return False
+        try:
+            self._read_query(key, self._validate_duplicate_candidates,
+                             background=True)
+        except QueryPending:
+            return bool(self._query and self._is_duplicate_query(self._query)
+                        and self._query[1] == key)
+        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+            self._duplicate_pending = False
+            self._set_notice("Candidate validation failed: " + str(error), "warning")
+            self._drain_duplicate_events()
+            return False
+        return True
+
+    def _cancel_duplicate_validation(self):
+        self._duplicate_request += 1
+        self._duplicate_pending = False
+        if self._is_duplicate_query(self._query):
+            # The current probe may still finish, but its events belong to an
+            # older request and are ignored. Release the UI query slot now.
+            self._query = None
+            self._query_started = 0.0
+            self._query_timeout_key = None
+            self._query_after = 0.0
+            self._query_wake = True
+        self._invalidate_duplicates()
 
     def _invalidate_duplicates(self):
         for key in list(self._rows_cache):
@@ -1691,6 +1735,7 @@ class ManagerUI:
         self._duplicate_pending = True
         self._rows_cache.clear()
         self._set_notice(f"Validating providers for {name}…")
+        self._schedule_duplicate_validation()
 
     def _maintenance_duplicates_blocks(self):
         inventory = self._inventory()
@@ -1700,20 +1745,7 @@ class ManagerUI:
         if not matches:
             return [self._status_block("No duplicate installations detected.", "ok")]
         if self._duplicate_pending:
-            try:
-                self._read_query(
-                    ("duplicates-validation", self._duplicate_request),
-                    self._validate_duplicate_candidates)
-            except QueryPending:
-                pass
-            except QueryTimedOut:
-                raise
-            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-                self._duplicate_pending = False
-                self._set_notice("Candidate validation failed: " + str(error), "warning")
-                self._drain_duplicate_events()
-            else:
-                self._drain_duplicate_events()
+            self._schedule_duplicate_validation()
         deps = renorm_deps.Dependencies(self.app)
         columns = [("Tool", 16, 5), ("Source", 10, 4), ("Version", 12, 3),
                    ("State", 9, 3), ("Compatibility", 26, 2)]
@@ -3477,10 +3509,9 @@ class ManagerUI:
             self._invalidate_duplicates()
             self._set_notice("Validating candidate installations…" if candidates
                              else "No candidate installations to validate")
+            self._schedule_duplicate_validation()
         elif action == "duplicates-cancel":
-            self._duplicate_request += 1
-            self._duplicate_pending = False
-            self._invalidate_duplicates()
+            self._cancel_duplicate_validation()
             self._set_notice("Cancellation requested; the current candidate may still finish",
                              "warning")
         elif action == "uninstall":

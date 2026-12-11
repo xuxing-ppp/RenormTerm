@@ -257,6 +257,36 @@ class ManagerZellijTests(unittest.TestCase):
             lambda: "Validate candidates" in self._screen_text(pane), timeout=10))
         self.assertEqual(self._selected(self._screen_text(pane)), selected)
 
+    def test_package_details_validate_providers_starts_and_finishes(self):
+        pane = self._open_manager()
+        self.assertTrue(self.wait_for(
+            lambda: "RenormTerm Manager" in self._screen_text(pane), timeout=10))
+        self._key(pane, ord("3"))
+        self.assertTrue(self.wait_for_page(pane, "Package"))
+        self._key(pane, ord("/"))
+        time.sleep(0.2)
+        self._chars(pane, "zellij")
+        time.sleep(0.2)
+        self._key(pane, 13)
+        time.sleep(0.4)
+        self._key(pane, 13)
+        self.assertTrue(self.wait_for_page(pane, "Provider Validation"))
+        for _ in range(40):
+            if "Validate providers" in self._selected(self._screen_text(pane)):
+                break
+            self._key(pane, ord("j"))
+            time.sleep(0.1)
+        else:
+            self.fail("Package Details did not expose Validate providers")
+        self._key(pane, 13)
+        self.assertTrue(self.wait_for(
+            lambda: "Validating " in self._screen_text(pane)
+            or "Candidate validation finished" in self._screen_text(pane), timeout=10))
+        self.assertTrue(self.wait_for(
+            lambda: "Candidate validation finished" in self._screen_text(pane), timeout=20))
+        self.assertIn("Compatible", self._screen_text(pane))
+        self.assertNotIn("Validating 0/", self._screen_text(pane))
+
     def test_workspace_launches_across_private_and_shared_switches(self):
         from renorm_test import Frontend
         shared = shutil.which("nvim", path=os.environ.get("PATH", ""))

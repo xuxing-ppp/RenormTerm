@@ -10,6 +10,7 @@ import os
 import time
 from pathlib import Path
 import stat
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import threading
@@ -1179,6 +1180,11 @@ Keep manually installed Mason packages: ruff
             if ui._query and ui._query[2].done():
                 ui._drain_duplicate_events()
                 return
+            if ui._query is None and not ui._duplicate_pending:
+                # Cancellation releases the query slot while the current probe
+                # finishes in the background.
+                self._wait_manager_threads(timeout=max(0.1, deadline - time.monotonic()))
+                return
             time.sleep(0.01)
         self.fail("duplicate validation worker did not finish")
 
@@ -1240,6 +1246,123 @@ Keep manually installed Mason packages: ruff
             ui._maintenance_duplicates_blocks()
             self.assertEqual(len(calls), 10)
         self._wait_manager_threads()
+
+    def test_package_details_validate_providers_starts_and_reaches_a_result(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        path = self.base / "shared/nvim"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o755)
+        candidate = {"path": str(path), "source": "shared", "backend": "External",
+                     "active": True, "version": "NVIM v0.13.0", "error": ""}
+        record = self.package_record(
+            name="nvim", label="Neovim", installed=True, compatible=True,
+            evidence=True, source="shared", backend="External",
+            ownership="user", path=str(path), version="NVIM v0.13.0",
+            status="installed", status_label="Installed", candidates=[candidate])
+        ui._inventory = lambda: {"by_name": {"nvim": record},
+                                 "packages": [record], "duplicates": []}
+        ui.detail = {"kind": "package", "name": "nvim"}
+        blocks = ui._detail_blocks()
+        action = next(block for block in blocks
+                      if block.get("label") == "Validate providers")
+        started = threading.Event()
+        calls = []
+
+        def probe(deps, name, candidate_path, *, recheck=False):
+            calls.append((name, str(candidate_path)))
+            started.set()
+            return {"ok": True, "version": "NVIM v0.13.0", "error": "",
+                    "cached": False}
+
+        with patch.object(renorm_validation, "probe_candidate", side_effect=probe):
+            ui._run_action(action["payload"])
+            self.assertTrue(ui._duplicate_pending)
+            self.assertIsNotNone(ui._query)
+            self.assertEqual(ui._query[1][0], "duplicates-validation")
+            self.assertTrue(started.wait(5))
+            self._wait_duplicate_worker(ui)
+            ui._drain_duplicate_events()
+
+            self.assertFalse(ui._duplicate_pending)
+            self.assertIn("Candidate validation finished", ui.notice)
+            blocks = ui._detail_blocks()
+            rendered = "\n".join(block.get("text", "") for block in blocks)
+            self.assertNotIn("Validating", rendered)
+            self.assertIn("Compatible", rendered)
+
+            action = next(block for block in blocks
+                          if block.get("label") == "Validate providers")
+            ui._run_action(action["payload"])
+            self.assertIsNotNone(ui._query)
+            self._wait_duplicate_worker(ui)
+            ui._drain_duplicate_events()
+
+        self.assertFalse(ui._duplicate_pending)
+        self.assertEqual(calls, [("nvim", str(path)), ("nvim", str(path))])
+        self._wait_manager_threads()
+
+    def test_package_details_validation_failure_and_cancel_clear_pending(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        paths = [self.base / "shared/first", self.base / "shared/second"]
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\nexit 0\n")
+            path.chmod(0o755)
+        candidates = [{"path": str(path), "source": "shared", "backend": "External",
+                       "active": index == 0, "version": "v", "error": ""}
+                      for index, path in enumerate(paths)]
+        record = self.package_record(
+            name="tool", label="Tool", installed=True, compatible=False,
+            evidence=True, source="shared", backend="External", ownership="user",
+            path=str(paths[0]), version="v", status="installed",
+            status_label="Installed", candidates=candidates)
+        ui._inventory = lambda: {"by_name": {"tool": record},
+                                 "packages": [record], "duplicates": []}
+        ui.detail = {"kind": "package", "name": "tool"}
+
+        def failed_probe(deps, name, path, *, recheck=False):
+            if str(path) == str(paths[0]):
+                raise subprocess.TimeoutExpired("probe", 1)
+            return {"ok": True, "version": "v", "error": "", "cached": False}
+
+        with patch.object(renorm_validation, "probe_candidate", side_effect=failed_probe):
+            blocks = ui._detail_blocks()
+            action = next(block for block in blocks
+                          if block.get("label") == "Validate providers")
+            ui._run_action(action["payload"])
+            self._wait_duplicate_worker(ui)
+            ui._drain_duplicate_events()
+        self.assertFalse(ui._duplicate_pending)
+        rendered = "\n".join(block.get("text", "") for block in ui._detail_blocks())
+        self.assertIn("Incompatible", rendered)
+        self.assertIn("Candidate validation finished: 2/2 checked", ui.notice)
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_probe(deps, name, path, *, recheck=False):
+            started.set()
+            release.wait(30)
+            return {"ok": True, "version": "v", "error": "", "cached": False}
+
+        with patch.object(renorm_validation, "probe_candidate", side_effect=slow_probe):
+            action = next(block for block in ui._detail_blocks()
+                          if block.get("label") == "Validate providers")
+            ui._run_action(action["payload"])
+            self.assertTrue(started.wait(5))
+            ui._maintenance_action("duplicates-cancel")
+            self.assertFalse(ui._duplicate_pending)
+            self.assertIsNone(ui._query)
+            release.set()
+            self._wait_manager_threads()
+            ui._drain_duplicate_events()
+            self.assertFalse(ui._duplicate_pending)
+            self.assertIsNone(ui._query)
 
     def test_duplicate_validation_continues_after_a_failed_candidate(self):
         from renorm_manager_ui import ManagerUI
