@@ -1133,13 +1133,19 @@ esac
         app.RUNTIME_DATA.mkdir(parents=True)
         tool = app.RUNTIME_DATA / "core-tool"
         tool.touch(mode=0o700)
+        compiler = app.RUNTIME_DATA / "mason/bin/compiler"
+        compiler.parent.mkdir(parents=True)
+        compiler.touch(mode=0o700)
         selection = {"selected": {"core": "core-tool", "disabled": "missing"}}
         deps = SimpleNamespace(
+            app=SimpleNamespace(RUNTIME_DATA=app.RUNTIME_DATA, ROOT=ROOT,
+                                STATE=app.STATE, CACHE=app.CACHE),
             catalog=SimpleNamespace(
                 required_tools=lambda *args: {"core", "compiler"},
                 runtime_tools=lambda *args: {"core", "compiler"}),
             names=["core", "disabled"], mason={"compiler": {"executable": "compiler"}},
-            libraries={}, observation=nullcontext, mason_selection=lambda: ["compiler"],
+            releases={}, libraries={}, observation=nullcontext,
+            mason_selection=lambda: ["compiler"],
             _mason_probe=lambda *args: ("valid", True),
             policy_resolution=lambda config, name: {"effective": "private"},
             configured_policy=lambda config, name: "private",

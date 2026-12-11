@@ -770,8 +770,9 @@ def _inventory(context, base_config, report=None, *, names=None):
                 version = None
                 try:
                     if path.is_file() and os.access(path, os.X_OK):
-                        version, ready = deps.external_mason_probe(name, path)
-                        error = "" if ready else "shared Mason executable is not compatible"
+                        result = renorm_validation.probe_candidate(deps, name, path)
+                        version, ready = result.get("version"), bool(result.get("ok"))
+                        error = "" if ready else result.get("error") or "shared Mason executable is not compatible"
                         if name == "clangd" and ready and not renorm_deps.command_matches(runtime, name, str(path)):
                             ready, error = False, "selected clangd command wrapper is missing or changed"
                 except (OSError, RuntimeError, sp.SubprocessError) as failure:

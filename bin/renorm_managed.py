@@ -836,8 +836,8 @@ def runtime_compatible(app, config, selection):
                 policy = deps.configured_policy(config, name)
                 if bool(deps.managed_resolved(path)) != (policy == "private"):
                     return False
-                probe = deps._mason_probe if path.is_relative_to(app.RUNTIME_DATA) else deps.external_mason_probe
-                if not probe(name, path)[1]:
+                import renorm_validation
+                if not renorm_validation.probe_candidate(deps, name, path).get("ok"):
                     return False
                 if (os.path.lexists(commands / executable) or name == "clangd" and choices.get(name)):
                     if not renorm_deps.command_matches(app.RUNTIME_DATA, executable, value):

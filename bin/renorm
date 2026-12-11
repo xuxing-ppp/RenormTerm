@@ -738,7 +738,9 @@ def relocate_links(stage):
 
 
 def dependency_plan(options, refresh=()):
-    renorm_legacy.require_current(sys.modules[__name__])
+    renorm_legacy.require_current(
+        sys.modules[__name__],
+        allow_legacy=bool(getattr(options, "migrate_legacy", False)))
     deps = renorm_deps.Dependencies(sys.modules[__name__])
     if options.dry_run and getattr(options, "review_observation", False):
         with deps.observation():
@@ -1797,54 +1799,88 @@ def feature_enabled(identifier):
 
 
 def reconcile_dependency_targets(command=None, recheck=False):
-    """Resolve and safely reconcile effective targets before startup."""
+    """Resolve and safely reconcile effective targets before startup.
+
+    Only core dependency failures abort startup. Optional dependencies that
+    become unavailable are dropped from the applied selection so validation can
+    degrade the corresponding feature or component.
+    """
     app = sys.modules[__name__]
     renorm_legacy.require_current(app)
     catalog = renorm_config.Catalog(ROOT)
     platform = "darwin" if host.DARWIN else "linux"
+    core = renorm_validation.runtime_core(catalog, command)
+
+    def resolve_targets(config):
+        deps = renorm_deps.Dependencies(app)
+        required = renorm_validation.command_tools(catalog, config, platform, command)
+        resolved, reasons, errors = {}, {}, []
+        for name in sorted(required):
+            if name not in deps.names and name not in deps.mason:
+                continue
+            decision = deps.resolve(name, config, recheck=recheck)
+            if decision["target"] is None:
+                errors.append((name, decision["error"]))
+                continue
+            resolved[name] = Path(decision["target"])
+            if decision["fallback"]:
+                reasons[name] = decision["reason"]
+        return deps, resolved, reasons, errors
+
+    def unavailable_core(errors):
+        return [f"{name}: {message}" for name, message in errors if name in core]
+
     config, _source = renorm_config.load_or_migrate(app, catalog, platform)
     if config is None:
         return
-    deps = renorm_deps.Dependencies(app)
-    required = renorm_validation.command_tools(catalog, config, platform, command)
+    deps, resolved, reasons, errors = resolve_targets(config)
+    core_errors = unavailable_core(errors)
+    if core_errors:
+        raise RuntimeError("Required dependencies are unavailable: " + "; ".join(core_errors))
     current = dict(deps.saved().get("selected") or {})
-    resolved = {}
-    reasons = {}
-    errors = []
-    for name in sorted(required):
-        if name not in deps.names and name not in deps.mason:
-            continue
-        decision = deps.resolve(name, config, recheck=recheck)
-        if decision["target"] is None:
-            errors.append(f"{name}: {decision['error']}")
-            continue
-        resolved[name] = Path(decision["target"])
-        if decision["fallback"]:
-            reasons[name] = decision["reason"]
-    if errors:
-        raise RuntimeError("Required dependencies are unavailable: " + "; ".join(errors))
+    missing = {name for name, _message in errors}
     changes = {name: target for name, target in resolved.items()
                if current.get(name) != deps.encode(target)}
-    if not changes:
+    removed = {name for name in missing if name in current}
+    if not changes and not removed:
         return
-    targets = {}
-    for name, value in current.items():
-        if value is None:
-            continue
-        path = Path(value)
-        targets[name] = path if path.is_absolute() else RUNTIME_DATA / path
-    targets.update(resolved)
-    running = renorm_maintenance.activity(app)
-    current_session = os.environ.get("ZELLIJ_SESSION_NAME")
-    other_sessions = set(running.get("sessions") or ()) - ({current_session} if current_session else set())
-    if other_sessions or running.get("terminals") or running.get("previews") or running.get("unknown"):
-        raise RuntimeError(
-            "Dependency execution targets must be reconciled, but other RenormTerm work is active. "
-            "Close other workspaces, persistent terminals and previews, then retry. "
-            + (("Fallback: " + "; ".join(f"{name}: {reason}" for name, reason in reasons.items()))
-               if reasons else ""))
-    policy = config.get("dependencies") or {"overrides": {}}
-    setup_runtime(deps, targets, {}, policy, True)
+
+    with renorm_maintenance.locked(app):
+        config, _source = renorm_config.load_or_migrate(app, catalog, platform)
+        if config is None:
+            return
+        deps, resolved, reasons, errors = resolve_targets(config)
+        core_errors = unavailable_core(errors)
+        if core_errors:
+            raise RuntimeError("Required dependencies are unavailable: "
+                               + "; ".join(core_errors))
+        current = dict(deps.saved().get("selected") or {})
+        missing = {name for name, _message in errors}
+        changes = {name: target for name, target in resolved.items()
+                   if current.get(name) != deps.encode(target)}
+        removed = {name for name in missing if name in current}
+        if not changes and not removed:
+            return
+        running = renorm_maintenance.activity(app)
+        if (running.get("sessions") or running.get("terminals")
+                or running.get("previews") or running.get("unknown")):
+            raise RuntimeError(
+                "Dependency execution targets must be reconciled, but RenormTerm work is active. "
+                "Close other workspaces, persistent terminals and previews, then retry. "
+                + (("Fallback: " + "; ".join(f"{name}: {reason}"
+                                             for name, reason in reasons.items()))
+                   if reasons else ""))
+        targets = {}
+        for name, value in current.items():
+            if value is None:
+                continue
+            path = Path(value)
+            targets[name] = path if path.is_absolute() else RUNTIME_DATA / path
+        for name in missing:
+            targets.pop(name, None)
+        targets.update(resolved)
+        policy = config.get("dependencies") or {"overrides": {}}
+        setup_runtime(deps, targets, {}, policy, True)
     if reasons:
         print("Effective dependency fallback: " + "; ".join(
             f"{name}: {reason}" for name, reason in sorted(reasons.items())),
@@ -2165,7 +2201,8 @@ def _doctor(context, full, validation=None):
     selection = deps.mason_selection()
     for name in mason_names:
         if name == "clangd" and (path := context.choices.get(name)):
-            version, ready = deps.external_mason_probe(name, path)
+            result = renorm_validation.probe_candidate(deps, name, Path(path))
+            version, ready = result.get("version", "unavailable"), bool(result.get("ok"))
             if ready and renorm_deps.command_matches(RUNTIME_DATA, name, path):
                 print(f"clangd: {path} | {version}")
             else:
@@ -2434,18 +2471,33 @@ def main():
         settings = parser.parse_args(args)
         app_module = sys.modules[__name__]
         if settings.convert_legacy:
-            state = renorm_legacy.metadata_state(app_module)
-            if state == "unsupported":
-                raise RuntimeError(renorm_legacy.UNSUPPORTED)
-            if state == "final" and not renorm_legacy.needs_normalization(app_module):
-                print("Dependency metadata is already current")
-            elif settings.dry_run:
-                print("Dependency metadata would be converted to schema "
-                      f"{renorm_legacy.DEPENDENCY_SCHEMA_VERSION}")
-            else:
-                renorm_legacy.convert_dependency_metadata(app_module)
+            def convert():
+                state = renorm_legacy.metadata_state(app_module)
+                if state == "unsupported":
+                    raise RuntimeError(renorm_legacy.UNSUPPORTED)
+                needs = state == "intermediate" or renorm_legacy.needs_normalization(app_module)
+                if not needs:
+                    print("Dependency metadata is already current")
+                    return
+                if settings.dry_run:
+                    print("Dependency metadata would be converted to schema "
+                          f"{renorm_legacy.DEPENDENCY_SCHEMA_VERSION}")
+                    return
+                if not renorm_legacy.convert_dependency_metadata(app_module):
+                    raise RuntimeError("Dependency metadata conversion failed; "
+                                       "the existing metadata was left unchanged")
                 print("Dependency metadata converted to schema "
                       f"{renorm_legacy.DEPENDENCY_SCHEMA_VERSION}")
+            if settings.dry_run:
+                convert()
+            else:
+                with renorm_maintenance.locked(app_module):
+                    running = renorm_maintenance.activity(app_module)
+                    if (running.get("sessions") or running.get("terminals")
+                            or running.get("previews") or running.get("unknown")):
+                        raise RuntimeError(
+                            "Close running RenormTerm work before converting dependency metadata")
+                    convert()
             return 0
         if settings.migrate:
             targets = {}

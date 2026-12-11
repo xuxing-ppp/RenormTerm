@@ -421,12 +421,11 @@ class Dependencies:
             raise RuntimeError(f"Unknown dependency policy for {name}: {preference}")
         mason = name in self.mason
         if mason:
-            state = self.mason_state(name)
-            private_paths = [Path(state["private"])] if state.get("private") else []
-            shared_paths = [Path(state["shared"])] if state.get("shared") else []
-            shared_hint = ("the first Shared installation is incompatible "
-                           f"({state['external']})" if state.get("external")
-                           else "no compatible Shared installation is installed")
+            executable = self.mason[name]["executable"]
+            private = self.app.RUNTIME_DATA / "mason/bin" / executable
+            private_paths = [private] if _executable(private) else []
+            shared_paths = self.mason_external_paths(name)[:1] if preference == "shared" else []
+            shared_hint = "no Shared installation is installed"
         else:
             private_paths = [path for path in self.private_candidates(name)
                              if _executable(path)]
@@ -734,22 +733,23 @@ class Dependencies:
 
     def mason_provider(self, name, policy):
         """Resolve one Mason tool through the same preference/fallback rules."""
-        state = self.mason_state(name)
         decision = self.resolve(name, policy=policy)
         provider = decision["effective"] or "unavailable"
         install = False
         if policy == "private" and decision["target"] is None and self.policy_supported(name, "private"):
             provider, install = "mason", True
+        chosen = decision.get("result") or {}
+        private = decision["target"] if decision["effective"] == "private" else None
+        shared = decision["target"] if decision["effective"] == "shared" else None
         return {
             "name": name,
             "policy": policy,
             "provider": provider,
-            "private": str(state["private"]) if state.get("private") else None,
-            "shared": str(state["shared"]) if state.get("shared") else None,
+            "private": str(private) if private else None,
+            "shared": str(shared) if shared else None,
             "install": install,
-            "version": (state.get("shared_version") if provider == "shared"
-                        else state.get("version")),
-            "label": state.get("label", name),
+            "version": chosen.get("version"),
+            "label": self.mason.get(name, {}).get("label", name),
             "reason": decision["reason"] or (decision["error"] if provider == "unavailable"
                                              else ""),
         }
@@ -1063,9 +1063,9 @@ class Dependencies:
             identifier = source.get("id") if isinstance(source, dict) else None
             if isinstance(identifier, str) and "@" in identifier:
                 return identifier.rsplit("@", 1)[1]
-        version, _compatible = (self._mason_probe(name, path) if private
-                                else self.external_mason_probe(name, path))
-        return version
+        import renorm_validation
+        return renorm_validation.probe_candidate(self, name, path).get(
+            "version", "unavailable")
 
     def mason_state(self, name, full_path=None):
         return self._observe_probe("mason state", (name, tuple(self.base_path)),
@@ -1114,55 +1114,48 @@ class Dependencies:
             "runtime": list(info.get("runtime", [])),
         }
 
-    def mason_external_candidates(self, name):
-        return self._observe(("Mason external candidates", name),
-                             self._mason_external_candidates, name)
-
-    def _mason_external_candidates(self, name):
+    def mason_external_paths(self, name):
+        """Return ordered external Mason candidates without probing them."""
         executable = self.mason[name]["executable"]
         paths = (directory / executable for directory in self.base_path)
-        return list(self._external_mason_candidates(
-            name, self._clangd_paths(paths) if name == "clangd" else paths))
+        if name == "clangd":
+            paths = self._clangd_paths(paths)
+        return list(self._external_mason_paths(name, paths))
+
+    def _external_mason_paths(self, name, paths):
+        runtime = self.app.RUNTIME_DATA.resolve()
+        seen = set()
+        for path in paths:
+            try:
+                if not path.is_file() or not os.access(path, os.X_OK):
+                    continue
+                resolved = path.resolve()
+                if (path.is_relative_to(self.app.RUNTIME_DATA)
+                        or resolved.is_relative_to(runtime) or resolved in seen):
+                    continue
+                seen.add(resolved)
+                yield path
+            except OSError:
+                continue
+
+    def mason_external_candidates(self, name):
+        def read():
+            import renorm_validation
+            rows = []
+            for path in self.mason_external_paths(name):
+                result = renorm_validation.probe_candidate(self, name, path)
+                if result.get("ok"):
+                    rows.append((path, result.get("version", "unavailable")))
+            return rows
+        return self._observe(("Mason external candidates", name), read)
 
     def _first_external_mason(self, name, paths):
-        """Return the first eligible external installation before compatibility."""
-        runtime = self.app.RUNTIME_DATA.resolve()
-        seen = set()
-        for path in paths:
-            try:
-                if not path.is_file() or not os.access(path, os.X_OK):
-                    continue
-                resolved = path.resolve()
-                if (path.is_relative_to(self.app.RUNTIME_DATA)
-                        or resolved.is_relative_to(runtime) or resolved in seen):
-                    continue
-                seen.add(resolved)
-                try:
-                    version, compatible = self.external_mason_probe(name, path)
-                except (OSError, RuntimeError, sp.SubprocessError):
-                    return path, "unavailable", False
-                return path, version, compatible
-            except (OSError, RuntimeError, sp.SubprocessError):
-                continue
+        """Return the first eligible external installation through the cache."""
+        import renorm_validation
+        for path in self._external_mason_paths(name, paths):
+            result = renorm_validation.probe_candidate(self, name, path)
+            return path, result.get("version", "unavailable"), bool(result.get("ok"))
         return None, "unavailable", False
-
-    def _external_mason_candidates(self, name, paths):
-        runtime = self.app.RUNTIME_DATA.resolve()
-        seen = set()
-        for path in paths:
-            try:
-                if not path.is_file() or not os.access(path, os.X_OK):
-                    continue
-                resolved = path.resolve()
-                if (path.is_relative_to(self.app.RUNTIME_DATA)
-                        or resolved.is_relative_to(runtime) or resolved in seen):
-                    continue
-                seen.add(resolved)
-                version, compatible = self.external_mason_probe(name, path)
-            except (OSError, RuntimeError, sp.SubprocessError):
-                continue
-            if compatible:
-                yield path, version
 
     def source(self, name, path, origin):
         if origin == "private":
@@ -1280,8 +1273,11 @@ class Dependencies:
             try:
                 origin = self.origin(name, candidate)
                 if name == "clangd" and external:
-                    version, ready = self.external_mason_probe(name, candidate)
-                    error = "" if ready else "selected external clangd is missing or incompatible"
+                    import renorm_validation
+                    result = renorm_validation.probe_candidate(self, name, candidate)
+                    version = result.get("version", "unavailable")
+                    error = ("" if result.get("ok") else
+                             result.get("error") or "selected external clangd is missing or incompatible")
                 else:
                     version, error = self.check(name, candidate)
             except (OSError, ValueError):

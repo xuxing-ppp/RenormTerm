@@ -15,6 +15,9 @@ FINAL_FIELDS = {"schema", "selected", "verified", "releases"}
 UNSUPPORTED = ("This installation uses an unsupported dependency record. "
                "Public v0.1.0 installations cannot be upgraded directly; uninstall "
                "RenormTerm and install the current release.")
+PUBLIC_V01 = ("Public v0.1.0 installations cannot be upgraded directly. Uninstall "
+              "RenormTerm and install the current release. Authorized development "
+              "legacy migration requires the explicit --migrate-legacy workflow.")
 CONVERT = ("Dependency metadata requires the explicit one-time conversion; "
            "run 'renorm manage deps --convert-legacy'.")
 
@@ -51,7 +54,24 @@ def metadata_state(app):
     return "intermediate"
 
 
-def require_current(app):
+def legacy_config_evidence(app):
+    """True for an existing v0.1.0-style configuration file."""
+    try:
+        import renorm_config
+        data = json.loads(renorm_config.config_path(app).read_text())
+    except (OSError, ValueError, AttributeError):
+        return False
+    if not isinstance(data, dict):
+        return True
+    dependencies = data.get("dependencies") or {}
+    return (data.get("version") != renorm_config.CONFIG_VERSION
+            or "retain" in data
+            or (isinstance(dependencies, dict) and "default" in dependencies))
+
+
+def require_current(app, *, allow_legacy=False):
+    if not allow_legacy and legacy_config_evidence(app):
+        raise RuntimeError(PUBLIC_V01)
     state = metadata_state(app)
     if state == "intermediate":
         raise RuntimeError(CONVERT)

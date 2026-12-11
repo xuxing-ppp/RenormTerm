@@ -538,6 +538,46 @@ class DependencyTests(unittest.TestCase):
         self.tool(shared / "pyright", "pyright 9.9.9")
         self.assertEqual(self.deps.mason_provider("pyright", "shared")["provider"], "shared")
 
+    def test_mason_resolution_reuses_behavioral_cache_and_rechecks_on_change(self):
+        shared = self.tool(self.public / "pyright-langserver", "pyright 9.9.9")
+        self.tool(self.public / "pyright", "pyright 9.9.9")
+        self.deps.base_path = [self.public]
+        calls = []
+        original = self.deps.external_mason_probe
+
+        def probe(name, path):
+            calls.append(path)
+            return original(name, path)
+
+        with patch.object(self.deps, "external_mason_probe", side_effect=probe):
+            first = self.deps.resolve("pyright", policy="shared")
+            second = self.deps.resolve("pyright", policy="shared")
+            self.assertEqual(first["effective"], "shared")
+            self.assertEqual(second["effective"], "shared")
+            self.assertEqual(len(calls), 1)
+            shared.write_text(shared.read_text() + "# changed\n")
+            shared.chmod(0o755)
+            third = self.deps.resolve("pyright", policy="shared")
+        self.assertEqual(third["effective"], "shared")
+        self.assertEqual(len(calls), 2)
+
+    def test_private_mason_resolution_does_not_probe_shared_candidate(self):
+        package = self.runtime / "mason/packages/pyright"
+        package.mkdir(parents=True)
+        (package / "mason-receipt.json").write_text(json.dumps({
+            "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
+        private = self.tool(self.runtime / "mason/bin/pyright-langserver", "private")
+        self.tool(self.runtime / "mason/bin/pyright", "private")
+        self.own_mason("pyright", "1.1.414")
+        self.tool(self.public / "pyright-langserver", "pyright 9.9.9")
+        self.tool(self.public / "pyright", "pyright 9.9.9")
+        self.deps.base_path = [self.public]
+        with patch.object(self.deps, "external_mason_probe",
+                          side_effect=AssertionError("shared probe must not run")):
+            decision = self.deps.resolve("pyright", policy="private")
+        self.assertEqual(decision["effective"], "private")
+        self.assertEqual(decision["target"], private)
+
     def test_mason_first_candidate_probe_error_does_not_advance(self):
         first = self.home / "first"
         second = self.home / "second"

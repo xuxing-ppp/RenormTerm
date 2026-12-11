@@ -162,6 +162,11 @@ def identity(deps, name, path):
         content = renorm_deps.signature(path).get("digest")
     except (OSError, ValueError):
         content = None
+    companion = None
+    if name in getattr(deps, "mason", {}):
+        version_tool = deps.mason[name].get("version_executable")
+        if version_tool:
+            companion = _file_identity(path.parent / version_tool)
     return {
         "path": str(path),
         "link": os.readlink(path) if path.is_symlink() else None,
@@ -170,6 +175,7 @@ def identity(deps, name, path):
         "mtime_ns": target.st_mtime_ns,
         "mode": target.st_mode,
         "content": content,
+        "mason_companion": companion,
         "libraries": _library_state(deps),
         "receipt": _receipt_digest(deps, name),
         "mason_pin": _mason_pin(str(deps.app.ROOT), name),

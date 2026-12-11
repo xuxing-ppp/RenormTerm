@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import threading
+import time
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
@@ -1546,31 +1548,36 @@ with patch.object(Path, "rename", interrupted):
         self.assertEqual((runtime / "dependencies.json").read_text(), before)
         self.assertEqual((runtime / "commands/nvim").read_text(), before_wrapper)
 
-    def test_invalid_private_mason_receipt_blocks_apply_before_commit(self):
+    def test_invalid_private_mason_receipt_is_not_selected_before_commit(self):
         runtime = self.runtime()
         fake_tool(runtime / "mason/bin/ruff", "ruff", "ruff 0.17.6")
         _package, receipt = self.receipt("ruff", "0.1.0")
-        self.selection({})
-        path = runtime / "dependencies.json"
-        before = path.read_text()
-        with patch.object(renorm_validation, "command_tools", return_value={"ruff"}), \
-                patch.object(maintenance, "activity", return_value={
-                    "sessions": [], "terminals": [], "previews": [],
-                    "workspaces": [], "unknown": False}), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            with self.assertRaisesRegex(RuntimeError, "receipt version"):
-                self.app.reconcile_dependency_targets("workspace", recheck=True)
-        self.assertEqual(path.read_text(), before)
+        deps = self.deps()
+        decision = deps.resolve("ruff", policy="private")
+        self.assertIsNone(decision["target"])
+        self.assertEqual(decision["status"], "invalid-private")
+        self.assertIn("receipt version", decision["error"])
+
         receipt.write_text(json.dumps({"source": {
             "id": "pkg:github/example/ruff@0.17.6"}}))
+        decision = self.deps().resolve("ruff", policy="private")
+        self.assertIsNone(decision["target"])
+        self.assertIn("ownership record", decision["error"])
+
+        self.selection({"ruff": "mason/bin/ruff"})
+        captured = {}
+
+        def fake_setup(_deps, targets, *args, **kwargs):
+            captured["targets"] = dict(targets)
+
         with patch.object(renorm_validation, "command_tools", return_value={"ruff"}), \
                 patch.object(maintenance, "activity", return_value={
                     "sessions": [], "terminals": [], "previews": [],
                     "workspaces": [], "unknown": False}), \
+                patch.object(self.app, "setup_runtime", side_effect=fake_setup), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            with self.assertRaisesRegex(RuntimeError, "ownership record"):
-                self.app.reconcile_dependency_targets("workspace", recheck=True)
-        self.assertEqual(path.read_text(), before)
+            self.app.reconcile_dependency_targets("workspace", recheck=True)
+        self.assertNotIn("ruff", captured["targets"])
 
     def test_mason_shared_switch_prunes_the_private_package(self):
         runtime = self.runtime()
@@ -1698,6 +1705,66 @@ with patch.object(Path, "rename", interrupted):
         data = json.loads((self.runtime() / "dependencies.json").read_text())
         self.assertEqual(data.get("selected", {}), {})
 
+    def _optional_termpdf_fixture(self):
+        self.save_config("pdf_preview")
+        runtime = self.runtime()
+        tool = fake_tool(runtime / "tools/termpdf/termpdf", "termpdf", "termpdf 1.0")
+        self.selection({"termpdf": "tools/termpdf/termpdf"},
+                       releases={"termpdf": self.deps().releases["termpdf"]["sha256"]},
+                       verified={"termpdf": renorm_deps.signature(tool)})
+        shutil.rmtree(runtime / "tools/termpdf")
+        return runtime
+
+    def test_optional_unavailable_degrades_without_blocking_startup(self):
+        runtime = self._optional_termpdf_fixture()
+        with patch.object(renorm_validation, "command_tools", return_value={"termpdf"}), \
+                patch.object(maintenance, "activity", return_value={
+                    "sessions": [], "terminals": [], "previews": [],
+                    "workspaces": [], "unknown": False}), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            status = self.app.startup_validation("workspace")
+        self.assertEqual(status["status"], "ok")
+        self.assertFalse(status["features"]["pdf_preview"])
+        self.assertNotIn("termpdf", json.loads((runtime / "dependencies.json").read_text())["selected"])
+
+    def test_reconcile_blocks_when_the_current_workspace_is_active(self):
+        runtime = self._optional_termpdf_fixture()
+        before = (runtime / "dependencies.json").read_text()
+        with patch.object(renorm_validation, "command_tools", return_value={"termpdf"}), \
+                patch.object(maintenance, "activity", return_value={
+                    "sessions": ["renormterm-current"], "terminals": [], "previews": [],
+                    "workspaces": [], "unknown": False}), \
+                patch.dict(os.environ, {"ZELLIJ_SESSION_NAME": "renormterm-current"}), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "RenormTerm work is active"):
+                self.app.reconcile_dependency_targets("workspace", recheck=True)
+        self.assertEqual((runtime / "dependencies.json").read_text(), before)
+
+    def test_concurrent_reconcile_waits_for_the_maintenance_lock(self):
+        self._optional_termpdf_fixture()
+        result = []
+
+        def run():
+            try:
+                self.app.reconcile_dependency_targets("workspace", recheck=True)
+                result.append("ok")
+            except Exception as error:  # surfaced by the assertion below
+                result.append(error)
+
+        with patch.object(renorm_validation, "command_tools", return_value={"termpdf"}), \
+                patch.object(maintenance, "activity", return_value={
+                    "sessions": [], "terminals": [], "previews": [],
+                    "workspaces": [], "unknown": False}), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with maintenance.locked(self.app):
+                thread = threading.Thread(target=run, daemon=True)
+                thread.start()
+                time.sleep(0.5)
+                self.assertTrue(thread.is_alive())
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result, ["ok"])
+
     def test_provider_fallback_refuses_when_other_work_is_active(self):
         _config, _private, _shared = self._provider_fixture(shared_ok=False)
         before = json.loads((self.runtime() / "dependencies.json").read_text())["selected"]
@@ -1708,7 +1775,7 @@ with patch.object(Path, "rename", interrupted):
                     "sessions": ["renormterm-other"], "terminals": [], "previews": [],
                     "workspaces": [], "unknown": False}), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            with self.assertRaisesRegex(RuntimeError, "other RenormTerm work is active"):
+            with self.assertRaisesRegex(RuntimeError, "RenormTerm work is active"):
                 self.app.reconcile_dependency_targets("workspace", recheck=True)
         data = json.loads((self.runtime() / "dependencies.json").read_text())
         self.assertEqual(data["selected"], before)
@@ -1833,10 +1900,6 @@ with patch.object(Path, "rename", interrupted):
         self.assertTrue(renorm_legacy.convert_dependency_metadata(self.app))
         self.assertIn("nvim", json.loads(path.read_text())["verified"])
 
-        path.write_text(json.dumps({"version": 1}))
-        with self.assertRaisesRegex(RuntimeError, "cannot be upgraded directly"):
-            renorm_legacy.convert_dependency_metadata(self.app)
-
     def test_intermediate_metadata_requires_explicit_conversion(self):
         runtime = self.runtime()
         path = runtime / "dependencies.json"
@@ -1845,6 +1908,67 @@ with patch.object(Path, "rename", interrupted):
         path.write_text(json.dumps(data))
         with self.assertRaisesRegex(RuntimeError, "convert-legacy"):
             self.app.startup_validation("workspace")
+        self.assertEqual(json.loads(path.read_text()), data)
+
+    def test_public_v010_installation_is_rejected_without_conversion(self):
+        runtime = self.runtime()
+        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+                            "nvim", "NVIM v0.13.0")
+        shared = fake_tool(self.base / "shared/nvim", "nvim", "NVIM v0.13.0")
+        metadata = {
+            "policy": {"default": "private", "overrides": {}},
+            "selected": {"nvim": str(private.relative_to(runtime))},
+            "verified": {"nvim": renorm_deps.signature(private)},
+            "releases": {"nvim": self.deps().releases["nvim"]["sha256"]}}
+        path = runtime / "dependencies.json"
+        path.write_text(json.dumps(metadata))
+        renorm_config.config_path(self.app).write_text(json.dumps({
+            "version": 1, "preset": "custom", "features": {},
+            "languages": {}, "retain": [],
+            "dependencies": {"default": "auto", "overrides": {}}}))
+        self.assertTrue(shared.is_file())
+        self.assertEqual(renorm_legacy.metadata_state(self.app), "intermediate")
+        with self.assertRaisesRegex(RuntimeError, "(?i)cannot be upgraded directly.*uninstall"):
+            renorm_config.load_or_migrate(self.app, self.catalog, "darwin")
+        with self.assertRaisesRegex(RuntimeError, "(?i)cannot be upgraded directly.*uninstall"):
+            self.app.startup_validation("workspace")
+        self.assertEqual(json.loads(path.read_text()), metadata)
+
+    def test_converter_does_not_claim_success_when_write_fails(self):
+        runtime = self.runtime()
+        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+                            "nvim", "NVIM v0.13.0")
+        path = runtime / "dependencies.json"
+        data = {"selected": {"nvim": str(private.relative_to(runtime))},
+                "verified": {"nvim": renorm_deps.signature(private)},
+                "releases": {"nvim": self.deps().releases["nvim"]["sha256"]}}
+        path.write_text(json.dumps(data))
+        with patch.object(renorm_legacy, "_write", side_effect=OSError("full")):
+            self.assertFalse(renorm_legacy.convert_dependency_metadata(self.app))
+        self.assertEqual(json.loads(path.read_text()), data)
+
+    def test_converter_requires_the_maintenance_lock_and_no_active_work(self):
+        runtime = self.runtime()
+        path = runtime / "dependencies.json"
+        data = {"selected": {}, "verified": {}, "releases": {}}
+        path.write_text(json.dumps(data))
+        entered = []
+
+        @contextmanager
+        def lock(_app):
+            entered.append(True)
+            yield
+
+        with patch.object(sys, "argv",
+                          ["renorm", "manage", "deps", "--convert-legacy"]), \
+                patch.object(maintenance, "locked", lock), \
+                patch.object(maintenance, "activity", return_value={
+                    "sessions": ["renormterm-live"], "terminals": [], "previews": [],
+                    "workspaces": [], "unknown": False}), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "Close running RenormTerm work"):
+                self.app.main()
+        self.assertTrue(entered)
         self.assertEqual(json.loads(path.read_text()), data)
 
     def test_current_schema_with_legacy_fields_is_normalized_explicitly(self):

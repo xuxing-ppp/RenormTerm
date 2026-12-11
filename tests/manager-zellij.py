@@ -378,6 +378,55 @@ class ManagerZellijTests(unittest.TestCase):
             client.cleanup()
         self.assertNotIn(self.session, self.cli("_zellij", "list-sessions").stdout)
 
+    def test_optional_dependency_unavailable_degrades_without_blocking_workspace(self):
+        from renorm_test import Frontend
+        runtime = self.base / "data/renormterm/runtime"
+        if not (runtime / "tools/termpdf").is_dir():
+            self.skipTest("private termpdf is required")
+        tools = runtime / "tools"
+        isolated_tools = self.base / "isolated-tools-optional"
+        isolated_tools.mkdir()
+        for entry in tools.iterdir():
+            if entry.name != "termpdf":
+                (isolated_tools / entry.name).symlink_to(entry.resolve())
+        tools.unlink()
+        tools.symlink_to(isolated_tools)
+        config_path = self.base / "config/renormterm/config.json"
+        config = json.loads(config_path.read_text())
+        shared_nvim = shutil.which("nvim", path=os.environ.get("PATH", ""))
+        if not shared_nvim:
+            self.skipTest("shared Neovim is required")
+        (self.bin / "nvim").symlink_to(shared_nvim)
+        config["features"]["pdf_preview"] = True
+        config["preset"] = "custom"
+        config["dependencies"]["overrides"]["termpdf"] = "private"
+        config["dependencies"]["overrides"]["nvim"] = "shared"
+        config_path.write_text(json.dumps(config, indent=2) + "\n")
+        env = dict(self.env, PATH=f"{self.bin}:{os.environ.get('PATH', '')}")
+        client = Frontend([self.entry, str(self.project)], env, cwd=str(self.project))
+        try:
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                client.drain()
+                self.assertFalse(client.exited(), client.output[-2000:])
+                try:
+                    panes = self.panes()
+                except (AssertionError, ValueError):
+                    panes = []
+                if len([pane for pane in panes if not pane.get("is_plugin")]) >= 2:
+                    break
+                time.sleep(0.2)
+            else:
+                self.fail(client.output[-2000:])
+        finally:
+            client.cleanup()
+            self.cli("_zellij", "kill-session", self.session)
+        records = [json.loads(path.read_text()) for path in
+                   (self.base / "state/renormterm/validation").glob("*.json")]
+        status = next(item for item in records if item.get("command") == "workspace")
+        self.assertEqual(status["status"], "ok")
+        self.assertFalse(status["features"]["pdf_preview"])
+
     def test_floating_panes_block_splits_and_hiding_restores_them(self):
         result = self.cli("_zellij", "attach", "--create-background", self.session)
         self.assertEqual(result.returncode, 0, result.stderr)

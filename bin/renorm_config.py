@@ -394,10 +394,12 @@ def legacy_evidence(app):
 
 
 def legacy_error():
-    return ("This installation uses the legacy dependency configuration. "
-            "Run the explicit migration with --migrate-legacy after reviewing it with "
-            "--dry-run. Back up the RenormTerm configuration and state directories first. "
-            "Ordinary install, upgrade and deployment do not modify legacy installations.")
+    return ("This installation uses the legacy v0.1.0 configuration. Public v0.1.0 "
+            "installations cannot be upgraded directly; uninstall RenormTerm and install "
+            "the current release. Authorized development legacy migration requires the "
+            "explicit --migrate-legacy workflow after a --dry-run review. Back up the "
+            "RenormTerm configuration and state directories first; ordinary install and "
+            "upgrade never modify legacy installations.")
 
 
 def legacy_activity_evidence(app):
@@ -641,11 +643,11 @@ def migration_evidence(app):
 
 def load_or_default(app, catalog=None, platform=None):
     catalog = catalog or Catalog(app.ROOT)
+    if legacy_evidence(app):
+        raise RuntimeError(legacy_error())
     current = load(app, catalog)
     if current is not None:
         return current, "existing"
-    if legacy_evidence(app):
-        raise RuntimeError(legacy_error())
     return catalog.default_config(), "default"
 
 
