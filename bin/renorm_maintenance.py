@@ -1531,8 +1531,8 @@ def install(app, options):
     return app.install(options)
 
 
-def prune_plan(deps, required, required_mason, config=None):
-    """Return unused owned installations by configured provider, not just name."""
+def prune_plan(deps, required, required_mason, config=None, selected=None):
+    """Return unused owned installations by current effective targets."""
     tools = deps.private_tools()
     packages = deps.mason_receipts()
     def policy_for(name):
@@ -1551,10 +1551,25 @@ def prune_plan(deps, required, required_mason, config=None):
             return None
         return "private" if not Path(value).is_absolute() else "shared"
     applied = {name: applied_source(name) for name in required | required_mason}
+    chosen = dict(selected or {})
+    def chosen_source(name):
+        value = chosen.get(name)
+        if value is None:
+            return None
+        path = Path(value)
+        if not path.is_absolute():
+            return "private"
+        if hasattr(deps, "managed_resolved"):
+            return "private" if deps.managed_resolved(path) else "shared"
+        return "shared"
     private_required = {name for name in required
-                        if policy_for(name) == "private" or applied.get(name) == "private"}
+                        if policy_for(name) == "private"
+                        or applied.get(name) == "private"
+                        or chosen_source(name) == "private"}
     mason_required = {name for name in required_mason
-                      if policy_for(name) == "private" or applied.get(name) == "private"}
+                      if policy_for(name) == "private"
+                      or applied.get(name) == "private"
+                      or chosen_source(name) == "private"}
     private = sorted(name for name in tools if name not in private_required)
     mason = sorted(name for name in packages
                    if name not in mason_required and deps.mason_owned(name, packages))

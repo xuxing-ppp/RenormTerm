@@ -292,6 +292,22 @@ class ValidationTests(unittest.TestCase):
         records_path.write_text(json.dumps(records))
         return binary
 
+    def test_private_mason_logical_name_uses_companion_wrapper_mapping(self):
+        self.config["languages"]["python"]["lsp"] = True
+        self.config["preset"] = "custom"
+        self.mason("pyright", "1.1.414")
+        renorm_deps.write_selection(
+            self.runtime, {"pyright": "mason/bin/pyright-langserver"},
+            {"schema": 3, "selected": {"pyright": "mason/bin/pyright-langserver"},
+             "verified": {}, "releases": {}},
+            aliases={"pyright-langserver": "mason/bin/pyright-langserver",
+                     "pyright": "mason/bin/pyright"})
+        result = renorm_validation.probe_mason(
+            renorm_deps.Dependencies(self.app), self.config, "pyright",
+            runtime_results={"node": {"ok": True}, "npm": {"ok": True}})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["provider"], "private")
+
     def test_private_mason_tool_enables_live_preview_consumer(self):
         import shutil
         import subprocess

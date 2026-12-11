@@ -500,10 +500,14 @@ def probe_mason(deps, config, name, *, runtime_results=None, recheck=False,
     if target is None:
         return {"ok": False, "version": "unavailable", "target": None,
                 "error": error, "cached": False, "provider": provider}
-    executable = deps.mason.get(name, {}).get("executable", name)
-    for key in {name, executable}:
-        execution_error = execution_target_error(
-            deps, key, target, require_established=False)
+    import renorm_deps
+    aliases = renorm_deps.mason_wrapper_aliases(
+        deps, {name: deps.encode(target)}, deps.app.RUNTIME_DATA)
+    for alias, alias_target in sorted(aliases.items()):
+        alias_path = Path(alias_target)
+        if not alias_path.is_absolute():
+            alias_path = deps.app.RUNTIME_DATA / alias_path
+        execution_error = execution_target_error(deps, alias, alias_path)
         if execution_error:
             return {"ok": False, "version": result.get("version", "unavailable"),
                     "target": str(target), "error": execution_error,

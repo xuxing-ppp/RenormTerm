@@ -674,6 +674,13 @@ class MaintenanceTests(unittest.TestCase):
             self.deps(), {"nvim"}, set(), config)
         self.assertNotIn("nvim", unused)
 
+        # A Private fallback selected by the reviewed transaction is effective
+        # even before it has been applied to runtime metadata.
+        unused, _managed, _manual = maintenance.prune_plan(
+            self.deps(), {"nvim"}, set(), config,
+            selected={"nvim": str(private.relative_to(runtime))})
+        self.assertNotIn("nvim", unused)
+
         self.selection({"nvim": str(self.app.ENTRY.parent / "nvim")})
         unused, _managed, _manual = maintenance.prune_plan(
             self.deps(), {"nvim"}, set(), config)
@@ -1440,6 +1447,28 @@ with patch.object(Path, "rename", interrupted):
                           lambda context: (context.required - {"nvim"}, {})):
             plan = maintenance.plan_update(self.app)
         self.assertIn("nvim", plan["missing_core"])
+
+    def test_application_upgrade_uses_configured_shared_preference(self):
+        config = self.catalog.default_config()
+        config["dependencies"]["overrides"]["nvim"] = "shared"
+        runtime = self.runtime()
+        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+                            "nvim", "NVIM v0.13.0")
+        shared = fake_tool(self.base / "shared/nvim", "nvim", "NVIM v0.13.0")
+        self.selection({"nvim": str(private.relative_to(runtime))},
+                       releases={"nvim": self.deps().releases["nvim"]["sha256"]},
+                       verified={"nvim": renorm_deps.signature(private)})
+        options = self.dependency_options(config)
+        options.application_upgrade = True
+        with patch.object(renorm_config.Catalog, "required_tools",
+                          lambda _catalog, _config, _platform: {"nvim"}), \
+                patch.object(renorm_config, "load", return_value=None), \
+                patch.object(renorm_config, "from_options", return_value=config), \
+                patch.dict(os.environ, {"PATH": f"{shared.parent}:/usr/bin:/bin"}), \
+                redirect_stdout(io.StringIO()):
+            _deps, selected, actions, _policy = self.app.dependency_plan(options)
+        self.assertEqual(selected["nvim"], shared)
+        self.assertNotIn("nvim", actions)
 
     def test_application_upgrade_refreshes_an_old_private_nvim_pin(self):
         config = self.catalog.default_config()

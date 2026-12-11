@@ -942,6 +942,8 @@ def _dependency_plan(deps, options, refresh):
             continue
         elif provided_config and name in previous_required:
             continue
+        elif application_upgrade and name in (saved.get("selected") or {}):
+            chosen[name] = established_policy(name)
         elif not initial and name in previous_required:
             chosen[name] = established_policy(name)
         else:
@@ -979,15 +981,6 @@ def _dependency_plan(deps, options, refresh):
         previous = {name: path for name, path in previous.items() if Path(path).is_absolute() or
                     tool_policy(name) == "private"}
     scan_policies = {name: tool_policy(name) for name in required_names}
-    if (options.update or options.local or application_upgrade) and not getattr(
-            options, "authoritative_policy", False):
-        for name, value in previous.items():
-            if name not in required_names or value is None:
-                continue
-            path = Path(value)
-            scan_policies[name] = ("private" if (not path.is_absolute()
-                                                or path.is_relative_to(RUNTIME_DATA))
-                                   else "shared")
     scan_options = {"libraries": deps.libraries.keys() & scope} if scope is not None else {}
     if installation:
         scan_options["exclude"] = lambda name, path: (
@@ -1232,7 +1225,7 @@ def _dependency_plan(deps, options, refresh):
     unused_private, unused_mason, manual_mason = (), (), ()
     if scope is None or prune_requested:
         unused_private, unused_mason, manual_mason = renorm_maintenance.prune_plan(
-            deps, required, required & set(deps.mason), config)
+            deps, required, required & set(deps.mason), config, selected=selected)
     if getattr(options, "prune_unused_private", False) and not (options.update or options.local):
         options.prune_private = unused_private
         options.prune_mason = unused_mason
