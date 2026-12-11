@@ -165,7 +165,7 @@ example of executable-specific validation.
   the reviewed plan and recheck the configuration under the lock. Use the
   runtime staging and removal transactions for rollback and recovery.
   Reject Manager removals with a staged configuration before planning. A
-  whole-package removal computes its own changes to components and Retention.
+  whole-package removal leaves feature and component activation unchanged.
   A copy removal rechecks active use, ownership and the reviewed replacement
   after staging.
   Leave ambiguous transaction evidence for Diagnostics. See

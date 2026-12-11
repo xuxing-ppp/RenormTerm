@@ -356,11 +356,15 @@ Direct checkout deployment reconciles the runtime transactionally.
 | Minimal | Core workspace and build prerequisites. Default for a fresh install. |
 | Recommended | Adds PDF and image preview packages, the Lazygit panel and persistent terminals. |
 | Full | Provisions all catalog feature and language packages. The host and available providers determine which tools can be installed. |
-| Custom | Preserves legacy package selection through saved feature and component values. |
 
-Pass `--preset minimal`, `--preset recommended` or `--preset full` to change
-package provisioning. Omit `--preset` to keep the current preset. Feature and
-component activation defaults to On and is independent of provisioning.
+Existing Custom configurations remain loadable, but the preset is no longer
+used as an ongoing package requirement. Installed packages are preserved and
+missing optional packages are not restored automatically.
+
+Pass `--preset minimal`, `--preset recommended` or `--preset full` to provision
+packages explicitly. Omit `--preset` to preserve installed packages without
+provisioning missing optional packages. Feature and component activation
+defaults to On and is independent of provisioning.
 
 ```bash
 ./bin/renorm manage install --feature typst_preview=off --component python:lsp=on --dry-run
@@ -369,8 +373,16 @@ component activation defaults to On and is independent of provisioning.
 Use `--language NAME=on|off` to toggle all roles for a language. These switches
 change activation only; they do not install packages. Missing optional
 dependencies leave the configured On item unavailable until provisioned or
-installed externally. The user configuration lives at
-`${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/config.json`.
+installed externally. Install one Private package explicitly without changing
+activation through Manager Package Details or:
+
+```bash
+./bin/renorm manage install --package termpdf --dry-run
+./bin/renorm manage install --package termpdf
+```
+
+Shared software remains the user's responsibility. The user configuration lives
+at `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/config.json`.
 
 ### Install policies
 
@@ -489,17 +501,19 @@ Reopen an existing workspace after changing it.
 ## Cleanup
 
 Review disposable items and their sizes with `renorm manage clean --dry-run`. Clean
-removes unused private release tools and unused Mason packages whose
-ownership record matches an unchanged receipt, along with incomplete runtime
-swaps, rebuildable caches and rotated logs. `renorm manage clean --select PATH`
+removes orphaned private release tools and Mason packages whose ownership
+record matches an unchanged receipt but which are no longer recorded as
+installed, along with incomplete runtime swaps, rebuildable caches and rotated
+logs. Installed packages, including packages whose feature is Off, are
+preserved until you remove them explicitly. `renorm manage clean --select PATH`
 removes only items from a reviewed plan. Unverifiable or manual Mason
 packages, external Shared tools and user data are retained. Cleanup protects
-packages required by enabled features or components and their runtime
-dependencies. Live Zellij sessions, persistent terminals, private backends and
-previews block private and Mason removal. Interrupted clean transactions are
-recovered on the next run. A managed Mason package can be removed explicitly
-with `renorm manage clean --remove-mason NAME --dry-run` after reviewing it;
-the normal command asks for confirmation, or use `--yes` in a reviewed script.
+recorded package selections and their runtime dependencies. Live Zellij
+sessions, persistent terminals, private backends and previews block private and
+Mason removal. Interrupted clean transactions are recovered on the next run. A
+managed Mason package can be removed explicitly with
+`renorm manage clean --remove-mason NAME --dry-run` after reviewing it; the
+normal command asks for confirmation, or use `--yes` in a reviewed script.
 
 ## Uninstall and data retention
 

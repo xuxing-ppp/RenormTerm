@@ -745,25 +745,20 @@ def config_dependency_scope(deps, config, saved, mason_selection, extra=()):
     base = renorm_config.load(deps.app, deps.catalog)
     if base is None or not saved or mason_selection is None:
         return None
-    platform = "darwin" if host.DARWIN else "linux"
-    before = deps.catalog.required_tools(base, platform)
-    after = deps.catalog.required_tools(config, platform)
-    required = before | after
-    scope = (before ^ after) | set(extra)
-    old_policy = base["dependencies"]
-    new_policy = config["dependencies"]
-    old_overrides, new_overrides = old_policy["overrides"], new_policy["overrides"]
-    policy_names = old_overrides.keys() | new_overrides.keys() | required
-    scope.update(name for name in policy_names if
+    scope = set(extra)
+    old_overrides = base["dependencies"]["overrides"]
+    new_overrides = config["dependencies"]["overrides"]
+    scope.update(name for name in old_overrides.keys() | new_overrides.keys() if
                  (old_overrides.get(name) or deps.default_policy(name))
                  != (new_overrides.get(name) or deps.default_policy(name)))
+    universe = set(getattr(deps, "names", ())) | set(getattr(deps, "mason", {}))
     backends = deps.brew if host.DARWIN else deps.packages
     runtime = {name: set(values.get("runtime", ())) for name, values in deps.mason.items()}
     while True:
         affected = set(scope)
         packages = {backends[name] for name in scope if backends.get(name)}
-        affected.update(name for name in after if backends.get(name) in packages)
-        for name in after & runtime.keys():
+        affected.update(name for name in universe if backends.get(name) in packages)
+        for name in universe & runtime.keys():
             if runtime[name] & scope:
                 affected.add(name)
             if name in scope:
@@ -831,39 +826,71 @@ def interactive_dependency_choices(deps, names):
 
 def _dependency_plan(deps, options, refresh):
     config = getattr(options, "config_data", None)
-    provided_config = config is not None
     if config is None:
         config = renorm_config.from_options(sys.modules[__name__], options)
         options.config_data = config
     catalog = deps.catalog
     platform = "darwin" if host.DARWIN else "linux"
-    required = (catalog.runtime_tools(config, platform)
-                if getattr(options, "runtime_only", False)
-                else catalog.required_tools(config, platform))
     repair_names = set(getattr(options, "repair", None) or ())
+    excluded_names = set(getattr(options, "excluded_packages", None) or ())
     known_tools = set(catalog.tool_names()) | set(deps.libraries)
     unknown_repairs = repair_names - known_tools
     if unknown_repairs:
         raise RuntimeError("Unknown repair targets: " + ", ".join(sorted(unknown_repairs)))
-    # Explicit repair is scoped to the reviewed package. It must not enable a
-    # component, create retention, or expand into a language toolset.
-    required_names = ({name for name in required if name in deps.names}
-                      | {name for name in repair_names if name in deps.names})
-    mason_names = sorted({name for name in required if name in deps.mason}
-                         | {name for name in repair_names if name in deps.mason})
-
     saved = deps.saved()
+    saved_selected = {name: value for name, value in
+                      (saved.get("selected") or {}).items()
+                      if name not in excluded_names}
+    selection = deps.mason_selection() if hasattr(deps, "mason_selection") else None
+    saved_mason = set(selection or ()) - excluded_names
     installation = getattr(options, "installation_to_remove", None)
     preserved = installation.get("preserve_provider") if installation else None
+    base_config = None
+    base_app = getattr(deps, "app", None)
+    if base_app is not None:
+        try:
+            base_config = renorm_config.load(base_app, deps.catalog)
+        except RuntimeError:
+            base_config = None
+    initial = base_config is None and not saved_selected
+    preset = getattr(options, "preset", None)
+    if preset is None and initial:
+        preset = config.get("preset", "minimal")
+        if preset not in catalog.presets:
+            preset = "minimal"
+    if getattr(options, "runtime_only", False):
+        required = set(catalog.runtime_tools(config, platform))
+    elif preset:
+        required = set(catalog.preset_tools(preset, platform))
+    else:
+        required = set(catalog.core)
+    old_overrides = ((base_config or {}).get("dependencies") or {}).get("overrides", {})
+    new_overrides = (config.get("dependencies") or {}).get("overrides", {})
+    changed_policy = {
+        name for name in old_overrides.keys() | new_overrides.keys()
+        if name in saved_selected or name in saved_mason or name in repair_names
+        if (old_overrides.get(name) or deps.default_policy(name))
+        != (new_overrides.get(name) or deps.default_policy(name))
+    }
+    required = (required | repair_names | changed_policy) - excluded_names
+    required_names = {name for name in required if name in deps.names}
+    mason_names = sorted({name for name in required if name in deps.mason})
     scope = None
     prior_mason = None
     if getattr(options, "manager_apply", False):
         prior_mason = deps.mason_selection()
-        extra = (installation["name"],) if installation else ()
+        extra = {name for name in getattr(options, "forced_scope", ()) or ()}
+        if installation:
+            extra.add(installation["name"])
         scope = config_dependency_scope(deps, config, saved, prior_mason, extra=extra)
         if scope is not None:
-            required_names &= scope
-            mason_names = [name for name in mason_names if name in scope]
+            scoped = {name for name in scope
+                      if (name in saved_selected or name in saved_mason
+                          or name in repair_names)
+                      and (name in getattr(deps, "names", ()) or name in deps.mason)}
+            required_names = {name for name in required_names | scoped if name in scope}
+            mason_names = sorted(name for name in set(mason_names) | scoped
+                                 if name in scope and name in deps.mason)
     options.scope = scope
     options.prior_mason = prior_mason
     policy = config.get("dependencies", {})
@@ -878,16 +905,6 @@ def _dependency_plan(deps, options, refresh):
     application_upgrade = getattr(options, "application_upgrade", False)
     if application_upgrade and mode is not None:
         raise RuntimeError("--dependency-mode is not supported for application-only upgrades")
-    base_config = None
-    base_app = getattr(deps, "app", None)
-    if base_app is not None:
-        try:
-            base_config = renorm_config.load(base_app, deps.catalog)
-        except RuntimeError:
-            base_config = None
-    previous_required = (catalog.required_tools(base_config, platform)
-                         if base_config is not None else set())
-    initial = base_config is None and not saved
 
     def auto_policy(name):
         return dependency_auto_policy(deps, name)
@@ -940,11 +957,7 @@ def _dependency_plan(deps, options, refresh):
             chosen[name] = mode_policy(name)
         elif name in overrides:
             continue
-        elif provided_config and name in previous_required:
-            continue
-        elif application_upgrade and name in (saved.get("selected") or {}):
-            chosen[name] = established_policy(name)
-        elif not initial and name in previous_required:
+        elif name in saved_selected:
             chosen[name] = established_policy(name)
         else:
             chosen[name] = auto_policy(name)
@@ -964,22 +977,22 @@ def _dependency_plan(deps, options, refresh):
     options.mason_selection = sorted(
         name for name, provider in providers.items()
         if provider["provider"] == "private"
-        or (provider["provider"] == "mason"
-            and not stable))
+        or (provider["provider"] == "mason" and not stable))
+    if prior_mason is not None:
+        installed_mason = set(prior_mason)
+    else:
+        selection = deps.mason_selection() if hasattr(deps, "mason_selection") else None
+        installed_mason = set(selection or ())
+    installed_mason -= excluded_names
     if scope is not None:
-        options.mason_selection = sorted(set(options.mason_selection) | (set(prior_mason) - scope))
-    if stable:
-        active = deps.mason_selection()
-        if active is not None:
-            # Ordinary updates keep the installed private Mason selection so a
-            # newly available shared candidate cannot change the provider.
-            options.mason_selection = sorted(active)
-    maintain = (scope is not None or options.update or options.local or application_upgrade
-                or os.environ.get("ZELLIJ_SESSION_NAME"))
-    previous = dict(saved.get("selected", {}))
-    if not maintain:
-        previous = {name: path for name, path in previous.items() if Path(path).is_absolute() or
-                    tool_policy(name) == "private"}
+        installed_mason -= scope
+        options.mason_selection = sorted(set(options.mason_selection) | installed_mason)
+    elif stable:
+        # Ordinary updates keep installed Private Mason packages selected.
+        options.mason_selection = sorted(installed_mason | set(options.mason_selection))
+    else:
+        options.mason_selection = sorted(set(options.mason_selection) | installed_mason)
+    previous = dict(saved_selected)
     scan_policies = {name: tool_policy(name) for name in required_names}
     scan_options = {"libraries": deps.libraries.keys() & scope} if scope is not None else {}
     if installation:
@@ -1002,6 +1015,16 @@ def _dependency_plan(deps, options, refresh):
             target = RUNTIME_DATA / "mason/bin" / deps.mason[name]["executable"]
         if target is not None:
             selected[name] = Path(target)
+    for name, value in saved_selected.items():
+        if name in selected or name in required_names or name in mason_names:
+            continue
+        if scope is not None and name in scope:
+            continue
+        path = Path(value)
+        if not path.is_absolute():
+            path = RUNTIME_DATA / path
+        if path.is_file() and os.access(path, os.X_OK):
+            selected[name] = path
     options.plan_clangd = None
     if "clangd" in selected and "clangd" in providers:
         path = selected["clangd"]
@@ -1082,12 +1105,12 @@ def _dependency_plan(deps, options, refresh):
     options.plan_blockers = blockers
 
     if application_upgrade:
-        refresh = set(refresh) | (deps.release_refresh_names(previous) & required_names)
+        refresh = set(refresh) | set(deps.release_refresh_names(previous))
         for name in actions:
             if actions[name][0] not in ("private", "manual"):
                 blockers.append(f"{name}: prepare the compatible Shared dependency before switching the application")
     for name in sorted(set(refresh)):
-        if name not in deps.releases or name not in required_names:
+        if name not in deps.releases or (name not in required_names and name not in previous):
             raise RuntimeError(f"Cannot refresh unknown or disabled dependency: {name}")
         installed = selected.get(name)
         prior = previous.get(name)
@@ -1223,22 +1246,23 @@ def _dependency_plan(deps, options, refresh):
     options.mason_repairs = mason_repairs
     prune_requested = getattr(options, "prune_unused_private", False)
     unused_private, unused_mason, manual_mason = (), (), ()
+    usage = set(catalog.runtime_tools(config, platform))
     if scope is None or prune_requested:
         unused_private, unused_mason, manual_mason = renorm_maintenance.prune_plan(
-            deps, required, required & set(deps.mason), config, selected=selected)
+            deps, usage, usage & set(deps.mason), config, selected=selected)
     if getattr(options, "prune_unused_private", False) and not (options.update or options.local):
         options.prune_private = unused_private
         options.prune_mason = unused_mason
         if unused_private:
-            print("Remove unused private tools: " + ", ".join(unused_private))
+            print("Remove unrecorded private tools: " + ", ".join(unused_private))
         if unused_mason:
-            print("Remove unused managed Mason packages: " + ", ".join(unused_mason))
+            print("Remove unrecorded managed Mason packages: " + ", ".join(unused_mason))
     else:
         if unused_private:
-            print("Retained unused private tools: " + ", ".join(unused_private)
+            print("Retained unrecorded private tools: " + ", ".join(unused_private)
                   + " (renorm manage install --prune-unused-private or renorm manage clean removes them)")
         if unused_mason:
-            print("Retained unused managed Mason packages: " + ", ".join(unused_mason)
+            print("Retained unrecorded managed Mason packages: " + ", ".join(unused_mason)
                   + " (renorm manage clean removes them)")
     if manual_mason:
         print("Keep manually installed Mason packages: " + ", ".join(manual_mason))
@@ -1255,6 +1279,9 @@ def _dependency_plan(deps, options, refresh):
         elif method in ("shared", "shared-refresh"):
             options.plan_paths[name] = str(ENTRY.parent / name)
     for name in options.mason_selection:
+        selected_path = selected.get(name)
+        if selected_path is not None and Path(selected_path).is_absolute():
+            continue
         if scope is None or name in scope:
             executable = deps.mason[name]["executable"]
             options.plan_paths[name] = f"mason/bin/{executable}"
@@ -1975,7 +2002,9 @@ def install(options, refresh=(), drop=(), prune_mason=None):
     mason_work = {name for name, (method, _) in actions.items() if method == "mason"}
     drop = set(drop) | set(getattr(options, "prune_private", []) or [])
     prune_mason = set(prune_mason or ()) | set(getattr(options, "prune_mason", []) or [])
-    removed_mason = removed_mason_names(prune_mason, getattr(options, "installation_to_remove", None))
+    removed_mason = (removed_mason_names(
+        prune_mason, getattr(options, "installation_to_remove", None))
+        | set(getattr(options, "removed_mason", ()) or ()))
     track_mason = deps is not None and (scope is None or mason_work or removed_mason)
     before_packages = deps.mason_receipts() if track_mason else {}
     selected = pruned_selection(selected, drop)
@@ -2611,7 +2640,7 @@ def main():
             parser.add_argument("--yes", action="store_true", help="approve deployment without prompting")
         if action in ("install", "deploy", "update"):
             parser.add_argument("--preset", choices=("minimal", "recommended", "full"),
-                                help="initial feature preset (default: minimal)")
+                                help="initial package-provisioning preset (default: minimal)")
             parser.add_argument("--feature", action="append", default=[], type=state_toggle,
                                 metavar="NAME=on|off", help="override an optional feature")
             parser.add_argument("--language", action="append", default=[], type=state_toggle,
@@ -2631,9 +2660,14 @@ def main():
             parser.add_argument("--pilot", action="store_true",
                                 help="Leave Bash startup unchanged and provide rp/rb in RenormTerm shells")
             if action == "install":
+                parser.add_argument("--package", action="append", default=[],
+                                    metavar="NAME",
+                                    help="install or repair one package without changing feature preferences")
                 parser.add_argument("--prune-unused-private", action="store_true",
-                                    help="remove private dependencies no longer used by enabled features")
+                                    help="remove RenormTerm-owned packages no longer recorded as installed")
         settings = parser.parse_args(args)
+        if action == "install":
+            settings.repair = sorted(set(settings.package))
         settings.update = action == "update"
         if settings.update and (settings.dep or settings.preset
                                 or settings.feature or settings.language or settings.component

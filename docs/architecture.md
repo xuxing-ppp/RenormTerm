@@ -52,7 +52,7 @@ what is installed.
 | Layer | Responsibility |
 | --- | --- |
 | Configuration | `config.json` under the XDG config directory records presets, enabled features and languages, Private/Shared dependency overrides, and Python selection. It is validated and written atomically under a lock. |
-| Catalog | `deps/catalog.json` declares runtime-core, install/build prerequisites, optional shell tools, feature and language tools, Mason packages and presets. Installer requirements include prerequisites; startup validation uses only runtime requirements. |
+| Catalog | `deps/catalog.json` declares runtime-core, install/build prerequisites, optional shell tools, feature and language tools, Mason packages and presets. Initial provisioning uses a preset's prerequisites; ordinary installs use core plus recorded selections, while startup validation uses only runtime requirements. |
 | Policy | Resolves the effective `private` or `shared` provider per tool from the configuration default and explicit overrides. Installation capabilities are observed separately from configured policy. |
 | Inventory | Joins catalog requirements, runtime observations, package records and saved selections into the package list shown in the Manager. Requirements determine usage and the target provider; they do not rewrite what was observed on disk. |
 

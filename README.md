@@ -129,16 +129,18 @@ The Manager has four pages:
   coordinates updates and plugin/Mason lock synchronization; Diagnostics
   reports runtime, ownership, validation and unfinished-transaction problems.
   Find Duplicates opens the same package details as Packages. Clean Up reviews
-  unused RenormTerm-owned private tools and managed Mason packages. Uninstall
-  reviews deployment removal and must be run from an external terminal.
-  Cleanup protects active and required dependencies, pending transactions,
+  orphaned RenormTerm-owned private tools and managed Mason packages that are
+  no longer recorded as installed. Uninstall reviews deployment removal and
+  must be run from an external terminal. Cleanup protects recorded package
+  selections and their runtime dependencies, pending transactions,
   unverifiable ownership evidence and all external Shared installations.
 
 Switching to a smaller provisioning preset leaves previously installed private
-packages until Clean Up removes them. Clean Up only removes genuinely unused
-RenormTerm-owned installations; it never updates, relocates or removes external
-Shared software. Use **Recheck** in Diagnostics or
-`renorm manage doctor --recheck` after changing an installation.
+packages in place. Clean Up does not remove recorded packages; remove a package
+explicitly in Manager or with `renorm manage clean --remove-mason NAME`. Clean
+Up never updates, relocates or removes external Shared software. Use
+**Recheck** in Diagnostics or `renorm manage doctor --recheck` after changing
+an installation.
 
 **Shared** uses a compatible user-owned tool outside the private runtime.
 **Private** uses a pinned RenormTerm release or Mason package. These are the
@@ -584,7 +586,8 @@ and [document previews](#document-previews) for their local keys.
 | `renorm manage deps` | Inspect shared/private sources, duplicates, unused private tools and Mason ownership. Add `--json` for scripts. |
 | `renorm manage deps --migrate NAME=shared\|private` | Verify a target copy, switch the policy, then remove the old private or owned shared copy. |
 | `renorm manage python` | Show discovered interpreters, compatibility, stability and the effective runtime. Use `--set auto\|PATH` to persist a selection. |
-| `renorm manage install --prune-unused-private` | Remove unused RenormTerm-owned private releases and managed Mason packages after activity checks. |
+| `renorm manage install --package NAME` | Install or repair one Private package without changing feature activation. |
+| `renorm manage install --prune-unused-private` | Remove unrecorded RenormTerm-owned private releases and managed Mason packages after activity checks. |
 | `renorm manage clean --dry-run` | Review disposable private tools, managed Mason packages, caches and logs with their sizes. Run `renorm manage clean` to remove them. Use `--select PATH` for a reviewed subset. |
 | `renorm manage clean --remove-mason NAME` | Explicitly remove one managed Mason package after confirming it is unused. Manual or unverifiable packages are never removed. |
 | `renorm manage uninstall --dry-run` | Review removable categories. Recovery data, user configuration and ownership records are kept by default. Save work and stop projects first. |

@@ -637,7 +637,7 @@ class ManagerUI:
         return entries, list(entries)
 
     def _required(self, config):
-        return self.catalog.required_tools(config, self.platform)
+        return self.catalog.runtime_tools(config, self.platform)
 
     def _usage(self, config):
         return self.catalog.tool_usage(config)
@@ -1233,13 +1233,24 @@ class ManagerUI:
     def _feature_state(self, identifier):
         return bool(self.stage["features"].get(identifier))
 
-    def _tool_dependency_issues(self, tools):
+    def _availability(self):
+        validation = (self.status or {}).get("validation") or {}
+        results = validation.get("tools") or {}
+        if not results:
+            return None
+        return renorm_validation.feature_status(
+            self.catalog, self.stage, results, self.platform)
+
+    def _tool_dependency_issues(self, tools, pending=False):
         validation = (self.status or {}).get("validation") or {}
         results = validation.get("tools") or {}
         missing = []
         for tool in tools:
             result = results.get(tool)
-            if result is not None and not result.get("ok"):
+            if result is None:
+                if pending:
+                    missing.append(f"{tool}: not validated yet")
+            elif not result.get("ok"):
                 missing.append(f"{tool}: {result.get('error') or 'unavailable'}")
         return missing
 
@@ -1248,29 +1259,37 @@ class ManagerUI:
         return (" — " + "; ".join(missing)) if missing else ""
 
     def _feature_dependency_detail(self, identifier):
+        available = self._availability()
+        if available is not None and available[0].get(identifier) is True:
+            return ""
         feature = self.catalog.features[identifier]
-        validation = (self.status or {}).get("validation") or {}
-        missing = self._tool_dependency_issues(feature.get("tools", []))
+        features = available[0] if available is not None else {}
+        missing = self._tool_dependency_issues(feature.get("tools", []),
+                                               pending=available is not None)
         for required in feature.get("requires", []):
             name = self.catalog.features[required]["name"]
             if not self._feature_state(required):
                 missing.append(name + " is Off")
-            elif (validation.get("features") or {}).get(required) is False:
+            elif features.get(required) is False:
                 missing.append(name + " is unavailable")
         return self._dependency_detail(missing)
 
     def _component_dependency_detail(self, identifier, role):
+        available = self._availability()
+        if (available is not None
+                and (available[1].get(identifier) or {}).get(role) is True):
+            return ""
         language = self.catalog.languages[identifier]
         values = self.stage["languages"].get(identifier, {})
-        validation = (self.status or {}).get("validation") or {}
+        components = available[1] if available is not None else {}
         missing = self._tool_dependency_issues(
-            language.get("components", {}).get(role, []))
+            language.get("components", {}).get(role, []),
+            pending=available is not None)
         for required in self.catalog.component_requires(identifier, role):
             name = f"{language['name']} {self._role_name(required)}"
             if not values.get(required, True):
                 missing.append(name + " is Off")
-            elif (validation.get("components", {}).get(identifier, {})
-                  .get(required) is False):
+            elif (components.get(identifier) or {}).get(required) is False:
                 missing.append(name + " is unavailable")
         return self._dependency_detail(missing)
 
@@ -1285,6 +1304,7 @@ class ManagerUI:
 
     def _feature_blocks(self):
         sub = self.section[1]
+        availability = self._availability()
         staged_features = {name for name, _enabled in self._config_diff()["features"]}
         staged_components = {name for name, _enabled in self._config_diff()["components"]}
         blocks = []
@@ -1297,10 +1317,18 @@ class ManagerUI:
                          "off" if not any(enabled) else "mixed")
                 expanded = identifier in self.expanded_languages
                 count = sum(1 for value in enabled if value)
+                unavailable = 0
+                if availability is not None:
+                    unavailable = sum(
+                        1 for role, value in zip(roles, enabled) if value
+                        and not availability[1].get(identifier, {}).get(role))
+                right = f"{count}/{len(roles)} enabled"
+                if unavailable:
+                    right += f" · {unavailable} unavailable"
                 blocks.append(self._block(
                     "check", state=state, label=language["name"],
                     prefix=self._glyph("▾", "v") if expanded else self._glyph("▸", ">"),
-                    right=f"{count}/{len(roles)} enabled",
+                    right=right,
                     payload={"kind": "language", "id": identifier},
                     staged=any(name.startswith(language["name"] + " ")
                                for name in staged_components)))
@@ -1312,11 +1340,15 @@ class ManagerUI:
                         if role == "formatter":
                             backend = self.catalog.component_backend(identifier, role)
                             detail += " (LSP)" if backend == "lsp" else " (CLI)"
+                        right = ""
                         if value:
                             detail += self._component_dependency_detail(identifier, role)
+                            if (availability is not None
+                                    and not availability[1].get(identifier, {}).get(role)):
+                                right = "Unavailable"
                         blocks.append(self._block(
                             "check", state="on" if value else "off",
-                            label=self._role_name(role), detail=detail,
+                            label=self._role_name(role), detail=detail, right=right,
                             indent=2,
                             payload={"kind": "component", "id": identifier, "role": role},
                             staged=f"{language['name']} {role.upper()}" in staged_components))
@@ -1327,11 +1359,14 @@ class ManagerUI:
                     continue
                 enabled = self._feature_state(identifier)
                 detail = ", ".join(feature.get("tools", []))
+                right = ""
                 if enabled:
                     detail += self._feature_dependency_detail(identifier)
+                    if availability is not None and not availability[0].get(identifier):
+                        right = "Unavailable"
                 blocks.append(self._block(
                     "check", state="on" if enabled else "off",
-                    label=feature["name"], detail=detail,
+                    label=feature["name"], detail=detail, right=right,
                     payload={"kind": "feature", "id": identifier},
                     staged=feature["name"] in staged_features))
         return blocks
@@ -2884,6 +2919,8 @@ class ManagerUI:
             self._text_view("Installation path", [("body", payload["path"])])
         elif action == "redeploy-package":
             self._redeploy_package(payload["name"])
+        elif action == "install-package":
+            self._install_package(payload["name"])
         elif action == "repair-package":
             self._repair_package(payload["name"])
         elif action == "select-python":
@@ -3144,6 +3181,14 @@ class ManagerUI:
         self._operation_review({"kind": "update", "only": [name]},
                                "Refresh " + name)
 
+    def _install_package(self, name):
+        if self._dirty():
+            self._set_notice("Apply or discard staged changes before installing a package",
+                             "warning")
+            return
+        self._operation_review({"kind": "repair", "names": [name], "install": True},
+                               "Install " + name)
+
     def _repair_package(self, name):
         if self._dirty():
             self._set_notice("Apply or discard staged changes before repairing a package",
@@ -3299,6 +3344,11 @@ class ManagerUI:
             label = record.get("refresh_label") or "Redeploy"
             blocks.append(self._block("action", label=label, button=True,
                                       action="redeploy-package", name=name))
+        private_backend = name in self._deps().mason or name in self._deps().releases
+        if (not record.get("installed") and private_backend
+                and record.get("policy", {}).get("effective") == "private"):
+            blocks.append(self._block("action", label="Install", button=True,
+                                      action="install-package", name=name))
         if record.get("damaged"):
             owned = (record.get("ownership") == "renormterm")
             if owned:
@@ -3675,13 +3725,13 @@ class ManagerUI:
                 installs.append((name.strip(), detail.strip()))
             elif line.startswith("Reuse:"):
                 reuse = [item.strip() for item in line[6:].split(",") if item.strip()]
-            elif line.startswith("Remove unused private tools:"):
+            elif line.startswith("Remove unrecorded private tools:"):
                 remove.append(("Private", line.split(":", 1)[1].strip()))
-            elif line.startswith("Remove unused managed Mason packages:"):
+            elif line.startswith("Remove unrecorded managed Mason packages:"):
                 remove.append(("Mason", line.split(":", 1)[1].strip()))
-            elif line.startswith("Retained unused private tools:"):
+            elif line.startswith("Retained unrecorded private tools:"):
                 keep.append(("Private", line.split(":", 1)[1].strip()))
-            elif line.startswith("Retained unused managed Mason packages:"):
+            elif line.startswith("Retained unrecorded managed Mason packages:"):
                 keep.append(("Mason", line.split(":", 1)[1].strip()))
             elif line.startswith("Keep manually installed Mason packages:"):
                 keep.append(("Manual", line.split(":", 1)[1].strip()))
@@ -3755,7 +3805,7 @@ class ManagerUI:
                 for name in mason:
                     lines.append(("warning", "Remove managed Mason " + name))
             else:
-                lines.append(("hint", "Keep unused private dependencies (default)"))
+                lines.append(("hint", "Keep unrecorded private dependencies (default)"))
                 for name in private:
                     lines.append(("body", "Keep private " + name))
                 for name in mason:

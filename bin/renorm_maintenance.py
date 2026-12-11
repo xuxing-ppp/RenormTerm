@@ -80,12 +80,12 @@ class Context:
                 app, self.catalog, self.platform)
         else:
             self.config, self.config_source = config, "staged"
-        self.required = self.catalog.required_tools(self.config, self.platform)
-        self.required_names = {name for name in self.required if name in self.deps.names}
-        self.required_mason = {name for name in self.required if name in self.deps.mason}
         self.usage = self.catalog.tool_usage(self.config)
         self.saved = self.deps.saved()
         self.choices = dict(self.saved.get("selected", {}) or {})
+        self.required = set(self.catalog.core) | set(self.choices)
+        self.required_names = {name for name in self.required if name in self.deps.names}
+        self.required_mason = {name for name in self.required if name in self.deps.mason}
         self._inventory = None
         self._policies = {}
 
@@ -490,8 +490,8 @@ def _inventory(context, base_config, report=None, *, names=None):
     runtime = Path(app.RUNTIME_DATA)
     if report is None:
         report = _status(context, include_python=False)
-    applied_required = catalog.required_tools(base_config, platform)
-    staged_required = catalog.required_tools(active_config, platform)
+    applied_required = catalog.runtime_tools(base_config, platform)
+    staged_required = catalog.runtime_tools(active_config, platform)
     applied_links = _package_relations(catalog, base_config, platform)
     staged_links = _package_relations(catalog, active_config, platform)
     catalog_links = _catalog_relations(catalog, platform)
@@ -702,8 +702,8 @@ def _inventory(context, base_config, report=None, *, names=None):
         record = ensure(name)
         ready = bool(state.get("compatible"))
         error = state.get("error") or ""
-        active = name in applied_required
-        if (ready and active and (runtime / "commands").is_dir()
+        active = True
+        if (ready and (runtime / "commands").is_dir()
                 and not renorm_deps.command_matches(runtime, name, choices[name])):
             ready, error = False, "selected command wrapper is missing or changed"
         record["selected"] = True
@@ -751,7 +751,7 @@ def _inventory(context, base_config, report=None, *, names=None):
                     ready = False
                 add_candidate(record, "private", "Mason", ownership,
                               private_version, state["private"], ready=ready,
-                              active=bool(name in applied_required and not selected_external),
+                              active=not selected_external,
                               selected=not selected_external, size=record.get("size"),
                               error="" if ready else "private Mason executable is not ready")
             else:
@@ -759,7 +759,7 @@ def _inventory(context, base_config, report=None, *, names=None):
                 add_candidate(record, "private", "Mason", ownership,
                               private_version,
                               package["path"] if package else None,
-                              ready=False, active=bool(name in applied_required and not selected_external),
+                              ready=False, active=not selected_external,
                               selected=not selected_external,
                               error="selected private Mason executable is missing")
         selected_path = choices.get(name)
@@ -782,7 +782,7 @@ def _inventory(context, base_config, report=None, *, names=None):
                     error = str(failure)
                 record["selected"] = True
                 add_candidate(record, "shared", "External", "user", version, path,
-                              ready=ready, active=bool(name in applied_required),
+                              ready=ready, active=True,
                               selected=True, error=error)
         for candidate in deps.mason_external_candidates(name):
             add_candidate(record, "shared", "External", "user",
@@ -832,8 +832,10 @@ def _inventory(context, base_config, report=None, *, names=None):
         record["damaged"] = bool(broken_active or (broken_other and not healthy_active))
         record["compatible"] = bool(record["installed"] and not record["damaged"])
         record["missing"] = bool(record["staged_required"] and not record["installed"]
-                                 and not record["damaged"])
-        record["unused"] = bool(record["installed"] and not record["staged_required"])
+                                 and not record["damaged"]
+                                 and name in catalog.core)
+        record["unused"] = bool(record["installed"] and not record["selected"]
+                                and not record["staged_required"])
         record["retained"] = False
         record["retained_applied"] = False
         previously_selected = [item for item in candidates if item["selected"]]
@@ -991,7 +993,7 @@ def _status_with_duplicates(context, *, include_python=True):
     report["validation"] = renorm_validation.load_status(
         context.app, context=os.environ.get("RENORM_VALIDATION_CONTEXT"),
         deps=context.deps)
-    names = context.required | set(context.deps.private_tools())
+    names = context.required | set(context.deps.private_tools()) | set(context.choices)
     duplicates = _inventory(context, context.config, report, names=names)["duplicates"]
     report["duplicates"] = duplicates
     names = {item["name"] for item in duplicates}
@@ -1453,18 +1455,25 @@ def _plan_update(context, only):
     missing_core = sorted(set(missing_core))
     missing_optional = sorted((context.required_names | context.required_mason) - installed
                               - set(missing_core))
-    refresh_private = sorted(name for name in context.deps.release_refresh_names(context.choices)
-                             if name in context.required_names)
+    refresh_private = sorted(context.deps.release_refresh_names(context.choices))
+    installed_mason = ((set(context.choices) | set(context.deps.mason_selection() or ()))
+                       & set(context.deps.mason))
     providers = {name: context.deps.mason_provider(
         name, context.deps.configured_policy(context.config, name))
-        for name in context.required_mason}
+        for name in installed_mason}
     selection = context.deps.mason_selection()
     if selection is None:
         selection = sorted(name for name, provider in providers.items()
                            if provider["provider"] == "private")
     mason_install = sorted(name for name, provider in providers.items()
                            if provider["provider"] == "mason")
-    mason_shared = sorted(name for name, provider in providers.items()
+    shared_providers = {
+        name: context.deps.mason_provider(
+            name, context.deps.configured_policy(context.config, name))
+        for name in context.required_mason - installed_mason
+    }
+    mason_shared = sorted(name for name, provider in
+                          {**providers, **shared_providers}.items()
                           if provider["provider"] == "shared")
     provider_issues = [{"name": name, "policy": provider["policy"], "reason": provider["reason"]}
                        for name, provider in sorted(providers.items()) if provider.get("reason")]
@@ -1570,14 +1579,16 @@ def prune_plan(deps, required, required_mason, config=None, selected=None):
         if hasattr(deps, "managed_resolved"):
             return "private" if deps.managed_resolved(path) else "shared"
         return "shared"
-    private_required = {name for name in required
+    protected = set(required) | set(chosen) | set(required_mason)
+    private_required = {name for name in protected
                         if policy_for(name) == "private"
                         or applied.get(name) == "private"
                         or chosen_source(name) == "private"}
-    mason_required = {name for name in required_mason
-                      if policy_for(name) == "private"
-                      or applied.get(name) == "private"
-                      or chosen_source(name) == "private"}
+    mason_required = {name for name in protected
+                      if name in deps.mason
+                      and (policy_for(name) == "private"
+                           or applied.get(name) == "private"
+                           or chosen_source(name) == "private")}
     private = sorted(name for name in tools if name not in private_required)
     mason = sorted(name for name in packages
                    if name not in mason_required and deps.mason_owned(name, packages))
@@ -1597,15 +1608,17 @@ def _config_digest_value(snapshot):
 
 def _install_options(config, *, update=False, local=False, dry_run=False,
                      expected_config=None, prune=False, archives=None, pilot=False,
-                     repair=(), install_token=None):
+                     repair=(), install_token=None, excluded_packages=(),
+                     removed_mason=()):
     """Build the same option shape used by the CLI and Manager installs."""
     options = SimpleNamespace(
         config_data=_config_copy(config), update=update, local=local,
-        dry_run=dry_run, archives=archives, mode=None, dep=[],
-        preset=config.get("preset", "custom"), feature=[], language=[],
-        component=[], pilot=pilot, prune_unused_private=bool(prune),
-        full_scan=True, repair=sorted(set(repair or ())),
-        install_token=install_token,
+        dry_run=dry_run, archives=archives, mode=None, dep=[], preset=None,
+        feature=[], language=[], component=[], pilot=pilot,
+        prune_unused_private=bool(prune), full_scan=True,
+        repair=sorted(set(repair or ())), install_token=install_token,
+        excluded_packages=sorted(set(excluded_packages or ())),
+        removed_mason=sorted(set(removed_mason or ())),
     )
     if expected_config is not None:
         options.expected_config = expected_config
@@ -1638,16 +1651,6 @@ def _plan_providers(options):
         if provider:
             providers[name] = provider
     return providers
-
-
-def package_provider_plan(app, config):
-    """Return target providers from the real installer plan, or an error."""
-    options = _install_options(config, dry_run=True)
-    try:
-        _capture_install(app, options)
-    except (OSError, RuntimeError, sp.SubprocessError):
-        return {}, getattr(options, "plan_blockers", None) or []
-    return _plan_providers(options), list(getattr(options, "plan_blockers", []) or [])
 
 
 def _runtime_dependents(catalog, names):
@@ -1763,7 +1766,7 @@ def _package_classification(app, record, deps, private_tools, mason_packages,
     return {"kind": "external", "name": name}
 
 
-def plan_package_uninstall(app, name, config=None, switch=None, resolve=False, installation=None):
+def plan_package_uninstall(app, name, config=None, switch=None, installation=None):
     """Plan removing or replacing one logical package and its real dependents.
 
     The plan never removes a package that the resulting configuration still
@@ -1886,38 +1889,11 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False, i
         affected_features, affected_components = {}, {}
         dependents = []
 
-    if switch is None and candidate is None:
-        # A newly staged enablement that this uninstall would undo must be an
-        # explicit choice, not a silent discard of the user's staged work.
-        newly_staged = [
-            feature for feature in affected_features.values()
-            if not bool((base.get("features") or {}).get(feature["id"]))
-            and bool((staged.get("features") or {}).get(feature["id"]))]
-        newly_staged += [
-            component for component in affected_components.values()
-            if not bool(((base.get("languages") or {}).get(component["language"]) or {}).get(
-                component["role"]))
-            and bool(((staged.get("languages") or {}).get(component["language"]) or {}).get(
-                component["role"]))]
-        for identifier in affected_features:
-            staged.setdefault("features", {})[identifier] = False
-        for (identifier, role) in affected_components:
-            staged.setdefault("languages", {}).setdefault(identifier, {})[role] = False
-        if newly_staged and not resolve:
-            conflicts.extend(
-                item.get("label") or item.get("name") or item.get("id")
-                for item in newly_staged)
-    elif switch is not None:
+    if switch is not None:
         staged.setdefault("dependencies", {}).setdefault("overrides", {})[name] = switch
 
     normalized = catalog.normalized(staged)
-    required_after = catalog.required_tools(normalized, platform)
-    if switch is None and candidate is None:
-        leftover = sorted({item["name"] for item in removals} & set(required_after))
-        if leftover:
-            errors.append("Packages would still be required after this plan: "
-                          + ", ".join(leftover))
-    elif switch is not None:
+    if switch is not None:
         override = ((normalized.get("dependencies") or {}).get("overrides") or {}).get(name)
         if override != switch:
             errors.append(f"Could not set the {switch} provider policy for {name}")
@@ -1947,7 +1923,12 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False, i
     plan_output, plan_providers, plan_actions = "", {}, {}
     plan_blockers, install_signature = [], None
     if not errors:
-        options = _package_install_options(normalized, name, candidate, dry_run=True)
+        excluded = ([item["name"] for item in removals]
+                    if switch is None and candidate is None else ())
+        repair = [name] if switch is not None else ()
+        options = _package_install_options(normalized, name, candidate,
+                                           excluded=excluded, repair=repair,
+                                           scope=repair, dry_run=True)
         try:
             plan_output = _capture_install(app, options)
             install_signature = _install_signature(options)
@@ -1976,7 +1957,7 @@ def plan_package_uninstall(app, name, config=None, switch=None, resolve=False, i
         "name": name,
         "label": record.get("label") or name,
         "action": ("remove-installation" if candidate is not None else
-                   "switch" if switch else "disable" if external else "remove"),
+                   "switch" if switch else "external" if external else "remove"),
         "installation": installation,
         "excluded_installation": dict(candidate, name=name) if candidate is not None else None,
         "switch": switch,
@@ -2681,17 +2662,22 @@ def _install_signature(options):
     return signature
 
 
-def _package_install_options(config, name, installation=None, **kwargs):
-    options = _install_options(config, **kwargs)
+def _package_install_options(config, name, installation=None, excluded=(), scope=(), **kwargs):
+    options = _install_options(config, excluded_packages=excluded, **kwargs)
     options.review_observation = True
+    options.forced_scope = sorted(set(scope or ()))
     if installation is not None:
         options.manager_apply = True
         options.installation_to_remove = dict(installation, name=name)
+    elif options.forced_scope:
+        options.manager_apply = True
     return options
 
 
-def _package_install_signature(app, config, name=None, installation=None):
-    options = _package_install_options(config, name, installation, dry_run=True)
+def _package_install_signature(app, config, name=None, installation=None, excluded=(),
+                               scope=(), repair=()):
+    options = _package_install_options(config, name, installation, excluded=excluded,
+                                       scope=scope, repair=repair, dry_run=True)
     _capture_install(app, options)
     return _install_signature(options)
 
@@ -2727,15 +2713,22 @@ def apply_package_uninstall(app, plan):
     shared = [item["name"] for item in removals if item["kind"] == "shared"]
     private = [item["name"] for item in removals if item["kind"] == "private"]
     mason = [item["name"] for item in removals if item["kind"] == "mason"]
+    excluded = ([item["name"] for item in removals]
+                if plan.get("switch") is None and plan.get("excluded_installation") is None
+                else ())
+    repair = [plan["name"]] if plan.get("switch") is not None else ()
     data = _stage_package_removals(
         app, removals, base=base, target=target,
         shared=shared, private=private, mason=mason)
     try:
         installation = plan.get("excluded_installation")
         if installation is not None:
-            signature = _package_install_signature(app, config, plan["name"], installation)
+            signature = _package_install_signature(
+                app, config, plan["name"], installation, excluded=excluded,
+                scope=repair)
         else:
-            signature = _package_install_signature(app, config)
+            signature = _package_install_signature(
+                app, config, excluded=excluded, scope=repair, repair=repair)
     except (OSError, RuntimeError, sp.SubprocessError) as error:
         _restore_reviewed_stage(app, data)
         raise RuntimeError(
@@ -2751,7 +2744,11 @@ def apply_package_uninstall(app, plan):
     _write_package_journal(app, data)
     try:
         options = _package_install_options(
-            config, plan["name"], installation, expected_config=current, pilot=True,
+            config, plan["name"], installation, excluded=excluded,
+            repair=[plan["name"]] if plan.get("switch") is not None else (),
+            scope=[plan["name"]] if plan.get("switch") is not None else (),
+            removed_mason=mason,
+            expected_config=current, pilot=True,
             install_token={
                 "path": str(_package_token(app)), "previous": None,
                 "base": base, "target": target, "txid": data["txid"],
@@ -2789,8 +2786,8 @@ def apply_package_uninstall(app, plan):
     return plan
 
 
-def plan_package_repair(app, names, config=None):
-    """Plan an explicit single-package redeploy or readiness repair."""
+def plan_package_repair(app, names, config=None, *, install_missing=False):
+    """Plan an explicit package install, redeploy or readiness repair."""
     context = Context(app, config)
     report = inventory(app, context.config, base_config=renorm_config.load_or_migrate(
         app, context.catalog, context.platform)[0])
@@ -2802,42 +2799,55 @@ def plan_package_repair(app, names, config=None):
         if record is None:
             errors.append(f"{name}: not a supported package")
             continue
+        installed = bool(record.get("installed"))
+        present = bool(record.get("evidence") or installed)
         if name in deps.mason:
-            if record.get("ownership") != "renormterm":
-                errors.append(f"{name}: a manual Mason package cannot be repaired automatically; "
-                              "remove and install it explicitly")
+            if record.get("ownership") not in (None, "renormterm"):
+                errors.append(f"{name}: a manual Mason package cannot be changed automatically")
                 continue
-            if not (record.get("damaged") or record.get("unverified")):
+            if not install_missing and not (record.get("damaged") or record.get("unverified")):
                 errors.append(f"{name}: no Mason readiness repair is needed")
                 continue
-            items.append({"name": name, "action": "mason-reinstall",
-                          "reason": record.get("error") or "Mason executable is not ready"})
+            if install_missing and installed and not record.get("damaged"):
+                errors.append(f"{name}: the package is already installed")
+                continue
+            items.append({"name": name,
+                          "action": "mason-reinstall" if present else "mason-install",
+                          "reason": ("Mason executable is not ready" if present else
+                                     "not installed")})
         elif name in deps.releases:
-            installed = record.get("installed")
+            policy = context.policy(name)["effective"]
+            if install_missing and not installed:
+                if policy != "private":
+                    errors.append(f"{name}: configured for Shared use; install Shared software "
+                                  "outside RenormTerm")
+                    continue
+                items.append({"name": name, "action": "private-install",
+                              "reason": "not installed"})
+                continue
             reason = record.get("refresh_reason")
-            if not (record.get("damaged") or record.get("needs_update")):
+            if not install_missing and not (record.get("damaged") or record.get("needs_update")):
                 errors.append(f"{name}: no release repair is needed")
+                continue
+            if install_missing and installed and not (record.get("damaged")
+                                                      or record.get("needs_update")):
+                errors.append(f"{name}: the package is already installed")
                 continue
             shared = record.get("source") == "shared"
             if shared:
                 errors.append(f"{name}: external Shared software is managed by the user; "
                               "repair it outside RenormTerm")
                 continue
-            # A damaged but still pinned release can be reinstalled through
-            # the repair target itself.  Only a content/pin refresh needs
-            # the refresh list; requiring it for a damaged executable made
-            # an otherwise valid repair fail as "not installed privately".
             if record.get("needs_update"):
                 refresh_private.append(name)
-            action = "private-redeploy"
-            items.append({"name": name, "action": action,
+            items.append({"name": name, "action": "private-redeploy",
                           "reason": reason or ("damaged installation" if not installed
                                                else "redeploy")})
         else:
-            errors.append(f"{name}: this package has no supported automatic repair")
-    options = _install_options(context.config,
-                               update=bool(refresh_private),
-                               dry_run=True, repair=names)
+            errors.append(f"{name}: this package has no supported automatic installation")
+    options = _package_install_options(
+        context.config, names[0] if names else None, scope=names,
+        update=bool(refresh_private), dry_run=True, repair=names)
     output = ""
     if not errors:
         try:
@@ -2858,6 +2868,7 @@ def plan_package_repair(app, names, config=None):
         "errors": errors,
         "blockers": blockers,
         "output": output,
+        "install_signature": _install_signature(options) if not errors else None,
         "base": _config_digest_value(renorm_config.snapshot(app)),
         "config": _config_copy(context.config),
     })
@@ -2873,9 +2884,12 @@ def apply_package_repair(app, plan):
         raise RuntimeError("Configuration changed in another session; reload before applying")
     catalog = renorm_config.Catalog(app.ROOT)
     config = catalog.normalized(plan["config"])
-    options = _install_options(
-        config, update=bool(plan.get("update")), expected_config=current,
-        pilot=True, repair=[item["name"] for item in plan.get("items") or []])
+    names = [item["name"] for item in plan.get("items") or []]
+    options = _package_install_options(
+        config, names[0] if names else None, scope=names,
+        update=bool(plan.get("update")), expected_config=current,
+        pilot=True, repair=names)
+    options.reviewed_signature = plan.get("install_signature")
     options.yes = True
     app.install(options, refresh=list(plan.get("refresh_private") or []))
     return plan
@@ -3443,8 +3457,10 @@ def plan_clean(app):
                     and (path / ".git").exists()):
                 items.append(_clean_item("runtime", path, "Plugin not in the current lock",
                                          blocked=blocked))
+    usage = context.catalog.runtime_tools(context.config, context.platform)
     private_names, managed_names, manual_names = prune_plan(
-        context.deps, context.required, context.required_mason, context.config)
+        context.deps, usage, usage & set(context.deps.mason), context.config,
+        selected=context.choices)
     private_tools = context.deps.private_tools(with_size=True)
     for name in private_names:
         info = private_tools.get(name)

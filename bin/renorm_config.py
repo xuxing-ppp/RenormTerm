@@ -74,13 +74,6 @@ class Catalog:
     def component_requires(self, identifier, role):
         return list(self.component_meta(identifier, role).get("requires", []))
 
-    def component_available(self, config, identifier, role):
-        values = (config.get("languages") or {}).get(identifier) or {}
-        if values.get(role, True) is not True:
-            return False
-        return all(values.get(required, True) is True
-                   for required in self.component_requires(identifier, role))
-
     def feature_applies(self, feature, platform):
         return platform in feature.get("platforms", ["linux", "darwin"])
 
@@ -118,37 +111,21 @@ class Catalog:
             tools.update(self.mason.get(identifier, {}).get("runtime", []))
         return tools
 
-    def provisioned_tools(self, config, platform):
-        """Return packages provisioned by the configured installation preset.
-
-        Feature and component values describe activation, not installation.
-        The Custom preset preserves legacy package selection through its saved
-        On values.
-        """
-        preset = config.get("preset", "minimal")
-        spec = self.presets.get(preset)
-        if preset == "custom" or spec is None:
-            features = {
-                identifier for identifier in self.enabled_features(config)
-                if all((config.get("features") or {}).get(required, True) is True
-                       for required in self.features[identifier].get("requires", []))
-            }
-            components = {
-                identifier: {role for role in language.get("components", {})
-                             if self.component_available(config, identifier, role)}
-                for identifier, language in self.languages.items()
-            }
+    def preset_tools(self, preset, platform):
+        """Return the initial package set for an explicit provisioning preset."""
+        if preset not in self.presets:
+            raise RuntimeError(f"Unknown installation preset: {preset}")
+        spec = self.presets[preset]
+        features = set(spec.get("features", []))
+        wanted = spec.get("languages")
+        if wanted == "all":
+            components = {identifier: set(language.get("components", {}))
+                          for identifier, language in self.languages.items()}
         else:
-            features = set(spec.get("features", []))
-            wanted = spec.get("languages")
-            if wanted == "all":
-                components = {identifier: set(language.get("components", {}))
-                              for identifier, language in self.languages.items()}
-            else:
-                components = {
-                    identifier: set((wanted or {}).get(identifier, []))
-                    for identifier in self.languages
-                }
+            components = {
+                identifier: set((wanted or {}).get(identifier, []))
+                for identifier in self.languages
+            }
         tools = set(self.core) | set(self.install) | set(self.optional)
         for identifier in features:
             feature = self.features.get(identifier)
@@ -158,13 +135,10 @@ class Catalog:
         for identifier, roles in components.items():
             language = self.languages.get(identifier, {})
             for role in roles:
-                tools.update(language.get("components", {}).get(role, []))
                 for tool in language.get("components", {}).get(role, []):
+                    tools.add(tool)
                     tools.update(self.mason.get(tool, {}).get("runtime", []))
         return tools
-
-    def required_tools(self, config, platform):
-        return self.provisioned_tools(config, platform)
 
     def runtime_tools(self, config, platform):
         return (set(self.core) | self.feature_tools(config, platform)

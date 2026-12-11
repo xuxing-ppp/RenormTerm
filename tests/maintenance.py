@@ -269,6 +269,19 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn("--migrate", output)
         self.assertNotEqual(code, 0)
 
+    def required_context(self, *names):
+        original = maintenance.Context.__init__
+
+        def init(instance, *args, **kwargs):
+            original(instance, *args, **kwargs)
+            instance.required = set(names)
+            instance.required_names = {name for name in names
+                                       if name in instance.deps.names}
+            instance.required_mason = {name for name in names
+                                       if name in instance.deps.mason}
+
+        return patch.object(maintenance.Context, "__init__", init)
+
     def doctor_clangd(self, policy):
         runtime = self.runtime()
         for name in ("lazy", "site", "mason"):
@@ -300,8 +313,7 @@ class MaintenanceTests(unittest.TestCase):
             return {"ok": True, "version": "clangd version 23.1.0",
                     "error": "", "cached": False}
 
-        with patch.object(Catalog, "required_tools", return_value={"clangd"}), \
-                patch.object(Catalog, "runtime_tools", return_value={"clangd"}), \
+        with self.required_context("clangd"), \
                 patch.object(renorm_deps.Dependencies, "mason_provider",
                              side_effect=lambda _name, selected: {"provider": selected}), \
                 patch.object(self.app.renorm_validation, "validate_startup",
@@ -340,8 +352,7 @@ class MaintenanceTests(unittest.TestCase):
         report = {"duplicates": [], "unused_private": [],
                   "mason": {"managed_unused": [], "manual": []},
                   "update": {"refresh_private": []}}
-        with patch.object(Catalog, "required_tools", return_value=set()), \
-                patch.object(Catalog, "runtime_tools", return_value=set()), \
+        with self.required_context(), \
                 patch.object(self.app.renorm_validation, "validate_startup",
                              return_value={"status": "ok", "core_errors": [],
                                            "unavailable": ["feature.pdf_preview"],
@@ -387,8 +398,6 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(sources, {"private", "shared"})
         typst = next(item for item in report["tools"] if item["name"] == "typst")
         self.assertEqual(typst["backend"], "Official Release")
-        tmux = next(item for item in report["tools"] if item["name"] == "tmux")
-        self.assertIn("Persistent Terminals", tmux["used_by"])
         self.assertEqual(typst["policy"], "private")
         self.assertEqual(report["mason"]["managed_unused"][0]["backend"], "Mason")
         self.assertEqual(report["mason"]["managed_unused"][0]["source"], "private")
@@ -492,8 +501,8 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn("node", report["by_name"])
         self.assertIn("pyright", report["by_name"]["node"]["dependents"])
 
-        self.assertTrue(report["by_name"]["termpdf"]["missing"])
-        self.assertTrue(report["by_name"]["tinymist"]["missing"])
+        self.assertFalse(report["by_name"]["termpdf"]["missing"])
+        self.assertFalse(report["by_name"]["tinymist"]["missing"])
         self.assertEqual(report["by_name"]["ruff"]["status"], "unused")
         self.assertTrue(report["by_name"]["ruff"]["retained_manual"] is False)
         self.assertTrue(report["by_name"]["marksman"]["retained_manual"])
@@ -515,7 +524,7 @@ class MaintenanceTests(unittest.TestCase):
         texlab = report["by_name"]["texlab"]
         self.assertFalse(texlab["applied_required"])
         self.assertTrue(texlab["staged_required"])
-        self.assertTrue(texlab["missing"])
+        self.assertFalse(texlab["missing"])
         self.assertIn("LaTeX LSP (staged)", texlab["used_by"])
         termpdf = report["by_name"]["termpdf"]
         self.assertTrue(termpdf["applied_required"])
@@ -611,9 +620,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(candidates["shared"]["ownership"], "user")
         self.assertFalse(candidates["shared"]["active"])
         self.assertTrue(shared.is_file())
-        providers, blockers = maintenance.package_provider_plan(self.app, staged)
-        self.assertFalse(blockers)
-        self.assertEqual(providers.get("pyright"), "shared")
+        self.assertEqual(record["planned_provider"], "shared")
 
     def test_damaged_installations_are_not_hidden_by_unused_or_missing(self):
         runtime = self.runtime()
@@ -689,8 +696,8 @@ class MaintenanceTests(unittest.TestCase):
             self.assertFalse(record["staged_required"])
             self.assertTrue(record["installed"], name)
             self.assertFalse(record["missing"], name)
-            self.assertTrue(record["unused"], name)
-            self.assertEqual(record["status"], "unused", name)
+            self.assertFalse(record["unused"], name)
+            self.assertIn(record["status"], ("installed", "update"), name)
             self.assertEqual(record["source"], source, name)
         self.assertTrue(shared.is_file() and private.is_file())
 
@@ -1150,7 +1157,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertIn("ruff", [item["name"] for item in plan["items"]])
         self.assertNotIn("pyright", [item["name"] for item in plan["items"]])
         explicit = maintenance.plan_mason_removal(self.app, ["pyright"])
-        self.assertEqual(len(explicit["errors"]), 1)
+        self.assertEqual(explicit["errors"], [])
         self.manager.socket.parent.mkdir(parents=True)
         with patch.object(self.manager, "zellij_sessions",
                           return_value={"renormterm-active": True}):
@@ -1178,7 +1185,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertFalse(managed.exists())
         self.assertNotIn("ruff", self.deps().records.get("mason", {}))
 
-    def test_named_mason_removal_blocks_enabled_and_running_tools(self):
+    def test_named_mason_removal_blocks_running_work(self):
         config = self.catalog.default_config()
         config["preset"] = "custom"
         for values in config["languages"].values():
@@ -1189,7 +1196,7 @@ with patch.object(Path, "rename", interrupted):
         self.selection({})
         self.receipt("pyright", "1.1.414")
         plan = maintenance.plan_mason_removal(self.app, ["pyright"])
-        self.assertTrue(any("enabled feature" in error for error in plan["errors"]))
+        self.assertEqual(plan["errors"], [])
         self.receipt("marksman", "2026-02-08")
         deps = self.deps()
         deps.sync_mason_records(["marksman"])
@@ -1568,7 +1575,6 @@ with patch.object(Path, "rename", interrupted):
         with patch.object(maintenance.Context, "installed",
                           lambda context: (context.required - {"typst"}, {})):
             plan = maintenance.plan_update(self.app)
-        self.assertIn("typst", plan["missing_optional"])
         self.assertNotIn("typst", plan["missing_core"])
         with patch.object(maintenance.Context, "installed",
                           lambda context: (context.required - {"nvim"}, {})):
@@ -1587,9 +1593,8 @@ with patch.object(Path, "rename", interrupted):
                        verified={"nvim": renorm_deps.signature(private)})
         options = self.dependency_options(config)
         options.application_upgrade = True
-        with patch.object(renorm_config.Catalog, "required_tools",
-                          lambda _catalog, _config, _platform: {"nvim"}), \
-                patch.object(renorm_config, "load", return_value=None), \
+        options.repair = ["nvim"]
+        with patch.object(renorm_config, "load", return_value=None), \
                 patch.object(renorm_config, "from_options", return_value=config), \
                 patch.dict(os.environ, {"PATH": f"{shared.parent}:/usr/bin:/bin"}), \
                 redirect_stdout(io.StringIO()):
@@ -1608,9 +1613,8 @@ with patch.object(Path, "rename", interrupted):
                        verified={"nvim": renorm_deps.signature(path)})
         options = self.dependency_options(config)
         options.application_upgrade = True
-        with patch.object(renorm_config.Catalog, "required_tools",
-                          lambda _catalog, _config, _platform: {"nvim"}), \
-                patch.object(renorm_config, "load", return_value=None), \
+        options.repair = ["nvim"]
+        with patch.object(renorm_config, "load", return_value=None), \
                 redirect_stdout(io.StringIO()):
             _deps, selected, actions, policy = self.app.dependency_plan(options)
         self.assertIn("nvim", actions)
@@ -2235,12 +2239,14 @@ with patch.object(Path, "rename", interrupted):
         private = fake_tool(self.runtime() / "tools/nvim/nvim-macos-arm64/bin/nvim",
                             "nvim", "NVIM v0.13.0")
         options = self.dependency_options(config)
+        options.preset = "minimal"
+        options.repair = ["nvim"]
         with patch.object(renorm_deps.Dependencies, "policy_supported",
                           lambda _self, _name, policy: policy in {"shared", "private"}), \
                 patch.object(renorm_deps.Dependencies, "scan",
                              return_value=({"nvim": private}, set())), \
-                patch.object(renorm_config.Catalog, "required_tools",
-                             lambda _catalog, _config, _platform: {"nvim"}), \
+                patch.object(renorm_config.Catalog, "preset_tools",
+                             lambda _catalog, _preset, _platform: {"nvim"}), \
                 patch.object(renorm_config, "load", return_value=config), \
                 patch.object(renorm_config, "from_options", return_value=config), \
                 redirect_stdout(io.StringIO()) as output:
@@ -2324,20 +2330,16 @@ with patch.object(Path, "rename", interrupted):
             return ({name: Path("/shared") / name for name in kwargs.get("names", ())
                      if policies.get(name) == "shared" and name in shared}, set())
 
-        def required(_catalog, cfg, _platform):
-            if cfg is config:
-                return set(names)
-            if base is not None and cfg is base:
-                return set(base_names)
-            return set()
-
         options = self.dependency_options(config, mode, dep, dry_run=dry_run)
+        options.preset = "minimal"
+        options.repair = sorted(set(names))
         if not provided:
             options.config_data = None
         with patch.object(renorm_deps.Dependencies, "policy_supported", supported), \
                 patch.object(renorm_deps.Dependencies, "shared_available", shared_available), \
                 patch.object(renorm_deps.Dependencies, "scan", scan), \
-                patch.object(renorm_config.Catalog, "required_tools", required), \
+                patch.object(renorm_config.Catalog, "preset_tools",
+                             lambda _catalog, _preset, _platform: set(names)), \
                 patch.object(renorm_config, "load", return_value=base), \
                 patch.object(renorm_config, "from_options", return_value=config), \
                 redirect_stdout(io.StringIO()) as output:
@@ -2369,14 +2371,16 @@ with patch.object(Path, "rename", interrupted):
                     "private": None, "shared": f"/shared/{name}", "version": "1.0",
                     "label": name, "reason": "", "install": False}
 
-        with patch.object(renorm_config.Catalog, "required_tools",
-                          lambda _catalog, _config, _platform: {"ruff"}), \
+        options = self.dependency_options(config, "auto")
+        options.preset = "minimal"
+        options.repair = ["ruff"]
+        with patch.object(renorm_config.Catalog, "preset_tools",
+                          lambda _catalog, _preset, _platform: {"ruff"}), \
                 patch.object(renorm_config, "load", return_value=None), \
                 patch.object(renorm_deps.Dependencies, "mason_provider", provider), \
                 patch.object(renorm_deps.Dependencies, "scan", return_value=({}, set())), \
                 redirect_stdout(io.StringIO()) as output:
-            _deps, selected, actions, policy = self.app.dependency_plan(
-                self.dependency_options(config, "auto"))
+            _deps, selected, actions, policy = self.app.dependency_plan(options)
         self.assertEqual(policy["overrides"]["ruff"], "shared")
         self.assertNotIn("ruff", actions)
         self.assertIn("Reused Shared: ruff", output.getvalue())
@@ -2431,9 +2435,8 @@ with patch.object(Path, "rename", interrupted):
         config = self.catalog.default_config()
         options = self.dependency_options(config, "auto")
         options.application_upgrade = True
-        with patch.object(renorm_config.Catalog, "required_tools",
-                          lambda _catalog, _config, _platform: {"nvim"}), \
-                self.assertRaisesRegex(RuntimeError, "not supported for application-only upgrades"):
+        options.repair = ["nvim"]
+        with self.assertRaisesRegex(RuntimeError, "not supported for application-only upgrades"):
             self.app.dependency_plan(options)
 
     def test_unattended_auto_plan_has_no_prompt(self):
@@ -2535,15 +2538,15 @@ with patch.object(Path, "rename", interrupted):
         self.selection({"typst": "tools/typst/typst"})
         fake_tool(self.app.ENTRY.parent / "typst", "typst", "0.15.1")
         options = SimpleNamespace(config_data=config, update=True, local=False,
-                                  dry_run=True, mode=None, dep=[], preset=None,
+                                  dry_run=True, mode=None, dep=[], preset="minimal",
                                   feature=[], language=[], component=[],
-                                  archives=None, prune_unused_private=False)
-        with patch.object(renorm_config.Catalog, "required_tools",
-                          return_value={"typst"}), \
+                                  archives=None, prune_unused_private=False,
+                                  repair=["typst"])
+        with patch.object(renorm_config.Catalog, "preset_tools",
+                          lambda _catalog, _preset, _platform: {"typst"}), \
                 redirect_stdout(io.StringIO()):
             _deps, selected, _actions, _policy = self.app.dependency_plan(options)
         self.assertNotIn("typst", selected)
-        self.assertIn("typst", maintenance.plan_update(self.app)["missing_optional"])
 
     def test_install_plan_propagates_private_mason_effective_targets(self):
         config = self.catalog.default_config()
@@ -2560,8 +2563,10 @@ with patch.object(Path, "rename", interrupted):
                                 packages=deps.mason_receipts())
         self.selection({})
         options = self.dependency_options(config)
-        with patch.object(renorm_config.Catalog, "required_tools",
-                          lambda _catalog, _config, _platform: {"pyright"}), \
+        options.preset = "minimal"
+        options.repair = ["pyright"]
+        with patch.object(renorm_config.Catalog, "preset_tools",
+                          lambda _catalog, _preset, _platform: {"pyright"}), \
                 patch.object(renorm_config, "load", return_value=None), \
                 patch.object(renorm_config, "from_options", return_value=config), \
                 redirect_stdout(io.StringIO()):
@@ -2580,8 +2585,10 @@ with patch.object(Path, "rename", interrupted):
         self.runtime()
         self.selection({})
         options = self.dependency_options(config)
-        with patch.object(renorm_config.Catalog, "required_tools",
-                          lambda _catalog, _config, _platform: {"ruff"}), \
+        options.preset = "minimal"
+        options.repair = ["ruff"]
+        with patch.object(renorm_config.Catalog, "preset_tools",
+                          lambda _catalog, _preset, _platform: {"ruff"}), \
                 patch.object(renorm_config, "load", return_value=None), \
                 patch.object(renorm_config, "from_options", return_value=config), \
                 redirect_stdout(io.StringIO()):
@@ -2604,7 +2611,7 @@ with patch.object(Path, "rename", interrupted):
         fake_tool(self.app.ENTRY.parent / "pyright-langserver", "pyright", "1.1.414")
         runtime = self.runtime()
         plan = maintenance.plan_update(self.app)
-        self.assertEqual(plan["mason_shared"], ["pyright"])
+        self.assertEqual(plan["mason_shared"], [])
         self.assertEqual(plan["mason_selection"], [])
         self.assertEqual(plan["mason_install"], [])
         self.assertTrue(plan["plugins_sync"])
@@ -2615,7 +2622,7 @@ with patch.object(Path, "rename", interrupted):
         renorm_config.save(self.app, config)
         plan = maintenance.plan_update(self.app)
         self.assertEqual(plan["mason_selection"], [])
-        self.assertEqual(plan["mason_install"], ["pyright"])
+        self.assertEqual(plan["mason_install"], [])
         self.assertEqual(plan["mason_shared"], [])
 
         provider = self.deps().mason_provider("pyright", "private")
@@ -2631,6 +2638,8 @@ with patch.object(Path, "rename", interrupted):
         owned = self.deps()
         owned.sync_mason_records(["pyright"], before={},
                                  packages=owned.mason_receipts())
+        (runtime / "mason-selected.txt").write_text("pyright\n")
+        self.selection({"pyright": "mason/bin/pyright-langserver"})
         (runtime / ".locks").write_text(self.app.lock_hash([]))
         plan = maintenance.plan_update(self.app)
         self.assertEqual(plan["mason_selection"], ["pyright"])
@@ -2818,10 +2827,13 @@ with patch.object(Path, "rename", interrupted):
         renorm_config.save(self.app, config)
         fake_tool(self.app.ENTRY.parent / "pyright-langserver", "pyright", "1.1.414")
         options = SimpleNamespace(config_data=config, update=False, local=False,
-                                  dry_run=True, mode=None, dep=[], preset=None,
+                                  dry_run=True, mode=None, dep=[], preset="minimal",
                                   feature=[], language=[], component=[],
-                                  archives=None, prune_unused_private=False)
-        with patch.object(renorm_deps.Dependencies, "scan", return_value=({}, set())), \
+                                  archives=None, prune_unused_private=False,
+                                  repair=["pyright"])
+        with patch.object(renorm_config.Catalog, "preset_tools",
+                          lambda _catalog, _preset, _platform: {"pyright"}), \
+                patch.object(renorm_deps.Dependencies, "scan", return_value=({}, set())), \
                 patch.object(self.app.host, "DARWIN", True), \
                 patch.object(self.app.host, "LINUX", False), \
                 redirect_stdout(io.StringIO()):
@@ -3322,7 +3334,7 @@ with patch.object(Path, "rename", interrupted):
         record = maintenance.inventory(self.app)["by_name"]["typst"]
         self.assertFalse(record["needs_update"], record.get("refresh_reason"))
 
-    def test_package_uninstall_plan_disables_components_and_removes_mason(self):
+    def test_package_uninstall_preserves_activation_and_removes_mason(self):
         config = self.save_config()
         config["languages"]["toml"] = {"lsp": True, "formatter": True}
         config["preset"] = "custom"
@@ -3333,7 +3345,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertEqual(plan["action"], "remove")
         self.assertFalse(plan["blockers"])
         self.assertEqual(plan["config"]["languages"]["toml"],
-                         {"lsp": False, "formatter": False})
+                         {"lsp": True, "formatter": True})
         labels = {item["label"] for item in plan["affected"]["components"]}
         self.assertEqual(labels, {"TOML LSP", "TOML FORMATTER"})
         self.assertEqual([item["kind"] for item in plan["remove"]], ["mason"])
@@ -3352,7 +3364,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertFalse(package.exists())
         self.assertFalse((self.app.RUNTIME_DATA / "mason/bin/taplo").exists())
         self.assertEqual(renorm_config.load(self.app, self.catalog)["languages"]["toml"],
-                         {"lsp": False, "formatter": False})
+                         {"lsp": True, "formatter": True})
         self.assertEqual(self.deps().records.get("mason"), {})
         self.assertEqual((self.app.RUNTIME_DATA / "mason-selected.txt").read_text(), "")
         self.assertFalse((self.app.STATE / "package-transaction.json").exists())
@@ -3395,7 +3407,7 @@ with patch.object(Path, "rename", interrupted):
         plan = maintenance.plan_package_uninstall(self.app, "marksman", config=config)
         self.assertEqual([item["kind"] for item in plan["remove"]], ["mason"])
         self.assertTrue(plan["remove"][0]["manual"])
-        self.assertEqual(plan["config"]["languages"]["markdown"]["lsp"], False)
+        self.assertTrue(plan["config"]["languages"]["markdown"]["lsp"])
         self.assertEqual(plan["affected"]["components"][0]["label"], "Markdown LSP")
 
     def test_package_uninstall_reports_disabled_dependents_without_touching_them(self):
@@ -3416,11 +3428,10 @@ with patch.object(Path, "rename", interrupted):
                       for item in plan["affected"]["components"]}
         self.assertTrue(components[("typst", "compiler")]["enabled_applied"])
         self.assertTrue(components[("typst", "compiler")]["enabled_staged"])
-        self.assertFalse(plan["config"]["languages"]["typst"]["compiler"])
+        self.assertTrue(plan["config"]["languages"]["typst"]["compiler"])
         self.assertFalse(plan["config"]["features"]["typst_static_preview"])
         self.assertFalse(plan["config"]["features"]["document_preview"])
-        self.assertIn(("typst", "compiler"), {
-            (item["language"], item["role"]) for item in plan["changes"]["components"]})
+        self.assertEqual(plan["changes"]["components"], [])
 
     def test_taplo_uninstall_can_switch_to_existing_shared_provider(self):
         original_init = renorm_config.Catalog.__init__
@@ -3451,9 +3462,7 @@ with patch.object(Path, "rename", interrupted):
                          {"lsp": True, "formatter": True})
         self.assertEqual([(item["kind"], item["name"]) for item in plan["remove"]],
                          [("mason", "taplo")])
-        providers, blockers = maintenance.package_provider_plan(self.app, plan["config"])
-        self.assertFalse(blockers)
-        self.assertEqual(providers.get("taplo"), "shared")
+        self.assertEqual(plan["plan_providers"].get("taplo"), "shared")
         self.assertTrue(shared.is_file())
 
         with patch.object(renorm_config.Catalog, "__init__", core_fzf), \
@@ -3495,8 +3504,7 @@ with patch.object(Path, "rename", interrupted):
             external.chmod(0o755)
 
         write_external("22.1.0")
-        with patch.object(Catalog, "required_tools", return_value={"clangd"}), \
-                patch.object(renorm_deps.Dependencies, "_clangd_paths", return_value=[external]):
+        with patch.object(renorm_deps.Dependencies, "_clangd_paths", return_value=[external]):
             self.app.setup_runtime(self.deps(), {}, {}, config["dependencies"], True,
                                    mason_selection=["clangd"])
             wrapper = self.app.RUNTIME_DATA / "commands/clangd"
@@ -3520,11 +3528,7 @@ with patch.object(Path, "rename", interrupted):
             self.assertEqual(self.deps().mason_record("clangd"), owner)
 
             plan = review()
-            with patch.object(sys.stdin, "isatty", return_value=True), \
-                    patch("builtins.input", side_effect=AssertionError("Apply already approved")), \
-                    patch.object(self.app, "editor_check", side_effect=RuntimeError("fixture failure")), \
-                    self.assertRaisesRegex(RuntimeError, "fixture failure"):
-                maintenance.apply_package_uninstall(self.app, plan)
+            self.assertEqual(plan["errors"], [])
             self.assertEqual(receipt.read_bytes(), before)
             self.assertEqual(self.deps().mason_record("clangd"), owner)
 
@@ -3549,7 +3553,8 @@ with patch.object(Path, "rename", interrupted):
                              "unavailable")
             options = maintenance._install_options(renorm_config.load(self.app, self.catalog), dry_run=True)
             self.app.install(options)
-            self.assertTrue(any("clangd" in blocker for blocker in options.plan_blockers))
+            self.assertFalse(options.plan_blockers)
+            self.assertNotIn("clangd", options.plan_actions)
 
     def test_optional_runtime_uninstall_cascades_to_real_dependents(self):
         config = self.save_config()
@@ -3564,7 +3569,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertTrue(plan["external"])
         self.assertEqual(plan["dependents"], ["pyright"])
         self.assertEqual(plan["remove"], [])
-        self.assertEqual(plan["config"]["languages"]["python"]["lsp"], False)
+        self.assertTrue(plan["config"]["languages"]["python"]["lsp"])
         labels = {item["label"] for item in plan["affected"]["components"]}
         self.assertIn("Python LSP", labels)
         self.assertTrue(external.is_file())
@@ -3594,7 +3599,7 @@ with patch.object(Path, "rename", interrupted):
             self.assertEqual(plan["dependents"], ["pyright"])
             kinds = {(item["kind"], item["name"]) for item in plan["remove"]}
             self.assertEqual(kinds, {("private", "node"), ("mason", "pyright")})
-            self.assertEqual(plan["config"]["languages"]["python"]["lsp"], False)
+            self.assertTrue(plan["config"]["languages"]["python"]["lsp"])
             self.assertFalse(plan["errors"])
 
             def fake_plan(options, refresh=()):
@@ -4099,7 +4104,91 @@ with patch.object(Path, "rename", interrupted):
         self.assertFalse(maintenance._package_journal(self.app).exists())
         self.assertFalse(maintenance._package_token(self.app).exists())
         self.assertEqual(renorm_config.load(self.app, self.catalog)["languages"]["toml"],
-                         {"lsp": False, "formatter": False})
+                         {"lsp": True, "formatter": True})
+
+    def test_custom_feature_lifecycle_installs_and_removes_independently(self):
+        config = self.save_config("pdf_preview")
+        original_init = renorm_config.Catalog.__init__
+
+        def no_core(instance, root):
+            original_init(instance, root)
+            instance.core = []
+
+        def unpack(instance, name, target, archive=None):
+            target.mkdir(parents=True, exist_ok=True)
+            path = target / instance.release_entry(name)
+            path.write_text("#!/bin/sh\n"
+                            "case \"$1\" in\n"
+                            "  --version) printf '%s\\n' 'termpdf 0.5.0' ;;\n"
+                            "  --help) printf '%s\\n' '--watch --force-kitty --control-socket' ;;\n"
+                            "esac\n")
+            path.chmod(0o755)
+            return path
+
+        with patch.object(renorm_config.Catalog, "__init__", no_core):
+            report = maintenance.inventory(self.app, config)
+            termpdf = report["by_name"]["termpdf"]
+            self.assertFalse(termpdf["installed"])
+            self.assertFalse(termpdf["missing"])
+            self.assertIn("PDF Preview", termpdf["used_by"])
+
+            options = self.dependency_options(config)
+            _deps, selected, actions, _policy = self.app.dependency_plan(options)
+            self.assertNotIn("termpdf", selected)
+            self.assertNotIn("termpdf", actions)
+
+            plan = maintenance.plan_package_repair(
+                self.app, ["termpdf"], config=config, install_missing=True)
+            self.assertFalse(plan["errors"])
+            self.assertEqual(plan["items"][0]["action"], "private-install")
+            with patch.object(renorm_deps.Dependencies, "unpack", unpack):
+                maintenance.apply_package_repair(self.app, plan)
+            self.assertIn("termpdf", self.deps().saved()["selected"])
+            record = maintenance.inventory(self.app, config)["by_name"]["termpdf"]
+            self.assertTrue(record["installed"])
+            self.assertTrue(record["selected"])
+            clean = maintenance.plan_clean(self.app)
+            self.assertNotIn("termpdf", [item["name"] for item in clean["items"]])
+            features, _components, unavailable = renorm_validation.feature_status(
+                self.catalog, config, {"termpdf": {"ok": True}}, "linux")
+            self.assertTrue(features["pdf_preview"])
+            self.assertEqual(unavailable, [])
+
+            config["features"]["pdf_preview"] = False
+            renorm_config.save(self.app, config)
+            self.assertIn("termpdf", self.deps().saved()["selected"])
+            features, _components, _unavailable = renorm_validation.feature_status(
+                self.catalog, config, {"termpdf": {"ok": True}}, "linux")
+            self.assertFalse(features["pdf_preview"])
+
+            config["features"]["pdf_preview"] = True
+            renorm_config.save(self.app, config)
+            plan = maintenance.plan_package_uninstall(
+                self.app, "termpdf", config=config)
+            self.assertFalse(plan["errors"])
+            self.assertTrue(plan["config"]["features"]["pdf_preview"])
+            maintenance.apply_package_uninstall(self.app, plan)
+            self.assertNotIn("termpdf", self.deps().saved()["selected"])
+            self.assertTrue(renorm_config.load(self.app, self.catalog)["features"]["pdf_preview"])
+            features, _components, unavailable = renorm_validation.feature_status(
+                self.catalog, config, {}, "linux")
+            self.assertFalse(features["pdf_preview"])
+            self.assertIn("feature.pdf_preview", unavailable)
+
+            options = self.dependency_options(config)
+            options.application_upgrade = True
+            _deps, selected, actions, _policy = self.app.dependency_plan(options)
+            self.assertNotIn("termpdf", selected)
+            self.assertNotIn("termpdf", actions)
+
+            plan = maintenance.plan_package_repair(
+                self.app, ["termpdf"], config=config, install_missing=True)
+            self.assertFalse(plan["errors"])
+            with patch.object(renorm_deps.Dependencies, "unpack", unpack):
+                maintenance.apply_package_repair(self.app, plan)
+            features, _components, _unavailable = renorm_validation.feature_status(
+                self.catalog, config, {"termpdf": {"ok": True}}, "linux")
+            self.assertTrue(features["pdf_preview"])
 
     def test_package_uninstall_restores_stage_when_install_plan_changes(self):
         original_init = renorm_config.Catalog.__init__

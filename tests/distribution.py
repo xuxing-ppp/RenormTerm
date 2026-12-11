@@ -657,14 +657,19 @@ esac
             tar.extractall(target, filter="data")
         target = target / "renormterm"
         metadata = deployment.artifact_metadata(deployment.read_json(target, deployment.ARTIFACT))
+        catalog_init = app.renorm_config.Catalog.__init__
+
+        def no_core(instance, root):
+            catalog_init(instance, root)
+            instance.core = []
+
         with patch.dict(os.environ, env, clear=True), \
+                patch.object(app.renorm_config.Catalog, "__init__", no_core), \
                 patch.object(managed, "check_inactive"), \
                 patch.object(app, "editor_check"), patch.object(app, "install_lazy"), \
                 patch.object(app, "runtime_repairs",
                              return_value={"lua_launcher": False,
                                            "native_source": None}), \
-                patch.object(app.renorm_config.Catalog, "required_tools",
-                             lambda _catalog, _config, _platform: {"pyright"}), \
                 patch.object(app.renorm_config.Catalog, "runtime_tools",
                              lambda _catalog, _config, _platform: {"pyright"}):
             self.lifecycle_fixture(app)
@@ -681,6 +686,10 @@ esac
             deps = app.renorm_deps.Dependencies(app)
             deps.sync_mason_records(["pyright"], before={},
                                     packages=deps.mason_receipts())
+            saved = json.loads((runtime / "dependencies.json").read_text())
+            saved.setdefault("selected", {})["pyright"] = "mason/bin/pyright-langserver"
+            (runtime / "dependencies.json").write_text(json.dumps(saved))
+            (runtime / "mason-selected.txt").write_text("pyright\n")
             config = app.renorm_config.Catalog(app.ROOT).default_config()
             config["languages"]["python"]["lsp"] = True
             config["preset"] = "custom"
@@ -721,14 +730,19 @@ esac
         config["preset"] = "custom"
         config["dependencies"]["overrides"]["pyright"] = "private"
         app.renorm_config.save(app, config)
+        catalog_init = app.renorm_config.Catalog.__init__
+
+        def no_core(instance, root):
+            catalog_init(instance, root)
+            instance.core = []
+
         with patch.dict(os.environ, env, clear=True), \
+                patch.object(app.renorm_config.Catalog, "__init__", no_core), \
                 patch.object(managed, "check_inactive"), \
                 patch.object(app, "editor_check"), patch.object(app, "install_lazy"), \
                 patch.object(app, "runtime_repairs",
                              return_value={"lua_launcher": False,
                                            "native_source": None}), \
-                patch.object(app.renorm_config.Catalog, "required_tools",
-                             lambda _catalog, _config, _platform: {"pyright"}), \
                 patch.object(app.renorm_config.Catalog, "runtime_tools",
                              lambda _catalog, _config, _platform: {"pyright"}):
             managed.deploy(app, self.managed_options())
@@ -1106,9 +1120,7 @@ esac
         deps = SimpleNamespace(
             app=SimpleNamespace(RUNTIME_DATA=app.RUNTIME_DATA, ROOT=ROOT,
                                 STATE=app.STATE, CACHE=app.CACHE),
-            catalog=SimpleNamespace(
-                required_tools=lambda *args: {"core", "compiler"},
-                runtime_tools=lambda *args: {"core", "compiler"}),
+            catalog=SimpleNamespace(runtime_tools=lambda *args: {"core", "compiler"}),
             names=["core", "disabled"],
             mason={"compiler": {"executable": "compiler",
                                 "version_executable": "compiler-version"}},

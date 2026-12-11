@@ -399,10 +399,10 @@ def config_install_options(app, config, prune_unused_private, dry_run, full_scan
     return SimpleNamespace(
         config_data=json.loads(json.dumps(config)),
         update=False, local=False, dry_run=dry_run, archives=None,
-        mode=None, dep=[], preset=config.get("preset", "custom"),
+        mode=None, dep=[], preset=None,
         feature=[], language=[], component=[], pilot=False,
         prune_unused_private=bool(prune_unused_private),
-        full_scan=full_scan, manager_apply=True,
+        full_scan=full_scan, manager_apply=True, excluded_packages=[],
     )
 
 
@@ -466,7 +466,8 @@ def build_operation_plan(app, request):
     if kind == "repair":
         names = sorted(set(request.get("names") or []))
         return renorm_maintenance.plan_package_repair(
-            app, names, config=request.get("config"))
+            app, names, config=request.get("config"),
+            install_missing=bool(request.get("install")))
     if kind == "clean":
         paths = sorted(set(request.get("paths") or []))
         plan = renorm_maintenance.plan_clean(app)

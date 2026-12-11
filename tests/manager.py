@@ -311,6 +311,15 @@ class ManagerTests(unittest.TestCase):
             renorm_manager.build_operation_plan(self.app, {
                 "kind": "package-uninstall", "name": "texlab"})
 
+    def test_install_request_plans_a_missing_package(self):
+        with patch.object(renorm_maintenance, "plan_package_repair",
+                          return_value={"kind": "repair"}) as plan:
+            value = renorm_manager.build_operation_plan(
+                self.app, {"kind": "repair", "names": ["texlab"], "install": True})
+        self.assertEqual(value, {"kind": "repair"})
+        plan.assert_called_once_with(self.app, ["texlab"], config=None,
+                                     install_missing=True)
+
     def test_relocation_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "Unknown Manager operation"):
             renorm_manager.build_operation_plan(self.app, {
@@ -473,8 +482,9 @@ class ManagerTests(unittest.TestCase):
     def test_scope_distinguishes_policy_and_closes_runtime_dependents(self):
         base = {"dependencies": {"overrides": {}},
                 "tools": {"node", "npm"}}
-        catalog = SimpleNamespace(required_tools=lambda config, platform: config["tools"])
+        catalog = SimpleNamespace()
         deps = SimpleNamespace(app=self.app, catalog=catalog,
+                               names={"node", "npm"},
                                brew={"node": "node", "npm": "node"},
                                packages={"node": "node", "npm": "node"},
                                mason={"lsp": {"runtime": ["node"]}},
@@ -483,11 +493,12 @@ class ManagerTests(unittest.TestCase):
             explicit = {"dependencies": {"overrides": {"node": "private"}},
                         "tools": {"node", "npm"}}
             self.assertEqual(self.app.config_dependency_scope(deps, explicit, {"selected": {}}, []),
-                             {"node", "npm"})
+                             {"lsp", "node", "npm"})
             added = {"dependencies": {"overrides": {}},
                      "tools": {"node", "npm", "lsp"}}
-            self.assertEqual(self.app.config_dependency_scope(deps, added, {"selected": {}}, []),
-                             {"lsp", "node", "npm"})
+            self.assertEqual(self.app.config_dependency_scope(
+                deps, added, {"selected": {}}, [], extra={"lsp"}),
+                {"lsp", "node", "npm"})
 
     def test_scoped_clangd_switch_preserves_copies_and_skips_sync(self):
         from shutil import which
@@ -598,11 +609,13 @@ class ManagerTests(unittest.TestCase):
 
         with patch.object(self.app, "editor_check", side_effect=mason_install) as editor, \
                 patch.object(self.app, "install_lazy") as lazy:
-            plan = renorm_manager.config_plan(self.app, target)
-            self.assertEqual(plan["paths"], {"clangd": "mason/bin/clangd"})
-            value = dict(plan, config=target, base=renorm_manager.snapshot_digest(
-                renorm_config.snapshot(self.app)))
-            self.assertEqual(renorm_manager.apply_config_plan(self.app, value), 0)
+            plan = renorm_maintenance.plan_package_repair(
+                self.app, ["clangd"], config=target,
+                install_missing=not repair)
+            self.assertEqual(plan["errors"], [])
+            self.assertEqual(plan["install_signature"]["paths"],
+                             {"clangd": "mason/bin/clangd"})
+            renorm_maintenance.apply_package_repair(self.app, plan)
         lazy.assert_not_called()
         self.assertEqual(editor.call_count, 1)
         self.assertEqual((runtime / ".locks").read_text(), "stale")
@@ -697,8 +710,8 @@ class ManagerTests(unittest.TestCase):
         output = """Reuse: fd, rg, git
 Plan termpdf: private release https://example/termpdf
 Plan pyright: private Mason package
-Remove unused private tools: gh, lazygit
-Retained unused managed Mason packages: marksman
+Remove unrecorded private tools: gh, lazygit
+Retained unrecorded managed Mason packages: marksman
 Keep manually installed Mason packages: ruff
 """
         installs, reuse, remove, keep, notes = ui._parse_install_plan(output)
@@ -785,14 +798,13 @@ Keep manually installed Mason packages: ruff
         self.assertIn("Missing provisioned tools", text)
         self.assertIn("pandoc", text)
 
-    def test_private_policy_without_backend_blocks_review_apply(self):
+    def test_private_policy_for_an_absent_package_does_not_install_it(self):
         config = self.catalog.default_config()
-        config["languages"]["python"]["lsp"] = True
         config["preset"] = "custom"
         config["dependencies"]["overrides"]["node"] = "private"
         plan = renorm_manager.config_plan(self.app, config)
-        self.assertTrue(any(blocker.startswith("node:")
-                            for blocker in plan["blockers"]))
+        self.assertFalse(plan["blockers"])
+        self.assertNotIn("node", plan["paths"])
 
     def test_unsupported_historical_policy_is_not_cycled_back_into_options(self):
         from renorm_manager_ui import ManagerUI
@@ -896,7 +908,7 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(ui._deps().records["brew"], new_records["brew"])
         item = ui._inventory()["by_name"]["typst"]
         self.assertTrue(item["installed"])
-        self.assertIsNone(item["actual_provider"])
+        self.assertEqual(item["actual_provider"], "private")
         self.assertEqual(item["source"], "private")
         self.assertEqual(item["version"], "typst 0.16.0 --root")
 
@@ -928,15 +940,15 @@ Keep manually installed Mason packages: ruff
             self.assertTrue(records[name]["staged_required"])
         for name in ("texlab", "tex-fmt"):
             self.assertFalse(records[name]["installed"])
-            self.assertTrue(records[name]["missing"])
-            self.assertEqual(records[name]["status_label"], "Missing")
+            self.assertFalse(records[name]["missing"])
+            self.assertEqual(records[name]["status_label"], "Not Installed")
         # ChkTeX reflects the real shared MacTeX installation when present.
         chktex = records["chktex"]
         self.assertTrue(any(label.startswith("LaTeX LINTER") for label in chktex["used_by"]))
         if chktex["installed"]:
             self.assertEqual(chktex["source"], "shared")
         else:
-            self.assertEqual(chktex["status_label"], "Missing")
+            self.assertEqual(chktex["status_label"], "Not Installed")
         self.assertEqual(ui._config_diff()["components"],
                          [("LaTeX LSP", True), ("LaTeX FORMATTER", True),
                           ("LaTeX LINTER", True)])
@@ -2824,9 +2836,22 @@ Keep manually installed Mason packages: ruff
                    if (row.get("payload") or {}).get("id") == "pdf_preview")
         self.assertIn("termpdf: requires >= 0.5.0", pdf["detail"])
         self.assertNotEqual(pdf.get("role"), "warning")
+        self.assertEqual(pdf["right"], "Unavailable")
         image = next(row for row in rows
                      if (row.get("payload") or {}).get("id") == "image_preview")
         self.assertNotIn("Unavailable", image["detail"])
+        self.assertEqual(image["right"], "")
+        ui.stage["features"]["pdf_preview"] = False
+        pdf = next(row for row in ui._feature_blocks()
+                   if (row.get("payload") or {}).get("id") == "pdf_preview")
+        self.assertEqual(pdf["state"], "off")
+        self.assertEqual(pdf["right"], "")
+        self.assertNotIn("termpdf:", pdf["detail"])
+        typst = next(row for row in ui._feature_blocks()
+                     if (row.get("payload") or {}).get("id") == "typst_preview")
+        self.assertEqual(typst["right"], "Unavailable")
+        self.assertIn("tinymist: not validated yet", typst["detail"])
+        self.assertIn("termpdf: requires >= 0.5.0", typst["detail"])
 
     def test_lsp_formatter_backend_and_dependency_are_visible(self):
         from renorm_manager_ui import ManagerUI
@@ -2924,13 +2949,16 @@ Keep manually installed Mason packages: ruff
             "private_backend": True, "shared_existing": False,
             "private_existing": False, "release": False, "brew": False,
             "apt": True, "mason": True, "brew_available": False, "apt_available": True}
-        not_installed = self.package_record()
+        not_installed = self.package_record(policy={
+            "configured": "private", "effective": "private", "explicit": True,
+            "exception": None, "capabilities": {"private": True},
+            "options": ["private", "shared"]})
         ui._inventory = lambda: {"by_name": {"texlab": not_installed},
                                  "packages": [not_installed]}
         ui.detail = {"kind": "package", "name": "texlab"}
         labels = [block.get("label") for block in ui._detail_blocks()
                   if block.get("type") == "action"]
-        self.assertNotIn("Install", labels)
+        self.assertIn("Install", labels)
 
         retained = self.package_record(
             installed=True, compatible=True, evidence=True, source="private",
@@ -3262,7 +3290,7 @@ print(curses.wrapper(check), flush=True)
         self.assertTrue(self.wait_for(client, b"Provider Policy"))
         os.write(client.fd, b"\x1b[F")
         self.assertTrue(self.wait_for(client, b"[ Back ]"), client.output)
-        self.assertNotIn(b"[ Install ]", client.output)
+        self.assertIn(b"[ Install ]", client.output)
         os.write(client.fd, b"\x1b")
         time.sleep(0.2)
         os.write(client.fd, b"q")

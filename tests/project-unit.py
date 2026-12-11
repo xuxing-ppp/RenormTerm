@@ -608,6 +608,7 @@ class CliTests(unittest.TestCase):
         result = self.run_cli("install", "--help")
         self.assertEqual(result.returncode, 0)
         self.assertIn("usage: renorm manage install", result.stdout)
+        self.assertIn("--package", result.stdout)
         self.assertIn("transitional", result.stderr)
         result = self.run_cli("deps", "--json", "--help")
         self.assertEqual(result.returncode, 0)
