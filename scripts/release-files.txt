@@ -10,7 +10,6 @@ bin/renorm_github.py
 bin/renorm_ignore.py
 bin/renorm_image.py
 bin/renorm_keys.py
-bin/renorm_legacy.py
 bin/renorm_linux.py
 bin/renorm_macos.py
 bin/renorm_macos.swift

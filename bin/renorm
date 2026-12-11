@@ -24,7 +24,6 @@ import renorm_deps
 import renorm_deployment
 import renorm_image
 import renorm_keys
-import renorm_legacy
 import renorm_maintenance
 import renorm_managed
 import renorm_manager
@@ -66,7 +65,6 @@ class RollbackStack(ExitStack):
         super().callback(tracked, *args, **kwargs)
         return callback
 APP = "renormterm"
-LEGACY_ACTIVITY = 0
 
 def manager():
     return (DarwinManager if host.DARWIN else Manager)(sys.modules[__name__])
@@ -166,12 +164,6 @@ def tool_command(name):
         config = renorm_config.load(sys.modules[__name__], deps.catalog)
     except RuntimeError as error:
         config, failed = None, error
-    if (LEGACY_ACTIVITY and (failed is not None or config is None)
-            and renorm_config.legacy_activity_evidence(sys.modules[__name__])):
-        target = renorm_deps.command_target(RUNTIME_DATA, name)
-        if (target is not None and target.is_file() and os.access(target, os.X_OK)
-                and renorm_deps.command_matches(RUNTIME_DATA, name, str(target))):
-            return str(entry)
     if failed is not None:
         raise failed
     return str(deps.ensure_command(name, config=config))
@@ -738,9 +730,7 @@ def relocate_links(stage):
 
 
 def dependency_plan(options, refresh=()):
-    renorm_legacy.require_current(
-        sys.modules[__name__],
-        allow_legacy=bool(getattr(options, "migrate_legacy", False)))
+    renorm_deps.require_current_schema(sys.modules[__name__])
     deps = renorm_deps.Dependencies(sys.modules[__name__])
     if options.dry_run and getattr(options, "review_observation", False):
         with deps.observation():
@@ -1009,13 +999,22 @@ def _dependency_plan(deps, options, refresh):
         full=not options.dry_run or bool(getattr(options, "full_scan", False)),
         **scan_options)
     for name, provider in providers.items():
+        target = None
         if provider["provider"] == "shared" and provider["shared"]:
-            selected[name] = Path(provider["shared"])
+            target = provider["shared"]
+        elif provider["provider"] == "private" and provider["private"]:
+            target = provider["private"]
+        elif (provider["provider"] == "mason"
+              and not (options.update or options.local)):
+            target = RUNTIME_DATA / "mason/bin" / deps.mason[name]["executable"]
+        if target is not None:
+            selected[name] = Path(target)
     options.plan_clangd = None
     if "clangd" in selected and "clangd" in providers:
         path = selected["clangd"]
-        options.plan_clangd = renorm_deps.clangd_identity(path)
-        print(f"clangd external: {path} | {providers['clangd']['version']}")
+        if Path(path).is_file():
+            options.plan_clangd = renorm_deps.clangd_identity(path)
+            print(f"clangd external: {path} | {providers['clangd']['version']}")
     if hasattr(options, "reviewed_clangd") and options.reviewed_clangd != options.plan_clangd:
         raise RuntimeError("The reviewed clangd executable changed; review dependencies again")
 
@@ -1467,6 +1466,7 @@ def setup_runtime(deps, selected, actions, _policy, local, archives=None, rollba
     saved = deps.saved()
     saved_verified = saved.get("verified", {}) if isinstance(saved.get("verified"), dict) else {}
     saved_selected = saved.get("selected", {}) if isinstance(saved.get("selected"), dict) else {}
+    saved_releases = saved.get("releases", {}) if isinstance(saved.get("releases"), dict) else {}
     changed = set(private) | {name for name, (method, _) in actions.items()
                               if method in ("shared", "shared-refresh", "brew", "apt")}
     retained_private = {
@@ -1478,12 +1478,11 @@ def setup_runtime(deps, selected, actions, _policy, local, archives=None, rollba
     # `verified` and `releases` describe Private installations, not the active
     # provider. A provider switch never rewrites evidence for a retained copy.
     verified = {name: saved_verified[name] for name in retained_private
-                if name in saved_verified}
+                if name in saved_releases and name in saved_verified}
     repairs = runtime_repairs(scope, removed_mason)
     repair, native_digest = repairs["lua_launcher"], repairs["native_source"]
     native_stale = native_digest is not None
     native_source = ROOT / "bin/renorm_macos.swift"
-    saved_releases = saved.get("releases", {}) if isinstance(saved.get("releases"), dict) else {}
     releases = {name: saved_releases[name] for name in retained_private
                 if name in saved_releases}
     wrapper_aliases = renorm_deps.mason_wrapper_aliases(
@@ -1576,21 +1575,9 @@ def setup_runtime(deps, selected, actions, _policy, local, archives=None, rollba
                                          if info.get(key))
         renorm_deps.write_selection(
             stage, choices,
-            {"schema": renorm_legacy.DEPENDENCY_SCHEMA_VERSION,
+            {"schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
              "selected": choices, "verified": verified, "releases": releases},
             aliases=aliases, affected=affected_commands)
-        command_entries = {name: target for name, target in choices.items()}
-        command_entries.update(aliases)
-        validate_names = set(choices) | set(aliases)
-        if affected_commands is not None:
-            validate_names &= set(affected_commands)
-        for name in validate_names:
-            target = command_entries[name]
-            path = Path(target) if Path(target).is_absolute() else stage / target
-            if not path.is_file() or not os.access(path, os.X_OK):
-                raise RuntimeError(f"{name}: staged execution target is unavailable: {path}")
-            if not renorm_deps.command_matches(stage, name, target):
-                raise RuntimeError(f"{name}: staged command wrapper does not match its execution target")
         for name, target in choices.items():
             if Path(target).is_absolute() or name not in deps.releases:
                 continue
@@ -1636,6 +1623,28 @@ def setup_runtime(deps, selected, actions, _policy, local, archives=None, rollba
                 if (not mason_executable_ready(executable)
                         or not deps._mason_probe(name, executable, env=stage_env)[1]):
                     raise RuntimeError(f"Mason executable is not ready after Apply: {name}")
+        # Mason installation may create the version companion after the first
+        # selection write. Rewrite derived aliases and validate every staged
+        # target against the completed runtime before the transaction commits.
+        aliases = renorm_deps.mason_wrapper_aliases(
+            deps, choices, stage, clangd_command)
+        renorm_deps.write_selection(
+            stage, choices,
+            {"schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
+             "selected": choices, "verified": verified, "releases": releases},
+            aliases=aliases, affected=affected_commands)
+        command_entries = {name: target for name, target in choices.items()}
+        command_entries.update(aliases)
+        validate_names = set(choices) | set(aliases)
+        if affected_commands is not None:
+            validate_names &= set(affected_commands)
+        for name in validate_names:
+            target = command_entries[name]
+            path = Path(target) if Path(target).is_absolute() else stage / target
+            if not path.is_file() or not os.access(path, os.X_OK):
+                raise RuntimeError(f"{name}: staged execution target is unavailable: {path}")
+            if not renorm_deps.command_matches(stage, name, target):
+                raise RuntimeError(f"{name}: staged command wrapper does not match its execution target")
         relocate_links(stage)
         if not scoped or stamp_current and not local and not selection_unchanged:
             (stage / ".locks").write_text(digest)
@@ -1784,7 +1793,7 @@ def reconcile_dependency_targets(command=None, recheck=False):
     degrade the corresponding feature or component.
     """
     app = sys.modules[__name__]
-    renorm_legacy.require_current(app)
+    renorm_deps.require_current_schema(app)
     catalog = renorm_config.Catalog(ROOT)
     platform = "darwin" if host.DARWIN else "linux"
     core = renorm_validation.runtime_core(catalog, command)
@@ -1898,7 +1907,7 @@ def pruned_selection(selected, drop):
 
 def install(options, refresh=(), drop=(), prune_mason=None):
     app = sys.modules[__name__]
-    if renorm_config.legacy_evidence(app) and not getattr(options, "migrate_legacy", False):
+    if renorm_config.legacy_evidence(app):
         raise RuntimeError(renorm_config.legacy_error())
     if any(path.is_symlink() for path in (CONFIG, DATA, CACHE, STATE, RUNTIME_DATA)):
         raise RuntimeError("An XDG RenormTerm directory is itself a symlink")
@@ -2455,41 +2464,10 @@ def main():
         parser.add_argument("--duplicates", action="store_true")
         parser.add_argument("--migrate", action="append", default=[], type=dependency_override,
                             metavar="NAME=shared|private")
-        parser.add_argument("--convert-legacy", action="store_true",
-                            help="convert historical dependency metadata to the current schema")
         parser.add_argument("--dry-run", action="store_true")
         parser.add_argument("--yes", action="store_true")
         settings = parser.parse_args(args)
         app_module = sys.modules[__name__]
-        if settings.convert_legacy:
-            def convert():
-                state = renorm_legacy.metadata_state(app_module)
-                if state == "unsupported":
-                    raise RuntimeError(renorm_legacy.UNSUPPORTED)
-                needs = state == "intermediate" or renorm_legacy.needs_normalization(app_module)
-                if not needs:
-                    print("Dependency metadata is already current")
-                    return
-                if settings.dry_run:
-                    print("Dependency metadata would be converted to schema "
-                          f"{renorm_legacy.DEPENDENCY_SCHEMA_VERSION}")
-                    return
-                if not renorm_legacy.convert_dependency_metadata(app_module):
-                    raise RuntimeError("Dependency metadata conversion failed; "
-                                       "the existing metadata was left unchanged")
-                print("Dependency metadata converted to schema "
-                      f"{renorm_legacy.DEPENDENCY_SCHEMA_VERSION}")
-            if settings.dry_run:
-                convert()
-            else:
-                with renorm_maintenance.locked(app_module):
-                    running = renorm_maintenance.activity(app_module)
-                    if (running.get("sessions") or running.get("terminals")
-                            or running.get("previews") or running.get("unknown")):
-                        raise RuntimeError(
-                            "Close running RenormTerm work before converting dependency metadata")
-                    convert()
-            return 0
         if settings.migrate:
             targets = {}
             for name, mode in settings.migrate:
@@ -2581,8 +2559,6 @@ def main():
             source.add_argument("--archive", type=Path, help="use a local verified application archive")
             source.add_argument("--version", help="download a specific release (default: latest stable)")
             parser.add_argument("--interactive", action="store_true")
-        parser.add_argument("--migrate-legacy", action="store_true",
-                            help="explicitly migrate a legacy dependency configuration")
         options = parser.parse_args(args)
         app = sys.modules[__name__]
         if action == "rollback":
@@ -2636,8 +2612,6 @@ def main():
         if action == "deploy":
             parser.add_argument("--upgrade", action="store_true", help="switch an existing managed application")
             parser.add_argument("--yes", action="store_true", help="approve deployment without prompting")
-            parser.add_argument("--migrate-legacy", action="store_true",
-                                help="explicitly migrate a legacy dependency configuration")
         if action in ("install", "deploy", "update"):
             parser.add_argument("--preset", choices=("minimal", "recommended", "full"),
                                 help="initial feature preset (default: minimal)")

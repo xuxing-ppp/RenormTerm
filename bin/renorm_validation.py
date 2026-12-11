@@ -679,9 +679,8 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
     """Validate the dependencies needed by the current execution path."""
     import renorm_config
     import renorm_deps
-    import renorm_legacy
 
-    renorm_legacy.require_current(app)
+    renorm_deps.require_current_schema(app)
     catalog = renorm_config.Catalog(app.ROOT)
     platform = platform or ("darwin" if app.host.DARWIN else "linux")
     if config is None:
@@ -736,7 +735,15 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
                 names_to_probe)
             results.update(zip(names_to_probe, values))
     for name in sorted(mason_names):
-        applied = _applied_target(deps, name) if name in applied_targets else None
+        applied = None
+        if name in applied_targets:
+            applied = _applied_target(deps, name)
+            if applied is None:
+                results[name] = {"ok": False, "version": "unavailable",
+                                 "target": None,
+                                 "error": "applied Mason execution target is unavailable",
+                                 "cached": False, "provider": None}
+                continue
         results[name] = probe_mason(deps, config, name,
                                     runtime_results=results, recheck=recheck,
                                     applied=applied)

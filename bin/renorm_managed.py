@@ -430,65 +430,13 @@ def artifact_config_version(root):
     return int(match.group(1)) if match else 1
 
 
-def _legacy_gate(app, options, *, prepare=False):
+def _legacy_gate(app, options=None, *, prepare=False):
     import renorm_config
     if not prepare and pending(app):
         # Let the maintenance lock recover an interrupted activation first.
         return
-    if not prepare:
-        if not renorm_config.legacy_evidence(app):
-            return
-        if not getattr(options, "migrate_legacy", False):
-            raise RuntimeError(renorm_config.legacy_error())
-        options.legacy_migration = True
-        return
-    if not renorm_config.legacy_evidence(app):
-        return
-    if not getattr(options, "migrate_legacy", False):
+    if renorm_config.legacy_evidence(app):
         raise RuntimeError(renorm_config.legacy_error())
-    source = renorm_config.migration_evidence(app)
-    if (getattr(options, "migrated_config", None) is not None
-            and getattr(options, "migration_source", None) == source):
-        return
-    platform = "darwin" if app.host.DARWIN else "linux"
-    catalog = renorm_config.Catalog(app.ROOT)
-    config, report = renorm_config.migrate_legacy(app, catalog, platform)
-    options.migrated_config = config
-    options.migration_report = report
-    options.migration_source = source
-    options.legacy_migration = True
-    print("Legacy dependency migration:")
-    for item in report.get("policy", []):
-        if item.get("before") != item.get("after"):
-            print(f"  {item['name']}: {item['before']} -> {item['after']}"
-                  + (f" ({item['reason']})" if item.get("reason") else ""))
-    if report.get("retained"):
-        print("  Retention removed (packages kept installed): "
-              + ", ".join(report["retained"]))
-    if report.get("external"):
-        print("  Legacy external software left in place: "
-              + ", ".join(report["external"]))
-    for warning in report.get("warnings", []):
-        print("  Warning: " + warning)
-
-
-def _migrated_file(app, config):
-    import renorm_config
-    if config is None:
-        return None
-    data = (json.dumps(config, indent=2) + "\n").encode()
-    current = renorm_config.snapshot(app)
-    if current == data:
-        return None
-    return activation_file(app, "config", data, expected_data=current)
-
-
-def _verify_migration_source(app, options):
-    import renorm_config
-    if getattr(options, "migrated_config", None) is None:
-        return
-    if getattr(options, "migration_source", None) != renorm_config.migration_evidence(app):
-        raise RuntimeError("Legacy migration evidence changed; review the migration again")
 
 
 def check_inactive(app, maintenance):
@@ -569,44 +517,16 @@ def deploy_locked(app, source, metadata, options, maintenance):
                 or options.language or options.component or options.archives or options.local):
             raise RuntimeError("Checkout migration preserves the existing configuration and dependencies")
         stamp = app.RUNTIME_DATA / ".locks"
-        migrated = getattr(options, "migrated_config", None)
         runtime_dirty = (not stamp.is_file() or stamp.is_symlink()
                          or stamp.read_text() != app.lock_hash()
                          or any(app.runtime_repairs(None).values()))
-        if runtime_dirty and migrated is None:
+        if runtime_dirty:
             raise RuntimeError("Existing runtime is incompatible with this artifact; repair it before migrating")
         # Refuse a runtime requiring changes to the dependency contract.
         for name in ("deps/catalog.json", "deps/compatibility.json", "deps/tools.json", "deps/apt.txt"):
             if (Path(old_root) / name).read_bytes() != (source / name).read_bytes():
                 raise RuntimeError(f"Runtime dependency contract changed: {name}")
         runtime_plan = None
-        if migrated is not None:
-            selection = app.Manager.read_json(app.RUNTIME_DATA / "dependencies.json")
-            incompatible = (isinstance(selection, dict)
-                            and isinstance(selection.get("selected"), dict)
-                            and not runtime_compatible(app, migrated, selection))
-            if runtime_dirty or incompatible:
-                with using_root(app, source):
-                    settings = maintenance._install_options(
-                        migrated, dry_run=True,
-                        archives=getattr(options, "archives", None), pilot=True)
-                    settings.application_upgrade = True
-                    settings.runtime_only = True
-                    settings.authoritative_policy = True
-                    settings.yes = True
-                    deps, selected, actions, policy = app.dependency_plan(settings)
-                    if settings.plan_blockers:
-                        raise RuntimeError("; ".join(settings.plan_blockers))
-                    saved = deps.saved()
-                    required = deps.catalog.runtime_tools(
-                        migrated, "darwin" if app.host.DARWIN else "linux")
-                    for name, value in saved.get("selected", {}).items():
-                        if name not in required and isinstance(value, str):
-                            selected.setdefault(name, app.RUNTIME_DATA / value)
-                    before = mason_before_upgrade(app, deps, settings.mason_selection)
-                    app.check_multiplexer_switch(saved, selected, actions)
-                    runtime_plan = (deps, selected, actions, policy,
-                                    settings.mason_selection, before)
     if not options.dry_run:
         stage(app, source, metadata, dry_run=True)
     if not options.dry_run and not options.yes and (current or options.local):
@@ -618,7 +538,6 @@ def deploy_locked(app, source, metadata, options, maintenance):
             print(f"{path} -> {target}")
         if options.dry_run:
             return 0
-        _verify_migration_source(app, options)
         stage(app, source, metadata, dry_run=False)
         runtime = None
         temp = None
@@ -634,15 +553,11 @@ def deploy_locked(app, source, metadata, options, maintenance):
                     runtime = runtime_evidence(
                         app, temp, staged_receipts(app, deps, temp, mason, before))
             check_inactive(app, maintenance)
-            _verify_migration_source(app, options)
             info = dict(current, root=str(destination), revision=metadata["revision"],
                         artifact_id=metadata["artifact_id"], application_owner="renormterm",
                         index_version=INDEX_VERSION,
                         links={str(path): str(target) for path, target in targets.items()})
             files = {}
-            migrated = _migrated_file(app, getattr(options, "migrated_config", None))
-            if migrated:
-                files["config"] = migrated
             with app.RollbackStack() as rollback:
                 activate(app, current, targets, (json.dumps(info, indent=2) + "\n").encode(),
                          rollback, managed=True, runtime=runtime, files=files)
@@ -652,9 +567,6 @@ def deploy_locked(app, source, metadata, options, maintenance):
             if temp is not None and not pending(app) and temp.exists():
                 shutil.rmtree(temp)
         return 0
-    if getattr(options, "migrated_config", None) is not None:
-        options.config_data = options.migrated_config
-    _verify_migration_source(app, options)
     stage(app, source, metadata, dry_run=options.dry_run)
     options.managed_targets = targets
     with using_root(app, source if options.dry_run else destination):
@@ -739,18 +651,15 @@ def cleanup_candidates(app, *, include_retained=False):
             if root.name not in keep and deletable_version(app, root)]
 
 
-def migrate_config(app, target, source, options=None):
+def migrate_config(app, target, source):
     """Prove that the target still expresses the enabled user configuration."""
     import renorm_config
 
-    migrated = getattr(options, "migrated_config", None) if options is not None else None
-    if migrated is not None:
-        old = migrated
-    else:
-        with using_root(app, source):
-            old = renorm_config.load(app, renorm_config.Catalog(source))
-        if old is None:
-            raise RuntimeError(renorm_config.legacy_error())
+    with using_root(app, source):
+        old = renorm_config.load(app, renorm_config.Catalog(source))
+    if old is None:
+        raise RuntimeError("The active RenormTerm configuration is missing; "
+                           "clean reinstall RenormTerm")
     with using_root(app, target):
         new = renorm_config.Catalog(target).normalized(old)
     if (any(enabled and not new["features"].get(name) for name, enabled in old["features"].items())
@@ -830,14 +739,10 @@ def runtime_compatible(app, config, selection):
                     return False
                 if not renorm_deps.command_matches(app.RUNTIME_DATA, name, value):
                     return False
-            mason = set(deps.mason_selection() or ())
             for name in sorted(required & deps.mason.keys()):
                 executable = deps.mason[name]["executable"]
                 value = choices.get(name)
-                if value is None and name in mason:
-                    value = "mason/bin/" + executable
-                value = value or shutil.which(executable, path=deps.env["PATH"])
-                if not value:
+                if not isinstance(value, str):
                     return False
                 path = Path(value) if Path(value).is_absolute() else app.RUNTIME_DATA / value
                 if not resolved_target(name, path):
@@ -879,7 +784,7 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
     destination = stage(app, source, metadata, dry_run=True)
     deployment.verify_tree(active, old)
     snapshot = renorm_config.snapshot(app)
-    config = migrate_config(app, source, active, options=options)
+    config = migrate_config(app, source, active)
     drift = [name for name in RUNTIME_INPUTS
              if old["files"].get(name) != metadata["files"].get(name)]
     targets = app.paths(destination)
@@ -902,7 +807,6 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
             settings = maintenance._install_options(
                 config, dry_run=True, archives=getattr(options, "archives", None), pilot=True)
             settings.application_upgrade = True
-            settings.authoritative_policy = bool(getattr(options, "migrated_config", None))
             settings.yes = True
             # Probe and plan, then stage only the actions that can participate
             # in the application/runtime transaction.
@@ -939,7 +843,6 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
                 if temp is not None:
                     runtime = runtime_evidence(app, temp, staged_receipts(app, deps, temp, mason, before))
         check_inactive(app, maintenance)
-        _verify_migration_source(app, options)
         info = dict(current, root=str(destination), revision=metadata["revision"],
                     artifact_id=metadata["artifact_id"], previous_artifact_id=old["artifact_id"],
                     index_version=INDEX_VERSION,
@@ -948,9 +851,6 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
             if renorm_config.snapshot(app) != snapshot:
                 raise RuntimeError("Configuration changed during staging; review the application switch again")
             files = {}
-            migrated = _migrated_file(app, getattr(options, "migrated_config", None))
-            if migrated:
-                files["config"] = migrated
             with app.RollbackStack() as rollback:
                 activate(app, current, targets, deployment.canonical(info), rollback, managed=True,
                          runtime=runtime, files=files)

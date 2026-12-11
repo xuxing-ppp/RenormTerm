@@ -24,6 +24,36 @@ from renorm_config import Catalog
 from renorm_test import Frontend
 
 CLANGD_MINIMUM_MAJOR = 21
+DEPENDENCY_SCHEMA_VERSION = 3
+
+
+def require_current_schema(app):
+    import renorm_config
+    try:
+        config = json.loads(renorm_config.config_path(app).read_text())
+    except (OSError, ValueError):
+        config = None
+    if isinstance(config, dict):
+        dependencies = config.get("dependencies") or {}
+        if (config.get("version") != renorm_config.CONFIG_VERSION
+                or "retain" in config
+                or (isinstance(dependencies, dict) and "default" in dependencies)):
+            raise RuntimeError(renorm_config.legacy_error())
+    path = app.RUNTIME_DATA / "dependencies.json"
+    try:
+        data = json.loads(path.read_text())
+    except OSError:
+        return
+    except ValueError as error:
+        raise RuntimeError(
+            "Dependency metadata is unreadable; preserve it and perform a clean "
+            "reinstall of RenormTerm") from error
+    if (not isinstance(data, dict)
+            or data.get("schema") != DEPENDENCY_SCHEMA_VERSION
+            or set(data) != {"schema", "selected", "verified", "releases"}):
+        raise RuntimeError(
+            "This installation uses historical dependency metadata. Clean reinstall "
+            "RenormTerm; historical metadata conversion is no longer supported.")
 
 
 def _executable(path):

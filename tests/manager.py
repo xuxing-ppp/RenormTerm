@@ -553,7 +553,8 @@ class ManagerTests(unittest.TestCase):
         renorm_config.save(self.app, config)
         runtime = self.app.RUNTIME_DATA
         runtime.mkdir(parents=True)
-        renorm_deps.write_selection(runtime, {}, {"policy": config["dependencies"], "selected": {}})
+        renorm_deps.write_selection(runtime, {},
+                                    {"schema": 3, "selected": {}, "verified": {}, "releases": {}})
         (runtime / "mason-selected.txt").write_text("")
         (runtime / ".locks").write_text("stale")
         unrelated = runtime / "mason/bin/unrelated"

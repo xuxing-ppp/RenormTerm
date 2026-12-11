@@ -1186,31 +1186,7 @@ def _session_labels(app, manager, sessions):
     return labels, details
 
 
-def _legacy_activity(app):
-    import renorm_config
-    if getattr(app, "CONFIG", None) is None:
-        return False
-    try:
-        return bool(renorm_config.legacy_evidence(app))
-    except (OSError, RuntimeError, ValueError, AttributeError):
-        return False
-
-
-@contextmanager
-def legacy_activity(app):
-    """Allow read-only legacy wrappers for activity inspection only."""
-    previous = getattr(app, "LEGACY_ACTIVITY", 0)
-    app.LEGACY_ACTIVITY = previous + 1
-    try:
-        yield
-    finally:
-        app.LEGACY_ACTIVITY = previous
-
-
 def activity(app):
-    if _legacy_activity(app):
-        with legacy_activity(app):
-            return _activity(app)
     return _activity(app)
 
 
@@ -3676,9 +3652,6 @@ def print_clean(plan):
 
 
 def _uninstall_blockers(app):
-    if _legacy_activity(app):
-        with legacy_activity(app):
-            return _uninstall_blockers_impl(app)
     return _uninstall_blockers_impl(app)
 
 

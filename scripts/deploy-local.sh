@@ -33,7 +33,7 @@ artifact is left unchanged. The current private runtime is reused when the
 build changes only application files.
 
 Installer options include --preset, --dependency-mode, --dep, --feature, --language,
---component, --archives, --pilot and --migrate-legacy.
+--component, --archives and --pilot.
 HELP
             exit 0
             ;;

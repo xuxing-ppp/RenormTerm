@@ -23,8 +23,7 @@ from importlib.util import module_from_spec, spec_from_loader
 import renorm_config
 import renorm_deps
 import renorm_maintenance
-from renorm_config import (Catalog, config_path, from_options, load, migrate_legacy,
-                           save)
+from renorm_config import (Catalog, config_path, from_options, load, save)
 from renorm_deps import Dependencies
 from renorm_manage import Manager
 
@@ -464,40 +463,8 @@ class ConfigurationTests(unittest.TestCase):
             "version": 1, "preset": "minimal", "features": {},
             "languages": {}, "dependencies": {"default": "auto", "overrides": {}},
             "retain": [], "python": {"mode": "auto", "path": None}}))
-        with self.assertRaisesRegex(RuntimeError, "--migrate-legacy"):
+        with self.assertRaisesRegex(RuntimeError, "cannot be upgraded directly"):
             renorm_config.load_or_migrate(self.app, self.catalog, "linux")
-
-    def test_missing_config_with_runtime_evidence_is_legacy(self):
-        self.app.RUNTIME_DATA.mkdir(parents=True)
-        self.assertTrue(renorm_config.legacy_evidence(self.app))
-        with self.assertRaisesRegex(RuntimeError, "--migrate-legacy"):
-            renorm_config.load_or_migrate(self.app, self.catalog, "linux")
-        config, report = migrate_legacy(self.app, self.catalog, "linux")
-        self.assertTrue(report["config_was_missing"])
-        self.assertEqual(config["version"], 2)
-
-    def test_damaged_configuration_is_preserved_and_blocks_migration(self):
-        self.app.CONFIG.mkdir(parents=True)
-        path = config_path(self.app)
-        path.write_text("{ damaged user configuration")
-        with self.assertRaisesRegex(RuntimeError, "could not be read"):
-            migrate_legacy(self.app, self.catalog, "linux")
-        self.assertEqual(path.read_text(), "{ damaged user configuration")
-        with self.assertRaisesRegex(RuntimeError, "repair or restore"):
-            renorm_config.load(self.app, self.catalog)
-
-    def test_damaged_legacy_transaction_evidence_blocks_migration(self):
-        self.app.CONFIG.mkdir(parents=True)
-        config_path(self.app).write_text(json.dumps({
-            "version": 1, "preset": "minimal", "features": {},
-            "languages": {}, "dependencies": {"default": "auto", "overrides": {}},
-            "retain": [], "python": {"mode": "auto", "path": None}}))
-        self.app.STATE.mkdir(parents=True)
-        evidence = self.app.STATE / "dependencies.json"
-        evidence.write_text("{ damaged transaction")
-        with self.assertRaisesRegex(RuntimeError, "transaction records could not be read"):
-            migrate_legacy(self.app, self.catalog, "linux")
-        self.assertEqual(evidence.read_text(), "{ damaged transaction")
 
     def test_policy_validation_accepts_only_shared_and_private(self):
         for policy in ("auto", "manual", "invalid"):
@@ -527,125 +494,6 @@ class ConfigurationTests(unittest.TestCase):
                                       dry_run=True)
             config = from_options(self.app, options)
             self.assertEqual(config["dependencies"]["overrides"]["zellij"], "shared")
-
-    def test_migration_reports_retained_and_external_software(self):
-        self.app.CONFIG.mkdir(parents=True)
-        config_path(self.app).write_text(json.dumps({
-            "version": 1, "preset": "custom", "features": {},
-            "languages": {}, "dependencies": {"default": "auto", "overrides": {}},
-            "retain": ["typst"], "python": {"mode": "auto", "path": None}}))
-        self.app.STATE.mkdir(parents=True)
-        (self.app.STATE / "dependencies.json").write_text(json.dumps({
-            "files": {"pandoc": {}}, "apt": {"timg": ["installed", "1", False]},
-            "brew": {}, "transactions": []}))
-        config, report = migrate_legacy(self.app, self.catalog, "linux")
-        self.assertEqual(report["retained"], ["typst"])
-        self.assertEqual(report["external"], ["pandoc", "timg"])
-        self.assertNotIn("retain", config)
-
-    def test_migration_uses_managed_identity_and_platform_policy(self):
-        runtime = self.app.RUNTIME_DATA
-        runtime.mkdir(parents=True)
-        managed_path = runtime / "tools/nvim/nvim-macos-arm64/bin/nvim"
-        (runtime / "dependencies.json").write_text(json.dumps({
-            "policy": {"default": "auto"},
-            "selected": {"nvim": str(managed_path)},
-        }))
-        config, report = migrate_legacy(self.app, self.catalog, "linux")
-        self.assertNotIn("nvim", config["dependencies"]["overrides"])
-        zellij = self.app.RUNTIME_DATA / "dependencies.json"
-        zellij.write_text(json.dumps({
-            "policy": {"default": "shared"},
-            "selected": {"zellij": "/opt/homebrew/bin/zellij"},
-        }))
-        config, report = migrate_legacy(self.app, self.catalog, "darwin")
-        self.assertEqual(config["dependencies"]["overrides"]["zellij"], "shared")
-        mapping = {item["name"]: item for item in report["policy"]}
-        self.assertEqual(mapping["zellij"]["after"], "shared")
-
-    def test_migration_preserves_legacy_policy_and_available_features(self):
-        runtime = self.app.RUNTIME_DATA
-        runtime.mkdir(parents=True)
-        selected = {"nvim": "/usr/bin/nvim", "termpdf": "tools/termpdf/termpdf",
-                    "pandoc": "tools/pandoc/pandoc", "typst": "/usr/bin/typst",
-                    "git": "/usr/bin/git", "lazygit": "/usr/bin/lazygit",
-                    "gh": "/usr/bin/gh"}
-        (runtime / "dependencies.json").write_text(json.dumps({
-            "policy": {"default": "manual", "overrides": {"lazygit": "shared"}},
-            "selected": selected,
-        }))
-        package = runtime / "mason/packages/pyright"
-        package.mkdir(parents=True)
-        (package / "mason-receipt.json").write_text("{}")
-        config, report = migrate_legacy(self.app, self.catalog, "darwin")
-        self.assertEqual(config["preset"], "custom")
-        self.assertNotIn("default", config["dependencies"])
-        self.assertNotIn("retain", config)
-        self.assertEqual(config["dependencies"]["overrides"].get("lazygit"), "shared")
-        self.assertEqual(config["dependencies"]["overrides"].get("typst"), "shared")
-        self.assertTrue(config["features"]["pdf_preview"])
-        self.assertTrue(config["features"]["document_preview"])
-        self.assertTrue(config["features"]["github"])
-        self.assertTrue(config["languages"]["python"]["lsp"])
-        self.assertFalse(config["languages"]["lua"]["lsp"])
-        self.assertTrue(report["policy"])
-        mapping = {item["name"]: item for item in report["policy"]}
-        self.assertEqual(mapping["typst"]["after"], "shared")
-        self.assertEqual(mapping["termpdf"]["after"], "private")
-        self.assertFalse(config_path(self.app).exists())
-
-    def test_migration_keeps_recorded_feature_enabled_when_tool_is_temporarily_missing(self):
-        runtime = self.app.RUNTIME_DATA
-        runtime.mkdir(parents=True)
-        (runtime / "dependencies.json").write_text(json.dumps({
-            "policy": {"default": "private"},
-            "selected": {"nvim": "tools/nvim/nvim", "gh": "tools/gh/gh",
-                         "lazygit": "tools/lazygit/lazygit", "git": "/usr/bin/git"},
-        }))
-        config, _ = migrate_legacy(self.app, self.catalog, "linux")
-        self.assertTrue(config["features"]["github"])
-
-    def test_migration_does_not_enable_new_typst_capabilities_from_packages(self):
-        runtime = self.app.RUNTIME_DATA
-        runtime.mkdir(parents=True)
-        (runtime / "dependencies.json").write_text(json.dumps({
-            "policy": {"default": "private"},
-            "selected": {"typst": "tools/typst/typst", "termpdf": "tools/termpdf/termpdf"},
-        }))
-        config, _ = migrate_legacy(self.app, self.catalog, "linux")
-        self.assertFalse(config["features"]["typst_static_preview"])
-        self.assertFalse(config["languages"]["typst"]["compiler"])
-
-    def test_migration_preserves_selected_shared_release_under_private_policy(self):
-        runtime = self.app.RUNTIME_DATA
-        runtime.mkdir(parents=True)
-        (runtime / "dependencies.json").write_text(json.dumps({
-            "policy": {"default": "private", "overrides": {}},
-            "selected": {"nvim": "tools/nvim/nvim-macos-arm64/bin/nvim",
-                         "typst": "/opt/homebrew/bin/typst"},
-        }))
-        config, _ = migrate_legacy(self.app, self.catalog, "darwin")
-        self.assertEqual(config["dependencies"]["overrides"].get("typst"), "shared")
-        self.assertNotIn("nvim", config["dependencies"]["overrides"])
-
-    def test_migration_is_independent_of_the_recommended_preset(self):
-        runtime = self.app.RUNTIME_DATA
-        runtime.mkdir(parents=True)
-        (runtime / "dependencies.json").write_text(json.dumps({
-            "policy": {"default": "private"},
-            "selected": {"nvim": "tools/nvim/nvim-macos-arm64/bin/nvim",
-                         "termpdf": "tools/termpdf/termpdf",
-                         "git": "/usr/bin/git", "lazygit": "/usr/bin/lazygit"},
-        }))
-        config, _ = migrate_legacy(self.app, self.catalog, "linux")
-        self.assertEqual(config["preset"], "custom")
-        self.assertTrue(config["features"]["pdf_preview"])
-        self.assertTrue(config["features"]["git"])
-        self.assertFalse(config["features"]["typst_preview"])
-        self.assertFalse(config["features"]["typst_static_preview"])
-        self.assertFalse(config["features"]["github"])
-        self.assertFalse(config["languages"]["typst"]["lsp"])
-        self.assertFalse(config["languages"]["typst"]["compiler"])
 
     def test_existing_config_is_not_replaced_by_a_new_default(self):
         save(self.app, self.catalog.preset_config("full"))

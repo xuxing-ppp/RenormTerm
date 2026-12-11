@@ -27,7 +27,6 @@ from importlib.util import module_from_spec, spec_from_loader
 
 import renorm_config
 import renorm_deps
-import renorm_legacy
 import renorm_maintenance as maintenance
 import renorm_platform
 import renorm_validation
@@ -1597,6 +1596,31 @@ with patch.object(Path, "rename", interrupted):
         self.assertNotIn("pyright", data["verified"])
         self.assertNotIn("pyright", data["releases"])
 
+    def test_new_private_mason_install_writes_companion_alias_after_staging(self):
+        runtime = self.runtime()
+        self.selection({})
+        policy = {"overrides": {"ruff": "private"}}
+
+        def install(stage, **_kwargs):
+            package = stage / "mason/packages/ruff"
+            package.mkdir(parents=True)
+            (package / "mason-receipt.json").write_text(json.dumps({
+                "source": {"id": "pkg:github/example/ruff@0.17.6"}}))
+            for name in ("ruff", "ruff-version"):
+                path = stage / "mason/bin" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fake_tool(path, "ruff", "ruff 0.17.6")
+
+        with patch.object(self.app, "editor_check", side_effect=install):
+            self.app.setup_runtime(
+                self.deps(), {"ruff": runtime / "mason/bin/ruff"},
+                {"ruff": ("mason", None)}, policy, False,
+                mason_selection=["ruff"])
+        self.assertTrue(renorm_deps.command_matches(runtime, "ruff", "mason/bin/ruff"))
+        data = json.loads((runtime / "dependencies.json").read_text())
+        self.assertEqual(data["selected"]["ruff"], "mason/bin/ruff")
+        self.assertNotIn("ruff", data["verified"])
+
     def test_mason_shared_switch_prunes_the_private_package(self):
         runtime = self.runtime()
         package, _receipt = self.receipt("ruff")
@@ -1919,50 +1943,24 @@ with patch.object(Path, "rename", interrupted):
         self.assertEqual(policy["overrides"]["nvim"], "shared")
         self.assertIn("Fallback Private", output.getvalue())
 
-    def test_legacy_dependency_metadata_conversion_is_conservative(self):
+    def test_historical_dependency_metadata_requires_clean_reinstall(self):
         runtime = self.runtime()
         private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
                             "nvim", "NVIM v0.13.0")
-        shared = fake_tool(self.base / "shared/nvim", "nvim", "NVIM v0.13.0")
-        pin = self.deps().releases["nvim"]["sha256"]
         path = runtime / "dependencies.json"
-        path.write_text(json.dumps({
-            "selected": {"nvim": str(shared)},
-            "verified": {"nvim": renorm_deps.signature(shared),
-                         "zellij": {"digest": "shared-only"},
-                         "ruff": {"digest": "mason"}},
-            "releases": {"nvim": pin}}))
-        self.assertTrue(renorm_legacy.convert_dependency_metadata(self.app))
-        data = json.loads(path.read_text())
-        self.assertEqual(data["schema"], renorm_legacy.DEPENDENCY_SCHEMA_VERSION)
-        # The old signature described the active Shared target, not the
-        # retained Private copy, so it is not promoted to Private provenance.
-        self.assertNotIn("nvim", data["verified"])
-        self.assertNotIn("zellij", data["verified"])
-        self.assertNotIn("ruff", data["verified"])
-        self.assertEqual(data["releases"]["nvim"], pin)
-
-        data["verified"] = {"nvim": renorm_deps.signature(private)}
-        data.pop("schema")
+        data = {"policy": {"overrides": {"nvim": "private"}},
+                "selected": {"nvim": str(private.relative_to(runtime))},
+                "verified": {"nvim": renorm_deps.signature(private)},
+                "releases": {"nvim": self.deps().releases["nvim"]["sha256"]}}
         path.write_text(json.dumps(data))
-        self.assertTrue(renorm_legacy.convert_dependency_metadata(self.app))
-        self.assertIn("nvim", json.loads(path.read_text())["verified"])
-
-    def test_intermediate_metadata_requires_explicit_conversion(self):
-        runtime = self.runtime()
-        path = runtime / "dependencies.json"
-        data = {"selected": {"nvim": "tools/nvim/nvim-macos-arm64/bin/nvim"},
-                "verified": {}, "releases": {}}
-        path.write_text(json.dumps(data))
-        with self.assertRaisesRegex(RuntimeError, "convert-legacy"):
+        with self.assertRaisesRegex(RuntimeError, "Clean reinstall"):
             self.app.startup_validation("workspace")
         self.assertEqual(json.loads(path.read_text()), data)
 
-    def test_public_v010_installation_is_rejected_without_conversion(self):
+    def test_public_v010_installation_is_rejected(self):
         runtime = self.runtime()
         private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
                             "nvim", "NVIM v0.13.0")
-        shared = fake_tool(self.base / "shared/nvim", "nvim", "NVIM v0.13.0")
         metadata = {
             "policy": {"default": "private", "overrides": {}},
             "selected": {"nvim": str(private.relative_to(runtime))},
@@ -1974,83 +1972,11 @@ with patch.object(Path, "rename", interrupted):
             "version": 1, "preset": "custom", "features": {},
             "languages": {}, "retain": [],
             "dependencies": {"default": "auto", "overrides": {}}}))
-        self.assertTrue(shared.is_file())
-        self.assertEqual(renorm_legacy.metadata_state(self.app), "intermediate")
         with self.assertRaisesRegex(RuntimeError, "(?i)cannot be upgraded directly.*uninstall"):
             renorm_config.load_or_migrate(self.app, self.catalog, "darwin")
         with self.assertRaisesRegex(RuntimeError, "(?i)cannot be upgraded directly.*uninstall"):
             self.app.startup_validation("workspace")
         self.assertEqual(json.loads(path.read_text()), metadata)
-
-    def test_converter_does_not_claim_success_when_write_fails(self):
-        runtime = self.runtime()
-        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
-                            "nvim", "NVIM v0.13.0")
-        path = runtime / "dependencies.json"
-        data = {"selected": {"nvim": str(private.relative_to(runtime))},
-                "verified": {"nvim": renorm_deps.signature(private)},
-                "releases": {"nvim": self.deps().releases["nvim"]["sha256"]}}
-        path.write_text(json.dumps(data))
-        with patch.object(renorm_legacy, "_write", side_effect=OSError("full")):
-            self.assertFalse(renorm_legacy.convert_dependency_metadata(self.app))
-        self.assertEqual(json.loads(path.read_text()), data)
-
-    def test_converter_requires_the_maintenance_lock_and_no_active_work(self):
-        runtime = self.runtime()
-        path = runtime / "dependencies.json"
-        data = {"selected": {}, "verified": {}, "releases": {}}
-        path.write_text(json.dumps(data))
-        entered = []
-
-        @contextmanager
-        def lock(_app):
-            entered.append(True)
-            yield
-
-        with patch.object(sys, "argv",
-                          ["renorm", "manage", "deps", "--convert-legacy"]), \
-                patch.object(maintenance, "locked", lock), \
-                patch.object(maintenance, "activity", return_value={
-                    "sessions": ["renormterm-live"], "terminals": [], "previews": [],
-                    "workspaces": [], "unknown": False}), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            with self.assertRaisesRegex(RuntimeError, "Close running RenormTerm work"):
-                self.app.main()
-        self.assertTrue(entered)
-        self.assertEqual(json.loads(path.read_text()), data)
-
-    def test_current_schema_with_legacy_fields_is_normalized_explicitly(self):
-        runtime = self.runtime()
-        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
-                            "nvim", "NVIM v0.13.0")
-        path = runtime / "dependencies.json"
-        path.write_text(json.dumps({
-            "schema": 3, "policy": {"overrides": {"nvim": "private"}},
-            "selected": {"nvim": "tools/nvim/nvim-macos-arm64/bin/nvim"},
-            "verified": {"nvim": renorm_deps.signature(private)},
-            "releases": {"nvim": self.deps().releases["nvim"]["sha256"]}}))
-        self.assertEqual(renorm_legacy.metadata_state(self.app), "final")
-        self.assertTrue(renorm_legacy.needs_normalization(self.app))
-        renorm_legacy.require_current(self.app)
-        self.assertTrue(renorm_legacy.convert_dependency_metadata(self.app))
-        self.assertEqual(set(json.loads(path.read_text())), set(renorm_legacy.FINAL_FIELDS))
-        self.assertFalse(renorm_legacy.needs_normalization(self.app))
-
-    def test_explicit_legacy_conversion_is_isolated_and_idempotent(self):
-        runtime = self.runtime()
-        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
-                            "nvim", "NVIM v0.13.0")
-        path = runtime / "dependencies.json"
-        path.write_text(json.dumps({
-            "policy": {"overrides": {"nvim": "private"}},
-            "selected": {"nvim": "tools/nvim/nvim-macos-arm64/bin/nvim"},
-            "verified": {"nvim": renorm_deps.signature(private)},
-            "releases": {"nvim": self.deps().releases["nvim"]["sha256"]}}))
-        self.assertEqual(renorm_legacy.metadata_state(self.app), "intermediate")
-        self.assertTrue(renorm_legacy.convert_dependency_metadata(self.app))
-        data = json.loads(path.read_text())
-        self.assertEqual(set(data), {"schema", "selected", "verified", "releases"})
-        self.assertFalse(renorm_legacy.convert_dependency_metadata(self.app))
 
     def test_policy_only_change_keeps_an_existing_provider_without_reinstall(self):
         config = self.save_config("document_preview")
@@ -2311,6 +2237,51 @@ with patch.object(Path, "rename", interrupted):
             _deps, selected, _actions, _policy = self.app.dependency_plan(options)
         self.assertNotIn("typst", selected)
         self.assertIn("typst", maintenance.plan_update(self.app)["missing_optional"])
+
+    def test_install_plan_propagates_private_mason_effective_targets(self):
+        config = self.catalog.default_config()
+        config["languages"]["python"]["lsp"] = True
+        config["preset"] = "custom"
+        config["dependencies"]["overrides"]["pyright"] = "private"
+        renorm_config.save(self.app, config)
+        runtime = self.runtime()
+        fake_tool(runtime / "mason/bin/pyright-langserver", "pyright", "pyright 1.1.414")
+        fake_tool(runtime / "mason/bin/pyright", "pyright", "pyright 1.1.414")
+        self.receipt("pyright", "1.1.414")
+        deps = self.deps()
+        deps.sync_mason_records(["pyright"], before={},
+                                packages=deps.mason_receipts())
+        self.selection({})
+        options = self.dependency_options(config)
+        with patch.object(renorm_config.Catalog, "required_tools",
+                          lambda _catalog, _config, _platform: {"pyright"}), \
+                patch.object(renorm_config, "load", return_value=None), \
+                patch.object(renorm_config, "from_options", return_value=config), \
+                redirect_stdout(io.StringIO()):
+            _deps, selected, actions, _policy = self.app.dependency_plan(options)
+        self.assertEqual(selected["pyright"],
+                         runtime / "mason/bin/pyright-langserver")
+        self.assertNotIn("pyright", actions)
+        self.assertEqual(options.plan_selected["pyright"],
+                         "mason/bin/pyright-langserver")
+
+    def test_install_plan_propagates_new_private_mason_targets(self):
+        config = self.catalog.default_config()
+        config["languages"]["python"]["linter"] = True
+        config["preset"] = "custom"
+        config["dependencies"]["overrides"]["ruff"] = "private"
+        self.runtime()
+        self.selection({})
+        options = self.dependency_options(config)
+        with patch.object(renorm_config.Catalog, "required_tools",
+                          lambda _catalog, _config, _platform: {"ruff"}), \
+                patch.object(renorm_config, "load", return_value=None), \
+                patch.object(renorm_config, "from_options", return_value=config), \
+                redirect_stdout(io.StringIO()):
+            _deps, selected, actions, _policy = self.app.dependency_plan(options)
+        self.assertEqual(selected["ruff"], self.app.RUNTIME_DATA / "mason/bin/ruff")
+        self.assertIn("ruff", actions)
+        self.assertEqual(actions["ruff"][0], "mason")
 
     def test_update_plan_reports_mason_provider_and_plugin_sync_scope(self):
         config = self.catalog.default_config()

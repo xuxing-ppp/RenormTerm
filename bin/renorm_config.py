@@ -1,4 +1,4 @@
-"""Feature configuration and migration shared by the CLI, installer and Manager."""
+"""Feature configuration shared by the CLI, installer and Manager."""
 
 from contextlib import contextmanager
 import fcntl
@@ -9,7 +9,6 @@ import tempfile
 
 POLICIES = ("shared", "private")
 CONFIG_VERSION = 2
-LEGACY_CONFIG_VERSION = 1
 PRESETS = ("minimal", "recommended", "full", "custom")
 ROLES = ("lsp", "formatter", "linter", "debugger", "compiler")
 
@@ -21,25 +20,6 @@ def _read_json(path):
         return json.loads(path.read_text())
     except FileNotFoundError:
         return None
-
-
-def _evidence(selection, receipts, tool, detector=None):
-    if tool in selection:
-        return True
-    if receipts and tool in receipts:
-        return True
-    if detector is None:
-        return False
-    try:
-        if tool in detector.mason:
-            state = detector.mason_state(tool)
-            return bool(state["private"] or state["shared"])
-    except (OSError, RuntimeError):
-        return False
-    # A tool that merely happens to exist on PATH is not evidence that this
-    # deployment owned or used it.  Migration may only infer non-Mason
-    # features from the recorded selection and receipts above.
-    return False
 
 
 class Catalog:
@@ -173,7 +153,7 @@ class Catalog:
         if data.get("version") != CONFIG_VERSION:
             raise RuntimeError(
                 f"Unsupported configuration version: {data.get('version')!r}; "
-                "run the explicit --migrate-legacy workflow")
+                "clean reinstall RenormTerm to use the current configuration format")
         if "retain" in data:
             raise RuntimeError("Retained packages were removed from the configuration format")
         chosen = data.get("preset", preset)
@@ -394,251 +374,8 @@ def legacy_evidence(app):
 
 
 def legacy_error():
-    return ("This installation uses the legacy v0.1.0 configuration. Public v0.1.0 "
-            "installations cannot be upgraded directly; uninstall RenormTerm and install "
-            "the current release. Authorized development legacy migration requires the "
-            "explicit --migrate-legacy workflow after a --dry-run review. Back up the "
-            "RenormTerm configuration and state directories first; ordinary install and "
-            "upgrade never modify legacy installations.")
-
-
-def legacy_activity_evidence(app):
-    """True only for a missing or intact v1 configuration, never damaged data."""
-    path = config_path(app)
-    if not os.path.lexists(path):
-        return True
-    try:
-        data = _read_json(path)
-    except (OSError, RuntimeError, ValueError):
-        return False
-    return data is not None and data.get("version") == LEGACY_CONFIG_VERSION
-
-
-def _legacy_features(catalog, platform, selected, receipts, detector):
-    features = {}
-    for identifier, feature in catalog.features.items():
-        applies = catalog.feature_applies(feature, platform)
-        tools = feature.get("tools", [])
-        builtin = platform in feature.get("builtin", [])
-        inferred = bool(applies and (
-            builtin or (tools and all(_evidence(selected, receipts, tool, detector)
-                                      for tool in tools))))
-        if identifier == "typst_static_preview":
-            inferred = False
-        features[identifier] = inferred
-    languages = {}
-    for identifier, language in catalog.languages.items():
-        languages[identifier] = {}
-        for role, tools in language.get("components", {}).items():
-            inferred = bool(tools and all(
-                _evidence(selected, receipts, tool, detector) for tool in tools))
-            if (identifier, role) == ("typst", "compiler"):
-                inferred = False
-            languages[identifier][role] = inferred
-    return features, languages
-
-
-def _legacy_source(value, detector):
-    path = Path(value)
-    if not path.is_absolute():
-        return "private"
-    if detector is not None and detector.managed_resolved(path):
-        return "private"
-    return "shared"
-
-
-def _legacy_supported(name, policy, detector, platform):
-    if policy == "private":
-        return bool(detector is not None and (name in detector.releases or name in detector.mason))
-    if policy == "shared":
-        return True
-    return False
-
-
-def _new_default_policy(name, detector, platform):
-    if detector is not None and (name in detector.releases or name in detector.mason):
-        return "private"
-    return "shared"
-
-
-def _legacy_json(path, label):
-    """Read migration evidence, refusing to replace damaged user data."""
-    if not os.path.lexists(path):
-        return None
-    try:
-        value = _read_json(path)
-    except (OSError, RuntimeError, ValueError) as error:
-        raise RuntimeError(
-            f"{label} could not be read: {path}. Preserve this evidence and repair or "
-            f"restore the file before running --migrate-legacy ({error})") from error
-    if value is None:
-        raise RuntimeError(
-            f"{label} could not be read: {path}. Preserve this evidence and repair or "
-            "restore the file before running --migrate-legacy")
-    return value
-
-
-def migrate_legacy(app, catalog, platform):
-    """Build a v2 configuration from legacy evidence without writing anything."""
-    if not legacy_evidence(app):
-        raise RuntimeError("No legacy RenormTerm dependency configuration was found")
-    path = config_path(app)
-    raw = _legacy_json(path, "Legacy configuration")
-    if raw is not None and raw.get("version") != LEGACY_CONFIG_VERSION:
-        raise RuntimeError("Unsupported legacy configuration format")
-    state = app.STATE / "dependencies.json"
-    runtime = app.RUNTIME_DATA / "dependencies.json"
-    _legacy_json(state, "Legacy dependency transaction records")
-    saved = _legacy_json(runtime, "Legacy runtime selection") or {}
-    selected = saved.get("selected", {}) if isinstance(saved, dict) else {}
-    if not isinstance(selected, dict):
-        selected = {}
-    selection = app.RUNTIME_DATA / "mason-selected.txt"
-    if os.path.lexists(selection):
-        try:
-            if selection.is_symlink() or not selection.is_file():
-                raise OSError("not a regular file")
-            selection.read_text()
-        except (OSError, UnicodeError) as error:
-            raise RuntimeError(
-                f"Legacy Mason selection could not be read: {selection}. Preserve this "
-                f"evidence and repair or restore it before running --migrate-legacy ({error})"
-            ) from error
-    receipts = {item.parent.name for item in
-                (app.RUNTIME_DATA / "mason/packages").glob("*/mason-receipt.json")}
-    detector = None
-    try:
-        import renorm_deps
-        detector = renorm_deps.Dependencies(app)
-    except (ImportError, OSError, RuntimeError):
-        detector = None
-    warnings = []
-    if detector is None:
-        warnings.append("Legacy runtime records could not be read; conservative defaults used")
-    if raw is None or not isinstance(raw.get("features"), dict):
-        features, languages = _legacy_features(
-            catalog, platform, selected, receipts, detector)
-    else:
-        features = raw.get("features") or {}
-        languages = raw.get("languages") or {}
-    old_dependencies = (raw or {}).get("dependencies") or {}
-    if not isinstance(old_dependencies, dict):
-        old_dependencies = {}
-    old_default = old_dependencies.get("default", "auto")
-    old_overrides = old_dependencies.get("overrides") or {}
-    if not isinstance(old_overrides, dict):
-        old_overrides = {}
-    overrides = {}
-    report = []
-    names = (set(old_overrides) | set(catalog.tool_names()) | set(catalog.mason))
-    names &= set(catalog.tool_names()) | set(catalog.mason)
-    for name in sorted(names):
-        target_default = _new_default_policy(name, detector, platform)
-        before = old_overrides.get(name, old_default)
-        after = target_default
-        reason = ""
-        if before == "shared" and target_default == "private":
-            if _legacy_supported(name, "shared", detector, platform):
-                after = "shared"
-                reason = "legacy Shared policy preserved as an override"
-            else:
-                after = target_default
-                reason = "legacy Shared policy is not supported; new default used"
-        elif before == "private" and target_default == "shared":
-            after = target_default
-            reason = "legacy Private policy is not supported; new default used"
-        elif before in ("auto", "manual"):
-            selected_path = selected.get(name)
-            if selected_path:
-                source = _legacy_source(selected_path, detector)
-                if source == "shared":
-                    if (target_default == "private"
-                            and _legacy_supported(name, "shared", detector, platform)):
-                        after = "shared"
-                        reason = "legacy Auto/Manual selection was Shared; override preserved"
-                    else:
-                        after = target_default
-                        reason = "legacy Shared selection is not supported; new default used"
-                else:
-                    after = target_default
-                    reason = "legacy Auto/Manual selection was Private"
-            else:
-                after = target_default
-                reason = "no recoverable legacy installation; new default used"
-        if after != target_default:
-            overrides[name] = after
-        if before != after or reason:
-            report.append({"name": name, "before": before, "after": after,
-                           "reason": reason or "matches the new default"})
-    retained = (raw or {}).get("retain") or []
-    if not isinstance(retained, list):
-        retained = []
-    try:
-        records = renorm_deps_records(app)
-    except (OSError, RuntimeError, ValueError) as error:
-        raise RuntimeError(
-            "Legacy ownership or dependency transaction evidence could not be read. "
-            "Preserve this evidence and repair or restore it before running "
-            f"--migrate-legacy ({error})") from error
-    if records is None:
-        records = {}
-        warnings.append("Legacy ownership records could not be read; conservative defaults used")
-    external = sorted(set((records.get("files") or {}))
-                      | set((records.get("apt") or {}))
-                      | set((records.get("brew") or {})))
-    config = {
-        "version": CONFIG_VERSION,
-        "preset": (raw or {}).get("preset", "custom"),
-        "features": features,
-        "languages": languages,
-        "dependencies": {"overrides": overrides},
-        "python": (raw or {}).get("python") or {"mode": "auto", "path": None},
-    }
-    normalized = catalog.normalized(config)
-    if detector is not None:
-        normalized = detector.normalized_config(normalized)
-    return normalized, {
-        "policy": report,
-        "retained": sorted(name for name in retained if isinstance(name, str)),
-        "external": external,
-        "warnings": warnings,
-        "config_was_missing": raw is None,
-    }
-
-
-def renorm_deps_records(app):
-    try:
-        import renorm_deps
-    except ImportError:
-        return None
-    return renorm_deps.Dependencies(app).records
-
-
-def migration_evidence(app):
-    """Hash the legacy inputs a migration plan was derived from."""
-    import hashlib
-    paths = (
-        config_path(app),
-        getattr(app, "MANIFEST", None),
-        getattr(app, "RUNTIME_DATA", None) and app.RUNTIME_DATA / "dependencies.json",
-        getattr(app, "RUNTIME_DATA", None) and app.RUNTIME_DATA / "mason-selected.txt",
-        getattr(app, "STATE", None) and app.STATE / "dependencies.json",
-    )
-    digest = hashlib.sha256()
-    for path in paths:
-        if path is None:
-            continue
-        try:
-            if path.is_symlink():
-                digest.update(b"symlink:" + os.fsencode(path))
-            elif path.is_file():
-                digest.update(b"file:" + os.fsencode(path) + b"\0" + path.read_bytes())
-            else:
-                digest.update(b"missing:" + os.fsencode(path))
-        except OSError:
-            digest.update(b"unreadable:" + os.fsencode(path))
-        digest.update(b"\0")
-    return digest.hexdigest()
+    return ("Public v0.1.0 installations cannot be upgraded directly. Uninstall "
+            "RenormTerm and install the current release.")
 
 
 def load_or_default(app, catalog=None, platform=None):

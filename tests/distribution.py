@@ -280,7 +280,7 @@ class DistributionTests(unittest.TestCase):
             config.write_text("no declaration\n")
             self.assertEqual(managed.artifact_config_version(root), 1)
 
-    def test_legacy_gate_rejects_before_state_creation_and_migrates_only_explicitly(self):
+    def test_legacy_gate_rejects_before_state_creation(self):
         env = self.isolated()
         app = self.load_app(env)
         app.CONFIG.mkdir(parents=True)
@@ -289,23 +289,9 @@ class DistributionTests(unittest.TestCase):
             "languages": {}, "dependencies": {"default": "auto", "overrides": {}},
             "retain": [], "python": {"mode": "auto", "path": None}}))
         with patch.dict(os.environ, env, clear=True):
-            with self.assertRaisesRegex(RuntimeError, "--migrate-legacy"):
+            with self.assertRaisesRegex(RuntimeError, "cannot be upgraded directly"):
                 managed.deploy(app, self.managed_options())
             self.assertFalse(app.STATE.exists())
-            options = self.managed_options(migrate_legacy=True)
-            managed._legacy_gate(app, options, prepare=False)
-            self.assertIsNone(getattr(options, "migrated_config", None))
-            managed._legacy_gate(app, options, prepare=True)
-            self.assertEqual(options.migrated_config["version"], 2)
-            self.assertEqual(options.migrated_config["dependencies"], {"overrides": {}})
-            first_source = options.migration_source
-            app.RUNTIME_DATA.mkdir(parents=True)
-            (app.RUNTIME_DATA / "dependencies.json").write_text('{"selected": {}}')
-            with self.assertRaisesRegex(RuntimeError, "migration evidence changed"):
-                managed._verify_migration_source(app, options)
-            managed._legacy_gate(app, options, prepare=True)
-            self.assertNotEqual(options.migration_source, first_source)
-            self.assertEqual(json.loads((app.CONFIG / "config.json").read_text())["version"], 1)
 
     def test_legacy_gate_defers_to_pending_activation_recovery(self):
         env = self.isolated()
@@ -392,121 +378,6 @@ class DistributionTests(unittest.TestCase):
         record = app.STATE / "managed/index.json"
         record.write_text('{"version":2,"workspaces":{},"terminals":{}}')
         return previous, (stamp, app.CONFIG / "config.json", app.STATE / "dependencies.json", record)
-
-    def test_legacy_activity_uses_existing_wrappers_without_v2_config(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        app.CONFIG.mkdir(parents=True)
-        (app.CONFIG / "config.json").write_text(json.dumps({
-            "version": 1, "preset": "minimal", "features": {},
-            "languages": {}, "dependencies": {"default": "auto", "overrides": {}},
-            "retain": [], "python": {"mode": "auto", "path": None}}))
-        app.RUNTIME_DATA.mkdir(parents=True)
-        commands = app.RUNTIME_DATA / "commands"
-        commands.mkdir()
-        wrapper = commands / "zellij"
-        target = app.RUNTIME_DATA / "tools/zellij/zellij"
-        target.parent.mkdir(parents=True)
-        target.write_text("#!/bin/sh\nprintf '%s\\n' \"$ZELLIJ_TEST_OUTPUT\"\n")
-        target.chmod(0o755)
-        wrapper.write_text(app.renorm_deps.command_script("zellij", str(target)))
-        wrapper.chmod(0o755)
-        with patch.dict(os.environ, env, clear=True), \
-                patch.object(app.host, "DARWIN", False), \
-                patch.object(app.host, "MANAGED", False):
-            with self.assertRaisesRegex(RuntimeError, "--migrate-legacy"):
-                app.tool_command("zellij")
-            options = self.managed_options(migrate_legacy=True)
-            managed._legacy_gate(app, options, prepare=False)
-            with self.assertRaisesRegex(RuntimeError, "--migrate-legacy"):
-                app.tool_command("zellij")
-            with app.renorm_maintenance.legacy_activity(app):
-                self.assertEqual(app.tool_command("zellij"), str(wrapper))
-            manager = app.manager()
-            manager.socket.parent.mkdir(mode=0o700, parents=True)
-            inactive = dict(os.environ, ZELLIJ_TEST_OUTPUT="no active zellij sessions found")
-            with patch.dict(os.environ, inactive, clear=True):
-                self.assertFalse(app.renorm_maintenance._active(
-                    app.renorm_maintenance.activity(app)))
-            active = dict(os.environ, ZELLIJ_TEST_OUTPUT="renormterm-test [Created 1s ago] ")
-            with patch.dict(os.environ, active, clear=True):
-                self.assertTrue(app.renorm_maintenance._active(
-                    app.renorm_maintenance.activity(app)))
-
-    def test_legacy_activity_uses_missing_config_but_rejects_modified_wrapper(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        app.RUNTIME_DATA.mkdir(parents=True)
-        target = app.RUNTIME_DATA / "tools/zellij/zellij"
-        target.parent.mkdir(parents=True)
-        target.write_text("#!/bin/sh\nexit 0\n")
-        target.chmod(0o755)
-        wrapper = app.RUNTIME_DATA / "commands/zellij"
-        wrapper.parent.mkdir()
-        wrapper.write_text(app.renorm_deps.command_script("zellij", str(target)))
-        wrapper.chmod(0o755)
-        with patch.dict(os.environ, env, clear=True), \
-                patch.object(app.host, "DARWIN", False), \
-                patch.object(app.host, "MANAGED", False):
-            with app.renorm_maintenance.legacy_activity(app):
-                self.assertEqual(app.tool_command("zellij"), str(wrapper))
-            app.CONFIG.mkdir(parents=True)
-            (app.CONFIG / "config.json").write_text("{ damaged")
-            with app.renorm_maintenance.legacy_activity(app):
-                with self.assertRaisesRegex(RuntimeError, "Preserve the file"):
-                    app.tool_command("zellij")
-            (app.CONFIG / "config.json").unlink()
-            wrapper.write_text(wrapper.read_text().replace("tools/zellij/zellij",
-                                                           "tools/other/zellij"))
-            modified = wrapper.read_text()
-            with app.renorm_maintenance.legacy_activity(app):
-                with self.assertRaises(RuntimeError):
-                    app.tool_command("zellij")
-            self.assertEqual(wrapper.read_text(), modified)
-
-    def test_checkout_migration_with_migrate_legacy_writes_v2_at_commit(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        previous, paths = self.checkout_fixture(app)
-        (app.CONFIG / "config.json").write_text(json.dumps({
-            "version": 1, "preset": "minimal", "features": {"git": True},
-            "languages": {}, "dependencies": {"default": "private", "overrides": {}},
-            "retain": [], "python": {"mode": "auto", "path": None}}))
-        original = {path: path.read_bytes() for path in (*paths, app.MANIFEST)}
-        with patch.dict(os.environ, env, clear=True), patch.object(
-            app.renorm_maintenance, "_uninstall_blockers", return_value=[]), \
-                patch.object(app, "runtime_repairs", return_value={}), \
-                patch.object(app, "setup_runtime", side_effect=AssertionError("must reuse runtime")), \
-                patch.object(app.Manager, "systemctl", return_value=SimpleNamespace(stdout="inactive")):
-            managed.deploy(app, self.managed_options(migrate_legacy=True))
-        config = json.loads((app.CONFIG / "config.json").read_text())
-        self.assertEqual(config["version"], 2)
-        self.assertTrue(config["features"]["git"])
-        self.assertEqual(config["dependencies"], {"overrides": {}})
-        self.assertNotIn("retain", config)
-        for path in (paths[0], paths[2], paths[3]):
-            self.assertEqual(path.read_bytes(), original[path])
-        self.assertNotEqual(app.MANIFEST.read_bytes(), original[app.MANIFEST])
-
-    def test_checkout_migration_failure_preserves_legacy_installation(self):
-        env = self.isolated()
-        app = self.load_app(env)
-        self.checkout_fixture(app)
-        (app.CONFIG / "config.json").write_text(json.dumps({
-            "version": 1, "preset": "minimal", "features": {"git": True},
-            "languages": {}, "dependencies": {"default": "private", "overrides": {}},
-            "retain": [], "python": {"mode": "auto", "path": None}}))
-        (app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
-            "selected": {"fzf": "/old/fzf"}}))
-        with patch.dict(os.environ, env, clear=True), \
-                patch.object(app.renorm_maintenance, "_uninstall_blockers", return_value=[]), \
-                patch.object(app, "runtime_repairs", return_value={}), \
-                patch.object(managed, "runtime_compatible", return_value=False), \
-                patch.object(app, "dependency_plan",
-                             side_effect=RuntimeError("runtime reconciliation failed")):
-            with self.assertRaisesRegex(RuntimeError, "runtime reconciliation failed"):
-                managed.deploy(app, self.managed_options(migrate_legacy=True))
-            self.assertEqual(json.loads((app.CONFIG / "config.json").read_text())["version"], 1)
 
     def test_migration_config_rolls_back_before_manifest_commit(self):
         env = self.isolated()
@@ -772,10 +643,102 @@ esac
         ):
             managed.deploy(app, options)
         app.RUNTIME_DATA.mkdir(parents=True)
-        (app.RUNTIME_DATA / "dependencies.json").write_text('{"selected": {}}')
+        (app.RUNTIME_DATA / "dependencies.json").write_text('{"schema": 3, "selected": {}, "verified": {}, "releases": {}}')
         (app.RUNTIME_DATA / ".locks").write_text(app.lock_hash())
         app.renorm_config.save(app, app.renorm_config.Catalog(app.ROOT).default_config())
         return app.manifest()["artifact_id"]
+
+    def test_application_upgrade_recovers_missing_private_mason_targets(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        archive = self.build("local", "upgrade-target")
+        target = self.base / "upgrade-target-root"
+        with tarfile.open(archive) as tar:
+            tar.extractall(target, filter="data")
+        target = target / "renormterm"
+        metadata = deployment.artifact_metadata(deployment.read_json(target, deployment.ARTIFACT))
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(managed, "check_inactive"), \
+                patch.object(app, "editor_check"), patch.object(app, "install_lazy"), \
+                patch.object(app, "runtime_repairs",
+                             return_value={"lua_launcher": False,
+                                           "native_source": None}), \
+                patch.object(app.renorm_config.Catalog, "required_tools",
+                             lambda _catalog, _config, _platform: {"pyright"}), \
+                patch.object(app.renorm_config.Catalog, "runtime_tools",
+                             lambda _catalog, _config, _platform: {"pyright"}):
+            self.lifecycle_fixture(app)
+            runtime = app.RUNTIME_DATA
+            package = runtime / "mason/packages/pyright"
+            package.mkdir(parents=True)
+            (package / "mason-receipt.json").write_text(json.dumps({
+                "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
+            for name in ("pyright", "pyright-langserver"):
+                path = runtime / "mason/bin" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("#!/bin/sh\nprintf '%s\\n' 'pyright 1.1.414'\n")
+                path.chmod(0o755)
+            deps = app.renorm_deps.Dependencies(app)
+            deps.sync_mason_records(["pyright"], before={},
+                                    packages=deps.mason_receipts())
+            config = app.renorm_config.Catalog(app.ROOT).default_config()
+            config["languages"]["python"]["lsp"] = True
+            config["preset"] = "custom"
+            config["dependencies"]["overrides"]["pyright"] = "private"
+            app.renorm_config.save(app, config)
+            current = app.manifest()
+            options = SimpleNamespace(dry_run=False, yes=True, archives=None)
+            managed.change_version(app, current, target, metadata, options,
+                                   app.renorm_maintenance)
+        saved = json.loads((app.RUNTIME_DATA / "dependencies.json").read_text())
+        self.assertEqual(saved["selected"]["pyright"],
+                         "mason/bin/pyright-langserver")
+        self.assertTrue(app.renorm_deps.command_matches(
+            app.RUNTIME_DATA, "pyright", "mason/bin/pyright"))
+        self.assertEqual(app.manifest()["revision"], metadata["revision"])
+        self.assertTrue(package.is_dir())
+
+    def test_fresh_deployment_preserves_private_mason_targets(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        runtime = app.RUNTIME_DATA
+        runtime.mkdir(parents=True)
+        app.STATE.mkdir(parents=True)
+        package = runtime / "mason/packages/pyright"
+        package.mkdir(parents=True)
+        (package / "mason-receipt.json").write_text(json.dumps({
+            "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
+        for name in ("pyright", "pyright-langserver"):
+            path = runtime / "mason/bin" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\nprintf '%s\\n' 'pyright 1.1.414'\n")
+            path.chmod(0o755)
+        deps = app.renorm_deps.Dependencies(app)
+        deps.sync_mason_records(["pyright"], before={},
+                                packages=deps.mason_receipts())
+        config = app.renorm_config.Catalog(app.ROOT).default_config()
+        config["languages"]["python"]["lsp"] = True
+        config["preset"] = "custom"
+        config["dependencies"]["overrides"]["pyright"] = "private"
+        app.renorm_config.save(app, config)
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(managed, "check_inactive"), \
+                patch.object(app, "editor_check"), patch.object(app, "install_lazy"), \
+                patch.object(app, "runtime_repairs",
+                             return_value={"lua_launcher": False,
+                                           "native_source": None}), \
+                patch.object(app.renorm_config.Catalog, "required_tools",
+                             lambda _catalog, _config, _platform: {"pyright"}), \
+                patch.object(app.renorm_config.Catalog, "runtime_tools",
+                             lambda _catalog, _config, _platform: {"pyright"}):
+            managed.deploy(app, self.managed_options())
+        saved = json.loads((runtime / "dependencies.json").read_text())
+        self.assertEqual(saved["selected"]["pyright"],
+                         "mason/bin/pyright-langserver")
+        self.assertTrue(app.renorm_deps.command_matches(
+            runtime, "pyright", "mason/bin/pyright"))
+        self.assertTrue(app.MANIFEST.is_file())
+        self.assertTrue(package.is_dir())
 
     def test_managed_package_token_installing_uses_committed_manifest_evidence(self):
         env = self.isolated()
@@ -1138,7 +1101,8 @@ esac
         compiler.touch(mode=0o700)
         compiler_version = app.RUNTIME_DATA / "mason/bin/compiler-version"
         compiler_version.touch(mode=0o700)
-        selection = {"selected": {"core": "core-tool", "disabled": "missing"}}
+        selection = {"selected": {"core": "core-tool", "compiler": "mason/bin/compiler",
+                                  "disabled": "missing"}}
         deps = SimpleNamespace(
             app=SimpleNamespace(RUNTIME_DATA=app.RUNTIME_DATA, ROOT=ROOT,
                                 STATE=app.STATE, CACHE=app.CACHE),
