@@ -8,10 +8,51 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 
 DARWIN = sys.platform == "darwin"
 LINUX = sys.platform == "linux"
 MANAGED = LINUX
+
+LUA_LAUNCHER = """#!/bin/sh
+directory=${0%/*}
+case "$directory" in
+    */mason/bin) directory="$directory/../packages/lua-language-server" ;;
+esac
+exec "$directory/libexec/bin/lua-language-server" "$@"
+"""
+
+
+def lua_launcher(runtime):
+    return runtime / "mason/packages/lua-language-server/lua-language-server"
+
+
+def needs_lua_launcher_repair(runtime):
+    path = lua_launcher(runtime)
+    return path.is_file() and (path.read_text() != LUA_LAUNCHER
+                               or not os.access(path, os.X_OK))
+
+
+def repair_lua_launcher(runtime):
+    if not needs_lua_launcher_repair(runtime):
+        return
+    path = lua_launcher(runtime)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".renorm-lua-",
+                                     delete=False) as staged:
+        temporary = Path(staged.name)
+        try:
+            staged.write(LUA_LAUNCHER)
+            os.fchmod(staged.fileno(), 0o755)
+            staged.flush()
+            os.fsync(staged.fileno())
+            os.replace(temporary, path)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def release_target():

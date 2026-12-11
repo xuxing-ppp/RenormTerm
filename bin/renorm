@@ -33,7 +33,8 @@ import renorm_validation
 import renorm_platform as host
 from renorm_python import select_python
 from renorm_manage import Manager, menu_theme
-from renorm_macos import DarwinManager, needs_lua_launcher_repair, repair_lua_launcher
+from renorm_macos import DarwinManager
+from renorm_platform import needs_lua_launcher_repair, repair_lua_launcher
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -670,10 +671,9 @@ def editor_check(runtime, sync=False, mason_update_only=False, mason_names=None,
     run("nvim", "-i", "NONE", "--headless", "-u", config, "-c", cmd, "-c", "qa", env=env)
     if sync:
         lock.unlink()
-        if host.DARWIN:
-            repair_lua_launcher(runtime)
+        repair_lua_launcher(runtime)
         editor_check(runtime)
-    elif host.DARWIN and (not mason_names or "lua-language-server" in mason_names) and (
+    elif (not mason_names or "lua-language-server" in mason_names) and (
             runtime / "mason/bin/lua-language-server").is_file():
         if mason_names:
             repair_lua_launcher(runtime)
@@ -1409,7 +1409,7 @@ def removed_mason_names(pruned, installation):
 
 
 def runtime_repairs(scope, removed_mason=()):
-    lua = (host.DARWIN and (scope is None or "lua-language-server" in scope)
+    lua = ((scope is None or "lua-language-server" in scope)
            and "lua-language-server" not in removed_mason
            and needs_lua_launcher_repair(RUNTIME_DATA))
     native_digest = None
@@ -2193,10 +2193,11 @@ def _doctor(context, full, validation=None):
             print("Unavailable features/components: " + ", ".join(validation["unavailable"]))
     selection = deps.mason_selection()
     for name in mason_names:
-        if name == "clangd" and (path := context.choices.get(name)):
-            result = renorm_validation.probe_candidate(deps, name, Path(path))
+        if name == "clangd" and (path := context.selected_path(name)):
+            result = renorm_validation.probe_candidate(deps, name, path)
             version, ready = result.get("version", "unavailable"), bool(result.get("ok"))
-            if ready and renorm_deps.command_matches(RUNTIME_DATA, name, path):
+            target = context.choices.get(name)
+            if ready and renorm_deps.command_matches(RUNTIME_DATA, name, target):
                 print(f"clangd: {path} | {version}")
             else:
                 print(f"clangd: selected executable or command wrapper is unavailable ({path})")

@@ -124,8 +124,8 @@ class MaintenanceTests(unittest.TestCase):
             paths=lambda: {},
             install_lazy=lambda runtime: None,
             editor_check=lambda *args, **kwargs: None,
-            needs_lua_launcher_repair=lambda runtime: False,
         )
+        self.real_editor_check = self.app.editor_check
         self.patch.start()
         self.addCleanup(self.patch.stop)
         self.stdout = patch("sys.stdout", new=io.StringIO())
@@ -172,6 +172,35 @@ class MaintenanceTests(unittest.TestCase):
         receipt = package / "mason-receipt.json"
         receipt.write_text(json.dumps({"source": {"id": f"pkg:github/example/{name}@{version}"}}))
         return package, receipt
+
+    def lua_package(self, runtime, launcher_root=None):
+        package = runtime / "mason/packages/lua-language-server"
+        libexec = package / "libexec/bin/lua-language-server"
+        libexec.parent.mkdir(parents=True)
+        libexec.write_text("#!/bin/sh\nprintf '%s\\n' '3.19.2'\n")
+        libexec.chmod(0o755)
+        launcher = package / "lua-language-server"
+        root = runtime if launcher_root is None else launcher_root
+        launcher.write_text(
+            '#!/usr/bin/env bash\nexec "'
+            f'{root}/mason/packages/lua-language-server/libexec/bin/lua-language-server" "$@"\n')
+        launcher.chmod(0o755)
+        (package / "original-marker").write_text("preserved")
+        return package, launcher
+
+    def owned_lua(self, runtime, launcher_root=None):
+        self.receipt("lua-language-server", "3.19.2")
+        package, launcher = self.lua_package(runtime, launcher_root)
+        link = runtime / "mason/bin/lua-language-server"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to("../packages/lua-language-server/lua-language-server")
+        deps = self.deps()
+        meta = deps.mason_receipts()["lua-language-server"]
+        deps.records["mason"] = {"lua-language-server": {
+            key: meta[key] for key in ("source", "version", "receipt_sha256")}}
+        deps.store()
+        (runtime / "mason-selected.txt").write_text("lua-language-server\n")
+        return package, launcher
 
     def test_existing_unchanged_mason_package_is_not_claimed_as_managed(self):
         self.runtime()
@@ -234,6 +263,68 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn("Dependency coexistence: fzf has multiple copies", output)
         self.assertNotIn("--migrate", output)
         self.assertNotEqual(code, 0)
+
+    def doctor_clangd(self, policy):
+        runtime = self.runtime()
+        for name in ("lazy", "site", "mason"):
+            (runtime / name).mkdir(exist_ok=True)
+        config = self.save_config()
+        config["dependencies"]["overrides"]["clangd"] = policy
+        renorm_config.save(self.app, config)
+        if policy == "private":
+            self.owned_mason("clangd", "23.1.0")
+            selection = "mason/bin/clangd"
+            target = runtime / "mason/bin/clangd"
+        else:
+            target = fake_tool(self.base / "shared/clangd", "clangd",
+                               "Ubuntu clangd version 22.2.0")
+            selection = str(target)
+        self.selection({"clangd": selection})
+        (runtime / "mason-selected.txt").write_text("clangd\n")
+        wrapper = runtime / "commands/clangd"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text(renorm_deps.command_script("clangd", selection))
+        wrapper.chmod(0o755)
+        seen = []
+        report = {"duplicates": [], "unused_private": [],
+                  "mason": {"managed_unused": [], "manual": []},
+                  "update": {"refresh_private": []}}
+
+        def probe(_deps, name, path, *, recheck=False):
+            seen.append((name, Path(path)))
+            return {"ok": True, "version": "clangd version 23.1.0",
+                    "error": "", "cached": False}
+
+        with patch.object(Catalog, "required_tools", return_value={"clangd"}), \
+                patch.object(Catalog, "runtime_tools", return_value={"clangd"}), \
+                patch.object(renorm_deps.Dependencies, "mason_provider",
+                             side_effect=lambda _name, selected: {"provider": selected}), \
+                patch.object(self.app.renorm_validation, "validate_startup",
+                             return_value={"status": "ok", "core_errors": [],
+                                           "unavailable": [], "tools": {}}), \
+                patch.object(self.app.host, "diagnose_processes",
+                             return_value=set(), create=True), \
+                patch.object(maintenance, "_status_with_duplicates",
+                             return_value=report), \
+                patch.object(renorm_validation, "probe_candidate", side_effect=probe):
+            code = self.app.doctor()
+        return code, seen, target
+
+    def test_doctor_resolves_private_clangd_outside_the_runtime_directory(self):
+        code, seen, target = self.doctor_clangd("private")
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, [("clangd", target)])
+        self.assertIn(f"clangd: {target} | clangd version 23.1.0", sys.stdout.getvalue())
+        self.assertNotIn("selected executable or command wrapper is unavailable",
+                         sys.stdout.getvalue())
+
+    def test_doctor_keeps_absolute_shared_clangd_targets(self):
+        code, seen, target = self.doctor_clangd("shared")
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, [("clangd", target)])
+        self.assertIn(f"clangd: {target} | clangd version 23.1.0", sys.stdout.getvalue())
+        self.assertNotIn("selected executable or command wrapper is unavailable",
+                         sys.stdout.getvalue())
 
     def test_validation_failure_alone_marks_doctor_failed(self):
         self.assertTrue(self.app.validation_failed(
@@ -1624,6 +1715,157 @@ with patch.object(Path, "rename", interrupted):
         data = json.loads((runtime / "dependencies.json").read_text())
         self.assertNotIn("pyright", data["verified"])
         self.assertNotIn("pyright", data["releases"])
+
+    def test_lua_launcher_relocates_after_staging_promotion(self):
+        candidate = self.base / ".candidate-test"
+        staging = candidate / "runtime"
+        _package, _launcher = self.lua_package(staging)
+        promoted = self.base / "promoted"
+        candidate.rename(promoted)
+        runtime = promoted / "runtime"
+        launcher = runtime / "mason/packages/lua-language-server/lua-language-server"
+        self.assertNotEqual(subprocess.run(
+            [launcher, "--version"], capture_output=True).returncode, 0)
+        self.assertTrue(renorm_platform.needs_lua_launcher_repair(runtime))
+        renorm_platform.repair_lua_launcher(runtime)
+        self.assertFalse(renorm_platform.needs_lua_launcher_repair(runtime))
+        self.assertEqual(launcher.stat().st_mode & 0o777, 0o755)
+        self.assertNotIn(".candidate-", launcher.read_text())
+        launcher.chmod(0o644)
+        self.assertTrue(renorm_platform.needs_lua_launcher_repair(runtime))
+        renorm_platform.repair_lua_launcher(runtime)
+        self.assertEqual(launcher.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(subprocess.check_output(
+            [launcher, "--version"], text=True).strip(), "3.19.2")
+
+    def test_sync_editor_check_repairs_linux_lua_launcher(self):
+        runtime = self.runtime()
+        _package, launcher = self.owned_lua(
+            runtime, self.base / ".candidate-old/runtime")
+        calls = []
+        with patch.object(self.app, "editor_check", self.real_editor_check), \
+                patch.object(self.app, "verify_lua_cache_path", lambda _runtime: None), \
+                patch.object(self.app, "nvim_env", lambda _runtime: {}), \
+                patch.object(self.app, "run",
+                             side_effect=lambda *args, **kwargs: calls.append(args)):
+            self.real_editor_check(runtime, sync=True)
+        self.assertNotIn(".candidate-", launcher.read_text())
+        self.assertEqual(launcher.stat().st_mode & 0o777, 0o755)
+        self.assertIn((runtime / "mason/bin/lua-language-server", "--version"),
+                      calls)
+
+    def test_pinned_lua_package_relocates_after_staging_promotion(self):
+        source = (Path(os.environ.get("RENORM_DATA")
+                       or Path.home() / ".local/share/renormterm/runtime")
+                  / "mason/packages/lua-language-server")
+        if not (source / "libexec/bin/lua-language-server").is_file():
+            self.skipTest("the pinned LuaLS package is not installed")
+        candidate = self.base / ".candidate-pinned"
+        runtime = candidate / "runtime"
+        package = runtime / "mason/packages/lua-language-server"
+        shutil.copytree(source, package)
+        launcher = package / "lua-language-server"
+        launcher.write_text(
+            '#!/usr/bin/env bash\nexec "'
+            f'{runtime}/mason/packages/lua-language-server/libexec/bin/lua-language-server" "$@"\n')
+        launcher.chmod(0o755)
+        candidate.rename(self.base / "pinned-promoted")
+        runtime = self.base / "pinned-promoted/runtime"
+        launcher = runtime / "mason/packages/lua-language-server/lua-language-server"
+        renorm_platform.repair_lua_launcher(runtime)
+        self.assertEqual(subprocess.check_output(
+            [launcher, "--version"], text=True).strip(), "3.19.2")
+
+    def test_existing_pinned_lua_package_is_repaired_without_reinstall(self):
+        source = (Path(os.environ.get("RENORM_DATA")
+                       or Path.home() / ".local/share/renormterm/runtime")
+                  / "mason/packages/lua-language-server")
+        if not (source / "libexec/bin/lua-language-server").is_file():
+            self.skipTest("the pinned LuaLS package is not installed")
+        runtime = self.runtime()
+        package = runtime / "mason/packages/lua-language-server"
+        shutil.copytree(source, package)
+        launcher = package / "lua-language-server"
+        launcher.write_text(
+            '#!/usr/bin/env bash\nexec "'
+            f'{self.base}/.candidate-old/runtime/mason/packages/lua-language-server'
+            '/libexec/bin/lua-language-server" "$@"\n')
+        launcher.chmod(0o755)
+        receipt = package / "mason-receipt.json"
+        before = receipt.read_bytes()
+        link = runtime / "mason/bin/lua-language-server"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to("../packages/lua-language-server/lua-language-server")
+        deps = self.deps()
+        meta = deps.mason_receipts()["lua-language-server"]
+        deps.records["mason"] = {"lua-language-server": {
+            key: meta[key] for key in ("source", "version", "receipt_sha256")}}
+        deps.store()
+        (runtime / "mason-selected.txt").write_text("lua-language-server\n")
+        self.selection({"lua-language-server": "mason/bin/lua-language-server"})
+        (runtime / ".locks").write_text(self.app.lock_hash(["lua-language-server"]))
+        with patch.object(renorm_deps.Dependencies, "unpack",
+                          side_effect=AssertionError("downloaded a release")):
+            self.app.setup_runtime(
+                self.deps(), {"lua-language-server": runtime / "mason/bin/lua-language-server"},
+                {}, {"overrides": {"lua-language-server": "private"}}, True,
+                mason_selection=["lua-language-server"])
+        self.assertEqual(receipt.read_bytes(), before)
+        self.assertNotIn(".candidate-", launcher.read_text())
+        self.assertEqual(subprocess.check_output(
+            [launcher, "--version"], text=True).strip(), "3.19.2")
+
+    def test_existing_lua_launcher_is_repaired_without_reinstalling_package(self):
+        runtime = self.runtime()
+        package, launcher = self.owned_lua(runtime, self.base / ".candidate-old/runtime")
+        receipt = package / "mason-receipt.json"
+        before = receipt.read_bytes()
+        self.selection({"lua-language-server": "mason/bin/lua-language-server"})
+        (runtime / ".locks").write_text(self.app.lock_hash(["lua-language-server"]))
+        self.app.setup_runtime(
+            self.deps(), {"lua-language-server": runtime / "mason/bin/lua-language-server"},
+            {}, {"overrides": {"lua-language-server": "private"}}, True,
+            mason_selection=["lua-language-server"])
+        self.assertEqual(receipt.read_bytes(), before)
+        self.assertTrue((package / "original-marker").is_file())
+        self.assertNotIn(".candidate-", launcher.read_text())
+        self.assertEqual(launcher.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(subprocess.check_output(
+            [launcher, "--version"], text=True).strip(), "3.19.2")
+
+    def test_prepared_upgrade_repairs_lua_launcher_before_promotion(self):
+        runtime = self.runtime()
+        _package, launcher = self.owned_lua(runtime, self.base / ".candidate-old/runtime")
+        before = launcher.read_text()
+        self.selection({"lua-language-server": "mason/bin/lua-language-server"})
+        (runtime / ".locks").write_text(self.app.lock_hash(["lua-language-server"]))
+        temp = self.app.setup_runtime(
+            self.deps(), {"lua-language-server": runtime / "mason/bin/lua-language-server"},
+            {}, {"overrides": {"lua-language-server": "private"}}, True,
+            mason_selection=["lua-language-server"], prepare=True)
+        try:
+            staged = (Path(temp) / "runtime/mason/packages/lua-language-server"
+                      / "lua-language-server")
+            self.assertNotIn(".candidate-", staged.read_text())
+            self.assertEqual(staged.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(launcher.read_text(), before)
+        finally:
+            shutil.rmtree(temp)
+
+    def test_lua_launcher_repair_is_scoped_and_platform_independent(self):
+        runtime = self.runtime()
+        self.owned_lua(runtime, self.base / ".candidate-old/runtime")
+        with patch.object(self.app.host, "DARWIN", True), \
+                patch.object(self.app.host, "LINUX", False):
+            self.assertTrue(self.app.runtime_repairs(None)["lua_launcher"])
+        with patch.object(self.app.host, "DARWIN", False), \
+                patch.object(self.app.host, "LINUX", True):
+            self.assertTrue(self.app.runtime_repairs(None)["lua_launcher"])
+        self.assertTrue(self.app.runtime_repairs(
+            {"lua-language-server"})["lua_launcher"])
+        self.assertFalse(self.app.runtime_repairs({"nvim"})["lua_launcher"])
+        self.assertFalse(self.app.runtime_repairs(
+            None, removed_mason={"lua-language-server"})["lua_launcher"])
 
     def test_new_private_mason_install_writes_companion_alias_after_staging(self):
         runtime = self.runtime()

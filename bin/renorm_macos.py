@@ -22,31 +22,6 @@ SHELL_ENV = ("PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "CONDA_
 EDITOR_INSTANCE = "renorm_lifecycle_instance"
 
 
-LUA_LAUNCHER = """#!/bin/sh
-directory=${0%/*}
-case "$directory" in
-    */mason/bin) directory="$directory/../packages/lua-language-server" ;;
-esac
-exec "$directory/libexec/bin/lua-language-server" "$@"
-"""
-
-
-def lua_launcher(runtime):
-    return runtime / "mason/packages/lua-language-server/lua-language-server"
-
-
-def needs_lua_launcher_repair(runtime):
-    path = lua_launcher(runtime)
-    return path.is_file() and path.read_text() != LUA_LAUNCHER
-
-
-def repair_lua_launcher(runtime):
-    if needs_lua_launcher_repair(runtime):
-        path = lua_launcher(runtime)
-        Manager.write_file(path, LUA_LAUNCHER)
-        path.chmod(0o755)
-
-
 class DarwinManager(Manager):
     def zellij(self, *args, **options):
         try:
