@@ -290,14 +290,14 @@ class ManagerTests(unittest.TestCase):
                 "config": config, "prune_unused_private": False,
                 "output": "reviewed", "digest": "0" * 64}
         changed = self.catalog.default_config()
-        changed["features"]["pdf_preview"] = True
+        changed["features"]["pdf_preview"] = False
         renorm_config.save(self.app, changed)
         with self.assertRaises(renorm_manager.ConfigChanged):
             renorm_manager.apply_config_plan(self.app, plan)
 
     def test_config_apply_rejects_a_changed_install_plan(self):
         config = self.catalog.default_config()
-        config["features"]["pdf_preview"] = True
+        config["preset"] = "recommended"
         base = renorm_config.snapshot(self.app)
         plan = {"version": 1, "kind": "config", "base": renorm_manager.snapshot_digest(base),
                 "config": config, "prune_unused_private": False,
@@ -341,8 +341,11 @@ class ManagerTests(unittest.TestCase):
 
     def test_node_npm_policy_override_survives_review_and_apply(self):
         config = self.catalog.default_config()
-        config["languages"]["python"]["lsp"] = True
         config["preset"] = "custom"
+        for values in config["languages"].values():
+            for role in values:
+                values[role] = False
+        config["languages"]["python"]["lsp"] = True
         config["dependencies"]["overrides"].update({"node": "shared", "npm": "shared"})
         plan = renorm_manager.config_plan(self.app, config)
         self.assertNotIn("Unknown dependencies", plan["output"])
@@ -451,7 +454,7 @@ class ManagerTests(unittest.TestCase):
 
     def test_structured_digest_ignores_output_and_checks_selected_path(self):
         config = self.catalog.default_config()
-        config["features"]["pdf_preview"] = True
+        config["preset"] = "full"
         expected = "tools/typst/typst"
 
         def capture(_app, options):
@@ -491,6 +494,10 @@ class ManagerTests(unittest.TestCase):
         if not all(which(tool) for tool in ("cc", "c++")):
             self.skipTest("clangd compatibility checks need C and C++ compiler commands")
         config = self.catalog.default_config()
+        config["preset"] = "custom"
+        for values in config["languages"].values():
+            for role in values:
+                values[role] = False
         config["languages"]["c"]["lsp"] = True
         config["dependencies"]["overrides"]["clangd"] = "private"
         renorm_config.save(self.app, config)
@@ -550,7 +557,10 @@ class ManagerTests(unittest.TestCase):
 
     def _scoped_mason_apply(self, repair):
         config = self.catalog.default_config()
-        config["languages"]["c"]["lsp"] = False
+        config["preset"] = "custom"
+        for values in config["languages"].values():
+            for role in values:
+                values[role] = False
         renorm_config.save(self.app, config)
         runtime = self.app.RUNTIME_DATA
         runtime.mkdir(parents=True)
@@ -772,7 +782,7 @@ Keep manually installed Mason packages: ruff
         blocks = ui._maintenance_update_blocks()
         text = "\n".join(block.get("text", "") for block in blocks)
         self.assertIn("Missing core tool: git", text)
-        self.assertIn("Missing enabled tools", text)
+        self.assertIn("Missing provisioned tools", text)
         self.assertIn("pandoc", text)
 
     def test_private_policy_without_backend_blocks_review_apply(self):
@@ -907,6 +917,9 @@ Keep manually installed Mason packages: ruff
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
+        ui.base_config["languages"]["latex"] = {
+            "lsp": False, "formatter": False, "linter": False}
+        ui.stage["preset"] = "full"
         ui.stage["languages"]["latex"] = {"lsp": True, "formatter": True, "linter": True}
         ui.section = ("packages", "language-tools")
         records = {record["name"]: record for record in ui._filtered_packages()}
@@ -1038,6 +1051,109 @@ Keep manually installed Mason packages: ruff
             deps, "nvim", candidates[1]),
             ("Incompatible", "behavioral check failed"))
         self.assertEqual(cells[2][4], "Not checked")
+
+    def test_inventory_shows_incompatible_shared_nvim_with_active_private(self):
+        from renorm_manager_ui import ManagerUI
+        config = self.catalog.default_config()
+        config["dependencies"]["overrides"]["nvim"] = "private"
+        renorm_config.save(self.app, config)
+        runtime = self.app.RUNTIME_DATA
+        runtime.mkdir(parents=True, exist_ok=True)
+        deps = renorm_deps.Dependencies(self.app)
+        private = runtime / "tools/nvim" / deps.release_entry("nvim")
+        private.parent.mkdir(parents=True)
+        private.write_text("#!/bin/sh\nprintf '%s\\n' 'NVIM v0.13.0'\n")
+        private.chmod(0o755)
+        shared = self.app.ENTRY.parent / "nvim"
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        shared.write_text("#!/bin/sh\nprintf '%s\\n' 'NVIM v0.11.6'\n")
+        shared.chmod(0o755)
+        (runtime / "dependencies.json").write_text(json.dumps({
+            "schema": 3,
+            "selected": {"nvim": str(private.relative_to(runtime))},
+            "verified": {"nvim": renorm_deps.signature(private)},
+            "releases": {"nvim": deps.releases["nvim"]["sha256"]},
+        }))
+        ui = ManagerUI(self.app)
+        ui.session = None
+        record = ui._inventory()["by_name"]["nvim"]
+        candidates = {Path(item["path"]): item for item in record["candidates"]}
+        self.assertTrue(candidates[private]["active"])
+        self.assertTrue(candidates[private]["ready"])
+        self.assertFalse(candidates[shared]["active"])
+        self.assertFalse(candidates[shared]["ready"])
+        self.assertIn("requires >= 0.13.0", candidates[shared]["error"])
+        self.assertTrue(record["installed"])
+        self.assertFalse(record["damaged"])
+        self.assertEqual(record["status_label"], "Installed")
+
+        ui._open_detail({"kind": "package", "name": "nvim"})
+        detail = "\n".join(block.get("text", "")
+                           for block in ui._detail_blocks())
+        self.assertIn("Installed Providers", detail)
+        self.assertIn("0.13.0", detail)
+        self.assertIn("0.11.6", detail)
+        self.assertIn("Incompatible", detail)
+
+        action = next(block for block in ui._detail_blocks()
+                      if block.get("label") == "Validate providers")
+        ui._run_action(action["payload"])
+        deadline = time.monotonic() + 15
+        while ui._duplicate_pending and time.monotonic() < deadline:
+            ui._drain_duplicate_events()
+            ui._schedule_duplicate_validation()
+            time.sleep(.05)
+        ui._drain_duplicate_events()
+        self.assertFalse(ui._duplicate_pending)
+        self.assertIn("Candidate validation finished", ui.notice)
+        self.assertGreaterEqual(len(ui._duplicate_results), 2)
+
+        ui.section = ("maintenance", "duplicates")
+        blocks = ui._maintenance_duplicates_blocks()
+        cells = [row["cells"] for row in blocks if row.get("type") == "table_row"]
+        self.assertTrue(any(row[3] == "Inactive" and row[4] == "Incompatible"
+                            for row in cells))
+
+    def test_inventory_shows_incompatible_shared_mason_candidate(self):
+        from renorm_manager_ui import ManagerUI
+        config = self.catalog.default_config()
+        config["preset"] = "custom"
+        for values in config["languages"].values():
+            for role in values:
+                values[role] = False
+        config["languages"]["c"]["lsp"] = True
+        renorm_config.save(self.app, config)
+        runtime = self.app.RUNTIME_DATA
+        package = runtime / "mason/packages/clangd"
+        package.mkdir(parents=True)
+        (package / "mason-receipt.json").write_text(json.dumps({
+            "source": {"id": "pkg:github/clangd/clangd@23.1.0"}}))
+        private = package / "clangd"
+        private.write_text("#!/bin/sh\nprintf '%s\\n' 'clangd version 23.1.0'\n")
+        private.chmod(0o755)
+        link = runtime / "mason/bin/clangd"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to("../packages/clangd/clangd")
+        deps = renorm_deps.Dependencies(self.app)
+        deps.sync_mason_records(["clangd"], before={})
+        (runtime / "mason-selected.txt").write_text("clangd\n")
+        shared = self.app.ENTRY.parent / "clangd"
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        shared.write_text("#!/bin/sh\nprintf '%s\\n' 'clangd version 20.0.0'\n")
+        shared.chmod(0o755)
+
+        ui = ManagerUI(self.app)
+        ui.session = None
+        record = ui._inventory()["by_name"]["clangd"]
+        self.assertTrue(any(item["source"] == "private" and item["active"]
+                            and item["ready"] for item in record["candidates"]))
+        shared_candidate = next(item for item in record["candidates"]
+                                if Path(item["path"]) == shared)
+        self.assertFalse(shared_candidate["active"])
+        self.assertFalse(shared_candidate["ready"])
+        self.assertIn("incompatible", shared_candidate["error"].lower())
+        self.assertTrue(record["installed"])
+        self.assertFalse(record["damaged"])
 
     def test_dependency_preflight_reports_noninteractive_failure(self):
         import renorm_manage
@@ -2312,7 +2428,7 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(calls[-1][3], "title")
         self.assertEqual(calls[-1][2], "[ Review & Apply ]")
         self.assertIsNotNone(ui._review_action_hit)
-        ui.stage["features"]["pdf_preview"] = True
+        ui.stage["features"]["pdf_preview"] = False
         ui._draw_review_action(2, 120)
         self.assertEqual(calls[-1][3], "warning")
         self.assertIn("1 change(s)", calls[-1][2])
@@ -2678,17 +2794,39 @@ Keep manually installed Mason packages: ruff
         ui.section = ("features", "language")
         ui._toggle_language("python")
         roles = ui.stage["languages"]["python"]
-        self.assertTrue(all(roles.values()))
+        self.assertFalse(any(roles.values()))
         rows = ui._feature_blocks()
         python = next(row for row in rows if (row.get("payload") or {}).get("id") == "python"
                       and row["payload"]["kind"] == "language")
-        self.assertEqual(python["state"], "on")
+        self.assertEqual(python["state"], "off")
         role = next(iter(roles))
         ui._toggle_component("python", role)
         rows = ui._feature_blocks()
         python = next(row for row in rows if (row.get("payload") or {}).get("id") == "python"
                       and row["payload"]["kind"] == "language")
         self.assertEqual(python["state"], "mixed")
+
+    def test_feature_rows_explain_missing_optional_dependencies_neutrally(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.section = ("features", "preview")
+        ui.status = {"validation": {
+            "features": {"pdf_preview": False, "image_preview": True},
+            "components": {},
+            "tools": {
+                "termpdf": {"ok": False, "error": "requires >= 0.5.0"},
+                "timg": {"ok": True, "error": ""},
+            },
+        }}
+        rows = ui._feature_blocks()
+        pdf = next(row for row in rows
+                   if (row.get("payload") or {}).get("id") == "pdf_preview")
+        self.assertIn("termpdf: requires >= 0.5.0", pdf["detail"])
+        self.assertNotEqual(pdf.get("role"), "warning")
+        image = next(row for row in rows
+                     if (row.get("payload") or {}).get("id") == "image_preview")
+        self.assertNotIn("Unavailable", image["detail"])
 
     def test_lsp_formatter_backend_and_dependency_are_visible(self):
         from renorm_manager_ui import ManagerUI
@@ -2707,19 +2845,19 @@ Keep manually installed Mason packages: ruff
 
         formatter = component("c", "formatter")
         self.assertIn("(LSP)", formatter["detail"])
-        self.assertNotIn("requires", formatter["detail"])
+        self.assertNotIn("Unavailable", formatter["detail"])
         self.assertEqual(component("c", "lsp")["detail"], "clangd")
 
         ui.stage["languages"]["c"]["lsp"] = False
         rows = ui._feature_blocks()
         formatter = component("c", "formatter")
-        self.assertIn("requires Language Server", formatter["detail"])
-        self.assertEqual(formatter["role"], "warning")
+        self.assertIn("C/C++ Language Server is Off", formatter["detail"])
+        self.assertNotEqual(formatter.get("role"), "warning")
 
         latex = next(row for row in rows
                      if (row.get("payload") or {}).get("kind") == "language"
                      and row["payload"].get("id") == "latex")
-        self.assertEqual(latex["right"], "0/3 enabled")
+        self.assertEqual(latex["right"], "3/3 enabled")
 
 
     def package_record(self, name="texlab", **values):

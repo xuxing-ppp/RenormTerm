@@ -1174,8 +1174,13 @@ class Dependencies:
             rows = []
             for path in self.mason_external_paths(name):
                 result = renorm_validation.probe_candidate(self, name, path)
-                if result.get("ok"):
-                    rows.append((path, result.get("version", "unavailable")))
+                rows.append({
+                    "path": path,
+                    "version": result.get("version", "unavailable"),
+                    "ready": bool(result.get("ok")),
+                    "error": result.get("error") or "",
+                    "unverified": bool(result.get("unverified")),
+                })
             return rows
         return self._observe(("Mason external candidates", name), read)
 
@@ -1258,8 +1263,7 @@ class Dependencies:
                 version, error = self.check(name, path)
             except (OSError, ValueError):
                 continue
-            if not error:
-                states.append(self.tool_state(name, path, version, error, origin))
+            states.append(self.tool_state(name, path, version, error, origin))
         return states
 
     def inventory(self, names):
@@ -1268,17 +1272,26 @@ class Dependencies:
             if name in self.mason:
                 state = self.mason_state(name)
                 entries = []
-                for source, path in (("private", state["private"]), ("shared", state["shared"])):
-                    if path:
-                        entries.append({
-                            "name": name, "label": state["label"], "path": str(path),
-                            "version": state["shared_version"] if source == "shared" else state["version"],
-                            "compatible": True, "error": "",
-                            "source": source, "backend": "Mason" if source == "private" else "External",
-                            "origin": "private" if source == "private" else "existing shared",
-                            "ownership": "renormterm" if source == "private" else "user",
-                            "selected": source == "private" and self.app.RUNTIME_DATA in path.parents,
-                        })
+                if state["private"]:
+                    entries.append({
+                        "name": name, "label": state["label"], "path": str(state["private"]),
+                        "version": state["version"], "compatible": True, "error": "",
+                        "source": "private", "backend": "Mason", "origin": "private",
+                        "ownership": "renormterm",
+                        "selected": self.app.RUNTIME_DATA in state["private"].parents,
+                    })
+                for candidate in self.mason_external_candidates(name):
+                    entries.append({
+                        "name": name, "label": state["label"],
+                        "path": str(candidate["path"]),
+                        "version": candidate["version"],
+                        "compatible": bool(candidate["ready"]),
+                        "error": candidate["error"],
+                        "source": "shared", "backend": "External",
+                        "origin": "existing shared", "ownership": "user",
+                        "selected": False,
+                        "unverified": bool(candidate["unverified"]),
+                    })
                 result[name] = {"mason": state, "candidates": entries}
             else:
                 result[name] = {"mason": None, "candidates": self.candidate_states(name)}

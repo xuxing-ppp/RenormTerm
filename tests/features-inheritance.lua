@@ -53,7 +53,7 @@ for _, contents in ipairs({ "", "{ invalid" }) do
   features = load_features()
   assert(features.language("toml", "formatter"), "explicit true needs no Catalog")
   assert(not features.language("json", "formatter"), "explicit false needs no Catalog")
-  assert(not features.language("c", "formatter"), "missing metadata supplies no inherited setting")
+  assert(features.language("c", "formatter"), "omitted components default on")
   assert(features.config_status() == "ok", "Catalog failure changed config status")
   assert(features.component("c", "formatter"), "filetype lookup keeps its no-Catalog default")
 

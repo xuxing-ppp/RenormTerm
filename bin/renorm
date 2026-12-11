@@ -2289,7 +2289,10 @@ def _doctor(context, full, validation=None):
             print("Private releases needing refresh: " + ", ".join(report["update"]["refresh_private"]))
     if full:
         editor_check(RUNTIME_DATA)
-    return int(bool(missing) or validation_failed(validation))
+    tools = set(deps.catalog.tool_names())
+    strict = set(deps.catalog.core) | set(deps.libraries)
+    failing = {name for name in missing if name not in tools or name in strict}
+    return int(bool(failing) or validation_failed(validation))
 
 
 def clean(dry_run, select=()):

@@ -56,6 +56,19 @@ class CatalogTests(unittest.TestCase):
     def setUp(self):
         self.catalog = Catalog(ROOT)
 
+    def config_with(self, preset="minimal", features=(), components=()):
+        config = self.catalog.preset_config(preset)
+        for identifier in config["features"]:
+            config["features"][identifier] = False
+        for language in config["languages"].values():
+            for role in language:
+                language[role] = False
+        for identifier in features:
+            config["features"][identifier] = True
+        for identifier, role in components:
+            config["languages"][identifier][role] = True
+        return config
+
     def test_tool_names_include_declared_language_runtime(self):
         names = self.catalog.tool_names()
         self.assertIn("node", names)
@@ -66,7 +79,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(normalized["dependencies"]["overrides"],
                          {"node": "shared", "npm": "shared"})
         config["languages"]["python"]["lsp"] = True
-        self.assertTrue({"node", "npm"} <= self.catalog.required_tools(config, "linux"))
+        self.assertTrue({"node", "npm"} <= self.catalog.runtime_tools(config, "linux"))
 
     def test_tool_usage_includes_core_and_language_runtime(self):
         config = self.catalog.preset_config("recommended")
@@ -83,28 +96,28 @@ class CatalogTests(unittest.TestCase):
             {"version": 2, "clipboard": {"allow_remote_read": True}})
         self.assertNotIn("clipboard", config)
 
-    def test_presets_select_expected_features_and_components(self):
+    def test_presets_provision_packages_while_features_default_on(self):
         minimal = self.catalog.default_config()
         self.assertEqual(minimal["preset"], "minimal")
-        self.assertFalse(any(minimal["features"].values()))
-        self.assertFalse(any(role for language in minimal["languages"].values()
-                             for role in language.values()))
-
-        recommended = self.catalog.preset_config("recommended")
-        self.assertTrue(recommended["features"]["pdf_preview"])
-        self.assertTrue(recommended["features"]["image_preview"])
-        self.assertTrue(recommended["features"]["git"])
-        self.assertFalse(recommended["features"]["typst_preview"])
-        self.assertFalse(recommended["features"]["typst_static_preview"])
-        self.assertFalse(recommended["features"]["github"])
-        self.assertFalse(recommended["features"]["document_preview"])
-        self.assertFalse(any(role for language in recommended["languages"].values()
-                             for role in language.values()))
-
-        full = self.catalog.preset_config("full")
-        self.assertTrue(all(full["features"].values()))
-        self.assertTrue(all(role for language in full["languages"].values()
+        self.assertTrue(all(minimal["features"].values()))
+        self.assertTrue(all(role for language in minimal["languages"].values()
                             for role in language.values()))
+        for preset in ("recommended", "full"):
+            config = self.catalog.preset_config(preset)
+            self.assertTrue(all(config["features"].values()))
+            self.assertTrue(all(role for language in config["languages"].values()
+                                for role in language.values()))
+
+        minimal_required = self.catalog.required_tools(minimal, "linux")
+        recommended_required = self.catalog.required_tools(
+            self.catalog.preset_config("recommended"), "linux")
+        full_required = self.catalog.required_tools(
+            self.catalog.preset_config("full"), "linux")
+        self.assertTrue({"nvim", "rg"} <= minimal_required)
+        self.assertFalse({"termpdf", "tmux", "pyright", "tinymist"} & minimal_required)
+        self.assertTrue({"termpdf", "tmux", "lazygit", "timg"} <= recommended_required)
+        self.assertFalse({"pandoc", "pyright", "tinymist", "gh"} & recommended_required)
+        self.assertTrue({"pandoc", "pyright", "clangd", "tinymist", "gh"} <= full_required)
 
     def test_retention_and_global_default_are_rejected(self):
         config = self.catalog.default_config()
@@ -116,30 +129,23 @@ class CatalogTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.catalog.normalized(config)
 
-    def test_required_tools_follow_enabled_features(self):
-        minimal = self.catalog.default_config()
-        required = self.catalog.required_tools(minimal, "darwin")
-        self.assertIn("nvim", required)
-        for name in ("pandoc", "termpdf", "typst", "lazygit", "gh", "node", "npm"):
-            self.assertNotIn(name, required)
-        self.assertNotIn("timg", required)
-        self.assertNotIn("timg", self.catalog.required_tools(minimal, "linux"))
-        self.assertNotIn("tmux", required)
-        self.assertNotIn("tmux", self.catalog.required_tools(minimal, "linux"))
+    def test_feature_activation_does_not_change_provisioning(self):
+        minimal = self.config_with()
+        before = self.catalog.required_tools(minimal, "linux")
+        minimal["features"]["typst_preview"] = True
+        minimal["languages"]["python"]["lsp"] = True
+        self.assertEqual(self.catalog.required_tools(minimal, "linux"), before)
+        self.assertIn("tinymist", self.catalog.runtime_tools(minimal, "linux"))
+        self.assertIn("pyright", self.catalog.runtime_tools(minimal, "linux"))
 
-        recommended = self.catalog.preset_config("recommended")
-        required = self.catalog.required_tools(recommended, "linux")
-        self.assertTrue({"termpdf", "lazygit", "git", "tmux"} <= required)
-        for name in ("pandoc", "typst", "tinymist", "gh", "pyright"):
-            self.assertNotIn(name, required)
-        self.assertIn("timg", required)
-
-        full = self.catalog.preset_config("full")
-        required = self.catalog.required_tools(full, "linux")
+        recommended = self.catalog.required_tools(
+            self.catalog.preset_config("recommended"), "linux")
+        self.assertTrue({"termpdf", "lazygit", "git", "tmux"} <= recommended)
+        full = self.catalog.required_tools(self.catalog.preset_config("full"), "linux")
         self.assertTrue({"pandoc", "pyright", "clangd", "ruff", "node", "npm",
-                         "typst", "tinymist", "gh", "tmux"} <= required)
+                         "typst", "tinymist", "gh", "tmux"} <= full)
 
-    def test_runtime_catalog_excludes_install_and_shell_prerequisites(self):
+    def test_runtime_catalog_includes_all_on_features_not_install_prerequisites(self):
         config = self.catalog.default_config()
         runtime = self.catalog.runtime_tools(config, "linux")
         install = self.catalog.required_tools(config, "linux")
@@ -150,19 +156,25 @@ class CatalogTests(unittest.TestCase):
             self.assertIn(name, install)
             self.assertNotIn(name, runtime)
         self.assertIn("git", runtime)
-        self.assertNotIn("tmux", runtime)
+        self.assertIn("tmux", runtime)
+        self.assertIn("pandoc", runtime)
 
-    def test_missing_new_feature_inherits_the_preset_default(self):
-        self.assertTrue(self.catalog.normalized({
-            "version": 2, "preset": "recommended", "features": {},
-        })["features"]["persistent_terminals"])
-        self.assertFalse(self.catalog.normalized({
-            "version": 2, "preset": "minimal", "features": {},
-        })["features"]["persistent_terminals"])
-        self.assertTrue(self.catalog.normalized({
-            "version": 2, "preset": "recommended",
+    def test_missing_settings_default_on_and_explicit_off_is_preserved(self):
+        for preset in ("minimal", "recommended", "full", "custom"):
+            config = self.catalog.normalized({
+                "version": 2, "preset": preset, "features": {},
+                "languages": {"toml": {}},
+            })
+            self.assertTrue(config["features"]["persistent_terminals"])
+            self.assertTrue(config["languages"]["toml"]["formatter"])
+        explicit = self.catalog.normalized({
+            "version": 2, "preset": "minimal",
             "features": {"persistent_terminals": False},
-        })["features"]["persistent_terminals"] is False)
+            "languages": {"toml": {"lsp": False}},
+        })
+        self.assertFalse(explicit["features"]["persistent_terminals"])
+        self.assertFalse(explicit["languages"]["toml"]["lsp"])
+        self.assertTrue(explicit["languages"]["toml"]["formatter"])
 
     def test_preview_features_keep_their_required_order(self):
         identifiers = list(self.catalog.features)
@@ -175,8 +187,7 @@ class CatalogTests(unittest.TestCase):
                          "Typst Static Preview")
 
     def test_typst_preview_features_and_compiler_are_independent(self):
-        config = self.catalog.preset_config("minimal")
-        config["features"]["typst_static_preview"] = True
+        config = self.config_with(features=("typst_static_preview",))
         for platform in ("darwin", "linux"):
             self.assertEqual(self.catalog.feature_tools(config, platform), {"typst", "termpdf"})
             self.assertEqual(self.catalog.component_tools(config), set())
@@ -196,8 +207,7 @@ class CatalogTests(unittest.TestCase):
                              {"tinymist", "termpdf", "pandoc", "typst"})
 
     def test_typst_preview_and_language_each_require_tinymist(self):
-        config = self.catalog.preset_config("minimal")
-        config["features"]["typst_preview"] = True
+        config = self.config_with(features=("typst_preview",))
         self.assertEqual(self.catalog.component_tools(config), set())
         for platform in ("darwin", "linux"):
             self.assertEqual(self.catalog.feature_tools(config, platform), {"tinymist", "termpdf"})
@@ -208,7 +218,8 @@ class CatalogTests(unittest.TestCase):
         config["features"]["document_preview"] = False
         config["languages"]["typst"]["lsp"] = True
         self.assertIn("tinymist", self.catalog.component_tools(config))
-        self.assertIn("tinymist", self.catalog.required_tools(config, "linux"))
+        self.assertIn("tinymist", self.catalog.runtime_tools(config, "linux"))
+        self.assertNotIn("tinymist", self.catalog.required_tools(config, "linux"))
         # The formatter shares Tinymist with the language server and never
         # adds a second package.
         config["languages"]["typst"]["lsp"] = False
@@ -217,14 +228,13 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(self.catalog.language_runtime(config), set())
         self.assertFalse(self.catalog.component_available(config, "typst", "formatter"))
 
-    def test_github_is_not_required_or_enabled_by_git_integration(self):
-        config = self.catalog.preset_config("minimal")
-        config["features"]["git"] = True
-        self.assertIn("git", self.catalog.required_tools(config, "linux"))
-        self.assertIn("lazygit", self.catalog.required_tools(config, "linux"))
-        self.assertNotIn("gh", self.catalog.required_tools(config, "linux"))
+    def test_github_is_not_enabled_by_git_integration(self):
+        config = self.config_with(features=("git",))
+        runtime = self.catalog.runtime_tools(config, "linux")
+        self.assertIn("lazygit", runtime)
+        self.assertNotIn("gh", runtime)
         config["features"]["github"] = True
-        self.assertIn("gh", self.catalog.required_tools(config, "linux"))
+        self.assertIn("gh", self.catalog.runtime_tools(config, "linux"))
 
     def test_feature_references_exist_in_existing_manifests(self):
         compatibility = json.loads((ROOT / "deps/compatibility.json").read_text())
@@ -240,7 +250,7 @@ class CatalogTests(unittest.TestCase):
                 self.assertTrue(tool in compatibility or tool in apt or tool in release_names
                                 or tool in mason, f"{feature['id']}: {tool}")
 
-    def test_toml_formatter_and_legacy_inheritance(self):
+    def test_toml_missing_components_default_on(self):
         self.assertEqual(self.catalog.languages["toml"]["components"]["formatter"], ["taplo"])
         normalized = self.catalog.normalized({
             "version": 2,
@@ -260,15 +270,16 @@ class CatalogTests(unittest.TestCase):
             "version": 2,
             "languages": {"toml": {"lsp": False}},
         })
-        self.assertFalse(disabled["languages"]["toml"]["formatter"])
+        self.assertFalse(disabled["languages"]["toml"]["lsp"])
+        self.assertTrue(disabled["languages"]["toml"]["formatter"])
 
-        config = self.catalog.preset_config("minimal")
-        self.assertFalse(config["languages"]["toml"]["formatter"])
-        config["languages"]["toml"]["formatter"] = True
-        self.assertIn("taplo", self.catalog.required_tools(config, "linux"))
-        self.assertNotIn("tinymist", self.catalog.required_tools(config, "linux"))
+        config = self.config_with(components=(("toml", "formatter"),))
+        config["languages"]["toml"]["lsp"] = True
+        self.assertTrue(self.catalog.component_available(config, "toml", "formatter"))
+        self.assertIn("taplo", self.catalog.runtime_tools(config, "linux"))
+        self.assertNotIn("taplo", self.catalog.required_tools(config, "linux"))
 
-    def test_lsp_formatter_metadata_and_legacy_inheritance(self):
+    def test_lsp_formatter_metadata_and_prerequisites(self):
         for identifier, tool in (("c", "clangd"), ("json", "json-lsp"), ("typst", "tinymist")):
             normalized = self.catalog.normalized({
                 "version": 2,
@@ -283,9 +294,8 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(self.catalog.component_backend(identifier, "formatter"), "lsp")
             self.assertEqual(self.catalog.component_requires(identifier, "formatter"), ["lsp"])
             self.assertEqual(self.catalog.languages[identifier]["components"]["formatter"], [tool])
-            enabled = self.catalog.default_config()
-            enabled["languages"][identifier]["lsp"] = True
-            enabled["languages"][identifier]["formatter"] = True
+            enabled = self.config_with(components=(
+                (identifier, "lsp"), (identifier, "formatter")))
             self.assertTrue(self.catalog.component_available(enabled, identifier, "formatter"))
             enabled["languages"][identifier]["lsp"] = False
             self.assertFalse(self.catalog.component_available(enabled, identifier, "formatter"))
@@ -356,56 +366,54 @@ class CatalogTests(unittest.TestCase):
                 env=env, capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_shared_component_tools_remain_required_until_all_uses_are_off(self):
-        config = self.catalog.preset_config("minimal")
-        config["languages"]["c"]["lsp"] = True
-        self.assertIn("clangd", self.catalog.required_tools(config, "linux"))
+    def test_runtime_tools_follow_component_activation(self):
+        config = self.config_with(components=(("c", "lsp"),))
+        self.assertIn("clangd", self.catalog.runtime_tools(config, "linux"))
         config["languages"]["c"]["lsp"] = False
         config["languages"]["c"]["formatter"] = True
-        self.assertIn("clangd", self.catalog.required_tools(config, "linux"))
+        self.assertIn("clangd", self.catalog.runtime_tools(config, "linux"))
         config["languages"]["c"]["formatter"] = False
-        self.assertNotIn("clangd", self.catalog.required_tools(config, "linux"))
+        self.assertNotIn("clangd", self.catalog.runtime_tools(config, "linux"))
 
-        config["languages"]["json"]["lsp"] = True
-        config["languages"]["json"]["formatter"] = True
-        self.assertIn("json-lsp", self.catalog.required_tools(config, "linux"))
+        config["languages"]["json"].update(lsp=True, formatter=True)
+        self.assertIn("json-lsp", self.catalog.runtime_tools(config, "linux"))
         config["languages"]["json"].update(lsp=False, formatter=False)
-        self.assertNotIn("json-lsp", self.catalog.required_tools(config, "linux"))
+        self.assertNotIn("json-lsp", self.catalog.runtime_tools(config, "linux"))
 
         config["languages"]["typst"].update(lsp=True, formatter=True)
-        self.assertIn("tinymist", self.catalog.required_tools(config, "linux"))
+        self.assertIn("tinymist", self.catalog.runtime_tools(config, "linux"))
         config["languages"]["typst"].update(lsp=False, formatter=False)
-        self.assertNotIn("tinymist", self.catalog.required_tools(config, "linux"))
+        self.assertNotIn("tinymist", self.catalog.runtime_tools(config, "linux"))
 
         config["languages"]["latex"].update(lsp=True, formatter=True, linter=True)
-        required = self.catalog.required_tools(config, "linux")
-        self.assertTrue({"texlab", "tex-fmt", "chktex"} <= required)
+        runtime = self.catalog.runtime_tools(config, "linux")
+        self.assertTrue({"texlab", "tex-fmt", "chktex"} <= runtime)
         config["languages"]["latex"].update(lsp=False)
-        required = self.catalog.required_tools(config, "linux")
-        self.assertNotIn("texlab", required)
-        self.assertTrue({"tex-fmt", "chktex"} <= required)
+        runtime = self.catalog.runtime_tools(config, "linux")
+        self.assertNotIn("texlab", runtime)
+        self.assertTrue({"tex-fmt", "chktex"} <= runtime)
         config["languages"]["latex"].update(formatter=False, linter=False)
-        required = self.catalog.required_tools(config, "linux")
-        self.assertFalse({"texlab", "tex-fmt", "chktex"} & required)
+        runtime = self.catalog.runtime_tools(config, "linux")
+        self.assertFalse({"texlab", "tex-fmt", "chktex"} & runtime)
 
-    def test_latex_defaults_and_presets(self):
-        minimal = self.catalog.preset_config("minimal")
-        recommended = self.catalog.preset_config("recommended")
-        full = self.catalog.preset_config("full")
-        for config in (minimal, recommended):
+    def test_latex_defaults_and_provisioning(self):
+        for preset in ("minimal", "recommended", "full"):
+            config = self.catalog.preset_config(preset)
             self.assertEqual(config["languages"]["latex"],
-                             {"lsp": False, "formatter": False, "linter": False})
-        self.assertEqual(full["languages"]["latex"],
-                         {"lsp": True, "formatter": True, "linter": True})
+                             {"lsp": True, "formatter": True, "linter": True})
         self.assertEqual(self.catalog.component_backend("latex", "formatter"), "cli")
         self.assertEqual(self.catalog.component_requires("latex", "formatter"), [])
         self.assertEqual(self.catalog.languages["latex"]["filetypes"],
                          ["tex", "plaintex", "bib"])
 
         old = self.catalog.normalized({"version": 2, "languages": {}})
-        self.assertFalse(old["languages"]["latex"]["lsp"])
-        self.assertFalse(old["languages"]["latex"]["formatter"])
-        self.assertFalse(old["languages"]["latex"]["linter"])
+        self.assertTrue(old["languages"]["latex"]["lsp"])
+        self.assertTrue(old["languages"]["latex"]["formatter"])
+        self.assertTrue(old["languages"]["latex"]["linter"])
+        self.assertNotIn("texlab", self.catalog.required_tools(
+            self.catalog.default_config(), "linux"))
+        self.assertIn("texlab", self.catalog.required_tools(
+            self.catalog.preset_config("full"), "linux"))
 
     def test_language_components_reference_known_tools(self):
         pinned = {line.split("@", 1)[0]
@@ -453,6 +461,9 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(source, "default")
         self.assertEqual(config["version"], 2)
         self.assertEqual(config["preset"], "minimal")
+        self.assertTrue(all(config["features"].values()))
+        self.assertTrue(all(role for language in config["languages"].values()
+                            for role in language.values()))
         self.assertNotIn("retain", config)
         self.assertNotIn("default", config["dependencies"])
         self.assertFalse(config_path(self.app).exists())
@@ -506,17 +517,33 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(selected["preset"], "full")
         self.assertTrue(selected["features"]["document_preview"])
 
-    def test_explicit_preset_and_customization(self):
-        options = SimpleNamespace(preset="recommended", feature=[("document_preview", True)],
-                                  language=[("python", True)], component=[],
+    def test_explicit_preset_keeps_activation_and_changes_provisioning(self):
+        options = SimpleNamespace(preset="recommended", feature=[("document_preview", False)],
+                                  language=[("python", False)], component=[],
                                   dep=[("pandoc", "shared")],
                                   update=False, local=False, dry_run=True)
         config = from_options(self.app, options)
-        self.assertEqual(config["preset"], "custom")
-        self.assertTrue(config["features"]["document_preview"])
-        self.assertTrue(config["languages"]["python"]["lsp"])
+        self.assertEqual(config["preset"], "recommended")
+        self.assertFalse(config["features"]["document_preview"])
+        self.assertFalse(config["languages"]["python"]["lsp"])
         self.assertNotIn("default", config["dependencies"])
         self.assertEqual(config["dependencies"]["overrides"]["pandoc"], "shared")
+        self.assertIn("termpdf", Catalog(ROOT).required_tools(config, "linux"))
+        self.assertNotIn("tinymist", Catalog(ROOT).required_tools(config, "linux"))
+
+    def test_feature_override_does_not_change_preset_or_provisioning(self):
+        catalog = Catalog(ROOT)
+        minimal = catalog.required_tools(catalog.default_config(), "linux")
+        options = SimpleNamespace(preset=None, feature=[("typst_preview", True)],
+                                  language=[], component=[("latex", "lsp", True)],
+                                  dep=[], update=False, local=False, dry_run=True)
+        config = from_options(self.app, options)
+        self.assertEqual(config["preset"], "minimal")
+        self.assertTrue(config["features"]["typst_preview"])
+        self.assertTrue(config["languages"]["latex"]["lsp"])
+        self.assertEqual(catalog.required_tools(config, "linux"), minimal)
+        self.assertNotIn("tinymist", catalog.required_tools(config, "linux"))
+        self.assertIn("tinymist", catalog.runtime_tools(config, "linux"))
 
     def test_configuration_lives_under_config_home(self):
         config = self.catalog.default_config()

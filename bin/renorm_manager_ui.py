@@ -719,11 +719,6 @@ class ManagerUI:
 
     def _after_edit(self):
         self._query_generation += 1
-        if (self.stage["features"] == self.base_config["features"]
-                and self.stage["languages"] == self.base_config["languages"]):
-            self.stage["preset"] = self.base_config.get("preset", "custom")
-        else:
-            self.stage["preset"] = "custom"
         self._rows_cache.clear()
         self.plan_cache.clear()
         self._staged_status.clear()
@@ -1238,6 +1233,47 @@ class ManagerUI:
     def _feature_state(self, identifier):
         return bool(self.stage["features"].get(identifier))
 
+    def _tool_dependency_issues(self, tools):
+        validation = (self.status or {}).get("validation") or {}
+        results = validation.get("tools") or {}
+        missing = []
+        for tool in tools:
+            result = results.get(tool)
+            if result is not None and not result.get("ok"):
+                missing.append(f"{tool}: {result.get('error') or 'unavailable'}")
+        return missing
+
+    @staticmethod
+    def _dependency_detail(missing):
+        return (" — " + "; ".join(missing)) if missing else ""
+
+    def _feature_dependency_detail(self, identifier):
+        feature = self.catalog.features[identifier]
+        validation = (self.status or {}).get("validation") or {}
+        missing = self._tool_dependency_issues(feature.get("tools", []))
+        for required in feature.get("requires", []):
+            name = self.catalog.features[required]["name"]
+            if not self._feature_state(required):
+                missing.append(name + " is Off")
+            elif (validation.get("features") or {}).get(required) is False:
+                missing.append(name + " is unavailable")
+        return self._dependency_detail(missing)
+
+    def _component_dependency_detail(self, identifier, role):
+        language = self.catalog.languages[identifier]
+        values = self.stage["languages"].get(identifier, {})
+        validation = (self.status or {}).get("validation") or {}
+        missing = self._tool_dependency_issues(
+            language.get("components", {}).get(role, []))
+        for required in self.catalog.component_requires(identifier, role):
+            name = f"{language['name']} {self._role_name(required)}"
+            if not values.get(required, True):
+                missing.append(name + " is Off")
+            elif (validation.get("components", {}).get(identifier, {})
+                  .get(required) is False):
+                missing.append(name + " is unavailable")
+        return self._dependency_detail(missing)
+
     def _used_by(self, tools):
         usage = self._usage(self.stage)
         names = []
@@ -1276,16 +1312,12 @@ class ManagerUI:
                         if role == "formatter":
                             backend = self.catalog.component_backend(identifier, role)
                             detail += " (LSP)" if backend == "lsp" else " (CLI)"
-                        unmet = [required for required in
-                                 self.catalog.component_requires(identifier, role)
-                                 if not self.stage["languages"].get(identifier, {}).get(required)]
-                        if value and unmet:
-                            detail += " — requires " + ", ".join(
-                                self._role_name(required) for required in unmet)
+                        if value:
+                            detail += self._component_dependency_detail(identifier, role)
                         blocks.append(self._block(
                             "check", state="on" if value else "off",
                             label=self._role_name(role), detail=detail,
-                            indent=2, role="warning" if value and unmet else "body",
+                            indent=2,
                             payload={"kind": "component", "id": identifier, "role": role},
                             staged=f"{language['name']} {role.upper()}" in staged_components))
         else:
@@ -1294,9 +1326,12 @@ class ManagerUI:
                         or not self.catalog.feature_applies(feature, self.platform)):
                     continue
                 enabled = self._feature_state(identifier)
+                detail = ", ".join(feature.get("tools", []))
+                if enabled:
+                    detail += self._feature_dependency_detail(identifier)
                 blocks.append(self._block(
                     "check", state="on" if enabled else "off",
-                    label=feature["name"], detail=", ".join(feature.get("tools", [])),
+                    label=feature["name"], detail=detail,
                     payload={"kind": "feature", "id": identifier},
                     staged=feature["name"] in staged_features))
         return blocks
@@ -1543,7 +1578,7 @@ class ManagerUI:
             blocks.append(self._status_block("Missing core tool: " + name
                                              + " (run install to repair)", "error"))
         if plan["missing_optional"]:
-            blocks.append(self._block("note", text="Missing enabled tools (update keeps them "
+            blocks.append(self._block("note", text="Missing provisioned tools (update keeps them "
                                                    "missing; enable/reinstall them explicitly): "
                                                    + ", ".join(plan["missing_optional"])))
         if plan.get("plugins_sync"):

@@ -541,11 +541,13 @@ def _feature_available(catalog, config, results, platform, identifier, features,
         return False
     visiting.add(identifier)
     builtin = platform in feature.get("builtin", [])
-    satisfied = builtin or all(results.get(tool, {}).get("ok")
-                               for tool in feature.get("tools", []))
+    configured = (config.get("features") or {}).get(identifier, True)
+    satisfied = configured is True and (
+        builtin or all(results.get(tool, {}).get("ok")
+                       for tool in feature.get("tools", [])))
     for required in feature.get("requires", []):
         satisfied = (satisfied
-                     and (config.get("features") or {}).get(required) is True
+                     and (config.get("features") or {}).get(required, True) is True
                      and _feature_available(
                          catalog, config, results, platform, required,
                          features, visiting))
@@ -554,26 +556,32 @@ def _feature_available(catalog, config, results, platform, identifier, features,
     return features[identifier]
 
 
-def _component_available(catalog, results, identifier, role, components, visiting):
+def _component_available(catalog, config, results, identifier, role, components,
+                         visiting):
     key = (identifier, role)
     if role in components.get(identifier, {}):
         return components[identifier][role]
     if key in visiting:
         return False
     visiting.add(key)
+    values = (config.get("languages") or {}).get(identifier) or {}
     language = catalog.languages.get(identifier, {})
-    satisfied = all(results.get(tool, {}).get("ok")
-                    for tool in language.get("components", {}).get(role, []))
+    satisfied = values.get(role, True) is True and all(
+        results.get(tool, {}).get("ok")
+        for tool in language.get("components", {}).get(role, []))
     for required in catalog.component_requires(identifier, role):
-        satisfied = satisfied and _component_available(
-            catalog, results, identifier, required, components, visiting)
+        satisfied = (satisfied
+                     and values.get(required, True) is True
+                     and _component_available(
+                         catalog, config, results, identifier, required,
+                         components, visiting))
     visiting.discard(key)
     components.setdefault(identifier, {})[role] = bool(satisfied)
     return components[identifier][role]
 
 
 def feature_status(catalog, config, results, platform):
-    """Return (features, components, unavailable) from tool results."""
+    """Return (features, components, unavailable) from dependency evidence."""
     features = {}
     components = {}
     for identifier in catalog.features:
@@ -582,17 +590,18 @@ def feature_status(catalog, config, results, platform):
     for identifier, language in catalog.languages.items():
         components[identifier] = {}
         for role in language.get("components", {}):
-            _component_available(catalog, results, identifier, role, components, set())
+            _component_available(catalog, config, results, identifier, role,
+                                 components, set())
     unavailable = []
     for identifier, feature in catalog.features.items():
         if (catalog.feature_applies(feature, platform)
-                and (config.get("features") or {}).get(identifier) is True
+                and (config.get("features") or {}).get(identifier, True) is True
                 and not features.get(identifier)):
             unavailable.append("feature." + identifier)
     for identifier, language in catalog.languages.items():
         values = (config.get("languages") or {}).get(identifier) or {}
         for role in language.get("components", {}):
-            if values.get(role) is True and not components[identifier].get(role):
+            if values.get(role, True) is True and not components[identifier].get(role):
                 unavailable.append(f"{identifier}.{role}")
     return features, components, unavailable
 

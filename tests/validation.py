@@ -189,6 +189,61 @@ class ValidationTests(unittest.TestCase):
         self.assertNotEqual(first["receipt"], second["receipt"])
         self.assertIn("libraries", first)
 
+    def isolated_activation_config(self):
+        config = self.config
+        for identifier in config["features"]:
+            config["features"][identifier] = False
+        for language in config["languages"].values():
+            for role in language:
+                language[role] = False
+        return config
+
+    def test_on_off_activation_depends_on_config_and_dependency_evidence(self):
+        config = self.isolated_activation_config()
+        results = {"termpdf": {"ok": True}}
+        config["features"]["pdf_preview"] = True
+        self.assertTrue(renorm_validation.feature_status(
+            self.catalog, config, results, "linux")[0]["pdf_preview"])
+        self.assertFalse(renorm_validation.feature_status(
+            self.catalog, config, {}, "linux")[0]["pdf_preview"])
+        config["features"]["pdf_preview"] = False
+        features, _, unavailable = renorm_validation.feature_status(
+            self.catalog, config, results, "linux")
+        self.assertFalse(features["pdf_preview"])
+        self.assertNotIn("feature.pdf_preview", unavailable)
+        features, _, unavailable = renorm_validation.feature_status(
+            self.catalog, config, {}, "linux")
+        self.assertFalse(features["pdf_preview"])
+        self.assertNotIn("feature.pdf_preview", unavailable)
+
+    def test_shared_components_activate_and_deactivate_without_config_changes(self):
+        config = self.isolated_activation_config()
+        config["languages"]["c"]["lsp"] = True
+        config["languages"]["c"]["formatter"] = True
+        results = {"clangd": {"ok": True}}
+        features, components, unavailable = renorm_validation.feature_status(
+            self.catalog, config, results, "linux")
+        self.assertTrue(components["c"]["lsp"])
+        self.assertTrue(components["c"]["formatter"])
+        self.assertEqual(unavailable, [])
+        self.assertTrue(config["languages"]["c"]["lsp"])
+        self.assertTrue(config["languages"]["c"]["formatter"])
+        features, components, unavailable = renorm_validation.feature_status(
+            self.catalog, config, {}, "linux")
+        self.assertFalse(components["c"]["lsp"])
+        self.assertFalse(components["c"]["formatter"])
+        self.assertIn("c.formatter", unavailable)
+        self.assertTrue(config["languages"]["c"]["lsp"])
+        self.assertTrue(config["languages"]["c"]["formatter"])
+
+        config["languages"]["c"]["lsp"] = False
+        features, components, unavailable = renorm_validation.feature_status(
+            self.catalog, config, results, "linux")
+        self.assertFalse(components["c"]["lsp"])
+        self.assertFalse(components["c"]["formatter"])
+        self.assertNotIn("c.lsp", unavailable)
+        self.assertIn("c.formatter", unavailable)
+
     def test_feature_status_isolates_optional_failures_and_builtin_tools(self):
         self.config["features"]["pdf_preview"] = True
         self.config["features"]["image_preview"] = True

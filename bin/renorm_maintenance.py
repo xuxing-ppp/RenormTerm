@@ -712,7 +712,7 @@ def _inventory(context, base_config, report=None, *, names=None):
                       state.get("path"), ready=ready, active=active,
                       selected=True, size=state.get("size"), error=error)
 
-    # Required-tool discovery may know about additional compatible providers
+    # Required-tool discovery may know about additional installed providers
     # that are not the active runtime selection. Keep them as candidates only.
     for entry in report.get("tools", []):
         if names is not None and entry["name"] not in names:
@@ -721,7 +721,10 @@ def _inventory(context, base_config, report=None, *, names=None):
         for candidate in entry.get("candidates", []):
             add_candidate(record, candidate.get("source"), candidate.get("backend"),
                           candidate.get("ownership"), candidate.get("version"),
-                          candidate.get("path"), ready=True, active=False)
+                          candidate.get("path"),
+                          ready=bool(candidate.get("compatible", True)), active=False,
+                          error=candidate.get("error") or "",
+                          unverified=bool(candidate.get("unverified")))
 
     # Actual Mason selection and both available Mason providers.
     for name, state in mason_states.items():
@@ -781,9 +784,12 @@ def _inventory(context, base_config, report=None, *, names=None):
                 add_candidate(record, "shared", "External", "user", version, path,
                               ready=ready, active=bool(name in applied_required),
                               selected=True, error=error)
-        for path, version in deps.mason_external_candidates(name):
-            add_candidate(record, "shared", "External", "user", version,
-                          path, ready=True, active=False)
+        for candidate in deps.mason_external_candidates(name):
+            add_candidate(record, "shared", "External", "user",
+                          candidate["version"], candidate["path"],
+                          ready=candidate["ready"], active=False,
+                          error=candidate["error"],
+                          unverified=candidate["unverified"])
 
     # Required tools already contributed their candidates through the status report.
     # Inspect disabled tools too, even when a private or owned copy is known.
@@ -798,8 +804,10 @@ def _inventory(context, base_config, report=None, *, names=None):
         for candidate in candidates:
             add_candidate(record, candidate.get("source"), candidate.get("backend"),
                           candidate.get("ownership"), candidate.get("version"),
-                          candidate.get("path"), ready=True, active=False,
-                          size=candidate.get("size"))
+                          candidate.get("path"),
+                          ready=bool(candidate.get("compatible", True)), active=False,
+                          size=candidate.get("size"),
+                          error=candidate.get("error") or "")
 
     for record in records.values():
         name = record["name"]
@@ -1403,7 +1411,7 @@ def print_update_plan(app, plan):
     for name in plan.get("missing_core", []):
         print("Missing core tool: " + name + " (run install to repair)")
     if plan.get("missing_optional"):
-        print("Missing enabled tools (update keeps them missing; install explicitly): "
+        print("Missing provisioned tools (update keeps them missing; install explicitly): "
               + ", ".join(plan["missing_optional"]))
     for message in plan.get("blocked", []):
         print("Blocked: " + message)

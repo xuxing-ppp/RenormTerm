@@ -43,14 +43,16 @@ curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.
 ```
 
 Install a specific version with `--version 0.1.0`. Use `--yes` for unattended
-installation. A fresh configuration starts with the **Minimal** preset: the
-core workspace, file operations, temporary terminals and Markdown preview.
-**Private** is the default for tools with a RenormTerm release or Mason
-package; other tools use **Shared**. Private installs are pinned and verified.
-Shared installs remain owned by the user and are never modified or removed by
-RenormTerm. Add `--preset recommended` for PDF and image previews, the Lazygit
-panel and persistent terminals, or `--preset full` for all catalog features and
-language components.
+installation. Every feature and language component defaults to **On**, and
+becomes usable when its optional dependencies are available. A fresh
+configuration starts with the **Minimal** provisioning preset: the core
+workspace and its build prerequisites. **Private** is the default for tools with
+a RenormTerm release or Mason package; other tools use **Shared**. Private
+installs are pinned and verified. Shared installs remain owned by the user and
+are never modified or removed by RenormTerm. Use `--preset recommended` to
+provision PDF and image previews, the Lazygit panel and persistent terminals,
+or `--preset full` to provision the complete catalog. Presets choose packages
+to install; they do not turn features off.
 
 The launcher requires Python 3.11.4 or later with `tarfile` extraction filters.
 On Ubuntu, open a new Bash shell after installing. On macOS, complete the
@@ -132,8 +134,8 @@ The Manager has four pages:
   Cleanup protects active and required dependencies, pending transactions,
   unverifiable ownership evidence and all external Shared installations.
 
-Disabling a feature or language component leaves its verified private packages
-installed until Clean Up removes them. Clean Up only removes genuinely unused
+Switching to a smaller provisioning preset leaves previously installed private
+packages until Clean Up removes them. Clean Up only removes genuinely unused
 RenormTerm-owned installations; it never updates, relocates or removes external
 Shared software. Use **Recheck** in Diagnostics or
 `renorm manage doctor --recheck` after changing an installation.
@@ -577,7 +579,7 @@ and [document previews](#document-previews) for their local keys.
 | `renorm manage` | Open RenormTerm Manager. Use `--direct` to keep it in the current terminal. |
 | `renorm manage upgrade --dry-run` | Review an Application Upgrade. Add `--version VERSION` to choose a release. The private runtime is reused for application-only changes. |
 | `renorm manage rollback --dry-run` | Review switching back to the previous successful managed application. |
-| `renorm manage update --dry-run` | Refresh installed, enabled runtime dependencies without changing application code. In a checkout, commit local changes first. Add `--only NAME` to refresh a reviewed subset. |
+| `renorm manage update --dry-run` | Refresh installed, provisioned runtime dependencies without changing application code. In a checkout, commit local changes first. Add `--only NAME` to refresh a reviewed subset. |
 | `renorm manage doctor` | Check tool paths, versions, ownership and compatibility. Add `--full` for isolated functional checks. |
 | `renorm manage deps` | Inspect shared/private sources, duplicates, unused private tools and Mason ownership. Add `--json` for scripts. |
 | `renorm manage deps --migrate NAME=shared\|private` | Verify a target copy, switch the policy, then remove the old private or owned shared copy. |

@@ -99,7 +99,7 @@
         "formatter": ["clangd"]
       },
       "component_meta": {
-        "formatter": {"backend": "lsp", "requires": ["lsp"], "legacy_inherit": "lsp"}
+        "formatter": {"backend": "lsp", "requires": ["lsp"]}
       }
     },
     {
@@ -133,8 +133,7 @@
       "component_meta": {
         "formatter": {
           "backend": "lsp",
-          "requires": ["lsp"],
-          "legacy_inherit": "lsp"
+          "requires": ["lsp"]
         }
       }
     },
@@ -156,7 +155,7 @@
         "formatter": ["json-lsp"]
       },
       "component_meta": {
-        "formatter": {"backend": "lsp", "requires": ["lsp"], "legacy_inherit": "lsp"}
+        "formatter": {"backend": "lsp", "requires": ["lsp"]}
       }
     },
     {
@@ -166,9 +165,6 @@
       "components": {
         "lsp": ["taplo"],
         "formatter": ["taplo"]
-      },
-      "component_meta": {
-        "formatter": {"legacy_inherit": "lsp"}
       }
     },
     {

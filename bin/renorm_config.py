@@ -76,9 +76,10 @@ class Catalog:
 
     def component_available(self, config, identifier, role):
         values = (config.get("languages") or {}).get(identifier) or {}
-        if values.get(role) is not True:
+        if values.get(role, True) is not True:
             return False
-        return all(values.get(required) is True for required in self.component_requires(identifier, role))
+        return all(values.get(required, True) is True
+                   for required in self.component_requires(identifier, role))
 
     def feature_applies(self, feature, platform):
         return platform in feature.get("platforms", ["linux", "darwin"])
@@ -117,10 +118,53 @@ class Catalog:
             tools.update(self.mason.get(identifier, {}).get("runtime", []))
         return tools
 
+    def provisioned_tools(self, config, platform):
+        """Return packages provisioned by the configured installation preset.
+
+        Feature and component values describe activation, not installation.
+        The Custom preset preserves legacy package selection through its saved
+        On values.
+        """
+        preset = config.get("preset", "minimal")
+        spec = self.presets.get(preset)
+        if preset == "custom" or spec is None:
+            features = {
+                identifier for identifier in self.enabled_features(config)
+                if all((config.get("features") or {}).get(required, True) is True
+                       for required in self.features[identifier].get("requires", []))
+            }
+            components = {
+                identifier: {role for role in language.get("components", {})
+                             if self.component_available(config, identifier, role)}
+                for identifier, language in self.languages.items()
+            }
+        else:
+            features = set(spec.get("features", []))
+            wanted = spec.get("languages")
+            if wanted == "all":
+                components = {identifier: set(language.get("components", {}))
+                              for identifier, language in self.languages.items()}
+            else:
+                components = {
+                    identifier: set((wanted or {}).get(identifier, []))
+                    for identifier in self.languages
+                }
+        tools = set(self.core) | set(self.install) | set(self.optional)
+        for identifier in features:
+            feature = self.features.get(identifier)
+            if (feature and self.feature_applies(feature, platform)
+                    and platform not in feature.get("builtin", [])):
+                tools.update(feature.get("tools", []))
+        for identifier, roles in components.items():
+            language = self.languages.get(identifier, {})
+            for role in roles:
+                tools.update(language.get("components", {}).get(role, []))
+                for tool in language.get("components", {}).get(role, []):
+                    tools.update(self.mason.get(tool, {}).get("runtime", []))
+        return tools
+
     def required_tools(self, config, platform):
-        return (set(self.core) | set(self.install) | set(self.optional)
-                | self.feature_tools(config, platform)
-                | self.component_tools(config) | self.language_runtime(config))
+        return self.provisioned_tools(config, platform)
 
     def runtime_tools(self, config, platform):
         return (set(self.core) | self.feature_tools(config, platform)
@@ -129,17 +173,11 @@ class Catalog:
     def preset_config(self, name):
         if name not in self.presets:
             raise RuntimeError(f"Unknown installation preset: {name}")
-        preset = self.presets[name]
-        features = {identifier: identifier in preset.get("features", [])
-                    for identifier in self.features}
-        languages = {}
-        for identifier, language in self.languages.items():
-            wanted = preset.get("languages")
-            if wanted == "all":
-                roles = set(language.get("components", {}))
-            else:
-                roles = set((wanted or {}).get(identifier, []))
-            languages[identifier] = {role: role in roles for role in language.get("components", {})}
+        features = {identifier: True for identifier in self.features}
+        languages = {
+            identifier: {role: True for role in language.get("components", {})}
+            for identifier, language in self.languages.items()
+        }
         return {"version": CONFIG_VERSION, "preset": name, "features": features,
                 "languages": languages, "dependencies": {"overrides": {}},
                 "python": {"mode": "auto", "path": None}}
@@ -159,10 +197,9 @@ class Catalog:
         chosen = data.get("preset", preset)
         if chosen not in PRESETS:
             raise RuntimeError(f"Unknown preset: {chosen}")
-        defaults = self.preset_config(chosen)["features"] if chosen in self.presets else {}
         features = {}
         for identifier in self.features:
-            value = data.get("features", {}).get(identifier, defaults.get(identifier, False))
+            value = data.get("features", {}).get(identifier, True)
             if not isinstance(value, bool):
                 raise RuntimeError(f"Feature {identifier} must be enabled or disabled")
             features[identifier] = value
@@ -173,12 +210,7 @@ class Catalog:
                 raise RuntimeError(f"Language {identifier} configuration is invalid")
             languages[identifier] = {}
             for role in language.get("components", {}):
-                if role in values:
-                    value = values[role]
-                else:
-                    # Legacy defaults apply only to omitted settings.
-                    inherited = self.component_meta(identifier, role).get("legacy_inherit")
-                    value = bool(values.get(inherited, False)) if inherited else False
+                value = values.get(role, True)
                 if not isinstance(value, bool):
                     raise RuntimeError(f"Language component {identifier}.{role} is invalid")
                 languages[identifier][role] = value
@@ -394,45 +426,36 @@ def load_or_migrate(app, catalog=None, platform=None):
 
 
 def _set_preset(config, catalog, preset):
-    fresh = catalog.preset_config(preset)
+    if preset not in catalog.presets:
+        raise RuntimeError(f"Unknown installation preset: {preset}")
     config["preset"] = preset
-    config["features"] = fresh["features"]
-    config["languages"] = fresh["languages"]
     return config
 
 
 def from_options(app, options):
     """Build the in-memory configuration for an install/update invocation."""
     catalog = Catalog(app.ROOT)
-    config, source = load_or_default(app, catalog)
+    config, _source = load_or_default(app, catalog)
     config = catalog.normalized(config)
     preset = getattr(options, "preset", None)
-    customized = False
     if preset:
         config = _set_preset(config, catalog, preset)
-    elif source == "default":
-        config = _set_preset(config, catalog, "minimal")
 
     for identifier, enabled in getattr(options, "feature", []) or []:
         if identifier not in catalog.features:
             raise RuntimeError(f"Unknown feature: {identifier}")
         config["features"][identifier] = enabled
-        customized = True
     for identifier, enabled in getattr(options, "language", []) or []:
         if identifier not in catalog.languages:
             raise RuntimeError(f"Unknown language: {identifier}")
         for role in catalog.languages[identifier].get("components", {}):
             config["languages"][identifier][role] = enabled
-        customized = True
     for identifier, role, enabled in getattr(options, "component", []) or []:
         if identifier not in catalog.languages:
             raise RuntimeError(f"Unknown language: {identifier}")
         if role not in catalog.languages[identifier].get("components", {}):
             raise RuntimeError(f"{identifier} has no {role} component")
         config["languages"][identifier][role] = enabled
-        customized = True
-    if customized:
-        config["preset"] = "custom"
 
     if getattr(options, "mode", None):
         raise RuntimeError("Global dependency policy selection was removed; use --dep NAME=shared|private")

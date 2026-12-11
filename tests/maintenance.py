@@ -136,9 +136,14 @@ class MaintenanceTests(unittest.TestCase):
 
     def save_config(self, feature=None):
         config = self.catalog.default_config()
+        for identifier in config["features"]:
+            config["features"][identifier] = False
+        for language in config["languages"].values():
+            for role in language:
+                language[role] = False
         if feature:
             config["features"][feature] = True
-            config["preset"] = "custom"
+        config["preset"] = "custom"
         renorm_config.save(self.app, config)
         return config
 
@@ -325,6 +330,30 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn(f"clangd: {target} | clangd version 23.1.0", sys.stdout.getvalue())
         self.assertNotIn("selected executable or command wrapper is unavailable",
                          sys.stdout.getvalue())
+
+    def test_doctor_does_not_fail_for_an_on_feature_with_missing_dependencies(self):
+        runtime = self.runtime()
+        (runtime / "lazy").mkdir(exist_ok=True)
+        (runtime / "site").mkdir(exist_ok=True)
+        config = self.save_config("pdf_preview")
+        renorm_config.save(self.app, config)
+        report = {"duplicates": [], "unused_private": [],
+                  "mason": {"managed_unused": [], "manual": []},
+                  "update": {"refresh_private": []}}
+        with patch.object(Catalog, "required_tools", return_value=set()), \
+                patch.object(Catalog, "runtime_tools", return_value=set()), \
+                patch.object(self.app.renorm_validation, "validate_startup",
+                             return_value={"status": "ok", "core_errors": [],
+                                           "unavailable": ["feature.pdf_preview"],
+                                           "tools": {}}), \
+                patch.object(self.app.host, "diagnose_processes",
+                             return_value=set(), create=True), \
+                patch.object(maintenance, "_status_with_duplicates",
+                             return_value=report):
+            code = self.app.doctor()
+        self.assertEqual(code, 0)
+        self.assertIn("Unavailable features/components: feature.pdf_preview",
+                      sys.stdout.getvalue())
 
     def test_validation_failure_alone_marks_doctor_failed(self):
         self.assertTrue(self.app.validation_failed(
@@ -1107,6 +1136,10 @@ with patch.object(Path, "rename", interrupted):
 
     def test_mason_clean_preserves_required_and_active_packages(self):
         config = self.catalog.default_config()
+        config["preset"] = "custom"
+        for values in config["languages"].values():
+            for role in values:
+                values[role] = False
         config["languages"]["python"]["lsp"] = True
         renorm_config.save(self.app, config)
         for name in ("pyright", "marksman", "ruff"):
@@ -1147,8 +1180,11 @@ with patch.object(Path, "rename", interrupted):
 
     def test_named_mason_removal_blocks_enabled_and_running_tools(self):
         config = self.catalog.default_config()
-        config["languages"]["python"]["lsp"] = True
         config["preset"] = "custom"
+        for values in config["languages"].values():
+            for role in values:
+                values[role] = False
+        config["languages"]["python"]["lsp"] = True
         renorm_config.save(self.app, config)
         self.selection({})
         self.receipt("pyright", "1.1.414")
@@ -2556,9 +2592,14 @@ with patch.object(Path, "rename", interrupted):
 
     def test_update_plan_reports_mason_provider_and_plugin_sync_scope(self):
         config = self.catalog.default_config()
+        config["preset"] = "custom"
+        for identifier in config["features"]:
+            config["features"][identifier] = False
+        for values in config["languages"].values():
+            for role in values:
+                values[role] = False
         config["languages"]["python"]["lsp"] = True
         config["dependencies"]["overrides"]["pyright"] = "shared"
-        config["preset"] = "custom"
         renorm_config.save(self.app, config)
         fake_tool(self.app.ENTRY.parent / "pyright-langserver", "pyright", "1.1.414")
         runtime = self.runtime()
@@ -2725,6 +2766,11 @@ with patch.object(Path, "rename", interrupted):
 
     def test_shared_language_tool_is_reused_without_mason_install(self):
         config = self.catalog.default_config()
+        for identifier in config["features"]:
+            config["features"][identifier] = False
+        for values in config["languages"].values():
+            for role in values:
+                values[role] = False
         config["languages"]["python"]["lsp"] = True
         config["dependencies"]["overrides"]["pyright"] = "shared"
         config["preset"] = "custom"

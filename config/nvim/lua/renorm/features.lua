@@ -149,8 +149,10 @@ function M.enabled(identifier)
   local value, state = config()
   if state == "missing" then return true end
   if state == "invalid" then return false end
-  return type(value.features) == "table" and value.features[identifier] == true
-    and validated("feature", identifier)
+  local features = type(value.features) == "table" and value.features or {}
+  local enabled = features[identifier]
+  if enabled == nil then enabled = true end
+  return enabled == true and validated("feature", identifier)
 end
 
 function M.language(identifier, role)
@@ -159,22 +161,10 @@ function M.language(identifier, role)
   if state == "invalid" then return false end
   local languages = type(value.languages) == "table" and value.languages or {}
   local language = languages[identifier]
-  if type(language) ~= "table" then return false end
-  if language[role] ~= nil then
-    return language[role] == true and validated("component", identifier, role)
-  end
-
-  local data = catalog()
-  if not data or type(data.languages) ~= "table" then return false end
-  for _, entry in ipairs(data.languages) do
-    if type(entry) == "table" and entry.id == identifier then
-      local meta = type(entry.component_meta) == "table" and entry.component_meta[role]
-      local inherited = type(meta) == "table" and meta.legacy_inherit
-      return type(inherited) == "string" and language[inherited] == true
-        and validated("component", identifier, role)
-    end
-  end
-  return false
+  if type(language) ~= "table" then return validated("component", identifier, role) end
+  local enabled = language[role]
+  if enabled == nil then enabled = true end
+  return enabled == true and validated("component", identifier, role)
 end
 
 function M.has_component(filetype, role)

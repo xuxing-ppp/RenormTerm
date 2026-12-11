@@ -50,11 +50,14 @@ application files under the checkout.
 
 ### Minimal preset and dependency policies
 
-A fresh configuration starts with the **Minimal** preset: the core workspace,
-file operations, temporary terminals and Markdown preview. Use
-`--preset recommended` for PDF and image previews, the Lazygit panel and
-persistent terminals, or `--preset full` for all catalog features and language
-components. Persistent terminals depend on tmux and remain optional.
+Every feature and language component defaults to **On** and becomes usable when
+its optional dependencies are available. A fresh configuration starts with the
+**Minimal** provisioning preset: the core workspace and its build prerequisites.
+Use `--preset recommended` to provision PDF and image previews, the Lazygit panel
+and persistent terminals, or `--preset full` to provision the full catalog.
+Presets choose packages to install; they do not change feature activation.
+Missing optional dependencies remain unavailable until installed. Persistent
+terminals depend on tmux and remain optional.
 
 **Private** is the default for tools with a RenormTerm release or Mason package;
 other tools use **Shared**. Existing policy overrides and selections are
@@ -80,7 +83,7 @@ These are separate operations:
 | Operation | Command | Changes |
 | --- | --- | --- |
 | Application Upgrade | `renorm manage upgrade` | Replaces the RenormTerm application with a newer verified artifact. Managed releases keep the active and previous versions. |
-| Runtime Update | `renorm manage update` | Refreshes installed, enabled runtime dependencies for the current application. It does not install missing optional tools or change application code. |
+| Runtime Update | `renorm manage update` | Refreshes installed, provisioned runtime dependencies for the current application. It does not install missing optional tools or change application code. |
 
 Application replacement requires all RenormTerm workspaces and persistent
 terminals to be closed. An idle persistent terminal blocks deployment just
@@ -107,7 +110,7 @@ incompatible Shared dependency changes separately through their package
 manager before upgrading. Rollback checks the current configuration and runtime
 against the previous application.
 
-`renorm manage update` refreshes only enabled components that are already
+`renorm manage update` refreshes only provisioned components that are already
 installed, reuses the saved dependency strategy, and verifies the private
 runtime before swapping it in. A missing optional tool is reported and points
 back to the installer. In a Git checkout, commit local changes first. Mason
@@ -348,23 +351,26 @@ Direct checkout deployment reconciles the runtime transactionally.
 
 ### Presets
 
-| Preset | Optional features and language components |
+| Preset | Packages provisioned at installation |
 | --- | --- |
-| Minimal | Core workspace, file operations, temporary terminals and Markdown preview. Persistent terminals are disabled. Default for a fresh install. |
-| Recommended | Adds PDF and image previews, the Lazygit panel and persistent terminals. |
-| Full | Enables all catalog features and language components. The host and available providers determine which tools can be installed. |
-| Custom | Records individually selected features and language roles, or selections inferred from an older installation. |
+| Minimal | Core workspace and build prerequisites. Default for a fresh install. |
+| Recommended | Adds PDF and image preview packages, the Lazygit panel and persistent terminals. |
+| Full | Provisions all catalog feature and language packages. The host and available providers determine which tools can be installed. |
+| Custom | Preserves legacy package selection through saved feature and component values. |
 
-Pass `--preset minimal`, `--preset recommended` or `--preset full` to replace
-feature and language selections. Omit `--preset` to keep existing selections.
-For Custom, use Manager Features or pass individual overrides.
+Pass `--preset minimal`, `--preset recommended` or `--preset full` to change
+package provisioning. Omit `--preset` to keep the current preset. Feature and
+component activation defaults to On and is independent of provisioning.
 
 ```bash
-./bin/renorm manage install --feature typst_preview=on --component python:lsp=on --dry-run
+./bin/renorm manage install --feature typst_preview=off --component python:lsp=on --dry-run
 ```
 
-Use `--language NAME=on|off` to toggle all roles for a language. The user
-configuration lives at `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/config.json`.
+Use `--language NAME=on|off` to toggle all roles for a language. These switches
+change activation only; they do not install packages. Missing optional
+dependencies leave the configured On item unavailable until provisioned or
+installed externally. The user configuration lives at
+`${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/config.json`.
 
 ### Install policies
 
