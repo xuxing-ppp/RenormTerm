@@ -3,6 +3,7 @@
 
 from concurrent.futures import Future
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+import curses
 import io
 import json
 import os
@@ -1475,6 +1476,114 @@ Keep manually installed Mason packages: ruff
         self.assertFalse(ui._drain_duplicate_events())
         self.assertTrue(ui._duplicate_results[key]["ok"])
         self._wait_manager_threads()
+
+    def _duplicate_page(self, candidates):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.section = ("maintenance", "duplicates")
+        ui.focus = "content"
+        ui._async_reads = True
+        ui.styles = {name: 0 for name in (
+            "body", "title", "hint", "error", "border", "selected",
+            "selected_warning", "warning", "success", "selected_title")}
+        ui._screen = FakeScreen(30, 100)
+        ui._inventory = lambda: {"duplicates": [
+            {"name": "nvim", "candidates": [{
+                "path": path, "installation": str(Path(path).parent),
+                "source": source, "backend": "External", "active": source == "shared",
+                "version": "NVIM v0.13.0", "error": ""}
+                for source, path in candidates]}]}
+        return ui
+
+    def test_duplicate_rows_have_distinct_keyboard_identities(self):
+        private = self.base / "private/nvim"
+        shared = self.base / "shared/nvim"
+        for path in (private, shared):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\nexit 0\n")
+            path.chmod(0o755)
+        ui = self._duplicate_page([("private", str(private)), ("shared", str(shared))])
+        blocks = ui._section_rows()
+        ids = [ui._block_id(block) for block in blocks
+               if (block.get("payload") or {}).get("kind") == "package"]
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(len(set(ids)), 2)
+
+        ui._draw()
+        state = ui._current_state()
+        first = ui._block_id(ui._rows()[state["index"]])
+        ui._handle("j")
+        ui._draw()
+        second = ui._block_id(ui._rows()[ui._current_state()["index"]])
+        self.assertNotEqual(second, first)
+        ui._handle("j")
+        ui._draw()
+        action = ui._rows()[ui._current_state()["index"]]
+        self.assertEqual(ui._block_id(action)[:3],
+                         ("action", "maintenance-action", "duplicates-validate"))
+        ui._handle(curses.KEY_UP)
+        ui._draw()
+        self.assertEqual(ui._block_id(ui._rows()[ui._current_state()["index"]]),
+                         second)
+        ui._handle(curses.KEY_END)
+        ui._draw()
+        self.assertEqual(ui._block_id(ui._rows()[ui._current_state()["index"]])[:3],
+                         ("action", "maintenance-action", "duplicates-validate"))
+        ui._handle(curses.KEY_HOME)
+        ui._draw()
+        self.assertEqual(ui._block_id(ui._rows()[ui._current_state()["index"]]),
+                         first)
+
+    def test_duplicate_keyboard_navigation_reaches_cancel(self):
+        private = self.base / "private/nvim"
+        shared = self.base / "shared/nvim"
+        for path in (private, shared):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\nexit 0\n")
+            path.chmod(0o755)
+        ui = self._duplicate_page([("private", str(private)), ("shared", str(shared))])
+        second_started = threading.Event()
+        release = threading.Event()
+
+        def probe(deps, name, path, *, recheck=False):
+            if str(path) == str(shared):
+                second_started.set()
+                release.wait(5)
+            return {"ok": True, "version": "v", "error": "", "cached": False}
+
+        with patch.object(renorm_validation, "probe_candidate", side_effect=probe):
+            ui._maintenance_action("duplicates-validate")
+            ui._section_rows()
+            self.assertTrue(second_started.wait(5))
+            ui._handle(curses.KEY_END)
+            ui._draw()
+            action = ui._rows()[ui._current_state()["index"]]
+            self.assertEqual(ui._block_id(action)[:3],
+                             ("action", "maintenance-action", "duplicates-cancel"))
+            ui._activate_current()
+            self.assertFalse(ui._duplicate_pending)
+            release.set()
+            self._wait_manager_threads()
+
+    def test_clean_rows_with_the_same_name_have_distinct_ids(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.section = ("maintenance", "clean")
+        ui._clean_selected = set()
+        ui.plan_cache["clean"] = ({
+            "items": [
+                {"path": "/tmp/private/nvim", "category": "private", "size": 1},
+                {"path": "/tmp/cache/nvim", "category": "cache", "size": 1},
+            ],
+            "notices": [],
+        }, None)
+        blocks = ui._maintenance_clean_blocks()
+        ids = [ui._block_id(block) for block in blocks
+               if (block.get("payload") or {}).get("kind") == "clean"]
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(len(set(ids)), 2)
 
     def test_candidate_evidence_does_not_bypass_execution_target_checks(self):
         from renorm_manager_ui import ManagerUI

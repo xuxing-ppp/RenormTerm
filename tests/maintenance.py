@@ -1437,6 +1437,171 @@ with patch.object(Path, "rename", interrupted):
         self.assertIn("nvim", actions)
         self.assertEqual(actions["nvim"][0], "private")
 
+    def test_private_to_shared_without_pruning_keeps_the_private_copy(self):
+        runtime = self.runtime()
+        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim", "nvim", "NVIM v0.13.0")
+        shared = fake_tool(self.base / "shared/nvim", "nvim", "NVIM v0.13.0")
+        self.selection({"nvim": str(private.relative_to(runtime))},
+                       releases={"nvim": "0" * 64},
+                       verified={"nvim": renorm_deps.signature(private)})
+        policy = {"default": "private", "overrides": {"nvim": "shared"}}
+        self.app.setup_runtime(self.deps(), {"nvim": shared}, {}, policy, True)
+        self.assertTrue(private.is_file())
+        self.assertTrue(renorm_deps.command_matches(runtime, "nvim", shared))
+        data = json.loads((runtime / "dependencies.json").read_text())
+        self.assertEqual(data["selected"]["nvim"], str(shared))
+
+    def test_simultaneous_shared_switches_and_unused_pruning(self):
+        runtime = self.runtime()
+        private_nvim = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+                                 "nvim", "NVIM v0.13.0")
+        private_pandoc = fake_tool(runtime / "tools/pandoc/pandoc", "pandoc", "pandoc 3.14")
+        unused = fake_tool(runtime / "tools/old/old", "old", "old 1")
+        shared_nvim = fake_tool(self.base / "shared/nvim", "nvim", "NVIM v0.13.0")
+        shared_pandoc = fake_tool(self.base / "shared/pandoc", "pandoc", "pandoc 3.14")
+        self.selection({"nvim": str(private_nvim.relative_to(runtime)),
+                        "pandoc": str(private_pandoc.relative_to(runtime))},
+                       releases={"nvim": "0" * 64, "pandoc": "1" * 64},
+                       verified={"nvim": renorm_deps.signature(private_nvim),
+                                 "pandoc": renorm_deps.signature(private_pandoc)})
+        policy = {"default": "private", "overrides": {"nvim": "shared", "pandoc": "shared"}}
+        self.app.setup_runtime(self.deps(), {"nvim": shared_nvim, "pandoc": shared_pandoc},
+                               {}, policy, True, drop={"nvim", "pandoc", "old"})
+        self.assertFalse((runtime / "tools/nvim").exists())
+        self.assertFalse((runtime / "tools/pandoc").exists())
+        self.assertFalse((runtime / "tools/old").exists())
+        self.assertTrue(renorm_deps.command_matches(runtime, "nvim", shared_nvim))
+        self.assertTrue(renorm_deps.command_matches(runtime, "pandoc", shared_pandoc))
+        self.assertFalse((runtime / "commands/old").exists())
+        data = json.loads((runtime / "dependencies.json").read_text())
+        self.assertEqual(data["selected"]["nvim"], str(shared_nvim))
+        self.assertEqual(data["selected"]["pandoc"], str(shared_pandoc))
+        self.assertNotIn("nvim", data.get("releases") or {})
+        self.assertNotIn("pandoc", data.get("releases") or {})
+
+    def test_shared_to_private_installs_and_switches_the_wrapper(self):
+        runtime = self.runtime()
+        shared = fake_tool(self.base / "shared/nvim", "nvim", "NVIM v0.13.0")
+        self.selection({"nvim": str(shared)}, policy={"default": "shared", "overrides": {"nvim": "shared"}},
+                       verified={"nvim": renorm_deps.signature(shared)})
+        deps = self.deps()
+        policy = {"default": "shared", "overrides": {"nvim": "private"}}
+
+        def unpack(_deps, name, target, archive=None):
+            return fake_tool(target / deps.release_entry(name), name, "NVIM v0.13.0")
+
+        with patch.object(renorm_deps.Dependencies, "unpack", unpack):
+            self.app.setup_runtime(deps, {"nvim": shared}, {"nvim": ("private", None)},
+                                   policy, True)
+        private = runtime / "tools/nvim/nvim-macos-arm64/bin/nvim"
+        self.assertTrue(private.is_file())
+        self.assertTrue(renorm_deps.command_matches(runtime, "nvim", private))
+        data = json.loads((runtime / "dependencies.json").read_text())
+        self.assertEqual(data["selected"]["nvim"],
+                         str(private.relative_to(runtime)))
+        self.assertEqual((data.get("releases") or {}).get("nvim"),
+                         deps.releases["nvim"]["sha256"])
+
+    def test_failed_provider_switch_preserves_the_previous_runtime(self):
+        runtime = self.runtime()
+        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+                            "nvim", "NVIM v0.13.0")
+        self.selection({"nvim": str(private.relative_to(runtime))},
+                       releases={"nvim": "0" * 64},
+                       verified={"nvim": renorm_deps.signature(private)})
+        renorm_deps.write_selection(runtime, {"nvim": str(private.relative_to(runtime))},
+                                    {"default": "private", "overrides": {}})
+        before = (runtime / "dependencies.json").read_text()
+        before_wrapper = (runtime / "commands/nvim").read_text()
+        invalid = self.base / "invalid/nvim"
+        invalid.parent.mkdir()
+        invalid.write_text("not executable\n")
+        with self.assertRaisesRegex(RuntimeError, "staged execution target is unavailable"):
+            self.app.setup_runtime(self.deps(), {"nvim": invalid},
+                                   {}, {"default": "private", "overrides": {"nvim": "shared"}}, True)
+        self.assertEqual((runtime / "dependencies.json").read_text(), before)
+        self.assertEqual((runtime / "commands/nvim").read_text(), before_wrapper)
+
+    def test_mason_shared_switch_prunes_the_private_package(self):
+        runtime = self.runtime()
+        package, _receipt = self.receipt("ruff")
+        shared = fake_tool(self.base / "shared/ruff", "ruff", "ruff 0.17.6")
+        deps = self.deps()
+        deps.sync_mason_records(["ruff"], before={})
+        policy = {"default": "private", "overrides": {"ruff": "shared"}}
+        self.app.setup_runtime(deps, {"ruff": shared}, {}, policy, True,
+                               prune_mason={"ruff"})
+        self.assertFalse(package.exists())
+        self.assertTrue(renorm_deps.command_matches(runtime, "ruff", shared))
+        data = json.loads((runtime / "dependencies.json").read_text())
+        self.assertEqual(data["selected"]["ruff"], str(shared))
+
+    def test_configuration_install_prunes_without_dropping_shared_selection(self):
+        import renorm_deployment
+        class StopInstall(Exception):
+            pass
+
+        shared = Path("/opt/homebrew/bin/nvim")
+        captured = {}
+        deps = SimpleNamespace(saved=lambda: {"selected": {}},
+                               mason_receipts=lambda: {},
+                               encode=lambda path: str(path))
+        options = SimpleNamespace(
+            config_data=None, update=False, local=True, dry_run=False, mode=None,
+            dep=[("nvim", "shared")], dependency_mode="advanced", preset=None,
+            feature=[], language=[], component=[], archives=None,
+            prune_unused_private=True, prune_private=["nvim"],
+            manager_apply=False)
+
+        def fake_setup(_deps, selected, _actions, _policy, *args, **kwargs):
+            captured["selected"] = dict(selected)
+            captured["drop"] = set(kwargs.get("drop") or ())
+            raise StopInstall
+
+        with patch.object(self.app, "manifest", return_value={}),                 patch.object(renorm_deployment, "inspect", return_value={
+                    "root": str(ROOT), "owner": "checkout", "artifact": None,
+                    "registered": False}),                 patch.object(renorm_deployment, "check_install"),                 patch.object(renorm_deployment, "revision_info", return_value={
+                    "revision": "test", "version": "test", "summary": "test",
+                    "dirty": False, "provenance": "checkout"}),                 patch.object(maintenance, "activity", return_value={
+                    "sessions": [], "terminals": [], "previews": [],
+                    "workspaces": [], "unknown": False}),                 patch.object(self.app, "dependency_plan",
+                             return_value=(deps, {"nvim": shared}, {}, {
+                                 "default": "private",
+                                 "overrides": {"nvim": "shared"}})),                 patch.object(self.app, "setup_runtime", side_effect=fake_setup):
+            with self.assertRaises(StopInstall):
+                self.app.install(options)
+        self.assertEqual(captured["selected"]["nvim"], shared)
+        self.assertEqual(captured["drop"], {"nvim"})
+
+    def test_pruned_selection_keeps_external_execution_targets(self):
+        self.assertEqual(
+            self.app.pruned_selection({
+                "nvim": "/opt/homebrew/bin/nvim",
+                "pandoc": "tools/pandoc/pandoc",
+                "unused": "tools/unused/unused",
+            }, {"nvim", "pandoc", "unused", "missing"}),
+            {"nvim": "/opt/homebrew/bin/nvim"})
+
+    def test_pruning_a_private_installation_keeps_its_shared_selection(self):
+        runtime = self.runtime()
+        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim", "nvim", "NVIM v0.13.0")
+        shared = fake_tool(self.base / "shared/nvim", "nvim", "NVIM v0.13.0")
+        self.selection({"nvim": str(private.relative_to(runtime))},
+                       releases={"nvim": "0" * 64},
+                       verified={"nvim": renorm_deps.signature(private)})
+        deps = self.deps()
+        policy = {"default": "private", "overrides": {"nvim": "shared"}}
+        temp = self.app.setup_runtime(deps, {"nvim": shared}, {}, policy, True,
+                                      drop={"nvim"})
+        self.assertFalse((runtime / "tools/nvim").exists())
+        wrapper = runtime / "commands/nvim"
+        self.assertTrue(wrapper.is_file())
+        self.assertIn(str(shared), wrapper.read_text())
+        self.assertTrue(renorm_deps.command_matches(runtime, "nvim", shared))
+        data = json.loads((runtime / "dependencies.json").read_text())
+        self.assertEqual(data["selected"]["nvim"], str(shared))
+        self.assertIsNone((data.get("releases") or {}).get("nvim"))
+
     def test_policy_only_change_keeps_an_existing_provider_without_reinstall(self):
         config = self.save_config("document_preview")
         config["dependencies"]["overrides"]["typst"] = "auto"

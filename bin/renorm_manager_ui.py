@@ -955,11 +955,16 @@ class ManagerUI:
         if kind == "mason":
             return ("mason", payload.get("name"))
         if kind == "package":
-            return ("package", payload.get("name"))
+            ident = payload.get("id")
+            return ("package", payload.get("name")) if ident is None else (
+                "package", payload.get("name"), ident)
         if kind == "python":
             return ("python",)
-        if kind in ("update", "clean", "uninstall-category"):
-            return (kind, payload.get("name") or (payload.get("item") or {}).get("path"))
+        if kind == "clean":
+            return (kind, (payload.get("item") or {}).get("path")
+                    or payload.get("name"))
+        if kind in ("update", "uninstall-category"):
+            return (kind, payload.get("name"))
         if kind == "action":
             return ("action", payload.get("action"), payload.get("sub"),
                     payload.get("name"), payload.get("id"), payload.get("role"),
@@ -1680,7 +1685,9 @@ class ManagerUI:
                            self._short_version(candidate.get("version")),
                            "Active" if candidate.get("active") else "Inactive",
                            status + ((" — " + reason) if reason else "")],
-                    payload={"kind": "package", "name": item["name"]},
+                    payload={"kind": "package", "name": item["name"],
+                             "id": (candidate.get("installation"), candidate.get("path"),
+                                    candidate.get("source"))},
                     role="warning" if status == "Incompatible" else
                          "hint" if status == "Not checked" else "body"))
         blocks = self._table_blocks(columns, rows)

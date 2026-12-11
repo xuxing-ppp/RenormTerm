@@ -1597,6 +1597,22 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
         renorm_deps.write_selection(stage, choices, {"policy": policy, "selected": choices,
                                                      "verified": verified, "releases": releases},
                                     aliases=aliases, affected=affected_commands)
+        command_entries = {name: target for name, target in choices.items()}
+        command_entries.update(aliases)
+        chosen_targets = {str(target) for target in choices.values()}
+        validate_names = set(choices)
+        for alias, target in aliases.items():
+            if alias in choices or str(target) in chosen_targets:
+                validate_names.add(alias)
+        if affected_commands is not None:
+            validate_names &= set(affected_commands)
+        for name in validate_names:
+            target = command_entries[name]
+            path = Path(target) if Path(target).is_absolute() else stage / target
+            if not path.is_file() or not os.access(path, os.X_OK):
+                raise RuntimeError(f"{name}: staged execution target is unavailable: {path}")
+            if not renorm_deps.command_matches(stage, name, target):
+                raise RuntimeError(f"{name}: staged command wrapper does not match its execution target")
         (stage / "mason-selected.txt").write_text(
             "".join(name + "\n" for name in sorted(mason_selection)))
         if repaired and not scoped:
@@ -1772,6 +1788,17 @@ def startup_validation(command=None, recheck=False):
         sys.modules[__name__], command=command, recheck=recheck)
 
 
+def pruned_selection(selected, drop):
+    """Keep external selections when their unused private installation is removed."""
+    result = dict(selected)
+    for name in drop:
+        value = result.get(name)
+        if value is None or Path(value).is_absolute():
+            continue
+        result.pop(name, None)
+    return result
+
+
 def install(options, refresh=(), drop=(), prune_mason=None):
     app = sys.modules[__name__]
     if renorm_config.legacy_evidence(app) and not getattr(options, "migrate_legacy", False):
@@ -1852,8 +1879,7 @@ def install(options, refresh=(), drop=(), prune_mason=None):
     removed_mason = removed_mason_names(prune_mason, getattr(options, "installation_to_remove", None))
     track_mason = deps is not None and (scope is None or mason_work or removed_mason)
     before_packages = deps.mason_receipts() if track_mason else {}
-    for name in drop:
-        selected.pop(name, None)
+    selected = pruned_selection(selected, drop)
     with ExitStack() as locks, RollbackStack() as rollback:
         token = getattr(options, "install_token", None)
         token_path = token_data = None

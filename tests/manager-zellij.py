@@ -145,6 +145,34 @@ class ManagerZellijTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
+    def test_floating_panes_block_splits_and_hiding_restores_them(self):
+        result = self.cli("_zellij", "attach", "--create-background", self.session)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.cli("_zellij", "--session", self.session, "action",
+                                  "new-pane", "--cwd", str(self.project)).returncode, 0)
+        self.assertEqual(self.cli("_zellij", "--session", self.session, "action",
+                                  "new-pane", "--floating",
+                                  "--cwd", str(self.project)).returncode, 0)
+        time.sleep(0.5)
+        floating = next(pane for pane in self.panes()
+                        if pane.get("is_floating") and not pane.get("is_plugin"))
+        tab = str(floating["tab_id"])
+        blocked = self.cli("_zellij", "--session", self.session, "action",
+                           "new-pane", "--direction", "right",
+                           "--near-current-pane", "--", "/bin/true")
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("Cannot split a pane while floating panes are visible",
+                      blocked.stderr)
+        self.assertEqual(self.cli("_zellij", "--session", self.session, "action",
+                                  "hide-floating-panes", "--tab-id", tab).returncode, 0)
+        created = self.cli("_zellij", "--session", self.session, "action",
+                           "new-pane", "--direction", "right",
+                           "--near-current-pane", "--", "/bin/true")
+        self.assertEqual(created.returncode, 0, created.stderr)
+        self.assertRegex(created.stdout, r"terminal_\d+")
+        self.assertEqual(self.cli("_zellij", "--session", self.session, "action",
+                                  "show-floating-panes", "--tab-id", tab).returncode, 0)
+
     def test_maintenance_navigation_reaches_uninstall_without_timeout(self):
         pane = self._open_manager()
         self.assertTrue(self.wait_for(

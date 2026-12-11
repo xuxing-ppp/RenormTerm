@@ -226,11 +226,30 @@ function M.open(name, args, opts)
       vim.wait(50)
     end
   end
+  -- Zellij cannot split a tiled pane while floating panes are visible.
+  -- Hide them for the split, then restore their visibility.
+  local function editor_tab()
+    local editor = M.pane("terminal_" .. (vim.env.ZELLIJ_PANE_ID or ""))
+    return editor and editor.tab_id or nil
+  end
+  local tab = editor_tab()
+  local function floating_visible()
+    if tab == nil then return false end
+    local result = M.action({ "are-floating-panes-visible", "--tab-id", tostring(tab) })
+    return result ~= nil and result.code == 0 and (result.stdout or ""):find("true", 1, true) ~= nil
+  end
+  local hidden = false
+  if tab ~= nil and floating_visible() then
+    hidden = M.action({ "hide-floating-panes", "--tab-id", tostring(tab) }) ~= nil
+  end
   local direction = opts.direction or "right"
   local id = split(direction)
   if not id and not opts.replace and direction ~= "down" then
     direction = "down"
     id = split(direction)
+  end
+  if hidden then
+    M.action({ "show-floating-panes", "--tab-id", tostring(tab) })
   end
   return id, "Could not open another preview pane.", direction
 end
