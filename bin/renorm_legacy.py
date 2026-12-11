@@ -143,6 +143,11 @@ def convert_dependency_metadata(app):
                 except (OSError, RuntimeError, ValueError):
                     pass
             verified.pop(name, None)
+    # `verified` is Private release content evidence only. Shared and Mason
+    # records are observed through their own mechanisms and must not be
+    # promoted into Private provenance.
+    verified = ({name: signature for name, signature in verified.items()
+                 if name in releases} if deps is not None else {})
     final = {"schema": DEPENDENCY_SCHEMA_VERSION, "selected": selected,
              "verified": verified, "releases": releases}
     try:

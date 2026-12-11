@@ -1486,8 +1486,12 @@ def setup_runtime(deps, selected, actions, _policy, local, archives=None, rollba
     saved_releases = saved.get("releases", {}) if isinstance(saved.get("releases"), dict) else {}
     releases = {name: saved_releases[name] for name in retained_private
                 if name in saved_releases}
+    wrapper_aliases = renorm_deps.mason_wrapper_aliases(
+        deps, choices, RUNTIME_DATA, clangd_command)
     unchanged = (saved.get("selected") == choices
-                 and saved.get("verified") == verified and saved.get("releases") == releases)
+                 and saved.get("verified") == verified and saved.get("releases") == releases
+                 and all(renorm_deps.command_matches(RUNTIME_DATA, alias, target)
+                         for alias, target in wrapper_aliases.items()))
     if clangd_command and (not scoped or "clangd" in scope):
         unchanged = unchanged and renorm_deps.command_matches(RUNTIME_DATA, "clangd", clangd_command)
     if prepare:
@@ -1499,18 +1503,7 @@ def setup_runtime(deps, selected, actions, _policy, local, archives=None, rollba
                            else stamp.is_file() and stamp.read_text() == digest)
     if (selection_unchanged and not private and not drop and not prune_mason and not mason_work
             and not repair and not native_stale and unchanged and not sync):
-        aliases = {"clangd": clangd_command} if clangd_command else {}
-        for name, value in choices.items():
-            if name not in deps.mason:
-                continue
-            info = deps.mason[name]
-            aliases[info["executable"]] = value
-            version_tool = info.get("version_executable")
-            if version_tool:
-                sibling = (Path(value) if Path(value).is_absolute() else RUNTIME_DATA / value).parent / version_tool
-                if sibling.is_file():
-                    aliases[version_tool] = (str(sibling) if sibling.is_absolute()
-                                             else str(sibling.relative_to(RUNTIME_DATA)))
+        aliases = wrapper_aliases
         deps.ensure_commands(choices, aliases)
         if not scoped or "nvim" in scope:
             editor_check(RUNTIME_DATA)
@@ -1569,22 +1562,11 @@ def setup_runtime(deps, selected, actions, _policy, local, archives=None, rollba
                 # Record the pin only after the archive was unpacked and verified.
                 releases[name] = deps.releases[name]["sha256"]
         for name, target in choices.items():
-            if not Path(target).is_absolute() and name in changed:
+            if (name in deps.releases and not Path(target).is_absolute()
+                    and name in changed):
                 verified[name] = renorm_deps.signature(stage / target)
-        aliases = {"clangd": clangd_command} if clangd_command else {}
-        for name in choices:
-            if name not in deps.mason:
-                continue
-            info = deps.mason[name]
-            value = choices[name]
-            base = Path(value) if Path(value).is_absolute() else stage / value
-            aliases[info["executable"]] = value
-            version_tool = info.get("version_executable")
-            if version_tool:
-                sibling = base.parent / version_tool
-                if sibling.is_file():
-                    aliases[version_tool] = (str(sibling) if sibling.is_absolute()
-                                             else str(sibling.relative_to(stage)))
+        aliases = renorm_deps.mason_wrapper_aliases(
+            deps, choices, stage, clangd_command)
         affected_commands = None
         if scoped:
             affected_commands = scope | drop
@@ -1599,11 +1581,7 @@ def setup_runtime(deps, selected, actions, _policy, local, archives=None, rollba
             aliases=aliases, affected=affected_commands)
         command_entries = {name: target for name, target in choices.items()}
         command_entries.update(aliases)
-        chosen_targets = {str(target) for target in choices.values()}
-        validate_names = set(choices)
-        for alias, target in aliases.items():
-            if alias in choices or str(target) in chosen_targets:
-                validate_names.add(alias)
+        validate_names = set(choices) | set(aliases)
         if affected_commands is not None:
             validate_names &= set(affected_commands)
         for name in validate_names:

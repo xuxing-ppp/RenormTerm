@@ -1136,6 +1136,8 @@ esac
         compiler = app.RUNTIME_DATA / "mason/bin/compiler"
         compiler.parent.mkdir(parents=True)
         compiler.touch(mode=0o700)
+        compiler_version = app.RUNTIME_DATA / "mason/bin/compiler-version"
+        compiler_version.touch(mode=0o700)
         selection = {"selected": {"core": "core-tool", "disabled": "missing"}}
         deps = SimpleNamespace(
             app=SimpleNamespace(RUNTIME_DATA=app.RUNTIME_DATA, ROOT=ROOT,
@@ -1143,7 +1145,9 @@ esac
             catalog=SimpleNamespace(
                 required_tools=lambda *args: {"core", "compiler"},
                 runtime_tools=lambda *args: {"core", "compiler"}),
-            names=["core", "disabled"], mason={"compiler": {"executable": "compiler"}},
+            names=["core", "disabled"],
+            mason={"compiler": {"executable": "compiler",
+                                "version_executable": "compiler-version"}},
             releases={}, libraries={}, observation=nullcontext,
             mason_selection=lambda: ["compiler"],
             _mason_probe=lambda *args: ("valid", True),
@@ -1166,7 +1170,20 @@ esac
             wrapper.parent.mkdir()
             wrapper.write_text(renorm_deps.command_script("core", "core-tool"))
             wrapper.chmod(0o700)
+            for alias in ("compiler", "compiler-version"):
+                path = app.RUNTIME_DATA / "commands" / alias
+                path.write_text(renorm_deps.command_script(alias, f"mason/bin/{alias}"))
+                path.chmod(0o700)
             self.assertTrue(managed.runtime_compatible(app, {}, selection))
+            # A broken required companion wrapper prevents reuse.
+            companion = app.RUNTIME_DATA / "commands/compiler-version"
+            companion.write_text(renorm_deps.command_script(
+                "compiler-version", "/missing/compiler-version"))
+            companion.chmod(0o700)
+            self.assertFalse(managed.runtime_compatible(app, {}, selection))
+            companion.write_text(renorm_deps.command_script(
+                "compiler-version", "mason/bin/compiler-version"))
+            companion.chmod(0o700)
             # A valid Private Mason fallback is accepted under a Shared preference.
             deps.configured_policy = lambda config, name: "shared"
             self.assertTrue(managed.runtime_compatible(app, {}, selection))

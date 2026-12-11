@@ -848,6 +848,10 @@ def runtime_compatible(app, config, selection):
                 if (os.path.lexists(commands / executable) or name == "clangd" and choices.get(name)):
                     if not renorm_deps.command_matches(app.RUNTIME_DATA, executable, value):
                         return False
+                for alias, target in renorm_deps.mason_wrapper_aliases(
+                        deps, {name: value}, app.RUNTIME_DATA).items():
+                    if not renorm_deps.command_matches(app.RUNTIME_DATA, alias, target):
+                        return False
             for library in deps.libraries.values():
                 ctypes.CDLL(library)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):

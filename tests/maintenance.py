@@ -1579,6 +1579,24 @@ with patch.object(Path, "rename", interrupted):
             self.app.reconcile_dependency_targets("workspace", recheck=True)
         self.assertNotIn("ruff", captured["targets"])
 
+    def test_private_mason_companion_wrapper_survives_staging(self):
+        runtime = self.runtime()
+        fake_tool(runtime / "mason/bin/pyright-langserver", "pyright", "pyright 1.1.414")
+        fake_tool(runtime / "mason/bin/pyright", "pyright", "pyright 1.1.414")
+        (runtime / "mason-selected.txt").write_text("pyright\n")
+        self.selection({"pyright": "mason/bin/pyright-langserver"},
+                       releases={}, verified={})
+        policy = {"overrides": {"pyright": "private"}}
+        self.app.setup_runtime(
+            self.deps(), {"pyright": runtime / "mason/bin/pyright-langserver"},
+            {}, policy, True, mason_selection=["pyright"])
+        self.assertTrue(renorm_deps.command_matches(
+            runtime, "pyright", "mason/bin/pyright"))
+        self.assertNotIn(".candidate-", (runtime / "commands/pyright").read_text())
+        data = json.loads((runtime / "dependencies.json").read_text())
+        self.assertNotIn("pyright", data["verified"])
+        self.assertNotIn("pyright", data["releases"])
+
     def test_mason_shared_switch_prunes_the_private_package(self):
         runtime = self.runtime()
         package, _receipt = self.receipt("ruff")
@@ -1910,7 +1928,9 @@ with patch.object(Path, "rename", interrupted):
         path = runtime / "dependencies.json"
         path.write_text(json.dumps({
             "selected": {"nvim": str(shared)},
-            "verified": {"nvim": renorm_deps.signature(shared)},
+            "verified": {"nvim": renorm_deps.signature(shared),
+                         "zellij": {"digest": "shared-only"},
+                         "ruff": {"digest": "mason"}},
             "releases": {"nvim": pin}}))
         self.assertTrue(renorm_legacy.convert_dependency_metadata(self.app))
         data = json.loads(path.read_text())
@@ -1918,6 +1938,8 @@ with patch.object(Path, "rename", interrupted):
         # The old signature described the active Shared target, not the
         # retained Private copy, so it is not promoted to Private provenance.
         self.assertNotIn("nvim", data["verified"])
+        self.assertNotIn("zellij", data["verified"])
+        self.assertNotIn("ruff", data["verified"])
         self.assertEqual(data["releases"]["nvim"], pin)
 
         data["verified"] = {"nvim": renorm_deps.signature(private)}

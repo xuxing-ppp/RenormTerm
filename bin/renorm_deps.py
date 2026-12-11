@@ -1603,6 +1603,31 @@ def signature_matches(path, saved):
     return False
 
 
+def mason_wrapper_aliases(deps, choices, root, clangd_command=None):
+    """Derive Mason executable/version aliases from encoded runtime targets."""
+    aliases = {}
+    if clangd_command:
+        target = Path(clangd_command)
+        if target.is_absolute() or (Path(root) / target).is_file():
+            aliases["clangd"] = clangd_command
+    for name, value in choices.items():
+        if name not in deps.mason:
+            continue
+        info = deps.mason[name]
+        aliases[info["executable"]] = value
+        version_tool = info.get("version_executable")
+        if not version_tool:
+            continue
+        target = Path(value)
+        absolute = target.is_absolute()
+        base = target if absolute else Path(root) / target
+        sibling = base.parent / version_tool
+        if sibling.is_file():
+            aliases[version_tool] = (str(sibling) if absolute
+                                    else str(target.parent / version_tool))
+    return aliases
+
+
 def command_script(name, target):
     shell = (shlex.quote(target) if Path(target).is_absolute()
              else '"${0%/*}/../"' + shlex.quote(target))
