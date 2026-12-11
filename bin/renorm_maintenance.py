@@ -80,10 +80,10 @@ class Context:
                 app, self.catalog, self.platform)
         else:
             self.config, self.config_source = config, "staged"
-        self.usage = self.catalog.tool_usage(self.config)
+        self.usage = self.catalog.tool_usage(self.config, self.platform)
         self.saved = self.deps.saved()
         self.choices = dict(self.saved.get("selected", {}) or {})
-        self.required = set(self.catalog.core) | set(self.choices)
+        self.required = self.catalog.runtime_tools(self.config, self.platform)
         self.required_names = {name for name in self.required if name in self.deps.names}
         self.required_mason = {name for name in self.required if name in self.deps.mason}
         self._inventory = None
@@ -306,59 +306,6 @@ def _package_category(catalog, name):
     return "optional"
 
 
-def _package_relations(catalog, config, platform):
-    """Map packages to features, language components and runtime relationships."""
-    usage = catalog.tool_usage(config)
-    features, components = {}, {}
-    for identifier in catalog.enabled_features(config):
-        feature = catalog.features[identifier]
-        if not catalog.feature_applies(feature, platform):
-            continue
-        for tool in feature.get("tools", []):
-            features.setdefault(tool, []).append(
-                {"id": identifier, "name": feature["name"]})
-    for identifier, roles in catalog.enabled_components(config).items():
-        language = catalog.languages[identifier]
-        for role in sorted(roles):
-            for tool in language.get("components", {}).get(role, []):
-                components.setdefault(tool, []).append({
-                    "language": identifier, "language_name": language["name"],
-                    "role": role, "label": f"{language['name']} {role.upper()}",
-                })
-    return {"usage": usage, "features": features, "components": components}
-
-
-def _catalog_relations(catalog, platform):
-    """Static Catalog associations used for impact analysis and search."""
-    features, components = {}, {}
-    for feature in catalog.features.values():
-        if not catalog.feature_applies(feature, platform):
-            continue
-        for tool in feature.get("tools", []):
-            features.setdefault(tool, []).append(
-                {"id": feature["id"], "name": feature["name"]})
-    for identifier, language in catalog.languages.items():
-        for role, tools in language.get("components", {}).items():
-            for tool in tools:
-                components.setdefault(tool, []).append({
-                    "language": identifier, "language_name": language["name"],
-                    "role": role, "label": f"{language['name']} {role.upper()}",
-                })
-    return {"features": features, "components": components}
-
-
-def _runtime_links(catalog, name):
-    return list(catalog.mason.get(name, {}).get("runtime", []))
-
-
-def _dependent_packages(catalog, name):
-    result = []
-    for package, info in catalog.mason.items():
-        if name in info.get("runtime", []) and package not in result:
-            result.append(package)
-    return sorted(result)
-
-
 def _mason_package_executable(deps, name, directory):
     """Return a declared Mason executable inside an installed package.
 
@@ -492,12 +439,7 @@ def _inventory(context, base_config, report=None, *, names=None):
         report = _status(context, include_python=False)
     applied_required = catalog.runtime_tools(base_config, platform)
     staged_required = catalog.runtime_tools(active_config, platform)
-    applied_links = _package_relations(catalog, base_config, platform)
-    staged_links = _package_relations(catalog, active_config, platform)
-    catalog_links = _catalog_relations(catalog, platform)
-    refresh_private = set(report.get("update", {}).get("refresh_private", []))
-    refresh_names = refresh_private
-
+    catalog_links = catalog.links(platform)
     supported_names = (set(deps.names) | set(deps.mason) | set(deps.releases)
                        | set(deps.libraries))
     applied_required = {name for name in applied_required if name in supported_names}
@@ -507,6 +449,7 @@ def _inventory(context, base_config, report=None, *, names=None):
     unknown_mason = set(deps.mason_unknown())
     shared_records = {item["name"]: item for item in report.get("shared", [])}
     choices = dict(deps.saved().get("selected") or {})
+    refresh_names = set(report.get("update", {}).get("refresh_private", []))
     actual_states = deps.selected_state(choices)
     if names is not None:
         private_tools = {key: item for key, item in private_tools.items() if key in names}
@@ -546,6 +489,7 @@ def _inventory(context, base_config, report=None, *, names=None):
             "retained_applied": False,
             "policy_satisfied": False,
             "policy_pending": False,
+            "activation_pending": False,
             "selected": False,
             "source": None,
             "backend": None,
@@ -559,15 +503,9 @@ def _inventory(context, base_config, report=None, *, names=None):
             "planned_provider": _planned_provider(deps, name, resolution),
             "policy": resolution,
             "candidates": [],
-            "runtime_dependencies": _runtime_links(catalog, name),
-            "dependents": _dependent_packages(catalog, name),
-            "features": [],
-            "components": [],
-            "catalog_features": list(catalog_links["features"].get(name, [])),
-            "catalog_components": list(catalog_links["components"].get(name, [])),
-            "used_by": [],
-            "used_by_applied": list(applied_links["usage"].get(name, [])),
-            "used_by_staged": list(staged_links["usage"].get(name, [])),
+            "runtime_dependencies": list(catalog.mason.get(name, {}).get("runtime", [])),
+            "dependents": sorted(catalog.runtime_dependents({name})),
+            "used_by": list(catalog_links["usage"].get(name, [])),
             "policy_incompatible": False,
             "needs_update": name in refresh_names,
             "refresh_reason": None,
@@ -839,7 +777,8 @@ def _inventory(context, base_config, report=None, *, names=None):
                                  and not record["damaged"]
                                  and name in catalog.core)
         record["unused"] = bool(record["installed"] and not record["selected"]
-                                and not record["staged_required"])
+                                and not record["staged_required"]
+                                and name not in catalog.install)
         record["retained"] = False
         record["retained_applied"] = False
         previously_selected = [item for item in candidates if item["selected"]]
@@ -859,25 +798,34 @@ def _inventory(context, base_config, report=None, *, names=None):
             resolution["explicit"] and resolution["configured"] in ("shared", "private")
             and not resolution["capabilities"].get(resolution["configured"]))
         record["policy_satisfied"] = False
+        eligible = []
         if record["installed"] and not record["damaged"]:
             effective = resolution["effective"]
             if effective in ("shared", "private"):
-                # Shared policy accepts any compatible shared provider.  A
+                # Shared policy accepts any compatible shared provider. A
                 # distro package is reported as "system" for ownership, but it
                 # is still the shared tool the installer deliberately reused.
-                record["policy_satisfied"] = any(
-                    (item["source"] == effective
-                     or (effective == "shared" and item["source"] == "system"))
-                    and item["ready"] and item["active"]
-                    for item in candidates)
+                eligible = [
+                    item for item in candidates
+                    if (item["source"] == effective
+                        or (effective == "shared" and item["source"] == "system"))
+                    and item["ready"]
+                ]
             elif effective == "manual":
                 record["policy_satisfied"] = True
             else:
-                record["policy_satisfied"] = bool(preferred and preferred["ready"])
+                eligible = [item for item in candidates if item["ready"]]
+            if effective != "manual":
+                record["policy_satisfied"] = any(item["active"] for item in eligible)
+        record["activation_pending"] = bool(
+            record["installed"] and record["staged_required"]
+            and eligible and not record["policy_satisfied"]
+            and not record["policy_incompatible"])
         record["policy_pending"] = bool(record["installed"]
                                         and record["staged_required"]
                                         and not record["policy_satisfied"]
-                                        and not record["policy_incompatible"])
+                                        and not record["policy_incompatible"]
+                                        and not record["activation_pending"])
         if record["needs_update"] and name in refresh_names:
             try:
                 reason = update_reason(app, name, deps=deps,
@@ -891,25 +839,15 @@ def _inventory(context, base_config, report=None, *, names=None):
                                          or record["policy_pending"]
                                          or record["needs_update"]
                                          or record["unverified"])
-        record["features"] = _merge_links(applied_links["features"].get(name, []),
-                                          staged_links["features"].get(name, []))
-        record["components"] = _merge_links(applied_links["components"].get(name, []),
-                                            staged_links["components"].get(name, []))
-        usage = list(record["used_by_staged"])
-        usage.extend(label + " (current)" for label in record["used_by_applied"]
-                     if label not in record["used_by_staged"])
-        usage = [label + (" (staged)" if label not in record["used_by_applied"]
-                          and label in record["used_by_staged"] else "")
-                 for label in usage]
-        record["used_by"] = usage
-        record["usage"] = {"applied": record["used_by_applied"],
-                           "staged": record["used_by_staged"]}
+        record["used_by"] = list(catalog_links["usage"].get(name, []))
         if record["damaged"]:
             record["status"] = "damaged"
         elif record["missing"]:
             record["status"] = "missing"
         elif record["policy_incompatible"] or record["policy_pending"]:
             record["status"] = "policy"
+        elif record["activation_pending"]:
+            record["status"] = "activation"
         elif record["needs_update"]:
             record["status"] = "update"
         elif record["unverified"]:
@@ -923,6 +861,7 @@ def _inventory(context, base_config, report=None, *, names=None):
         record["status_label"] = {
             "not-installed": "Not Installed", "damaged": "Damaged",
             "missing": "Missing", "policy": "Policy issue",
+            "activation": "Activation pending",
             "update": "Refresh needed", "unused": "Unused",
             "unverified": "Manual / unverified",
             "installed": "Installed",
@@ -939,10 +878,6 @@ def _inventory(context, base_config, report=None, *, names=None):
             record["actual_provider"] or "", record["planned_provider"] or "",
             record["refresh_label"] or "",
             *record["used_by"],
-            *(feature["name"] for feature in record["features"]),
-            *(component["label"] for component in record["components"]),
-            *(feature["name"] for feature in record["catalog_features"]),
-            *(component["label"] for component in record["catalog_components"]),
             *record["runtime_dependencies"], *record["dependents"],
         ]).lower()
 
@@ -969,15 +904,6 @@ def _inventory(context, base_config, report=None, *, names=None):
     }
 
 
-def _merge_links(applied, staged):
-    applied_keys = {item.get("id") or item.get("label") for item in applied}
-    result = [dict(item, staged=False) for item in applied]
-    result.extend(dict(item, staged=True) for item in staged
-                  if (item.get("id") or item.get("label")) not in applied_keys)
-    return result
-
-
-
 def status(app, config=None, context=None):
     """Return the dependency inventory shared by ``renorm manage deps`` and the Manager.
 
@@ -997,7 +923,7 @@ def _status_with_duplicates(context, *, include_python=True):
     report["validation"] = renorm_validation.load_status(
         context.app, context=os.environ.get("RENORM_VALIDATION_CONTEXT"),
         deps=context.deps)
-    names = context.required | set(context.deps.private_tools()) | set(context.choices)
+    names = context.required | set(context.deps.private_tools())
     duplicates = _inventory(context, context.config, report, names=names)["duplicates"]
     report["duplicates"] = duplicates
     names = {item["name"] for item in duplicates}
@@ -1034,8 +960,9 @@ def _status(context, *, include_python=True):
         tools.append(entry)
 
     unused_private = []
+    infrastructure = set(context.catalog.install)
     for name, info in sorted(context.deps.private_tools(with_size=True).items()):
-        if name in context.required:
+        if name in context.required or name in infrastructure:
             continue
         unused_private.append({"name": name, "path": info["path"],
                                "size": info["size"], "source": "private",
@@ -1583,7 +1510,8 @@ def prune_plan(deps, required, required_mason, config=None, selected=None):
         if hasattr(deps, "managed_resolved"):
             return "private" if deps.managed_resolved(path) else "shared"
         return "shared"
-    protected = set(required) | set(chosen) | set(required_mason)
+    install_tools = set(getattr(getattr(deps, "catalog", None), "install", ()))
+    protected = set(required) | set(chosen) | set(required_mason) | install_tools
     private_required = {name for name in protected
                         if policy_for(name) == "private"
                         or applied.get(name) == "private"
@@ -1655,18 +1583,6 @@ def _plan_providers(options):
         if provider:
             providers[name] = provider
     return providers
-
-
-def _runtime_dependents(catalog, names):
-    """Return every Mason package that transitively declares one of ``names``."""
-    result, pending = set(), list(names)
-    while pending:
-        current = pending.pop()
-        for package, info in catalog.mason.items():
-            if current in info.get("runtime", []) and package not in result:
-                result.add(package)
-                pending.append(package)
-    return result
 
 
 def _link_items(links, names):
@@ -1824,11 +1740,11 @@ def plan_package_uninstall(app, name, config=None, switch=None, installation=Non
     private_tools = deps.private_tools(with_size=True)
     mason_packages = deps.mason_receipts(with_size=True)
     unknown_mason = set(deps.mason_unknown())
-    base_links = _package_relations(catalog, base, platform)
-    staged_links = _package_relations(catalog, staged, platform)
-    catalog_links = _catalog_relations(catalog, platform)
+    base_links = catalog.links(platform, base)
+    staged_links = catalog.links(platform, staged)
+    catalog_links = catalog.links(platform)
     dependents = sorted(
-        dependent for dependent in _runtime_dependents(catalog, {name})
+        dependent for dependent in catalog.runtime_dependents({name})
         if dependent in report["by_name"] and (
             report["by_name"][dependent]["applied_required"]
             or report["by_name"][dependent]["staged_required"]
@@ -2950,6 +2866,9 @@ def plan_package_repair(app, names, config=None, *, install_missing=False):
     deps = context.deps
     items, errors = [], []
     refresh_private = []
+    # An explicitly named package is repaired on its own evidence, even when
+    # configuration no longer requires it.
+    refreshable = deps.release_refresh_names(context.choices)
     for name in sorted(dict.fromkeys(names or ())):
         record = report["by_name"].get(name)
         if record is None:
@@ -2973,6 +2892,7 @@ def plan_package_repair(app, names, config=None, *, install_missing=False):
                                      "not installed")})
         elif name in deps.releases:
             policy = context.policy(name)["effective"]
+            needs_update = bool(record.get("needs_update") or name in refreshable)
             if install_missing and not installed:
                 if policy != "private":
                     errors.append(f"{name}: configured for Shared use; install Shared software "
@@ -2981,12 +2901,12 @@ def plan_package_repair(app, names, config=None, *, install_missing=False):
                 items.append({"name": name, "action": "private-install",
                               "reason": "not installed"})
                 continue
-            reason = record.get("refresh_reason")
-            if not install_missing and not (record.get("damaged") or record.get("needs_update")):
+            reason = record.get("refresh_reason") or (
+                update_reason(app, name, deps=deps) if needs_update else None)
+            if not install_missing and not (record.get("damaged") or needs_update):
                 errors.append(f"{name}: no release repair is needed")
                 continue
-            if install_missing and installed and not (record.get("damaged")
-                                                      or record.get("needs_update")):
+            if install_missing and installed and not (record.get("damaged") or needs_update):
                 errors.append(f"{name}: the package is already installed")
                 continue
             shared = record.get("source") == "shared"
@@ -2994,7 +2914,7 @@ def plan_package_repair(app, names, config=None, *, install_missing=False):
                 errors.append(f"{name}: external Shared software is managed by the user; "
                               "repair it outside RenormTerm")
                 continue
-            if record.get("needs_update"):
+            if needs_update:
                 refresh_private.append(name)
             items.append({"name": name, "action": "private-redeploy",
                           "reason": reason or ("damaged installation" if not installed
@@ -3640,24 +3560,11 @@ def _recover_clean(app, *, dry=False):
         raise RuntimeError(f"Could not recover Clean journal {journal}: {error}") from error
 
 
-def _usage_with_runtime(catalog, usage):
-    result = set(usage)
-    pending = [name for name in result if name in catalog.mason]
-    while pending:
-        package = pending.pop()
-        for name in (catalog.mason.get(package) or {}).get("runtime", ()):
-            if name in result:
-                continue
-            result.add(name)
-            if name in catalog.mason:
-                pending.append(name)
-    return result
-
-
 def _package_clean_items(context, blocked):
     """Classify owned Private installations without changing provider policy."""
-    usage = _usage_with_runtime(context.catalog, context.catalog.runtime_tools(
-        context.config, context.platform))
+    usage = context.catalog.runtime_closure(
+        context.catalog.runtime_tools(context.config, context.platform)
+        | set(context.catalog.install))
     choices = context.choices
     selection = set(context.deps.mason_selection() or ())
     items, notices = [], []

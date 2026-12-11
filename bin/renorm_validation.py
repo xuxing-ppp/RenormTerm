@@ -735,7 +735,7 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
             results[name] = {"ok": False,
                              "version": base.get("version", "unavailable"),
                              "target": None, "error": decision["error"],
-                             "cached": False,
+                             "cached": False, "status": decision["status"],
                              "unverified": bool(base.get("unverified")),
                              "invalid_private": bool(base.get("invalid_private"))}
             continue
@@ -779,6 +779,12 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
             raise RuntimeError("Dependency targets changed during validation; retry")
         if str(current) != target:
             raise RuntimeError("Dependency targets changed during validation; retry")
+    for result in results.values():
+        if "status" not in result:
+            result["status"] = (
+                "available" if result.get("ok")
+                else "not-checked" if result.get("unverified")
+                else "incompatible")
     changed = [name for name, result in results.items()
                if "changed during validation" in result.get("error", "")]
     if changed:

@@ -526,7 +526,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse(texlab["applied_required"])
         self.assertTrue(texlab["staged_required"])
         self.assertFalse(texlab["missing"])
-        self.assertIn("LaTeX LSP (staged)", texlab["used_by"])
+        self.assertIn("LaTeX LSP", texlab["used_by"])
         termpdf = report["by_name"]["termpdf"]
         self.assertTrue(termpdf["applied_required"])
         self.assertFalse(termpdf["staged_required"])
@@ -612,7 +612,10 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(record["provider_active"])
         self.assertEqual(record["planned_provider"], "shared")
         self.assertFalse(record["policy_satisfied"])
-        self.assertTrue(record["policy_pending"])
+        self.assertTrue(record["activation_pending"])
+        self.assertFalse(record["policy_pending"])
+        self.assertEqual(record["status"], "activation")
+        self.assertEqual(record["status_label"], "Activation pending")
         candidates = {item["source"]: item for item in record["candidates"]}
         self.assertEqual(candidates["private"]["version"], "1.1.414")
         self.assertEqual(candidates["private"]["ownership"], "renormterm")
@@ -755,6 +758,47 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn(str(other_path), message)
         self.assertIn(unresolved, message)
 
+
+    def test_compatible_inactive_provider_is_activation_pending(self):
+        config = self.save_config()
+        config["languages"]["latex"] = {"lsp": False, "formatter": False, "linter": True}
+        renorm_config.save(self.app, config)
+        fake_tool(self.app.ENTRY.parent / "chktex", "chktex", "chktex 1.7.8")
+        with patch.dict(os.environ, {"PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}):
+            record = maintenance.inventory(self.app)["by_name"]["chktex"]
+        self.assertTrue(record["installed"], record)
+        self.assertTrue(record["activation_pending"], record)
+        self.assertFalse(record["policy_pending"], record)
+        self.assertEqual(record["status"], "activation")
+        self.assertEqual(record["status_label"], "Activation pending")
+        candidates = {item["source"]: item for item in record["candidates"]}
+        self.assertTrue(candidates["shared"]["ready"])
+        self.assertFalse(candidates["shared"]["active"])
+
+    def test_installation_toolchain_is_not_reported_unused(self):
+        config = self.save_config()
+        binary = fake_tool(self.app.RUNTIME_DATA / "tools/tree-sitter/tree-sitter",
+                           "tree-sitter", "tree-sitter 0.26.11")
+        deps = self.deps()
+        self.selection({"tree-sitter": "tools/tree-sitter/tree-sitter"},
+                       releases={"tree-sitter": deps.releases["tree-sitter"]["sha256"]},
+                       verified={"tree-sitter": renorm_deps.signature(binary)})
+        with patch.object(renorm_deps.Dependencies, "check",
+                          return_value=("tree-sitter 0.26.11", "")):
+            report = maintenance.inventory(self.app)
+            record = report["by_name"]["tree-sitter"]
+            self.assertTrue(record["installed"], record)
+            self.assertFalse(record["unused"])
+            self.assertEqual(record["status"], "installed")
+            self.assertIn("Installation toolchain", record["used_by"])
+            status = maintenance.status(self.app)
+            self.assertNotIn("tree-sitter",
+                             {item["name"] for item in status["unused_private"]})
+            plan = maintenance.plan_clean(self.app)
+            self.assertNotIn("tree-sitter", {item.get("name") for item in plan["items"]})
+            private, _managed, _manual = maintenance.prune_plan(
+                self.deps(), set(), set(), config)
+            self.assertNotIn("tree-sitter", private)
 
     def test_prune_plan_only_selects_owned_private_and_managed_mason(self):
         self.runtime()
@@ -1012,7 +1056,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(private.exists())
 
     def test_clean_usage_includes_package_runtime_dependencies(self):
-        usage = maintenance._usage_with_runtime(self.catalog, {"pyright"})
+        usage = self.catalog.runtime_closure({"pyright"})
         self.assertTrue({"node", "npm"} <= usage)
 
     def test_clean_removes_selected_package_through_package_transaction(self):
@@ -1167,8 +1211,8 @@ class MaintenanceTests(unittest.TestCase):
         config["languages"]["python"]["lsp"] = True
         renorm_config.save(self.app, config)
         self.selection({})
-        self.receipt("pyright", "1.1.414")
-        plan = maintenance.plan_mason_removal(self.app, ["pyright"])
+        self.receipt("ruff", "0.17.6")
+        plan = maintenance.plan_mason_removal(self.app, ["ruff"])
         self.assertEqual(plan["errors"], [])
         self.receipt("marksman", "2026-02-08")
         deps = self.deps()
@@ -2610,7 +2654,7 @@ class MaintenanceTests(unittest.TestCase):
         fake_tool(self.app.ENTRY.parent / "pyright-langserver", "pyright", "1.1.414")
         runtime = self.runtime()
         plan = maintenance.plan_update(self.app)
-        self.assertEqual(plan["mason_shared"], [])
+        self.assertEqual(plan["mason_shared"], ["pyright"])
         self.assertEqual(plan["mason_selection"], [])
         self.assertEqual(plan["mason_install"], [])
         self.assertTrue(plan["plugins_sync"])

@@ -1113,7 +1113,8 @@ def _dependency_plan(deps, options, refresh):
                         f"Ubuntu package: sudo apt-get install {package}" if package else
                         f"verified release: {release['url']}" if release else
                         f"install {name} outside RenormTerm or disable the component that requires it")
-                used_by = ", ".join(catalog.tool_usage(config).get(name, []) or [])
+                used_by = ", ".join(catalog.tool_usage(
+                    config, "darwin" if host.DARWIN else "linux").get(name, []) or [])
                 blockers.append(f"{name}: install a compatible version yourself"
                                 + (f" ({hint})" if hint else "")
                                 + (f"; required by {used_by}" if used_by else ""))

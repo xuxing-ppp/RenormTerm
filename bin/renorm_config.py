@@ -144,6 +144,65 @@ class Catalog:
         return (set(self.core) | self.feature_tools(config, platform)
                 | self.component_tools(config) | self.language_runtime(config))
 
+    def feature_links(self, platform, config=None):
+        """Map tools to features, optionally limited to configured-On features."""
+        result = {}
+        for identifier, feature in self.features.items():
+            if not self.feature_applies(feature, platform):
+                continue
+            if config is not None and (config.get("features") or {}).get(identifier) is not True:
+                continue
+            for tool in feature.get("tools", []):
+                result.setdefault(tool, []).append(
+                    {"id": identifier, "name": feature["name"]})
+        return result
+
+    def component_links(self, platform, config=None):
+        """Map tools to language components, optionally limited to configured-On roles."""
+        result = {}
+        for identifier, language in self.languages.items():
+            for role, tools in language.get("components", {}).items():
+                if (config is not None
+                        and ((config.get("languages") or {}).get(identifier) or {}).get(role) is not True):
+                    continue
+                for tool in tools:
+                    result.setdefault(tool, []).append({
+                        "language": identifier, "language_name": language["name"],
+                        "role": role, "label": f"{language['name']} {role.upper()}",
+                    })
+        return result
+
+    def links(self, platform, config=None):
+        """Return the single feature/component/usage relationship view."""
+        return {"features": self.feature_links(platform, config),
+                "components": self.component_links(platform, config),
+                "usage": self.tool_usage(config, platform)}
+
+    def runtime_closure(self, names):
+        """Return the transitive Mason runtime closure for the given tools."""
+        result = set(names)
+        pending = [name for name in result if name in self.mason]
+        while pending:
+            package = pending.pop()
+            for name in (self.mason.get(package) or {}).get("runtime", ()):
+                if name in result:
+                    continue
+                result.add(name)
+                if name in self.mason:
+                    pending.append(name)
+        return result
+
+    def runtime_dependents(self, names):
+        """Return Mason packages that transitively declare one of ``names``."""
+        result, pending = set(), list(names)
+        while pending:
+            current = pending.pop()
+            for package, info in self.mason.items():
+                if current in info.get("runtime", []) and package not in result:
+                    result.add(package)
+                    pending.append(package)
+        return result
+
     def preset_config(self, name):
         if name not in self.presets:
             raise RuntimeError(f"Unknown installation preset: {name}")
@@ -228,7 +287,7 @@ class Catalog:
         "systemd-run": "Linux integration",
     }
 
-    def tool_usage(self, config):
+    def tool_usage(self, config=None, platform=None):
         usage = {}
 
         def add(tool, label):
@@ -239,10 +298,22 @@ class Catalog:
         for tool in self.core:
             if tool in self.CORE_USAGE:
                 add(tool, self.CORE_USAGE[tool])
-        for identifier in self.enabled_features(config):
-            for tool in self.features[identifier].get("tools", []):
-                add(tool, self.features[identifier]["name"])
-        components = self.enabled_components(config)
+        for tool in self.install:
+            add(tool, "Installation toolchain")
+        if config is None:
+            features = self.features.values()
+            components = {
+                identifier: set(language.get("components", {}))
+                for identifier, language in self.languages.items()
+            }
+        else:
+            features = [self.features[identifier] for identifier in self.enabled_features(config)]
+            components = self.enabled_components(config)
+        for feature in features:
+            if platform is not None and not self.feature_applies(feature, platform):
+                continue
+            for tool in feature.get("tools", []):
+                add(tool, feature["name"])
         for identifier, roles in components.items():
             for role in sorted(roles):
                 tools = self.languages[identifier].get("components", {}).get(role, [])

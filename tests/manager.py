@@ -789,6 +789,34 @@ Keep manually installed Mason packages: ruff
         for reason, label in cases.items():
             self.assertEqual(renorm_maintenance.update_change_label(reason), label)
 
+    def test_application_upgrade_and_rollback_have_distinct_actions(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.section = ("maintenance", "update")
+        ui.deployment = {"owner": "renormterm"}
+        ui._update_selected = set()
+        ui.plan_cache["update"] = ({
+            "refresh_private": [], "missing_core": [], "missing_optional": [],
+            "blocked": [], "plugins_sync": False, "mason_selection": [],
+            "versions": {}, "reasons": {},
+        }, None)
+        blocks = ui._maintenance_update_blocks()
+        upgrade = next(block for block in blocks
+                       if block.get("label") == "Application Upgrade")
+        rollback = next(block for block in blocks
+                        if block.get("label") == "Application Rollback")
+        self.assertNotEqual(ui._block_id(upgrade), ui._block_id(rollback))
+        self.assertEqual(upgrade["payload"]["sub"], "upgrade")
+        self.assertEqual(rollback["payload"]["sub"], "rollback")
+        with patch.object(ui, "_text_view") as view:
+            ui._run_action(upgrade["payload"])
+            ui._run_action(rollback["payload"])
+        self.assertEqual(view.call_args_list[0].args[0], "Application upgrade")
+        self.assertIn("renorm manage upgrade --dry-run", view.call_args_list[0].args[1][1][1])
+        self.assertEqual(view.call_args_list[1].args[0], "Application rollback")
+        self.assertIn("renorm manage rollback --dry-run", view.call_args_list[1].args[1][1][1])
+
     def test_update_page_lists_missing_core_and_optional_tools(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
@@ -2830,6 +2858,51 @@ Keep manually installed Mason packages: ruff
                       and row["payload"]["kind"] == "language")
         self.assertEqual(python["state"], "mixed")
 
+    def test_features_load_validation_when_entered_directly(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.section = ("features", "preview")
+        ui._async_reads = True
+        ui.stage["features"]["pdf_preview"] = True
+        ui._inventory = lambda: {"by_name": {}}
+        report = {"validation": {
+            "features": {"pdf_preview": False, "image_preview": True},
+            "components": {},
+            "tools": {
+                "termpdf": {"ok": False, "error": "requires >= 0.5.0"},
+                "timg": {"ok": True, "error": ""},
+            },
+        }}
+        with patch.object(renorm_maintenance, "status", return_value=report) as status:
+            rows = ui._section_rows()
+            self.assertTrue(any("Loading" in block.get("text", "") for block in rows))
+            self.assertIsNotNone(ui._query)
+            ui._query[2].result(timeout=2)
+            rows = ui._section_rows()
+        status.assert_called_once()
+        pdf = next(row for row in rows
+                   if (row.get("payload") or {}).get("id") == "pdf_preview")
+        image = next(row for row in rows
+                     if (row.get("payload") or {}).get("id") == "image_preview")
+        self.assertEqual(pdf["right"], "Unavailable (incompatible)")
+        self.assertEqual(pdf["right_role"], "hint")
+        self.assertEqual(image["right"], "Available")
+        self.assertEqual(image["right_role"], "success")
+
+    def test_features_show_not_checked_without_validation_evidence(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.section = ("features", "preview")
+        ui.status = {"validation": {"features": {}, "components": {}, "tools": {}}}
+        ui.stage["features"]["pdf_preview"] = True
+        rows = ui._feature_blocks()
+        pdf = next(row for row in rows
+                   if (row.get("payload") or {}).get("id") == "pdf_preview")
+        self.assertEqual(pdf["right"], "Not checked")
+        self.assertEqual(pdf["right_role"], "hint")
+
     def test_feature_rows_explain_missing_optional_dependencies_neutrally(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
@@ -2839,31 +2912,69 @@ Keep manually installed Mason packages: ruff
             "features": {"pdf_preview": False, "image_preview": True},
             "components": {},
             "tools": {
-                "termpdf": {"ok": False, "error": "requires >= 0.5.0"},
-                "timg": {"ok": True, "error": ""},
+                "termpdf": {"ok": False, "error": "requires >= 0.5.0",
+                            "status": "incompatible"},
+                "timg": {"ok": True, "error": "", "status": "available"},
             },
         }}
+        ui._inventory = lambda: {"by_name": {}}
         rows = ui._feature_blocks()
         pdf = next(row for row in rows
                    if (row.get("payload") or {}).get("id") == "pdf_preview")
-        self.assertIn("termpdf: requires >= 0.5.0", pdf["detail"])
+        self.assertIn("Incompatible: termpdf", pdf["detail"])
         self.assertNotEqual(pdf.get("role"), "warning")
-        self.assertEqual(pdf["right"], "Unavailable")
+        self.assertEqual(pdf["right"], "Unavailable (incompatible)")
         image = next(row for row in rows
                      if (row.get("payload") or {}).get("id") == "image_preview")
         self.assertNotIn("Unavailable", image["detail"])
-        self.assertEqual(image["right"], "")
+        self.assertEqual(image["right"], "Available")
         ui.stage["features"]["pdf_preview"] = False
         pdf = next(row for row in ui._feature_blocks()
                    if (row.get("payload") or {}).get("id") == "pdf_preview")
         self.assertEqual(pdf["state"], "off")
-        self.assertEqual(pdf["right"], "")
-        self.assertNotIn("termpdf:", pdf["detail"])
+        self.assertEqual(pdf["right"], "Off")
+        self.assertNotIn("Incompatible", pdf["detail"])
         typst = next(row for row in ui._feature_blocks()
                      if (row.get("payload") or {}).get("id") == "typst_preview")
-        self.assertEqual(typst["right"], "Unavailable")
-        self.assertIn("tinymist: not validated yet", typst["detail"])
-        self.assertIn("termpdf: requires >= 0.5.0", typst["detail"])
+        self.assertEqual(typst["right"], "Unavailable (incompatible)")
+        self.assertIn("Incompatible: termpdf", typst["detail"])
+        self.assertIn("Not checked: tinymist", typst["detail"])
+
+    def test_feature_rows_show_activation_pending_and_concise_reasons(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.section = ("features", "preview")
+        ui.stage["features"]["pdf_preview"] = True
+        ui.stage["features"]["typst_preview"] = True
+        ui.status = {"validation": {"features": {}, "components": {}, "tools": {
+            "termpdf": {"ok": False, "status": "missing", "target": None},
+            "tinymist": {"ok": False, "status": "missing", "target": None},
+        }}}
+        ui._inventory = lambda: {"by_name": {
+            "termpdf": {"activation_pending": True},
+            "tinymist": {"activation_pending": False},
+        }}
+        rows = ui._feature_blocks()
+        pdf = next(row for row in rows
+                   if (row.get("payload") or {}).get("id") == "pdf_preview")
+        self.assertEqual(pdf["right"], "Unavailable (activation pending)")
+        self.assertIn("Activation pending: termpdf", pdf["detail"])
+        typst = next(row for row in rows
+                     if (row.get("payload") or {}).get("id") == "typst_preview")
+        self.assertEqual(typst["right"], "Unavailable (not installed)")
+        self.assertIn("Missing: tinymist", typst["detail"])
+
+        ui._inventory = lambda: {"by_name": {}}
+        ui.status = {"validation": {"features": {}, "components": {}, "tools": {
+            "termpdf": {"ok": False, "status": "incompatible", "target": "/bad"},
+            "tinymist": {"ok": False, "status": "missing", "target": None},
+        }}}
+        typst = next(row for row in ui._feature_blocks()
+                     if (row.get("payload") or {}).get("id") == "typst_preview")
+        self.assertEqual(typst["right"], "Unavailable (incompatible)")
+        self.assertIn("Incompatible: termpdf", typst["detail"])
+        self.assertIn("Missing: tinymist", typst["detail"])
 
     def test_feature_component_and_language_details_show_effective_availability(self):
         from renorm_manager_ui import ManagerUI
@@ -2881,12 +2992,12 @@ Keep manually installed Mason packages: ruff
         ui.stage["features"]["pdf_preview"] = True
         text = "\n".join(block.get("text", "")
                          for block in ui._feature_detail_blocks("pdf_preview"))
-        self.assertIn("On · Unavailable", text)
-        self.assertIn("termpdf: requires >= 0.5.0", text)
+        self.assertIn("Unavailable (incompatible)", text)
+        self.assertIn("Incompatible: termpdf", text)
         ui.stage["features"]["image_preview"] = True
         text = "\n".join(block.get("text", "")
                          for block in ui._feature_detail_blocks("image_preview"))
-        self.assertIn("On · Available", text)
+        self.assertIn("Available", text)
         ui.stage["features"]["pdf_preview"] = False
         text = "\n".join(block.get("text", "")
                          for block in ui._feature_detail_blocks("pdf_preview"))
@@ -2894,15 +3005,18 @@ Keep manually installed Mason packages: ruff
         self.assertNotIn("Unavailable", text)
 
         ui.stage["languages"]["toml"] = {"lsp": True, "formatter": True}
-        text = "\n".join(block.get("text", "")
-                         for block in ui._component_detail_blocks("toml", "formatter"))
-        self.assertIn("On · Unavailable", text)
-        self.assertIn("taplo: incompatible version", text)
+        blocks = ui._component_detail_blocks("toml", "formatter")
+        text = "\n".join(block.get("text", "") for block in blocks)
+        self.assertIn("Unavailable (incompatible)", text)
+        self.assertIn("Incompatible: taplo", text)
+        toggle = next(block for block in blocks
+                      if (block.get("payload") or {}).get("action") == "toggle-component")
+        self.assertEqual(toggle["payload"]["role"], "formatter")
         rows = ui._language_detail_blocks("toml")
         formatter = next(row for row in rows
                          if (row.get("payload") or {}).get("role") == "formatter")
-        self.assertEqual(formatter["right"], "Unavailable")
-        self.assertIn("taplo: incompatible version", formatter["detail"])
+        self.assertEqual(formatter["right"], "Unavailable (incompatible)")
+        self.assertIn("Incompatible: taplo", formatter["detail"])
 
     def test_lsp_formatter_backend_and_dependency_are_visible(self):
         from renorm_manager_ui import ManagerUI
@@ -2927,13 +3041,13 @@ Keep manually installed Mason packages: ruff
         ui.stage["languages"]["c"]["lsp"] = False
         rows = ui._feature_blocks()
         formatter = component("c", "formatter")
-        self.assertIn("C/C++ Language Server is Off", formatter["detail"])
+        self.assertIn("Required: C/C++ Language Server is Off", formatter["detail"])
         self.assertNotEqual(formatter.get("role"), "warning")
 
         latex = next(row for row in rows
                      if (row.get("payload") or {}).get("kind") == "language"
                      and row["payload"].get("id") == "latex")
-        self.assertEqual(latex["right"], "3/3 enabled")
+        self.assertEqual(latex["right"], "3/3 on · not checked")
 
 
     def package_record(self, name="texlab", **values):
@@ -2947,7 +3061,8 @@ Keep manually installed Mason packages: ruff
             "status_label": "Not Installed", "retained": False,
             "retained_applied": False, "retained_manual": False,
             "unverified": False, "policy_satisfied": False,
-            "policy_pending": False, "provider_active": False,
+            "policy_pending": False, "activation_pending": False,
+            "provider_active": False,
             "actual_provider": None, "planned_provider": None,
             "needs_update": False, "refresh_label": None, "refresh_reason": None,
             "damaged": False, "missing": False, "unused": False,
@@ -2992,6 +3107,28 @@ Keep manually installed Mason packages: ruff
                    if block.get("type") == "action"]
         self.assertIn("Uninstall Package", actions)
         self.assertNotIn("Install", actions)
+
+    def test_package_detail_explains_compatible_inactive_provider(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        shared = {"source": "shared", "backend": "External", "ownership": "user",
+                  "version": "chktex 1.7.8", "path": "/shared/chktex",
+                  "installation": "/shared/chktex", "ready": True, "active": False}
+        record = self.package_record(
+            name="chktex", label="ChkTeX", installed=True, compatible=True,
+            evidence=True, source="shared", backend="External", ownership="user",
+            path="/shared/chktex", version="chktex 1.7.8",
+            status="activation", status_label="Activation pending",
+            activation_pending=True, candidates=[shared],
+            policy={"configured": "shared", "effective": "shared", "explicit": False,
+                    "exception": None, "capabilities": {}, "options": ["shared"]})
+        ui._inventory = lambda: {"by_name": {"chktex": record}, "packages": [record]}
+        ui.detail = {"kind": "package", "name": "chktex"}
+        text = "\n".join(block.get("text", "") for block in ui._detail_blocks())
+        self.assertIn("Activation pending", text)
+        self.assertIn("compatible provider is installed but not active", text)
+        self.assertNotIn("Repair or install", text)
 
     def test_package_actions_follow_install_and_repair_state(self):
         from renorm_manager_ui import ManagerUI
@@ -3067,6 +3204,65 @@ Keep manually installed Mason packages: ruff
                 patch.object(ui, "_set_notice") as notice:
             ui._config_review()
         self.assertEqual(notice.call_args.args[0], "Configuration applied")
+
+    def test_application_upgrade_and_rollback_mouse_actions_are_independent(self):
+        import curses
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.section = ("maintenance", "update")
+        ui.deployment = {"owner": "renormterm"}
+        ui._update_selected = set()
+        ui.plan_cache["update"] = ({
+            "refresh_private": [], "missing_core": [], "missing_optional": [],
+            "blocked": [], "plugins_sync": False, "mason_selection": [],
+            "versions": {}, "reasons": {},
+        }, None)
+        blocks = ui._maintenance_update_blocks()
+        upgrade = next(index for index, block in enumerate(blocks)
+                       if block.get("label") == "Application Upgrade")
+        rollback = next(index for index, block in enumerate(blocks)
+                        if block.get("label") == "Application Rollback")
+        ui._screen = FakeScreen()
+        ui.styles = {name: 0 for name in (
+            "body", "title", "hint", "error", "border", "selected",
+            "selected_warning", "warning", "success", "selected_title",
+            "button", "button_warning", "button_disabled", "configured")}
+        ui.views[ui._view_key()] = {"index": 0, "offset": 0}
+        ui._draw_blocks(0, 0, 80, 20, blocks)
+        upgrade_y = next(y for y, index in ui._row_positions.items() if index == upgrade)
+        rollback_y = next(y for y, index in ui._row_positions.items() if index == rollback)
+        with patch.object(ui, "_text_view") as view:
+            ui._current_state()["index"] = upgrade
+            ui._get_mouse = lambda: (0, 40, upgrade_y, 0, curses.BUTTON1_CLICKED)
+            ui._mouse()
+            ui._current_state()["index"] = rollback
+            ui._get_mouse = lambda: (0, 40, rollback_y, 0, curses.BUTTON1_CLICKED)
+            ui._mouse()
+        self.assertEqual([call.args[0] for call in view.call_args_list],
+                         ["Application upgrade", "Application rollback"])
+
+    def test_focused_action_highlights_only_the_actionable_label(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.section = ("maintenance", "update")
+        ui.focus = "content"
+        ui.styles = {name: name for name in (
+            "body", "title", "hint", "error", "border", "selected", "selected_title",
+            "selected_warning", "warning", "success", "button", "button_warning",
+            "button_disabled", "configured")}
+        ui._screen = FakeScreen()
+        ui._fill = lambda *args: None
+        seen = []
+        ui._put_line = lambda y, x, line, role, width, active=False: seen.append((y, active))
+        blocks = [ui._block("action", label="Application Upgrade", action="application-lifecycle",
+                            sub="upgrade", detail="Review and apply from an external terminal."),
+                  ui._block("action", label="Application Rollback", action="application-lifecycle",
+                            sub="rollback", detail="Restore the previous compatible application.")]
+        ui.views[ui._view_key()] = {"index": 0, "offset": 0}
+        ui._draw_blocks(0, 0, 80, 20, blocks)
+        self.assertEqual([active for _y, active in seen if active], [True])
 
     def test_action_buttons_use_padding_and_distinct_states(self):
         from renorm_manager_ui import ManagerUI
@@ -3370,7 +3566,7 @@ print(curses.wrapper(check), flush=True)
         client = Frontend([sys.executable, "-B", str(ROOT / "bin/renorm"),
                            "manage", "--direct"], env)
         self.addCleanup(client.cleanup)
-        self.assertTrue(self.wait_for(client, b"Storage"))
+        self.assertTrue(self.wait_for(client, b"View installation details"))
         fcntl.ioctl(client.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
         os.kill(client.pid, signal.SIGWINCH)
         time.sleep(0.5)
@@ -3408,10 +3604,9 @@ print(curses.wrapper(check), flush=True)
         client = Frontend([sys.executable, "-B", str(ROOT / "bin/renorm"), "_manager"], env)
         self.addCleanup(client.cleanup)
         self.assertTrue(self.wait_for(client, b"RenormTerm Manager"))
-        for key in (b"2", b" "):
-            os.write(client.fd, key)
-            time.sleep(0.3)
-            client.drain()
+        os.write(client.fd, b"2")
+        self.assertTrue(self.wait_for(client, b"Python"))
+        os.write(client.fd, b" ")
         self.assertTrue(self.wait_for(client, b"change(s)", 5))
         os.write(client.fd, b"q")
         self.assertTrue(self.wait_for(client, b"Apply changes before closing"))

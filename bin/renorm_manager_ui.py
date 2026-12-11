@@ -516,7 +516,8 @@ class ManagerUI:
         self.styles["ok"] = self.styles["title"]
         self.styles["button"] = self.styles["selected"]
         self.styles["button_warning"] = self.styles["selected_warning"]
-        self.styles["button_disabled"] = self.styles["hint"]
+        self.styles["button_disabled"] = self.styles["selected"] | curses.A_DIM
+        self.styles["configured"] = self.styles["button"]
         background = palette["body"][1]
         colors = getattr(curses, "COLORS", 0)
         if getattr(curses, "has_colors", lambda: False)():
@@ -535,7 +536,14 @@ class ManagerUI:
                 self.styles["selected_title"] = curses.color_pair(len(palette) + 3)
             except curses.error:
                 self.styles["selected_title"] = self.styles["selected"]
-        self.styles["configured"] = self.styles.get("success", self.styles["title"])
+            for offset, (name, foreground) in enumerate((
+                    ("configured", success), ("button_disabled", palette["hint"][0])), 4):
+                try:
+                    curses.init_pair(len(palette) + offset, foreground,
+                                     palette["selected"][1])
+                    self.styles[name] = curses.color_pair(len(palette) + offset)
+                except curses.error:
+                    self.styles[name] = self.styles["button"]
 
     # -- notifications and data -------------------------------------------
 
@@ -631,20 +639,8 @@ class ManagerUI:
             result["overrides"][name] = None
         return result
 
-    def _tool_entries(self, config):
-        data = self._status(config)
-        if not data:
-            return {}, []
-        entries = {item["name"]: dict(item, _source="tool") for item in data.get("tools", [])}
-        for item in data.get("mason", {}).get("required_detail", []):
-            entries.setdefault(item["name"], dict(item, _source="mason"))
-        return entries, list(entries)
-
     def _required(self, config):
         return self.catalog.runtime_tools(config, self.platform)
-
-    def _usage(self, config):
-        return self.catalog.tool_usage(config)
 
     def _disk_sizes(self):
         if self.sizes is not None:
@@ -1237,17 +1233,82 @@ class ManagerUI:
     def _feature_state(self, identifier):
         return bool(self.stage["features"].get(identifier))
 
+    def _validation_results(self):
+        status = self._status() or {}
+        return ((status.get("validation") or {}).get("tools") or {})
+
     def _availability(self):
-        validation = (self.status or {}).get("validation") or {}
-        results = validation.get("tools") or {}
+        results = self._validation_results()
         if not results:
             return None
         return renorm_validation.feature_status(
             self.catalog, self.stage, results, self.platform)
 
+    def _availability_status(self, available, enabled, tools, required=()):
+        if not enabled:
+            return "Off", "", "hint"
+        if available is None:
+            reason = ("Required: " + ", ".join(required) + " is Off") if required else ""
+            return "Not checked", reason, "hint"
+        results = self._validation_results()
+        records = ((self._inventory() or {}).get("by_name") or {}
+                   if available is False or self._inventory_cache is not None else {})
+        missing, incompatible, unchecked, activation = [], [], [], []
+        for tool in tools:
+            record = records.get(tool) or {}
+            if record.get("activation_pending") and tool not in activation:
+                activation.append(tool)
+            result = results.get(tool)
+            if result is None:
+                if tool not in unchecked:
+                    unchecked.append(tool)
+                continue
+            if result.get("ok"):
+                continue
+            status = result.get("status")
+            error = str(result.get("error") or "").lower()
+            incompatible_hint = any(token in error for token in (
+                "incompatible", "requires", "version", "interface", "behavior"))
+            if result.get("unverified") or status in ("not-checked", "not_checked", "unverified"):
+                bucket = unchecked
+            elif status in ("missing", "not-installed") or (
+                    result.get("target") is None and not incompatible_hint
+                    and status not in ("incompatible", "invalid-private")):
+                bucket = missing
+            else:
+                bucket = incompatible
+            if tool not in bucket:
+                bucket.append(tool)
+        if available is True and not activation:
+            return "Available", "", "success"
+        hard_missing = [tool for tool in missing if tool not in activation]
+        hard_incompatible = [tool for tool in incompatible if tool not in activation]
+        if activation and not hard_missing and not hard_incompatible:
+            label = "Unavailable (activation pending)"
+        elif hard_incompatible:
+            label = "Unavailable (incompatible)"
+        elif hard_missing:
+            label = "Unavailable (not installed)"
+        elif unchecked:
+            return "Not checked", "", "hint"
+        else:
+            # A required feature can be Off without any missing package.
+            label = "Unavailable (not installed)"
+        reasons = []
+        if required:
+            reasons.append("Required: " + ", ".join(required) + " is Off")
+        if missing:
+            reasons.append("Missing: " + ", ".join(missing))
+        if incompatible:
+            reasons.append("Incompatible: " + ", ".join(incompatible))
+        if activation:
+            reasons.append("Activation pending: " + ", ".join(activation))
+        if unchecked:
+            reasons.append("Not checked: " + ", ".join(unchecked))
+        return label, "; ".join(reasons), "hint"
+
     def _tool_dependency_issues(self, tools, pending=False):
-        validation = (self.status or {}).get("validation") or {}
-        results = validation.get("tools") or {}
+        results = self._validation_results()
         missing = []
         for tool in tools:
             result = results.get(tool)
@@ -1261,50 +1322,6 @@ class ManagerUI:
     @staticmethod
     def _dependency_detail(missing):
         return (" — " + "; ".join(missing)) if missing else ""
-
-    def _feature_dependency_detail(self, identifier):
-        available = self._availability()
-        if available is not None and available[0].get(identifier) is True:
-            return ""
-        feature = self.catalog.features[identifier]
-        features = available[0] if available is not None else {}
-        missing = self._tool_dependency_issues(feature.get("tools", []),
-                                               pending=available is not None)
-        for required in feature.get("requires", []):
-            name = self.catalog.features[required]["name"]
-            if not self._feature_state(required):
-                missing.append(name + " is Off")
-            elif features.get(required) is False:
-                missing.append(name + " is unavailable")
-        return self._dependency_detail(missing)
-
-    def _component_dependency_detail(self, identifier, role):
-        available = self._availability()
-        if (available is not None
-                and (available[1].get(identifier) or {}).get(role) is True):
-            return ""
-        language = self.catalog.languages[identifier]
-        values = self.stage["languages"].get(identifier, {})
-        components = available[1] if available is not None else {}
-        missing = self._tool_dependency_issues(
-            language.get("components", {}).get(role, []),
-            pending=available is not None)
-        for required in self.catalog.component_requires(identifier, role):
-            name = f"{language['name']} {self._role_name(required)}"
-            if not values.get(required, True):
-                missing.append(name + " is Off")
-            elif (components.get(identifier) or {}).get(required) is False:
-                missing.append(name + " is unavailable")
-        return self._dependency_detail(missing)
-
-    def _used_by(self, tools):
-        usage = self._usage(self.stage)
-        names = []
-        for tool in tools:
-            for item in usage.get(tool, []):
-                if item not in names:
-                    names.append(item)
-        return ", ".join(names)
 
     def _feature_blocks(self):
         sub = self.section[1]
@@ -1321,18 +1338,21 @@ class ManagerUI:
                          "off" if not any(enabled) else "mixed")
                 expanded = identifier in self.expanded_languages
                 count = sum(1 for value in enabled if value)
-                unavailable = 0
+                available_count = 0
                 if availability is not None:
-                    unavailable = sum(
+                    available_count = sum(
                         1 for role, value in zip(roles, enabled) if value
-                        and not availability[1].get(identifier, {}).get(role))
-                right = f"{count}/{len(roles)} enabled"
-                if unavailable:
-                    right += f" · {unavailable} unavailable"
+                        and availability[1].get(identifier, {}).get(role))
+                    right = (f"{count}/{len(roles)} on · {available_count}/{count} available"
+                             if count else f"0/{len(roles)} on")
+                    right_role = "success" if count and available_count == count else "hint"
+                else:
+                    right = f"{count}/{len(roles)} on · not checked"
+                    right_role = "hint"
                 blocks.append(self._block(
                     "check", state=state, label=language["name"],
                     prefix=self._glyph("▾", "v") if expanded else self._glyph("▸", ">"),
-                    right=right,
+                    right=right, right_role=right_role,
                     payload={"kind": "language", "id": identifier},
                     staged=any(name.startswith(language["name"] + " ")
                                for name in staged_components)))
@@ -1344,16 +1364,21 @@ class ManagerUI:
                         if role == "formatter":
                             backend = self.catalog.component_backend(identifier, role)
                             detail += " (LSP)" if backend == "lsp" else " (CLI)"
-                        right = ""
-                        if value:
-                            detail += self._component_dependency_detail(identifier, role)
-                            if (availability is not None
-                                    and not availability[1].get(identifier, {}).get(role)):
-                                right = "Unavailable"
+                        available = (None if availability is None else
+                                     bool((availability[1].get(identifier) or {}).get(role)))
+                        required = [
+                            language["name"] + " " + self._role_name(required_role)
+                            for required_role in self.catalog.component_requires(identifier, role)
+                            if not bool(self.stage["languages"].get(identifier, {}).get(required_role, True))
+                        ]
+                        right, reason, right_role = self._availability_status(
+                            available, value, tools, required)
+                        if value and reason:
+                            detail += " — " + reason
                         blocks.append(self._block(
                             "check", state="on" if value else "off",
                             label=self._role_name(role), detail=detail, right=right,
-                            indent=2,
+                            right_role=right_role, indent=2,
                             payload={"kind": "component", "id": identifier, "role": role},
                             staged=f"{language['name']} {role.upper()}" in staged_components))
         else:
@@ -1363,14 +1388,21 @@ class ManagerUI:
                     continue
                 enabled = self._feature_state(identifier)
                 detail = ", ".join(feature.get("tools", []))
-                right = ""
-                if enabled:
-                    detail += self._feature_dependency_detail(identifier)
-                    if availability is not None and not availability[0].get(identifier):
-                        right = "Unavailable"
+                available = (None if availability is None
+                             else bool(availability[0].get(identifier)))
+                required = [
+                    self.catalog.features[required_id]["name"]
+                    for required_id in feature.get("requires", [])
+                    if not self._feature_state(required_id)
+                ]
+                right, reason, right_role = self._availability_status(
+                    available, enabled, feature.get("tools", []), required)
+                if enabled and reason:
+                    detail += " — " + reason
                 blocks.append(self._block(
                     "check", state="on" if enabled else "off",
                     label=feature["name"], detail=detail, right=right,
+                    right_role=right_role,
                     payload={"kind": "feature", "id": identifier},
                     staged=feature["name"] in staged_features))
         return blocks
@@ -1420,9 +1452,8 @@ class ManagerUI:
             "policy": {"configured": policy, "effective": policy, "explicit": False,
                        "exception": None, "options": ["private", "shared"], "capabilities": {}},
             "candidates": report.get("candidates", []),
-            "runtime_dependencies": [], "dependents": [], "features": [], "components": [],
-            "used_by": ["RenormTerm launcher"], "used_by_applied": ["RenormTerm launcher"],
-            "used_by_staged": ["RenormTerm launcher"],
+            "runtime_dependencies": [], "dependents": [],
+            "used_by": ["RenormTerm launcher"],
             "missing": not installed, "unused": False, "damaged": False,
             "policy_incompatible": False, "needs_update": False, "duplicate": False,
             "needs_attention": not installed,
@@ -1587,8 +1618,9 @@ class ManagerUI:
         if self.deployment["owner"] == "renormterm":
             blocks.extend([
                 self._block("action", label="Application Upgrade", action="application-lifecycle",
-                            detail="Review and apply from an external terminal."),
+                            sub="upgrade", detail="Review and apply from an external terminal."),
                 self._block("action", label="Application Rollback", action="application-lifecycle",
+                            sub="rollback",
                             detail="Restore the previous compatible application from an external terminal."),
                 self._block("section", text="Runtime Update"),
             ])
@@ -1781,6 +1813,7 @@ class ManagerUI:
 
     def _finish_duplicate_validation(self, summary):
         self._duplicate_pending = False
+        self._rows_cache.clear()
         summary = summary or {}
         if summary.get("error"):
             self._set_notice("Candidate validation failed: " + summary["error"], "warning")
@@ -2009,7 +2042,7 @@ class ManagerUI:
                     "warning": "selected_warning",
                     "button": "selected_title",
                     "button_warning": "selected_warning",
-                    "button_disabled": "hint",
+                    "button_disabled": "button_disabled",
                     "configured": "selected_title",
                 }.get(segment_role, "selected")
             self._put(y, x + column, shown, segment_role)
@@ -2075,7 +2108,7 @@ class ManagerUI:
             if block.get("right"):
                 title += "  ·  " + str(block["right"])
             rule = self._glyph("─", "-") * max(0, min(width, 48))
-            lines = [("", "body"), (rule, "border"), (title, "title")]
+            lines = [(rule, "border"), (title, "title")]
             if block.get("note"):
                 lines.extend((line, "hint")
                              for line in self._word_wrap(block["note"], max(1, width)))
@@ -2152,6 +2185,7 @@ class ManagerUI:
                 line += prefix + " "
             line += mark + " " + label
             right = block.get("right") or ""
+            right_role = block.get("right_role", "hint")
             staged = bool(block.get("staged"))
             target = min(width, 80)
             if staged:
@@ -2159,21 +2193,23 @@ class ManagerUI:
                 used = display_width(line) + 2
                 if right and used + display_width(right) + 2 <= target:
                     segments.append((" " * (target - used - display_width(right)), role))
-                    segments.append((right, "hint"))
+                    segments.append((right, right_role))
                 elif right:
                     segments = [(line, role), (" " + self._glyph("●", "*"), "warning")]
                 lines = [(segments, role)]
                 if right and used + display_width(right) + 2 > target:
                     lines.append(([(" " * (block.get("indent", 0) + 6), "body"),
-                                   (right, "hint")], "hint"))
+                                   (right, right_role)], right_role))
             else:
                 lines = [(line, role)]
                 if right:
                     if display_width(line) + display_width(right) + 2 <= target:
-                        lines[0] = (line + " " * (target - display_width(line)
-                                                  - display_width(right)) + right, role)
+                        lines[0] = ([(line + " " * (target - display_width(line)
+                                                    - display_width(right)), role),
+                                     (right, right_role)], role)
                     else:
-                        lines.append((" " * (block.get("indent", 0) + 6) + right, "hint"))
+                        lines.append(([(" " * (block.get("indent", 0) + 6), "body"),
+                                       (right, right_role)], right_role))
             if block.get("detail"):
                 prefix = " " * (block.get("indent", 0) + 6)
                 lines.extend((prefix + detail_line, "hint") for detail_line in
@@ -2469,6 +2505,10 @@ class ManagerUI:
                 state["index"] = self._nearest_selectable(selectable, state["index"])
         narrow = not self._wide(self._screen.getmaxyx()[1])
         rendered = [self._display_block(block, width, narrow) for block in blocks]
+        for index in range(len(rendered) - 1):
+            if (blocks[index].get("type") == "action"
+                    and blocks[index + 1].get("type") == "action"):
+                rendered[index].append(("", "body"))
         sticky = next((index for index, block in enumerate(blocks) if block.get("sticky")), None)
         if sticky is not None and top + len(rendered[sticky]) < bottom:
             for line, role in rendered[sticky]:
@@ -2502,15 +2542,18 @@ class ManagerUI:
             block = blocks[index]
             active = self.focus == "content" and index == state.get("index") and block.get("payload")
             lines = rendered[index]
+            active_lines = (1 if active and block.get("type") == "action"
+                            and block.get("detail") else len(lines))
             if active:
-                for offset in range(min(len(lines), bottom - y)):
+                for offset in range(min(active_lines, bottom - y)):
                     self._fill(y + offset, x, width, "selected")
                 if x >= 2:
                     self._put(y, x - 2, self._glyph("›", ">"), "title")
             for offset, (line, role) in enumerate(lines):
                 if y + offset >= bottom:
                     break
-                self._put_line(y + offset, x, line, role, width, active)
+                self._put_line(y + offset, x, line, role, width,
+                               active and offset < active_lines)
                 self._row_positions[y + offset] = index
             y += len(lines)
             index += 1
@@ -2910,10 +2953,15 @@ class ManagerUI:
         elif action == "maintenance-action":
             self._maintenance_action(payload["sub"])
         elif action == "application-lifecycle":
-            self._text_view("Application lifecycle", [
+            if payload.get("sub") == "rollback":
+                title = "Application rollback"
+                command = "renorm manage rollback --dry-run"
+            else:
+                title = "Application upgrade"
+                command = "renorm manage upgrade --dry-run"
+            self._text_view(title, [
                 ("body", "Close RenormTerm workspaces and use an external terminal."),
-                ("body", "renorm manage upgrade --dry-run"),
-                ("body", "renorm manage rollback --dry-run"),
+                ("body", command),
                 ("body", "Remove --dry-run to apply the reviewed switch."),
             ])
         elif action == "diagnostics-output":
@@ -3233,8 +3281,9 @@ class ManagerUI:
             return self._python_detail_blocks()
         status = record["status"]
         role = {"missing": "warning", "damaged": "error", "policy": "warning",
-                "update": "warning", "not-installed": "hint", "unused": "hint",
-                "unverified": "warning", "installed": "ok"}.get(status, "hint")
+                "activation": "note", "update": "warning", "not-installed": "hint",
+                "unused": "hint", "unverified": "warning", "installed": "ok"}.get(
+                    status, "hint")
         text = record["status_label"]
         blocks = [self._status_block(text, role)]
         policy = record["policy"]
@@ -3328,6 +3377,10 @@ class ManagerUI:
             blocks.append(self._status_block(
                 f"The installed provider does not satisfy the {effective} policy. "
                 "Repair or install the required provider.", "warning"))
+        elif record.get("activation_pending"):
+            blocks.append(self._status_block(
+                "A compatible provider is installed but not active. Safe activation "
+                "is pending; no repair is required.", "note"))
         if record.get("damaged") and record.get("error"):
             blocks.append(self._status_block(record["error"], "warning"))
         if record.get("unverified"):
@@ -3347,23 +3400,7 @@ class ManagerUI:
             for label in used_by:
                 blocks.append(self._block("text", text="  " + label))
         else:
-            blocks.append(self._block("text",
-                                      text="  Not used by the current or staged configuration."))
-        features = [item["name"] for item in
-                    record.get("catalog_features", record.get("features", []))]
-        components = [item["label"] for item in
-                      record.get("catalog_components", record.get("components", []))]
-        used_plain = {label.removesuffix(" (staged)").removesuffix(" (current)")
-                      for label in used_by}
-        extra_features = [label for label in features if label not in used_plain]
-        extra_components = [label for label in components if label not in used_plain]
-        if extra_features or extra_components:
-            related = []
-            if extra_features:
-                related.append(("Features", ", ".join(extra_features)))
-            if extra_components:
-                related.append(("Language", ", ".join(extra_components)))
-            blocks.append(self._block("kv_grid", groups=[{"title": "Related", "pairs": related}]))
+            blocks.append(self._block("text", text="  Not referenced by the Catalog."))
         dependencies = record.get("runtime_dependencies") or []
         if dependencies:
             blocks.append(self._block("section", text="Dependencies"))
@@ -3458,29 +3495,25 @@ class ManagerUI:
 
     def _feature_detail_blocks(self, identifier):
         feature = self.catalog.features[identifier]
+        tools = feature.get("tools", [])
         enabled = self._feature_state(identifier)
         availability = self._availability()
         available = (None if availability is None
                      else bool(availability[0].get(identifier)))
-        state = ("On · Available" if available else
-                 "On · Unavailable" if available is False else "On · Not checked")
-        if not enabled:
-            state = "Off"
-        blocks = [self._status_block(state, "ok" if enabled and available is not False else "note"),
-                  self._block("blank")]
+        required = [
+            self.catalog.features[required_id]["name"]
+            for required_id in feature.get("requires", [])
+            if not self._feature_state(required_id)
+        ]
+        state, reason, role = self._availability_status(available, enabled, tools, required)
+        blocks = [self._status_block(state, role), self._block("blank")]
         blocks.append(self._block("text", text=feature.get("description", "")))
-        groups = [{"title": "Details", "pairs": [
-            ("State", "On" if enabled else "Off"),
-            ("Availability", "Available" if available else
-             "Unavailable" if available is False else "Not checked"),
-            ("Tools", ", ".join(feature.get("tools", []))),
-            ("Used By", self._used_by(feature.get("tools", [])) or "This feature"),
-        ]}]
-        blocks.append(self._block("kv_grid", groups=groups))
-        if enabled and available is False:
-            detail = self._feature_dependency_detail(identifier)
-            if detail:
-                blocks.append(self._block("text", text=detail, role="hint"))
+        if tools:
+            blocks.append(self._block("kv_grid", groups=[{"title": "Details", "pairs": [
+                ("Tools", ", ".join(tools)),
+            ]}]))
+        if enabled and reason:
+            blocks.append(self._block("text", text=reason, role="hint"))
         blocks.append(self._block("blank"))
         blocks.append(self._block("action", label="Turn Off" if enabled else "Turn On",
                                   button=True, action="toggle-feature", id=identifier))
@@ -3494,26 +3527,19 @@ class ManagerUI:
         availability = self._availability()
         available = (None if availability is None else
                      bool((availability[1].get(identifier) or {}).get(role)))
-        state = ("On · Available" if available else
-                 "On · Unavailable" if available is False else "On · Not checked")
-        if not enabled:
-            state = "Off"
-        blocks = [self._status_block(state, "ok" if enabled and available is not False else "note"),
-                  self._block("blank")]
-        groups = [{"title": "Details", "pairs": [
-            ("Language", language["name"]),
-            ("Component", self._role_name(role)),
-            ("State", "On" if enabled else "Off"),
-            ("Availability", "Available" if available else
-             "Unavailable" if available is False else "Not checked"),
-            ("Tools", ", ".join(tools)),
-            ("Used By", self._used_by(tools) or "This component"),
-        ]}]
-        blocks.append(self._block("kv_grid", groups=groups))
-        if enabled and available is False:
-            detail = self._component_dependency_detail(identifier, role)
-            if detail:
-                blocks.append(self._block("text", text=detail, role="hint"))
+        required = [
+            language["name"] + " " + self._role_name(required_role)
+            for required_role in self.catalog.component_requires(identifier, role)
+            if not bool(self.stage["languages"].get(identifier, {}).get(required_role, True))
+        ]
+        state, reason, style = self._availability_status(available, enabled, tools, required)
+        blocks = [self._status_block(state, style), self._block("blank")]
+        if tools:
+            blocks.append(self._block("kv_grid", groups=[{"title": "Details", "pairs": [
+                ("Tools", ", ".join(tools)),
+            ]}]))
+        if enabled and reason:
+            blocks.append(self._block("text", text=reason, role="hint"))
         blocks.append(self._block("blank"))
         blocks.append(self._block("action", label="Turn Off" if enabled else "Turn On",
                                   button=True, action="toggle-component",
@@ -3532,16 +3558,19 @@ class ManagerUI:
             available = (None if availability is None else
                          bool((availability[1].get(identifier) or {}).get(role)))
             detail = ", ".join(tools)
-            right = ""
-            if enabled:
-                detail += self._component_dependency_detail(identifier, role)
-                if available is False:
-                    right = "Unavailable"
-                elif available is None:
-                    right = "Not checked"
+            required = [
+                language["name"] + " " + self._role_name(required_role)
+                for required_role in self.catalog.component_requires(identifier, role)
+                if not bool(self.stage["languages"].get(identifier, {}).get(required_role, True))
+            ]
+            right, reason, right_role = self._availability_status(
+                available, enabled, tools, required)
+            if enabled and reason:
+                detail += " — " + reason
             blocks.append(self._block(
                 "check", state="on" if enabled else "off",
                 label=self._role_name(role), detail=detail, right=right,
+                right_role=right_role,
                 payload={"kind": "component", "id": identifier, "role": role}))
         blocks.append(self._block("blank"))
         blocks.append(self._block("action", label="Back", button=True, action="back"))
