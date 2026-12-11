@@ -1770,25 +1770,12 @@ def _package_classification(app, record, deps, private_tools, mason_packages,
     return {"kind": "external", "name": name}
 
 
-def _policy_allows_source(policy, candidate):
-    configured = policy.get("configured")
-    source = candidate.get("source")
-    if configured == "private":
-        return source == "private"
-    if configured == "shared":
-        return source in ("shared", "system")
-    return True
-
-
-def _usable_candidate(candidate, policy):
-    return bool(candidate.get("ready") and not candidate.get("unverified")
-                and _policy_allows_source(policy, candidate))
-
-
-def _candidate_label(candidate):
+def _decision_label(decision):
+    if not decision or not decision.get("target"):
+        return ""
+    result = decision.get("result") or {}
     return " · ".join(str(value) for value in (
-        candidate.get("source") or "unknown", candidate.get("backend") or "",
-        candidate.get("version") or "") if value)
+        decision.get("effective") or "", result.get("version") or "") if value)
 
 
 def _removal_matches(candidate, removals):
@@ -1834,8 +1821,6 @@ def plan_package_uninstall(app, name, config=None, switch=None, installation=Non
     record = report["by_name"].get(name)
     if record is None:
         raise RuntimeError(f"Unknown package: {name}")
-    if name in catalog.core:
-        raise RuntimeError(f"{name} is a core package and cannot be uninstalled independently")
     private_tools = deps.private_tools(with_size=True)
     mason_packages = deps.mason_receipts(with_size=True)
     unknown_mason = set(deps.mason_unknown())
@@ -1855,10 +1840,7 @@ def plan_package_uninstall(app, name, config=None, switch=None, installation=Non
                           if package_installation(item) == installation), None)
         if candidate is None:
             raise RuntimeError(f"The selected installation of {name} changed; reload Packages")
-    if candidate is not None and not candidate["active"] and switch is None:
-        active = record.get("active_candidate")
-        if active and active.get("path"):
-            candidate = dict(candidate, preserve_provider=active["path"])
+
     targets = [name] if switch or candidate else [name] + dependents
     target_items = []
     for target in targets:
@@ -1952,27 +1934,62 @@ def plan_package_uninstall(app, name, config=None, switch=None, installation=Non
 
     excluded_names, replacement_names = [], []
     impact = {"features": [], "components": [], "fallback_lost": False,
-              "provider_after": "", "policy_note": ""}
+              "provider_after": ""}
     if switch is None:
+        def excluded_by_removal(tool, path):
+            for item in removals:
+                if item.get("name") != tool:
+                    continue
+                if (_same_install(path, item.get("path"))
+                        or _same_install(path, item.get("link"))):
+                    return True
+                try:
+                    target = Path(path).resolve()
+                    for root in (item.get("path"), item.get("link")):
+                        if not root:
+                            continue
+                        directory = Path(root).resolve()
+                        if target == directory or target.is_relative_to(directory):
+                            return True
+                except (OSError, RuntimeError):
+                    pass
+            return False
+
+        def resolved(tool, exclude=None, policy=None):
+            try:
+                return deps.resolve(tool, normalized, policy=policy,
+                                    exclude=exclude, probe=True, recheck=True)
+            except (OSError, RuntimeError, sp.SubprocessError) as error:
+                return {"target": None, "effective": None, "candidates": [],
+                        "error": str(error)}
+
+        if candidate is not None and not candidate["active"]:
+            current = resolved(name)
+            if current.get("target"):
+                candidate = dict(candidate, preserve_provider=str(current["target"]))
+
         before_results = _availability_results(app, deps, report)
         after_results = dict(before_results)
-        post_provider = {}
-        removed_names = {item["name"] for item in removals}
-        for target in removed_names:
-            target_record = report["by_name"].get(target)
-            if target_record is None:
-                after_results[target] = {"ok": False, "error": "removed"}
-                post_provider[target] = ""
-                continue
-            remaining = [candidate_item for candidate_item in target_record["candidates"]
-                         if not _removal_matches(candidate_item, removals)]
-            usable = [candidate_item for candidate_item in remaining
-                      if _usable_candidate(candidate_item, target_record["policy"])]
-            after_results[target] = {
-                "ok": bool(usable),
-                "error": target_record.get("error") or "no compatible provider remains",
+        tools = set()
+        for identifier in affected_features:
+            tools.update((catalog.features.get(identifier) or {}).get("tools", []))
+        for item in affected_components.values():
+            tools.update(((catalog.languages.get(item["language"]) or {})
+                          .get("components", {}).get(item["role"], [])))
+        tools.update(item["name"] for item in removals)
+        tools.update(dependents)
+        before_decisions, after_decisions = {}, {}
+        for tool in sorted(tools):
+            before_decisions[tool] = resolved(tool)
+            after_decisions[tool] = resolved(tool, excluded_by_removal)
+            before_results[tool] = {
+                "ok": bool(before_decisions[tool].get("target")),
+                "error": before_decisions[tool].get("error") or "",
             }
-            post_provider[target] = _candidate_label(usable[0]) if usable else ""
+            after_results[tool] = {
+                "ok": bool(after_decisions[tool].get("target")),
+                "error": after_decisions[tool].get("error") or "",
+            }
         before_features, before_components, _ = renorm_validation.feature_status(
             catalog, normalized, before_results, platform)
         after_features, after_components, _ = renorm_validation.feature_status(
@@ -1982,9 +1999,9 @@ def plan_package_uninstall(app, name, config=None, switch=None, installation=Non
                                    or item.get("enabled_applied"))
             item["available_before"] = bool(before_features.get(identifier))
             item["available_after"] = bool(after_features.get(identifier))
-            tools = (catalog.features.get(identifier) or {}).get("tools", [])
-            item["provider_after"] = (post_provider.get(name, "")
-                                      if name in tools else "")
+            tools_for_feature = (catalog.features.get(identifier) or {}).get("tools", [])
+            item["provider_after"] = (_decision_label(after_decisions.get(name))
+                                      if name in tools_for_feature else "")
         for key, item in affected_components.items():
             item["enabled"] = bool(item.get("enabled_staged")
                                    or item.get("enabled_applied"))
@@ -1992,57 +2009,40 @@ def plan_package_uninstall(app, name, config=None, switch=None, installation=Non
                 (before_components.get(item["language"]) or {}).get(item["role"]))
             item["available_after"] = bool(
                 (after_components.get(item["language"]) or {}).get(item["role"]))
-            tools = ((catalog.languages.get(item["language"]) or {})
-                     .get("components", {}).get(item["role"], []))
-            item["provider_after"] = (post_provider.get(name, "")
-                                      if name in tools else "")
-        enabled_features = [item for item in affected_features.values()
-                            if item["enabled"]]
-        enabled_components = [item for item in affected_components.values()
-                              if item["enabled"]]
+            tools_for_component = ((catalog.languages.get(item["language"]) or {})
+                                   .get("components", {}).get(item["role"], []))
+            item["provider_after"] = (_decision_label(after_decisions.get(name))
+                                      if name in tools_for_component else "")
         impact["features"] = [{"name": item["name"],
                                "available": item["available_after"],
+                               "available_before": item["available_before"],
                                "provider": item["provider_after"]}
-                              for item in enabled_features]
+                              for item in affected_features.values() if item["enabled"]]
         impact["components"] = [{"name": item["label"],
                                  "available": item["available_after"],
+                                 "available_before": item["available_before"],
                                  "provider": item["provider_after"]}
-                                for item in enabled_components]
+                                for item in affected_components.values() if item["enabled"]]
+        target_decision = after_decisions.get(name) or resolved(name, excluded_by_removal)
+        impact["provider_after"] = _decision_label(target_decision)
+        if name in catalog.core and target_decision.get("target") is None:
+            errors.append(f"{name}: removing this installation would leave a core "
+                          "dependency without a compatible effective target")
         target_record = report["by_name"].get(name) or {}
-        remaining = [candidate_item for candidate_item in target_record.get("candidates", [])
-                     if not _removal_matches(candidate_item, removals)]
-        ready_remaining = [candidate_item for candidate_item in remaining
-                           if candidate_item.get("ready")
-                           and not candidate_item.get("unverified")]
         removed_private = any(candidate_item.get("source") == "private"
                               and _removal_matches(candidate_item, removals)
                               for candidate_item in target_record.get("candidates", []))
-        remaining_private = any(candidate_item.get("source") == "private"
-                                and candidate_item.get("ready")
-                                and not candidate_item.get("unverified")
-                                for candidate_item in remaining)
-        impact["fallback_lost"] = bool(removed_private and not remaining_private)
-        impact["provider_after"] = post_provider.get(name, "")
+        private_after = resolved(name, excluded_by_removal, policy="private")
+        impact["fallback_lost"] = bool(
+            removed_private and private_after.get("target") is None)
         for item in removals:
             target = item["name"]
-            if not post_provider.get(target):
-                continue
-            if candidate is not None and target == name and not candidate.get("active"):
-                continue
-            replacement_names.append(target)
-        blocked = [candidate_item for candidate_item in ready_remaining
-                   if not _policy_allows_source(target_record.get("policy") or {},
-                                                candidate_item)]
-        if blocked and not impact["provider_after"]:
-            configured = (target_record.get("policy") or {}).get("configured", "auto")
-            impact["policy_note"] = (
-                f"A compatible {str(blocked[0].get('source')).title()} provider remains, "
-                f"but the configured {str(configured).title()} policy does not allow it.")
-        if candidate is None and removals:
-            excluded_names = [item["name"] for item in removals
-                              if not post_provider.get(item["name"])]
-        elif candidate is not None and candidate.get("active") and not impact["provider_after"]:
-            excluded_names = [name]
+            decision = after_decisions.get(target) or resolved(
+                target, excluded_by_removal)
+            if decision.get("target") is None:
+                excluded_names.append(target)
+            else:
+                replacement_names.append(target)
 
     changes = _config_changes(base, normalized)
     for feature in changes["features"]:
@@ -2074,16 +2074,23 @@ def plan_package_uninstall(app, name, config=None, switch=None, installation=Non
             plan_providers = install_signature["providers"]
             plan_actions = install_signature["actions"]
             plan_blockers = install_signature["blockers"]
-            if candidate is not None:
-                replacement = install_signature["paths"].get(name)
+            expected_paths = {}
+            if switch is None:
+                for target in set(replacement_names) | (
+                        {name} if candidate is not None else set()):
+                    decision = (target_decision if target == name
+                                else after_decisions.get(target) or {})
+                    if decision.get("target"):
+                        expected_paths[target] = decision["target"]
+            for target, expected in expected_paths.items():
+                replacement = install_signature["paths"].get(target)
                 replacement_path = Path(replacement) if replacement else None
                 if replacement_path is not None and not replacement_path.is_absolute():
                     replacement_path = app.RUNTIME_DATA / replacement_path
-                preserved = candidate.get("preserve_provider")
-                if (replacement_path and _candidate_matches_path(candidate, replacement_path)
-                        or preserved and replacement_path != Path(preserved)):
-                    errors.append("The resolver cannot guarantee an existing replacement for "
-                                  + name + "; review a provider switch first")
+                if (replacement_path is None
+                        or replacement_path.resolve() != Path(expected).resolve()):
+                    errors.append("The resolver cannot guarantee the reviewed effective "
+                                  f"provider for {target}; review it again")
         except (OSError, RuntimeError, sp.SubprocessError) as error:
             errors.append("Could not plan the post-removal dependency state: " + str(error))
     for message in plan_blockers:
@@ -2875,7 +2882,7 @@ def apply_package_uninstall(app, plan):
         if installation is not None:
             signature = _package_install_signature(
                 app, config, plan["name"], installation, excluded=excluded,
-                scope=repair)
+                scope=repair, repair=repair)
         else:
             signature = _package_install_signature(
                 app, config, excluded=excluded, scope=repair, repair=repair)
@@ -3050,17 +3057,21 @@ def print_package_uninstall(plan):
           f"{plan.get('record', {}).get('ownership') or 'unknown'}")
     impact = plan.get("impact") or {}
     for item in impact.get("features", []):
-        print(("Unavailable feature: " if not item.get("available")
-               else "Remaining feature: ") + item["name"]
-              + (f" ({item['provider']})" if item.get("provider") and item.get("available") else ""))
+        state = ("Remaining" if item.get("available") else
+                 "Unavailable" if item.get("available_before") else "Already unavailable")
+        print(f"{state} feature: " + item["name"]
+              + (f" via {item['provider']}" if item.get("provider") and item.get("available") else ""))
     for item in impact.get("components", []):
-        print(("Unavailable component: " if not item.get("available")
-               else "Remaining component: ") + item["name"]
-              + (f" ({item['provider']})" if item.get("provider") and item.get("available") else ""))
+        state = ("Remaining" if item.get("available") else
+                 "Unavailable" if item.get("available_before") else "Already unavailable")
+        print(f"{state} component: " + item["name"]
+              + (f" via {item['provider']}" if item.get("provider") and item.get("available") else ""))
     if impact.get("fallback_lost"):
-        print("This removes the last Private copy; no verified Private fallback remains.")
-    if impact.get("policy_note"):
-        print(impact["policy_note"])
+        if impact.get("provider_after"):
+            print(f"This removes the Private fallback; {impact['provider_after']} remains "
+                  "the effective target.")
+        else:
+            print("This removes the last Private copy; no verified Private fallback remains.")
     if plan.get("dependents"):
         print("Affected packages: " + ", ".join(plan["dependents"]))
     if plan.get("retained"):
@@ -3670,8 +3681,6 @@ def _package_clean_items(context, blocked):
 
     private_tools = context.deps.private_tools(with_size=True)
     for name, info in sorted(private_tools.items()):
-        if name in context.catalog.core:
-            continue
         directory = Path(info["directory"])
         selected = selected_private(name)
         if selected:
@@ -3690,8 +3699,6 @@ def _package_clean_items(context, blocked):
 
     packages = context.deps.mason_receipts(with_size=True)
     for name, package in sorted(packages.items()):
-        if name in context.catalog.core:
-            continue
         if not context.deps.mason_owned(name, packages):
             notices.append(f"Keep manual or unverified Mason package {name}")
             continue
@@ -3922,12 +3929,9 @@ def clean(app, dry_run, select=()):
     if not dry_run:
         _recover_clean(app)
     plan = plan_clean(app)
-    if select:
-        plan = select_clean(plan, select)
-    elif not dry_run:
-        defaults = plan.get("default_selection", [])
-        plan = (select_clean(plan, defaults) if defaults
-                else dict(plan, items=[], selection=[], total=0))
+    chosen = list(select) if select else plan.get("default_selection", [])
+    plan = (select_clean(plan, chosen) if chosen
+            else dict(plan, items=[], selection=[], total=0))
     if dry_run:
         print_clean(plan)
         return plan

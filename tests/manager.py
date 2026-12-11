@@ -3084,6 +3084,33 @@ Keep manually installed Mason packages: ruff
         segments = ui._display_block(disabled, 60, False)[0][0]
         self.assertEqual(segments[0][1], "button_disabled")
 
+    def test_core_inactive_private_copy_exposes_remove_copy(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        private = {"source": "private", "backend": "Official Release",
+                   "ownership": "renormterm", "version": "10.3.0",
+                   "path": "/runtime/tools/fd/fd", "installation": "/runtime/tools/fd",
+                   "ready": True, "active": False, "unverified": False}
+        shared = {"source": "shared", "backend": "External", "ownership": "user",
+                  "version": "10.3.0", "path": "/shared/fd",
+                  "installation": "/shared/fd", "ready": True, "active": True}
+        record = self.package_record(
+            installed=True, compatible=True, evidence=True, source="shared",
+            backend="External", ownership="user", path="/shared/fd",
+            version="10.3.0", status="installed", status_label="Installed",
+            candidates=[private, shared], active_candidate=shared)
+        ui._inventory = lambda: {"by_name": {"fd": record}, "packages": [record]}
+        ui.detail = {"kind": "package", "name": "fd"}
+        blocks = ui._detail_blocks()
+        labels = [block.get("label") for block in blocks
+                  if block.get("type") == "action"]
+        self.assertIn("Remove Copy", labels)
+        self.assertNotIn("Uninstall Package", labels)
+        note = next(block.get("text") for block in blocks
+                    if block.get("text", "").startswith("The effective runtime-core"))
+        self.assertIn("Inactive Private copies can be removed", note)
+
     def test_remove_package_reviews_the_selected_installation(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
@@ -3153,12 +3180,12 @@ Keep manually installed Mason packages: ruff
             "impact": {
                 "features": [],
                 "components": [
-                    {"name": "TOML LSP", "available": False, "provider": ""},
+                    {"name": "TOML LSP", "available": False,
+                     "available_before": True, "provider": ""},
                     {"name": "TOML FORMATTER", "available": True,
-                     "provider": "Shared External"},
+                     "available_before": True, "provider": "Shared External"},
                 ],
                 "fallback_lost": True,
-                "policy_note": "",
             },
             "changes": {"features": [], "components": [],
                         "retention": [], "policies": []},

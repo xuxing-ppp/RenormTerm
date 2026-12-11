@@ -84,7 +84,8 @@ def fake_tool(path, name="typst", version="typst 0.15.1"):
 case "$1" in
   compile)
     if [ "$2" = "--help" ]; then printf '%s\\n' '--root'; else
-      out="$4"; [ -n "$out" ] && printf '%%PDF-1.4\\n' > "$out"
+      out="$5"; [ -n "$out" ] || out="$4"
+      [ -n "$out" ] && printf '%%PDF-1.4\\n' > "$out"
     fi ;;
   --version) printf '%s\\n' '{version}' ;;
   *) printf '%s\\n' '{version}' ;;
@@ -910,12 +911,14 @@ class MaintenanceTests(unittest.TestCase):
                                           ("source", "version", "receipt_sha256")}}
         deps.store()
         before = sorted(str(path.relative_to(self.base)) for path in self.base.rglob("*"))
-        plan = maintenance.clean(self.app, True)
+        plan = maintenance.plan_clean(self.app)
         after = sorted(str(path.relative_to(self.base)) for path in self.base.rglob("*"))
         self.assertEqual(before, after)
         names = {item["name"] for item in plan["items"]}
         self.assertTrue({"pandoc", "typst", "ruff"} <= names)
-        maintenance.apply_clean(self.app, plan)
+        selected = [item["path"] for item in plan["items"]
+                    if item.get("name") in {"pandoc", "typst", "ruff"}]
+        maintenance.apply_clean(self.app, maintenance.select_clean(plan, selected))
         self.assertFalse((self.app.RUNTIME_DATA / "tools/pandoc").exists())
         self.assertFalse((self.app.RUNTIME_DATA / "tools/typst").exists())
         self.assertFalse(package.exists())
@@ -939,12 +942,37 @@ class MaintenanceTests(unittest.TestCase):
         wrapper.write_text(renorm_deps.command_script("typst", str(shared)))
         wrapper.chmod(0o755)
         before = wrapper.read_bytes()
-        plan = maintenance.plan_clean(self.app)
-        self.assertIn("typst", {item["name"] for item in plan["items"]})
-        maintenance.apply_clean(self.app, plan)
+        with patch.dict(os.environ, {"PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}):
+            plan = maintenance.plan_clean(self.app)
+            self.assertIn("typst", {item["name"] for item in plan["items"]})
+            maintenance.apply_clean(self.app, plan)
         self.assertFalse(private.exists())
         self.assertTrue(shared.exists())
         self.assertEqual(wrapper.read_bytes(), before)
+
+    def test_clean_dry_run_previews_the_same_default_and_explicit_selection(self):
+        self.save_config()
+        self.selection({})
+        fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
+        (self.app.CACHE / "nvim").mkdir(parents=True, exist_ok=True)
+        preview = maintenance.clean(self.app, True)
+        self.assertTrue(preview["items"])
+        self.assertTrue(all(item["group"] == "disposable" for item in preview["items"]))
+        with patch.object(maintenance, "apply_clean",
+                          side_effect=lambda _app, plan: plan) as apply:
+            executed = maintenance.clean(self.app, False)
+        self.assertEqual([item["path"] for item in preview["items"]],
+                         [item["path"] for item in executed["items"]])
+        self.assertNotIn("typst", [item.get("name") for item in executed["items"]])
+
+        plan = maintenance.plan_clean(self.app)
+        typst = next(item for item in plan["items"] if item.get("name") == "typst")
+        preview = maintenance.clean(self.app, True, select=[typst["path"]])
+        self.assertEqual([item["path"] for item in preview["items"]], [typst["path"]])
+        with patch.object(maintenance, "apply_clean",
+                          side_effect=lambda _app, plan: plan):
+            executed = maintenance.clean(self.app, False, select=[typst["path"]])
+        self.assertEqual([item["path"] for item in executed["items"]], [typst["path"]])
 
     def test_clean_defaults_only_disposable_and_marks_inactive_fallback(self):
         self.save_config()
@@ -3606,25 +3634,98 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(saved["languages"]["toml"]["formatter"])
         self.assertFalse((self.app.RUNTIME_DATA / "mason/packages/taplo").exists())
 
+    def core_fd_fixture(self, include_shared=True):
+        config = self.save_config()
+        config["dependencies"]["overrides"]["fd"] = "shared"
+        renorm_config.save(self.app, config)
+        script = ("#!/bin/sh\n"
+                  "case \"$1\" in\n"
+                  "  --version) printf '%s\\n' 'fd 10.3.0' ;;\n"
+                  "  --help) printf '%s\\n' '--hidden' ;;\n"
+                  "  *) printf '%s\\n' '--hidden' ;;\n"
+                  "esac\n")
+        private = self.app.RUNTIME_DATA / "tools/fd/fd"
+        private.parent.mkdir(parents=True, exist_ok=True)
+        private.write_text(script)
+        private.chmod(0o755)
+        shared = self.app.ENTRY.parent / "fd"
+        if include_shared:
+            shared.parent.mkdir(parents=True, exist_ok=True)
+            shared.write_text(script)
+            shared.chmod(0o755)
+            self.selection({"fd": str(shared)})
+        else:
+            self.selection({})
+        return config, private, shared
+
+    def test_core_inactive_private_copy_can_be_removed_when_shared_is_effective(self):
+        _config, private, shared = self.core_fd_fixture()
+        with patch.dict(os.environ, {"PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}):
+            candidate = next(item for item in
+                             maintenance.inventory(self.app)["by_name"]["fd"]["candidates"]
+                             if item["source"] == "private")
+            plan = maintenance.plan_package_uninstall(
+                self.app, "fd",
+                installation=maintenance.package_installation(candidate))
+            self.assertEqual(plan["errors"], [])
+            self.assertIn("shared", plan["impact"]["provider_after"])
+            self.assertTrue(plan["impact"]["fallback_lost"])
+            maintenance.apply_package_uninstall(self.app, plan)
+        self.assertFalse(private.exists())
+        self.assertTrue(shared.exists())
+        selected = json.loads((self.app.RUNTIME_DATA / "dependencies.json").read_text())
+        self.assertEqual(selected["selected"]["fd"], str(shared))
+
+        clean = maintenance.plan_clean(self.app)
+        self.assertNotIn("fd", [item.get("name") for item in clean["items"]])
+
+    def test_core_private_copy_is_listed_as_inactive_and_blocked_without_target(self):
+        _config, private, _shared = self.core_fd_fixture(include_shared=False)
+        clean = maintenance.plan_clean(self.app)
+        item = next(item for item in clean["items"] if item.get("name") == "fd")
+        self.assertEqual(item["group"], "inactive")
+        self.assertFalse(item["default"])
+        with patch.dict(os.environ, {"PATH": self.app.ENTRY.parent.as_posix()}), \
+                patch.object(renorm_deps.Dependencies, "public_path",
+                             lambda deps: [deps.app.ENTRY.parent]):
+            candidate = next(item for item in
+                             maintenance.inventory(self.app)["by_name"]["fd"]["candidates"]
+                             if item["source"] == "private")
+            plan = maintenance.plan_package_uninstall(
+                self.app, "fd",
+                installation=maintenance.package_installation(candidate))
+        self.assertTrue(any("core dependency" in error for error in plan["errors"]))
+        self.assertTrue(private.exists())
+
+    def test_core_clean_lists_inactive_copy_when_shared_is_selected(self):
+        _config, _private, _shared = self.core_fd_fixture()
+        with patch.dict(os.environ, {"PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}):
+            clean = maintenance.plan_clean(self.app)
+        item = next(item for item in clean["items"] if item.get("name") == "fd")
+        self.assertEqual(item["group"], "inactive")
+        self.assertFalse(item["default"])
+        self.assertTrue(item["fallback_lost"])
+        self.assertFalse(item["path"] in clean["default_selection"])
+
     def test_inactive_private_removal_reports_provider_and_fallback_loss(self):
-        self.save_config()
         config = self.save_config()
         config["dependencies"]["overrides"]["typst"] = "shared"
         renorm_config.save(self.app, config)
         private = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst",
-                            "typst", "0.15.1")
-        shared = fake_tool(self.app.ENTRY.parent / "typst", "typst", "0.15.1")
+                            "typst", "typst 0.15.1")
+        shared = fake_tool(self.app.ENTRY.parent / "typst", "typst", "typst 0.15.1")
         self.selection({"typst": str(shared)})
-        record = maintenance.inventory(self.app)["by_name"]["typst"]
-        candidate = next(item for item in record["candidates"]
-                         if item["source"] == "private" and item["ready"])
-        plan = maintenance.plan_package_uninstall(
-            self.app, "typst",
-            installation=maintenance.package_installation(candidate))
-        self.assertEqual(plan["errors"], [])
-        self.assertIn("shared", plan["impact"]["provider_after"])
-        self.assertTrue(plan["impact"]["fallback_lost"])
-        maintenance.apply_package_uninstall(self.app, plan)
+        with patch.dict(os.environ, {"PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}):
+            record = maintenance.inventory(self.app)["by_name"]["typst"]
+            candidate = next(item for item in record["candidates"]
+                             if item["source"] == "private" and item["ready"])
+            plan = maintenance.plan_package_uninstall(
+                self.app, "typst",
+                installation=maintenance.package_installation(candidate))
+            self.assertEqual(plan["errors"], [])
+            self.assertIn("shared", plan["impact"]["provider_after"])
+            self.assertTrue(plan["impact"]["fallback_lost"])
+            maintenance.apply_package_uninstall(self.app, plan)
         self.assertFalse(private.exists())
         self.assertTrue(shared.exists())
         self.assertEqual((self.app.RUNTIME_DATA / "dependencies.json")

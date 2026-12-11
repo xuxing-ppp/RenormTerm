@@ -3286,8 +3286,7 @@ class ManagerUI:
                 if (not candidate.get("active")
                         and candidate.get("source") == "private"
                         and candidate.get("ownership") == "renormterm"
-                        and candidate.get("ready") and not candidate.get("unverified")
-                        and name not in self.catalog.core):
+                        and candidate.get("ready") and not candidate.get("unverified")):
                     blocks.append(self._block(
                         "action", label="Remove Copy", button=True,
                         action="remove-package", name=name,
@@ -3408,8 +3407,8 @@ class ManagerUI:
                              "removing it here."))
         if core:
             blocks.append(self._block(
-                "note", text="Runtime-core packages are required by RenormTerm and are not "
-                             "removed individually."))
+                "note", text="The effective runtime-core target is protected. Inactive "
+                             "Private copies can be removed without changing the target."))
         blocks.append(self._block("action", label="Back", button=True, action="back"))
         return blocks
 
@@ -4055,15 +4054,20 @@ class ManagerUI:
                         detail = (f" via {item['provider']}" if item.get("provider") else "")
                         lines.append(("hint", f"{kind}: {item['name']} remains available"
                                               + detail))
-                    else:
+                    elif item.get("available_before"):
                         lines.append(("warning", f"{kind}: {item['name']} becomes unavailable"))
+                    else:
+                        lines.append(("hint", f"{kind}: {item['name']} was already unavailable"))
             else:
                 lines.append(("hint", "No enabled feature or component becomes unavailable."))
             if impact.get("fallback_lost"):
-                lines.append(("warning", "Removes the last Private copy; no verified "
-                                         "Private fallback remains."))
-            if impact.get("policy_note"):
-                lines.append(("warning", impact["policy_note"]))
+                if impact.get("provider_after"):
+                    lines.append(("warning", "Removes the Private fallback; "
+                                             f"{impact['provider_after']} remains the "
+                                             "effective target."))
+                else:
+                    lines.append(("warning", "Removes the last Private copy; no verified "
+                                             "Private fallback remains."))
             if plan.get("dependents"):
                 lines.append(("section", "Affected Packages"))
                 lines.append(("body", ", ".join(plan["dependents"])))

@@ -505,11 +505,13 @@ separates disposable resources, inactive Private copies and unused Private
 packages. Disposable resources such as incomplete swaps, rebuildable caches,
 rotated logs and obsolete owned application artifacts start selected. Inactive
 copies and unused packages are never selected automatically and show why they
-are inactive or unused. In-use packages, external Shared tools, core packages
-and user data are excluded. `renorm manage clean --select PATH` removes only
-reviewed items; deliberate package removal uses the same package transaction as
-Dependencies. Removing the last Private copy reports the loss of fallback
-capability. Live Zellij sessions, persistent terminals, private backends and
+are inactive or unused. In-use packages, external Shared tools, active core
+targets and user data are excluded. Inactive core Private copies are eligible
+when a compatible Shared provider remains the effective target. Dry-run and
+execution use the same default selection. `renorm manage clean --select PATH`
+removes only reviewed items; deliberate package removal uses the same package
+transaction as Dependencies. Removing the last Private copy reports the loss of
+fallback capability. Live Zellij sessions, persistent terminals, private backends and
 previews block package removal. Interrupted clean transactions are recovered on
 the next run. A managed Mason package can also be removed explicitly with
 `renorm manage clean --remove-mason NAME --dry-run`; the normal command asks
