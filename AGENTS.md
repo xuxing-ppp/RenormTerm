@@ -48,6 +48,76 @@ Preserve necessary ownership verification, transactional operations, rollback, u
 
 Evaluate complexity by its actual maintenance and runtime cost, not source line count alone.
 
+## Package Management Architecture
+
+This architecture is the primary reference for all package-management implementation, refactoring, debugging, and code review.
+
+### Core model
+
+- **Configuration:** Records user intent only: Feature On/Off and dependency Private/Shared preferences.
+- **Catalog:** The single authoritative definition of static dependency relationships.
+- **Installation discovery:** Observes actual Private and Shared installations independently of feature configuration and provider preference.
+- **Validation:** Establishes installation-specific integrity and behavioral compatibility evidence.
+- **Resolver:** The single authoritative provider-selection mechanism.
+- **Feature availability:** A derived result of configuration, Catalog requirements, and dependency resolution/validation.
+- **Transactions:** Safely apply changes, maintain execution targets, and handle rollback and recovery.
+
+### Provider resolution
+
+- Private preference uses only a compatible Private installation.
+- Shared preference prefers a compatible Shared installation and may fall back to a compatible Private installation.
+- If neither eligible installation is usable, there is no usable resolved target.
+- Fallback never changes the configured preference.
+- Configured preference, resolved target, and applied execution target must remain semantically distinct.
+- Private installations are managed by RenormTerm.
+- Shared installations are externally managed. RenormTerm discovers and validates them but never installs, updates, or removes them.
+
+### Feature semantics
+
+- Off → Off.
+- On with all required dependencies usable → Available.
+- On with unsatisfied dependencies → Unavailable, with a concrete reason.
+- On with necessary validation genuinely incomplete → Not checked.
+
+Feature configuration and package management are independent.
+
+- Turning a feature On or Off must not implicitly install or remove packages or change provider preferences.
+- Missing dependencies for an enabled optional feature are a legitimate configuration state.
+- Static dependency relationships do not change when features are toggled.
+- Currently required dependencies are derived from configuration and Catalog, not from installed packages or historical target selections.
+- Presets remain configuration and explicit provisioning conveniences.
+- Mason remains an installation backend, not an independent dependency-policy system.
+
+### Implementation and review principles
+
+Before implementing a fix or reviewing package-management changes, evaluate whether the implementation conforms to the core model above.
+
+Review in this order:
+
+1. Architectural consistency.
+2. Uniqueness of authoritative data and decision paths.
+3. Implementation simplicity.
+4. Separation of responsibilities.
+5. Correctness, safety, and recovery.
+6. Individual behavior and UI presentation.
+
+Manager, CLI, Doctor, runtime feature gates, and maintenance operations must consume authoritative dependency relationships and resolution results rather than independently redefining them.
+
+Prefer eliminating the architectural cause of recurring bugs over adding local fixes.
+
+- Derive state rather than storing redundant state.
+- Consolidate duplicated decisions and remove superseded implementations.
+- Move misplaced responsibilities rather than duplicating them.
+- Avoid unnecessary caches, state machines, abstraction layers, special cases, and compatibility branches.
+- Do not retain obsolete implementations solely to support unreleased development versions.
+- Preserve necessary validation, transaction safety, activity guards, and recovery guarantees.
+- Do not sacrifice correctness or safety merely to reduce line count.
+- Substantial new complexity must have a concrete justification.
+
+Passing tests and corrected UI labels alone do not demonstrate architectural consistency.
+
+The intended outcome is the smallest coherent implementation of the accepted model, not an accumulation of patches that happen to produce correct visible behavior.
+
 ## Testing and Validation Discipline
 
 ### Test planning
