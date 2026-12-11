@@ -186,7 +186,8 @@ class ManagerUI:
         self._validation_ready = True
         self.status = None
         self.status_error = None
-        self._query = None
+        if not self._query or self._query[2].done():
+            self._query = None
         self._query_timeout_key = None
         self._query_generation += 1
         self._inventory_cache = None
@@ -297,6 +298,9 @@ class ManagerUI:
         finished = self._query if self._query and self._query[2].done() else None
         self._draw()
         if finished is not None and self._query is finished:
+            if self._is_duplicate_query(finished) and self._duplicate_pending:
+                # Its completion is queued; wake the loop to consume it.
+                self._query_wake = True
             self._query = None
         screen.refresh()
 
@@ -354,6 +358,11 @@ class ManagerUI:
         self._set_notice("Manager operation timed out; press r to retry", "warning")
         return True
 
+    @staticmethod
+    def _is_duplicate_query(query):
+        return bool(query and isinstance(query[1], tuple)
+                    and query[1][0] == "duplicates-validation")
+
     def _query_deadline(self, key):
         if isinstance(key, tuple) and key and key[0] == "duplicates-validation":
             # Individual probes have their own subprocess timeouts; progress is
@@ -364,6 +373,12 @@ class ManagerUI:
     def _read_query(self, key, read):
         if not self._render_read:
             return read()
+        self._drain_duplicate_events()
+        if self._is_duplicate_query(self._query) and self._query[2].done():
+            query = self._query
+            self._query = None
+            if query[1] == key:
+                return None
         if key == self._query_timeout_key:
             raise QueryTimedOut("Manager operation timed out; press r to retry")
         if self._abandoned_query is not None:
@@ -408,6 +423,10 @@ class ManagerUI:
             except queue.Empty:
                 break
             if request != self._duplicate_request:
+                continue
+            if key is None:
+                self._finish_duplicate_validation(result)
+                changed = True
                 continue
             self._duplicate_results[key] = result
             changed = True
@@ -1582,28 +1601,47 @@ class ManagerUI:
         return "Not checked", "validation evidence is unavailable"
 
     def _validate_duplicate_candidates(self):
-        deps = renorm_deps.Dependencies(self.app)
         request = self._duplicate_request
         candidates = list(self._duplicate_candidates)
         results = {}
-        for name, path in candidates:
-            if self._duplicate_request != request:
-                break
-            key = self._duplicate_candidate_key(deps, name, path)
-            if Path(path).is_file():
-                try:
-                    result = renorm_validation.probe_candidate(
-                        deps, name, Path(path), recheck=True)
-                except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-                    result = {"ok": False, "error": str(error), "cached": False}
-            else:
-                result = {"ok": False,
-                          "error": "candidate executable is missing or not executable",
-                          "cached": False}
-            results[key] = result
-            self._duplicate_events.put((request, key, result))
-        return {"checked": len(results), "total": len(candidates),
-                "canceled": self._duplicate_request != request}
+        try:
+            deps = renorm_deps.Dependencies(self.app)
+            for name, path in candidates:
+                if self._duplicate_request != request:
+                    break
+                key = self._duplicate_candidate_key(deps, name, path)
+                if Path(path).is_file():
+                    try:
+                        result = renorm_validation.probe_candidate(
+                            deps, name, Path(path), recheck=True)
+                    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+                        result = {"ok": False, "error": str(error), "cached": False}
+                else:
+                    result = {"ok": False,
+                              "error": "candidate executable is missing or not executable",
+                              "cached": False}
+                results[key] = result
+                self._duplicate_events.put((request, key, result))
+            summary = {"checked": len(results), "total": len(candidates),
+                       "canceled": self._duplicate_request != request}
+        except Exception as error:
+            self._duplicate_events.put((request, None, {
+                "checked": len(results), "total": len(candidates),
+                "error": f"{error.__class__.__name__}: {error}"}))
+            raise
+        self._duplicate_events.put((request, None, summary))
+        return summary
+
+    def _finish_duplicate_validation(self, summary):
+        self._duplicate_pending = False
+        summary = summary or {}
+        if summary.get("error"):
+            self._set_notice("Candidate validation failed: " + summary["error"], "warning")
+        else:
+            self._set_notice(
+                f"Candidate validation finished: "
+                f"{summary.get('checked', len(self._duplicate_results))}"
+                f"/{summary.get('total', len(self._duplicate_candidates))} checked", "ok")
 
     def _maintenance_duplicates_blocks(self):
         inventory = self._inventory()
@@ -1614,7 +1652,7 @@ class ManagerUI:
             return [self._status_block("No duplicate installations detected.", "ok")]
         if self._duplicate_pending:
             try:
-                summary = self._read_query(
+                self._read_query(
                     ("duplicates-validation", self._duplicate_request),
                     self._validate_duplicate_candidates)
             except QueryPending:
@@ -1624,14 +1662,9 @@ class ManagerUI:
             except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
                 self._duplicate_pending = False
                 self._set_notice("Candidate validation failed: " + str(error), "warning")
+                self._drain_duplicate_events()
             else:
-                self._duplicate_pending = False
-                summary = summary or {}
-                self._set_notice(
-                    f"Candidate validation finished: "
-                    f"{summary.get('checked', len(self._duplicate_results))}"
-                    f"/{summary.get('total', len(self._duplicate_candidates))} checked", "ok")
-                self._invalidate_duplicates()
+                self._drain_duplicate_events()
         deps = renorm_deps.Dependencies(self.app)
         columns = [("Tool", 16, 5), ("Installation", 44, 4), ("Version", 10, 3),
                    ("State", 9, 3), ("Compatibility", 28, 2)]

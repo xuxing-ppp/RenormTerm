@@ -1282,6 +1282,152 @@ Keep manually installed Mason packages: ruff
         cells = [row["cells"] for row in blocks if row.get("type") == "table_row"]
         self.assertEqual(cells[0][4], "Compatible")
 
+    def test_duplicate_completion_survives_a_cached_progress_page(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.section = ("maintenance", "duplicates")
+        ui._async_reads = True
+        ui.styles = {name: 0 for name in (
+            "body", "title", "hint", "error", "border", "selected",
+            "selected_warning", "warning", "success", "selected_title")}
+        screen = FakeScreen()
+        ui._screen = screen
+        candidates = self._duplicate_candidates(["nvim", "rg"])
+        ui._inventory = lambda: {"duplicates": [
+            {"name": name, "candidates": [{
+                "path": path, "source": "shared", "backend": "External",
+                "active": False, "version": "v", "error": ""}]}
+            for name, path in candidates]}
+        second_started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def probe(deps, name, path, *, recheck=False):
+            calls.append(name)
+            if name == "rg":
+                second_started.set()
+                release.wait(5)
+            return {"ok": True, "version": "v", "error": "", "cached": False}
+
+        with patch.object(renorm_validation, "probe_candidate", side_effect=probe):
+            ui._maintenance_action("duplicates-validate")
+            ui._section_rows()
+            self.assertTrue(second_started.wait(5))
+            deadline = time.monotonic() + 2
+            while len(ui._duplicate_results) < 1 and time.monotonic() < deadline:
+                ui._drain_duplicate_events()
+                time.sleep(0.01)
+            self.assertEqual(len(ui._duplicate_results), 1)
+            blocks = ui._section_rows()
+            self.assertTrue(any(block.get("type") == "status"
+                                and "Validating" in block.get("text", "")
+                                for block in blocks))
+            release.set()
+            deadline = time.monotonic() + 5
+            while not ui._query[2].done() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ui._query[2].done())
+            ui._paint(screen)
+            self.assertIsNone(ui._query)
+            self.assertTrue(ui._query_wake)
+            self.assertTrue(ui._duplicate_pending)
+            self.assertTrue(ui._drain_duplicate_events())
+        self.assertFalse(ui._duplicate_pending)
+        self.assertFalse(any(key[:2] == ("maintenance", "duplicates")
+                             for key in ui._rows_cache))
+        rows = [block for block in ui._section_rows()
+                if block.get("type") == "table_row"]
+        self.assertEqual([row["cells"][4] for row in rows],
+                         ["Compatible", "Compatible"])
+        self.assertEqual(calls, ["nvim", "rg"])
+        self._wait_manager_threads()
+
+    def test_duplicate_completion_is_consumed_while_viewing_another_page(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.section = ("maintenance", "update")
+        candidates = self._duplicate_candidates(["nvim"])
+        ui._inventory = lambda: {"duplicates": [
+            {"name": "nvim", "candidates": [{
+                "path": candidates[0][1], "source": "shared", "backend": "External",
+                "active": False, "version": "v", "error": ""}]}]}
+        release = threading.Event()
+        calls = []
+
+        def probe(deps, name, path, *, recheck=False):
+            calls.append(name)
+            release.wait(5)
+            return {"ok": True, "version": "v", "error": "", "cached": False}
+
+        class WaitMouse:
+            def read(self, timeout=-1):
+                if not ui._duplicate_pending:
+                    raise SystemExit
+                return -1
+
+        with patch.object(renorm_validation, "probe_candidate", side_effect=probe):
+            ui._maintenance_action("duplicates-validate")
+            ui._render_read = True
+            ui._maintenance_duplicates_blocks()
+            ui._draw = lambda *args, **kwargs: None
+            ui._screen = FakeScreen()
+            ui._mouse_input = WaitMouse()
+            release.set()
+            with self.assertRaises(SystemExit):
+                ui._event_loop(ui._screen)
+        self.assertFalse(ui._duplicate_pending)
+        self.assertEqual(len(ui._duplicate_results), 1)
+        ui._render_read = True
+        blocks = ui._maintenance_duplicates_blocks()
+        self.assertFalse(any("Validating" in block.get("text", "")
+                             for block in blocks if block.get("type") == "status"))
+        rows = [block for block in blocks if block.get("type") == "table_row"]
+        self.assertEqual(rows[0]["cells"][4], "Compatible")
+        self.assertIsNone(ui._query)
+        self.assertEqual(calls, ["nvim"])
+        self._wait_manager_threads()
+
+    def test_refresh_and_recheck_keep_a_running_duplicate_worker(self):
+        from renorm_manager_ui import ManagerUI, QueryPending
+        ui = ManagerUI(self.app)
+        ui.session = None
+        candidates = self._duplicate_candidates(["nvim"])
+        ui._inventory = lambda: {"duplicates": [
+            {"name": "nvim", "candidates": [{
+                "path": candidates[0][1], "source": "shared", "backend": "External",
+                "active": False, "version": "v", "error": ""}]}]}
+        release = threading.Event()
+        calls = []
+
+        def probe(deps, name, path, *, recheck=False):
+            calls.append(name)
+            release.wait(5)
+            return {"ok": True, "version": "v", "error": "", "cached": False}
+
+        with patch.object(renorm_validation, "probe_candidate", side_effect=probe):
+            ui._maintenance_action("duplicates-validate")
+            ui._render_read = True
+            ui._maintenance_duplicates_blocks()
+            query = ui._query
+            self.assertIsNotNone(query)
+            with patch.object(ui, "_validate_context", return_value={}):
+                ui._recheck_validation()
+            self.assertIs(ui._query, query)
+            ui._refresh()
+            self.assertIs(ui._query, query)
+            ui.section = ("maintenance", "update")
+            self.assertIs(ui._query, query)
+            with self.assertRaises(QueryPending):
+                ui._read_query("other", lambda: 1)
+            self.assertIs(ui._query, query)
+            release.set()
+            self._wait_duplicate_worker(ui)
+        self.assertFalse(ui._duplicate_pending)
+        self.assertEqual(calls, ["nvim"])
+        self._wait_manager_threads()
+
     def test_duplicate_validation_cancel_ignores_late_results(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
