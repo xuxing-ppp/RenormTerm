@@ -1727,7 +1727,7 @@ with patch.object(Path, "rename", interrupted):
         self.assertFalse(status["features"]["pdf_preview"])
         self.assertNotIn("termpdf", json.loads((runtime / "dependencies.json").read_text())["selected"])
 
-    def test_reconcile_blocks_when_the_current_workspace_is_active(self):
+    def test_active_workspace_defers_optional_removal_but_still_starts(self):
         runtime = self._optional_termpdf_fixture()
         before = (runtime / "dependencies.json").read_text()
         with patch.object(renorm_validation, "command_tools", return_value={"termpdf"}), \
@@ -1736,9 +1736,35 @@ with patch.object(Path, "rename", interrupted):
                     "workspaces": [], "unknown": False}), \
                 patch.dict(os.environ, {"ZELLIJ_SESSION_NAME": "renormterm-current"}), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            with self.assertRaisesRegex(RuntimeError, "RenormTerm work is active"):
-                self.app.reconcile_dependency_targets("workspace", recheck=True)
+            status = self.app.startup_validation("workspace")
+        self.assertEqual(status["status"], "ok")
+        self.assertFalse(status["features"]["pdf_preview"])
         self.assertEqual((runtime / "dependencies.json").read_text(), before)
+
+    def test_active_workspace_keeps_a_valid_private_fallback_until_safe(self):
+        config = self.save_config()
+        config["dependencies"]["overrides"]["nvim"] = "shared"
+        renorm_config.save(self.app, config)
+        runtime = self.runtime()
+        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+                            "nvim", "NVIM v0.13.0")
+        shared = fake_tool(self.base / "shared/nvim", "nvim", "NVIM v0.13.0")
+        self.selection({"nvim": str(private.relative_to(runtime))},
+                       releases={"nvim": self.deps().releases["nvim"]["sha256"]},
+                       verified={"nvim": renorm_deps.signature(private)})
+        before = (runtime / "dependencies.json").read_text()
+        with patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
+                patch.object(maintenance, "activity", return_value={
+                    "sessions": ["renormterm-current"], "terminals": [], "previews": [],
+                    "workspaces": [], "unknown": False}), \
+                patch.dict(os.environ, {"ZELLIJ_SESSION_NAME": "renormterm-current"}), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            status = self.app.startup_validation("workspace")
+        self.assertEqual(status["status"], "ok")
+        self.assertTrue(shared.is_file())
+        self.assertEqual((runtime / "dependencies.json").read_text(), before)
+        self.assertEqual(self.deps().saved()["selected"]["nvim"],
+                         str(private.relative_to(runtime)))
 
     def test_concurrent_reconcile_waits_for_the_maintenance_lock(self):
         self._optional_termpdf_fixture()

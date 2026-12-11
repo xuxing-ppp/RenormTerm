@@ -1151,9 +1151,10 @@ esac
             configured_policy=lambda config, name: "private",
             managed_resolved=lambda path: Path(path).is_relative_to(app.RUNTIME_DATA),
             resolve=lambda name, config: {
-                "target": tool if name == "core" else None,
-                "effective": "private" if name == "core" else None,
-                "error": "" if name == "core" else "missing"},
+                "target": (tool if name == "core" else compiler
+                           if name == "compiler" else None),
+                "effective": "private" if name in ("core", "compiler") else None,
+                "error": "" if name in ("core", "compiler") else "missing"},
         )
         with patch.object(renorm_deps, "Dependencies", return_value=deps):
             deps.check = lambda *args: ("invalid", "requires a newer version")
@@ -1166,9 +1167,14 @@ esac
             wrapper.write_text(renorm_deps.command_script("core", "core-tool"))
             wrapper.chmod(0o700)
             self.assertTrue(managed.runtime_compatible(app, {}, selection))
+            # A valid Private Mason fallback is accepted under a Shared preference.
             deps.configured_policy = lambda config, name: "shared"
-            self.assertFalse(managed.runtime_compatible(app, {}, selection))
-            deps._mason_probe = lambda *args: ("missing", False)
+            self.assertTrue(managed.runtime_compatible(app, {}, selection))
+            # Invalid Private provenance from the resolver rejects the runtime.
+            deps.resolve = lambda name, config: {
+                "target": tool if name == "core" else None,
+                "effective": "private" if name == "core" else None,
+                "error": "" if name == "core" else "ownership record is missing"}
             self.assertFalse(managed.runtime_compatible(app, {}, selection))
 
     def test_uninstall_quarantine_rollback_failure_preserves_evidence_and_can_retry(self):

@@ -483,15 +483,23 @@ def _mason_receipt_error(deps, name):
     return ""
 
 
-def probe_mason(deps, config, name, *, runtime_results=None, recheck=False):
+def probe_mason(deps, config, name, *, runtime_results=None, recheck=False,
+                applied=None):
     """Validate one required Mason tool through the authoritative resolver."""
-    decision = deps.resolve(name, config, recheck=recheck)
-    provider = decision["effective"] or "unavailable"
-    target = Path(decision["target"]) if decision["target"] is not None else None
-    result = dict(decision["result"] or {})
+    if applied is not None:
+        target = Path(applied)
+        provider = "private" if deps.managed_resolved(target) else "shared"
+        result = dict(probe_candidate(deps, name, target, recheck=recheck))
+        error = result.get("error") or ""
+    else:
+        decision = deps.resolve(name, config, recheck=recheck)
+        provider = decision["effective"] or "unavailable"
+        target = Path(decision["target"]) if decision["target"] is not None else None
+        result = dict(decision["result"] or {})
+        error = decision["error"]
     if target is None:
         return {"ok": False, "version": "unavailable", "target": None,
-                "error": decision["error"], "cached": False, "provider": provider}
+                "error": error, "cached": False, "provider": provider}
     executable = deps.mason.get(name, {}).get("executable", name)
     for key in {name, executable}:
         execution_error = execution_target_error(
@@ -653,8 +661,21 @@ def command_tools(catalog, config, platform, command):
     return required
 
 
+def _applied_target(deps, name):
+    value = (deps.saved().get("selected") or {}).get(name)
+    if not isinstance(value, str):
+        return None
+    path = Path(value)
+    if not path.is_absolute():
+        path = deps.app.RUNTIME_DATA / path
+    try:
+        return path if path.is_file() and os.access(path, os.X_OK) else None
+    except OSError:
+        return None
+
+
 def validate_startup(app, config=None, *, command=None, recheck=False,
-                     platform=None, names=None):
+                     platform=None, names=None, applied_targets=()):
     """Validate the dependencies needed by the current execution path."""
     import renorm_config
     import renorm_deps
@@ -686,6 +707,16 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
     results = {}
     targets = {}
     for name in sorted(ordinary):
+        if name in applied_targets:
+            path = _applied_target(deps, name)
+            if path is None:
+                results[name] = {"ok": False, "version": "unavailable",
+                                 "target": None,
+                                 "error": "applied execution target is unavailable",
+                                 "cached": False}
+                continue
+            targets[name] = str(path)
+            continue
         decision = deps.resolve(name, config, recheck=recheck)
         if decision["target"] is None:
             base = decision.get("result") or {}
@@ -705,8 +736,10 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
                 names_to_probe)
             results.update(zip(names_to_probe, values))
     for name in sorted(mason_names):
+        applied = _applied_target(deps, name) if name in applied_targets else None
         results[name] = probe_mason(deps, config, name,
-                                    runtime_results=results, recheck=recheck)
+                                    runtime_results=results, recheck=recheck,
+                                    applied=applied)
         if results[name].get("target"):
             targets[name] = results[name]["target"]
     if (_config_digest(app, config) != config_digest
@@ -716,7 +749,10 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
         if name in mason_names:
             continue
         try:
-            current = deps.resolve(name, config, recheck=False)["target"]
+            if name in applied_targets:
+                current = _applied_target(deps, name)
+            else:
+                current = deps.resolve(name, config, recheck=False)["target"]
         except (OSError, RuntimeError):
             raise RuntimeError("Dependency targets changed during validation; retry")
         if current is None:

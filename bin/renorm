@@ -1830,6 +1830,13 @@ def reconcile_dependency_targets(command=None, recheck=False):
     def unavailable_core(errors):
         return [f"{name}: {message}" for name, message in errors if name in core]
 
+    def applied_path(current, name):
+        value = current.get(name)
+        if value is None:
+            return None
+        path = Path(value)
+        return path if path.is_absolute() else RUNTIME_DATA / path
+
     config, _source = renorm_config.load_or_migrate(app, catalog, platform)
     if config is None:
         return
@@ -1843,7 +1850,7 @@ def reconcile_dependency_targets(command=None, recheck=False):
                if current.get(name) != deps.encode(target)}
     removed = {name for name in missing if name in current}
     if not changes and not removed:
-        return
+        return set()
 
     with renorm_maintenance.locked(app):
         config, _source = renorm_config.load_or_migrate(app, catalog, platform)
@@ -1860,16 +1867,20 @@ def reconcile_dependency_targets(command=None, recheck=False):
                    if current.get(name) != deps.encode(target)}
         removed = {name for name in missing if name in current}
         if not changes and not removed:
-            return
+            return set()
         running = renorm_maintenance.activity(app)
-        if (running.get("sessions") or running.get("terminals")
-                or running.get("previews") or running.get("unknown")):
-            raise RuntimeError(
-                "Dependency execution targets must be reconciled, but RenormTerm work is active. "
-                "Close other workspaces, persistent terminals and previews, then retry. "
-                + (("Fallback: " + "; ".join(f"{name}: {reason}"
-                                             for name, reason in reasons.items()))
-                   if reasons else ""))
+        active = bool(running.get("sessions") or running.get("terminals")
+                      or running.get("previews") or running.get("unknown"))
+        if active:
+            deferred = set(changes) | removed
+            for name in sorted(deferred & core):
+                path = applied_path(current, name)
+                if path is None or not renorm_validation.probe_tool(
+                        deps, name, path, recheck=False).get("ok"):
+                    raise RuntimeError(
+                        "Required dependencies cannot be used safely while RenormTerm "
+                        "work is active: " + name + ". Close active work and repair it.")
+            return deferred
         targets = {}
         for name, value in current.items():
             if value is None:
@@ -1881,17 +1892,19 @@ def reconcile_dependency_targets(command=None, recheck=False):
         targets.update(resolved)
         policy = config.get("dependencies") or {"overrides": {}}
         setup_runtime(deps, targets, {}, policy, True)
-    if reasons:
-        print("Effective dependency fallback: " + "; ".join(
-            f"{name}: {reason}" for name, reason in sorted(reasons.items())),
-            file=sys.stderr)
+        if reasons:
+            print("Effective dependency fallback: " + "; ".join(
+                f"{name}: {reason}" for name, reason in sorted(reasons.items())),
+                file=sys.stderr)
+    return set()
 
 
 def startup_validation(command=None, recheck=False):
     """Validate dependencies and reconcile a changed effective target first."""
-    reconcile_dependency_targets(command, recheck)
+    deferred = reconcile_dependency_targets(command, recheck)
     return renorm_validation.validate_startup(
-        sys.modules[__name__], command=command, recheck=recheck)
+        sys.modules[__name__], command=command, recheck=recheck,
+        applied_targets=set(deferred or ()))
 
 
 def pruned_selection(selected, drop):

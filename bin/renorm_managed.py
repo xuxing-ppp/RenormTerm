@@ -809,17 +809,24 @@ def runtime_compatible(app, config, selection):
             commands = app.RUNTIME_DATA / "commands"
             if commands.is_symlink():
                 return False
+
+            def resolved_target(name, path):
+                if not path.is_file() or not os.access(path, os.X_OK):
+                    return False
+                decision = deps.resolve(name, config)
+                if decision["target"] is None:
+                    return False
+                try:
+                    return path.resolve() == Path(decision["target"]).resolve()
+                except OSError:
+                    return False
+
             for name in sorted(required & set(deps.names)):
                 value = choices.get(name)
                 if not isinstance(value, str):
                     return False
                 path = Path(value) if Path(value).is_absolute() else app.RUNTIME_DATA / value
-                if not path.is_file() or not os.access(path, os.X_OK) or deps.check(name, path)[1]:
-                    return False
-                decision = deps.resolve(name, config)
-                if decision["target"] is None:
-                    return False
-                if path.resolve() != Path(decision["target"]).resolve():
+                if not resolved_target(name, path) or deps.check(name, path)[1]:
                     return False
                 if not renorm_deps.command_matches(app.RUNTIME_DATA, name, value):
                     return False
@@ -833,8 +840,7 @@ def runtime_compatible(app, config, selection):
                 if not value:
                     return False
                 path = Path(value) if Path(value).is_absolute() else app.RUNTIME_DATA / value
-                policy = deps.configured_policy(config, name)
-                if bool(deps.managed_resolved(path)) != (policy == "private"):
+                if not resolved_target(name, path):
                     return False
                 import renorm_validation
                 if not renorm_validation.probe_candidate(deps, name, path).get("ok"):
