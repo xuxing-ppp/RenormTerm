@@ -67,6 +67,7 @@ class ValidationTests(unittest.TestCase):
         deps = renorm_deps.Dependencies(self.app)
         receipt = self.runtime / "dependencies.json"
         saved = json.loads(receipt.read_text()) if receipt.is_file() else {}
+        saved.setdefault("schema", 3)
         saved.setdefault("selected", {})[name] = str(path.relative_to(self.runtime))
         saved.setdefault("verified", {})[name] = renorm_deps.signature(path)
         saved.setdefault("releases", {})[name] = deps.releases[name]["sha256"]
@@ -101,17 +102,34 @@ class ValidationTests(unittest.TestCase):
 
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
                           side_effect=check):
-            first = self.validate({"rg"})
-            second = self.validate({"rg"})
-            self.assertFalse(first["tools"]["rg"]["cached"])
-            self.assertTrue(second["tools"]["rg"]["cached"])
+            self.validate({"rg"})
+            self.validate({"rg"})
             self.assertEqual(calls, ["rg"])
             self.private("rg")
-            third = self.validate({"rg"})
-            self.assertFalse(third["tools"]["rg"]["cached"])
+            self.validate({"rg"})
             self.assertEqual(calls, ["rg", "rg"])
             self.validate({"rg"}, recheck=True)
             self.assertEqual(calls, ["rg", "rg", "rg"])
+
+    def test_external_content_change_invalidates_shared_evidence(self):
+        path = self.tool(self.public / "rg", "ripgrep 16.0.0")
+        deps = renorm_deps.Dependencies(self.app)
+        calls = []
+
+        def check(_name, candidate, env=None):
+            calls.append(candidate)
+            return ("ripgrep 16.0.0", "")
+
+        with patch.object(renorm_deps.Dependencies, "check", side_effect=check):
+            first = renorm_validation.probe_candidate(deps, "rg", path)
+            second = renorm_validation.probe_candidate(deps, "rg", path)
+            self.assertTrue(first["ok"] and second["ok"])
+            self.assertEqual(len(calls), 1)
+            path.write_text(path.read_text() + "# changed\n")
+            path.chmod(0o755)
+            third = renorm_validation.probe_candidate(deps, "rg", path)
+        self.assertTrue(third["ok"])
+        self.assertEqual(len(calls), 2)
 
     def test_corrupt_cache_is_ignored_and_does_not_block_validation(self):
         self.private("rg")
@@ -148,6 +166,16 @@ class ValidationTests(unittest.TestCase):
         self.assertFalse(status["ok"])
         self.assertIn("changed", status["error"])
         self.assertEqual(list(renorm_validation.cache_root(self.app).glob("*.json")), [])
+
+    def test_identity_excludes_active_provider_selection(self):
+        path = self.private("rg")
+        deps = renorm_deps.Dependencies(self.app)
+        before = renorm_validation.identity(deps, "rg", path)
+        saved = deps.saved()
+        saved["selected"]["rg"] = "/opt/homebrew/bin/rg"
+        (self.runtime / "dependencies.json").write_text(json.dumps(saved))
+        after = renorm_validation.identity(renorm_deps.Dependencies(self.app), "rg", path)
+        self.assertEqual(before, after)
 
     def test_identity_tracks_mason_receipt_and_companion_libraries(self):
         deps = renorm_deps.Dependencies(self.app)
@@ -192,8 +220,15 @@ class ValidationTests(unittest.TestCase):
                     "error": "" if name not in failures else "missing",
                     "target": str(path), "cached": False}
 
-        with patch.object(renorm_deps.Dependencies, "resolve_target",
-                          autospec=True, return_value=self.private("termpdf")), \
+        self.private("termpdf")
+
+        def resolve(_self, name, config=None, **options):
+            return {"target": self.runtime / "tools" / name / name,
+                    "effective": "private", "error": "",
+                    "result": None, "fallback": False}
+
+        with patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                          side_effect=resolve), \
                 patch.object(renorm_validation, "probe_tool", side_effect=probe):
             status = self.validate()
             self.assertFalse(status["features"]["pdf_preview"])
@@ -207,8 +242,15 @@ class ValidationTests(unittest.TestCase):
             return {"ok": ok, "version": name, "error": "" if ok else "missing",
                     "target": str(path), "cached": False}
 
-        with patch.object(renorm_deps.Dependencies, "resolve_target",
-                          autospec=True, return_value=self.private("nvim")), \
+        self.private("nvim")
+
+        def resolve(_self, name, config=None, **options):
+            return {"target": self.runtime / "tools" / name / name,
+                    "effective": "private", "error": "",
+                    "result": None, "fallback": False}
+
+        with patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                          side_effect=resolve), \
                 patch.object(renorm_validation, "probe_tool", side_effect=probe):
             with self.assertRaisesRegex(RuntimeError, "nvim.*renorm manage doctor"):
                 self.validate()
@@ -437,7 +479,8 @@ class ValidationTests(unittest.TestCase):
                           return_value=("termpdf 1.0", "")):
             status = self.validate({"termpdf"})
         self.assertFalse(status["tools"]["termpdf"]["ok"])
-        self.assertIn("installation record is missing", status["tools"]["termpdf"]["error"])
+        self.assertTrue(status["tools"]["termpdf"]["unverified"])
+        self.assertIn("pin is unavailable", status["tools"]["termpdf"]["error"])
 
     def test_mason_receipt_must_match_pinned_version(self):
         self.config["features"]["typst_preview"] = True

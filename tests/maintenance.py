@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Update, migration, clean and uninstall plans and transactions."""
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
@@ -25,8 +25,10 @@ from importlib.util import module_from_spec, spec_from_loader
 
 import renorm_config
 import renorm_deps
+import renorm_legacy
 import renorm_maintenance as maintenance
 import renorm_platform
+import renorm_validation
 from renorm_config import Catalog
 
 
@@ -148,7 +150,7 @@ class MaintenanceTests(unittest.TestCase):
     def selection(self, selected, policy=None, releases=None, verified=None):
         runtime = self.runtime()
         (runtime / "dependencies.json").write_text(json.dumps({
-            "policy": policy or {"default": "private", "overrides": {}},
+            "schema": 3,
             "selected": selected, "verified": verified or {},
             "releases": releases or {},
         }))
@@ -628,7 +630,8 @@ class MaintenanceTests(unittest.TestCase):
     def test_prune_plan_uses_configured_provider_not_only_name(self):
         config = self.save_config("document_preview")
         config["dependencies"]["overrides"]["typst"] = "shared"
-        self.selection({"typst": "tools/typst/typst"})
+        shared = fake_tool(self.app.ENTRY.parent / "typst")
+        self.selection({"typst": str(shared)})
         fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
         deps = self.deps()
         required = {"typst"}
@@ -656,6 +659,25 @@ class MaintenanceTests(unittest.TestCase):
             deps, {"ruff"}, {"ruff"}, config)
         self.assertNotIn("ruff", managed)
 
+    def test_prune_keeps_the_active_private_fallback(self):
+        config = self.catalog.default_config()
+        config["dependencies"]["overrides"]["nvim"] = "shared"
+        runtime = self.runtime()
+        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+                            "nvim", "NVIM v0.13.0")
+        deps = self.deps()
+        self.selection({"nvim": str(private.relative_to(runtime))},
+                       releases={"nvim": deps.releases["nvim"]["sha256"]},
+                       verified={"nvim": renorm_deps.signature(private)})
+        unused, _managed, _manual = maintenance.prune_plan(
+            self.deps(), {"nvim"}, set(), config)
+        self.assertNotIn("nvim", unused)
+
+        self.selection({"nvim": str(self.app.ENTRY.parent / "nvim")})
+        unused, _managed, _manual = maintenance.prune_plan(
+            self.deps(), {"nvim"}, set(), config)
+        self.assertIn("nvim", unused)
+
     def test_private_to_shared_migration_verifies_then_switches_and_keeps_private_copy(self):
         self.save_config("document_preview")
         self.selection({"typst": "tools/typst/typst"})
@@ -681,7 +703,7 @@ class MaintenanceTests(unittest.TestCase):
         fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
         with patch.dict(os.environ, {"PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}):
             plan = maintenance.plan_migration(self.app, {"typst": "shared"})
-        self.assertTrue(any("no compatible Shared installation" in error
+        self.assertTrue(any("Shared" in error and "unavailable" in error
                             for error in plan["errors"]))
         self.assertTrue((self.app.RUNTIME_DATA / "tools/typst/typst").is_file())
         self.assertFalse((self.app.HOME / ".local/opt/typst").exists())
@@ -1450,6 +1472,8 @@ with patch.object(Path, "rename", interrupted):
         self.assertTrue(renorm_deps.command_matches(runtime, "nvim", shared))
         data = json.loads((runtime / "dependencies.json").read_text())
         self.assertEqual(data["selected"]["nvim"], str(shared))
+        self.assertEqual(data["releases"]["nvim"], "0" * 64)
+        self.assertEqual(data["verified"]["nvim"], renorm_deps.signature(private))
 
     def test_simultaneous_shared_switches_and_unused_pruning(self):
         runtime = self.runtime()
@@ -1522,6 +1546,32 @@ with patch.object(Path, "rename", interrupted):
         self.assertEqual((runtime / "dependencies.json").read_text(), before)
         self.assertEqual((runtime / "commands/nvim").read_text(), before_wrapper)
 
+    def test_invalid_private_mason_receipt_blocks_apply_before_commit(self):
+        runtime = self.runtime()
+        fake_tool(runtime / "mason/bin/ruff", "ruff", "ruff 0.17.6")
+        _package, receipt = self.receipt("ruff", "0.1.0")
+        self.selection({})
+        path = runtime / "dependencies.json"
+        before = path.read_text()
+        with patch.object(renorm_validation, "command_tools", return_value={"ruff"}), \
+                patch.object(maintenance, "activity", return_value={
+                    "sessions": [], "terminals": [], "previews": [],
+                    "workspaces": [], "unknown": False}), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "receipt version"):
+                self.app.reconcile_dependency_targets("workspace", recheck=True)
+        self.assertEqual(path.read_text(), before)
+        receipt.write_text(json.dumps({"source": {
+            "id": "pkg:github/example/ruff@0.17.6"}}))
+        with patch.object(renorm_validation, "command_tools", return_value={"ruff"}), \
+                patch.object(maintenance, "activity", return_value={
+                    "sessions": [], "terminals": [], "previews": [],
+                    "workspaces": [], "unknown": False}), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "ownership record"):
+                self.app.reconcile_dependency_targets("workspace", recheck=True)
+        self.assertEqual(path.read_text(), before)
+
     def test_mason_shared_switch_prunes_the_private_package(self):
         runtime = self.runtime()
         package, _receipt = self.receipt("ruff")
@@ -1573,6 +1623,141 @@ with patch.object(Path, "rename", interrupted):
         self.assertEqual(captured["selected"]["nvim"], shared)
         self.assertEqual(captured["drop"], {"nvim"})
 
+    def _provider_fixture(self, preference="shared", shared_ok=True):
+        config = self.catalog.default_config()
+        config["dependencies"]["overrides"]["nvim"] = preference
+        renorm_config.save(self.app, config)
+        runtime = self.runtime()
+        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+                            "nvim", "NVIM v0.13.0")
+        shared = self.app.ENTRY.parent / "nvim"
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        if shared_ok:
+            fake_tool(shared, "nvim", "NVIM v0.13.0")
+        else:
+            shared.write_text(
+                "#!/bin/sh\ncase \"$*\" in *--headless*) exit 1;; "
+                "--version) printf 'NVIM v0.13.0\\n';; *) exit 0;; esac\n")
+            shared.chmod(0o755)
+        self.selection({"nvim": str(shared)},
+                       releases={"nvim": renorm_deps.Dependencies(self.app).releases["nvim"]["sha256"]},
+                       verified={"nvim": renorm_deps.signature(private)})
+        return config, private, shared
+
+    def test_shared_preference_falls_back_to_verified_private_and_restores_shared(self):
+        _config, private, shared = self._provider_fixture(shared_ok=False)
+        (self.base / "bin").mkdir(exist_ok=True)
+        with patch.dict(os.environ, {"PATH": str(self.base / "bin")}), \
+                patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
+                patch.object(maintenance, "activity", return_value={
+                    "sessions": [], "terminals": [], "previews": [],
+                    "workspaces": [], "unknown": False}), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.app.reconcile_dependency_targets("workspace", recheck=True)
+        data = json.loads((self.runtime() / "dependencies.json").read_text())
+        self.assertEqual(data["selected"]["nvim"],
+                         str(private.relative_to(self.runtime())))
+        self.assertTrue(renorm_deps.command_matches(self.runtime(), "nvim", private))
+        config = json.loads((self.app.CONFIG / "config.json").read_text())
+        self.assertEqual(config["dependencies"]["overrides"]["nvim"], "shared")
+        self.assertIn("nvim", data["releases"])
+        self.assertIn("nvim", data["verified"])
+        # The retained Private candidate still has valid provenance.
+        status = renorm_validation.probe_candidate(
+            renorm_deps.Dependencies(self.app), "nvim", private, recheck=True)
+        self.assertTrue(status["ok"], status)
+        self.assertFalse(status["unverified"])
+
+        fake_tool(shared, "nvim", "NVIM v0.13.0")
+        (self.base / "bin").mkdir(exist_ok=True)
+        with patch.dict(os.environ, {"PATH": str(self.base / "bin")}), \
+                patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
+                patch.object(maintenance, "activity", return_value={
+                    "sessions": [], "terminals": [], "previews": [],
+                    "workspaces": [], "unknown": False}), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.app.reconcile_dependency_targets("workspace", recheck=True)
+        data = json.loads((self.runtime() / "dependencies.json").read_text())
+        self.assertEqual(data["selected"]["nvim"], str(shared))
+        self.assertTrue(renorm_deps.command_matches(self.runtime(), "nvim", shared))
+        self.assertIn("nvim", data["releases"])
+        self.assertIn("nvim", data["verified"])
+
+    def test_private_preference_does_not_fall_back_to_shared(self):
+        self._provider_fixture(preference="private", shared_ok=True)
+        self.selection({})
+        (self.base / "bin").mkdir(exist_ok=True)
+        with patch.dict(os.environ, {"PATH": str(self.base / "bin")}), \
+                patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
+                patch.object(maintenance, "activity", return_value={
+                    "sessions": [], "terminals": [], "previews": [],
+                    "workspaces": [], "unknown": False}), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                self.app.reconcile_dependency_targets("workspace", recheck=True)
+        data = json.loads((self.runtime() / "dependencies.json").read_text())
+        self.assertEqual(data.get("selected", {}), {})
+
+    def test_provider_fallback_refuses_when_other_work_is_active(self):
+        _config, _private, _shared = self._provider_fixture(shared_ok=False)
+        before = json.loads((self.runtime() / "dependencies.json").read_text())["selected"]
+        (self.base / "bin").mkdir(exist_ok=True)
+        with patch.dict(os.environ, {"PATH": str(self.base / "bin")}), \
+                patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
+                patch.object(maintenance, "activity", return_value={
+                    "sessions": ["renormterm-other"], "terminals": [], "previews": [],
+                    "workspaces": [], "unknown": False}), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "other RenormTerm work is active"):
+                self.app.reconcile_dependency_targets("workspace", recheck=True)
+        data = json.loads((self.runtime() / "dependencies.json").read_text())
+        self.assertEqual(data["selected"], before)
+
+    def test_shared_fallback_reports_repair_after_private_pruning(self):
+        _config, private, _shared = self._provider_fixture(shared_ok=False)
+        self.selection({"nvim": str(self.app.ENTRY.parent / "nvim")},
+                       releases={"nvim": renorm_deps.Dependencies(self.app).releases["nvim"]["sha256"]},
+                       verified={"nvim": renorm_deps.signature(private)})
+        shutil.rmtree(private.parents[2])
+        (self.base / "bin").mkdir(exist_ok=True)
+        with patch.dict(os.environ, {"PATH": str(self.base / "bin")}), \
+                patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
+                patch.object(maintenance, "activity", return_value={
+                    "sessions": [], "terminals": [], "previews": [],
+                    "workspaces": [], "unknown": False}), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "no verified Private fallback"):
+                self.app.reconcile_dependency_targets("workspace", recheck=True)
+
+    def test_shared_to_private_reuses_retained_copy_without_unpacking(self):
+        _config, private, shared = self._provider_fixture(shared_ok=True)
+        # First switch to Shared, preserving the private copy and provenance.
+        (self.base / "bin").mkdir(exist_ok=True)
+        with patch.dict(os.environ, {"PATH": str(self.base / "bin")}), \
+                patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
+                patch.object(maintenance, "activity", return_value={
+                    "sessions": [], "terminals": [], "previews": [],
+                    "workspaces": [], "unknown": False}), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.app.reconcile_dependency_targets("workspace", recheck=True)
+        data = json.loads((self.runtime() / "dependencies.json").read_text())
+        self.assertEqual(data["selected"]["nvim"], str(shared))
+        config = json.loads((self.app.CONFIG / "config.json").read_text())
+        config["dependencies"]["overrides"]["nvim"] = "private"
+        renorm_config.save(self.app, config)
+        with patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
+                patch.object(renorm_deps.Dependencies, "unpack",
+                             side_effect=AssertionError("unexpected private download")), \
+                patch.object(maintenance, "activity", return_value={
+                    "sessions": [], "terminals": [], "previews": [],
+                    "workspaces": [], "unknown": False}), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.app.reconcile_dependency_targets("workspace", recheck=True)
+        data = json.loads((self.runtime() / "dependencies.json").read_text())
+        self.assertEqual(data["selected"]["nvim"],
+                         str(private.relative_to(self.runtime())))
+        self.assertTrue(renorm_deps.command_matches(self.runtime(), "nvim", private))
+
     def test_pruned_selection_keeps_external_execution_targets(self):
         self.assertEqual(
             self.app.pruned_selection({
@@ -1601,6 +1786,99 @@ with patch.object(Path, "rename", interrupted):
         data = json.loads((runtime / "dependencies.json").read_text())
         self.assertEqual(data["selected"]["nvim"], str(shared))
         self.assertIsNone((data.get("releases") or {}).get("nvim"))
+
+    def test_explicit_shared_preference_falls_back_to_private_in_install_plan(self):
+        config = self.catalog.default_config()
+        config["dependencies"]["overrides"]["nvim"] = "shared"
+        private = fake_tool(self.runtime() / "tools/nvim/nvim-macos-arm64/bin/nvim",
+                            "nvim", "NVIM v0.13.0")
+        options = self.dependency_options(config)
+        with patch.object(renorm_deps.Dependencies, "policy_supported",
+                          lambda _self, _name, policy: policy in {"shared", "private"}), \
+                patch.object(renorm_deps.Dependencies, "scan",
+                             return_value=({"nvim": private}, set())), \
+                patch.object(renorm_config.Catalog, "required_tools",
+                             lambda _catalog, _config, _platform: {"nvim"}), \
+                patch.object(renorm_config, "load", return_value=config), \
+                patch.object(renorm_config, "from_options", return_value=config), \
+                redirect_stdout(io.StringIO()) as output:
+            _deps, selected, actions, policy = self.app.dependency_plan(options)
+        self.assertEqual(selected["nvim"], private)
+        self.assertNotIn("nvim", actions)
+        self.assertEqual(policy["overrides"]["nvim"], "shared")
+        self.assertIn("Fallback Private", output.getvalue())
+
+    def test_legacy_dependency_metadata_conversion_is_conservative(self):
+        runtime = self.runtime()
+        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+                            "nvim", "NVIM v0.13.0")
+        shared = fake_tool(self.base / "shared/nvim", "nvim", "NVIM v0.13.0")
+        pin = self.deps().releases["nvim"]["sha256"]
+        path = runtime / "dependencies.json"
+        path.write_text(json.dumps({
+            "selected": {"nvim": str(shared)},
+            "verified": {"nvim": renorm_deps.signature(shared)},
+            "releases": {"nvim": pin}}))
+        self.assertTrue(renorm_legacy.convert_dependency_metadata(self.app))
+        data = json.loads(path.read_text())
+        self.assertEqual(data["schema"], renorm_legacy.DEPENDENCY_SCHEMA_VERSION)
+        # The old signature described the active Shared target, not the
+        # retained Private copy, so it is not promoted to Private provenance.
+        self.assertNotIn("nvim", data["verified"])
+        self.assertEqual(data["releases"]["nvim"], pin)
+
+        data["verified"] = {"nvim": renorm_deps.signature(private)}
+        data.pop("schema")
+        path.write_text(json.dumps(data))
+        self.assertTrue(renorm_legacy.convert_dependency_metadata(self.app))
+        self.assertIn("nvim", json.loads(path.read_text())["verified"])
+
+        path.write_text(json.dumps({"version": 1}))
+        with self.assertRaisesRegex(RuntimeError, "cannot be upgraded directly"):
+            renorm_legacy.convert_dependency_metadata(self.app)
+
+    def test_intermediate_metadata_requires_explicit_conversion(self):
+        runtime = self.runtime()
+        path = runtime / "dependencies.json"
+        data = {"selected": {"nvim": "tools/nvim/nvim-macos-arm64/bin/nvim"},
+                "verified": {}, "releases": {}}
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(RuntimeError, "convert-legacy"):
+            self.app.startup_validation("workspace")
+        self.assertEqual(json.loads(path.read_text()), data)
+
+    def test_current_schema_with_legacy_fields_is_normalized_explicitly(self):
+        runtime = self.runtime()
+        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+                            "nvim", "NVIM v0.13.0")
+        path = runtime / "dependencies.json"
+        path.write_text(json.dumps({
+            "schema": 3, "policy": {"overrides": {"nvim": "private"}},
+            "selected": {"nvim": "tools/nvim/nvim-macos-arm64/bin/nvim"},
+            "verified": {"nvim": renorm_deps.signature(private)},
+            "releases": {"nvim": self.deps().releases["nvim"]["sha256"]}}))
+        self.assertEqual(renorm_legacy.metadata_state(self.app), "final")
+        self.assertTrue(renorm_legacy.needs_normalization(self.app))
+        renorm_legacy.require_current(self.app)
+        self.assertTrue(renorm_legacy.convert_dependency_metadata(self.app))
+        self.assertEqual(set(json.loads(path.read_text())), set(renorm_legacy.FINAL_FIELDS))
+        self.assertFalse(renorm_legacy.needs_normalization(self.app))
+
+    def test_explicit_legacy_conversion_is_isolated_and_idempotent(self):
+        runtime = self.runtime()
+        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+                            "nvim", "NVIM v0.13.0")
+        path = runtime / "dependencies.json"
+        path.write_text(json.dumps({
+            "policy": {"overrides": {"nvim": "private"}},
+            "selected": {"nvim": "tools/nvim/nvim-macos-arm64/bin/nvim"},
+            "verified": {"nvim": renorm_deps.signature(private)},
+            "releases": {"nvim": self.deps().releases["nvim"]["sha256"]}}))
+        self.assertEqual(renorm_legacy.metadata_state(self.app), "intermediate")
+        self.assertTrue(renorm_legacy.convert_dependency_metadata(self.app))
+        data = json.loads(path.read_text())
+        self.assertEqual(set(data), {"schema", "selected", "verified", "releases"})
+        self.assertFalse(renorm_legacy.convert_dependency_metadata(self.app))
 
     def test_policy_only_change_keeps_an_existing_provider_without_reinstall(self):
         config = self.save_config("document_preview")
@@ -1894,6 +2172,10 @@ with patch.object(Path, "rename", interrupted):
 
         fake_tool(self.app.RUNTIME_DATA / "mason/bin/pyright-langserver",
                   "pyright", "1.1.414")
+        self.receipt("pyright", "1.1.414")
+        owned = self.deps()
+        owned.sync_mason_records(["pyright"], before={},
+                                 packages=owned.mason_receipts())
         (runtime / ".locks").write_text(self.app.lock_hash([]))
         plan = maintenance.plan_update(self.app)
         self.assertEqual(plan["mason_selection"], ["pyright"])
@@ -2407,13 +2689,16 @@ with patch.object(Path, "rename", interrupted):
         self.selection({"typst": "tools/typst/typst"})
         fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
         fake_tool(self.app.ENTRY.parent / "typst")
-        before = sorted(str(path.relative_to(self.base)) for path in self.base.rglob("*"))
+        def snapshot():
+            return sorted(str(item.relative_to(self.base)) for item in self.base.rglob("*")
+                          if "state/renormterm/validation" not in str(item))
+
+        before = snapshot()
         path = f"{self.app.ENTRY.parent}:/usr/bin:/bin"
         with patch.dict(os.environ, {"PATH": path}), \
                 patch.object(renorm_deps.Dependencies, "verify", lambda *args, **kwargs: None):
             plan = maintenance.plan_migration(self.app, {"typst": "shared"})
-        after = sorted(str(path.relative_to(self.base)) for path in self.base.rglob("*"))
-        self.assertEqual(before, after)
+        self.assertEqual(before, snapshot())
         self.assertEqual(plan["errors"], [])
 
     def test_update_applies_only_computed_refreshes(self):

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import time
 from tempfile import TemporaryDirectory
@@ -22,6 +23,7 @@ sys.path.insert(0, str(ROOT / "bin"))
 
 from renorm_test import Frontend
 import renorm_config
+import renorm_deps
 
 
 def runtime_source():
@@ -53,13 +55,37 @@ class ManagerZellijTests(unittest.TestCase):
             path.mkdir(parents=True, mode=0o700)
             self.env[key] = str(path)
         self.env["RENORM_PYTHON"] = sys.executable
-        self.env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         data = self.base / "data/renormterm"
         data.mkdir(parents=True, mode=0o700)
-        (data / "runtime").symlink_to(self.source)
+        # Copy the writable metadata and wrappers, sharing only the binaries,
+        # so a startup reconciliation can never touch the real installation.
+        runtime = self.base / "runtime"
+        runtime.mkdir(mode=0o700)
+        for entry in self.source.iterdir():
+            if entry.name in ("commands", "dependencies.json"):
+                continue
+            (runtime / entry.name).symlink_to(entry)
+        (runtime / "dependencies.json").write_text(
+            (self.source / "dependencies.json").read_text())
+        shutil.copytree(self.source / "commands", runtime / "commands")
+        (data / "runtime").symlink_to(runtime)
         config_dir = self.base / "config/renormterm"
         config_dir.mkdir(parents=True, mode=0o700)
         config = renorm_config.Catalog(ROOT).default_config()
+        real = Path.home() / ".config/renormterm/config.json"
+        if real.is_file():
+            overrides = (json.loads(real.read_text()).get("dependencies") or {}).get("overrides")
+            config["dependencies"]["overrides"].update(overrides or {})
+        # Expose only the installed Zellij wrapper target so the isolated
+        # configuration agrees with the shared runtime metadata.
+        self.bin = self.base / "path"
+        self.bin.mkdir(mode=0o700)
+        target = (renorm_deps.command_target(runtime, "zellij")
+                  or zellij_binary(self.source))
+        (self.bin / "zellij").symlink_to(target)
+        config["dependencies"]["overrides"]["zellij"] = (
+            "private" if target.is_relative_to(self.source) else "shared")
+        self.env["PATH"] = f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin"
         (config_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n")
         self.project = self.base / "project"
         self.project.mkdir(mode=0o700)
@@ -113,6 +139,20 @@ class ManagerZellijTests(unittest.TestCase):
             time.sleep(0.1)
         return None
 
+    def wait_for_page(self, pane, text, timeout=45):
+        """Wait for a page, retrying the inventory query after a UI timeout."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            screen = self._screen_text(pane)
+            if text in screen:
+                return True
+            if "Manager operation timed out" in screen:
+                self._key(pane, ord("r"))
+                time.sleep(0.3)
+            else:
+                time.sleep(0.2)
+        return False
+
     def _open_manager(self):
         result = self.cli("_zellij", "attach", "--create-background", self.session)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -144,6 +184,199 @@ class ManagerZellijTests(unittest.TestCase):
                           "dump-screen", "--pane-id", pane, "--full")
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
+
+    def _chars(self, pane, value):
+        result = self.cli("_zellij", "--session", self.session, "action",
+                          "write-chars", "--pane-id", pane, value)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @staticmethod
+    def _selected(screen):
+        lines = screen.splitlines()
+        for index, line in enumerate(lines):
+            if not line.lstrip().startswith("›"):
+                continue
+            row = [line]
+            if index + 1 < len(lines):
+                following = lines[index + 1]
+                if following.strip() and not following.lstrip().startswith("›"):
+                    row.append(following)
+            return "\n".join(row)
+        return ""
+
+    def test_find_duplicates_navigation_and_provider_validation(self):
+        shared = self.bin / "nvim"
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        shared.write_text("#!/bin/sh\ncase \"$1\" in --version) printf 'NVIM v0.13.0\\n';; "
+                          "*) exit 0;; esac\n")
+        shared.chmod(0o755)
+        pane = self._open_manager()
+        self.assertTrue(self.wait_for(
+            lambda: "RenormTerm Manager" in self._screen_text(pane), timeout=10))
+        self._key(pane, ord("4"))
+        self.assertTrue(self.wait_for(
+            lambda: "Maintenance" in self._screen_text(pane), timeout=10))
+        for _ in range(2):
+            self._key(pane, 9)
+            time.sleep(0.2)
+        self.assertTrue(self.wait_for_page(pane, "Find Duplicates"))
+        self.assertTrue(self.wait_for_page(pane, "Validate candidates"))
+        first = self._selected(self._screen_text(pane))
+        self.assertIn("nvim", first)
+        self._key(pane, 106)  # j
+        time.sleep(0.2)
+        second = self._selected(self._screen_text(pane))
+        self.assertNotEqual(second, first)
+        self._chars(pane, "\x1b[F")  # End reaches the Validate action
+        time.sleep(0.2)
+        self.assertIn("Validate candidates", self._selected(self._screen_text(pane)))
+        self._chars(pane, "\x1b[H")  # Home
+        time.sleep(0.2)
+        self.assertEqual(self._selected(self._screen_text(pane)), first)
+        self._chars(pane, "\x1b[<65;10;10M")  # wheel down
+        time.sleep(0.2)
+        self.assertNotEqual(self._selected(self._screen_text(pane)), first)
+        self._chars(pane, "\x1b[<64;10;10M")  # wheel up
+        time.sleep(0.2)
+        self.assertEqual(self._selected(self._screen_text(pane)), first)
+        self._chars(pane, "\x1b[F")
+        time.sleep(0.2)
+        self.assertIn("Validate candidates", self._selected(self._screen_text(pane)))
+        self._key(pane, 13)  # Enter validates
+        self.assertTrue(self.wait_for(
+            lambda: "Candidate validation finished" in self._screen_text(pane),
+            timeout=10))
+        self.assertIn("Compatible", self._screen_text(pane))
+        # Opening the selected candidate's details and returning preserves the rows.
+        selected = self._selected(self._screen_text(pane))
+        self._key(pane, 13)
+        self.assertTrue(self.wait_for(
+            lambda: "Installed Providers" in self._screen_text(pane), timeout=10))
+        self._key(pane, 27)
+        self.assertTrue(self.wait_for(
+            lambda: "Validate candidates" in self._screen_text(pane), timeout=10))
+        self.assertEqual(self._selected(self._screen_text(pane)), selected)
+
+    def test_workspace_launches_across_private_and_shared_switches(self):
+        from renorm_test import Frontend
+        shared = shutil.which("nvim", path=os.environ.get("PATH", ""))
+        runtime = self.base / "data/renormterm/runtime"
+        if not shared or not (runtime / "tools/nvim").is_dir():
+            self.skipTest("private and shared Neovim are required")
+        env = dict(self.env, PATH=f"{self.bin}:{os.environ.get('PATH', '')}")
+        config_path = self.base / "config/renormterm/config.json"
+
+        def policy(value):
+            config = json.loads(config_path.read_text())
+            config["dependencies"]["overrides"]["nvim"] = value
+            config_path.write_text(json.dumps(config, indent=2) + "\n")
+
+        def stop():
+            self.cli("_zellij", "kill-session", self.session)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if self.session not in self.cli("_zellij", "list-sessions").stdout:
+                    return
+                time.sleep(0.2)
+            self.fail("project session did not close")
+
+        def launch(label):
+            client = Frontend([self.entry, str(self.project)], env, cwd=str(self.project))
+            try:
+                deadline = time.monotonic() + 45
+                while time.monotonic() < deadline:
+                    client.drain()
+                    self.assertFalse(client.exited(), f"{label}: launcher exited: {client.output[-2000:]!r}")
+                    try:
+                        panes = self.panes()
+                    except (AssertionError, ValueError):
+                        panes = []
+                    if len([pane for pane in panes if not pane.get("is_plugin")]) >= 2:
+                        return
+                    time.sleep(0.2)
+                self.fail(f"{label}: workspace did not initialize: {client.output[-2000:]!r}")
+            finally:
+                client.cleanup()
+                stop()
+
+        target = lambda: Path(renorm_deps.command_target(runtime, "nvim")).resolve()
+        private = (runtime / "tools/nvim").resolve()
+        policy("private")
+        launch("private")
+        self.assertTrue(target().is_relative_to(private))
+        (self.bin / "nvim").symlink_to(shared)
+        policy("shared")
+        launch("shared")
+        self.assertEqual(target(), Path(shared).resolve())
+        before = (runtime / "tools/nvim").stat().st_mtime_ns
+        (self.bin / "nvim").unlink()
+        (self.bin / "nvim").write_text(
+            "#!/bin/sh\ncase \"$*\" in *--headless*) exit 1;; "
+            "--version) printf 'NVIM v0.12.6\\n';; *) exit 0;; esac\n")
+        (self.bin / "nvim").chmod(0o755)
+        launch("fallback")
+        self.assertTrue(target().is_relative_to(private))
+        self.assertEqual(json.loads(config_path.read_text())["dependencies"]
+                         ["overrides"]["nvim"], "shared")
+        (self.bin / "nvim").unlink()
+        (self.bin / "nvim").symlink_to(shared)
+        launch("restored")
+        self.assertEqual(target(), Path(shared).resolve())
+        policy("private")
+        launch("private")
+        self.assertTrue(target().is_relative_to(private))
+        self.assertEqual((runtime / "tools/nvim").stat().st_mtime_ns, before)
+
+    def test_isolated_operations_do_not_modify_real_runtime(self):
+        real = self.source
+        files = [real / "dependencies.json"] + sorted(
+            path for path in (real / "commands").iterdir()
+            if path.is_file() and not path.is_symlink())
+        before = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
+        pane = self._open_manager()
+        self.assertTrue(self.wait_for(
+            lambda: "RenormTerm Manager" in self._screen_text(pane), timeout=10))
+        self.cli("_zellij", "kill-session", self.session)
+        after = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
+        self.assertEqual(before, after)
+
+    def test_unrecoverable_shared_dependency_opens_manager_before_session(self):
+        from renorm_test import Frontend
+        shared = shutil.which("nvim", path=os.environ.get("PATH", ""))
+        runtime = self.base / "data/renormterm/runtime"
+        if not shared or not (runtime / "tools/nvim").is_dir():
+            self.skipTest("private and shared Neovim are required")
+        tools = runtime / "tools"
+        isolated_tools = self.base / "isolated-tools"
+        isolated_tools.mkdir()
+        for entry in tools.iterdir():
+            if entry.name != "nvim":
+                (isolated_tools / entry.name).symlink_to(entry.resolve())
+        tools.unlink()
+        tools.symlink_to(isolated_tools)
+        (self.bin / "nvim").write_text(
+            "#!/bin/sh\ncase \"$*\" in *--headless*) exit 1;; "
+            "--version) printf 'NVIM v0.12.6\\n';; *) exit 0;; esac\n")
+        (self.bin / "nvim").chmod(0o755)
+        config_path = self.base / "config/renormterm/config.json"
+        config = json.loads(config_path.read_text())
+        config["dependencies"]["overrides"]["nvim"] = "shared"
+        config_path.write_text(json.dumps(config, indent=2) + "\n")
+        env = dict(self.env, PATH=f"{self.bin}:{os.environ.get('PATH', '')}")
+        client = Frontend([self.entry, str(self.project)], env, cwd=str(self.project))
+        try:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                client.drain()
+                if b"RenormTerm Manager" in client.output:
+                    break
+                self.assertFalse(client.exited(), client.output[-2000:])
+                time.sleep(0.2)
+            else:
+                self.fail(client.output[-2000:])
+        finally:
+            client.cleanup()
+        self.assertNotIn(self.session, self.cli("_zellij", "list-sessions").stdout)
 
     def test_floating_panes_block_splits_and_hiding_restores_them(self):
         result = self.cli("_zellij", "attach", "--create-background", self.session)

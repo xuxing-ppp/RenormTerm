@@ -775,6 +775,11 @@ class OptionalDependencyTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("#!/bin/sh\nprintf '%s\\n' 'NVIM v0.13.0'\n")
             path.chmod(0o755)
+        self.deps.app.RUNTIME_DATA.mkdir(parents=True, exist_ok=True)
+        (self.deps.app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
+            "schema": 3, "selected": {},
+            "releases": {"nvim": self.deps.releases["nvim"]["sha256"]},
+            "verified": {"nvim": renorm_deps.signature(private)}}))
         self.deps.base_path = [shared.parent]
         self.deps.names = ["nvim"]
         self.deps.libraries = {}

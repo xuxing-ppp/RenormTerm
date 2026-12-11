@@ -26,6 +26,13 @@ from renorm_test import Frontend
 CLANGD_MINIMUM_MAJOR = 21
 
 
+def _executable(path):
+    try:
+        return Path(path).is_file() and os.access(Path(path), os.X_OK)
+    except OSError:
+        return False
+
+
 def probe(argv, env=None, timeout=8, cwd=None):
     return sp.run(argv, env=env, cwd=cwd, stdin=sp.DEVNULL, stdout=sp.PIPE,
                   stderr=sp.STDOUT, text=True, errors="replace", timeout=timeout)
@@ -397,40 +404,136 @@ class Dependencies:
                 seen.add(resolved)
                 yield path
 
-    def resolution_paths(self, name, policy):
-        """Return the only installation candidates that policy may use."""
-        if policy == "shared":
-            return self.shared_candidates(name)
-        if policy == "private":
-            return self.private_candidates(name)
-        if name in self.releases or name in self.mason:
-            # Auto and Manual prefer a managed installation when one is
-            # declared. They never fall through to an external copy.
-            return self.private_candidates(name)
-        return self.shared_candidates(name)
+    def resolve(self, name, config=None, *, policy=None, recheck=False,
+                allow_fallback=True, probe=True, exclude=None):
+        """Return the authoritative provider decision for one installation.
+
+        Preference is Private or Shared.  A Shared preference uses the first
+        Shared candidate when it is compatible and otherwise falls back to a
+        verified Private installation.  A Private preference never falls back
+        to Shared.  This method is the single provider decision used by
+        startup, planning, validation and Manager consumers.
+        """
+        import renorm_validation
+
+        preference = policy or self.configured_policy(config, name)
+        if preference not in ("private", "shared"):
+            raise RuntimeError(f"Unknown dependency policy for {name}: {preference}")
+        mason = name in self.mason
+        if mason:
+            state = self.mason_state(name)
+            private_paths = [Path(state["private"])] if state.get("private") else []
+            shared_paths = [Path(state["shared"])] if state.get("shared") else []
+            shared_hint = ("the first Shared installation is incompatible "
+                           f"({state['external']})" if state.get("external")
+                           else "no compatible Shared installation is installed")
+        else:
+            private_paths = [path for path in self.private_candidates(name)
+                             if _executable(path)]
+            shared_paths = list(self.shared_candidates(name))
+            shared_hint = "no Shared installation is installed"
+        if exclude is not None:
+            private_paths = [path for path in private_paths if not exclude(name, path)]
+            shared_paths = [path for path in shared_paths if not exclude(name, path)]
+
+        candidates = []
+
+        def evaluate(source, paths, validate=None):
+            for path in paths:
+                if probe:
+                    result = renorm_validation.probe_candidate(
+                        self, name, Path(path), recheck=recheck)
+                else:
+                    result = renorm_validation.cached_candidate(self, name, Path(path))
+                    if result is None:
+                        result = {"ok": False, "version": "unavailable",
+                                  "error": "behavioral validation has not run",
+                                  "cached": False, "unverified": True}
+                if validate is not None:
+                    error = validate(path)
+                    if error:
+                        result = {"ok": False,
+                                  "version": result.get("version", "unavailable"),
+                                  "error": error, "cached": False,
+                                  "invalid_private": True, "unverified": False}
+                candidates.append({"source": source, "path": Path(path), **result})
+                return Path(path), result
+            return None, None
+
+        def usable(value):
+            return bool(value and value.get("ok") and not value.get("unverified"))
+
+        shared_path = shared_result = None
+        private_path = private_result = None
+        if preference == "shared":
+            shared_path, shared_result = evaluate("shared", shared_paths[:1])
+        private_check = None
+        if mason:
+            private_check = lambda path: renorm_validation._mason_receipt_error(self, name)
+        if preference == "private" or (allow_fallback and not usable(shared_result)):
+            private_path, private_result = evaluate(
+                "private", private_paths[:1], validate=private_check)
+
+        target = result = chosen_source = None
+        reason = error = ""
+        fallback = False
+
+        if preference == "private":
+            result = private_result
+            if usable(private_result):
+                target, chosen_source = private_path, "private"
+            if target is None:
+                if self.policy_supported(name, "private"):
+                    error = ("Private installation is unavailable or unverified; "
+                             "install or repair it in Manager")
+                else:
+                    error = "no supported Private backend; install or repair it externally"
+                if private_result and private_result.get("error"):
+                    error = private_result["error"]
+        elif usable(shared_result):
+            target, result, chosen_source = shared_path, shared_result, "shared"
+        elif usable(private_result):
+            target, result, chosen_source = private_path, private_result, "private"
+            fallback = True
+            detail = ((shared_result or {}).get("error") or shared_hint)
+            reason = (f"Shared {name} is unavailable; using verified Private"
+                      + (f" ({detail})" if detail else ""))
+        else:
+            result = shared_result or private_result
+            detail = ((shared_result or {}).get("error") or shared_hint)
+            error = (f"Shared {name} is unavailable ({detail}) and no verified "
+                     "Private fallback is installed; install or repair it in Manager")
+
+        if target is not None:
+            status = "compatible"
+        elif result and result.get("invalid_private"):
+            status = "invalid-private"
+        elif result and result.get("unverified"):
+            status = "not-checked"
+        elif result:
+            status = "incompatible"
+        else:
+            status = "missing"
+        return {
+            "name": name,
+            "preference": preference,
+            "effective": chosen_source,
+            "target": target,
+            "result": result,
+            "reason": reason,
+            "error": error,
+            "fallback": fallback,
+            "status": status,
+            "installable": bool(preference == "private"
+                                and self.policy_supported(name, "private")),
+            "shared_conflict": bool(shared_result and not shared_result.get("ok")),
+            "candidates": candidates,
+        }
 
     def configured_policy(self, config, name):
         """Return the configured policy without probing installation state."""
         overrides = ((config or {}).get("dependencies", {}) or {}).get("overrides", {}) or {}
         return overrides.get(name) or self.default_policy(name)
-
-    def resolve_target(self, name, config=None):
-        """Resolve the authoritative target for the current policy."""
-        if config is not None:
-            policy = self.configured_policy(config, name)
-        else:
-            policy = self.default_policy(name)
-        paths = self.private_candidates(name) if policy == "private" else self.shared_candidates(name)
-        for path in paths:
-            try:
-                if path.is_file() and os.access(path, os.X_OK):
-                    return path
-            except OSError:
-                continue
-        if policy == "private":
-            label = "Zellij" if name == "zellij" else name
-            raise RuntimeError(f"{label} is unavailable; run renorm manage install to repair")
-        raise RuntimeError(f"no Shared {name} installation is available")
 
     def previous_target(self, name):
         """Return evidence for the wrapper's current execution target, if any."""
@@ -459,7 +562,18 @@ class Dependencies:
             raise RuntimeError(f"Unsafe command wrapper: {path}")
         explicit = target is not None
         if target is None:
-            target = self.resolve_target(name, config)
+            target = self.previous_target(name)
+            if target is None:
+                decision = self.resolve(name, config, probe=False)
+                target = decision["target"]
+            if target is None:
+                policy = self.configured_policy(config, name) if config is not None else self.default_policy(name)
+                paths = (self.private_candidates(name) if policy == "private"
+                         else self.shared_candidates(name))
+                target = next((item for item in paths if _executable(item)), None)
+            if target is None:
+                raise RuntimeError(f"{name} has no established execution target; "
+                                   "run renorm manage install")
         target = Path(target)
         if not target.is_file() or not os.access(target, os.X_OK):
             raise RuntimeError(f"{name} is unavailable; run renorm manage install to repair")
@@ -566,23 +680,13 @@ class Dependencies:
         return False
 
     def shared_available(self, name, verify=False):
-        """Return whether the first eligible Shared candidate is compatible.
-
-        PATH precedence is preserved: an incompatible first candidate is not
-        skipped in favour of a later installation. ``verify`` also runs the
-        tool's behavioral checks before the candidate is selected.
-        """
-        for path in self.shared_candidates(name):
-            try:
-                version, error = self.check(name, path)
-                if not error and verify:
-                    self.verify(name, path)
-            except (OSError, RuntimeError, sp.SubprocessError) as failure:
-                return False, f"{path}: {failure}"
-            if error:
-                return False, f"{path}: {error}"
+        """Return whether the preferred Shared provider is usable."""
+        decision = self.resolve(name, policy="shared", allow_fallback=False,
+                                probe=True, recheck=verify)
+        if decision["effective"] == "shared":
             return True, ""
-        return False, "no compatible Shared installation is installed"
+        result = decision["candidates"][0] if decision["candidates"] else {}
+        return False, result.get("error") or "no compatible Shared installation is installed"
 
     def normalized_config(self, config):
         """Validate overrides, including explicit policies equal to the default."""
@@ -596,61 +700,58 @@ class Dependencies:
         normalized["dependencies"] = {"overrides": result}
         return normalized
 
+    def applied_source(self, name):
+        """Return the source of the applied execution target, when recorded."""
+        value = (self.saved().get("selected") or {}).get(name)
+        if not isinstance(value, str):
+            return None
+        return "private" if self._private_selection(name, value) else "shared"
+
     def policy_resolution(self, config, name, capabilities=None):
-        """Resolve the configured policy and whether it is supported."""
+        """Describe the configured preference and the applied effective provider."""
         configured = self.configured_policy(config, name)
         explicit = name in (((config.get("dependencies", {}) or {}).get("overrides", {}) or {}))
         if capabilities is None:
             capabilities = self.policy_capabilities(name)
+        applied = self.applied_source(name)
+        fallback = configured == "shared" and applied == "private"
         return {
             "name": name,
             "configured": configured,
-            "effective": configured,
+            "effective": "private" if fallback else configured,
+            "fallback": fallback,
             "explicit": explicit,
             "supported": bool(capabilities.get(configured)),
-            "exception": None,
+            "exception": (f"Shared {name} is unavailable; using verified Private"
+                          if fallback else None),
             "options": [value for value in ("private", "shared") if capabilities.get(value)],
             "capabilities": capabilities,
         }
 
     def effective_policy(self, config, name):
-        """Return only the Effective Policy for compatibility with existing callers."""
+        """Return only the effective provider for compatibility with existing callers."""
         return self.policy_resolution(config, name)["effective"]
 
-    def policy_exception(self, config, name):
-        return None
-
     def mason_provider(self, name, policy):
-        """Resolve the provider for one Mason language tool under v2 policy."""
+        """Resolve one Mason tool through the same preference/fallback rules."""
         state = self.mason_state(name)
-        private = state["private"]
-        shared = state["shared"]
-        reason = ""
-        if policy == "private":
-            provider = "private" if private else "mason"
-        elif policy == "shared":
-            if shared:
-                provider = "shared"
-            else:
-                provider = "unavailable"
-                if state.get("external"):
-                    reason = (f"the first Shared installation is incompatible "
-                              f"({state['external']})")
-                else:
-                    reason = "no compatible Shared installation is installed"
-        else:
-            raise RuntimeError(f"Unknown dependency policy for {name}: {policy}")
+        decision = self.resolve(name, policy=policy)
+        provider = decision["effective"] or "unavailable"
+        install = False
+        if policy == "private" and decision["target"] is None and self.policy_supported(name, "private"):
+            provider, install = "mason", True
         return {
             "name": name,
             "policy": policy,
             "provider": provider,
-            "private": str(private) if private else None,
-            "shared": str(shared) if shared else None,
-            "install": provider == "mason",
+            "private": str(state["private"]) if state.get("private") else None,
+            "shared": str(state["shared"]) if state.get("shared") else None,
+            "install": install,
             "version": (state.get("shared_version") if provider == "shared"
                         else state.get("version")),
             "label": state.get("label", name),
-            "reason": reason,
+            "reason": decision["reason"] or (decision["error"] if provider == "unavailable"
+                                             else ""),
         }
 
     def private_tools(self, with_size=False):
@@ -1188,46 +1289,27 @@ class Dependencies:
             states[name] = self.tool_state(name, candidate, version, error, origin, selected=True)
         return states
 
-    def scan(self, choices=None, promote=(), full=False, signatures=None, names=None, quiet=False,
-             policies=None, libraries=None, exclude=None):
-        choices = choices or {}
-        signatures = signatures or {}
+    def scan(self, names=None, full=False, quiet=False, policies=None,
+             libraries=None, exclude=None):
+        """Resolve the configured provider for each tool via :meth:`resolve`."""
         policies = policies or {}
         selected, conflicts = {}, set()
         for name in (self.names if names is None else names):
             policy = policies.get(name) or self.default_policy(name)
-            attempted = set()
-            for path in self.resolution_paths(name, policy):
-                if exclude is not None and exclude(name, path):
-                    continue
-                private = self.managed_resolved(path)
-                if policy == "shared" and private:
-                    continue
-                if policy == "private" and not private:
-                    continue
-                if not os.access(path, os.X_OK) or not path.is_file() or path in attempted:
-                    continue
-                attempted.add(path)
-                origin = self.origin(name, path)
-                version, error = self.check(name, path)
-                if not error and full and not signature_matches(path, signatures.get(name)):
-                    try:
-                        self.verify(name, path)
-                    except (OSError, RuntimeError, sp.SubprocessError) as failure:
-                        error = str(failure)
-                if not quiet:
-                    print(f"{name}: {path} -> {path.resolve()} | {version} | {origin} | {error or 'compatible'}")
-                if error:
-                    if origin != "private":
-                        conflicts.add(name)
-                    # The installation is selected before compatibility is
-                    # checked. Never silently switch to a later PATH entry.
-                    break
-                if name not in promote or origin != "private":
-                    selected[name] = path
-                    break
-            if name not in selected and not quiet:
-                print(f"{name}: no compatible {'shared ' if name in promote else ''}tool")
+            decision = self.resolve(name, policy=policy, probe=True,
+                                    recheck=full, exclude=exclude)
+            if not quiet:
+                for item in decision["candidates"]:
+                    path = item["path"]
+                    print(f"{name}: {path} -> {path.resolve()} | "
+                          f"{item.get('version') or 'unavailable'} | "
+                          f"{self.origin(name, path)} | {item.get('error') or 'compatible'}")
+            if decision["target"] is not None:
+                selected[name] = decision["target"]
+            elif decision["shared_conflict"]:
+                conflicts.add(name)
+            if decision["target"] is None and not quiet:
+                print(f"{name}: no compatible {'shared ' if policy == 'shared' else ''}tool")
         for package, library in self.libraries.items():
             if libraries is not None and package not in libraries:
                 continue

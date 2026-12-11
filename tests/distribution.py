@@ -1144,8 +1144,10 @@ esac
             policy_resolution=lambda config, name: {"effective": "private"},
             configured_policy=lambda config, name: "private",
             managed_resolved=lambda path: Path(path).is_relative_to(app.RUNTIME_DATA),
-            resolve_target=lambda name, config: (
-                tool if name == "core" else app.RUNTIME_DATA / "mason/bin/compiler"),
+            resolve=lambda name, config: {
+                "target": tool if name == "core" else None,
+                "effective": "private" if name == "core" else None,
+                "error": "" if name == "core" else "missing"},
         )
         with patch.object(renorm_deps, "Dependencies", return_value=deps):
             deps.check = lambda *args: ("invalid", "requires a newer version")

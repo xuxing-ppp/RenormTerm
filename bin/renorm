@@ -24,6 +24,7 @@ import renorm_deps
 import renorm_deployment
 import renorm_image
 import renorm_keys
+import renorm_legacy
 import renorm_maintenance
 import renorm_managed
 import renorm_manager
@@ -737,6 +738,7 @@ def relocate_links(stage):
 
 
 def dependency_plan(options, refresh=()):
+    renorm_legacy.require_current(sys.modules[__name__])
     deps = renorm_deps.Dependencies(sys.modules[__name__])
     if options.dry_run and getattr(options, "review_observation", False):
         with deps.observation():
@@ -780,9 +782,6 @@ def config_dependency_scope(deps, config, saved, mason_selection, extra=()):
 
 
 def dependency_auto_policy(deps, name):
-    if name in deps.mason:
-        provider = deps.mason_provider(name, "shared")
-        return "shared" if provider["provider"] == "shared" else "private"
     shared = deps.policy_supported(name, "shared")
     private = deps.policy_supported(name, "private")
     if shared and deps.shared_available(name, verify=True)[0]:
@@ -958,13 +957,10 @@ def _dependency_plan(deps, options, refresh):
     overrides = chosen
     config["dependencies"] = {"overrides": chosen}
     options.config_data = config
-    promote = {name for name, value in overrides.items() if value == "shared"}
     stable = bool(options.update or options.local)
 
     def tool_policy(name):
-        if name in overrides:
-            return overrides[name]
-        return deps.policy_resolution(config, name)["effective"]
+        return overrides.get(name) or deps.default_policy(name)
 
     providers = {}
     if mason_names:
@@ -1006,11 +1002,10 @@ def _dependency_plan(deps, options, refresh):
             name == installation["name"] and
             (renorm_maintenance._candidate_matches_path(installation, path) or
              (preserved and Path(preserved) != path)))
-    selected, conflicts = deps.scan(previous, promote, full=not options.dry_run or
-                                     bool(getattr(options, "full_scan", False)),
-                                     signatures=saved.get("verified"),
-                                     names=sorted(required_names), policies=scan_policies,
-                                     **scan_options)
+    selected, conflicts = deps.scan(
+        names=sorted(required_names), policies=scan_policies,
+        full=not options.dry_run or bool(getattr(options, "full_scan", False)),
+        **scan_options)
     for name, provider in providers.items():
         if provider["provider"] == "shared" and provider["shared"]:
             selected[name] = Path(provider["shared"])
@@ -1182,7 +1177,11 @@ def _dependency_plan(deps, options, refresh):
     def planned_shared(name):
         if name in providers:
             return providers[name]["provider"] == "shared"
-        return selected.get(name) is not None
+        value = selected.get(name)
+        if value is None:
+            return False
+        path = Path(value)
+        return path.is_absolute() and not path.is_relative_to(RUNTIME_DATA)
 
     reused_shared = [name for name in planned_names
                      if overrides.get(name) == "shared" and planned_shared(name)]
@@ -1193,6 +1192,9 @@ def _dependency_plan(deps, options, refresh):
                          if method in ("private", "mason"))
     missing_shared = [name for name in planned_names
                       if overrides.get(name) == "shared" and not planned_selected(name)]
+    fallback_private = [name for name in planned_names
+                        if overrides.get(name) == "shared" and planned_selected(name)
+                        and not planned_shared(name)]
     print("Dependency plan:", mode or "preserve")
     if reused_shared:
         print("  Reused Shared: " + ", ".join(reused_shared))
@@ -1200,6 +1202,8 @@ def _dependency_plan(deps, options, refresh):
         print("  Reused Private: " + ", ".join(reused_private))
     if new_private:
         print("  New Private: " + ", ".join(new_private))
+    if fallback_private:
+        print("  Fallback Private (preferred Shared unavailable): " + ", ".join(fallback_private))
     if missing_shared:
         print("  Missing Shared (prepare manually): " + ", ".join(missing_shared))
 
@@ -1424,7 +1428,7 @@ def runtime_repairs(scope, removed_mason=()):
     return {"lua_launcher": lua, "native_source": native_digest}
 
 
-def setup_runtime(deps, selected, actions, policy, local, archives=None, rollback=None,
+def setup_runtime(deps, selected, actions, _policy, local, archives=None, rollback=None,
                   mason_selection=None, mason_update_only=False, drop=(), refresh=(),
                   prune_mason=(), scope=None, prior_mason=None, mason_repairs=(),
                   removed_mason=(), prepare=False):
@@ -1463,32 +1467,24 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
     saved_selected = saved.get("selected", {}) if isinstance(saved.get("selected"), dict) else {}
     changed = set(private) | {name for name, (method, _) in actions.items()
                               if method in ("shared", "shared-refresh", "brew", "apt")}
-    verified = {}
-    for name, path in selected.items():
-        if path is None:
-            continue
-        encoded = deps.encode(path)
-        if name in changed or saved_selected.get(name) != encoded or scoped and name in scope:
-            verified[name] = renorm_deps.signature(path)
-        elif name in saved_verified:
-            # Keep pending verification state for untouched external content.
-            verified[name] = saved_verified[name]
+    retained_private = {
+        name for name in deps.releases
+        if name not in drop
+        and (RUNTIME_DATA / "tools" / name).is_dir()
+        and not (RUNTIME_DATA / "tools" / name).is_symlink()
+    }
+    # `verified` and `releases` describe Private installations, not the active
+    # provider. A provider switch never rewrites evidence for a retained copy.
+    verified = {name: saved_verified[name] for name in retained_private
+                if name in saved_verified}
     repairs = runtime_repairs(scope, removed_mason)
     repair, native_digest = repairs["lua_launcher"], repairs["native_source"]
     native_stale = native_digest is not None
     native_source = ROOT / "bin/renorm_macos.swift"
-    releases = {}
     saved_releases = saved.get("releases", {}) if isinstance(saved.get("releases"), dict) else {}
-    for name in choices:
-        if name not in deps.releases or Path(choices[name]).is_absolute():
-            continue
-        if name in private:
-            releases[name] = deps.releases[name]["sha256"]
-        elif saved_releases.get(name):
-            # An untouched private tool keeps the archive pin it was installed
-            # from. A missing legacy pin is not upgraded to the current target.
-            releases[name] = saved_releases[name]
-    unchanged = (saved.get("policy") == policy and saved.get("selected") == choices
+    releases = {name: saved_releases[name] for name in retained_private
+                if name in saved_releases}
+    unchanged = (saved.get("selected") == choices
                  and saved.get("verified") == verified and saved.get("releases") == releases)
     if clangd_command and (not scoped or "clangd" in scope):
         unchanged = unchanged and renorm_deps.command_matches(RUNTIME_DATA, "clangd", clangd_command)
@@ -1594,9 +1590,11 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
                 info = deps.mason[name]
                 affected_commands.update(info[key] for key in ("executable", "version_executable")
                                          if info.get(key))
-        renorm_deps.write_selection(stage, choices, {"policy": policy, "selected": choices,
-                                                     "verified": verified, "releases": releases},
-                                    aliases=aliases, affected=affected_commands)
+        renorm_deps.write_selection(
+            stage, choices,
+            {"schema": renorm_legacy.DEPENDENCY_SCHEMA_VERSION,
+             "selected": choices, "verified": verified, "releases": releases},
+            aliases=aliases, affected=affected_commands)
         command_entries = {name: target for name, target in choices.items()}
         command_entries.update(aliases)
         chosen_targets = {str(target) for target in choices.values()}
@@ -1613,6 +1611,22 @@ def setup_runtime(deps, selected, actions, policy, local, archives=None, rollbac
                 raise RuntimeError(f"{name}: staged execution target is unavailable: {path}")
             if not renorm_deps.command_matches(stage, name, target):
                 raise RuntimeError(f"{name}: staged command wrapper does not match its execution target")
+        for name, target in choices.items():
+            if Path(target).is_absolute() or name not in deps.releases:
+                continue
+            if name not in private and saved_selected.get(name) == target:
+                # An unchanged Private selection is not a provider switch.
+                continue
+            pin = releases.get(name)
+            if pin != deps.releases[name]["sha256"]:
+                raise RuntimeError(
+                    f"{name}: private release pin evidence is unavailable or changed; "
+                    "run renorm manage install")
+            signature = verified.get(name)
+            if signature is None or not renorm_deps.signature_matches(stage / target, signature):
+                raise RuntimeError(
+                    f"{name}: private release content evidence is unavailable or changed; "
+                    "run renorm manage install")
         (stage / "mason-selected.txt").write_text(
             "".join(name + "\n" for name in sorted(mason_selection)))
         if repaired and not scoped:
@@ -1782,8 +1796,64 @@ def feature_enabled(identifier):
     return status is None or status.get("features", {}).get(identifier) is True
 
 
+def reconcile_dependency_targets(command=None, recheck=False):
+    """Resolve and safely reconcile effective targets before startup."""
+    app = sys.modules[__name__]
+    renorm_legacy.require_current(app)
+    catalog = renorm_config.Catalog(ROOT)
+    platform = "darwin" if host.DARWIN else "linux"
+    config, _source = renorm_config.load_or_migrate(app, catalog, platform)
+    if config is None:
+        return
+    deps = renorm_deps.Dependencies(app)
+    required = renorm_validation.command_tools(catalog, config, platform, command)
+    current = dict(deps.saved().get("selected") or {})
+    resolved = {}
+    reasons = {}
+    errors = []
+    for name in sorted(required):
+        if name not in deps.names and name not in deps.mason:
+            continue
+        decision = deps.resolve(name, config, recheck=recheck)
+        if decision["target"] is None:
+            errors.append(f"{name}: {decision['error']}")
+            continue
+        resolved[name] = Path(decision["target"])
+        if decision["fallback"]:
+            reasons[name] = decision["reason"]
+    if errors:
+        raise RuntimeError("Required dependencies are unavailable: " + "; ".join(errors))
+    changes = {name: target for name, target in resolved.items()
+               if current.get(name) != deps.encode(target)}
+    if not changes:
+        return
+    targets = {}
+    for name, value in current.items():
+        if value is None:
+            continue
+        path = Path(value)
+        targets[name] = path if path.is_absolute() else RUNTIME_DATA / path
+    targets.update(resolved)
+    running = renorm_maintenance.activity(app)
+    current_session = os.environ.get("ZELLIJ_SESSION_NAME")
+    other_sessions = set(running.get("sessions") or ()) - ({current_session} if current_session else set())
+    if other_sessions or running.get("terminals") or running.get("previews") or running.get("unknown"):
+        raise RuntimeError(
+            "Dependency execution targets must be reconciled, but other RenormTerm work is active. "
+            "Close other workspaces, persistent terminals and previews, then retry. "
+            + (("Fallback: " + "; ".join(f"{name}: {reason}" for name, reason in reasons.items()))
+               if reasons else ""))
+    policy = config.get("dependencies") or {"overrides": {}}
+    setup_runtime(deps, targets, {}, policy, True)
+    if reasons:
+        print("Effective dependency fallback: " + "; ".join(
+            f"{name}: {reason}" for name, reason in sorted(reasons.items())),
+            file=sys.stderr)
+
+
 def startup_validation(command=None, recheck=False):
-    """Validate the dependencies needed before this execution path starts."""
+    """Validate dependencies and reconcile a changed effective target first."""
+    reconcile_dependency_targets(command, recheck)
     return renorm_validation.validate_startup(
         sys.modules[__name__], command=command, recheck=recheck)
 
@@ -2056,7 +2126,7 @@ def _doctor(context, full, validation=None):
     if not configured and manifest():
         configured = {name: deps.encode(Path(path)) for name in required_names
                       if (path := shutil.which(name, path=env["PATH"]))}
-    selected, _ = deps.scan(configured, full=full, names=required_names,
+    selected, _ = deps.scan(full=full, names=required_names,
                             policies={name: context.policy(name)["effective"]
                                       for name in required_names})
     missing = set(required_names) - selected.keys() | {name for name, path in selected.items() if path is None}
@@ -2357,10 +2427,26 @@ def main():
         parser.add_argument("--duplicates", action="store_true")
         parser.add_argument("--migrate", action="append", default=[], type=dependency_override,
                             metavar="NAME=shared|private")
+        parser.add_argument("--convert-legacy", action="store_true",
+                            help="convert historical dependency metadata to the current schema")
         parser.add_argument("--dry-run", action="store_true")
         parser.add_argument("--yes", action="store_true")
         settings = parser.parse_args(args)
         app_module = sys.modules[__name__]
+        if settings.convert_legacy:
+            state = renorm_legacy.metadata_state(app_module)
+            if state == "unsupported":
+                raise RuntimeError(renorm_legacy.UNSUPPORTED)
+            if state == "final" and not renorm_legacy.needs_normalization(app_module):
+                print("Dependency metadata is already current")
+            elif settings.dry_run:
+                print("Dependency metadata would be converted to schema "
+                      f"{renorm_legacy.DEPENDENCY_SCHEMA_VERSION}")
+            else:
+                renorm_legacy.convert_dependency_metadata(app_module)
+                print("Dependency metadata converted to schema "
+                      f"{renorm_legacy.DEPENDENCY_SCHEMA_VERSION}")
+            return 0
         if settings.migrate:
             targets = {}
             for name, mode in settings.migrate:

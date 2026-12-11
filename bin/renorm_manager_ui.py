@@ -412,7 +412,7 @@ class ManagerUI:
 
     def _invalidate_duplicates(self):
         for key in list(self._rows_cache):
-            if key[:2] == ("maintenance", "duplicates"):
+            if key[:2] in (("maintenance", "duplicates"), ("detail", "package")):
                 self._rows_cache.pop(key, None)
 
     def _drain_duplicate_events(self):
@@ -426,6 +426,11 @@ class ManagerUI:
                 continue
             if key is None:
                 self._finish_duplicate_validation(result)
+                if self._is_duplicate_query(self._query):
+                    # The final event arrives just before the worker future
+                    # completes; release the query now so no stale future
+                    # survives the page transition.
+                    self._query = None
                 changed = True
                 continue
             self._duplicate_results[key] = result
@@ -1605,9 +1610,17 @@ class ManagerUI:
         result = self._duplicate_results.get(key)
         if result is None:
             result = renorm_validation.cached_candidate(deps, name, Path(path))
+        if candidate.get("unverified") and (result is None or result.get("missing")):
+            return "Not checked", candidate.get("error") or "complete validation evidence is unavailable"
         if result is not None:
             if result.get("ok"):
                 return "Compatible", ""
+            if result.get("invalid_private"):
+                return "Invalid", result.get("error") or "Private installation evidence failed"
+            if result.get("unverified"):
+                return "Not checked", result.get("error") or "complete validation evidence is unavailable"
+            if result.get("missing"):
+                return "Missing", result.get("error") or "installation is missing"
             return "Incompatible", result.get("error") or "behavioral validation failed"
         error = candidate.get("error") or ""
         if candidate.get("unverified") or "unverified" in error.lower():
@@ -1659,6 +1672,26 @@ class ManagerUI:
                 f"{summary.get('checked', len(self._duplicate_results))}"
                 f"/{summary.get('total', len(self._duplicate_candidates))} checked", "ok")
 
+    def _validate_package_providers(self, name):
+        data = self._inventory() or {}
+        record = (data.get("by_name") or {}).get(name) or {}
+        candidates = [(name, candidate.get("path"))
+                      for candidate in record.get("candidates") or ()
+                      if candidate.get("path")]
+        if not candidates:
+            self._set_notice("No installed providers to validate for " + name, "warning")
+            return
+        deps = self._deps()
+        for candidate_name, path in candidates:
+            self._duplicate_results.pop(
+                self._duplicate_candidate_key(deps, candidate_name, path), None)
+        self._duplicate_request += 1
+        self._duplicate_candidates = candidates
+        self._query_timeout_key = None
+        self._duplicate_pending = True
+        self._rows_cache.clear()
+        self._set_notice(f"Validating providers for {name}…")
+
     def _maintenance_duplicates_blocks(self):
         inventory = self._inventory()
         if inventory is None:
@@ -1682,25 +1715,24 @@ class ManagerUI:
             else:
                 self._drain_duplicate_events()
         deps = renorm_deps.Dependencies(self.app)
-        columns = [("Tool", 16, 5), ("Installation", 44, 4), ("Version", 10, 3),
-                   ("State", 9, 3), ("Compatibility", 28, 2)]
+        columns = [("Tool", 16, 5), ("Source", 10, 4), ("Version", 12, 3),
+                   ("State", 9, 3), ("Compatibility", 26, 2)]
         rows = []
-        for item in matches:
+        for index, item in enumerate(matches):
             for candidate in item["candidates"]:
-                status, reason = self._duplicate_candidate_status(deps, item["name"], candidate)
-                installation = (f"{candidate.get('source', 'unknown')} "
-                                f"{candidate.get('backend', 'unknown')} · {candidate.get('path', '')}")
+                status, _reason = self._duplicate_candidate_status(deps, item["name"], candidate)
                 rows.append(self._block(
                     "table_row", columns=columns,
-                    cells=[item["name"], installation,
+                    cells=[item["name"], str(candidate.get("source") or "unknown").title(),
                            self._short_version(candidate.get("version")),
-                           "Active" if candidate.get("active") else "Inactive",
-                           status + ((" — " + reason) if reason else "")],
+                           "Active" if candidate.get("active") else "Inactive", status],
                     payload={"kind": "package", "name": item["name"],
                              "id": (candidate.get("installation"), candidate.get("path"),
                                     candidate.get("source"))},
                     role="warning" if status == "Incompatible" else
                          "hint" if status == "Not checked" else "body"))
+            if index + 1 < len(matches):
+                rows.append(self._block("blank"))
         blocks = self._table_blocks(columns, rows)
         if self._duplicate_pending:
             checked = len(self._duplicate_results)
@@ -2779,6 +2811,8 @@ class ManagerUI:
             self._fix_policies()
         elif action == "select-provider":
             self._stage_policy(payload["name"], payload["id"])
+        elif action == "validate-providers":
+            self._validate_package_providers(payload["name"])
         elif action == "provider-path":
             self._text_view("Installation path", [("body", payload["path"])])
         elif action == "redeploy-package":
@@ -3110,6 +3144,28 @@ class ManagerUI:
                                               id=candidate["path"], path=candidate["path"], indent=2))
                 if reason:
                     blocks.append(self._block("text", text="  " + reason, role="hint"))
+            blocks.append(self._block("section", text="Provider Validation"))
+            if self._duplicate_pending:
+                selected = [(candidate_name, path) for candidate_name, path
+                            in self._duplicate_candidates if candidate_name == name]
+                if selected:
+                    deps = self._deps()
+                    done = sum(1 for candidate_name, path in selected
+                               if self._duplicate_candidate_key(
+                                   deps, candidate_name, path) in self._duplicate_results)
+                    blocks.append(self._status_block(
+                        f"Validating {done}/{len(selected)} providers…", "note"))
+                    blocks.append(self._block(
+                        "action", label="Cancel validation", button=True,
+                        action="maintenance-action", sub="duplicates-cancel"))
+                else:
+                    blocks.append(self._status_block(
+                        "Another candidate validation is running…", "note"))
+            else:
+                blocks.append(self._block(
+                    "action", label="Validate providers", button=True,
+                    action="validate-providers", name=name,
+                    detail="Checks every installed provider for this package."))
         else:
             blocks.append(self._block("note", text="No active provider"))
         if policy.get("exception"):

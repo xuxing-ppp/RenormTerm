@@ -510,7 +510,7 @@ class ManagerTests(unittest.TestCase):
                             "--version) echo clangd version 21.0.0;;\n"
                             "*) echo 'All checks completed, 0 errors';;\nesac\n")
         external.chmod(0o755)
-        selection = {"policy": config["dependencies"], "selected": {"rg": "/missing/untouched/rg"},
+        selection = {"schema": 3, "selected": {"rg": "/missing/untouched/rg"},
                      "verified": {"rg": {"pending": True}}, "releases": {}}
         renorm_deps.write_selection(runtime, selection["selected"], selection,
                                     aliases={"clangd": "mason/bin/clangd"})
@@ -537,7 +537,8 @@ class ManagerTests(unittest.TestCase):
         self.assertTrue(renorm_deps.command_matches(runtime, "clangd", str(external)))
         saved = json.loads((runtime / "dependencies.json").read_text())
         self.assertEqual(saved["selected"]["rg"], selection["selected"]["rg"])
-        self.assertEqual(saved["verified"]["rg"], selection["verified"]["rg"])
+        # External evidence lives in the probe cache, not Private provenance.
+        self.assertNotIn("rg", saved["verified"])
         self.assertEqual(untouched_wrapper.read_text(), "#!/bin/sh\nexit 13\n")
 
     def test_scoped_mason_install_keeps_unrelated_stale_lock(self):
@@ -1030,8 +1031,21 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(cells[0][3], "Active")
         self.assertEqual(cells[0][4], "Compatible")
         self.assertEqual(cells[1][3], "Inactive")
-        self.assertEqual(cells[1][4], "Incompatible — behavioral check failed")
-        self.assertEqual(cells[2][4], "Not checked — package entry is unverified")
+        self.assertEqual(cells[1][4], "Incompatible")
+        self.assertEqual(ui._duplicate_candidate_status(
+            deps, "nvim", candidates[1]),
+            ("Incompatible", "behavioral check failed"))
+        self.assertEqual(cells[2][4], "Not checked")
+
+    def test_dependency_preflight_reports_noninteractive_failure(self):
+        import renorm_manage
+        with patch.object(self.app, "startup_validation",
+                          side_effect=RuntimeError("nvim is unavailable")), \
+                patch.object(sys.stdin, "isatty", return_value=False), \
+                patch.object(sys.stdout, "isatty", return_value=False):
+            with self.assertRaisesRegex(
+                    RuntimeError, "Workspace dependencies are unavailable: nvim is unavailable"):
+                renorm_manage.dependency_preflight(self.app)
 
     def test_policy_options_follow_unified_backend_capabilities(self):
         from renorm_manager_ui import ManagerUI
@@ -1253,8 +1267,7 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(calls, ["nvim", "rg", "fzf", "fd"])
         cells = [row["cells"] for row in blocks if row.get("type") == "table_row"]
         self.assertEqual([cell[4] for cell in cells],
-                         ["Compatible", "Incompatible — behavior probe failed",
-                          "Compatible", "Compatible"])
+                         ["Compatible", "Incompatible", "Compatible", "Compatible"])
 
     def test_duplicate_validation_ignores_the_page_deadline(self):
         from renorm_manager_ui import ManagerUI
@@ -1359,7 +1372,9 @@ Keep manually installed Mason packages: ruff
 
         def probe(deps, name, path, *, recheck=False):
             calls.append(name)
-            release.wait(5)
+            # Do not cap this wait: under parallel test load the worker can be
+            # scheduled late, which made the old 5s cap a timing-sensitive test.
+            release.wait(30)
             return {"ok": True, "version": "v", "error": "", "cached": False}
 
         class WaitMouse:
@@ -1404,7 +1419,9 @@ Keep manually installed Mason packages: ruff
 
         def probe(deps, name, path, *, recheck=False):
             calls.append(name)
-            release.wait(5)
+            # Do not cap this wait: under parallel test load the worker can be
+            # scheduled late, which made the old 5s cap a timing-sensitive test.
+            release.wait(30)
             return {"ok": True, "version": "v", "error": "", "cached": False}
 
         with patch.object(renorm_validation, "probe_candidate", side_effect=probe):

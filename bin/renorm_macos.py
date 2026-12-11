@@ -14,7 +14,7 @@ import time
 from types import SimpleNamespace
 
 import renorm_managed
-from renorm_manage import Manager, command
+from renorm_manage import Manager, command, dependency_preflight
 
 
 SHELL_ENV = ("PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "CONDA_SHLVL",
@@ -148,6 +148,7 @@ class DarwinManager(Manager):
             os.close(fd)
 
     def ensure_ui(self, name):
+        dependency_preflight(self.app)
         with renorm_managed.workspace_start(self.app), self.startup_lock(name):
             with self.locked() as data:
                 record = data["workspaces"][name]

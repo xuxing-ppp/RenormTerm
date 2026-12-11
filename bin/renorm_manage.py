@@ -32,6 +32,35 @@ import renorm_test
 
 SSH_KEYS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "SSH_AUTH_SOCK")
 
+def dependency_preflight(app):
+    """Validate dependencies once and open the Manager on interactive failure."""
+    validate = getattr(app, "startup_validation", None)
+    if validate is None:
+        return
+    try:
+        validate("workspace")
+    except (OSError, RuntimeError, sp.SubprocessError) as error:
+        message = str(error)
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise RuntimeError(
+                "Workspace dependencies are unavailable: " + message
+                + ". Run 'renorm manage doctor' from an interactive terminal.") from error
+        print("Workspace dependencies require attention: " + message, file=sys.stderr)
+        print("Opening the standalone RenormTerm Manager for review and repair actions.",
+              file=sys.stderr)
+        try:
+            result = sp.run([app.ENTRY, "manage", "--direct"], env=dict(os.environ),
+                            cwd=os.getcwd(), check=False)
+        except OSError as failure:
+            raise RuntimeError(
+                "Workspace dependencies are unavailable: " + message
+                + ". The recovery Manager could not start: " + str(failure)) from error
+        if result.returncode:
+            print(f"RenormTerm Manager exited with status {result.returncode}.",
+                  file=sys.stderr)
+        raise RuntimeError("Workspace dependencies are unavailable: " + message) from error
+
+
 class PromptRequired(RuntimeError):
     pass
 
@@ -582,15 +611,13 @@ class Manager:
         return result.stdout.strip()
 
     def ensure_ui(self, name):
+        dependency_preflight(self.app)
         with renorm_managed.workspace_start(self.app), self.locked() as data:
             record = data["workspaces"].get(name)
             if not record:
                 raise RuntimeError(f"Unknown project: {name}")
             if record.get("operation"):
                 raise RuntimeError("Finish the pending project operation before reopening")
-            validate = getattr(self.app, "startup_validation", None)
-            if validate is not None:
-                validate("workspace")
             panes = self.panes(name)
             if panes is None:
                 raise RuntimeError(f"Cannot query project: {name}")

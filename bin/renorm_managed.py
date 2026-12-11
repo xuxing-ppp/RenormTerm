@@ -816,10 +816,10 @@ def runtime_compatible(app, config, selection):
                 path = Path(value) if Path(value).is_absolute() else app.RUNTIME_DATA / value
                 if not path.is_file() or not os.access(path, os.X_OK) or deps.check(name, path)[1]:
                     return False
-                policy = deps.configured_policy(config, name)
-                if bool(deps.managed_resolved(path)) != (policy == "private"):
+                decision = deps.resolve(name, config)
+                if decision["target"] is None:
                     return False
-                if path.resolve() != deps.resolve_target(name, config).resolve():
+                if path.resolve() != Path(decision["target"]).resolve():
                     return False
                 if not renorm_deps.command_matches(app.RUNTIME_DATA, name, value):
                     return False

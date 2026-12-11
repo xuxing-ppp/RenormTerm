@@ -16,7 +16,7 @@ from pathlib import Path
 import tempfile
 import time
 
-PROBE_REVISION = 3
+PROBE_REVISION = 4
 STATUS_VERSION = 2
 MAX_PROBES = 256
 ENV_KEYS = ("PATH", "LC_ALL", "LANG", "HOME", "TERM")
@@ -74,12 +74,14 @@ def _probe_env(deps):
 
 
 def _file_identity(path):
+    # Runtime transactions copy unchanged files, so inode/device identity is
+    # intentionally excluded. Content is independently protected by signatures.
     try:
         target = path.stat()
     except OSError:
         return None
-    return {"dev": target.st_dev, "ino": target.st_ino, "size": target.st_size,
-            "mtime_ns": target.st_mtime_ns, "mode": target.st_mode}
+    return {"size": target.st_size, "mtime_ns": target.st_mtime_ns,
+            "mode": target.st_mode}
 
 
 def _library_state(deps):
@@ -143,63 +145,36 @@ def _receipt_digest(deps, name):
         return None
 
 
-def _wrapper_state(deps, name):
-    path = deps.app.RUNTIME_DATA / "commands" / name
-    try:
-        if path.is_symlink():
-            return {"symlink": os.readlink(path)}
-        if not path.is_file():
-            return None
-        return {"digest": hashlib.sha256(path.read_bytes()).hexdigest()}
-    except OSError:
-        return {"unreadable": True}
-
-
-def _saved_evidence(deps, name):
-    try:
-        saved = deps.saved()
-    except (OSError, RuntimeError, ValueError, AttributeError):
-        return None
-    if not isinstance(saved, dict):
-        return None
-    selected = (saved.get("selected") or {}).get(name)
-    pin = (saved.get("releases") or {}).get(name)
-    verified = (saved.get("verified") or {}).get(name)
-    record = (getattr(deps, "records", {}).get("mason") or {}).get(name)
-    def digest(value):
-        return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest() if value is not None else None
-    return {"selected": selected, "pin": pin,
-            "verified": digest(verified), "record": digest(record)}
-
-
 def identity(deps, name, path):
-    """Return cheap installation identity used to invalidate cached probes."""
+    """Return the installation identity relevant to behavioral compatibility.
+
+    Active selection, command wrappers and ownership evidence are deliberately
+    excluded: they are runtime or provenance state, not candidate behavior.
+    """
     path = Path(path)
     try:
         target = path.stat()
         link = path.lstat()
     except OSError:
         return None
+    import renorm_deps
+    try:
+        content = renorm_deps.signature(path).get("digest")
+    except (OSError, ValueError):
+        content = None
     return {
         "path": str(path),
         "link": os.readlink(path) if path.is_symlink() else None,
-        "link_dev": link.st_dev,
-        "link_ino": link.st_ino,
         "link_mode": link.st_mode,
-        "dev": target.st_dev,
-        "ino": target.st_ino,
         "size": target.st_size,
         "mtime_ns": target.st_mtime_ns,
         "mode": target.st_mode,
+        "content": content,
         "libraries": _library_state(deps),
         "receipt": _receipt_digest(deps, name),
         "mason_pin": _mason_pin(str(deps.app.ROOT), name),
         "release_pin": _release_pin(deps, name),
         "companions": _companion_state(deps, name),
-        "wrapper": _wrapper_state(deps, name),
-        "executable_wrapper": (_wrapper_state(deps, deps.mason[name]["executable"])
-                               if name in getattr(deps, "mason", {}) else None),
-        "saved": _saved_evidence(deps, name),
     }
 
 
@@ -251,40 +226,44 @@ def _transient(error):
     return any(marker in text for marker in TRANSIENT_MARKERS)
 
 
-def _private_integrity(deps, name, path):
-    """Verify the approved Private installation evidence; fail closed."""
+def _private_integrity_check(deps, name, path):
+    """Validate one Private installation independently of the active provider.
+
+    Returns (error, unavailable).  ``unavailable`` means the evidence needed to
+    prove integrity is absent or unverifiable; a confirmed content change is
+    reported with ``unavailable`` false.
+    """
     if name not in deps.releases or not deps.managed_resolved(path):
-        return ""
+        return "", False
+    expected = deps.app.RUNTIME_DATA / "tools" / name / deps.release_entry(name)
+    try:
+        if Path(path).resolve() != expected.resolve():
+            return ("private release installation target changed; run renorm manage install",
+                    True)
+    except OSError:
+        return "private release installation target is unverifiable", True
     saved = deps.saved()
     if not isinstance(saved, dict):
-        return "private release integrity is unverified; run renorm manage install"
-    selected = saved.get("selected") or {}
-    recorded = selected.get(name)
-    if not isinstance(recorded, str):
-        return "private release installation record is missing; run renorm manage install"
-    recorded_path = Path(recorded)
-    if not recorded_path.is_absolute():
-        recorded_path = deps.app.RUNTIME_DATA / recorded_path
-    try:
-        if recorded_path.resolve() != Path(path).resolve():
-            return "private release installation target changed; run renorm manage install"
-    except OSError:
-        return "private release installation target is unverifiable"
+        return "private release integrity evidence is unavailable; run renorm manage install", True
     pin = (saved.get("releases") or {}).get(name)
     if not pin:
-        return "private release installed pin is missing; run renorm manage install"
+        return "private release installed pin is unavailable; run renorm manage install", True
     if pin != deps.releases[name]["sha256"]:
-        return "private release pin changed; run renorm manage install"
+        return "private release pin changed; run renorm manage install", True
     expected = (saved.get("verified") or {}).get(name)
     if expected is None:
-        return "private release content signature is missing; run renorm manage install"
+        return "private release content signature is unavailable; run renorm manage install", True
     try:
         import renorm_deps
         if not renorm_deps.signature_matches(path, expected):
-            return "private release content changed; run renorm manage install"
+            return "private release content changed; run renorm manage install", False
     except (OSError, RuntimeError, ValueError):
-        return "private release integrity could not be verified"
-    return ""
+        return "private release integrity could not be verified", True
+    return "", False
+
+
+def _private_integrity(deps, name, path):
+    return _private_integrity_check(deps, name, path)[0]
 
 
 def _run_probe(deps, name, path, kind, probe, *, recheck=False):
@@ -402,15 +381,27 @@ def execution_target_error(deps, name, target, *, require_established=True):
 
 def _candidate_kind(deps, name, path):
     if name in deps.mason:
-        return ("candidate-mason-private" if deps.managed_resolved(path)
-                else "candidate-mason-shared")
-    return "candidate"
+        return "mason-private" if deps.managed_resolved(path) else "mason-shared"
+    return "compatibility"
+
+
+def _missing(path, kind):
+    return {"ok": False, "version": "unavailable", "target": str(path),
+            "error": "installation is missing or not executable", "cached": False,
+            "kind": kind, "unverified": False, "missing": True}
 
 
 def cached_candidate(deps, name, path):
-    """Return complete cached evidence for one candidate without probing."""
+    """Return reusable behavioral evidence for one candidate without probing."""
     path = Path(path)
     kind = _candidate_kind(deps, name, path)
+    if not path.is_file() or not os.access(path, os.X_OK):
+        return _missing(path, kind)
+    integrity, unavailable = _private_integrity_check(deps, name, path)
+    if integrity:
+        return {"ok": False, "version": "unavailable", "target": str(path),
+                "error": integrity, "cached": True, "kind": kind,
+                "unverified": unavailable, "invalid_private": True}
     before = identity(deps, name, path)
     if before is None:
         return None
@@ -419,18 +410,17 @@ def cached_candidate(deps, name, path):
         return None
     version, error = record["result"]
     return {"ok": not error, "version": version, "error": error,
-            "cached": True, "checked": record.get("checked"), "kind": kind}
+            "cached": True, "checked": record.get("checked"), "kind": kind,
+            "unverified": False}
 
 
 def probe_candidate(deps, name, path, *, recheck=False):
     """Validate an explicit candidate without changing policy or selection."""
     path = Path(path)
     kind = _candidate_kind(deps, name, path)
+    if not path.is_file() or not os.access(path, os.X_OK):
+        return _missing(path, kind)
     if name in deps.mason:
-        if not path.is_file() or not os.access(path, os.X_OK):
-            return {"ok": False, "version": "unavailable", "target": str(path),
-                    "error": "Mason executable is missing or not executable",
-                    "cached": False, "kind": kind}
         if deps.managed_resolved(path):
             def run():
                 version, ready = deps._mason_probe(name, path)
@@ -440,59 +430,33 @@ def probe_candidate(deps, name, path, *, recheck=False):
                 version, ready = deps.external_mason_probe(name, path)
                 return version, "" if ready else "Shared Mason installation is incompatible"
     else:
-        def run():
-            integrity = _private_integrity(deps, name, path)
-            if integrity:
-                return "unavailable", integrity
-            return _behavioral_probe(deps, name, path)()
-    return {**_run_probe(deps, name, path, kind, run, recheck=recheck), "kind": kind}
+        integrity, unavailable = _private_integrity_check(deps, name, path)
+        if integrity:
+            return {"ok": False, "version": "unavailable", "target": str(path),
+                    "error": integrity, "cached": False, "kind": kind,
+                    "unverified": unavailable, "invalid_private": True}
+        run = _behavioral_probe(deps, name, path)
+    return {**_run_probe(deps, name, path, kind, run, recheck=recheck), "kind": kind,
+            "unverified": False}
 
 
 def probe_tool(deps, name, path, *, recheck=False):
-    """Return the cached validation result for one ordinary installation."""
+    """Return reusable behavioral evidence after authoritative runtime checks."""
     def run():
-        execution_error = execution_target_error(deps, name, path)
-        if execution_error:
-            return "unavailable", execution_error
-        integrity = _private_integrity(deps, name, path)
-        if integrity:
-            return "unavailable", integrity
         return _behavioral_probe(deps, name, path)()
-    return _run_probe(deps, name, path, "check", run, recheck=recheck)
 
-
-def _mason_target(deps, config, name):
-    """Return the policy-selected target without running a compatibility probe."""
-    policy = deps.configured_policy(config, name)
-    executable = deps.mason.get(name, {}).get("executable", name)
-    if policy == "private":
-        path = deps.app.RUNTIME_DATA / "mason/bin" / executable
-        try:
-            if path.is_file() and os.access(path, os.X_OK):
-                return "private", path
-        except OSError:
-            pass
-        return "mason", None
-    if policy == "shared":
-        paths = (directory / executable for directory in deps.base_path)
-        if name == "clangd":
-            paths = deps._clangd_paths(paths)
-        runtime = deps.app.RUNTIME_DATA.resolve()
-        seen = set()
-        for path in paths:
-            try:
-                if not path.is_file() or not os.access(path, os.X_OK):
-                    continue
-                resolved = path.resolve()
-                if (path.is_relative_to(deps.app.RUNTIME_DATA)
-                        or resolved.is_relative_to(runtime) or resolved in seen):
-                    continue
-                seen.add(resolved)
-                return "shared", path
-            except (OSError, RuntimeError):
-                continue
-        return "unavailable", None
-    return "unavailable", None
+    execution_error = execution_target_error(deps, name, path)
+    if execution_error:
+        return {"ok": False, "version": "unavailable", "target": str(path),
+                "error": execution_error, "cached": False, "unverified": False}
+    integrity, unavailable = _private_integrity_check(deps, name, path)
+    if integrity:
+        return {"ok": False, "version": "unavailable", "target": str(path),
+                "error": integrity, "cached": False, "unverified": unavailable,
+                "invalid_private": True}
+    kind = "compatibility"
+    return {**_run_probe(deps, name, path, kind, run, recheck=recheck),
+            "unverified": False}
 
 
 def _mason_receipt_error(deps, name):
@@ -514,49 +478,37 @@ def _mason_receipt_error(deps, name):
 
 
 def probe_mason(deps, config, name, *, runtime_results=None, recheck=False):
-    """Validate one required Mason tool through its authoritative provider."""
-    provider, path = _mason_target(deps, config, name)
-    target = Path(path) if path is not None else None
-    if target is not None:
-        executable = deps.mason.get(name, {}).get("executable", name)
-        for key in {name, executable}:
-            execution_error = execution_target_error(
-                deps, key, target, require_established=False)
-            if execution_error:
-                return {"ok": False, "version": "unavailable", "target": str(target),
-                        "error": execution_error, "cached": False,
-                        "provider": provider}
+    """Validate one required Mason tool through the authoritative resolver."""
+    decision = deps.resolve(name, config, recheck=recheck)
+    provider = decision["effective"] or "unavailable"
+    target = Path(decision["target"]) if decision["target"] is not None else None
+    result = dict(decision["result"] or {})
+    if target is None:
+        return {"ok": False, "version": "unavailable", "target": None,
+                "error": decision["error"], "cached": False, "provider": provider}
+    executable = deps.mason.get(name, {}).get("executable", name)
+    for key in {name, executable}:
+        execution_error = execution_target_error(
+            deps, key, target, require_established=False)
+        if execution_error:
+            return {"ok": False, "version": result.get("version", "unavailable"),
+                    "target": str(target), "error": execution_error,
+                    "cached": False, "provider": provider}
     if provider == "private":
         receipt_error = _mason_receipt_error(deps, name)
         if receipt_error:
-            result = {"ok": False, "version": "unavailable", "target": str(target),
-                      "error": receipt_error, "cached": False}
-        else:
-            def run_private():
-                version, ready = deps._mason_probe(name, target)
-                return version, "" if ready else "Mason executable did not start"
-            result = _run_probe(deps, name, target, "mason-private",
-                                run_private, recheck=recheck)
-        if result["ok"]:
-            runtime = deps.mason.get(name, {}).get("runtime", [])
-            missing = [item for item in runtime
-                       if not (runtime_results or {}).get(item, {}).get("ok")]
-            if missing:
-                result = dict(result, ok=False, version=result["version"],
-                              error="Mason runtime is unavailable: " + ", ".join(missing))
-    elif provider == "shared":
-        def run_shared():
-            version, ready = deps.external_mason_probe(name, target)
-            return version, "" if ready else "Shared Mason installation is incompatible"
-        result = _run_probe(deps, name, target, "mason-shared",
-                            run_shared, recheck=recheck)
-    else:
-        reason = (f"no compatible Shared {name} installation is installed"
-                  if provider == "unavailable"
-                  else f"{name} is unavailable; run renorm manage install")
-        result = {"ok": False, "version": "unavailable", "target": None,
-                  "error": reason, "cached": False}
-    return {**result, "provider": provider}
+            return {"ok": False, "version": result.get("version", "unavailable"),
+                    "target": str(target), "error": receipt_error,
+                    "cached": False, "provider": provider}
+        runtime = deps.mason.get(name, {}).get("runtime", [])
+        missing = [item for item in runtime
+                   if not (runtime_results or {}).get(item, {}).get("ok")]
+        if missing:
+            result = dict(result, ok=False,
+                          error="Mason runtime is unavailable: " + ", ".join(missing))
+    if not result.get("ok") and not result.get("error"):
+        result = dict(result, ok=False, error="Mason executable did not start")
+    return {**result, "target": str(target), "provider": provider}
 
 
 def _feature_available(catalog, config, results, platform, identifier, features,
@@ -700,7 +652,9 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
     """Validate the dependencies needed by the current execution path."""
     import renorm_config
     import renorm_deps
+    import renorm_legacy
 
+    renorm_legacy.require_current(app)
     catalog = renorm_config.Catalog(app.ROOT)
     platform = platform or ("darwin" if app.host.DARWIN else "linux")
     if config is None:
@@ -726,18 +680,22 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
     results = {}
     targets = {}
     for name in sorted(ordinary):
-        try:
-            path = deps.resolve_target(name, config)
-        except (OSError, RuntimeError) as error:
-            results[name] = {"ok": False, "version": "unavailable", "target": None,
-                             "error": str(error), "cached": False}
+        decision = deps.resolve(name, config, recheck=recheck)
+        if decision["target"] is None:
+            base = decision.get("result") or {}
+            results[name] = {"ok": False,
+                             "version": base.get("version", "unavailable"),
+                             "target": None, "error": decision["error"],
+                             "cached": False,
+                             "unverified": bool(base.get("unverified")),
+                             "invalid_private": bool(base.get("invalid_private"))}
             continue
-        targets[name] = str(path)
+        targets[name] = str(decision["target"])
     if targets:
         names_to_probe = list(targets)
         with ThreadPoolExecutor(max_workers=min(4, len(names_to_probe))) as pool:
             values = pool.map(
-                lambda name: probe_tool(deps, name, targets[name], recheck=recheck),
+                lambda name: probe_tool(deps, name, targets[name], recheck=False),
                 names_to_probe)
             results.update(zip(names_to_probe, values))
     for name in sorted(mason_names):
@@ -752,10 +710,12 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
         if name in mason_names:
             continue
         try:
-            current = str(deps.resolve_target(name, config))
+            current = deps.resolve(name, config, recheck=False)["target"]
         except (OSError, RuntimeError):
             raise RuntimeError("Dependency targets changed during validation; retry")
-        if current != target:
+        if current is None:
+            raise RuntimeError("Dependency targets changed during validation; retry")
+        if str(current) != target:
             raise RuntimeError("Dependency targets changed during validation; retry")
     changed = [name for name, result in results.items()
                if "changed during validation" in result.get("error", "")]

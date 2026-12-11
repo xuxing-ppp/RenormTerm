@@ -124,8 +124,7 @@ class Context:
         names = {name for name, state in states.items() if state.get("compatible")}
         policies = self.selection_policies()
         for name in self.required_names - names:
-            found, _ = self.deps.scan(self.choices, quiet=True, names=[name],
-                                      policies=policies)
+            found, _ = self.deps.scan(quiet=True, names=[name], policies=policies)
             names.update(found)
         mason = {}
         for name in self.required_mason:
@@ -994,10 +993,7 @@ def _status_with_duplicates(context, *, include_python=True):
 
 def _status(context, *, include_python=True):
     app = context.app
-    selected, _ = context.deps.scan(context.choices, quiet=True,
-                                    names=sorted(context.required_names),
-                                    policies=context.selection_policies())
-    states = context.deps.selected_state(selected)
+    states = context.deps.selected_state(context.choices)
     installed, mason = context.installed()
     inventory = context.inventory()
     tools = []
@@ -1475,7 +1471,7 @@ def _plan_update(context, only):
     refresh_private = sorted(name for name in context.deps.release_refresh_names(context.choices)
                              if name in context.required_names)
     providers = {name: context.deps.mason_provider(
-        name, context.deps.effective_policy(context.config, name))
+        name, context.deps.configured_policy(context.config, name))
         for name in context.required_mason}
     selection = context.deps.mason_selection()
     if selection is None:
@@ -1570,8 +1566,18 @@ def prune_plan(deps, required, required_mason, config=None):
         if hasattr(deps, "policy_resolution"):
             return deps.policy_resolution(config, name)["effective"]
         return "shared"
-    private_required = {name for name in required if policy_for(name) == "private"}
-    mason_required = {name for name in required_mason if policy_for(name) == "private"}
+    def applied_source(name):
+        if hasattr(deps, "applied_source"):
+            return deps.applied_source(name)
+        value = (deps.saved().get("selected") or {}).get(name)
+        if not isinstance(value, str):
+            return None
+        return "private" if not Path(value).is_absolute() else "shared"
+    applied = {name: applied_source(name) for name in required | required_mason}
+    private_required = {name for name in required
+                        if policy_for(name) == "private" or applied.get(name) == "private"}
+    mason_required = {name for name in required_mason
+                      if policy_for(name) == "private" or applied.get(name) == "private"}
     private = sorted(name for name in tools if name not in private_required)
     mason = sorted(name for name in packages
                    if name not in mason_required and deps.mason_owned(name, packages))
@@ -1579,11 +1585,6 @@ def prune_plan(deps, required, required_mason, config=None):
               if name not in mason_required and not deps.mason_owned(name, packages)}
     manual.update(name for name in deps.mason_unknown() if name not in mason_required)
     return private, mason, sorted(manual)
-
-
-def _migration_candidates(context, name):
-    entry = context.deps.inventory([name]).get(name, {})
-    return entry.get("candidates", [])
 
 
 def _config_copy(config):
@@ -2993,7 +2994,7 @@ def print_migration(plan):
 
 
 def plan_migration(app, targets):
-    """Validate every requested source switch before any configuration changes."""
+    """Validate one reviewed provider switch through the authoritative resolver."""
     context = Context(app)
     items, errors = [], []
     for name, target in sorted(dict(targets).items()):
@@ -3007,54 +3008,36 @@ def plan_migration(app, targets):
             errors.append(f"{name}: only catalogued release-backed tools support shared/private migration")
             continue
         current = context.selected_path(name)
-        if current is None or not current.exists():
-            errors.append(f"{name}: not installed; migrate an installed dependency")
-            continue
-        candidates = _migration_candidates(context, name)
-        current_source = next((item["source"] for item in candidates
-                               if Path(item["path"]).resolve() == current.resolve()), None)
-        if current_source is None:
+        current_source = context.deps.applied_source(name)
+        if current is not None and current_source is None:
             current_source = "private" if current.is_relative_to(app.RUNTIME_DATA) else "shared"
         if current_source == target:
             errors.append(f"{name}: already uses the {target} copy")
             continue
-        item = {"name": name, "target": target, "current": str(current),
+        decision = context.deps.resolve(name, context.config, policy=target, recheck=True)
+        item = {"name": name, "target": target,
+                "current": str(current) if current else None,
                 "current_source": current_source,
                 "install_private": False, "shared": None, "size": None}
         if target == "shared":
-            shared = next(iter(context.deps.shared_candidates(name)), None)
-            if shared is None:
-                errors.append(f"{name}: no compatible Shared installation was found; install one "
-                              "outside RenormTerm and rerun. RenormTerm does not install or "
-                              "relocate Shared software.")
+            if decision["effective"] != "shared" or decision["target"] is None:
+                errors.append(f"{name}: {decision['reason'] or decision['error'] or 'Shared target is unavailable'}")
                 continue
-            try:
-                if context.deps.check(name, shared)[1]:
-                    errors.append(f"{name}: Shared installation is incompatible: {shared}")
-                    continue
-                context.deps.verify(name, shared)
-            except (OSError, RuntimeError, sp.SubprocessError) as error:
-                errors.append(f"{name}: Shared target failed verification: {error}")
-                continue
-            item["shared"] = str(shared)
+            item["shared"] = str(decision["target"])
             item["description"] = ("Verify the Shared copy and switch the wrapper; "
                                    "keep the Private copy")
         else:
-            private = next(iter(context.deps.private_candidates(name)), None)
-            if private is not None and private.is_file():
-                try:
-                    context.deps.verify(name, private)
-                except (OSError, RuntimeError, sp.SubprocessError) as error:
-                    errors.append(f"{name}: Private target failed verification: {error}")
-                    continue
-                item["private"] = str(private)
-            else:
+            if decision["effective"] == "private" and decision["target"] is not None:
+                item["private"] = str(decision["target"])
+                item["description"] = ("Verify the Private copy and switch the wrapper; "
+                                       "keep the external Shared copy")
+            elif context.deps.policy_supported(name, "private"):
                 item["install_private"] = True
-            item["description"] = ("Install and verify the pinned Private release, then switch "
-                                   "the wrapper; keep the external Shared copy"
-                                   if item["install_private"] else
-                                   "Verify the Private copy and switch the wrapper; "
-                                   "keep the external Shared copy")
+                item["description"] = ("Install and verify the pinned Private release, then "
+                                       "switch the wrapper; keep the external Shared copy")
+            else:
+                errors.append(f"{name}: {decision['error'] or 'Private installation is unavailable'}")
+                continue
         items.append(item)
     return _json({"kind": "migration", "items": items, "errors": errors,
                   "targets": dict(targets)})
