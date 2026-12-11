@@ -872,7 +872,17 @@ def _dependency_plan(deps, options, refresh):
         if (old_overrides.get(name) or deps.default_policy(name))
         != (new_overrides.get(name) or deps.default_policy(name))
     }
-    required = (required | repair_names | changed_policy) - excluded_names
+    runtime_prerequisites = set()
+    pending = [name for name in repair_names if name in deps.mason]
+    while pending:
+        package = pending.pop()
+        for name in deps.mason.get(package, {}).get("runtime", ()):
+            if name in runtime_prerequisites:
+                continue
+            runtime_prerequisites.add(name)
+            if name in deps.mason:
+                pending.append(name)
+    required = (required | repair_names | changed_policy | runtime_prerequisites) - excluded_names
     required_names = {name for name in required if name in deps.names}
     mason_names = sorted({name for name in required if name in deps.mason})
     scope = None
@@ -888,13 +898,16 @@ def _dependency_plan(deps, options, refresh):
                       if (name in saved_selected or name in saved_mason
                           or name in repair_names)
                       and (name in getattr(deps, "names", ()) or name in deps.mason)}
-            required_names = {name for name in required_names | scoped if name in scope}
+            required_names = {name for name in required_names | scoped
+                              if name in scope or name in runtime_prerequisites}
             mason_names = sorted(name for name in set(mason_names) | scoped
-                                 if name in scope and name in deps.mason)
+                                 if (name in scope or name in runtime_prerequisites)
+                                 and name in deps.mason)
     options.scope = scope
     options.prior_mason = prior_mason
     policy = config.get("dependencies", {})
-    overrides = dict(policy.get("overrides", {}))
+    configured_overrides = dict(policy.get("overrides", {}))
+    overrides = dict(configured_overrides)
     cli_overrides = dict(getattr(options, "dep", []) or [])
     known = set(deps.catalog.tool_names()) | set(deps.libraries)
     unknown = (set(overrides) | set(cli_overrides)) - known
@@ -962,7 +975,9 @@ def _dependency_plan(deps, options, refresh):
         else:
             chosen[name] = auto_policy(name)
     overrides = chosen
-    config["dependencies"] = {"overrides": chosen}
+    config["dependencies"] = {"overrides": (
+        dict(configured_overrides)
+        if getattr(options, "preserve_policy", False) else chosen)}
     options.config_data = config
     stable = bool(options.update or options.local)
 
@@ -1330,7 +1345,8 @@ def _dependency_plan(deps, options, refresh):
     explicit = bool(getattr(options, "yes", False) or getattr(options, "dep", None)
                     or getattr(options, "dependency_mode", None)
                     or getattr(options, "preset", None) or getattr(options, "feature", None)
-                    or getattr(options, "language", None) or getattr(options, "component", None))
+                    or getattr(options, "language", None) or getattr(options, "component", None)
+                    or getattr(options, "repair", None))
     if not options.update and actions and not sys.stdin.isatty() and not explicit:
         raise RuntimeError("Specify a preset or per-dependency policy for unattended installation")
     if not options.local and not options.update and sys.stdin.isatty() and not getattr(options, "yes", False):
@@ -2668,6 +2684,8 @@ def main():
         settings = parser.parse_args(args)
         if action == "install":
             settings.repair = sorted(set(settings.package))
+            if settings.repair:
+                settings.preserve_policy = True
         settings.update = action == "update"
         if settings.update and (settings.dep or settings.preset
                                 or settings.feature or settings.language or settings.component

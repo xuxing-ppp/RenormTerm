@@ -654,6 +654,21 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(mystery_record["ownership"], "unknown")
         self.assertEqual(mystery_record["status_label"], "Manual / unverified")
 
+    def test_incompatible_external_provider_is_not_aggregate_damage(self):
+        config = self.save_config()
+        config["languages"]["c"]["lsp"] = True
+        renorm_config.save(self.app, config)
+        shared = self.app.ENTRY.parent / "clangd"
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        shared.write_text("#!/bin/sh\nprintf '%s\\n' 'clangd version 20.0.0'\n")
+        shared.chmod(0o755)
+        record = maintenance.inventory(self.app)["by_name"]["clangd"]
+        self.assertFalse(record["installed"])
+        self.assertFalse(record["damaged"])
+        self.assertNotEqual(record["status"], "damaged")
+        self.assertTrue(any(not item["ready"] and "incompatible" in item["error"].lower()
+                            for item in record["candidates"]))
+
     def test_inventory_keeps_observed_tools_after_staged_component_removal(self):
         config = self.save_config("pdf_preview")
         config["features"]["document_preview"] = True
@@ -912,8 +927,12 @@ class MaintenanceTests(unittest.TestCase):
         config = self.save_config("document_preview")
         config["dependencies"]["overrides"]["typst"] = "shared"
         renorm_config.save(self.app, config)
-        private = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
-        shared = fake_tool(self.app.ENTRY.parent / "typst")
+        config = self.save_config()
+        config["dependencies"]["overrides"]["typst"] = "shared"
+        renorm_config.save(self.app, config)
+        private = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst",
+                            "typst", "0.15.1")
+        shared = fake_tool(self.app.ENTRY.parent / "typst", "typst", "0.15.1")
         self.selection({"typst": str(shared)})
         wrapper = self.app.RUNTIME_DATA / "commands/typst"
         wrapper.parent.mkdir(parents=True, exist_ok=True)
@@ -927,6 +946,61 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(shared.exists())
         self.assertEqual(wrapper.read_bytes(), before)
 
+    def test_clean_defaults_only_disposable_and_marks_inactive_fallback(self):
+        self.save_config()
+        private = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst",
+                            "typst", "0.15.1")
+        fake_tool(self.app.ENTRY.parent / "typst", "typst", "0.15.1")
+        self.selection({"typst": str(self.app.ENTRY.parent / "typst")})
+        (self.app.CACHE / "nvim").mkdir(parents=True, exist_ok=True)
+        plan = maintenance.plan_clean(self.app)
+        typst = next(item for item in plan["items"] if item.get("name") == "typst")
+        self.assertEqual(typst["group"], "inactive")
+        self.assertFalse(typst["default"])
+        self.assertNotIn(typst["path"], plan["default_selection"])
+        self.assertTrue(typst["fallback_lost"])
+        self.assertTrue(any(item["group"] == "disposable"
+                            and item["path"] in plan["default_selection"]
+                            for item in plan["items"]))
+        self.assertTrue(all(not item["default"] for item in plan["items"]
+                            if item["kind"] == "package"))
+        maintenance.apply_clean(
+            self.app, maintenance.select_clean(plan, [typst["path"]]))
+        self.assertFalse(private.exists())
+
+    def test_clean_lists_unused_private_and_excludes_in_use(self):
+        config = self.save_config()
+        private = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
+        self.selection({"typst": "tools/typst/typst"})
+        plan = maintenance.plan_clean(self.app)
+        typst = next(item for item in plan["items"] if item.get("name") == "typst")
+        self.assertEqual(typst["group"], "unused")
+        self.assertFalse(typst["default"])
+
+        config["features"]["document_preview"] = True
+        renorm_config.save(self.app, config)
+        plan = maintenance.plan_clean(self.app)
+        self.assertNotIn("typst", [item.get("name") for item in plan["items"]])
+        self.assertTrue(private.exists())
+
+    def test_clean_usage_includes_package_runtime_dependencies(self):
+        usage = maintenance._usage_with_runtime(self.catalog, {"pyright"})
+        self.assertTrue({"node", "npm"} <= usage)
+
+    def test_clean_removes_selected_package_through_package_transaction(self):
+        self.save_config()
+        fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
+        self.selection({"typst": "tools/typst/typst"})
+        plan = maintenance.plan_clean(self.app)
+        item = next(item for item in plan["items"] if item.get("name") == "typst")
+        with patch.object(maintenance, "apply_package_uninstall",
+                          wraps=maintenance.apply_package_uninstall) as apply:
+            maintenance.apply_clean(
+                self.app, maintenance.select_clean(plan, [item["path"]]))
+        apply.assert_called_once()
+        self.assertFalse((self.app.RUNTIME_DATA / "tools/typst").exists())
+        self.assertFalse((self.app.STATE / "clean-journal.json").exists())
+
     def test_running_workspace_blocks_private_cleanup(self):
         self.save_config()
         self.selection({})
@@ -936,7 +1010,7 @@ class MaintenanceTests(unittest.TestCase):
                           return_value={"renormterm-active": True}):
             plan = maintenance.plan_clean(self.app)
             maintenance.apply_clean(self.app, plan)
-        private = [item for item in plan["items"] if item["category"] == "private"]
+        private = [item for item in plan["items"] if item.get("kind") == "package"]
         self.assertTrue(private)
         self.assertTrue(all(item["blocked"] for item in private))
         self.assertTrue((self.app.RUNTIME_DATA / "tools/pandoc").exists())
@@ -949,160 +1023,10 @@ class MaintenanceTests(unittest.TestCase):
         (staging / "download").write_text("pending")
         return mason / "bin" / name, staging, package
 
-    def test_mason_clean_journal_failure_leaves_all_files_and_records(self):
-        self.save_config()
-        link, staging, package = self.mason_clean_fixture()
-        plan = maintenance.plan_clean(self.app)
-        with patch.object(self.app.Manager, "write_file", side_effect=OSError("journal write")):
-            with self.assertRaisesRegex(OSError, "journal write"):
-                maintenance.apply_clean(self.app, plan)
-        self.assertEqual(link.resolve(), (package / "ruff").resolve())
-        self.assertEqual((staging / "download").read_text(), "pending")
-        self.assertTrue(self.deps().mason_owned("ruff"))
-        self.assertEqual(self.deps().mason_selection(), ["ruff"])
-        self.assertFalse(maintenance._clean_journal(self.app).exists())
 
-    def test_mason_clean_rolls_back_partial_rename_in_reverse_order(self):
-        self.save_config()
-        link, staging, package = self.mason_clean_fixture()
-        rename = Path.rename
-        rename_at = os.rename
-        operations = []
-        restored = []
 
-        def restore_relative(source, destination, **kwargs):
-            if "src_dir_fd" in kwargs:
-                restored.append((source, destination))
-            return rename_at(source, destination, **kwargs)
 
-        def fail_package(path, destination):
-            operations.append((path, Path(destination)))
-            if path == package:
-                raise OSError("package rename")
-            return rename(path, destination)
 
-        plan = maintenance.plan_clean(self.app)
-        with patch.object(Path, "rename", fail_package), patch.object(os, "rename", restore_relative):
-            with self.assertRaisesRegex(OSError, "package rename"):
-                maintenance.apply_clean(self.app, plan)
-        self.assertEqual([path for path, _ in operations], [link, staging, package])
-        self.assertEqual(restored, [(operations[1][1].name, staging.name), (operations[0][1].name, link.name)])
-        self.assertEqual(link.resolve(), (package / "ruff").resolve())
-        self.assertEqual((staging / "download").read_text(), "pending")
-        self.assertTrue(self.deps().mason_owned("ruff"))
-        self.assertEqual(self.deps().mason_selection(), ["ruff"])
-        self.assertFalse(maintenance._clean_journal(self.app).exists())
-
-    def test_mason_clean_hard_exit_before_package_move_recovers_and_retries(self):
-        self.save_config()
-        link, staging, package = self.mason_clean_fixture()
-        script = """
-import os
-from pathlib import Path
-import sys
-from types import SimpleNamespace
-from unittest.mock import patch
-
-sys.path.insert(0, sys.argv[1])
-from renorm_manage import Manager
-from renorm_maintenance import _quarantine
-
-app = SimpleNamespace(STATE=Path(sys.argv[2]), Manager=Manager)
-paths = [Path(value) for value in sys.argv[3:]]
-rename = Path.rename
-
-def interrupted(path, target):
-    result = rename(path, target)
-    if path == paths[1]:
-        os._exit(23)
-    return result
-
-with patch.object(Path, "rename", interrupted):
-    _quarantine(app, paths)
-"""
-
-        def interrupt(app, paths):
-            result = subprocess.run(
-                [sys.executable, "-B", "-c", script, str(ROOT / "bin"), str(app.STATE),
-                 *map(str, paths)], check=False, timeout=10)
-            self.assertEqual(result.returncode, 23)
-            raise InterruptedError("quarantine worker exited")
-
-        plan = maintenance.plan_clean(self.app)
-        with patch.object(maintenance, "_quarantine", interrupt):
-            with self.assertRaisesRegex(InterruptedError, "worker exited"):
-                maintenance.apply_clean(self.app, plan)
-        journal = maintenance._clean_journal(self.app)
-        record = json.loads(journal.read_text())
-        self.assertEqual(record["phase"], "staging")
-        entries = record["entries"]
-        self.assertEqual([Path(entry["path"]) for entry in entries], [link, staging, package])
-        self.assertFalse(link.is_symlink())
-        self.assertFalse(staging.exists())
-        self.assertTrue(package.is_dir())
-        self.assertTrue(self.deps().mason_owned("ruff"))
-        self.assertEqual(self.deps().mason_selection(), ["ruff"])
-        maintenance.clean(self.app, False)
-        self.assertTrue(all(not os.path.lexists(entry["quarantine"]) for entry in entries))
-        self.assertFalse(journal.exists())
-        self.assertFalse(package.exists())
-        self.assertFalse(self.deps().mason_record("ruff"))
-        self.assertEqual(self.deps().mason_selection(), [])
-        self.assertEqual(maintenance.clean(self.app, False)["items"], [])
-
-    def test_mason_clean_rejects_symlinked_parents_in_both_entry_points(self):
-        self.save_config()
-        link, staging, package = self.mason_clean_fixture()
-        general = maintenance.plan_clean(self.app)
-        explicit = maintenance.plan_mason_removal(self.app, ["ruff"])
-        for parent in (self.app.DATA, self.app.RUNTIME_DATA, package.parent.parent,
-                       package.parent, link.parent, staging.parent):
-            with self.subTest(parent=parent):
-                outside = self.base / "outside"
-                parent.rename(outside)
-                parent.symlink_to(outside, target_is_directory=True)
-                try:
-                    for apply, plan in ((maintenance.apply_clean, general),
-                                        (maintenance.apply_mason_removal, explicit)):
-                        with self.assertRaisesRegex(RuntimeError, "symlink"):
-                            apply(self.app, plan)
-                        self.assertTrue(package.is_dir())
-                        self.assertTrue(link.is_symlink())
-                        self.assertEqual((staging / "download").read_text(), "pending")
-                        self.assertFalse(maintenance._clean_journal(self.app).exists())
-                finally:
-                    parent.unlink()
-                    outside.rename(parent)
-        self.assertTrue(self.deps().mason_owned("ruff"))
-        self.assertEqual(self.deps().mason_selection(), ["ruff"])
-
-    def test_mason_clean_preflights_all_packages_before_quarantine(self):
-        self.save_config()
-        first = self.mason_clean_fixture("marksman")
-        second = self.mason_clean_fixture("ruff")
-        self.deps().sync_mason_records(["marksman", "ruff"])
-        plan = maintenance.plan_clean(self.app)
-        names = [item["name"] for item in plan["items"] if item["category"] == "mason"]
-        self.assertEqual(names, ["marksman", "ruff"])
-        outside = self.base / "outside"
-        outside.write_text("keep")
-        plan["items"][-1]["path"] = str(outside)
-        with self.assertRaisesRegex(RuntimeError, "Unexpected Mason package path"):
-            maintenance.apply_clean(self.app, plan)
-        self.assertTrue(all(os.path.lexists(path) for path in (*first, *second)))
-        self.assertEqual(outside.read_text(), "keep")
-        self.assertFalse(maintenance._clean_journal(self.app).exists())
-
-        package = second[2]
-        external_package = self.base / "external-package"
-        package.rename(external_package)
-        package.symlink_to(external_package, target_is_directory=True)
-        explicit = maintenance.plan_mason_removal(self.app, names)
-        with self.assertRaisesRegex(RuntimeError, "Unsafe Mason package path"):
-            maintenance.apply_mason_removal(self.app, explicit)
-        self.assertTrue(all(os.path.lexists(path) for path in (*first, *second)))
-        self.assertTrue((external_package / "mason-receipt.json").is_file())
-        self.assertFalse(maintenance._clean_journal(self.app).exists())
 
     def test_mason_clean_preserves_leaf_symlink_rules_and_unrelated_files(self):
         self.save_config()
@@ -1120,7 +1044,9 @@ with patch.object(Path, "rename", interrupted):
         unknown.mkdir()
         redirected = package.with_name("redirected")
         redirected.symlink_to(external, target_is_directory=True)
-        maintenance.clean(self.app, False)
+        plan = maintenance.plan_clean(self.app)
+        item = next(item for item in plan["items"] if item.get("name") == "ruff")
+        maintenance.apply_clean(self.app, maintenance.select_clean(plan, [item["path"]]))
         self.assertFalse(package.exists())
         self.assertFalse(link.is_symlink())
         self.assertFalse(staging.is_symlink())
@@ -1152,12 +1078,16 @@ with patch.object(Path, "rename", interrupted):
         for name in ("pyright", "marksman", "ruff"):
             self.mason_clean_fixture(name)
         self.deps().sync_mason_records(["pyright", "marksman", "ruff"])
+        self.selection({"pyright": "mason/bin/pyright"})
+        (self.app.RUNTIME_DATA / "mason-selected.txt").write_text(
+            "pyright\nmarksman\nruff\n")
         plan = maintenance.plan_clean(self.app)
         self.assertIn("marksman", [item["name"] for item in plan["items"]])
         self.assertIn("ruff", [item["name"] for item in plan["items"]])
         self.assertNotIn("pyright", [item["name"] for item in plan["items"]])
         explicit = maintenance.plan_mason_removal(self.app, ["pyright"])
-        self.assertEqual(explicit["errors"], [])
+        self.assertTrue(any("selected for execution" in error
+                            for error in explicit["errors"]))
         self.manager.socket.parent.mkdir(parents=True)
         with patch.object(self.manager, "zellij_sessions",
                           return_value={"renormterm-active": True}):
@@ -1184,6 +1114,21 @@ with patch.object(Path, "rename", interrupted):
         self.assertTrue(manual.exists())
         self.assertFalse(managed.exists())
         self.assertNotIn("ruff", self.deps().records.get("mason", {}))
+
+    def test_clean_mason_uses_the_package_transaction(self):
+        self.save_config()
+        self.selection({})
+        package = self.owned_mason("ruff")
+        idle = {"sessions": [], "terminals": [], "previews": [],
+                "workspaces": [], "unknown": False}
+        with patch.object(maintenance, "activity", return_value=idle), \
+                patch.object(maintenance, "apply_package_uninstall",
+                             wraps=maintenance.apply_package_uninstall) as apply:
+            result = maintenance.clean_mason(self.app, ["ruff"], False, confirmed=True)
+        self.assertEqual(result["errors"], [])
+        apply.assert_called_once()
+        self.assertFalse(package.exists())
+        self.assertFalse((self.app.RUNTIME_DATA / "mason-selected.txt").read_text().strip())
 
     def test_named_mason_removal_blocks_running_work(self):
         config = self.catalog.default_config()
@@ -2577,6 +2522,32 @@ with patch.object(Path, "rename", interrupted):
         self.assertEqual(options.plan_selected["pyright"],
                          "mason/bin/pyright-langserver")
 
+    def test_explicit_mason_install_plans_node_runtime_prerequisites(self):
+        config = self.catalog.default_config()
+        config["languages"]["python"]["lsp"] = True
+        config["preset"] = "custom"
+        config["dependencies"]["overrides"]["pyright"] = "private"
+        renorm_config.save(self.app, config)
+        fake_tool(self.app.ENTRY.parent / "node", "node", "v24.0.0")
+        fake_tool(self.app.ENTRY.parent / "npm", "npm", "11.0.0")
+        self.runtime()
+        self.selection({})
+        options = self.dependency_options(config)
+        options.preset = "minimal"
+        options.repair = ["pyright"]
+        with patch.object(renorm_config.Catalog, "preset_tools",
+                          lambda _catalog, _preset, _platform: {"pyright"}), \
+                patch.object(renorm_config, "load", return_value=None), \
+                patch.object(renorm_config, "from_options", return_value=config), \
+                redirect_stdout(io.StringIO()):
+            _deps, selected, actions, policy = self.app.dependency_plan(options)
+        self.assertIn("node", selected)
+        self.assertIn("npm", selected)
+        self.assertEqual(policy["overrides"].get("node"), "shared")
+        self.assertEqual(policy["overrides"].get("npm"), "shared")
+        self.assertNotIn("node", actions)
+        self.assertNotIn("npm", actions)
+
     def test_install_plan_propagates_new_private_mason_targets(self):
         config = self.catalog.default_config()
         config["languages"]["python"]["linter"] = True
@@ -3614,6 +3585,50 @@ with patch.object(Path, "rename", interrupted):
                 maintenance.apply_package_uninstall(self.app, plan)
         self.assertFalse(node.exists())
         self.assertFalse(package.exists())
+
+    def test_active_package_removal_preserves_activation_and_reports_impact(self):
+        config = self.save_config()
+        config["languages"]["toml"] = {"lsp": True, "formatter": True}
+        renorm_config.save(self.app, config)
+        self.owned_mason("taplo")
+        plan = maintenance.plan_package_uninstall(self.app, "taplo", config=config)
+        self.assertEqual(plan["errors"], [])
+        self.assertTrue(plan["config"]["languages"]["toml"]["lsp"])
+        self.assertTrue(plan["config"]["languages"]["toml"]["formatter"])
+        unavailable = {item["name"] for item in plan["impact"]["components"]
+                       if not item["available"]}
+        self.assertEqual(unavailable, {"TOML LSP", "TOML FORMATTER"})
+        self.assertTrue(plan["impact"]["fallback_lost"])
+        self.assertIn("taplo", plan["excluded_packages"])
+        maintenance.apply_package_uninstall(self.app, plan)
+        saved = renorm_config.load(self.app, self.catalog)
+        self.assertTrue(saved["languages"]["toml"]["lsp"])
+        self.assertTrue(saved["languages"]["toml"]["formatter"])
+        self.assertFalse((self.app.RUNTIME_DATA / "mason/packages/taplo").exists())
+
+    def test_inactive_private_removal_reports_provider_and_fallback_loss(self):
+        self.save_config()
+        config = self.save_config()
+        config["dependencies"]["overrides"]["typst"] = "shared"
+        renorm_config.save(self.app, config)
+        private = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst",
+                            "typst", "0.15.1")
+        shared = fake_tool(self.app.ENTRY.parent / "typst", "typst", "0.15.1")
+        self.selection({"typst": str(shared)})
+        record = maintenance.inventory(self.app)["by_name"]["typst"]
+        candidate = next(item for item in record["candidates"]
+                         if item["source"] == "private" and item["ready"])
+        plan = maintenance.plan_package_uninstall(
+            self.app, "typst",
+            installation=maintenance.package_installation(candidate))
+        self.assertEqual(plan["errors"], [])
+        self.assertIn("shared", plan["impact"]["provider_after"])
+        self.assertTrue(plan["impact"]["fallback_lost"])
+        maintenance.apply_package_uninstall(self.app, plan)
+        self.assertFalse(private.exists())
+        self.assertTrue(shared.exists())
+        self.assertEqual((self.app.RUNTIME_DATA / "dependencies.json")
+                         .read_text().count(str(shared)), 1)
 
     def package_uninstall_fixture(self):
         config = self.save_config()

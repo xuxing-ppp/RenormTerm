@@ -306,10 +306,17 @@ class ManagerTests(unittest.TestCase):
             with self.assertRaises(renorm_manager.PlanChanged):
                 renorm_manager.apply_config_plan(self.app, plan)
 
-    def test_package_uninstall_is_rejected_before_review(self):
-        with self.assertRaisesRegex(RuntimeError, "Per-package removal is not supported"):
-            renorm_manager.build_operation_plan(self.app, {
-                "kind": "package-uninstall", "name": "texlab"})
+    def test_package_uninstall_plans_the_reviewed_installation(self):
+        installation = {"source": "private", "backend": "Mason",
+                        "installation": "/runtime/mason/packages/texlab"}
+        with patch.object(renorm_maintenance, "plan_package_uninstall",
+                          return_value={"kind": "package-uninstall"}) as plan:
+            value = renorm_manager.build_operation_plan(self.app, {
+                "kind": "package-uninstall", "name": "texlab",
+                "installation": installation})
+        self.assertEqual(value, {"kind": "package-uninstall"})
+        plan.assert_called_once_with(self.app, "texlab", config=None,
+                                     installation=installation)
 
     def test_install_request_plans_a_missing_package(self):
         with patch.object(renorm_maintenance, "plan_package_repair",
@@ -2300,6 +2307,10 @@ Keep manually installed Mason packages: ruff
                  "version": "0.9.0", "path": "/shared/taplo", "ready": True,
                  "active": False}],
             "policy_incompatible": False, "damaged": False, "error": "",
+            "active_candidate": {"source": "private", "backend": "Mason",
+                                 "ownership": "renormterm", "version": "0.10.0",
+                                 "path": "/runtime/taplo", "ready": True,
+                                 "active": True},
         }
         ui._inventory = lambda: {"by_name": {"taplo": record}, "packages": [record]}
         ui.detail = {"kind": "package", "name": "taplo"}
@@ -2324,11 +2335,12 @@ Keep manually installed Mason packages: ruff
         self.assertIn("TOML FORMATTER", rendered)
         self.assertIn("Providers", rendered)
         self.assertIn("Provider Policy", rendered)
-        self.assertIn("/runtime/taplo", [block.get("path") for block in blocks])
+        self.assertIn("/runtime/taplo", rendered)
+        self.assertFalse(any(block.get("path") for block in blocks))
         self.assertNotIn("Actual Provider", rendered)
         self.assertIn("Missing pin: redeploy", rendered)
         self.assertIn("Active", rendered)
-        self.assertNotIn("Uninstall Package", actions)
+        self.assertIn("Uninstall Package", actions)
         self.assertNotIn("Install", actions)
         self.assertNotIn("Repair", actions)
 
@@ -2437,17 +2449,17 @@ Keep manually installed Mason packages: ruff
         calls = []
         ui._put = lambda y, x, text, role="body": calls.append((y, x, text, role))
         ui._draw_review_action(2, 120)
-        self.assertEqual(calls[-1][3], "title")
-        self.assertEqual(calls[-1][2], "[ Review & Apply ]")
+        self.assertEqual(calls[-1][3], "button")
+        self.assertEqual(calls[-1][2], "  Review & Apply  ")
         self.assertIsNotNone(ui._review_action_hit)
         ui.stage["features"]["pdf_preview"] = False
         ui._draw_review_action(2, 120)
-        self.assertEqual(calls[-1][3], "warning")
+        self.assertEqual(calls[-1][3], "button_warning")
         self.assertIn("1 change(s)", calls[-1][2])
         ui.stage["features"]["pdf_preview"] = ui.base_config["features"]["pdf_preview"]
         ui.base_snapshot = None
         ui._draw_review_action(2, 120)
-        self.assertEqual(calls[-1][3], "warning")
+        self.assertEqual(calls[-1][3], "button_warning")
         self.assertIn("Save configuration", calls[-1][2])
 
     def test_nav_markers_use_warning_style(self):
@@ -2853,6 +2865,45 @@ Keep manually installed Mason packages: ruff
         self.assertIn("tinymist: not validated yet", typst["detail"])
         self.assertIn("termpdf: requires >= 0.5.0", typst["detail"])
 
+    def test_feature_component_and_language_details_show_effective_availability(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.status = {"validation": {
+            "features": {},
+            "components": {},
+            "tools": {
+                "termpdf": {"ok": False, "error": "requires >= 0.5.0"},
+                "timg": {"ok": True, "error": ""},
+                "taplo": {"ok": False, "error": "incompatible version"},
+            },
+        }}
+        ui.stage["features"]["pdf_preview"] = True
+        text = "\n".join(block.get("text", "")
+                         for block in ui._feature_detail_blocks("pdf_preview"))
+        self.assertIn("On · Unavailable", text)
+        self.assertIn("termpdf: requires >= 0.5.0", text)
+        ui.stage["features"]["image_preview"] = True
+        text = "\n".join(block.get("text", "")
+                         for block in ui._feature_detail_blocks("image_preview"))
+        self.assertIn("On · Available", text)
+        ui.stage["features"]["pdf_preview"] = False
+        text = "\n".join(block.get("text", "")
+                         for block in ui._feature_detail_blocks("pdf_preview"))
+        self.assertIn("Off", text)
+        self.assertNotIn("Unavailable", text)
+
+        ui.stage["languages"]["toml"] = {"lsp": True, "formatter": True}
+        text = "\n".join(block.get("text", "")
+                         for block in ui._component_detail_blocks("toml", "formatter"))
+        self.assertIn("On · Unavailable", text)
+        self.assertIn("taplo: incompatible version", text)
+        rows = ui._language_detail_blocks("toml")
+        formatter = next(row for row in rows
+                         if (row.get("payload") or {}).get("role") == "formatter")
+        self.assertEqual(formatter["right"], "Unavailable")
+        self.assertIn("taplo: incompatible version", formatter["detail"])
+
     def test_lsp_formatter_backend_and_dependency_are_visible(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
@@ -2922,7 +2973,10 @@ Keep manually installed Mason packages: ruff
             version="5.26.0", status="installed", status_label="Installed",
             candidates=[{"source": "private", "backend": "Mason",
                          "ownership": "renormterm", "version": "5.26.0",
-                         "path": str(path), "ready": True, "active": True}])
+                         "path": str(path), "ready": True, "active": True}],
+            active_candidate={"source": "private", "backend": "Mason",
+                              "ownership": "renormterm", "version": "5.26.0",
+                              "path": str(path), "ready": True, "active": True})
         ui._inventory = lambda: {"by_name": {"texlab": record}, "packages": [record]}
         ui._planned_provider_for = lambda name: None
         ui.detail = {"kind": "package", "name": "texlab"}
@@ -2932,11 +2986,11 @@ Keep manually installed Mason packages: ruff
                               if block.get("type") == "table_row"
                               for cell in block.get("cells", []))
         self.assertIn("Installed Providers", rendered)
-        path_block = next(block for block in blocks if block.get("path"))
-        self.assertIn("~/runtime/texlab", ui._display_block(path_block, 80, False)[0][0])
+        self.assertIn("~/runtime/texlab", rendered)
+        self.assertFalse(any(block.get("path") for block in blocks))
         actions = [block.get("label") for block in blocks
                    if block.get("type") == "action"]
-        self.assertNotIn("Uninstall Package", actions)
+        self.assertIn("Uninstall Package", actions)
         self.assertNotIn("Install", actions)
 
     def test_package_actions_follow_install_and_repair_state(self):
@@ -3014,23 +3068,32 @@ Keep manually installed Mason packages: ruff
             ui._config_review()
         self.assertEqual(notice.call_args.args[0], "Configuration applied")
 
-    def test_removal_request_is_rejected_before_planning(self):
-        with patch.object(renorm_maintenance, "plan_package_uninstall") as planner:
-            with self.assertRaisesRegex(RuntimeError, "Per-package removal is not supported"):
-                renorm_manager.build_operation_plan(self.app, {
-                    "kind": "package-uninstall", "name": "texlab"})
-            planner.assert_not_called()
+    def test_action_buttons_use_padding_and_distinct_states(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        block = ui._block("action", label="Install", button=True, action="install-package")
+        lines = ui._display_block(block, 60, False)
+        self.assertEqual(lines[0][0][0], ("  Install  ", "button"))
+        configured = ui._block("action", label="Private", button=True, configured=True,
+                               action="select-provider", right="Configured")
+        segments = ui._display_block(configured, 60, False)[0][0]
+        self.assertIn("✓ Private", segments[0][0])
+        self.assertEqual(segments[0][1], "configured")
+        disabled = ui._block("action", label="Shared", button=True, disabled=True,
+                             right="Unavailable")
+        segments = ui._display_block(disabled, 60, False)[0][0]
+        self.assertEqual(segments[0][1], "button_disabled")
 
-    def test_path_action_preserves_filename_and_shows_full_path(self):
-        ui = renorm_manager_ui.ManagerUI(self.app)
-        path = "/very/long/parent/directory/for/renorm/clangd"
-        block = ui._block("action", action="provider-path", path=path, id=path, indent=2)
-        text, role = ui._display_block(block, 24, True)[0]
-        self.assertIn("…/clangd]", text)
-        self.assertEqual(role, "hint")
-        with patch.object(ui, "_text_view") as view:
-            ui._run_action(block["payload"])
-        view.assert_called_once_with("Installation path", [("body", path)])
+    def test_remove_package_reviews_the_selected_installation(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        installation = {"source": "private", "backend": "Mason",
+                        "installation": "/runtime/mason/packages/texlab"}
+        with patch.object(ui, "_operation_review") as review:
+            ui._remove_package("texlab", installation)
+        review.assert_called_once_with(
+            {"kind": "package-uninstall", "name": "texlab",
+             "installation": installation}, "Uninstall texlab")
 
     def test_provider_choice_stages_policy_and_does_not_uninstall(self):
         from renorm_manager_ui import ManagerUI
@@ -3087,12 +3150,18 @@ Keep manually installed Mason packages: ruff
                 {"label": "TOML LSP", "enabled_applied": True, "enabled_staged": True},
                 {"label": "TOML FORMATTER", "enabled_applied": False,
                  "enabled_staged": False}]},
-            "changes": {"features": [], "components": [
-                {"language": "toml", "role": "lsp", "before": True,
-                 "after": False, "label": "TOML LSP"},
-                {"language": "toml", "role": "formatter", "before": True,
-                 "after": False, "label": "TOML FORMATTER"}],
-                "retention": [], "policies": []},
+            "impact": {
+                "features": [],
+                "components": [
+                    {"name": "TOML LSP", "available": False, "provider": ""},
+                    {"name": "TOML FORMATTER", "available": True,
+                     "provider": "Shared External"},
+                ],
+                "fallback_lost": True,
+                "policy_note": "",
+            },
+            "changes": {"features": [], "components": [],
+                        "retention": [], "policies": []},
             "remove": [{"kind": "mason", "name": "taplo",
                         "ownership": "renormterm", "path": "/runtime/taplo"}],
             "dependents": [], "retained": [], "notes": [],
@@ -3101,11 +3170,10 @@ Keep manually installed Mason packages: ruff
         text = "\n".join(line for _role, line in
                          ui._operation_lines({"kind": "package-uninstall"},
                                              uninstall, 100))
-        self.assertIn("Affected Components", text)
-        self.assertIn("TOML LSP", text)
-        self.assertNotIn("TOML LSP (disabled)", text)
-        self.assertIn("TOML FORMATTER (disabled)", text)
-        self.assertIn("Planned Changes", text)
+        self.assertIn("Availability After Removal", text)
+        self.assertIn("TOML LSP becomes unavailable", text)
+        self.assertIn("TOML FORMATTER remains available via Shared External", text)
+        self.assertIn("no verified Private fallback", text)
         self.assertIn("Remove", text)
         self.assertIn("mason", text)
         repair = {"kind": "repair", "items": [
@@ -3289,8 +3357,8 @@ print(curses.wrapper(check), flush=True)
         os.write(client.fd, b"\n")
         self.assertTrue(self.wait_for(client, b"Provider Policy"))
         os.write(client.fd, b"\x1b[F")
-        self.assertTrue(self.wait_for(client, b"[ Back ]"), client.output)
-        self.assertIn(b"[ Install ]", client.output)
+        self.assertTrue(self.wait_for(client, b"Back"), client.output)
+        self.assertIn(b"Install", client.output)
         os.write(client.fd, b"\x1b")
         time.sleep(0.2)
         os.write(client.fd, b"q")

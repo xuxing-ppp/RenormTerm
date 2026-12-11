@@ -123,24 +123,25 @@ The Manager has four pages:
   table header. Open an item to see the configured Private/Shared policy, active
   provider, compatibility, ownership, dependencies and actionable problems.
   Use Provider Policy to stage a supported policy change and Review to see the
-  expected executable path. Select a bracketed path to view the full path.
-  Python Runtime has its own Auto/Explicit selection.
+  expected executable path. Installed provider paths are shown as text.
+  Uninstall Package removes a RenormTerm-owned Private installation and shows
+  the resulting feature/component availability. Python Runtime has its own
+  Auto/Explicit selection.
 - **Maintenance** is a concise menu for environment-wide work. Runtime Changes
   coordinates updates and plugin/Mason lock synchronization; Diagnostics
   reports runtime, ownership, validation and unfinished-transaction problems.
-  Find Duplicates opens the same package details as Packages. Clean Up reviews
-  orphaned RenormTerm-owned private tools and managed Mason packages that are
-  no longer recorded as installed. Uninstall reviews deployment removal and
-  must be run from an external terminal. Cleanup protects recorded package
-  selections and their runtime dependencies, pending transactions,
-  unverifiable ownership evidence and all external Shared installations.
+  Find Duplicates opens the same package details as Packages. Clean Up separates
+  disposable resources, inactive Private copies and unused Private packages.
+  Disposable resources start selected; package copies never do. Uninstall
+  reviews deployment removal and must be run from an external terminal.
+  Cleanup protects in-use packages, pending transactions, unverifiable
+  ownership evidence and all external Shared installations.
 
 Switching to a smaller provisioning preset leaves previously installed private
-packages in place. Clean Up does not remove recorded packages; remove a package
-explicitly in Manager or with `renorm manage clean --remove-mason NAME`. Clean
-Up never updates, relocates or removes external Shared software. Use
-**Recheck** in Diagnostics or `renorm manage doctor --recheck` after changing
-an installation.
+packages in place. Remove a package explicitly in Dependencies, or select a
+specific inactive/unused copy in Clean Up. Clean Up never updates, relocates or
+removes external Shared software. Use **Recheck** in Diagnostics or
+`renorm manage doctor --recheck` after changing an installation.
 
 **Shared** uses a compatible user-owned tool outside the private runtime.
 **Private** uses a pinned RenormTerm release or Mason package. These are the
@@ -588,7 +589,7 @@ and [document previews](#document-previews) for their local keys.
 | `renorm manage python` | Show discovered interpreters, compatibility, stability and the effective runtime. Use `--set auto\|PATH` to persist a selection. |
 | `renorm manage install --package NAME` | Install or repair one Private package without changing feature activation. |
 | `renorm manage install --prune-unused-private` | Remove unrecorded RenormTerm-owned private releases and managed Mason packages after activity checks. |
-| `renorm manage clean --dry-run` | Review disposable private tools, managed Mason packages, caches and logs with their sizes. Run `renorm manage clean` to remove them. Use `--select PATH` for a reviewed subset. |
+| `renorm manage clean --dry-run` | Review disposable resources, inactive Private copies and unused Private packages. `renorm manage clean` removes disposable resources; package copies require `--select PATH`. |
 | `renorm manage clean --remove-mason NAME` | Explicitly remove one managed Mason package after confirming it is unused. Manual or unverifiable packages are never removed. |
 | `renorm manage uninstall --dry-run` | Review removable categories. Recovery data, user configuration and ownership records are kept by default. Save work and stop projects first. |
 | `renorm manage graphics-check` | Check terminal graphics support. On macOS, open a preview inside the workspace instead. |

@@ -461,8 +461,12 @@ def build_operation_plan(app, request):
             raise RuntimeError("Select at least one dependency to migrate")
         return renorm_maintenance.plan_migration(app, targets)
     if kind == "package-uninstall":
-        raise RuntimeError("Per-package removal is not supported; disable the feature or "
-                           "component and run Clean Up")
+        name = request.get("name")
+        if not name:
+            raise RuntimeError("Select a package to remove")
+        return renorm_maintenance.plan_package_uninstall(
+            app, name, config=request.get("config"),
+            installation=request.get("installation"))
     if kind == "repair":
         names = sorted(set(request.get("names") or []))
         return renorm_maintenance.plan_package_repair(
@@ -519,7 +523,7 @@ def apply_operation(app, request, plan):
     if problems:
         raise RuntimeError("; ".join(problems))
     kind = request.get("kind")
-    if kind in ("relocation", "package-uninstall"):
+    if kind == "relocation":
         raise RuntimeError("This dependency-management operation is not supported")
     if kind == "update":
         blockers = renorm_maintenance.locked_update_blockers(app)

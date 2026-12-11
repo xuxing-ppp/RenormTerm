@@ -514,6 +514,9 @@ class ManagerUI:
                 }.get(name, curses.A_NORMAL)
         self.styles["muted"] = self.styles["hint"]
         self.styles["ok"] = self.styles["title"]
+        self.styles["button"] = self.styles["selected"]
+        self.styles["button_warning"] = self.styles["selected_warning"]
+        self.styles["button_disabled"] = self.styles["hint"]
         background = palette["body"][1]
         colors = getattr(curses, "COLORS", 0)
         if getattr(curses, "has_colors", lambda: False)():
@@ -532,6 +535,7 @@ class ManagerUI:
                 self.styles["selected_title"] = curses.color_pair(len(palette) + 3)
             except curses.error:
                 self.styles["selected_title"] = self.styles["selected"]
+        self.styles["configured"] = self.styles.get("success", self.styles["title"])
 
     # -- notifications and data -------------------------------------------
 
@@ -1050,7 +1054,7 @@ class ManagerUI:
         result.update(values)
         if kind == "action" and "action" in values and "payload" not in values:
             payload = {"kind": "action"}
-            for key in ("action", "sub", "name", "id", "role", "installation", "path"):
+            for key in ("action", "sub", "name", "id", "role", "installation"):
                 if key in values:
                     payload[key] = values[key]
             result["payload"] = payload
@@ -1857,10 +1861,13 @@ class ManagerUI:
         plan, error = self._maintenance_plan("clean", lambda: renorm_maintenance.plan_clean(self.app))
         if error:
             return [self._status_block("Clean plan unavailable: " + error, "error")]
+        if not hasattr(self, "_clean_selected"):
+            self._clean_selected = set(plan.get("default_selection", []))
         selected = getattr(self, "_clean_selected", set())
         available = {item["path"] for item in plan["items"] if not item.get("blocked")}
         self._clean_selected = {path for path in selected if path in available}
-        columns = [("Item", 32, 5), ("Category", 12, 4), ("Size", 10, 4), ("State", 18, 3)]
+        columns = [("Item", 28, 5), ("Category", 15, 4), ("Size", 10, 4),
+                   ("State", 14, 3), ("Details", 36, 2)]
         blocks = [self._block("action", label="Review selected cleanup",
                               action="maintenance-action", sub="clean", button=True,
                               right=f"{len(self._clean_selected)} selected"),
@@ -1872,14 +1879,22 @@ class ManagerUI:
             name = item.get("name") or Path(item["path"]).name
             if "/commands/" in item["path"]:
                 name += " (wrapper)"
+            detail = item.get("description") or ""
+            if item.get("fallback_lost"):
+                detail += " · removes the last Private fallback"
             blocks.append(self._block(
                 "table_row", columns=columns,
                 cells=[self._checkbox("on" if chosen else "off") + " " + name,
-                       item["category"], human_size(item["size"]), state],
+                       renorm_maintenance.clean_category_label(item),
+                       human_size(item["size"]), state, detail],
                 payload={"kind": "clean", "item": item},
                 role="warning" if blocked else "body"))
+        blocks.append(self._block(
+            "note", text="Disposable resources start selected. Inactive copies and unused "
+                         "Private packages are never selected automatically; unused does not "
+                         "mean unwanted."))
         notices = plan.get("notices", [])
-        manual = [notice for notice in notices if notice.startswith("Keep manual Mason")]
+        manual = [notice for notice in notices if notice.startswith("Keep manual")]
         if manual:
             blocks.append(self._block("note", text=f"{len(manual)} manual/unknown Mason packages are "
                                                    "retained (see Packages)."))
@@ -1990,8 +2005,13 @@ class ManagerUI:
                 break
             shown = clip(str(text), width - column)
             if active:
-                segment_role = ("selected_warning" if segment_role == "warning"
-                                else "selected")
+                segment_role = {
+                    "warning": "selected_warning",
+                    "button": "selected_title",
+                    "button_warning": "selected_warning",
+                    "button_disabled": "hint",
+                    "configured": "selected_title",
+                }.get(segment_role, "selected")
             self._put(y, x + column, shown, segment_role)
             column += display_width(shown)
 
@@ -2054,7 +2074,8 @@ class ManagerUI:
             title = block.get("text", "")
             if block.get("right"):
                 title += "  ·  " + str(block["right"])
-            lines = [("", "body"), (title, "title")]
+            rule = self._glyph("─", "-") * max(0, min(width, 48))
+            lines = [("", "body"), (rule, "border"), (title, "title")]
             if block.get("note"):
                 lines.extend((line, "hint")
                              for line in self._word_wrap(block["note"], max(1, width)))
@@ -2162,27 +2183,23 @@ class ManagerUI:
             label = block.get("label", "")
             right = block.get("right") or ""
             indent = " " * block.get("indent", 0)
-            if block.get("path"):
-                value = self._display_path(block["path"])
-                room = max(1, width - len(indent) - display_width("[ ]"))
-                if display_width(value) > room:
-                    tail = Path(value).name
-                    parent = str(Path(value).parent) + "/"
-                    if display_width(tail) + 2 <= room:
-                        head = clip(parent, room - display_width(tail) - 1).removesuffix("…")
-                        value = head + "…/" + tail
-                    else:
-                        head = clip(tail, max(0, room // 2)).removesuffix("…")
-                        end = "".join(reversed(tuple(graphemes(tail))))
-                        end = clip(end, max(0, room - display_width(head))).removesuffix("…")
-                        value = head + "…" + "".join(reversed(tuple(graphemes(end))))
-                return [(indent + "[" + value + "]", "hint")]
-            if block.get("button"):
-                text = indent + "[ " + label + " ]"
-                if right:
-                    text += "  " + right
-                return [(text, "title" if role == "body" else role)]
-            lines = [("  " + label, role)]
+            lines = []
+            if block.get("button") or block.get("action"):
+                text = indent + "  " + label + "  "
+                segment_role = "button_disabled" if block.get("disabled") else "button"
+                if block.get("configured"):
+                    text = indent + "  " + self._glyph("✓", "*") + " " + label + "  "
+                    segment_role = "configured"
+                if right and (display_width(text) + 2 + display_width(right) > width):
+                    lines.append(([(text, segment_role)], segment_role))
+                    lines.append((indent + "  " + right, "hint"))
+                else:
+                    segments = [(text, segment_role)]
+                    if right:
+                        segments.append(("  " + right, "hint"))
+                    lines.append((segments, segment_role))
+            else:
+                lines.append(("  " + label, "hint" if block.get("disabled") else role))
             if block.get("detail"):
                 lines.extend(("    " + line, "hint") for line in
                              self._word_wrap(block["detail"], max(1, width - 4)))
@@ -2316,14 +2333,14 @@ class ManagerUI:
         derived = self.base_snapshot is None
         if pending:
             label = f"Review & Apply · {pending} change(s)"
-            role = "warning"
+            role = "button_warning"
         elif derived:
             label = "Review & Apply · Save configuration"
-            role = "warning"
+            role = "button_warning"
         else:
             label = self._review_label()
-            role = "title"
-        text = "[ " + label + " ]"
+            role = "button"
+        text = "  " + label + "  "
         self._put(y, 2, clip(text, width - 4), role)
         self._review_action_hit = (2, 2 + display_width(text), y)
 
@@ -2915,8 +2932,8 @@ class ManagerUI:
             self._stage_policy(payload["name"], payload["id"])
         elif action == "validate-providers":
             self._validate_package_providers(payload["name"])
-        elif action == "provider-path":
-            self._text_view("Installation path", [("body", payload["path"])])
+        elif action == "remove-package":
+            self._remove_package(payload["name"], payload.get("installation"))
         elif action == "redeploy-package":
             self._redeploy_package(payload["name"])
         elif action == "install-package":
@@ -3189,6 +3206,16 @@ class ManagerUI:
         self._operation_review({"kind": "repair", "names": [name], "install": True},
                                "Install " + name)
 
+    def _remove_package(self, name, installation=None):
+        if self._dirty():
+            self._set_notice("Apply or discard staged changes before removing a package",
+                             "warning")
+            return
+        request = {"kind": "package-uninstall", "name": name}
+        if installation is not None:
+            request["installation"] = installation
+        self._operation_review(request, "Uninstall " + name)
+
     def _repair_package(self, name):
         if self._dirty():
             self._set_notice("Apply or discard staged changes before repairing a package",
@@ -3228,12 +3255,13 @@ class ManagerUI:
                          "Configured" if value == applied else "")
                 unavailable = value not in options
                 if unavailable:
-                    blocks.append(self._block("text", text=f"[ {label} ]  {state} · Unavailable",
-                                              role="hint"))
-                else:
                     blocks.append(self._block("action", label=label, button=True,
-                                              action="select-provider", name=name, id=value,
-                                              right=state))
+                                              disabled=True, right="Unavailable"))
+                else:
+                    blocks.append(self._block(
+                        "action", label=label, button=True,
+                        configured=bool(current and state == "Configured"),
+                        action="select-provider", name=name, id=value, right=state))
         if candidates:
             blocks.append(self._block("section", text="Installed Providers"))
             for index, candidate in enumerate(sorted(candidates, key=lambda item: not item.get("active"))):
@@ -3252,8 +3280,19 @@ class ManagerUI:
                     self._short_version(candidate.get("version")),
                     "Owner " + ("RenormTerm" if owner == "renormterm" else owner.title())), role="hint"))
                 if candidate.get("path"):
-                    blocks.append(self._block("action", action="provider-path",
-                                              id=candidate["path"], path=candidate["path"], indent=2))
+                    blocks.append(self._block(
+                        "text", text="  " + self._display_path(candidate["path"]),
+                        role="hint"))
+                if (not candidate.get("active")
+                        and candidate.get("source") == "private"
+                        and candidate.get("ownership") == "renormterm"
+                        and candidate.get("ready") and not candidate.get("unverified")
+                        and name not in self.catalog.core):
+                    blocks.append(self._block(
+                        "action", label="Remove Copy", button=True,
+                        action="remove-package", name=name,
+                        installation=renorm_maintenance.package_installation(candidate),
+                        right="Inactive Private"))
                 if reason:
                     blocks.append(self._block("text", text="  " + reason, role="hint"))
             blocks.append(self._block("section", text="Provider Validation"))
@@ -3349,6 +3388,12 @@ class ManagerUI:
                 and record.get("policy", {}).get("effective") == "private"):
             blocks.append(self._block("action", label="Install", button=True,
                                       action="install-package", name=name))
+        active = record.get("active_candidate") or {}
+        if (record.get("installed") and not core
+                and active.get("source") == "private"
+                and active.get("ownership") == "renormterm"):
+            blocks.append(self._block("action", label="Uninstall Package", button=True,
+                                      action="remove-package", name=name))
         if record.get("damaged"):
             owned = (record.get("ownership") == "renormterm")
             if owned:
@@ -3356,12 +3401,11 @@ class ManagerUI:
                                           action="repair-package", name=name))
             elif record.get("backend") == "Mason":
                 blocks.append(self._block(
-                    "note", text="This Mason package is not RenormTerm-owned and cannot be "
-                                 "repaired automatically. Review it with Recheck or reinstall it."))
+                    "note", text="Not RenormTerm-owned; repair it outside RenormTerm."))
         if external:
             blocks.append(self._block(
-                "note", text="This package is managed outside RenormTerm. Change its policy or "
-                             "enable/disable the affected component instead of removing it here."))
+                "note", text="Managed outside RenormTerm. Change its policy instead of "
+                             "removing it here."))
         if core:
             blocks.append(self._block(
                 "note", text="Runtime-core packages are required by RenormTerm and are not "
@@ -3416,17 +3460,30 @@ class ManagerUI:
     def _feature_detail_blocks(self, identifier):
         feature = self.catalog.features[identifier]
         enabled = self._feature_state(identifier)
-        blocks = [self._status_block("Enabled" if enabled else "Disabled",
-                                     "ok" if enabled else "note"), self._block("blank")]
+        availability = self._availability()
+        available = (None if availability is None
+                     else bool(availability[0].get(identifier)))
+        state = ("On · Available" if available else
+                 "On · Unavailable" if available is False else "On · Not checked")
+        if not enabled:
+            state = "Off"
+        blocks = [self._status_block(state, "ok" if enabled and available is not False else "note"),
+                  self._block("blank")]
         blocks.append(self._block("text", text=feature.get("description", "")))
         groups = [{"title": "Details", "pairs": [
             ("State", "On" if enabled else "Off"),
+            ("Availability", "Available" if available else
+             "Unavailable" if available is False else "Not checked"),
             ("Tools", ", ".join(feature.get("tools", []))),
             ("Used By", self._used_by(feature.get("tools", [])) or "This feature"),
         ]}]
         blocks.append(self._block("kv_grid", groups=groups))
+        if enabled and available is False:
+            detail = self._feature_dependency_detail(identifier)
+            if detail:
+                blocks.append(self._block("text", text=detail, role="hint"))
         blocks.append(self._block("blank"))
-        blocks.append(self._block("action", label="Disable" if enabled else "Enable",
+        blocks.append(self._block("action", label="Turn Off" if enabled else "Turn On",
                                   button=True, action="toggle-feature", id=identifier))
         blocks.append(self._block("action", label="Back", button=True, action="back"))
         return blocks
@@ -3435,17 +3492,31 @@ class ManagerUI:
         language = self.catalog.languages[identifier]
         tools = language.get("components", {}).get(role, [])
         enabled = bool(self.stage["languages"].get(identifier, {}).get(role))
-        blocks = [self._status_block("Enabled" if enabled else "Disabled",
-                                     "ok" if enabled else "note"), self._block("blank")]
+        availability = self._availability()
+        available = (None if availability is None else
+                     bool((availability[1].get(identifier) or {}).get(role)))
+        state = ("On · Available" if available else
+                 "On · Unavailable" if available is False else "On · Not checked")
+        if not enabled:
+            state = "Off"
+        blocks = [self._status_block(state, "ok" if enabled and available is not False else "note"),
+                  self._block("blank")]
         groups = [{"title": "Details", "pairs": [
             ("Language", language["name"]),
             ("Component", self._role_name(role)),
+            ("State", "On" if enabled else "Off"),
+            ("Availability", "Available" if available else
+             "Unavailable" if available is False else "Not checked"),
             ("Tools", ", ".join(tools)),
             ("Used By", self._used_by(tools) or "This component"),
         ]}]
         blocks.append(self._block("kv_grid", groups=groups))
+        if enabled and available is False:
+            detail = self._component_dependency_detail(identifier, role)
+            if detail:
+                blocks.append(self._block("text", text=detail, role="hint"))
         blocks.append(self._block("blank"))
-        blocks.append(self._block("action", label="Disable" if enabled else "Enable",
+        blocks.append(self._block("action", label="Turn Off" if enabled else "Turn On",
                                   button=True, action="toggle-component",
                                   id=identifier, role=role))
         blocks.append(self._block("action", label="Back", button=True, action="back"))
@@ -3453,14 +3524,25 @@ class ManagerUI:
 
     def _language_detail_blocks(self, identifier):
         language = self.catalog.languages[identifier]
+        availability = self._availability()
         blocks = [self._block("text", text="Filetypes: " + ", ".join(
             language.get("filetypes", [])))]
         blocks.append(self._block("blank"))
         for role, tools in language.get("components", {}).items():
             enabled = bool(self.stage["languages"].get(identifier, {}).get(role))
+            available = (None if availability is None else
+                         bool((availability[1].get(identifier) or {}).get(role)))
+            detail = ", ".join(tools)
+            right = ""
+            if enabled:
+                detail += self._component_dependency_detail(identifier, role)
+                if available is False:
+                    right = "Unavailable"
+                elif available is None:
+                    right = "Not checked"
             blocks.append(self._block(
                 "check", state="on" if enabled else "off",
-                label=self._role_name(role), detail=", ".join(tools),
+                label=self._role_name(role), detail=detail, right=right,
                 payload={"kind": "component", "id": identifier, "role": role}))
         blocks.append(self._block("blank"))
         blocks.append(self._block("action", label="Back", button=True, action="back"))
@@ -3924,10 +4006,15 @@ class ManagerUI:
         elif kind == "clean":
             lines.append(("section", "Selected cleanup"))
             table = self._plain_table(
-                [("Item", 34, 5), ("Category", 12, 4), ("Size", 10, 3)],
-                [[Path(item["path"]).name, item["category"], human_size(item["size"])]
+                [("Item", 30, 5), ("Category", 15, 4), ("Size", 10, 3)],
+                [[Path(item["path"]).name,
+                  renorm_maintenance.clean_category_label(item),
+                  human_size(item["size"])]
                  for item in plan.get("items", [])], table_width)
             lines.extend(("pre", line) for line in table)
+            for item in plan.get("items", []):
+                if item.get("description"):
+                    lines.append(("hint", f"{Path(item['path']).name}: {item['description']}"))
             for notice in plan.get("notices", []):
                 lines.append(("hint", notice))
             if plan.get("blocked"):
@@ -3958,39 +4045,36 @@ class ManagerUI:
             lines.append(("body", "Version " + self._short_version(record.get("version"))))
             if record.get("path"):
                 lines.append(("body", str(record["path"])))
-            affected = plan.get("affected", {})
-            if affected.get("features") or affected.get("components"):
-                lines.append(("section", "Affected Components"))
-
-                def dependent(item, label):
-                    disabled = not (item.get("enabled_staged") or item.get("enabled_applied"))
-                    return "hint" if disabled else "warning", label + (
-                        " (disabled)" if disabled else "")
-
-                for item in affected.get("features", []):
-                    lines.append(dependent(item, item["name"]))
-                for item in affected.get("components", []):
-                    lines.append(dependent(item, item["label"]))
+            impact = plan.get("impact") or {}
+            items = ([("Feature", item) for item in impact.get("features", [])]
+                     + [("Component", item) for item in impact.get("components", [])])
+            if items:
+                lines.append(("section", "Availability After Removal"))
+                for kind, item in items:
+                    if item.get("available"):
+                        detail = (f" via {item['provider']}" if item.get("provider") else "")
+                        lines.append(("hint", f"{kind}: {item['name']} remains available"
+                                              + detail))
+                    else:
+                        lines.append(("warning", f"{kind}: {item['name']} becomes unavailable"))
+            else:
+                lines.append(("hint", "No enabled feature or component becomes unavailable."))
+            if impact.get("fallback_lost"):
+                lines.append(("warning", "Removes the last Private copy; no verified "
+                                         "Private fallback remains."))
+            if impact.get("policy_note"):
+                lines.append(("warning", impact["policy_note"]))
             if plan.get("dependents"):
                 lines.append(("section", "Affected Packages"))
                 lines.append(("body", ", ".join(plan["dependents"])))
             changes = plan.get("changes", {})
-            planned = []
-            for item in changes.get("features", []):
-                planned.append(("Disable " if not item["after"] else "Enable ") + item["name"])
-            for item in changes.get("components", []):
-                planned.append(("Disable " if not item["after"] else "Enable ") + item["label"])
-            for item in changes.get("retention", []):
-                planned.append(("Release retention " if not item["after"] else "Retain ")
-                               + item["name"])
-            for item in changes.get("policies", []):
-                planned.append(f"Policy {item['name']}: {item['before'] or 'auto'} -> "
-                               f"{item['after'] or 'auto'}")
+            planned = [f"Policy {item['name']}: {item['before'] or 'auto'} -> "
+                       f"{item['after'] or 'auto'}"
+                       for item in changes.get("policies", [])]
             if planned:
                 lines.append(("section", "Planned Changes"))
                 for line in planned:
-                    lines.append(("warning" if line.startswith(("Disable", "Release"))
-                                  else "body", line))
+                    lines.append(("body", line))
             removals = plan.get("remove", [])
             if removals:
                 lines.append(("section", "Remove"))

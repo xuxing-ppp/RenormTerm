@@ -500,20 +500,20 @@ Reopen an existing workspace after changing it.
 
 ## Cleanup
 
-Review disposable items and their sizes with `renorm manage clean --dry-run`. Clean
-removes orphaned private release tools and Mason packages whose ownership
-record matches an unchanged receipt but which are no longer recorded as
-installed, along with incomplete runtime swaps, rebuildable caches and rotated
-logs. Installed packages, including packages whose feature is Off, are
-preserved until you remove them explicitly. `renorm manage clean --select PATH`
-removes only items from a reviewed plan. Unverifiable or manual Mason
-packages, external Shared tools and user data are retained. Cleanup protects
-recorded package selections and their runtime dependencies. Live Zellij
-sessions, persistent terminals, private backends and previews block private and
-Mason removal. Interrupted clean transactions are recovered on the next run. A
-managed Mason package can be removed explicitly with
-`renorm manage clean --remove-mason NAME --dry-run` after reviewing it; the
-normal command asks for confirmation, or use `--yes` in a reviewed script.
+Review items and their sizes with `renorm manage clean --dry-run`. Clean Up
+separates disposable resources, inactive Private copies and unused Private
+packages. Disposable resources such as incomplete swaps, rebuildable caches,
+rotated logs and obsolete owned application artifacts start selected. Inactive
+copies and unused packages are never selected automatically and show why they
+are inactive or unused. In-use packages, external Shared tools, core packages
+and user data are excluded. `renorm manage clean --select PATH` removes only
+reviewed items; deliberate package removal uses the same package transaction as
+Dependencies. Removing the last Private copy reports the loss of fallback
+capability. Live Zellij sessions, persistent terminals, private backends and
+previews block package removal. Interrupted clean transactions are recovered on
+the next run. A managed Mason package can also be removed explicitly with
+`renorm manage clean --remove-mason NAME --dry-run`; the normal command asks
+for confirmation, or use `--yes` in a reviewed script.
 
 ## Uninstall and data retention
 
