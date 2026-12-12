@@ -1819,7 +1819,17 @@ def feature_enabled(identifier):
         sys.modules[__name__], context=os.environ.get("RENORM_VALIDATION_CONTEXT"))
     if (config.get("version") or 0) >= 2 and status is None:
         return False
-    return status is None or status.get("features", {}).get(identifier) is True
+    if status is None:
+        return True
+    activation = status.get("activation") or {}
+    if (activation.get("overrides") or {}) != (
+            (config.get("dependencies") or {}).get("overrides") or {}):
+        return False
+    applied = (activation.get("features") or {}).get(identifier)
+    configured = (config.get("features") or {}).get(identifier, True)
+    if applied is None or bool(applied) != bool(configured):
+        return False
+    return status.get("features", {}).get(identifier) is True
 
 
 def reconcile_dependency_targets(command=None, recheck=False):
@@ -2202,7 +2212,7 @@ def _doctor(context, full, validation=None):
         configured = {name: deps.encode(Path(path)) for name in required_names
                       if (path := shutil.which(name, path=env["PATH"]))}
     selected, _ = deps.scan(full=full, names=required_names,
-                            policies={name: context.policy(name)["effective"]
+                            policies={name: deps.configured_policy(config, name)
                                       for name in required_names})
     missing = set(required_names) - selected.keys() | {name for name, path in selected.items() if path is None}
     for name, path in configured.items():
@@ -2251,7 +2261,7 @@ def _doctor(context, full, validation=None):
             continue
         state = deps.mason_state(name)
         if name == "clangd":
-            policy = deps.effective_policy(config, name)
+            policy = deps.resolve(name, config)["effective"] or "unavailable"
             if policy == "shared":
                 print("clangd: no external command is selected; run renorm manage install")
                 missing.add(name)
@@ -2285,8 +2295,8 @@ def _doctor(context, full, validation=None):
           if stamp.is_file() and stamp.read_text() == lock_hash(selection)
           else "differs from application")
     expected_private = {name for name in mason_names
-                        if deps.mason_provider(
-                            name, deps.effective_policy(config, name))["provider"] == "private"}
+                        if (deps.resolve(name, config)["effective"] or "unavailable")
+                        == "private"}
     mason_expected = bool(selection) if selection is not None else bool(mason_names)
     if selection is not None:
         stale = sorted(set(selection) - set(mason_names))
@@ -2354,26 +2364,10 @@ def clean(dry_run, select=()):
     return renorm_maintenance.clean(app, dry_run, select)
 
 
-def uninstall(dry_run, confirm_remove_recovery=False, remove=(), keep=(), migrate=()):
+def uninstall(dry_run, confirm_remove_recovery=False, remove=(), keep=()):
     remove = set(remove or ())
     if confirm_remove_recovery:
         remove.add("recovery")
-    migration = {}
-    for name, target in migrate or ():
-        if target != "shared":
-            raise RuntimeError(f"{name}: only a shared migration can run before uninstall")
-        migration[name] = target
-    if migration:
-        app = sys.modules[__name__]
-        plan = renorm_maintenance.plan_migration(app, migration)
-        renorm_maintenance.print_migration(plan)
-        if not dry_run:
-            if plan["errors"]:
-                raise RuntimeError("; ".join(plan["errors"]))
-            uninstall_plan = renorm_maintenance.plan_uninstall(app, remove=remove, keep=keep)
-            if uninstall_plan["blockers"]:
-                raise RuntimeError("; ".join(uninstall_plan["blockers"]))
-            renorm_maintenance.apply_migration(app, plan)
     return renorm_maintenance.uninstall(sys.modules[__name__], dry_run, remove=remove, keep=keep)
 
 def dependency_override(value):
@@ -2505,32 +2499,10 @@ def main():
                                          description="Inspect shared/private dependency sources.")
         parser.add_argument("--json", action="store_true")
         parser.add_argument("--duplicates", action="store_true")
-        parser.add_argument("--migrate", action="append", default=[], type=dependency_override,
-                            metavar="NAME=shared|private")
         parser.add_argument("--dry-run", action="store_true")
         parser.add_argument("--yes", action="store_true")
         settings = parser.parse_args(args)
         app_module = sys.modules[__name__]
-        if settings.migrate:
-            targets = {}
-            for name, mode in settings.migrate:
-                if mode not in ("shared", "private"):
-                    parser.error("migration target must be shared or private")
-                targets[name] = mode
-            if settings.dry_run:
-                plan = renorm_maintenance.plan_migration(app_module, targets)
-                renorm_maintenance.print_migration(plan)
-                return int(bool(plan["errors"]))
-            with renorm_maintenance.locked(app_module):
-                plan = renorm_maintenance.plan_migration(app_module, targets)
-                renorm_maintenance.print_migration(plan)
-                if plan["errors"]:
-                    raise RuntimeError("; ".join(plan["errors"]))
-                if not settings.yes and sys.stdin.isatty():
-                    if input("Apply the migration plan? [y/N] ").strip().lower() not in ("y", "yes"):
-                        return 0
-                renorm_maintenance.apply_migration(app_module, plan)
-            return 0
         report = renorm_maintenance.status(app_module)
         if settings.json:
             print(json.dumps(report, indent=2))
@@ -2648,8 +2620,6 @@ def main():
                                 choices=sorted(renorm_maintenance.CATEGORIES), metavar="CATEGORY")
             parser.add_argument("--keep", action="append", default=[],
                                 choices=sorted(renorm_maintenance.CATEGORIES), metavar="CATEGORY")
-            parser.add_argument("--migrate", action="append", default=[], type=dependency_override,
-                                metavar="NAME=shared")
             parser.add_argument("--confirm-remove-recovery", action="store_true",
                                 help="approve removing saved RenormTerm recovery data")
         if action == "deploy":
@@ -2715,7 +2685,7 @@ def main():
                     clean(True, settings.select)
             else:
                 uninstall(True, settings.confirm_remove_recovery,
-                          remove=settings.remove, keep=settings.keep, migrate=settings.migrate)
+                          remove=settings.remove, keep=settings.keep)
             return 0
         with renorm_maintenance.locked(app_module):
             if action in ("install", "update"):
@@ -2734,7 +2704,7 @@ def main():
                     clean(settings.dry_run, settings.select)
             else:
                 uninstall(False, settings.confirm_remove_recovery,
-                          remove=settings.remove, keep=settings.keep, migrate=settings.migrate)
+                          remove=settings.remove, keep=settings.keep)
         return 0
     if host.DARWIN and action.startswith("_graphics"):
         raise RuntimeError("The standalone graphics check is unavailable on macOS. Open a preview inside the workspace.")

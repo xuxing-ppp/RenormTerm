@@ -19,12 +19,30 @@ for _, language in ipairs(catalog.languages or {}) do
 end
 local function write_config(value)
   vim.fn.writefile({ vim.json.encode(value) }, path)
+  local activation_features = {}
+  for _, feature in ipairs(catalog.features or {}) do
+    local configured = (value.features or {})[feature.id]
+    activation_features[feature.id] = configured == nil and true or configured
+  end
+  local activation_components = {}
+  for _, language in ipairs(catalog.languages or {}) do
+    activation_components[language.id] = {}
+    for role in pairs(language.components or {}) do
+      local configured = ((value.languages or {})[language.id] or {})[role]
+      activation_components[language.id][role] = configured == nil and true or configured
+    end
+  end
   vim.fn.writefile({ vim.json.encode({
     version = 2,
     config = vim.fn.sha256(table.concat(vim.fn.readfile(path), "\n")),
     context = vim.env.RENORM_VALIDATION_CONTEXT,
     environment = {}, targets = {}, platform = "darwin",
     features = {}, components = components,
+    activation = {
+      features = activation_features,
+      components = activation_components,
+      overrides = ((value.dependencies or {}).overrides or {}),
+    },
   }) }, status_path)
 end
 

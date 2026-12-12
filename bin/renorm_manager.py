@@ -395,13 +395,13 @@ def run_ui(app):
 # ---------------------------------------------------------------------------
 
 
-def config_install_options(app, config, prune_unused_private, dry_run, full_scan=True):
+def config_install_options(app, config, dry_run, full_scan=True):
     return SimpleNamespace(
         config_data=json.loads(json.dumps(config)),
         update=False, local=False, dry_run=dry_run, archives=None,
         mode=None, dep=[], preset=None,
         feature=[], language=[], component=[], pilot=False,
-        prune_unused_private=bool(prune_unused_private),
+        prune_unused_private=False,
         full_scan=full_scan, manager_apply=True, excluded_packages=[],
     )
 
@@ -422,19 +422,18 @@ def _config_python(app, base, config):
     return {"interpreter": info, "identity": renorm_deps.signature(Path(info["path"]))}
 
 
-def config_plan(app, config, prune_unused_private=False):
+def config_plan(app, config):
     """Return the real dry-run plan for display in Review."""
-    options = config_install_options(app, config, prune_unused_private, True)
+    options = config_install_options(app, config, True)
     options.review_observation = True
     base = renorm_config.load(app, renorm_config.Catalog(app.ROOT))
-    noop = base == config and not prune_unused_private
+    noop = base == config
     output = "No configuration changes." if noop else capture_install(app, options)
     reviewed = renorm_maintenance._install_signature(options)
     python = None if noop else _config_python(app, base, config)
     return {"kind": "config", "output": output,
             "digest": signature(dict(reviewed, noop=noop, python=python)),
             "python": (python or {}).get("interpreter"),
-            "prune_unused_private": bool(prune_unused_private),
             "providers": reviewed["providers"], "paths": reviewed["paths"],
             "blockers": reviewed["blockers"], "clangd": reviewed.get("clangd")}
 
@@ -455,11 +454,6 @@ def build_operation_plan(app, request):
         plan["refresh_private"] = [name for name in plan["refresh_private"] if name in only]
         plan["selected"] = only
         return plan
-    if kind == "migration":
-        targets = dict(request.get("targets") or {})
-        if not targets:
-            raise RuntimeError("Select at least one dependency to migrate")
-        return renorm_maintenance.plan_migration(app, targets)
     if kind == "package-uninstall":
         name = request.get("name")
         if not name:
@@ -532,12 +526,6 @@ def apply_operation(app, request, plan):
         renorm_maintenance.update(app, update_options(app), plan=plan,
                                   only=request.get("only"))
         return
-    if kind == "migration":
-        if plan.get("errors"):
-            raise RuntimeError("; ".join(plan["errors"]))
-        renorm_maintenance.print_migration(plan)
-        renorm_maintenance.apply_migration(app, plan)
-        return
     if kind == "package-uninstall":
         renorm_maintenance.print_package_uninstall(plan)
         renorm_maintenance.apply_package_uninstall(app, plan)
@@ -571,7 +559,6 @@ def apply_config_plan(app, plan, dry_run=False, *, progress=False):
     expected_base = plan.get("base")
     if expected_base is not None and not re.fullmatch(r"[0-9a-f]{64}", str(expected_base)):
         raise RuntimeError("Invalid Manager plan snapshot")
-    prune = bool(plan.get("prune_unused_private"))
     with renorm_maintenance.locked(app):
         current = renorm_config.snapshot(app)
         if snapshot_digest(current) != expected_base:
@@ -580,9 +567,9 @@ def apply_config_plan(app, plan, dry_run=False, *, progress=False):
         reviewed_digest = plan.get("digest")
         if not reviewed_digest:
             raise RuntimeError("Missing reviewed install plan")
-        options = config_install_options(app, config, prune, True)
+        options = config_install_options(app, config, True)
         old_config = renorm_config.load(app, catalog)
-        noop = old_config == config and not prune
+        noop = old_config == config
         if noop:
             if dry_run:
                 print("No configuration changes.")
@@ -604,7 +591,7 @@ def apply_config_plan(app, plan, dry_run=False, *, progress=False):
             print(actual)
             return 0
         python_record = python["interpreter"]["path"] if python else None
-        options = config_install_options(app, config, prune, False)
+        options = config_install_options(app, config, False)
         options.expected_config = current
         options.python_record = python_record
         options.reviewed_clangd = clangd
@@ -672,8 +659,6 @@ def load_plan(app, path):
     if data.get("kind") == "config":
         if not isinstance(data.get("config"), dict):
             raise RuntimeError("Invalid Manager configuration plan")
-        if not isinstance(data.get("prune_unused_private"), bool):
-            raise RuntimeError("Invalid Manager cleanup plan")
         if not isinstance(data.get("digest"), str) or not re.fullmatch(r"[0-9a-f]{64}", data["digest"]):
             raise RuntimeError("Invalid Manager plan digest")
         return data

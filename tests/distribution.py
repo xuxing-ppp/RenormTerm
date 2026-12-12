@@ -1127,7 +1127,6 @@ esac
             releases={}, libraries={}, observation=nullcontext,
             mason_selection=lambda: ["compiler"],
             _mason_probe=lambda *args: ("valid", True),
-            policy_resolution=lambda config, name: {"effective": "private"},
             configured_policy=lambda config, name: "private",
             managed_resolved=lambda path: Path(path).is_relative_to(app.RUNTIME_DATA),
             resolve=lambda name, config: {

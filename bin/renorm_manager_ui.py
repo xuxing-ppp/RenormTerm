@@ -1,7 +1,7 @@
 """RenormTerm Manager curses interface.
 
 Only presentation and input handling live here.  Configuration, dependency,
-ownership, migration, cleanup and uninstall decisions are delegated to the
+ownership, cleanup and uninstall decisions are delegated to the
 same modules used by the CLI.
 """
 
@@ -108,6 +108,8 @@ class ManagerUI:
         self._async_reads = False
         self._render_read = False
         self._validation_ready = False
+        self.validation = None
+        self.validation_error = None
         self._prompt = None
         self._theme = "dark"
         self._rows_cache = {}
@@ -176,14 +178,22 @@ class ManagerUI:
         validate = getattr(self.app, "startup_validation", None)
         if validate is None:
             return None
+        return validate("workspace", recheck=recheck)
+
+    def _renew_validation(self, recheck=False):
+        self._validation_ready = False
+        self.validation = None
+        self.validation_error = None
         try:
-            return validate("workspace", recheck=recheck)
-        except (OSError, RuntimeError, ValueError, sp.SubprocessError):
-            return None
+            self.validation = self._validate_context(recheck=recheck)
+        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+            self.validation_error = str(error)
+        else:
+            self._validation_ready = self.validation is not None
+        return self.validation
 
     def _recheck_validation(self):
-        status = self._validate_context(recheck=True)
-        self._validation_ready = True
+        status = self._renew_validation(recheck=True)
         self.status = None
         self.status_error = None
         if not self._query or self._query[2].done():
@@ -240,6 +250,7 @@ class ManagerUI:
         self._mouse_input = MouseInput(screen)
         self._prompt = Prompt(screen, self._theme, mouse=self._mouse_input)
         self._async_reads = True
+        self._refresh(initial=True)
         try:
             self._mouse_input.enable(True)
             self._event_loop(screen)
@@ -567,6 +578,8 @@ class ManagerUI:
         self._rows_cache.clear()
         self._inventory_cache = None
         self._inventory_key = None
+        if self._screen is not None:
+            self._renew_validation()
         if not initial:
             self._set_notice("Reloaded configuration and dependency state")
 
@@ -597,23 +610,14 @@ class ManagerUI:
             self._dependencies = renorm_deps.Dependencies(self.app)
         return self._dependencies
 
-    def _policy_resolution(self, config, name):
-        return self._deps().policy_resolution(
-            config, name, capabilities=self._policy_capabilities(name))
-
-    def _effective_policy(self, config, name):
-        return self._policy_resolution(config, name)["effective"]
-
-    def _policy_exception(self, config, name):
-        return self._policy_resolution(config, name)["exception"]
-
     def _policy_capabilities(self, name):
         if name not in self._capability_cache:
             self._capability_cache[name] = self._deps().policy_capabilities(name)
         return self._capability_cache[name]
 
     def _policy_options(self, name):
-        return self._policy_resolution(self.stage, name)["options"]
+        capabilities = self._policy_capabilities(name)
+        return [value for value in ("private", "shared") if capabilities.get(value)]
 
     def _policy_suggestions(self, config=None):
         config = config or self.stage
@@ -755,7 +759,7 @@ class ManagerUI:
 
     def _cycle_policy(self, name):
         options = self._policy_options(name)
-        current = self._effective_policy(self.stage, name)
+        current = self._deps().configured_policy(self.stage, name)
         if not options:
             self._set_notice("No supported policy is available for " + name, "warning")
             return
@@ -862,15 +866,6 @@ class ManagerUI:
     def _page_staged(self, page):
         return any(self._nav_staged((page, sub))
                    for sub, _label in self._secondary_tabs(page))
-
-    def _prune_items(self, config):
-        try:
-            deps = renorm_deps.Dependencies(self.app)
-            required = self._required(config)
-            required_mason = {name for name in required if name in deps.mason}
-            return renorm_maintenance.prune_plan(deps, required, required_mason, config)
-        except (OSError, RuntimeError, sp.SubprocessError):
-            return ([], [], [])
 
     # -- layout ------------------------------------------------------------
 
@@ -1106,13 +1101,8 @@ class ManagerUI:
         if status:
             missing = set(status.get("missing", []))
             core_missing = sorted(missing & set(self.catalog.core))
-            optional_missing = sorted(missing - set(self.catalog.core))
             if core_missing:
                 items.append(("warning", "Missing core tools: " + ", ".join(core_missing)))
-            if optional_missing:
-                items.append(("warning", "Missing optional tools: " + ", ".join(optional_missing)))
-            if status.get("missing_mason"):
-                items.append(("warning", "Missing Mason tools: " + ", ".join(status["missing_mason"])))
             if status.get("duplicates"):
                 items.append(("warning", "Duplicate installations: " + ", ".join(
                     item["name"] for item in status["duplicates"])))
@@ -1148,6 +1138,8 @@ class ManagerUI:
                     items.append(("note", f"Legacy shared release: {item['name']}"))
         elif self.status_error:
             items.append(("error", "Dependency status unavailable: " + self.status_error))
+        if self.validation_error:
+            items.append(("error", "Dependency validation failed: " + self.validation_error))
         evidence = renorm_maintenance.package_transaction_evidence(self.app)
         if evidence:
             state = evidence.get("state") or "unreadable"
@@ -1163,9 +1155,6 @@ class ManagerUI:
     def _overview_blocks(self):
         if self._render_read and self.status is None and self.status_error is None:
             def read():
-                if not self._validation_ready:
-                    self._validate_context()
-                    self._validation_ready = True
                 status = renorm_maintenance.status(self.app)
                 return status, self._measure_sizes(status)
             try:
@@ -1233,31 +1222,39 @@ class ManagerUI:
     def _feature_state(self, identifier):
         return bool(self.stage["features"].get(identifier))
 
-    def _validation_results(self):
-        status = self._status() or {}
+    def _validation_results(self, config=None):
+        config = self.base_config if config is None else config
+        base_overrides = (self.base_config.get("dependencies") or {}).get("overrides") or {}
+        overrides = (config.get("dependencies") or {}).get("overrides") or {}
+        if config == self.base_config or overrides == base_overrides:
+            if self.validation is not None:
+                return self.validation.get("tools") or {}
+            status = self._status() or {}
+        else:
+            status = self._status(config) or {}
         return ((status.get("validation") or {}).get("tools") or {})
 
-    def _availability(self):
-        results = self._validation_results()
+    def _availability(self, config=None):
+        config = self.stage if config is None else config
+        results = self._validation_results(config)
         if not results:
             return None
         return renorm_validation.feature_status(
-            self.catalog, self.stage, results, self.platform)
+            self.catalog, config, results, self.platform)
 
-    def _availability_status(self, available, enabled, tools, required=()):
+    def _availability_status(self, available, enabled, tools, required=(),
+                             config=None):
+        config = self.stage if config is None else config
         if not enabled:
             return "Off", "", "hint"
         if available is None:
             reason = ("Required: " + ", ".join(required) + " is Off") if required else ""
             return "Not checked", reason, "hint"
-        results = self._validation_results()
-        records = ((self._inventory() or {}).get("by_name") or {}
-                   if available is False or self._inventory_cache is not None else {})
-        missing, incompatible, unchecked, activation = [], [], [], []
+        if available is True:
+            return "Available", "", "success"
+        results = self._validation_results(config)
+        missing, incompatible, unchecked = [], [], []
         for tool in tools:
-            record = records.get(tool) or {}
-            if record.get("activation_pending") and tool not in activation:
-                activation.append(tool)
             result = results.get(tool)
             if result is None:
                 if tool not in unchecked:
@@ -1266,34 +1263,23 @@ class ManagerUI:
             if result.get("ok"):
                 continue
             status = result.get("status")
-            error = str(result.get("error") or "").lower()
-            incompatible_hint = any(token in error for token in (
-                "incompatible", "requires", "version", "interface", "behavior"))
-            if result.get("unverified") or status in ("not-checked", "not_checked", "unverified"):
+            if result.get("unverified") or status in ("not-checked", "not_checked",
+                                                       "unverified"):
                 bucket = unchecked
-            elif status in ("missing", "not-installed") or (
-                    result.get("target") is None and not incompatible_hint
-                    and status not in ("incompatible", "invalid-private")):
+            elif status in ("missing", "not-installed"):
                 bucket = missing
             else:
                 bucket = incompatible
             if tool not in bucket:
                 bucket.append(tool)
-        if available is True and not activation:
-            return "Available", "", "success"
-        hard_missing = [tool for tool in missing if tool not in activation]
-        hard_incompatible = [tool for tool in incompatible if tool not in activation]
-        if activation and not hard_missing and not hard_incompatible:
-            label = "Unavailable (activation pending)"
-        elif hard_incompatible:
+        if incompatible:
             label = "Unavailable (incompatible)"
-        elif hard_missing:
+        elif missing:
             label = "Unavailable (not installed)"
         elif unchecked:
-            return "Not checked", "", "hint"
+            label = "Not checked"
         else:
-            # A required feature can be Off without any missing package.
-            label = "Unavailable (not installed)"
+            label = "Unavailable"
         reasons = []
         if required:
             reasons.append("Required: " + ", ".join(required) + " is Off")
@@ -1301,27 +1287,9 @@ class ManagerUI:
             reasons.append("Missing: " + ", ".join(missing))
         if incompatible:
             reasons.append("Incompatible: " + ", ".join(incompatible))
-        if activation:
-            reasons.append("Activation pending: " + ", ".join(activation))
         if unchecked:
             reasons.append("Not checked: " + ", ".join(unchecked))
         return label, "; ".join(reasons), "hint"
-
-    def _tool_dependency_issues(self, tools, pending=False):
-        results = self._validation_results()
-        missing = []
-        for tool in tools:
-            result = results.get(tool)
-            if result is None:
-                if pending:
-                    missing.append(f"{tool}: not validated yet")
-            elif not result.get("ok"):
-                missing.append(f"{tool}: {result.get('error') or 'unavailable'}")
-        return missing
-
-    @staticmethod
-    def _dependency_detail(missing):
-        return (" — " + "; ".join(missing)) if missing else ""
 
     def _feature_blocks(self):
         sub = self.section[1]
@@ -1339,12 +1307,22 @@ class ManagerUI:
                 expanded = identifier in self.expanded_languages
                 count = sum(1 for value in enabled if value)
                 available_count = 0
+                unchecked = 0
+                results = self._validation_results(self.stage)
                 if availability is not None:
-                    available_count = sum(
-                        1 for role, value in zip(roles, enabled) if value
-                        and availability[1].get(identifier, {}).get(role))
-                    right = (f"{count}/{len(roles)} on · {available_count}/{count} available"
-                             if count else f"0/{len(roles)} on")
+                    for role, value in zip(roles, enabled):
+                        if not value:
+                            continue
+                        tools = language.get("components", {}).get(role, [])
+                        if any(tool not in results for tool in tools):
+                            unchecked += 1
+                        elif availability[1].get(identifier, {}).get(role):
+                            available_count += 1
+                    if unchecked == count:
+                        right = f"{count}/{len(roles)} on · not checked"
+                    else:
+                        right = (f"{count}/{len(roles)} on · {available_count}/{count} available"
+                                 + (f" · {unchecked} not checked" if unchecked else ""))
                     right_role = "success" if count and available_count == count else "hint"
                 else:
                     right = f"{count}/{len(roles)} on · not checked"
@@ -1720,6 +1698,8 @@ class ManagerUI:
                                       ("warning", "error", "hint") else "body"))
         blocks.append(self._block("blank"))
         blocks.extend(self._attention_blocks())
+        if self.validation_error:
+            items.append(("error", "Dependency validation failed: " + self.validation_error))
         evidence = renorm_maintenance.package_transaction_evidence(self.app)
         if evidence:
             blocks.append(self._block("blank"))
@@ -3738,12 +3718,12 @@ class ManagerUI:
             self._config_review()
         return False
 
-    def _config_plan(self, prune):
-        key = ("config", renorm_manager.canonical(self.stage), bool(prune))
+    def _config_plan(self):
+        key = ("config", renorm_manager.canonical(self.stage))
         if key not in self.plan_cache:
             try:
                 self.plan_cache[key] = (renorm_manager.config_plan(
-                    self.app, self.stage, prune), None)
+                    self.app, self.stage), None)
             except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
                 self.plan_cache[key] = (None, str(error))
         return self.plan_cache[key]
@@ -3752,30 +3732,22 @@ class ManagerUI:
         if self.base_snapshot is not None and self._pending_changes() == 0:
             self._set_notice("No pending changes", "hint")
             return
-        prune = False
-        private, mason, manual = self._prune_items(self.stage)
-        can_prune = bool(private or mason)
 
-        def applicable(state):
-            pruning = bool(state) and bool(private or mason)
-            if (self._pending_changes() == 0 and self.base_snapshot is not None
-                    and not pruning):
+        def applicable(_state):
+            if self._pending_changes() == 0 and self.base_snapshot is not None:
                 return False
-            plan, error = self._config_plan(bool(state))
+            plan, error = self._config_plan()
             return error is None and not (plan or {}).get("blockers")
 
         while True:
             result = self._review(
                 "Review & Apply",
-                lambda state, width: self._config_review_lines(state, private, mason, manual, width),
-                toggle="Delete unused private dependencies" if can_prune else None,
-                toggle_state=prune,
+                lambda state, width: self._config_review_lines(width),
                 apply=applicable,
-                full_plan=lambda state: (self._config_plan(bool(state))[0] or {}).get("output", ""))
+                full_plan=lambda state: (self._config_plan()[0] or {}).get("output", ""))
             if result is None:
                 return
-            prune = bool(result)
-            plan, error = self._config_plan(prune)
+            plan, error = self._config_plan()
             if error:
                 self._set_notice("Install plan unavailable: " + error, "warning")
                 return
@@ -3788,7 +3760,6 @@ class ManagerUI:
                 "kind": "config",
                 "base": self._config_digest(),
                 "config": json.loads(json.dumps(self.stage)),
-                "prune_unused_private": bool(prune),
                 "output": plan["output"],
                 "digest": plan["digest"],
                 "clangd": plan.get("clangd"),
@@ -3796,7 +3767,7 @@ class ManagerUI:
             code, _output = self._run_plan(value, "Applying configuration")
             if code == renorm_manager.PLAN_CHANGED:
                 self._set_notice("The install plan changed; review the new plan", "warning")
-                self.plan_cache.pop(("config", renorm_manager.canonical(self.stage), bool(prune)), None)
+                self.plan_cache.pop(("config", renorm_manager.canonical(self.stage)), None)
                 self._refresh(initial=True)
                 continue
             if code == renorm_manager.CONFIG_CHANGED:
@@ -3849,7 +3820,7 @@ class ManagerUI:
                 notes.append(line)
         return installs, reuse, remove, keep, notes
 
-    def _config_review_lines(self, prune, private, mason, manual, width):
+    def _config_review_lines(self, width):
         diff = self._config_diff()
         table_width = max(24, width - 8)
         pending = self._pending_changes()
@@ -3887,7 +3858,7 @@ class ManagerUI:
                                   + " -> " + str(after.get("mode", "auto")).title()))
             if after.get("path"):
                 lines.append(("body", "Path: " + after["path"]))
-        plan, error = self._config_plan(prune)
+        plan, error = self._config_plan()
         blockers = list((plan or {}).get("blockers") or [])
         installs, reuse, remove, keep, notes = self._parse_install_plan(
             plan["output"] if plan else "")
@@ -3907,23 +3878,6 @@ class ManagerUI:
         if reuse:
             lines.append(("section", "Reuse Existing Dependencies"))
             lines.append(("body", ", ".join(reuse)))
-        if private or mason:
-            lines.append(("section", "Remove Dependencies"))
-            if prune:
-                for name in private:
-                    lines.append(("warning", "Remove private " + name))
-                for name in mason:
-                    lines.append(("warning", "Remove managed Mason " + name))
-            else:
-                lines.append(("hint", "Keep unrecorded private dependencies (default)"))
-                for name in private:
-                    lines.append(("body", "Keep private " + name))
-                for name in mason:
-                    lines.append(("body", "Keep managed Mason " + name))
-        if manual:
-            lines.append(("section", "Keep Dependencies"))
-            lines.append(("hint", "Unverifiable Mason packages are retained: "
-                                  + ", ".join(manual)))
         if error:
             lines.append(("warning", "Plan unavailable: " + error))
         if blockers:
@@ -4019,18 +3973,6 @@ class ManagerUI:
                                          f"(policy {issue['policy']})"))
             for message in plan.get("blocked", []):
                 lines.append(("warning", "Blocked: " + message))
-        elif kind == "migration":
-            lines.append(("section", "Reviewed items"))
-            columns = [("Tool", 20, 5), ("From", 14, 3), ("To", 14, 3)]
-            rows = [[item["name"], item["current_source"], item["target"]]
-                    for item in plan.get("items", [])]
-            table = self._plain_table(columns, rows, table_width)
-            lines.extend(("pre", line) for line in table)
-            for item in plan.get("items", []):
-                if item.get("retain_shared"):
-                    lines.append(("hint", "Keep shared copy: " + item["retain_shared"]))
-            for error in plan.get("errors", []):
-                lines.append(("error", "Cannot apply: " + error))
         elif kind == "clean":
             lines.append(("section", "Selected cleanup"))
             table = self._plain_table(
@@ -4327,9 +4269,9 @@ class ManagerUI:
                                 return options[selected][0]
                             break
 
-    def _review(self, title, lines, toggle=None, toggle_state=False, apply=True,
+    def _review(self, title, lines, apply=True,
                 full_plan=None, dangerous=False):
-        state = toggle_state
+        state = False
         scroll = 0
         selected = 0 if not apply else 1
         while True:
@@ -4358,18 +4300,11 @@ class ManagerUI:
                     continue
                 for line in self._word_wrap(text, max(1, width - 6)):
                     body.append((line, role if role in self.styles else "body"))
-            toggle_y = height - 2 if toggle else None
-            rule_y = height - 3 if toggle else height - 2
+            rule_y = height - 2
             room = max(1, rule_y - body_start)
             scroll = max(0, min(scroll, max(0, len(body) - room)))
             for index, (line, role) in enumerate(body[scroll:scroll + room]):
                 self._put(body_start + index, 2, line, role)
-            toggle_hit = None
-            if toggle:
-                mark = self._checkbox("on" if state else "off")
-                label = "Delete unused private deps" if width < 60 else toggle
-                self._put(toggle_y, 2, mark + " " + label, "body")
-                toggle_hit = (2, 2 + display_width(label) + 4, toggle_y)
             self._line(rule_y, 0, width)
             labels = ([("apply", "Apply"), ("cancel", "Cancel")] if applicable
                       else [("cancel", "Close")])
@@ -4382,7 +4317,7 @@ class ManagerUI:
                 self._put(height - 1, x, text, role)
                 hitboxes.append((x, x + display_width(text), height - 1, index))
                 x += display_width(text) + 2
-            hints = "←→ Select   Enter Confirm   Space Toggle   Esc Cancel"
+            hints = "←→ Select   Enter Confirm   Esc Cancel"
             if full_plan:
                 hints += "   v Full plan"
             self._put(height - 1, min(width - display_width(hints) - 2, max(x + 2, 30)),
@@ -4393,12 +4328,9 @@ class ManagerUI:
                 return None
             if key in ("\n", "\r", curses.KEY_ENTER):
                 if labels[selected][0] == "apply":
-                    return state
+                    return True
                 return None
-            if key == " " and toggle:
-                state = not state
-                scroll = 0
-            elif key == "v" and full_plan:
+            if key == "v" and full_plan:
                 text = full_plan(state) if callable(full_plan) else full_plan
                 self._text_view("Full execution plan",
                                 [("body", line) for line in str(text).splitlines()])
@@ -4426,16 +4358,12 @@ class ManagerUI:
                 if delta := wheel_delta(event):
                     scroll += delta
                 elif event & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
-                    if toggle_hit and toggle_hit[2] == my and toggle_hit[0] <= mx <= toggle_hit[1]:
-                        state = not state
-                        scroll = 0
-                        continue
                     for x1, x2, y, index in hitboxes:
                         if y == my and x1 <= mx <= x2:
                             selected = index
                             if event & curses.BUTTON1_CLICKED:
                                 if labels[selected][0] == "apply":
-                                    return state
+                                    return True
                                 return None
                             break
 
@@ -4506,7 +4434,6 @@ class ManagerUI:
             ("body", "q         close Manager"),
             ("section", "Packages"),
             ("body", "p         change Shared / Private policy"),
-            ("body", "m         migrate a release-backed tool Shared ↔ Private"),
             ("body", "u / d     review an explicit package uninstall"),
             ("hint", "Outside the Packages content area, j and k keep their normal "
                      "navigation meaning. Targets, ownership, paths and running state are "

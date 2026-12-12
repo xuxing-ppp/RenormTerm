@@ -736,31 +736,6 @@ class Dependencies:
             return None
         return "private" if self._private_selection(name, value) else "shared"
 
-    def policy_resolution(self, config, name, capabilities=None):
-        """Describe the configured preference and the applied effective provider."""
-        configured = self.configured_policy(config, name)
-        explicit = name in (((config.get("dependencies", {}) or {}).get("overrides", {}) or {}))
-        if capabilities is None:
-            capabilities = self.policy_capabilities(name)
-        applied = self.applied_source(name)
-        fallback = configured == "shared" and applied == "private"
-        return {
-            "name": name,
-            "configured": configured,
-            "effective": "private" if fallback else configured,
-            "fallback": fallback,
-            "explicit": explicit,
-            "supported": bool(capabilities.get(configured)),
-            "exception": (f"Shared {name} is unavailable; using verified Private"
-                          if fallback else None),
-            "options": [value for value in ("private", "shared") if capabilities.get(value)],
-            "capabilities": capabilities,
-        }
-
-    def effective_policy(self, config, name):
-        """Return only the effective provider for compatibility with existing callers."""
-        return self.policy_resolution(config, name)["effective"]
-
     def mason_provider(self, name, policy):
         """Resolve one Mason tool through the same preference/fallback rules."""
         decision = self.resolve(name, policy=policy)
@@ -1543,39 +1518,6 @@ class Dependencies:
     def legacy_shared_destination(self, name):
         return self.app.HOME / ".local/opt/renormterm" / name
 
-    def publish(self, name):
-        """Legacy-owned Shared bundle fixture; no production caller.
-
-        Retained for ownership and recovery tests until the one-time legacy
-        migration has completed.
-        """
-        link = self.app.ENTRY.parent / name
-        destination = self.shared_destination(name)
-        parent = destination.parent
-        if os.path.lexists(link) or os.path.lexists(destination):
-            raise RuntimeError(f"Occupied public destination for {name}; use Private or Manual")
-        if parent.is_symlink():
-            raise RuntimeError(f"Unsafe shared installation directory: {parent}")
-        parent.mkdir(parents=True, exist_ok=True)
-        link.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".download-", dir=parent) as temp:
-            folder = Path(temp) / name
-            path = self.unpack(name, folder)
-            entry = destination / path.relative_to(folder)
-            destination.mkdir()
-            try:
-                for child in folder.iterdir():
-                    child.rename(destination / child.name)
-                link.symlink_to(entry)
-            except OSError:
-                shutil.rmtree(destination)
-                raise
-        files = [link, *path_list(destination)]
-        self.records["files"][name] = {"directory": str(destination),
-                                       "sha256": self.releases[name]["sha256"],
-                                       "files": {str(path): identity(path) for path in files}}
-        self.store()
-        return link
 
     def apt_owned(self):
         if host.DARWIN:

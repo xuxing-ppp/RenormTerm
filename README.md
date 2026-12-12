@@ -585,7 +585,6 @@ and [document previews](#document-previews) for their local keys.
 | `renorm manage update --dry-run` | Refresh installed, provisioned runtime dependencies without changing application code. In a checkout, commit local changes first. Add `--only NAME` to refresh a reviewed subset. |
 | `renorm manage doctor` | Check tool paths, versions, ownership and compatibility. Add `--full` for isolated functional checks. |
 | `renorm manage deps` | Inspect shared/private sources, duplicates, unused private tools and Mason ownership. Add `--json` for scripts. |
-| `renorm manage deps --migrate NAME=shared\|private` | Verify a target copy, switch the policy, then remove the old private or owned shared copy. |
 | `renorm manage python` | Show discovered interpreters, compatibility, stability and the effective runtime. Use `--set auto\|PATH` to persist a selection. |
 | `renorm manage install --package NAME` | Install or repair one Private package without changing feature activation. |
 | `renorm manage install --prune-unused-private` | Remove unrecorded RenormTerm-owned private releases and managed Mason packages after activity checks. |

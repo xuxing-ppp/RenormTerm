@@ -84,11 +84,22 @@ class ValidationTests(unittest.TestCase):
 
     def write_status(self, features, components, context="manual"):
         data = (self.config_dir / "config.json").read_bytes().rstrip(b"\n")
+        activation = {
+            "features": {identifier: bool(self.config["features"].get(identifier, True))
+                         for identifier in self.catalog.features},
+            "components": {
+                identifier: {role: bool((self.config["languages"].get(identifier) or {})
+                                        .get(role, True))
+                             for role in language.get("components", {})}
+                for identifier, language in self.catalog.languages.items()
+            },
+            "overrides": dict(self.config["dependencies"].get("overrides") or {}),
+        }
         renorm_validation.write_status(self.app, {
             "version": 2, "config": __import__("hashlib").sha256(data).hexdigest(),
             "context": context, "environment": {}, "targets": {},
             "platform": "linux", "status": "ok", "features": features,
-            "components": components, "tools": {},
+            "components": components, "tools": {}, "activation": activation,
         })
 
     def test_cache_hit_miss_invalidation_and_explicit_recheck(self):
@@ -602,6 +613,8 @@ class ValidationTests(unittest.TestCase):
                 "environment": {}, "targets": {}, "platform": "linux",
                 "status": "ok", "features": {"pdf_preview": available},
                 "components": {}, "tools": {},
+                "activation": {"features": {"pdf_preview": True},
+                               "components": {}, "overrides": {}},
             })
         for context, expected in (("context-a", "on"), ("context-b", "off")):
             env = dict(os.environ, RENORM_ROOT=str(ROOT), RENORM_STATE=str(state),
@@ -692,6 +705,20 @@ class ValidationTests(unittest.TestCase):
             self.write_status({"github": False}, {})
             self.assertFalse(app_module.feature_enabled("github"))
             self.write_status({"github": True}, {})
+            self.assertTrue(app_module.feature_enabled("github"))
+
+    def test_unrelated_configuration_change_keeps_python_feature_validation(self):
+        config = self.catalog.default_config()
+        config["features"]["github"] = True
+        self.config = config
+        (self.config_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+        os.environ["RENORM_VALIDATION_CONTEXT"] = "manual"
+        self.write_status({"github": True}, {})
+        changed = json.loads(json.dumps(config))
+        changed["preset"] = "full"
+        (self.config_dir / "config.json").write_text(json.dumps(changed, indent=2) + "\n")
+        with patch.multiple(app_module, CONFIG=self.config_dir, STATE=self.app.STATE,
+                            RUNTIME_DATA=self.runtime):
             self.assertTrue(app_module.feature_enabled("github"))
 
     def test_editor_consumers_respect_effective_availability(self):

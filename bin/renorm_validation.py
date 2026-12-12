@@ -611,7 +611,8 @@ def load_status(app, *, context=None, deps=None):
         return None
     value = _read_json(status_path(app, context))
     required = {"version", "config", "context", "environment", "platform",
-                "targets", "status", "features", "components", "tools"}
+                "targets", "status", "features", "components", "tools",
+                "activation"}
     if (not isinstance(value, dict) or not required <= set(value)
             or value.get("version") != STATUS_VERSION
             or not isinstance(value.get("config"), str)
@@ -620,17 +621,12 @@ def load_status(app, *, context=None, deps=None):
             or not isinstance(value.get("targets"), dict)
             or not isinstance(value.get("features"), dict)
             or not isinstance(value.get("components"), dict)
-            or not isinstance(value.get("tools"), dict)):
+            or not isinstance(value.get("tools"), dict)
+            or not isinstance(value.get("activation"), dict)):
         return None
     if value["context"] != context:
         return None
     if deps is not None and value["environment"] != _probe_env(deps):
-        return None
-    try:
-        data = (app.CONFIG / "config.json").read_bytes().rstrip(b"\n")
-    except (OSError, AttributeError):
-        return None
-    if hashlib.sha256(data).hexdigest() != value["config"]:
         return None
     return value
 
@@ -644,14 +640,21 @@ def write_status(app, value):
 
 
 def _config_digest(app, config):
-    import renorm_config
-    try:
-        data = renorm_config.snapshot(app)
-    except (OSError, RuntimeError, ValueError, AttributeError):
-        data = None
-    if data is None:
-        data = json.dumps(config, sort_keys=True).encode()
-    return hashlib.sha256(data.rstrip(b"\n")).hexdigest()
+    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+
+def _activation(catalog, config):
+    return {
+        "features": {identifier: bool((config.get("features") or {}).get(identifier, True))
+                     for identifier in catalog.features},
+        "components": {
+            identifier: {role: bool(((config.get("languages") or {}).get(identifier) or {})
+                                    .get(role, True))
+                         for role in language.get("components", {})}
+            for identifier, language in catalog.languages.items()
+        },
+        "overrides": dict((config.get("dependencies") or {}).get("overrides") or {}),
+    }
 
 
 def _context(config_digest, platform, environment, targets):
@@ -687,23 +690,14 @@ def _applied_target(deps, name):
         return None
 
 
-def validate_startup(app, config=None, *, command=None, recheck=False,
-                     platform=None, names=None, applied_targets=()):
-    """Validate the dependencies needed by the current execution path."""
+def evaluate(app, config, *, command=None, recheck=False,
+             platform=None, names=None, applied_targets=()):
+    """Evaluate one configuration through the authoritative resolver."""
     import renorm_config
     import renorm_deps
 
-    renorm_deps.require_current_schema(app)
     catalog = renorm_config.Catalog(app.ROOT)
     platform = platform or ("darwin" if app.host.DARWIN else "linux")
-    if config is None:
-        config = renorm_config.load(app, catalog)
-        if config is None and renorm_config.legacy_evidence(app):
-            raise RuntimeError(
-                "The RenormTerm configuration is missing but installation state remains. "
-                "Restore config.json before opening a workspace.")
-    if config is None:
-        config = catalog.default_config()
     deps = renorm_deps.Dependencies(app)
     required = command_tools(catalog, config, platform, command)
     ordinary = {name for name in required if name in deps.names}
@@ -762,9 +756,8 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
                                     applied=applied)
         if results[name].get("target"):
             targets[name] = results[name]["target"]
-    if (_config_digest(app, config) != config_digest
-            or _probe_env(deps) != environment):
-        raise RuntimeError("Configuration or environment changed during validation; retry")
+    if _probe_env(deps) != environment:
+        raise RuntimeError("Environment changed during validation; retry")
     for name, target in list(targets.items()):
         if name in mason_names:
             continue
@@ -775,9 +768,7 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
                 current = deps.resolve(name, config, recheck=False)["target"]
         except (OSError, RuntimeError):
             raise RuntimeError("Dependency targets changed during validation; retry")
-        if current is None:
-            raise RuntimeError("Dependency targets changed during validation; retry")
-        if str(current) != target:
+        if current is None or str(current) != target:
             raise RuntimeError("Dependency targets changed during validation; retry")
     for result in results.values():
         if "status" not in result:
@@ -795,7 +786,7 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
                    if not results[name]["ok"]]
     features, components, unavailable = feature_status(catalog, config, results, platform)
     context = _context(config_digest, platform, environment, targets)
-    value = {
+    return {
         "version": STATUS_VERSION,
         "revision": PROBE_REVISION,
         "generated": time.time(),
@@ -811,15 +802,40 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
         "features": features,
         "components": components,
         "tools": results,
+        "activation": _activation(catalog, config),
     }
+
+
+def validate_startup(app, config=None, *, command=None, recheck=False,
+                     platform=None, names=None, applied_targets=()):
+    """Validate the dependencies needed by the current execution path."""
+    import renorm_config
+    import renorm_deps
+
+    renorm_deps.require_current_schema(app)
+    catalog = renorm_config.Catalog(app.ROOT)
+    if config is None:
+        config = renorm_config.load(app, catalog)
+        if config is None and renorm_config.legacy_evidence(app):
+            raise RuntimeError(
+                "The RenormTerm configuration is missing but installation state remains. "
+                "Restore config.json before opening a workspace.")
+    if config is None:
+        config = catalog.default_config()
+    snapshot = renorm_config.snapshot(app)
+    value = evaluate(app, config, command=command, recheck=recheck,
+                     platform=platform, names=names,
+                     applied_targets=applied_targets)
+    if snapshot is not None and renorm_config.snapshot(app) != snapshot:
+        raise RuntimeError("Configuration changed during validation; retry")
     try:
         write_status(app, value)
     except OSError:
         pass
     else:
-        os.environ["RENORM_VALIDATION_CONTEXT"] = context
-    if core_errors:
+        os.environ["RENORM_VALIDATION_CONTEXT"] = value["context"]
+    if value["core_errors"]:
         raise RuntimeError("Required RenormTerm dependencies are unavailable: "
-                           + "; ".join(core_errors)
+                           + "; ".join(value["core_errors"])
                            + ". Run renorm manage doctor for details.")
     return value

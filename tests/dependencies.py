@@ -694,24 +694,12 @@ class DependencyTests(unittest.TestCase):
         self.assertFalse(available)
         self.assertIn("newer Lua API", reason)
 
-    def test_default_policy_is_private_when_supported_else_shared(self):
-        fallback = {"shared": True, "private": False,
-                    "shared_backend": False, "private_backend": False,
-                    "shared_existing": True, "private_existing": False,
-                    "release": False, "brew": False, "apt": False, "mason": False,
-                    "brew_available": False, "apt_available": False}
+    def test_configured_policy_uses_catalog_defaults(self):
         config = {"dependencies": {"overrides": {}}}
-        with patch.object(self.deps, "policy_capabilities", return_value=fallback):
-            self.assertEqual(self.deps.effective_policy(config, "chktex"), "shared")
-            self.assertIsNone(self.deps.policy_resolution(config, "chktex")["exception"])
-            config["dependencies"]["overrides"]["chktex"] = "private"
-            self.assertEqual(self.deps.effective_policy(config, "chktex"), "private")
-            self.assertFalse(self.deps.policy_resolution(config, "chktex")["supported"])
-
-        capable = dict(fallback, private=True, private_backend=True)
-        with patch.object(self.deps, "policy_capabilities", return_value=capable):
-            self.assertEqual(self.deps.effective_policy(
-                {"dependencies": {"overrides": {}}}, "nvim"), "private")
+        self.assertEqual(self.deps.configured_policy(config, "chktex"), "shared")
+        self.assertEqual(self.deps.configured_policy(config, "nvim"), "private")
+        config["dependencies"]["overrides"]["chktex"] = "private"
+        self.assertEqual(self.deps.configured_policy(config, "chktex"), "private")
 
     def test_policy_capabilities_match_private_and_shared_backends(self):
         capabilities = self.deps.policy_capabilities("nvim")
@@ -739,20 +727,7 @@ class DependencyTests(unittest.TestCase):
             self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None,
                                                     "shared", set()), "manual")
 
-    def test_shared_release_install_uses_public_opt_path(self):
-        with patch.object(self.deps, "unpack", side_effect=lambda n, p: self.tool(p / n, "fixture")):
-            link = self.deps.publish("typst")
-        self.assertEqual(link, self.home / ".local/bin/typst")
-        self.assertTrue(link.resolve().is_relative_to((self.home / ".local/opt/typst").resolve()))
-        self.assertFalse((self.home / ".local/opt/renormterm/typst").exists())
 
-    def test_shared_release_publish_protects_existing_public_paths(self):
-        destination = self.home / ".local/opt/typst"
-        destination.mkdir(parents=True)
-        with patch.object(self.deps, "unpack", side_effect=lambda n, p: self.tool(p / n, "fixture")):
-            with self.assertRaisesRegex(RuntimeError, "Occupied public destination"):
-                self.deps.publish("typst")
-        self.assertTrue(destination.is_dir())
 
     def test_pandoc_manifest_requires_office_readers_and_typst(self):
         releases = json.loads((ROOT / "deps/tools.json").read_text())

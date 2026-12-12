@@ -120,15 +120,6 @@ local function validation()
     validation_cache = false
     return nil
   end
-  if type(value.config) == "string" then
-    local read, raw = pcall(function()
-      return table.concat(vim.fn.readfile(config_path()), "\n")
-    end)
-    if not read or vim.fn.sha256(raw) ~= value.config then
-      validation_cache = false
-      return nil
-    end
-  end
   validation_cache = value
   return value
 end
@@ -140,7 +131,24 @@ local function validated(kind, identifier, role)
   if type(value.version) ~= "number" or value.version < 2 then return true end
   local data = validation()
   if not data then return false end
-  if kind == "feature" then return data.features[identifier] == true end
+  local activation = data.activation
+  if type(activation) ~= "table" then return false end
+  local overrides = (value.dependencies or {}).overrides or {}
+  if not vim.deep_equal(overrides, activation.overrides or {}) then return false end
+  if kind == "feature" then
+    local applied = (activation.features or {})[identifier]
+    local configured = (value.features or {})[identifier]
+    if configured == nil then configured = true end
+    if applied == nil or (configured == true) ~= (applied == true) then return false end
+    return data.features[identifier] == true
+  end
+  local applied_language = (activation.components or {})[identifier]
+  local configured_language = (value.languages or {})[identifier] or {}
+  if type(applied_language) ~= "table" then return false end
+  local configured = configured_language[role]
+  if configured == nil then configured = true end
+  local applied = applied_language[role]
+  if applied == nil or (configured == true) ~= (applied == true) then return false end
   local language = data.components[identifier]
   return type(language) == "table" and language[role] == true
 end

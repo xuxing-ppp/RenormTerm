@@ -284,7 +284,9 @@ class ManagerTests(unittest.TestCase):
 
     def test_config_apply_rejects_a_changed_snapshot(self):
         config = self.catalog.default_config()
-        config["features"]["git"] = True
+        config["features"]["git"] = not renorm_config.load(
+            self.app, self.catalog)["features"]["git"]
+        config["preset"] = "custom"
         base = renorm_config.snapshot(self.app)
         plan = {"version": 1, "kind": "config", "base": renorm_manager.snapshot_digest(base),
                 "config": config, "prune_unused_private": False,
@@ -332,28 +334,28 @@ class ManagerTests(unittest.TestCase):
             renorm_manager.build_operation_plan(self.app, {
                 "kind": "relocation", "names": ["typst"]})
 
-    def test_config_apply_passes_snapshot_and_prune_to_install(self):
+    def test_config_apply_passes_snapshot_to_install(self):
         config = self.catalog.default_config()
-        config["features"]["git"] = True
+        config["features"]["pdf_preview"] = not config["features"]["pdf_preview"]
+        config["preset"] = "custom"
         base = renorm_config.snapshot(self.app)
         captured = {}
 
-        def install(options):
+        def install(_app, options):
             captured["options"] = options
 
         plan = {"version": 1, "kind": "config", "base": renorm_manager.snapshot_digest(base),
-                "config": config, "prune_unused_private": True,
-                "output": "reviewed",
-                "digest": None}
+                "config": config, "output": "reviewed", "digest": None}
         with patch.object(renorm_manager, "capture_install", return_value="reviewed"), \
-                patch.object(self.app, "install", side_effect=install):
-            plan.update(renorm_manager.config_plan(self.app, config, True))
+                patch.object(renorm_maintenance, "install", side_effect=install):
+            plan.update(renorm_manager.config_plan(self.app, config))
             renorm_manager.apply_config_plan(self.app, plan)
         options = captured["options"]
         self.assertEqual(options.expected_config, base)
-        self.assertTrue(options.prune_unused_private)
+        self.assertFalse(options.prune_unused_private)
         self.assertTrue(options.full_scan)
-        self.assertEqual(options.config_data["features"]["git"], True)
+        self.assertEqual(options.config_data["features"]["pdf_preview"],
+                         config["features"]["pdf_preview"])
 
     def test_node_npm_policy_override_survives_review_and_apply(self):
         config = self.catalog.default_config()
@@ -441,23 +443,6 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(set_python.call_count, 2)
         self.assertTrue(set_python.call_args.kwargs.get("dry_run"))
 
-    def test_manager_apply_uses_the_cli_prune_safety_entry(self):
-        config = self.catalog.default_config()
-        base = renorm_config.snapshot(self.app)
-        plan = {"version": 1, "kind": "config",
-                "base": renorm_manager.snapshot_digest(base),
-                "config": config, "prune_unused_private": True,
-                "output": "reviewed",
-                "digest": None}
-        running = {"sessions": ["renormterm-test"], "terminals": [],
-                   "previews": [], "unknown": False}
-        with patch.object(renorm_manager, "capture_install", return_value="reviewed"), \
-                patch.object(renorm_maintenance, "activity", return_value=running), \
-                patch.object(self.app, "install") as install:
-            plan.update(renorm_manager.config_plan(self.app, config, True))
-            with self.assertRaisesRegex(RuntimeError, "Close running RenormTerm work"):
-                renorm_manager.apply_config_plan(self.app, plan)
-        install.assert_not_called()
 
     def test_config_noop_skips_installer(self):
         config = renorm_config.load(self.app, self.catalog)
@@ -853,7 +838,7 @@ Keep manually installed Mason packages: ruff
             "brew_available": False, "apt_available": True}
         ui.stage["dependencies"]["overrides"]["node"] = "private"
         ui._cycle_policy("node")
-        self.assertEqual(ui._effective_policy(ui.stage, "node"), "shared")
+        self.assertEqual(ui._deps().configured_policy(ui.stage, "node"), "shared")
         self.assertNotIn("node", ui.stage["dependencies"]["overrides"])
 
     def test_legacy_invalid_private_policies_can_be_fixed_centrally(self):
@@ -867,31 +852,17 @@ Keep manually installed Mason packages: ruff
             "brew": False, "apt": True, "mason": False,
             "brew_available": False, "apt_available": True}
 
-        def policy_resolution(config, name, capabilities=None):
-            policy = config.get("dependencies", {}) or {}
-            overrides = policy.get("overrides", {}) or {}
-            explicit = name in overrides
-            configured = overrides.get(name) or "shared"
-            return {"configured": configured, "effective": configured,
-                    "explicit": explicit, "capabilities": capabilities,
-                    "supported": bool(capabilities.get(configured)),
-                    "exception": None, "options": ["shared"]}
-
         ui._required = lambda config: {"node"}
         ui._deps = lambda: SimpleNamespace(
             names={"node"}, mason={},
-            policy_capabilities=lambda name: capabilities,
-            policy_resolution=policy_resolution)
-        self.assertEqual(ui._effective_policy(ui.stage, "node"), "shared")
+            policy_capabilities=lambda name: capabilities)
         self.assertEqual(ui._policy_suggestions(ui.stage)["items"], [])
         self.assertNotIn("default", ui.stage["dependencies"])
         ui.stage["dependencies"]["overrides"]["node"] = "private"
-        self.assertEqual(ui._effective_policy(ui.stage, "node"), "private")
         suggestions = ui._policy_suggestions(ui.stage)
         self.assertEqual(suggestions["overrides"], {"node": None})
         ui._fix_policies()
         self.assertNotIn("node", ui.stage["dependencies"]["overrides"])
-        self.assertEqual(ui._effective_policy(ui.stage, "node"), "shared")
 
     def test_fix_policies_preserves_other_staged_changes(self):
         from renorm_manager_ui import ManagerUI
@@ -2004,16 +1975,30 @@ Keep manually installed Mason packages: ruff
         validate.assert_called_once_with("workspace", recheck=True)
         self.assertIn("refreshed", ui.notice)
 
+    def test_refresh_renews_validation_through_the_manager_lifecycle(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._screen = SimpleNamespace(getmaxyx=lambda: (24, 80))
+        with patch.object(ui.app, "startup_validation",
+                          return_value={"status": "ok", "tools": {}}) as validate:
+            ui._refresh()
+        validate.assert_called_once_with("workspace", recheck=False)
+        self.assertTrue(ui._validation_ready)
+        self.assertEqual(ui.validation["status"], "ok")
+
     def test_manager_remains_usable_when_validation_fails(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
         with patch.object(ui.app, "startup_validation",
                           side_effect=RuntimeError("core unavailable")):
-            self.assertIsNone(ui._validate_context())
+            self.assertIsNone(ui._renew_validation())
+        self.assertFalse(ui._validation_ready)
+        self.assertEqual(ui.validation_error, "core unavailable")
         self.assertTrue(ui._nav())
 
-    def test_manager_matches_dependency_policy_resolution(self):
+    def test_manager_consumes_authoritative_resolution(self):
         from renorm_manager_ui import ManagerUI
         config = self.catalog.default_config()
         config["languages"]["python"]["lsp"] = True
@@ -2022,13 +2007,10 @@ Keep manually installed Mason packages: ruff
         renorm_config.save(self.app, config)
         ui = ManagerUI(self.app)
         ui.session = None
-        deps = renorm_deps.Dependencies(self.app)
-        resolution = deps.policy_resolution(config, "nvim")
-        self.assertEqual(ui._effective_policy(ui.stage, "nvim"), resolution["effective"])
-        self.assertEqual(ui._policy_exception(ui.stage, "nvim"), resolution["exception"])
+        decision = renorm_deps.Dependencies(self.app).resolve("nvim", config)
         report = renorm_maintenance.status(self.app, config)
         nvim = next(item for item in report["tools"] if item["name"] == "nvim")
-        self.assertEqual(nvim["policy"], resolution["effective"])
+        self.assertEqual(nvim["policy"], decision["preference"])
         self.assertNotIn("default", ui.stage["dependencies"])
 
     def test_package_search_input_does_not_trigger_global_shortcuts(self):
@@ -2512,14 +2494,13 @@ Keep manually installed Mason packages: ruff
             return None
 
         with patch.object(ui, "_review", side_effect=review), \
-                patch.object(ui, "_prune_items", return_value=([], [], [])):
+                patch.object(ui, "_config_plan", return_value=({"blockers": []}, None)):
             ui._config_review()
         self.assertEqual(captured, {})
         self.assertIn("No pending changes", ui.notice)
 
         ui.base_snapshot = None
         with patch.object(ui, "_review", side_effect=review), \
-                patch.object(ui, "_prune_items", return_value=([], [], [])), \
                 patch.object(ui, "_config_plan", return_value=({"blockers": []}, None)):
             ui._config_review()
             self.assertTrue(captured["apply"](False))
@@ -2528,10 +2509,8 @@ Keep manually installed Mason packages: ruff
         ui.stage["dependencies"]["overrides"]["pandoc"] = "shared"
         captured = {}
         with patch.object(ui, "_review", side_effect=review), \
-                patch.object(ui, "_prune_items", return_value=(["pandoc"], [], [])), \
                 patch.object(ui, "_config_plan", return_value=({"blockers": []}, None)):
             ui._config_review()
-            self.assertTrue(captured["apply"](True))
             self.assertTrue(captured["apply"](False))
 
     def test_diagnostics_derived_configuration_is_informational(self):
@@ -2668,7 +2647,7 @@ Keep manually installed Mason packages: ruff
         after = ui._package_row(record)
         self.assertTrue(after.get("staged"))
         self.assertEqual(after["cells"][1], "Shared")
-        lines = ui._config_review_lines(False, [], [], [], 80)
+        lines = ui._config_review_lines(80)
         self.assertIn("pending change(s)", "\n".join(value for _role, value in lines))
         ui.stage["dependencies"]["overrides"].pop("nvim")
         record["policy"] = {"configured": "auto", "effective": "auto", "explicit": False,
@@ -2697,7 +2676,7 @@ Keep manually installed Mason packages: ruff
                          [("pandoc", "private", "shared")])
         with patch.object(ui, "_config_plan",
                           return_value=({"output": "", "blockers": []}, None)):
-            lines = ui._config_review_lines(False, [], [], [], 100)
+            lines = ui._config_review_lines(100)
         text = "\n".join(value for _role, value in lines)
         self.assertIn("Installation Policy Changes", text)
         self.assertIn("Private", text)
@@ -2812,7 +2791,7 @@ Keep manually installed Mason packages: ruff
             (empty_bin / name).write_text("#!/bin/sh\nexit 1\n")
             (empty_bin / name).chmod(0o755)
         with patch.dict(os.environ, {"PATH": str(empty_bin)}):
-            lines = ui._config_review_lines(False, [], [], [], 40)
+            lines = ui._config_review_lines(40)
         text = "\n".join(value for _role, value in lines)
         self.assertIn("Install Dependencies", text)
         self.assertNotIn("Plan" + " " * 40, text)
@@ -2870,8 +2849,9 @@ Keep manually installed Mason packages: ruff
             "features": {"pdf_preview": False, "image_preview": True},
             "components": {},
             "tools": {
-                "termpdf": {"ok": False, "error": "requires >= 0.5.0"},
-                "timg": {"ok": True, "error": ""},
+                "termpdf": {"ok": False, "error": "requires >= 0.5.0",
+                            "status": "incompatible"},
+                "timg": {"ok": True, "error": "", "status": "available"},
             },
         }}
         with patch.object(renorm_maintenance, "status", return_value=report) as status:
@@ -2902,6 +2882,19 @@ Keep manually installed Mason packages: ruff
                    if (row.get("payload") or {}).get("id") == "pdf_preview")
         self.assertEqual(pdf["right"], "Not checked")
         self.assertEqual(pdf["right_role"], "hint")
+
+    def test_staged_policy_uses_staged_validation_evidence(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.validation = {"tools": {"clangd": {"ok": True, "status": "available"}}}
+        self.assertEqual(ui._validation_results()["clangd"]["ok"], True)
+        ui.stage["dependencies"]["overrides"]["clangd"] = "shared"
+        staged = {"validation": {"tools": {
+            "clangd": {"ok": False, "status": "incompatible", "error": "wrong target"}}}}
+        with patch.object(ui, "_status", return_value=staged) as status:
+            self.assertFalse(ui._validation_results(ui.stage)["clangd"]["ok"])
+        status.assert_called_once_with(ui.stage)
 
     def test_feature_rows_explain_missing_optional_dependencies_neutrally(self):
         from renorm_manager_ui import ManagerUI
@@ -2958,8 +2951,8 @@ Keep manually installed Mason packages: ruff
         rows = ui._feature_blocks()
         pdf = next(row for row in rows
                    if (row.get("payload") or {}).get("id") == "pdf_preview")
-        self.assertEqual(pdf["right"], "Unavailable (activation pending)")
-        self.assertIn("Activation pending: termpdf", pdf["detail"])
+        self.assertEqual(pdf["right"], "Unavailable (not installed)")
+        self.assertIn("Missing: termpdf", pdf["detail"])
         typst = next(row for row in rows
                      if (row.get("payload") or {}).get("id") == "typst_preview")
         self.assertEqual(typst["right"], "Unavailable (not installed)")
@@ -2984,8 +2977,9 @@ Keep manually installed Mason packages: ruff
             "features": {},
             "components": {},
             "tools": {
-                "termpdf": {"ok": False, "error": "requires >= 0.5.0"},
-                "timg": {"ok": True, "error": ""},
+                "termpdf": {"ok": False, "error": "requires >= 0.5.0",
+                            "status": "incompatible"},
+                "timg": {"ok": True, "error": "", "status": "available"},
                 "taplo": {"ok": False, "error": "incompatible version"},
             },
         }}
@@ -3023,6 +3017,7 @@ Keep manually installed Mason packages: ruff
         ui = ManagerUI(self.app)
         ui.session = None
         ui.section = ("features", "language")
+        ui.validation = {"tools": {"clangd": {"ok": True, "status": "available"}}}
         ui.stage["languages"]["c"] = {"lsp": True, "formatter": True}
         ui._toggle_expansion("c")
         rows = ui._feature_blocks()
@@ -3418,7 +3413,7 @@ Keep manually installed Mason packages: ruff
         self.assertTrue(ui._nav_staged(("packages", "all")))
         with patch.object(ui, "_config_plan", return_value=({"output": "",
                                                              "blockers": []}, None)):
-            lines = ui._config_review_lines(False, [], [], [], 100)
+            lines = ui._config_review_lines(100)
         text = "\n".join(line for _role, line in lines)
         self.assertIn("Installation Policy Changes", text)
         self.assertIn("typst", text)

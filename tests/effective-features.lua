@@ -30,6 +30,11 @@ local function status(features, components, overrides)
     platform = "darwin",
     features = features,
     components = components,
+    activation = {
+      features = { pdf_preview = true, typst_preview = true },
+      components = { python = { lsp = true } },
+      overrides = {},
+    },
   }
   for key, item in pairs(overrides or {}) do value[key] = item end
   write(status_path, value)
@@ -67,9 +72,27 @@ assert(features.language("python", "lsp") == true, "restored LSP availability di
 assert(preview.allowed("/tmp/renorm-validation.pdf", "pdf") == true,
   "preview consumer ignored restored PDF availability")
 
+-- Unrelated configuration changes do not invalidate usable feature evidence.
+local unrelated = vim.deepcopy(config)
+unrelated.preset = "full"
+unrelated.python = { mode = "explicit", path = "/usr/bin/python3" }
+write(path, unrelated)
+reload()
+assert(features.enabled("pdf_preview") == true,
+  "unrelated configuration change invalidated PDF availability")
+assert(features.language("python", "lsp") == true,
+  "unrelated configuration change invalidated LSP availability")
+
 -- A status record for a different configuration is not reused.
 status({ pdf_preview = true, typst_preview = true },
-  { python = { lsp = true } }, { config = "different-configuration" })
+  { python = { lsp = true } }, {
+    config = "different-configuration",
+    activation = {
+      features = { pdf_preview = false, typst_preview = true },
+      components = { python = { lsp = false } },
+      overrides = {},
+    },
+  })
 reload()
 assert(features.enabled("pdf_preview") == false, "stale status enabled a changed feature")
 assert(features.language("python", "lsp") == false, "stale status enabled a changed component")
