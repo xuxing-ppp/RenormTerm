@@ -197,6 +197,14 @@ local function exercise_requests()
   assert(reopened.sync.forward.phase == "mapping")
   missing_goto.callback()
   assert(not reopened.sync.failed)
+  deadlines[#deadlines].callback()
+  local warning = sync.message()
+  assert(warning and warning:find("PDF source mapping timed out", 1, true))
+  local requested, sent = #requests, #writes
+  sync.jump(path)
+  assert(#requests == requested and #writes == sent and not reopened.sync.forward,
+    "forward cooldown declines the jump without sending or saving it")
+  assert(sync.message() == warning, "forward cooldown leaves the timeout warning alone")
 
   vim.schedule, vim.defer_fn, vim.api.nvim_echo = previous.schedule, previous.defer, previous.echo
   vim.uv.new_pipe, vim.uv.fs_stat, vim.fn.chansend = previous.new_pipe, previous.stat, previous.send

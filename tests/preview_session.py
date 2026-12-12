@@ -1011,9 +1011,8 @@ def preview_sync(manager, project, source, keys, wait):
              "Chapter page one" in pdf_text(imported_pdf))
         wait("Open the imported synchronization source", lambda:
              manager.editor(project, f"execute('edit {chapter}')") is not None)
-        assert manager.editor(project, "setline(1, 'Chapter page one.')") == "0"
-        assert manager.editor(project, "setline(2, '#pagebreak()')") == "0"
-        assert manager.editor(project, "setline(3, 'Unsaved imported page two.')") == "0"
+        editor = next(item for item in manager.panes(project) or [] if manager.is_editor(item))
+        action("write", editor, *map(str, b"Go#pagebreak()\rUnsaved imported page two.\x1b")).check_returncode()
         wait("Unsaved imported edits reached the PDF", lambda:
              "Unsaved imported page two" in pdf_text(imported_pdf))
         manager.editor(project, "luaeval(\"(function() vim.api.nvim_win_set_cursor(require('renorm.terminals').editor_window(), {3, 0}); return 1 end)()\")")
@@ -1100,19 +1099,12 @@ def preview_sync(manager, project, source, keys, wait):
              "PDF source mapping timed out" in sync_message())
         wait("The timeout warning is visible", lambda:
              "PDF source mapping timed out" in editor_screen())
-        manager.editor(project, "luaeval(" + json.dumps("require('renorm.sync').jump(_A)")
-                       + "," + json.dumps(str(timeout_source)) + ")")
-        wait("A request during the retry window is refused", lambda:
-             "waiting for the previous request" in sync_message())
-        wait("The retry warning replaces the timeout warning", lambda:
-             "waiting for the previous request" in editor_screen()
-             and "PDF source mapping timed out" not in editor_screen())
-        time.sleep(2.3)
-        assert "waiting for the previous request" not in editor_screen(), editor_screen()
-        assert sync_message() == "", sync_message()
-        manager.editor(project, "luaeval(\"(function() vim.api.nvim_win_set_cursor(require('renorm.terminals').editor_window(), {6, 0}); return 1 end)()\")")
-        manager.editor(project, "luaeval(" + json.dumps("require('renorm.sync').jump(_A)")
-                       + "," + json.dumps(str(timeout_source)) + ")")
+        # The short cooldown's silent decline is checked with controlled timers
+        # in sync-unit.lua. Exercise a fresh jump through the editor after expiry.
+        wait("The timeout message expires", lambda: sync_message() == "")
+        focus_editor()
+        keys(b"6G pj")
+        wait("The retry reaches the editor", lambda: manager.editor(project, "line('.')") == "6")
         def recovered_page():
             value = mark(timeout_pane, "timeout-recovered")
             return value if value["page_index"] == 1 else None
@@ -1160,18 +1152,27 @@ def preview_rapid(manager, project, source, wait):
         wait("The initial rapid-edit PDF rendered", lambda: "Initial" in pdf_text(pdf))
         wait("Open the rapid-edit source", lambda:
              manager.editor(project, f"execute('edit {path}')") is not None)
-        assert manager.editor(project, "setline(1, '= First rapid edit')") == "0"
-        assert manager.editor(project, "setline(2, 'Rapid body')") == "0"
+        editor = next(item for item in manager.panes(project) or [] if manager.is_editor(item))
+
+        def type_keys(keys):
+            # Drive Neovim's input loop so buffer edits emit TextChanged.
+            manager.zellij("--session", project, "action", "write",
+                           "--pane-id", f"terminal_{editor['id']}",
+                           *map(str, keys)).check_returncode()
+
+        type_keys(b"gg0C= First rapid edit\x1boRapid body\x1b")
         wait("Unsaved rapid edits reached the PDF",
              lambda: "First rapid edit" in pdf_text(pdf) and "Rapid body" in pdf_text(pdf))
-        assert manager.editor(project, "setline(1, '= Final rapid edit')") == "0"
+        type_keys(b"gg0C= Final rapid edit\x1b")
         wait("Rapid edits converged on the latest PDF",
              lambda: "Final rapid edit" in pdf_text(pdf)
              and "First rapid edit" not in pdf_text(pdf))
-        assert manager.editor(project, "setline(1, '#let broken = (')") == "0"
+        type_keys(b"gg0C#let broken =\x1b")
+        wait("The invalid edit reached the buffer", lambda:
+             manager.editor(project, "getline(1)") == "#let broken =")
         time.sleep(1)
         assert "Final rapid edit" in pdf_text(pdf), pdf_text(pdf)
-        assert manager.editor(project, "setline(1, '= Recovered edit')") == "0"
+        type_keys(b"gg0C= Recovered edit\x1b")
         wait("A valid edit recovered the rapid-edit PDF",
              lambda: "Recovered edit" in pdf_text(pdf))
         assert manager.editor(project, "execute('write')") is not None

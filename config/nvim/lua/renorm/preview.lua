@@ -918,10 +918,12 @@ refresh = function(current)
     finish("Tinymist export timed out.")
   end))
   -- Keep the shared output locked until Tinymist replies, even if its pane closes.
+  -- A PDF can include unsaved imports. Omit bufnr so Neovim flushes pending
+  -- changes for all attached buffers before requesting the export.
   local ok, requested = pcall(function()
     return client:request("workspace/executeCommand", {
       command = "tinymist.exportPdf", arguments = { current.path },
-    }, finish, source)
+    }, finish)
   end)
   if not ok then return finish(tostring(requested)) end
   if not requested then finish(true) end
