@@ -348,6 +348,76 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn("selected executable or command wrapper is unavailable",
                          sys.stdout.getvalue())
 
+    def test_private_clangd_selection_is_consistent_across_inventory_and_update(self):
+        runtime = self.runtime()
+        config = self.save_config()
+        config["languages"]["c"] = {"lsp": True, "formatter": False}
+        config["dependencies"]["overrides"]["clangd"] = "private"
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        self.owned_mason("clangd", "23.1.0")
+        self.selection({"clangd": "mason/bin/clangd"})
+        (runtime / "mason-selected.txt").write_text("clangd\n")
+        wrapper = runtime / "commands/clangd"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text(renorm_deps.command_script("clangd", "mason/bin/clangd"))
+        wrapper.chmod(0o755)
+
+        record = maintenance.inventory(self.app)["by_name"]["clangd"]
+        self.assertTrue(record["installed"])
+        self.assertEqual(record["source"], "private")
+
+        plan = maintenance.plan_update(self.app)
+        self.assertNotIn("clangd", plan["missing_core"])
+        self.assertNotIn("clangd", plan["missing_optional"])
+
+        inserted, mason = maintenance.Context(self.app).installed()
+        self.assertIn("clangd", inserted)
+        self.assertTrue(mason["clangd"]["private"])
+
+        report = maintenance.status(self.app)
+        detail = next(item for item in report["mason"]["required_detail"]
+                      if item["name"] == "clangd")
+        self.assertTrue(detail["installed"])
+        self.assertEqual(detail["source"], "private")
+        self.assertNotIn("clangd", report["missing_mason"])
+
+    def test_selected_external_clangd_is_consistent_across_inventory_and_update(self):
+        runtime = self.runtime()
+        config = self.save_config()
+        config["languages"]["c"] = {"lsp": True, "formatter": False}
+        config["dependencies"]["overrides"]["clangd"] = "shared"
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        external = self.base / "shared/clangd"
+        external.parent.mkdir(exist_ok=True)
+        external.write_text('#!/bin/sh\ncase "$1" in\n'
+                            ' --version) echo "Ubuntu clangd version 22.2.0" ;;\n'
+                            ' --check=*) echo "All checks completed, 0 errors" ;;\n'
+                            ' *) exit 1 ;;\nesac\n')
+        external.chmod(0o755)
+        self.selection({"clangd": str(external)})
+        (runtime / "mason-selected.txt").write_text("clangd\n")
+        wrapper = runtime / "commands/clangd"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text(renorm_deps.command_script("clangd", str(external)))
+        wrapper.chmod(0o755)
+
+        record = maintenance.inventory(self.app)["by_name"]["clangd"]
+        self.assertTrue(record["installed"])
+        self.assertEqual(record["source"], "shared")
+        plan = maintenance.plan_update(self.app)
+        self.assertNotIn("clangd", plan["missing_optional"])
+        inserted, mason = maintenance.Context(self.app).installed()
+        self.assertIn("clangd", inserted)
+        self.assertEqual(Path(mason["clangd"]["shared"]), external)
+
+        wrapper.write_text(renorm_deps.command_script("clangd", "/usr/bin/false"))
+        record = maintenance.inventory(self.app)["by_name"]["clangd"]
+        self.assertFalse(record["installed"])
+        inserted, _mason = maintenance.Context(self.app).installed()
+        self.assertNotIn("clangd", inserted)
+
     def test_doctor_does_not_fail_for_an_on_feature_with_missing_dependencies(self):
         runtime = self.runtime()
         (runtime / "lazy").mkdir(exist_ok=True)
@@ -2669,15 +2739,20 @@ class MaintenanceTests(unittest.TestCase):
                                   pilot=True)
         plan = {
             "refresh_private": ["typst"], "reasons": {},
-            "missing_core": [], "missing_optional": [], "mason_selection": [],
-            "mason_install": [], "mason_shared": [], "provider_issues": [],
-            "plugins_sync": False, "blocked": ["Commit local changes before applying a locked update."],
+            "missing_core": ["git"], "missing_optional": ["pandoc"],
+            "mason_selection": [], "mason_install": ["tex-fmt"],
+            "mason_shared": [], "provider_issues": [],
+            "plugins_sync": True,
+            "blocked": ["Commit local changes before applying a locked update."],
         }
         with patch.object(maintenance, "plan_update", return_value=plan):
             code = maintenance.update(self.app, options)
         self.assertEqual(code, 1)
         output = sys.stdout.getvalue()
         self.assertIn("Refresh typst:", output)
+        self.assertIn("Missing core tool: git", output)
+        self.assertNotIn("pandoc", output)
+        self.assertNotIn("tex-fmt", output)
         self.assertIn("Blocked: Commit local changes", output)
 
     def test_lua_cache_filename_matches_neovim_uri_encoding(self):

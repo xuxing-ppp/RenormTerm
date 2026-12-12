@@ -1692,17 +1692,9 @@ class ManagerUI:
         for name in plan["missing_core"]:
             blocks.append(self._status_block("Missing core tool: " + name
                                              + " (run install to repair)", "error"))
-        if plan["missing_optional"]:
-            blocks.append(self._block("note", text="Missing provisioned tools (update keeps them "
-                                                   "missing; enable/reinstall them explicitly): "
-                                                   + ", ".join(plan["missing_optional"])))
         if plan.get("plugins_sync"):
             blocks.append(self._block(
                 "status", text="Plugin and Mason synchronization required.", status="warning"))
-        elif plan.get("mason_install"):
-            blocks.append(self._status_block(
-                "Mason tools not installed (run install to add): "
-                + ", ".join(plan["mason_install"]), "warning"))
         for issue in plan.get("provider_issues", []):
             blocks.append(self._status_block(
                 issue["name"] + ": " + issue["reason"] + " (policy " + issue["policy"] + ")",
@@ -3885,7 +3877,7 @@ class ManagerUI:
                 lines.append(("body", "Path: " + after["path"]))
         plan, error = self._config_plan()
         blockers = list((plan or {}).get("blockers") or [])
-        installs, reuse, remove, keep, notes = self._parse_install_plan(
+        installs, _reuse, remove, _keep, notes = self._parse_install_plan(
             plan["output"] if plan else "")
         paths = (plan or {}).get("paths", {})
         changed_tools = {name for name, _before, _after in diff["policies"]}
@@ -3900,9 +3892,10 @@ class ManagerUI:
                 [("Tool", 20, 5), ("Plan", 54, 3)],
                 [[name, detail] for name, detail in installs], table_width)
             lines.extend(("pre", line) for line in table)
-        if reuse:
-            lines.append(("section", "Reuse Existing Dependencies"))
-            lines.append(("body", ", ".join(reuse)))
+        if remove:
+            lines.append(("section", "Remove"))
+            lines.extend(("warning", f"{category}: {detail}")
+                         for category, detail in remove)
         if error:
             lines.append(("warning", "Plan unavailable: " + error))
         if blockers:
@@ -3916,6 +3909,22 @@ class ManagerUI:
             lines.append(("hint", "No configuration changes are staged."))
         return lines
 
+    def _package_provider_label(self, name, method=None, provider=None):
+        if provider is None:
+            if method in ("private", "mason"):
+                provider = "private"
+            elif method in ("shared", "shared-refresh"):
+                provider = "shared"
+        if provider == "private":
+            return "Private (Mason)" if name in self._deps().mason else "Private"
+        if provider == "shared":
+            return "Shared"
+        return "Unknown"
+
+    def _operation_full_plan(self, plan):
+        output = plan.get("output") or plan.get("plan_output")
+        return output or json.dumps(plan, indent=2, sort_keys=True)
+
     def _operation_review(self, request, title):
         while True:
             try:
@@ -3927,6 +3936,7 @@ class ManagerUI:
             blocked = (plan.get("errors") or plan.get("blockers")
                        or plan.get("blocked") or plan.get("conflicts"))
             result = self._review(title, lines, apply=not bool(blocked),
+                                  full_plan=lambda _state: self._operation_full_plan(plan),
                                   dangerous=request["kind"] == "package-uninstall")
             if result is None:
                 return
@@ -3983,16 +3993,11 @@ class ManagerUI:
                 if plan.get("mason_selection"):
                     lines.append(("body", "Synchronized private Mason selection: "
                                           + ", ".join(plan["mason_selection"])))
-                if plan.get("mason_install"):
-                    lines.append(("hint", "Not installed (update keeps missing): "
-                                          + ", ".join(plan["mason_install"])))
                 if plan.get("mason_shared"):
                     lines.append(("body", "Shared Mason providers reused: "
                                           + ", ".join(plan["mason_shared"])))
             for name in plan.get("missing_core", []):
                 lines.append(("error", "Core missing: " + name))
-            for name in plan.get("missing_optional", []):
-                lines.append(("hint", "Optional missing (kept missing): " + name))
             for issue in plan.get("provider_issues", []):
                 lines.append(("warning", f"{issue['name']}: {issue['reason']} "
                                          f"(policy {issue['policy']})"))
@@ -4070,18 +4075,21 @@ class ManagerUI:
                     if path:
                         lines.append(("body", str(path)))
             if plan.get("plan_providers"):
-                lines.append(("section", "Target Providers"))
-                table = self._plain_table(
-                    [("Package", 24, 5), ("Provider", 16, 3)],
-                    [[name, provider] for name, provider in
-                     sorted(plan["plan_providers"].items())], table_width)
-                lines.extend(("pre", line) for line in table)
+                targets = {item["name"] for item in plan.get("remove", [])}
+                targets |= {item["name"] for item in changes.get("policies", [])}
+                targets |= set(plan.get("replacement_names") or ())
+                providers = [(name, provider) for name, provider
+                             in sorted(plan["plan_providers"].items())
+                             if name in targets]
+                if providers:
+                    lines.append(("section", "Target Providers"))
+                    table = self._plain_table(
+                        [("Package", 24, 5), ("Provider", 16, 3)],
+                        [[name, provider] for name, provider in providers], table_width)
+                    lines.extend(("pre", line) for line in table)
             path = (plan.get("install_signature") or {}).get("paths", {}).get(plan.get("name"))
             if path:
                 lines.append(("body", "Expected path: " + path))
-            if plan.get("plan_output"):
-                lines.append(("section", "Target Dependency Plan"))
-                lines.extend(("pre", line) for line in plan["plan_output"].splitlines())
             if plan.get("retained"):
                 lines.append(("section", "Retention"))
                 lines.append(("body", "Released: " + ", ".join(plan["retained"])))
@@ -4098,19 +4106,54 @@ class ManagerUI:
             for error in plan.get("errors", []):
                 lines.append(("error", "Cannot apply: " + error))
         elif kind == "repair":
-            lines.append(("section", "Repair"))
-            table = self._plain_table(
-                [("Package", 22, 5), ("Action", 20, 3), ("Reason", 40, 2)],
-                [[item["name"], item["action"], item["reason"]]
-                 for item in plan.get("items", [])], table_width)
-            lines.extend(("pre", line) for line in table)
-            if plan.get("output"):
-                lines.append(("section", "Install Plan"))
-                lines.extend(("pre", line) for line in plan["output"].splitlines())
+            signature = plan.get("install_signature") or {}
+            actions = signature.get("actions") or {}
+            providers = signature.get("providers") or {}
+            execution = signature.get("execution") or {}
+            changes = {}
+            for item in plan.get("items") or []:
+                method = item["action"].rsplit("-", 1)[0]
+                label = "Install" if item["action"].endswith("-install") else "Repair"
+                changes[item["name"]] = [label, method, item.get("reason") or ""]
+            for name in plan.get("refresh_private") or []:
+                changes.setdefault(name, ["Repair", "private", ""])
+            for name, method in actions.items():
+                if name in changes:
+                    continue
+                label = {"private": "Install", "mason": "Install",
+                         "shared-refresh": "Update", "shared": "Use Shared",
+                         "manual": "Manual"}.get(method, "Install")
+                changes[name] = [label, method, "Required dependency"]
+            if changes:
+                lines.append(("section", "Changes"))
+                table = self._plain_table(
+                    [("Package", 22, 5), ("Change", 12, 4),
+                     ("Provider", 18, 4), ("Reason", 32, 3)],
+                    [[name, label, self._package_provider_label(
+                        name, method, providers.get(name)), reason]
+                     for name, (label, method, reason) in sorted(changes.items())],
+                    table_width)
+                lines.extend(("pre", line) for line in table)
+            else:
+                lines.append(("hint", "No package changes are needed."))
+            removals = [("Private", name) for name in execution.get("prune_private") or []]
+            removals += [("Mason", name) for name in execution.get("prune_mason") or []]
+            if removals:
+                lines.append(("section", "Remove"))
+                lines.extend(("warning", f"{kind}: {name}") for kind, name in removals)
+            links = (signature.get("deployment") or {}).get("links") or {}
+            if links:
+                lines.append(("section", "Application Links"))
+                for path, change in sorted(links.items()):
+                    lines.append(("warning", f"{path} -> {change[-1]}"))
+            if plan.get("conflicts"):
+                lines.append(("section", "Needs Confirmation"))
+                lines.extend(("warning", "Staged change would be undone: " + conflict)
+                             for conflict in plan["conflicts"])
             for blocker in plan.get("blockers", []):
                 lines.append(("warning", "Blocked: " + blocker))
             for error in plan.get("errors", []):
-                lines.append(("error", "Cannot repair: " + error))
+                lines.append(("error", "Cannot apply: " + error))
         return lines
 
     def _run_plan(self, value, title):

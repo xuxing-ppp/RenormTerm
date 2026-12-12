@@ -804,21 +804,29 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(view.call_args_list[1].args[0], "Application rollback")
         self.assertIn("renorm manage rollback --dry-run", view.call_args_list[1].args[1][1][1])
 
-    def test_update_page_lists_missing_core_and_optional_tools(self):
+    def test_update_page_lists_missing_core_but_not_optional_tools(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
         ui._update_selected = set()
-        ui.plan_cache["update"] = ({
+        plan = {
             "refresh_private": [], "missing_core": ["git"],
-            "missing_optional": ["pandoc"], "blocked": [], "plugins_sync": False,
-            "mason_selection": [],
-        }, None)
+            "missing_optional": ["pandoc"], "mason_install": ["tex-fmt"],
+            "mason_selection": [], "blocked": [], "plugins_sync": True,
+        }
+        ui.plan_cache["update"] = (plan, None)
         blocks = ui._maintenance_update_blocks()
         text = "\n".join(block.get("text", "") for block in blocks)
         self.assertIn("Missing core tool: git", text)
-        self.assertIn("Missing provisioned tools", text)
-        self.assertIn("pandoc", text)
+        self.assertNotIn("pandoc", text)
+        self.assertNotIn("tex-fmt", text)
+        self.assertNotIn("Missing provisioned tools", text)
+        review = "\n".join(line for _role, line in
+                           ui._operation_lines({"kind": "update"}, plan, 100))
+        self.assertIn("Core missing: git", review)
+        self.assertNotIn("pandoc", review)
+        self.assertNotIn("tex-fmt", review)
+        self.assertNotIn("Optional missing", review)
 
     def test_private_policy_for_an_absent_package_does_not_install_it(self):
         config = self.catalog.default_config()
@@ -3523,6 +3531,38 @@ Keep manually installed Mason packages: ruff
         self.assertFalse(ui.stage["features"]["git"])
         self.assertTrue(ui._dirty())
 
+    def test_operation_review_exposes_the_complete_plan(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        plan = {"kind": "repair", "items": [], "output": "raw execution plan",
+                "errors": [], "blockers": []}
+        with patch.object(renorm_manager, "build_operation_plan", return_value=plan), \
+                patch.object(ui, "_review", return_value=False) as review:
+            ui._operation_review({"kind": "repair"}, "Repair")
+        full_plan = review.call_args.kwargs["full_plan"]
+        self.assertEqual(full_plan(False), "raw execution plan")
+
+    def test_config_review_omits_reused_dependencies_but_keeps_removals(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.stage["features"]["pdf_preview"] = not ui.base_config["features"]["pdf_preview"]
+        ui.stage["preset"] = "custom"
+        output = ("Reuse: fd, rg\n"
+                  "Plan nvim: private release example\n"
+                  "Remove unrecorded private tools: old-tool")
+        with patch.object(ui, "_config_plan",
+                          return_value=({"output": output, "blockers": []}, None)):
+            lines = ui._config_review_lines(100)
+        text = "\n".join(line for _role, line in lines)
+        self.assertNotIn("Reuse Existing Dependencies", text)
+        self.assertNotIn("fd, rg", text)
+        self.assertIn("Install Dependencies", text)
+        self.assertIn("nvim", text)
+        self.assertIn("Remove", text)
+        self.assertIn("old-tool", text)
+
     def test_package_uninstall_and_repair_review_lines_show_impact(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
@@ -3552,24 +3592,41 @@ Keep manually installed Mason packages: ruff
                         "ownership": "renormterm", "path": "/runtime/taplo"}],
             "dependents": [], "retained": [], "notes": [],
             "blockers": [], "errors": [], "conflicts": [],
+            "plan_output": "Plan nvim: private release",
+            "plan_providers": {"taplo": "private", "unrelated": "shared"},
+            "replacement_names": [],
         }
-        text = "\n".join(line for _role, line in
-                         ui._operation_lines({"kind": "package-uninstall"},
-                                             uninstall, 100))
+        lines = ui._operation_lines({"kind": "package-uninstall"}, uninstall, 100)
+        text = "\n".join(line for _role, line in lines)
         self.assertIn("Availability After Removal", text)
         self.assertIn("TOML LSP becomes unavailable", text)
         self.assertIn("TOML FORMATTER remains available via Shared External", text)
         self.assertIn("no verified Private fallback", text)
         self.assertIn("Remove", text)
         self.assertIn("mason", text)
+        self.assertNotIn("Plan nvim", text)
+        self.assertNotIn("unrelated", text)
+        self.assertIn("Plan nvim", ui._operation_full_plan(uninstall))
         repair = {"kind": "repair", "items": [
             {"name": "taplo", "action": "mason-reinstall",
              "reason": "Mason executable is not ready"}],
-            "output": "Plan taplo: private Mason package", "blockers": [], "errors": []}
-        text = "\n".join(line for _role, line in
-                         ui._operation_lines({"kind": "repair"}, repair, 100))
-        self.assertIn("mason-reinstall", text)
-        self.assertIn("Plan taplo", text)
+            "output": "Plan taplo: private Mason package",
+            "install_signature": {
+                "actions": {"taplo": "mason", "nvim": "private"},
+                "providers": {"taplo": "private", "nvim": "private"},
+                "paths": {}, "blockers": [], "execution": {},
+                "deployment": {}},
+            "blockers": [], "errors": []}
+        lines = ui._operation_lines({"kind": "repair"}, repair, 100)
+        text = "\n".join(line for _role, line in lines)
+        self.assertIn("Repair", text)
+        self.assertIn("Install", text)
+        self.assertIn("Private (Mason)", text)
+        self.assertIn("nvim", text)
+        self.assertIn("Required dependency", text)
+        self.assertNotIn("mason-reinstall", text)
+        self.assertNotIn("Plan taplo", text)
+        self.assertIn("Plan taplo", ui._operation_full_plan(repair))
 
     def test_policy_change_is_part_of_pending_staged_changes(self):
         from renorm_manager_ui import ManagerUI

@@ -140,15 +140,14 @@ class Context:
             names.update(found)
         mason = {}
         for name in self.required_mason:
-            path = self.choices.get(name) if name == "clangd" else None
-            state = self.deps.mason_state(name, path) if path else self.deps.mason_state(name)
-            if path:
-                # An existing command wrapper takes precedence over Mason's bin.
-                state = dict(state, private=None, version=state["shared_version"])
-                if not renorm_deps.command_matches(self.app.RUNTIME_DATA, name, path):
-                    state["shared"] = None
-                if not state["shared"]:
-                    names.discard(name)
+            names.discard(name)
+            selected = self.choices.get(name)
+            state = (self.deps.mason_state(name, selected) if selected
+                     else self.deps.mason_state(name))
+            if (selected and state["shared"]
+                    and not renorm_deps.command_matches(
+                        self.app.RUNTIME_DATA, name, selected)):
+                state = dict(state, shared=None)
             mason[name] = state
             if state["private"] or state["shared"]:
                 names.add(name)
@@ -1346,18 +1345,12 @@ def print_update_plan(app, plan):
         print("Plugin/Mason synchronization: required")
         if plan.get("mason_selection"):
             print("Private Mason selection: " + ", ".join(plan["mason_selection"]))
-        if plan.get("mason_install"):
-            print("Mason tools not installed (update keeps them missing): "
-                  + ", ".join(plan["mason_install"]))
         if plan.get("mason_shared"):
             print("Shared Mason providers: " + ", ".join(plan["mason_shared"]))
     for issue in plan.get("provider_issues", []):
         print(f"Provider {issue['name']}: {issue['reason']} (policy {issue['policy']})")
     for name in plan.get("missing_core", []):
         print("Missing core tool: " + name + " (run install to repair)")
-    if plan.get("missing_optional"):
-        print("Missing provisioned tools (update keeps them missing; install explicitly): "
-              + ", ".join(plan["missing_optional"]))
     for message in plan.get("blocked", []):
         print("Blocked: " + message)
 
