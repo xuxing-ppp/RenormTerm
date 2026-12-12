@@ -496,8 +496,8 @@ fully functional, including when RenormTerm runs over SSH.
 If you set `XDG_CONFIG_HOME`, use its `renormterm` directory instead.
 Theme controls Manager, Settings, prompts, Zellij pane frames and the Neovim
 editor, including the file tree, statusline, tabs and Snacks pickers. Choose
-Dark or Light in Settings. The editor updates immediately in the originating
-workspace; Manager and Settings repaint immediately, while Zellij frames and
+Dark or Light in Settings. The editor and the originating workspace's Zellij
+frames update immediately; Manager and Settings repaint immediately, while
 other open workspaces use the new theme after reopening. Advanced users can
 set `vim.o.background` in `local.lua` to override the editor theme, or
 `RENORM_MENU_THEME` to override the application theme. `local.lua` takes

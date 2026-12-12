@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import struct
 import subprocess
@@ -239,6 +240,93 @@ class FakePrompt:
         pass
 
 
+class FakeWorkspace:
+    """Stateful editor and Zellij stand-in for Settings application checks."""
+
+    def __init__(self, config, *, theme="dark", icons=True, typst=False,
+                 theme_override=False, icons_override=False, typst_override=False,
+                 env_theme=None, editor_failure=False, zellij_failure=False,
+                 ignore_apply=False):
+        self.config = Path(config)
+        self.theme = theme
+        self.icons = icons
+        self.typst = typst
+        self.theme_override = theme_override
+        self.icons_override = icons_override
+        self.typst_override = typst_override
+        self.env_theme = env_theme
+        self.editor_failure = editor_failure
+        self.zellij_failure = zellij_failure
+        self.ignore_apply = ignore_apply
+        self.calls = []
+        self.zellij_calls = []
+
+    def origin(self):
+        return "renormterm-abcdef012345"
+
+    def state(self):
+        data, status = renorm_settings.read(self.config, ROOT)
+        if self.theme_override:
+            theme_source = "local.lua"
+        elif self.env_theme in renorm_settings.THEMES:
+            theme_source = "environment"
+        elif status != "ok":
+            theme_source = "unavailable"
+        elif "menu_theme" in data:
+            theme_source = "store"
+        else:
+            theme_source = "default"
+        if self.icons_override:
+            icon_source = "local.lua"
+        elif status != "ok":
+            icon_source = "unavailable"
+        elif "tab_icons" in data:
+            icon_source = "store"
+        else:
+            icon_source = "default"
+        if self.typst_override:
+            typst_source = "local.lua"
+        elif status != "ok":
+            typst_source = "unavailable"
+        elif "typst_save_only" in data:
+            typst_source = "store"
+        else:
+            typst_source = "default"
+        return {
+            "theme": {"value": self.theme,
+                      "stored": data.get("menu_theme", "dark"),
+                      "source": theme_source},
+            "tab_icons": {"value": self.icons,
+                          "stored": bool(data.get("tab_icons", True)),
+                          "source": icon_source},
+            "typst_save_only": {"value": self.typst,
+                                "stored": bool(data.get("typst_save_only", False)),
+                                "source": typst_source},
+        }
+
+    def editor(self, _session, expression):
+        self.calls.append(expression)
+        if self.editor_failure:
+            return None
+        if "effective" in expression:
+            return json.dumps(self.state())
+        match = re.search(r"apply_theme\('(dark|light)'\)", expression)
+        if match:
+            if not self.ignore_apply:
+                self.theme = match.group(1)
+            return "1"
+        match = re.search(r"apply_tab_icons\((true|false)\)", expression)
+        if match:
+            if not self.ignore_apply:
+                self.icons = match.group(1) == "true"
+            return "1"
+        return "1"
+
+    def zellij(self, *args):
+        self.zellij_calls.append(args)
+        return SimpleNamespace(returncode=1 if self.zellij_failure else 0)
+
+
 class SettingsUITests(unittest.TestCase):
     def setUp(self):
         self.directory = TemporaryDirectory()
@@ -252,6 +340,12 @@ class SettingsUITests(unittest.TestCase):
         manager = SimpleNamespace(origin=lambda: None, editor=lambda *args: None)
         return SimpleNamespace(CONFIG=self.config, STATE=self.state, ROOT=ROOT,
                                manager=lambda: manager)
+
+    def workspace(self, **kwargs):
+        fake = FakeWorkspace(self.config, **kwargs)
+        app = SimpleNamespace(CONFIG=self.config, STATE=self.state, ROOT=ROOT,
+                              manager=lambda: fake)
+        return fake, app
 
     def test_rows_cover_the_fixed_sections(self):
         ui = renorm_settings_ui.SettingsUI(self.app())
@@ -301,7 +395,8 @@ class SettingsUITests(unittest.TestCase):
         self.assertEqual(row["value"], "light")
         self.assertTrue(row["readonly"])
         self.assertIn("local.lua", row["note"])
-        self.assertEqual(ui.theme(), "light")
+        # local.lua overrides the editor only; Python surfaces keep the stored theme.
+        self.assertEqual(ui.theme(), "dark")
 
     def test_environment_theme_override_is_read_only(self):
         with mock.patch.dict(os.environ, {"RENORM_MENU_THEME": "light"}):
@@ -325,84 +420,186 @@ class SettingsUITests(unittest.TestCase):
         self.assertEqual(row["value"], "light")
         self.assertIn("editor: dark", row["note"])
 
-    def test_theme_write_applies_editor_rpc(self):
-        calls = []
-
-        def editor(_session, expression):
-            calls.append(expression)
-            if "effective" in expression:
-                return json.dumps({
-                    "theme": {"value": "light", "stored": "light", "source": "store"},
-                    "tab_icons": {"value": True, "stored": True, "source": "default"},
-                    "typst_save_only": {"value": False, "stored": False, "source": "default"},
-                })
-            return "1"
-
-        manager = SimpleNamespace(origin=lambda: "renormterm-abcdef012345", editor=editor)
-        app = SimpleNamespace(CONFIG=self.config, STATE=self.state, ROOT=ROOT,
-                              manager=lambda: manager)
+    def test_theme_write_applies_editor_and_zellij_theme(self):
+        fake, app = self.workspace(theme="dark")
         ui = renorm_settings_ui.SettingsUI(app)
         ui._save(ui.rows()[0], "light")
         self.assertEqual(renorm_settings.read(self.config, ROOT)[0]["menu_theme"], "light")
-        self.assertTrue(any("apply_theme('light')" in call for call in calls))
+        self.assertEqual(fake.theme, "light")
+        self.assertTrue(any("apply_theme('light')" in call for call in fake.calls))
+        self.assertEqual(fake.zellij_calls,
+                         [("--session", fake.origin(), "action", "set-light-theme")])
+        self.assertEqual(ui.notice, "Saved")
+        self.assertEqual(ui.notice_role, "title")
+        self.assertEqual(ui._effective("theme")[:2], ("light", "store"))
+
+    def test_theme_write_refreshes_manager_and_new_settings(self):
+        fake, app = self.workspace(theme="dark")
+        ui = renorm_settings_ui.SettingsUI(app)
+        ui._save(ui.rows()[0], "light")
+        self.assertEqual(renorm_manage.menu_theme(app), "light")
+        fresh = renorm_settings_ui.SettingsUI(app)
+        self.assertEqual(fresh.rows()[0]["value"], "light")
+        self.assertFalse(fresh.rows()[0]["readonly"])
+
+    def test_stale_runtime_theme_is_not_a_local_override(self):
+        renorm_settings.set_value(self.config, ROOT, "menu_theme", "light")
+        stale, app = self.workspace(theme="dark")
+        ui = renorm_settings_ui.SettingsUI(app)
+        row = ui.rows()[0]
+        self.assertEqual(row["value"], "dark")
+        self.assertFalse(row["readonly"])
+        self.assertIn("stored Light", row["note"])
+        self.assertEqual(ui.theme(), "light")
+        ui._save(row, "dark")
+        self.assertNotIn("menu_theme", renorm_settings.read(self.config, ROOT)[0])
+        self.assertEqual(stale.theme, "dark")
+        fresh, second = self.workspace(theme="light")
+        self.assertFalse(renorm_settings_ui.SettingsUI(second).rows()[0]["readonly"])
+        self.assertEqual(fresh.state()["theme"]["source"], "default")
+
+    def test_same_value_local_theme_override_is_read_only(self):
+        fake, app = self.workspace(theme="dark", theme_override=True)
+        ui = renorm_settings_ui.SettingsUI(app)
+        row = ui.rows()[0]
+        self.assertEqual(row["value"], "dark")
+        self.assertTrue(row["readonly"])
+        self.assertIn("local.lua", row["note"])
+        self.assertEqual(ui._effective("theme")[:2], ("dark", "local.lua"))
+
+    def test_same_value_environment_theme_override_is_read_only(self):
+        renorm_settings.set_value(self.config, ROOT, "menu_theme", "light")
+        with mock.patch.dict(os.environ, {"RENORM_MENU_THEME": "light"}):
+            fake, app = self.workspace(theme="light", env_theme="light")
+            ui = renorm_settings_ui.SettingsUI(app)
+        row = ui.rows()[0]
+        self.assertEqual(row["value"], "light")
+        self.assertTrue(row["readonly"])
+        self.assertIn("Environment override", row["note"])
+
+    def test_repeated_theme_changes_use_the_same_instance(self):
+        fake, app = self.workspace(theme="dark")
+        ui = renorm_settings_ui.SettingsUI(app)
+        ui._save(ui.rows()[0], "light")
+        ui._save(ui.rows()[0], "dark")
+        self.assertEqual(renorm_settings.read(self.config, ROOT)[0], {"version": 1})
+        self.assertEqual(fake.theme, "dark")
+        self.assertEqual([row[3] for row in fake.zellij_calls],
+                         ["set-light-theme", "set-dark-theme"])
+        self.assertEqual(ui.notice, "Saved")
+
+    def test_failed_zellij_theme_is_reported(self):
+        fake, app = self.workspace(theme="dark", zellij_failure=True)
+        ui = renorm_settings_ui.SettingsUI(app)
+        ui._save(ui.rows()[0], "light")
+        self.assertEqual(renorm_settings.read(self.config, ROOT)[0]["menu_theme"], "light")
+        self.assertEqual(fake.theme, "light")
+        self.assertIn("Zellij theme could not be applied", ui.notice)
+        self.assertEqual(ui.notice_role, "warning")
+
+    def test_failed_editor_theme_rpc_is_reported(self):
+        fake, app = self.workspace(theme="dark", editor_failure=True)
+        ui = renorm_settings_ui.SettingsUI(app)
+        ui._save(ui.rows()[0], "light")
+        self.assertEqual(renorm_settings.read(self.config, ROOT)[0]["menu_theme"], "light")
+        self.assertIn("editor theme could not be verified", ui.notice)
+        self.assertEqual(ui.notice_role, "warning")
+
+    def test_unapplied_editor_theme_is_detected_after_requery(self):
+        fake, app = self.workspace(theme="dark", ignore_apply=True)
+        ui = renorm_settings_ui.SettingsUI(app)
+        ui._save(ui.rows()[0], "light")
+        self.assertEqual(renorm_settings.read(self.config, ROOT)[0]["menu_theme"], "light")
+        self.assertEqual(fake.theme, "dark")
+        self.assertIn("editor did not apply it", ui.notice)
+        self.assertEqual(ui.notice_role, "warning")
+
+    def test_reset_current_theme_applies_dark_immediately(self):
+        renorm_settings.set_value(self.config, ROOT, "menu_theme", "light")
+        fake, app = self.workspace(theme="light")
+        ui = renorm_settings_ui.SettingsUI(app)
+        ui._reset_current()
+        self.assertNotIn("menu_theme", renorm_settings.read(self.config, ROOT)[0])
+        self.assertEqual(fake.theme, "dark")
+        self.assertEqual(fake.zellij_calls[-1][3], "set-dark-theme")
+        self.assertEqual(ui.notice, "Reset")
+        self.assertEqual(ui._effective("theme")[:2], ("dark", "default"))
+
+    def test_reset_appearance_applies_dark_immediately(self):
+        renorm_settings.set_value(self.config, ROOT, "menu_theme", "light")
+        fake, app = self.workspace(theme="light")
+        ui = renorm_settings_ui.SettingsUI(app)
+        ui._reset_section()
+        self.assertNotIn("menu_theme", renorm_settings.read(self.config, ROOT)[0])
+        self.assertEqual(fake.theme, "dark")
+        self.assertEqual(fake.zellij_calls[-1][3], "set-dark-theme")
+        self.assertEqual(ui.notice, "Section reset")
+
+    def test_reset_all_from_light_restores_defaults(self):
+        renorm_settings.set_value(self.config, ROOT, "menu_theme", "light")
+        renorm_settings.set_value(self.config, ROOT, "tab_icons", False)
+        renorm_settings.set_value(self.config, ROOT, "typst_save_only", True)
+        fake, app = self.workspace(theme="light", icons=False, typst=True)
+        ui = renorm_settings_ui.SettingsUI(app)
+        ui._reset_all()
+        self.assertEqual(renorm_settings.read(self.config, ROOT)[0], {"version": 1})
+        self.assertEqual(fake.theme, "dark")
+        self.assertTrue(fake.icons)
+        self.assertEqual(fake.zellij_calls[-1][3], "set-dark-theme")
+        self.assertTrue(any("apply_tab_icons(true)" in call for call in fake.calls))
+        self.assertEqual(ui.notice, "All settings reset")
+
+    def test_reset_all_reports_theme_override_and_keeps_editor_value(self):
+        fake, app = self.workspace(theme="dark", theme_override=True)
+        ui = renorm_settings_ui.SettingsUI(app)
+        ui._reset_all()
+        self.assertFalse(any("apply_theme" in call for call in fake.calls))
+        self.assertEqual(fake.zellij_calls[-1][3], "set-dark-theme")
+        self.assertIn("active overrides still apply", ui.notice)
+        self.assertEqual(ui.notice_role, "title")
+
+    def test_reset_all_reports_environment_and_icon_overrides(self):
+        renorm_settings.set_value(self.config, ROOT, "tab_icons", False)
+        with mock.patch.dict(os.environ, {"RENORM_MENU_THEME": "light"}):
+            fake, app = self.workspace(theme="light", icons=False,
+                                       env_theme="light", icons_override=True)
+            ui = renorm_settings_ui.SettingsUI(app)
+            ui._reset_all()
+        self.assertEqual(fake.theme, "light")
+        self.assertEqual(fake.zellij_calls[-1][3], "set-light-theme")
+        self.assertIn("active overrides still apply", ui.notice)
 
     def test_workspace_writes_use_the_existing_editor_rpc(self):
-        calls = []
-
-        def editor(_session, expression):
-            calls.append(expression)
-            if "effective" in expression:
-                return json.dumps({
-                    "tab_icons": {"value": False, "stored": False, "source": "store"},
-                    "typst_save_only": {"value": False, "stored": False, "source": "default"},
-                })
-            return "1"
-
-        manager = SimpleNamespace(origin=lambda: "renormterm-abcdef012345", editor=editor)
-        app = SimpleNamespace(CONFIG=self.config, STATE=self.state, ROOT=ROOT,
-                              manager=lambda: manager)
+        fake, app = self.workspace(icons=True)
         ui = renorm_settings_ui.SettingsUI(app)
         ui.section = 1
         icons, tabs = ui.rows()
         ui._save(icons, "off")
+        self.assertFalse(fake.icons)
         ui._save(tabs, "off")
         self.assertFalse(renorm_settings.read(self.config, ROOT)[0]["tab_icons"])
         self.assertFalse(renorm_settings.read(self.config, ROOT)[0]["temporary_file_tabs"])
-        self.assertTrue(any("apply_tab_icons(false)" in call for call in calls))
-        self.assertTrue(any("promote_all()" in call for call in calls))
+        self.assertTrue(any("apply_tab_icons(false)" in call for call in fake.calls))
+        self.assertTrue(any("promote_all()" in call for call in fake.calls))
 
     def test_reset_applies_default_tab_icons_without_an_override(self):
         renorm_settings.set_value(self.config, ROOT, "tab_icons", False)
-        calls = []
-
-        def editor(_session, expression):
-            calls.append(expression)
-            if "effective" in expression:
-                return json.dumps({
-                    "tab_icons": {"value": False, "stored": False, "source": "store"},
-                    "typst_save_only": {"value": False, "stored": False, "source": "default"},
-                })
-            return "1"
-
-        manager = SimpleNamespace(origin=lambda: "renormterm-abcdef012345", editor=editor)
-        app = SimpleNamespace(CONFIG=self.config, STATE=self.state, ROOT=ROOT,
-                              manager=lambda: manager)
+        fake, app = self.workspace(icons=False)
         ui = renorm_settings_ui.SettingsUI(app)
         ui.section = 1
         ui._reset_current()
         self.assertNotIn("tab_icons", renorm_settings.read(self.config, ROOT)[0])
-        self.assertTrue(any("apply_tab_icons(true)" in call for call in calls))
+        self.assertTrue(fake.icons)
+        self.assertTrue(any("apply_tab_icons(true)" in call for call in fake.calls))
+        self.assertEqual(ui.notice, "Reset")
 
     def test_workspace_rpc_failure_is_reported_but_store_keeps_value(self):
-        manager = SimpleNamespace(origin=lambda: "renormterm-abcdef012345",
-                                  editor=lambda *args: None)
-        app = SimpleNamespace(CONFIG=self.config, STATE=self.state, ROOT=ROOT,
-                              manager=lambda: manager)
+        fake, app = self.workspace(editor_failure=True)
         ui = renorm_settings_ui.SettingsUI(app)
         ui.section = 1
         ui._save(ui.rows()[0], "off")
         self.assertFalse(renorm_settings.read(self.config, ROOT)[0]["tab_icons"])
-        self.assertIn("could not apply", ui.notice)
+        self.assertIn("could not be verified", ui.notice)
         self.assertEqual(ui.notice_role, "warning")
 
     def test_keyboard_navigation_matches_manager(self):

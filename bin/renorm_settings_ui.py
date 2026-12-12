@@ -101,11 +101,10 @@ class SettingsUI:
             self.remote_error = "local.lua overrides cannot be checked outside a workspace."
 
     def theme(self):
+        # The Python surfaces and Zellij follow the application theme. A
+        # local.lua assignment belongs to the editor only.
         if self.env_theme in renorm_settings.THEMES:
             return self.env_theme
-        effective = self._effective("theme")
-        if effective and effective[1] == "local.lua" and effective[0] in renorm_settings.THEMES:
-            return effective[0]
         value = self.data.get("menu_theme", self.defaults["menu_theme"])
         return value if value in renorm_settings.THEMES else self.defaults["menu_theme"]
 
@@ -218,60 +217,152 @@ class SettingsUI:
     def _save(self, row, value):
         self.notice = ""
         self.notice_role = "hint"
+        kind = row["kind"]
         try:
-            if row["kind"] == "menu_theme":
+            if kind == "menu_theme":
                 renorm_settings.set_value(self.config, self.root, "menu_theme", value)
-                self._apply('luaeval("require(\'renorm.settings\').apply_theme(\'%s\')")' % value)
-            elif row["kind"] == "tab_icons":
-                enabled = value == "on"
-                renorm_settings.set_value(self.config, self.root, "tab_icons", enabled)
-                self._apply('luaeval("require(\'renorm.settings\').apply_tab_icons(%s)")'
-                            % ("true" if enabled else "false"))
-            elif row["kind"] == "temporary_file_tabs":
-                enabled = value == "on"
+            elif kind == "tab_icons":
+                renorm_settings.set_value(self.config, self.root, "tab_icons", value == "on")
+            elif kind == "temporary_file_tabs":
                 renorm_settings.set_value(self.config, self.root,
-                                          "temporary_file_tabs", enabled)
-                if not enabled:
-                    self._apply('luaeval("require(\'renorm.file_tabs\').promote_all()")')
-            elif row["kind"] == "typst_save_only":
+                                          "temporary_file_tabs", value == "on")
+            elif kind == "typst_save_only":
                 renorm_settings.set_value(self.config, self.root,
                                           "typst_save_only", value == "save")
-            elif row["kind"] == "preview":
+            elif kind == "preview":
                 renorm_settings.set_preview(self.config, self.root, row["ext"], value)
-            if self.notice_role != "warning":
-                self.notice = "Saved"
-                self.notice_role = "title"
         except (OSError, renorm_settings.SettingsError) as error:
             self.notice = str(error) or "Could not update settings"
             self.notice_role = "warning"
             return
         self.reload()
-        if row["kind"] == "menu_theme":
-            self._refresh_theme()
-        self.query_effective()
-        key = row.get("key")
-        state = self._effective(key) if key else None
-        if self.notice_role != "warning":
-            if key in ("tab_icons", "typst_save_only") and self.remote is None:
-                self.notice = "Saved; active overrides could not be verified."
-            elif state and state[1] == "local.lua":
-                self.notice = "Stored; the local.lua override remains active."
+        problems, expected = self._post_write(
+            theme=kind == "menu_theme", icons=kind == "tab_icons",
+            file_tabs=kind == "temporary_file_tabs")
+        self._report("Saved", key=row.get("key"), expected=expected, problems=problems)
 
     def _apply(self, expression):
         if not self.session:
-            return
-        if _remote(self.app, self.session, expression) is None:
-            self.notice = "Saved; the running editor could not apply it."
+            return None
+        return _remote(self.app, self.session, expression) is not None
+
+    def _apply_zellij_theme(self, value):
+        if not self.session:
+            return None
+        action = "set-dark-theme" if value == "dark" else "set-light-theme"
+        try:
+            result = self.app.manager().zellij(
+                "--session", self.session, "action", action)
+        except (OSError, RuntimeError, sp.SubprocessError):
+            return False
+        return result.returncode == 0
+
+    def _apply_theme_runtime(self):
+        problems = []
+        target = self.theme()
+        state = self._effective("theme")
+        source = state[1] if state else None
+        if self.session:
+            if source is None:
+                problems.append("the editor theme could not be verified")
+            elif source != "local.lua":
+                if self._apply('luaeval("require(\'renorm.settings\').apply_theme(\'%s\')")'
+                               % target) is False:
+                    problems.append("the running editor could not apply the theme")
+            if self._apply_zellij_theme(target) is False:
+                problems.append("the Zellij theme could not be applied")
+        return problems, (target if source is not None and source != "local.lua" else None)
+
+    def _apply_icons_runtime(self):
+        state = self._effective("tab_icons")
+        source = state[1] if state else None
+        value = bool(self.data.get("tab_icons", self.defaults["tab_icons"]))
+        if not self.session:
+            return [], None
+        if source is None:
+            return ["the tab icon setting could not be verified"], None
+        if source == "local.lua":
+            return [], None
+        if self._apply('luaeval("require(\'renorm.settings\').apply_tab_icons(%s)")'
+                       % ("true" if value else "false")) is False:
+            return ["the running editor could not apply tab icons"], value
+        return [], value
+
+    def _apply_file_tabs_runtime(self):
+        if not self.session:
+            return []
+        if self.data.get("temporary_file_tabs", self.defaults["temporary_file_tabs"]):
+            return []
+        if self._apply('luaeval("require(\'renorm.file_tabs\').promote_all()")') is False:
+            return ["the running editor could not promote open file tabs"]
+        return []
+
+    def _post_write(self, *, theme=False, icons=False, file_tabs=False):
+        problems = []
+        expected = None
+        if theme:
+            found, expected = self._apply_theme_runtime()
+            problems.extend(found)
+        if icons:
+            found, icon_expected = self._apply_icons_runtime()
+            problems.extend(found)
+            if not theme:
+                expected = icon_expected
+        if file_tabs:
+            problems.extend(self._apply_file_tabs_runtime())
+        self.query_effective()
+        self._refresh_theme()
+        return problems, expected
+
+    def _source(self, key):
+        state = self._effective(self._state_key(key))
+        return state[1] if state else None
+
+    def _overridden(self, key):
+        if key == "theme" and self.env_theme in renorm_settings.THEMES:
+            return True
+        return self._source(key) == "local.lua"
+
+    @staticmethod
+    def _state_key(key):
+        return "theme" if key == "menu_theme" else key
+
+    def _report(self, notice, *, key=None, expected=None, problems=(), all_keys=()):
+        if problems:
+            self.notice = notice + "; " + "; ".join(problems) + "."
             self.notice_role = "warning"
+            return
+        if self.session and self.remote is None and (key or all_keys):
+            self.notice = notice + "; override state could not be verified."
+            self.notice_role = "warning"
+            return
+        if all_keys:
+            if any(self._overridden(name) for name in all_keys):
+                self.notice = notice + "; active overrides still apply."
+                self.notice_role = "title"
+                return
+        elif key:
+            source = self._source(key)
+            if source == "local.lua":
+                self.notice = notice + "; the local.lua override remains active."
+                self.notice_role = "title"
+                return
+            if source == "environment":
+                self.notice = notice + "; the environment override remains active."
+                self.notice_role = "title"
+                return
+        if expected is not None and key:
+            state = self._effective(self._state_key(key))
+            if not state or state[0] != expected:
+                self.notice = notice + "; the editor did not apply it."
+                self.notice_role = "warning"
+                return
+        self.notice = notice
+        self.notice_role = "title"
 
     def _refresh_theme(self):
         if self.screen is not None:
             self.prompt = renorm_prompt.Prompt(self.screen, self.theme(), mouse=self.mouse)
-
-    def _apply_reset_icons(self):
-        state = self._effective("tab_icons")
-        if self.session and state and state[1] != "local.lua":
-            self._apply('luaeval("require(\'renorm.settings\').apply_tab_icons(true)")')
 
     def _reset_current(self):
         if self.read_only():
@@ -284,78 +375,60 @@ class SettingsUI:
             self.notice = "This setting is overridden for the current session"
             self.notice_role = "warning"
             return
+        kind = row["kind"]
         try:
-            if row["kind"] == "preview":
+            if kind == "preview":
                 renorm_settings.set_preview(self.config, self.root, row["ext"], "default")
             else:
                 renorm_settings.reset_key(self.config, self.root, row["key"])
-            self.notice = "Reset"
-            self.notice_role = "title"
         except (OSError, renorm_settings.SettingsError) as error:
             self.notice = str(error)
             self.notice_role = "warning"
             return
         self.reload()
-        self._refresh_theme()
-        self.query_effective()
-        if row["kind"] == "menu_theme" and self.remote is not None:
-            self._apply('luaeval("require(\'renorm.settings\').apply_theme(\'dark\')")')
-        elif row["kind"] == "tab_icons":
-            self._apply_reset_icons()
+        key = row.get("key")
+        problems, expected = self._post_write(
+            theme=kind == "menu_theme", icons=kind == "tab_icons",
+            file_tabs=kind == "temporary_file_tabs")
+        self._report("Reset", key=key, expected=expected, problems=problems)
 
     def _reset_section(self):
         if self.read_only():
             return
-        theme = self._effective("theme")
-        theme_overridden = (self.env_theme in renorm_settings.THEMES
-                            or bool(theme and theme[1] == "local.lua"))
+        section = SECTIONS[self.section][0]
         try:
-            renorm_settings.reset_section(self.config, self.root, SECTIONS[self.section][0])
-            self.notice = "Section reset"
-            self.notice_role = "title"
+            renorm_settings.reset_section(self.config, self.root, section)
         except (OSError, renorm_settings.SettingsError) as error:
             self.notice = str(error)
             self.notice_role = "warning"
             return
         self.reload()
-        self._refresh_theme()
-        self.query_effective()
-        if (SECTIONS[self.section][0] == "appearance" and not theme_overridden
-                and self.remote is not None):
-            self._apply('luaeval("require(\'renorm.settings\').apply_theme(\'dark\')")')
-        elif SECTIONS[self.section][0] == "editor":
-            self._apply_reset_icons()
+        if section == "appearance":
+            problems, expected = self._post_write(theme=True)
+            key = "menu_theme"
+        elif section == "editor":
+            problems, expected = self._post_write(icons=True, file_tabs=True)
+            key = "tab_icons"
+        else:
+            problems, expected = self._post_write()
+            key = None
+        self._report("Section reset", key=key, expected=expected, problems=problems)
 
     def _reset_all(self):
         if not self.can_reset_all():
             return
-        theme = self._effective("theme")
-        theme_overridden = (self.env_theme in renorm_settings.THEMES
-                            or bool(theme and theme[1] == "local.lua"))
         try:
             renorm_settings.reset_all(self.config, self.root,
                                       force=self.status == "malformed")
-            self.notice = "All settings reset"
-            self.notice_role = "title"
         except (OSError, renorm_settings.SettingsError) as error:
             self.notice = str(error)
             self.notice_role = "warning"
             return
         self.reload()
-        self.query_effective()
-        self._refresh_theme()
-        if not theme_overridden and self.remote is not None:
-            self._apply('luaeval("require(\'renorm.settings\').apply_theme(\'dark\')")')
-        self._apply_reset_icons()
-        icons = self._effective("tab_icons")
-        typst = self._effective("typst_save_only")
-        if self.notice_role != "warning":
-            if (self.env_theme in renorm_settings.THEMES
-                    or (icons and icons[1] == "local.lua")
-                    or (typst and typst[1] == "local.lua")):
-                self.notice = "Stored values reset; active overrides still apply."
-            elif self.session and self.remote is None:
-                self.notice = "Stored values reset; override state could not be checked."
+        problems, expected = self._post_write(theme=True, icons=True, file_tabs=True)
+        self._report("All settings reset", key="theme", expected=expected,
+                     problems=problems,
+                     all_keys=("theme", "tab_icons", "typst_save_only"))
 
     def _reset_dialog(self):
         if self.migration == "failed":

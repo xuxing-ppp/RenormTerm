@@ -158,6 +158,7 @@ end
 function M.load()
   if M.loaded then return end
   M.loaded = true
+  M.theme_override = false
   local data, status = decode()
   local theme = M.theme()
   if vim.o.background ~= theme then vim.o.background = theme end
@@ -181,11 +182,28 @@ function M.begin_override()
   M.override_pending = true
   M.pre_override_icons = vim.g.renorm_tab_icons
   vim.g.renorm_tab_icons = nil
+  M.theme_override = false
+  -- local.lua assigns vim.o.background directly, including when the assigned
+  -- value equals the persisted preference. Forward option access through this
+  -- short-lived proxy so the assignment itself records the override.
+  local options = vim.o
+  M.override_options = options
+  vim.o = setmetatable({}, {
+    __index = function(_, key) return options[key] end,
+    __newindex = function(_, key, value)
+      if M.override_pending and key == "background" then M.theme_override = true end
+      options[key] = value
+    end,
+  })
 end
 
 function M.end_override()
   if not M.override_pending then return end
   M.override_pending = false
+  if M.override_options then
+    vim.o = M.override_options
+    M.override_options = nil
+  end
   if vim.g.renorm_tab_icons ~= nil then
     M.tab_icons_override = true
   else
@@ -213,10 +231,10 @@ function M.effective()
   local stored_theme = valid_theme(data.menu_theme) and data.menu_theme or "dark"
   local environment = environment_theme()
   local theme_source
-  if environment and vim.o.background == environment and environment ~= stored_theme then
-    theme_source = "environment"
-  elseif vim.o.background ~= stored_theme then
+  if M.theme_override then
     theme_source = "local.lua"
+  elseif environment then
+    theme_source = "environment"
   elseif status ~= "ok" then
     theme_source = "unavailable"
   elseif data.menu_theme ~= nil then

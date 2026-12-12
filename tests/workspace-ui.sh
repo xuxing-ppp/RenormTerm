@@ -135,9 +135,20 @@ XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config
 printf 'vim.o.background = "dark"\n' >"$temp/theme-config/renormterm/local.lua"
 XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
     -c 'lua assert(vim.o.background=="dark"); local e=require("renorm.settings").effective(); assert(e.theme.value=="dark" and e.theme.stored=="light" and e.theme.source=="local.lua"); assert(vim.api.nvim_get_hl(0,{name="SnacksPicker"}).bg < 0x808080); print("Editor theme override passed.")' -c qa
+printf 'vim.o.background = "light"\n' >"$temp/theme-config/renormterm/local.lua"
+XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
+    -c 'lua assert(vim.o.background=="light"); local e=require("renorm.settings").effective(); assert(e.theme.value=="light" and e.theme.stored=="light" and e.theme.source=="local.lua"); print("Same-value editor theme override passed.")' -c qa
+RENORM_MENU_THEME=dark XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
+    -c 'lua assert(vim.o.background=="light"); local e=require("renorm.settings").effective(); assert(e.theme.value=="light" and e.theme.stored=="light" and e.theme.source=="local.lua"); print("Combined editor and environment theme override passed.")' -c qa
 rm -f "$temp/theme-config/renormterm/local.lua"
 RENORM_MENU_THEME=dark XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
     -c 'lua assert(vim.o.background=="dark"); local e=require("renorm.settings").effective(); assert(e.theme.value=="dark" and e.theme.stored=="light" and e.theme.source=="environment"); print("Environment theme passed.")' -c qa
+RENORM_MENU_THEME=light XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
+    -c 'lua assert(vim.o.background=="light"); local e=require("renorm.settings").effective(); assert(e.theme.value=="light" and e.theme.stored=="light" and e.theme.source=="environment"); print("Same-value environment theme passed.")' -c qa
+XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
+    -c 'lua local s=require("renorm.settings"); assert(vim.o.background=="light"); s.apply_theme("dark"); local e=s.effective(); assert(e.theme.value=="dark" and e.theme.stored=="light" and e.theme.source=="store"); print("Stale runtime theme provenance passed.")' -c qa
+XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
+    -c 'lua local e=require("renorm.settings").effective(); assert(e.theme.value=="light" and e.theme.stored=="light" and e.theme.source=="store"); print("Second workspace sharing the settings store passed.")' -c qa
 rm -rf -- "$temp/theme-config"
 for mode in approved; do
     printf '[]\n' >"$temp/state/terminals.json"
