@@ -51,8 +51,9 @@ if vim.env.RENORM_BOOTSTRAP ~= "1" then
   if vim.fn.filereadable(overrides) == 1 then
     local settings = require("renorm.settings")
     settings.begin_override()
-    dofile(overrides)
+    local ok, failure = pcall(dofile, overrides)
     settings.end_override()
+    if not ok then error(failure, 0) end
   end
   require("renorm.editor").setup()
 end

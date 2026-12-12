@@ -271,22 +271,23 @@ class SettingsUI:
                     problems.append("the running editor could not apply the theme")
             if self._apply_zellij_theme(target) is False:
                 problems.append("the Zellij theme could not be applied")
-        return problems, (target if source is not None and source != "local.lua" else None)
+        return problems, ({"theme": target}
+                          if source is not None and source != "local.lua" else {})
 
     def _apply_icons_runtime(self):
         state = self._effective("tab_icons")
         source = state[1] if state else None
         value = bool(self.data.get("tab_icons", self.defaults["tab_icons"]))
         if not self.session:
-            return [], None
+            return [], {}
         if source is None:
-            return ["the tab icon setting could not be verified"], None
+            return ["the tab icon setting could not be verified"], {}
         if source == "local.lua":
-            return [], None
+            return [], {}
         if self._apply('luaeval("require(\'renorm.settings\').apply_tab_icons(%s)")'
                        % ("true" if value else "false")) is False:
-            return ["the running editor could not apply tab icons"], value
-        return [], value
+            return ["the running editor could not apply tab icons"], {"tab_icons": value}
+        return [], {"tab_icons": value}
 
     def _apply_file_tabs_runtime(self):
         if not self.session:
@@ -299,15 +300,15 @@ class SettingsUI:
 
     def _post_write(self, *, theme=False, icons=False, file_tabs=False):
         problems = []
-        expected = None
+        expected = {}
         if theme:
-            found, expected = self._apply_theme_runtime()
+            found, values = self._apply_theme_runtime()
             problems.extend(found)
+            expected.update(values)
         if icons:
-            found, icon_expected = self._apply_icons_runtime()
+            found, values = self._apply_icons_runtime()
             problems.extend(found)
-            if not theme:
-                expected = icon_expected
+            expected.update(values)
         if file_tabs:
             problems.extend(self._apply_file_tabs_runtime())
         self.query_effective()
@@ -332,6 +333,13 @@ class SettingsUI:
             self.notice = notice + "; " + "; ".join(problems) + "."
             self.notice_role = "warning"
             return
+        expected = expected or {}
+        for name, value in expected.items():
+            state = self._effective(name)
+            if not state or state[0] != value:
+                self.notice = notice + "; the editor did not apply it."
+                self.notice_role = "warning"
+                return
         if self.session and self.remote is None and (key or all_keys):
             self.notice = notice + "; override state could not be verified."
             self.notice_role = "warning"
@@ -350,12 +358,6 @@ class SettingsUI:
             if source == "environment":
                 self.notice = notice + "; the environment override remains active."
                 self.notice_role = "title"
-                return
-        if expected is not None and key:
-            state = self._effective(self._state_key(key))
-            if not state or state[0] != expected:
-                self.notice = notice + "; the editor did not apply it."
-                self.notice_role = "warning"
                 return
         self.notice = notice
         self.notice_role = "title"

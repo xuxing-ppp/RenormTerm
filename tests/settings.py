@@ -246,7 +246,7 @@ class FakeWorkspace:
     def __init__(self, config, *, theme="dark", icons=True, typst=False,
                  theme_override=False, icons_override=False, typst_override=False,
                  env_theme=None, editor_failure=False, zellij_failure=False,
-                 ignore_apply=False):
+                 ignore_apply=False, ignore_icons_apply=False):
         self.config = Path(config)
         self.theme = theme
         self.icons = icons
@@ -258,6 +258,7 @@ class FakeWorkspace:
         self.editor_failure = editor_failure
         self.zellij_failure = zellij_failure
         self.ignore_apply = ignore_apply
+        self.ignore_icons_apply = ignore_icons_apply
         self.calls = []
         self.zellij_calls = []
 
@@ -317,7 +318,7 @@ class FakeWorkspace:
             return "1"
         match = re.search(r"apply_tab_icons\((true|false)\)", expression)
         if match:
-            if not self.ignore_apply:
+            if not (self.ignore_apply or self.ignore_icons_apply):
                 self.icons = match.group(1) == "true"
             return "1"
         return "1"
@@ -548,6 +549,29 @@ class SettingsUITests(unittest.TestCase):
         self.assertEqual(fake.zellij_calls[-1][3], "set-dark-theme")
         self.assertTrue(any("apply_tab_icons(true)" in call for call in fake.calls))
         self.assertEqual(ui.notice, "All settings reset")
+
+    def test_reset_all_verifies_tab_icons_after_theme_application(self):
+        renorm_settings.set_value(self.config, ROOT, "menu_theme", "light")
+        renorm_settings.set_value(self.config, ROOT, "tab_icons", False)
+        fake, app = self.workspace(theme="light", icons=False, ignore_icons_apply=True)
+        ui = renorm_settings_ui.SettingsUI(app)
+        ui._reset_all()
+        self.assertEqual(fake.theme, "dark")
+        self.assertFalse(fake.icons)
+        self.assertIn("editor did not apply it", ui.notice)
+        self.assertNotIn("active overrides", ui.notice)
+        self.assertEqual(ui.notice_role, "warning")
+
+    def test_reset_all_verifies_non_overridden_icons_with_theme_override(self):
+        renorm_settings.set_value(self.config, ROOT, "tab_icons", False)
+        fake, app = self.workspace(theme="dark", icons=False, theme_override=True,
+                                   ignore_icons_apply=True)
+        ui = renorm_settings_ui.SettingsUI(app)
+        ui._reset_all()
+        self.assertFalse(fake.icons)
+        self.assertIn("editor did not apply it", ui.notice)
+        self.assertNotIn("active overrides", ui.notice)
+        self.assertEqual(ui.notice_role, "warning")
 
     def test_reset_all_reports_theme_override_and_keeps_editor_value(self):
         fake, app = self.workspace(theme="dark", theme_override=True)

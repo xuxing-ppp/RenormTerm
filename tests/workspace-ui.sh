@@ -140,6 +140,15 @@ XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config
     -c 'lua assert(vim.o.background=="light"); local e=require("renorm.settings").effective(); assert(e.theme.value=="light" and e.theme.stored=="light" and e.theme.source=="local.lua"); print("Same-value editor theme override passed.")' -c qa
 RENORM_MENU_THEME=dark XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
     -c 'lua assert(vim.o.background=="light"); local e=require("renorm.settings").effective(); assert(e.theme.value=="light" and e.theme.stored=="light" and e.theme.source=="local.lua"); print("Combined editor and environment theme override passed.")' -c qa
+printf 'vim.o.background = "dark"\nerror("local override failed")\n' >"$temp/theme-config/renormterm/local.lua"
+set +e
+XDG_CONFIG_HOME="$temp/theme-config" command nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
+    -c 'lua local s=require("renorm.settings"); assert(s.override_options==nil and s.override_pending~=true); assert(s.effective().theme.source=="local.lua"); print("Local override error boundary passed.")' -c qa >"$temp/log/theme-override-error" 2>&1
+theme_override_status=$?
+set -e
+cat "$temp/log/theme-override-error"
+if (( theme_override_status )); then exit "$theme_override_status"; fi
+rg -q 'local override failed' "$temp/log/theme-override-error"
 rm -f "$temp/theme-config/renormterm/local.lua"
 RENORM_MENU_THEME=dark XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
     -c 'lua assert(vim.o.background=="dark"); local e=require("renorm.settings").effective(); assert(e.theme.value=="dark" and e.theme.stored=="light" and e.theme.source=="environment"); print("Environment theme passed.")' -c qa
