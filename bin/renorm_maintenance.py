@@ -2877,6 +2877,11 @@ def plan_package_repair(app, names, config=None, *, install_missing=False):
             if record.get("ownership") not in (None, "renormterm"):
                 errors.append(f"{name}: a manual Mason package cannot be changed automatically")
                 continue
+            if (install_missing and not installed
+                    and not context.policy(name)["installable"]):
+                errors.append(f"{name}: configured for Shared use; install Shared software "
+                              "outside RenormTerm")
+                continue
             if not install_missing and not (record.get("damaged") or record.get("unverified")):
                 errors.append(f"{name}: no Mason readiness repair is needed")
                 continue

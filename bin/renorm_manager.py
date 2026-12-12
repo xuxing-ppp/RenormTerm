@@ -470,14 +470,6 @@ def build_operation_plan(app, request):
         paths = sorted(set(request.get("paths") or []))
         plan = renorm_maintenance.plan_clean(app)
         return renorm_maintenance.select_clean(plan, paths)
-    if kind == "uninstall":
-        remove = set(request.get("remove") or ())
-        if {"runtime", "config", "application"} & remove:
-            raise RuntimeError("Run the full uninstall from an external terminal. "
-                               "RenormTerm Manager cannot remove the application, runtime or "
-                               "configuration it is currently using.")
-        return renorm_maintenance.plan_uninstall(
-            app, remove=remove, keep=set(request.get("keep") or ()))
     raise RuntimeError(f"Unknown Manager operation: {kind}")
 
 
@@ -536,12 +528,6 @@ def apply_operation(app, request, plan):
         return
     if kind == "clean":
         renorm_maintenance.apply_clean(app, plan)
-        return
-    if kind == "uninstall":
-        if plan.get("blockers"):
-            raise RuntimeError("; ".join(plan["blockers"]))
-        renorm_maintenance.print_uninstall(plan, dry_run=False)
-        renorm_maintenance.apply_uninstall(app, plan, dry_run=False)
         return
     raise RuntimeError(f"Unknown Manager operation: {kind}")
 

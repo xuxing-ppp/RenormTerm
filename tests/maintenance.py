@@ -4211,5 +4211,23 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(plan["items"][0]["action"], "mason-reinstall")
 
 
+    def test_missing_mason_install_requires_private_eligibility(self):
+        config = self.save_config()
+        config["languages"]["python"]["lsp"] = True
+        config["dependencies"]["overrides"]["pyright"] = "shared"
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        with patch.object(maintenance, "_capture_install", return_value="plan"):
+            shared = maintenance.plan_package_repair(
+                self.app, ["pyright"], install_missing=True)
+            config["dependencies"]["overrides"]["pyright"] = "private"
+            renorm_config.save(self.app, config)
+            private = maintenance.plan_package_repair(
+                self.app, ["pyright"], install_missing=True)
+        self.assertTrue(any("Shared" in error for error in shared["errors"]))
+        self.assertFalse(private["errors"])
+        self.assertEqual(private["items"][0]["action"], "mason-install")
+
+
 if __name__ == "__main__":
     unittest.main()
