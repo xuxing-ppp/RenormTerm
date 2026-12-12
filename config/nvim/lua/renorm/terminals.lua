@@ -1460,6 +1460,11 @@ local function boundary_window(box, side)
             and overlaps(other.col, other.width, box.col, box.width)
           amount = math.min(other.col + other.width, box.col + box.width)
             - math.max(other.col, box.col)
+        elseif side == "down" then
+          match = other.row == box.row + box.height + 1
+            and overlaps(other.col, other.width, box.col, box.width)
+          amount = math.min(other.col + other.width, box.col + box.width)
+            - math.max(other.col, box.col)
         end
         if match and (not best or amount > best_overlap) then
           best, best_overlap = win, amount
@@ -1492,9 +1497,13 @@ local function resize_split_step(key)
   elseif key == "K" then
     move_boundary(boundary_window(box, "up"), "statusline", 1)
   elseif key == "j" then
-    move_boundary(split_resize_win, "statusline", 1)
+    if boundary_window(box, "down") then
+      move_boundary(split_resize_win, "statusline", 1)
+    end
   elseif key == "J" then
-    move_boundary(split_resize_win, "statusline", -1)
+    if boundary_window(box, "down") then
+      move_boundary(split_resize_win, "statusline", -1)
+    end
   else
     return false
   end

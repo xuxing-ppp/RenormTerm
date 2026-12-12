@@ -9,6 +9,10 @@ MODES = {
 DIRECTIONS = {"left": "Left", "down": "Down", "up": "Up", "right": "Right"}
 PROJECT = {"folder", "recent", "close"}
 HELPER_KEYS = {"left": "F5", "down": "F6", "up": "F7", "right": "F10", "popup": "F9", "zoom": "F11"}
+# Dedicated hand-off keys. They are no-ops outside the Layout submenu so a
+# delayed manager response cannot reach the focused application.
+HANDOFF_APPROVE = "Ctrl F12"
+HANDOFF_CANCEL = "Ctrl Alt F12"
 # Native Zellij Resize mode. The Layout submenu lives in EnterSearch so this
 # mode can keep Zellij's own directional resize keys.
 RESIZE_KEYS = {
@@ -101,8 +105,12 @@ def bindings(data, entry, session="", token=None, f8=False, quit_graphics=False)
         key: f'Resize "{amount} {direction}";'
         for key, (amount, direction) in RESIZE_KEYS.items()
     }
-    # Internal hand-off used after the manager approves Pane Resize.
-    modes["EnterSearch"]["R"] = 'SwitchToMode "Resize";'
+    no_op = run("/bin/true")
+    for keys in modes.values():
+        keys[HANDOFF_APPROVE] = no_op
+        keys[HANDOFF_CANCEL] = no_op
+    modes["EnterSearch"][HANDOFF_APPROVE] = 'SwitchToMode "Resize";'
+    modes["EnterSearch"][HANDOFF_CANCEL] = 'SwitchToMode "Normal";'
     if not graphics:
         for action, key in HELPER_KEYS.items():
             if action == "popup":

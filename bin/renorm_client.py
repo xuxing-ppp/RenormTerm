@@ -15,6 +15,17 @@ import tty
 
 _TITLE = re.compile(rb"\x1b\](?:0|2);([^\x07\x1b]*)(\x07|\x1b\\)")
 
+# Dedicated internal keys. The generated Zellij bindings make them no-ops in
+# every mode except the Layout submenu, so a delayed response is harmless.
+RESIZE_APPROVE = b"\x1b[24;5~"   # Ctrl-F12
+RESIZE_CANCEL = b"\x1b[24;7~"    # Ctrl-Alt-F12
+
+
+def resize_handoff(request, pending):
+    if not pending:
+        return None
+    return {b"presize": RESIZE_APPROVE, b"pcancel": RESIZE_CANCEL}.get(request)
+
 
 class TitleFilter:
     """Replace the Zellij session title with the project's display title."""
@@ -127,6 +138,7 @@ class Client:
             write_all(self.master, payload)
 
     def wait(self, control):
+        resize_pending = False
         with self.terminal_mode():
             while self.status is None:
                 ready, _, _ = select.select([self.master, self.input, control], [], [])
@@ -140,19 +152,28 @@ class Client:
                     if not output:
                         break
                     write_all(self.output, self.title_filter.feed(output))
+                if self.input in ready:
+                    payload = os.read(self.input, 65536)
+                    if not payload:
+                        raise RuntimeError("The project client terminal disconnected")
+                    # Any user input supersedes an in-flight pane-resize check.
+                    if resize_pending:
+                        resize_pending = False
+                    write_all(self.master, payload)
                 if control in ready:
                     request = control.recv(8)
                     if request == b"detach":
                         # This is our unreaped direct child, so its PID cannot be reused.
                         os.kill(self.pid, signal.SIGTERM)
                         continue
-                    if request == b"presize":
-                        # The Layout submenu is already active; the hidden R
-                        # binding switches it to native Pane Resize.
-                        write_all(self.master, b"R")
+                    if request == b"rzmark":
+                        resize_pending = True
                         continue
-                    if request == b"pcancel":
-                        write_all(self.master, b"\x1b")
+                    if request in (b"presize", b"pcancel"):
+                        key = resize_handoff(request, resize_pending)
+                        if key is not None:
+                            write_all(self.master, key)
+                        resize_pending = False
                         continue
                     key = {
                         b"popup": b"\x1b[20~", b"left": b"\x1b[15~",
@@ -162,12 +183,9 @@ class Client:
                         **PROJECT_KEYS,
                     }.get(request)
                     if key is not None:
+                        if request == b"rzpane":
+                            resize_pending = True
                         write_all(self.master, b"\x12" + key)
-                if self.input in ready:
-                    payload = os.read(self.input, 65536)
-                    if not payload:
-                        raise RuntimeError("The project client terminal disconnected")
-                    write_all(self.master, payload)
             _, self.status = os.waitpid(self.pid, 0)
             return os.waitstatus_to_exitcode(self.status)
 

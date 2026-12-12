@@ -58,12 +58,15 @@ customCommands:
             valueFormat: '{{ .group_1 }}'
             labelFormat: '{{ .group_2 }}'
           - type: menuFromCommand
-            title: Confirm GitHub publication
+            title: Review GitHub publication
             key: Confirm
             command: 'renorm _github review {{.Form.Name | quote}} {{.Form.Visibility | quote}} {{.Form.Protocol | quote}}'
             filter: '^(\S+)\t(.+)$'
             valueFormat: '{{ .group_1 }}'
             labelFormat: '{{ .group_2 }}'
+          - type: confirm
+            title: Confirm GitHub publication
+            body: Publish the reviewed repository and push the current branch?
         command: 'renorm _github publish {{.Form.Confirm | quote}}'
         loadingText: 'Publishing to GitHub'
         output: popup

@@ -1349,6 +1349,25 @@ local function file_tab_checks(terminals)
   assert(active_resize())
   api.nvim_set_current_win(win_a)
   wait("focus change leaves split resize", function() return not active_resize() end)
+  api.nvim_set_current_win(win_c)
+  terminals.action("resize_split")
+  local cmdheight = vim.o.cmdheight
+  local heights = { height(win_a), height(win_c) }
+  local right_width = width(win_b)
+  local function assert_bottom_geometry()
+    assert(vim.o.cmdheight == cmdheight, "bottom edge changed the command-line height")
+    assert(height(win_a) == heights[1] and height(win_c) == heights[2],
+      "bottom edge changed unrelated window heights")
+    assert(width(win_b) == right_width, "bottom edge changed unrelated geometry")
+  end
+  feed("j")
+  vim.wait(80)
+  assert_bottom_geometry()
+  feed("J")
+  vim.wait(80)
+  assert_bottom_geometry()
+  feed("<Esc>")
+  wait("bottom edge resize closed", function() return not active_resize() end)
   -- Narrow terminals use the short indicator.
   local columns_before = vim.o.columns
   vim.o.columns = 60

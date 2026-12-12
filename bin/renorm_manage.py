@@ -1386,6 +1386,7 @@ class Manager:
             return
         token = self.identify_client(origin, token)
         if action == "resize-pane-enter":
+            self.send_client(token, "rzmark")
             pane = os.environ.get("ZELLIJ_ORIGIN_PANE_ID")
             panes = self.panes(origin) or []
             focused = next((row for row in panes

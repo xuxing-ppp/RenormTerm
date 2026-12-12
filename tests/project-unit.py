@@ -27,6 +27,7 @@ from renorm_prompt import ESCAPE, PASTE_END, PASTE_START, Prompt
 import renorm_process as process_state
 import renorm_github as github
 import renorm_keys
+import renorm_client
 import renorm_title
 from renorm_client import TitleFilter
 
@@ -69,6 +70,17 @@ class ShortcutTests(unittest.TestCase):
         self.assertIn('bind "S" { Run "renorm" "_manage" "resize-pane-enter"',
                       keys)
         self.assertNotIn("shortcut:resize_pane", keys)
+        self.assertNotIn('bind "R" { SwitchToMode "Resize"; }', keys)
+        self.assertIn('bind "Ctrl F12" { SwitchToMode "Resize"; }', keys)
+        self.assertIn('bind "Ctrl Alt F12" { SwitchToMode "Normal"; }', keys)
+        pane = keys.split("    pane {", 1)[1].split("\n    tab {", 1)[0]
+        resize = keys.split("    resize {", 1)[1].split("\n    normal {", 1)[0]
+        entersearch = keys.split("    entersearch {", 1)[1].split("\n    renametab {", 1)[0]
+        for block in (pane, resize):
+            self.assertIn('bind "Ctrl F12" { Run "/bin/true"', block)
+            self.assertIn('bind "Ctrl Alt F12" { Run "/bin/true"', block)
+        self.assertIn('bind "Ctrl F12" { SwitchToMode "Resize"; }', entersearch)
+        self.assertIn('bind "Ctrl Alt F12" { SwitchToMode "Normal"; }', entersearch)
         for binding in ('bind "h" { Resize "Increase Left"; }',
                         'bind "H" { Resize "Decrease Left"; }',
                         'bind "l" { Resize "Increase Right"; }',
@@ -117,6 +129,29 @@ class ShortcutTests(unittest.TestCase):
                     for action, seq in by_id.items()
                     if action in {"folder", "recent", "close"}}
         self.assertEqual(PROJECT_KEYS, expected)
+
+
+class ResizeHandoffTests(unittest.TestCase):
+    def test_delayed_responses_are_dropped_after_user_input(self):
+        self.assertEqual(renorm_client.resize_handoff(b"presize", True),
+                         renorm_client.RESIZE_APPROVE)
+        self.assertEqual(renorm_client.resize_handoff(b"pcancel", True),
+                         renorm_client.RESIZE_CANCEL)
+        self.assertIsNone(renorm_client.resize_handoff(b"presize", False))
+        self.assertIsNone(renorm_client.resize_handoff(b"pcancel", False))
+
+
+class LazygitPublishConfigTests(unittest.TestCase):
+    def test_publish_requires_a_native_confirmation_prompt(self):
+        text = (ROOT / "config/lazygit/config.yml").read_text()
+        block = text.split("key: 'p'", 1)[1].split("key: 'o'", 1)[0]
+        self.assertEqual(block.count("type: menuFromCommand"), 2)
+        self.assertIn("title: Review GitHub publication", block)
+        self.assertIn("type: confirm", block)
+        self.assertIn("title: Confirm GitHub publication", block)
+        self.assertIn("command: 'renorm _github publish {{.Form.Confirm | quote}}'", block)
+        self.assertLess(block.index("type: confirm"),
+                        block.index("renorm _github publish"))
 
 
 class ProjectPickerTests(unittest.TestCase):
@@ -566,7 +601,8 @@ class WorkspaceRuntimeTests(unittest.TestCase):
                 patch.object(self.manager, "send_client") as send:
             self.manager.menu("resize-pane-enter", "client", name)
             self.assertIn("exit_resize", editor.call_args.args[1])
-            send.assert_called_once_with("client", "presize")
+            self.assertEqual([call.args for call in send.call_args_list],
+                             [("client", "rzmark"), ("client", "presize")])
         focused["is_fullscreen"] = True
         with patch.dict(os.environ, {"ZELLIJ_ORIGIN_PANE_ID": "terminal_2"}), \
                 patch.object(self.manager, "identify_client", return_value="client"), \
@@ -575,7 +611,8 @@ class WorkspaceRuntimeTests(unittest.TestCase):
                 patch.object(self.manager, "send_client") as send:
             self.manager.menu("resize-pane-enter", "client", name)
             self.assertTrue(any("Pane Zoom" in call.args[1] for call in editor.call_args_list))
-            send.assert_called_once_with("client", "pcancel")
+            self.assertEqual([call.args for call in send.call_args_list],
+                             [("client", "rzmark"), ("client", "pcancel")])
         focused["is_fullscreen"] = False
         with patch.dict(os.environ, {"ZELLIJ_ORIGIN_PANE_ID": "terminal_2"}), \
                 patch.object(self.manager, "identify_client", return_value="client"), \
@@ -584,7 +621,8 @@ class WorkspaceRuntimeTests(unittest.TestCase):
                 patch.object(self.manager, "send_client") as send:
             self.manager.menu("resize-pane-enter", "client", name)
             self.assertTrue(any("another tiled pane" in call.args[1] for call in editor.call_args_list))
-            send.assert_called_once_with("client", "pcancel")
+            self.assertEqual([call.args for call in send.call_args_list],
+                             [("client", "rzmark"), ("client", "pcancel")])
 
     def test_resize_pane_is_a_client_action(self):
         name = self.names["attached"]
