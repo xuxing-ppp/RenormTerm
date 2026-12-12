@@ -35,6 +35,8 @@
     ["l Z","zoom_outer","Zoom Pane","Focused pane"],
     ["l c","close_split","Close Split and Move Its Tabs","Focused split"],
     ["l o","only_split","Keep Only This Split and Merge Tabs","Focused split"],
+    ["l s","resize_split","Resize Split","Focused split"],
+    ["l S","resize_pane","Resize Pane","Focused pane"],
     ["b b","switch_tab","Switch Tab","Editor workspace"],
     ["b h","previous","Previous Tab","Editor workspace",["b Left"]],
     ["b l","next","Next Tab","Editor workspace",["b Right"]],

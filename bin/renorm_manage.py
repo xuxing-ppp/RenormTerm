@@ -1365,8 +1365,8 @@ class Manager:
                         return
                 elif shortcut in ("next", "previous"):
                     return
-                elif shortcut in ("tree", "find", "grep", "help", "switch_tab", "preview_settings"):
-                    # Settings restore the editor so its picker is visible.
+                elif shortcut in ("tree", "find", "grep", "help", "switch_tab", "preview_settings", "resize_split"):
+                    # These restore the editor so it can handle the shortcut.
                     visible = shortcut != "preview_settings"
                     editor = next((row for row in panes if self.is_editor(row)
                                    and row.get("tab_id") == focused.get("tab_id")
@@ -1385,6 +1385,42 @@ class Manager:
                 raise RuntimeError("This shortcut requires the Neovim workspace")
             return
         token = self.identify_client(origin, token)
+        if action == "resize-pane-enter":
+            pane = os.environ.get("ZELLIJ_ORIGIN_PANE_ID")
+            panes = self.panes(origin) or []
+            focused = next((row for row in panes
+                            if not row.get("is_plugin") and not row.get("exited")
+                            and not row.get("is_suppressed")
+                            and f'terminal_{row["id"]}' == pane), None)
+
+            def notify(message):
+                try:
+                    self.editor(origin, 'luaeval("vim.notify(_A, vim.log.levels.WARN)",'
+                                + json.dumps(message) + ")")
+                except (RuntimeError, OSError):
+                    pass
+
+            try:
+                self.editor(origin, 'luaeval("require(\'renorm.terminals\').exit_resize()")')
+            except (RuntimeError, OSError):
+                pass
+            if focused is None:
+                self.send_client(token, "pcancel")
+                return
+            tab = [row for row in panes
+                   if row.get("tab_id") == focused.get("tab_id")
+                   and not row.get("is_plugin") and not row.get("exited")
+                   and not row.get("is_suppressed") and not row.get("is_floating")]
+            if any(row.get("is_fullscreen") for row in tab):
+                notify("Exit Pane Zoom before resizing panes.")
+                self.send_client(token, "pcancel")
+                return
+            if len(tab) < 2:
+                notify("Open another tiled pane before resizing.")
+                self.send_client(token, "pcancel")
+                return
+            self.send_client(token, "presize")
+            return
         if action == "queued":
             path = self.clients_dir / token / "queued.json"
             with self.locked():
@@ -1467,8 +1503,12 @@ class Manager:
                 self.request_detach(selected, record)
             return
         token = self.identify_client(origin, token)
-        if action in ("left", "down", "up", "right", "zoom", "folder", "recent", "close"):
+        if action in ("left", "down", "up", "right", "zoom",
+                      "folder", "recent", "close"):
             self.send_client(token, action)
+        elif action == "resize_pane":
+            # The client control channel accepts at most eight bytes.
+            self.send_client(token, "rzpane")
         elif action in ("terminal", "open-project"):
             if not argument:
                 raise RuntimeError("A target is required")

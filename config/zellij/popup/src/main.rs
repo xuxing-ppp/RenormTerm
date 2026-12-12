@@ -318,7 +318,15 @@ impl Popup {
     }
 }
 
-fn layout_indicator(popup: &Popup) -> Option<&'static str> {
+fn resize_indicator(cols: usize) -> &'static str {
+    if cols >= 44 {
+        "Pane Resize · hjkl/HJKL · Esc"
+    } else {
+        "Pane Resize · Esc"
+    }
+}
+
+fn layout_indicator(popup: &Popup, cols: usize) -> Option<&'static str> {
     let plugin = get_plugin_ids().plugin_id;
     let tab = popup.project_bars.iter()
         .find_map(|(tab, bar)| (*bar == plugin).then_some(*tab))?;
@@ -328,6 +336,9 @@ fn layout_indicator(popup: &Popup) -> Option<&'static str> {
     }
     if panes.clone().any(|pane| !pane.is_plugin && pane.is_fullscreen) {
         return Some("Pane Zoom · lZ");
+    }
+    if popup.hint_mode == "resize" {
+        return Some(resize_indicator(cols));
     }
     None
 }
@@ -530,9 +541,17 @@ impl ZellijPlugin for Popup {
     fn render(&mut self, rows: usize, cols: usize) {
         if let Some(path) = &self.project_path {
             if rows == 0 || cols == 0 { return; }
-            let mode = self.hint_mode.to_ascii_uppercase();
-            let mode = if mode.is_empty() { "NORMAL" } else { &mode };
-            print!("{}", project_bar_text(path, mode, layout_indicator(self), cols));
+            let upper = self.hint_mode.to_ascii_uppercase();
+            let mode = if self.hint_mode == "entersearch" {
+                "LAYOUT"
+            } else if self.hint_mode == "resize" {
+                ""
+            } else if upper.is_empty() {
+                "NORMAL"
+            } else {
+                &upper
+            };
+            print!("{}", project_bar_text(path, mode, layout_indicator(self, cols), cols));
             return;
         }
         if let Some(text) = self.config.get("hint_text") {
@@ -571,6 +590,8 @@ mod tests {
             assert_fits(&text, cols);
             let text = project_bar_text("/a/very/long/project/path", "NORMAL", Some("Pane Zoom · lZ"), cols);
             assert_fits(&text, cols);
+            let text = project_bar_text("/a/very/long/project/path", "", Some(resize_indicator(cols)), cols);
+            assert_fits(&text, cols);
         }
     }
 
@@ -582,5 +603,11 @@ mod tests {
         let text = project_bar_text("/long/project/path", "NORMAL", Some("Pane Zoom · lZ"), 12);
         assert!(text.contains("NORMAL"), "{text:?}");
         assert!(text.width() <= 12);
+        let text = project_bar_text("/long/project/path", "", Some(resize_indicator(44)), 44);
+        assert!(text.contains("Pane Resize · hjkl/HJKL · Esc"), "{text:?}");
+        assert!(text.width() <= 44);
+        let text = project_bar_text("/long/project/path", "", Some(resize_indicator(30)), 30);
+        assert!(text.contains("Pane Resize · Esc"), "{text:?}");
+        assert!(text.width() <= 30);
     }
 }

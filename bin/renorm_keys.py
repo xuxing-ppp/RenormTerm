@@ -3,12 +3,20 @@
 import json
 
 MODES = {
-    "": "Pane", "t": "Tab", "l": "Resize", "b": "RenameTab", "w": "Session",
+    "": "Pane", "t": "Tab", "l": "EnterSearch", "b": "RenameTab", "w": "Session",
     "c": "Move", "f": "Tmux", "g": "Search", "p": "Scroll",
 }
 DIRECTIONS = {"left": "Left", "down": "Down", "up": "Up", "right": "Right"}
 PROJECT = {"folder", "recent", "close"}
 HELPER_KEYS = {"left": "F5", "down": "F6", "up": "F7", "right": "F10", "popup": "F9", "zoom": "F11"}
+# Native Zellij Resize mode. The Layout submenu lives in EnterSearch so this
+# mode can keep Zellij's own directional resize keys.
+RESIZE_KEYS = {
+    "h": ("Increase", "Left"), "j": ("Increase", "Down"),
+    "k": ("Increase", "Up"), "l": ("Increase", "Right"),
+    "H": ("Decrease", "Left"), "J": ("Decrease", "Down"),
+    "K": ("Decrease", "Up"), "L": ("Decrease", "Right"),
+}
 
 
 def registry(root):
@@ -71,6 +79,10 @@ def bindings(data, entry, session="", token=None, f8=False, quit_graphics=False)
         elif graphics:
             call = (f'MoveFocus "{DIRECTIONS[action]}";' if action in DIRECTIONS
                     else "Quit;" if quit_graphics else "")
+        elif action == "resize_pane":
+            # The manager checks eligibility and clears a stale Neovim Split
+            # Resize before answering with the hidden EnterSearch R binding.
+            call = run(entry, "_manage", "resize-pane-enter", token, session)
         elif action == "detach":
             call = "Detach;"
         elif action in PROJECT:
@@ -82,7 +94,15 @@ def bindings(data, entry, session="", token=None, f8=False, quit_graphics=False)
             group = keys[0] if len(keys) > 1 else ""
             if group:
                 modes["Pane"][group] = f'SwitchToMode "{MODES[group]}";'
-            modes[MODES[group]][keys[-1]] = f"{reset} {call}"
+            modes[MODES[group]][keys[-1]] = (
+                call if action == "resize_pane" else f"{reset} {call}"
+            )
+    modes["Resize"] = {
+        key: f'Resize "{amount} {direction}";'
+        for key, (amount, direction) in RESIZE_KEYS.items()
+    }
+    # Internal hand-off used after the manager approves Pane Resize.
+    modes["EnterSearch"]["R"] = 'SwitchToMode "Resize";'
     if not graphics:
         for action, key in HELPER_KEYS.items():
             if action == "popup":

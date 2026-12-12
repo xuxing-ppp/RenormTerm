@@ -1292,6 +1292,90 @@ local function file_tab_checks(terminals)
     if api.nvim_buf_is_valid(buf) then api.nvim_buf_delete(buf, { force = true }) end
   end
 
+  -- Directional split resize uses native separators/statuslines and does not
+  -- leak the transient keys into normal mappings.
+  vim.cmd.only()
+  local resize_a = write("resize-a.txt")
+  open(resize_a)
+  local win_a = terminals.editor_window()
+  api.nvim_set_current_win(win_a)
+  local win_b = assert(terminals.split("right"))
+  local function width(win) return api.nvim_win_get_width(win) end
+  local function height(win) return api.nvim_win_get_height(win) end
+  local function feed(keys)
+    api.nvim_feedkeys(api.nvim_replace_termcodes(keys, true, false, true), "x", false)
+  end
+  local function active_resize()
+    return terminals.tabline():find("Split Resize", 1, true) ~= nil
+  end
+  api.nvim_set_current_win(win_a)
+  terminals.action("resize_split")
+  assert(active_resize(), "split resize indicator missing")
+  assert(terminals.tabline():find("hjkl/HJKL", 1, true), "split resize keys missing")
+  local before = width(win_a)
+  feed("l")
+  wait("rightward split resize", function() return width(win_a) > before end)
+  before = width(win_a)
+  feed("L")
+  wait("leftward split shrink", function() return width(win_a) < before end)
+  feed("i")
+  assert(active_resize(), "a non-resize key leaked out of split resize")
+  assert(not vim.bo.modified and vim.fn.mode() == "n", "split resize leaked an edit")
+  feed("<Esc>")
+  wait("split resize indicator cleared", function() return not active_resize() end)
+  api.nvim_set_current_win(win_b)
+  terminals.action("resize_split")
+  before = width(win_b)
+  feed("h")
+  wait("left split boundary resize", function() return width(win_b) > before end)
+  before = width(win_b)
+  feed("l")
+  vim.wait(80)
+  assert(width(win_b) == before, "outer screen edge moved the split")
+  feed("<Esc>")
+  wait("split resize closed", function() return not active_resize() end)
+  -- Height resizing on a nested vertical split.
+  api.nvim_set_current_win(win_a)
+  local win_c = assert(terminals.split("below"))
+  api.nvim_set_current_win(win_a)
+  terminals.action("resize_split")
+  before = height(win_a)
+  feed("j")
+  wait("downward split resize", function() return height(win_a) > before end)
+  feed("<Esc>")
+  wait("height resize closed", function() return not active_resize() end)
+  api.nvim_set_current_win(win_b)
+  terminals.action("resize_split")
+  assert(active_resize())
+  api.nvim_set_current_win(win_a)
+  wait("focus change leaves split resize", function() return not active_resize() end)
+  -- Narrow terminals use the short indicator.
+  local columns_before = vim.o.columns
+  vim.o.columns = 60
+  api.nvim_set_current_win(win_a)
+  terminals.action("resize_split")
+  assert(terminals.tabline():find("Split Resize · Esc", 1, true), "short resize indicator missing")
+  assert(not terminals.tabline():find("hjkl/HJKL", 1, true), "full resize hint kept on a narrow bar")
+  local tab_width = api.nvim_eval_statusline(vim.o.tabline, { use_tabline = true }).width
+  assert(tab_width <= 60, "resize indicator exceeds the terminal width: " .. tab_width)
+  feed("<Esc>")
+  vim.o.columns = columns_before
+  wait("narrow resize closed", function() return not active_resize() end)
+  -- Split Zoom refuses split resize.
+  terminals.action("zoom_local")
+  local notices = {}
+  local notify, notify_options = vim.notify, vim.notify_opts
+  vim.notify = function(message) notices[#notices + 1] = message end
+  terminals.action("resize_split")
+  vim.notify = notify
+  assert(not active_resize(), "split resize entered while split zoom was active")
+  assert(#notices > 0 and notices[#notices]:find("Split Zoom", 1, true), "missing split zoom refusal")
+  terminals.action("zoom_local")
+  for _, win in ipairs({ win_b, win_c }) do
+    if api.nvim_win_is_valid(win) then pcall(api.nvim_win_close, win, true) end
+  end
+  vim.cmd.only()
+
   -- Persistent mode promotes the current preview; Preview mode resumes.
   settings.set_file_tabs("persistent")
   assert(not temporary(failed_old))
@@ -1372,6 +1456,8 @@ local function test()
       picker:action(picker.opts.win.list.keys[vim.env.RENORM_TEST_BROWSER_KEY])
       return
     end
+    assert(vim.wo[picker.list.win.win].winbar:find("o open project", 1, true),
+      "browse project hint is stale")
     assert(vim.wo[picker.list.win.win].winbar:find("New File%%T   %%2@"))
     local office = picker:cwd() .. "/rb fixture.docx"
     vim.fn.writefile({ "office fixture" }, office)
@@ -1468,6 +1554,77 @@ local function test()
     wait("saved outside directory falls back to project root", function()
       return explorer() and explorer():cwd() == vim.fn.getcwd()
     end)
+    return
+  end
+  if vim.env.RENORM_TEST_SWAP == "1" then
+    local swapped = vim.fn.fnamemodify("swapped.txt", ":p")
+    local normal = vim.fn.fnamemodify("normal.txt", ":p")
+    wait("normal file restored around the swap conflict", function()
+      local buf = vim.fn.bufnr(normal)
+      return buf > 0 and #vim.fn.win_findbuf(buf) > 0
+    end)
+    local failed = vim.fn.bufnr(swapped)
+    assert(failed > 0 and vim.bo[failed].buflisted, "swap-conflicted file lost its tab")
+    assert(vim.env.RENORM_TEST_SWAP_FILE and vim.uv.fs_stat(vim.env.RENORM_TEST_SWAP_FILE),
+      "the test swap file was deleted")
+    assert(terminals.save_layout())
+    local saved = table.concat(vim.fn.readfile(
+      vim.env.RENORM_WORKSPACE_STATE .. "/layout.json"), "\n")
+    assert(saved:find(swapped, 1, true), "pending split reference was dropped")
+    assert(saved:find('"cursor":[5,2]', 1, true), "pending cursor was dropped")
+    assert(saved:find(normal, 1, true), "successful split was dropped")
+    api.nvim_buf_delete(failed, { force = true })
+    assert(terminals.save_layout())
+    saved = table.concat(vim.fn.readfile(vim.env.RENORM_WORKSPACE_STATE .. "/layout.json"), "\n")
+    assert(not saved:find(swapped, 1, true), "explicitly removed pending split remained")
+    -- A file shown in another split must not invalidate the pending leaf.
+    local multi = vim.fn.fnamemodify("pending-multi.txt", ":p")
+    vim.fn.writefile({ "one", "two", "three" }, multi)
+    local layout_path = vim.env.RENORM_WORKSPACE_STATE .. "/layout.json"
+    vim.fn.writefile({ vim.json.encode({ version = 4, tabs = { { "row", {
+      { "leaf", { file = multi, cursor = { 3, 1 } }, 40, 20, true },
+      { "leaf", { file = multi } },
+    } } }, files = {} }) }, layout_path)
+    local original_set = api.nvim_win_set_buf
+    local failed_once = false
+    api.nvim_win_set_buf = function(win, buf)
+      if api.nvim_buf_get_name(buf) == multi and not failed_once then
+        failed_once = true
+        error("simulated leaf failure")
+      end
+      return original_set(win, buf)
+    end
+    terminals.load_layout()
+    api.nvim_win_set_buf = original_set
+    assert(terminals.save_layout())
+    local multi_saved = vim.json.decode(table.concat(vim.fn.readfile(layout_path), "\n"))
+    local leaves = {}
+    local function collect(node)
+      if node[1] == "leaf" then leaves[#leaves + 1] = node[2]; return end
+      for _, child in ipairs(node[2]) do collect(child) end
+    end
+    collect(multi_saved.tabs[1])
+    assert(#leaves == 2, "multi-split pending layout lost a leaf")
+    assert(leaves[1].file == multi and leaves[2].file == multi,
+      "pending multi-split reference was dropped")
+    assert(leaves[1].cursor and leaves[1].cursor[1] == 3,
+      "pending cursor was not preserved")
+    -- A global restoration failure must not overwrite the saved layout.
+    local layout = vim.env.RENORM_WORKSPACE_STATE .. "/layout.json"
+    vim.fn.writefile({ '{"version":4,"tabs":[["row",1]],"files":[]}' }, layout)
+    local original = table.concat(vim.fn.readfile(layout), "\n")
+    terminals.load_layout()
+    assert(terminals.layout_protected(), "global restore failure did not protect the layout")
+    assert(not terminals.save_layout(), "protected layout was written")
+    assert(table.concat(vim.fn.readfile(layout), "\n") == original,
+      "global restore failure overwrote the saved layout")
+    vim.fn.writefile({ "{not json" }, layout)
+    original = table.concat(vim.fn.readfile(layout), "\n")
+    terminals.load_layout()
+    assert(terminals.layout_protected(), "malformed layout was not protected")
+    assert(not terminals.save_layout(), "malformed layout was overwritten")
+    assert(table.concat(vim.fn.readfile(layout), "\n") == original,
+      "malformed layout was overwritten")
     return
   end
   if vim.env.RENORM_TEST_RESTORE == "1" then

@@ -226,7 +226,7 @@ def review(name, visibility, protocol):
             spec["adopt"] = remote["id"]
             label = f"Resume using existing empty {repository(spec)} · {visibility.title()} · {spec['protocol'].upper()} · {spec['branch']}"
     value = base64.urlsafe_b64encode(json.dumps(spec).encode()).decode()
-    print("cancel\tCancel")
+    # Lazygit's menu prompt already provides its own cancellation.
     print(value + "\t" + label)
 
 

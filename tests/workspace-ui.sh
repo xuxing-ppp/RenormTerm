@@ -27,7 +27,7 @@ else
     env PYTHONPATH="$repo/bin" python3 -B -c 'import renorm_test; renorm_test.worker()'
     temp=$(mktemp -d "$RENORM_TEST_RUN/ui.XXXXXX")
 fi
-trap 'rm -rf -- "$temp"' EXIT
+trap 'if [[ -n ${swap_child:-} ]]; then kill -9 "$swap_child" 2>/dev/null || true; wait "$swap_child" 2>/dev/null || true; fi; rm -rf -- "$temp"' EXIT
 mkdir -m 700 "$temp/project" "$temp/state" "$temp/runtime" "$temp/log"
 git init -q "$temp/project"
 export RENORM_DATA="$runtime" RENORM_TEST_FIXTURE=1 RENORM_ENTRY="$repo/tests/workspace-ui.sh"
@@ -70,6 +70,45 @@ for scenario in fresh empty file split tree; do
 done
 rm -f -- "$temp/state/layout.json" restored.txt second.txt
 if [[ ${RENORM_TEST_SPACE_ONLY:-} == 1 ]]; then exit; fi
+# A real swap conflict must isolate one leaf without overwriting the layout.
+printf 'swapped original\n' >swapped.txt
+printf 'normal file\n' >normal.txt
+command nvim --headless -u NONE -i NONE \
+    -c 'set swapfile' -c 'edit swapped.txt' -c 'call setline(1, "changed in swap")' \
+    -c 'call writefile([], "swap-ready")' -c 'sleep 60' >"$temp/log/swap-child.log" 2>&1 &
+swap_child=$!
+for _ in $(seq 1 50); do
+    [[ -f swap-ready ]] && break
+    sleep 0.1
+done
+if [[ ! -f swap-ready ]]; then
+    kill -9 "$swap_child" 2>/dev/null || true
+    wait "$swap_child" 2>/dev/null || true
+    echo "swap fixture did not become ready" >&2
+    exit 1
+fi
+kill -9 "$swap_child" 2>/dev/null || true
+wait "$swap_child" 2>/dev/null || true
+swap_child=
+swap_file=$(find "$XDG_STATE_HOME" -name '*swapped.txt.swp' -print -quit)
+if [[ -z $swap_file ]]; then
+    echo "swap fixture missing" >&2
+    exit 1
+fi
+printf '{"version":4,"tabs":[["row",[["leaf",{"file":"%s/swapped.txt","cursor":[5,2]},40,20,true],["leaf",{"file":"%s/normal.txt"}]]]],"files":[]}\n' \
+    "$PWD" "$PWD" >"$temp/state/layout.json"
+printf '[]\n' >"$temp/state/terminals.json"
+set +e
+RENORM_TEST_SWAP=1 RENORM_TEST_SWAP_FILE="$swap_file" \
+    command nvim --headless -i NONE -u "$repo/config/nvim/init.lua" \
+    -c 'lua dofile(vim.env.RENORM_TEST_LUA)' >"$temp/log/swap-output" 2>&1
+swap_status=$?
+set -e
+cat "$temp/log/swap-output"
+if (( swap_status )); then exit "$swap_status"; fi
+rm -f -- "$swap_file" swap-ready swapped.txt normal.txt "$temp/state/layout.json"
+printf '[]\n' >"$temp/state/terminals.json"
+if [[ ${RENORM_TEST_SWAP_ONLY:-} == 1 ]]; then exit; fi
 mkdir -p "$temp/shellhome"
 HOME="$temp/shellhome" RENORM_TEST_NATIVE=1 \
     nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" -c 'lua dofile(vim.env.RENORM_TEST_LUA)'

@@ -47,7 +47,7 @@ class ShortcutTests(unittest.TestCase):
         keys = renorm_keys.bindings(data, "renorm", "workspace", "client", f8=True)
         for binding in ('bind "Ctrl r" { SwitchToMode "Pane";',
                         'bind "F8" { SwitchToMode "Pane";',
-                        'bind "l" { SwitchToMode "Resize";',
+                        'bind "l" { SwitchToMode "EnterSearch";',
                         'bind "b" { SwitchToMode "RenameTab";'):
             self.assertIn(binding, keys)
         self.assertNotIn('bind "r" { SwitchToMode "Resize";', keys)
@@ -63,7 +63,18 @@ class ShortcutTests(unittest.TestCase):
         self.assertIn('bind "," { SwitchToMode "Normal"; Run "renorm" "_manage" "shortcut:settings"',
                       keys)
         self.assertIn("s  Save Current File", hints["RenameTab"])
-        self.assertIn("l/Right  Focus Right", hints["Resize"])
+        self.assertIn("l/Right  Focus Right", hints["EnterSearch"])
+        self.assertIn("s  Resize Split", hints["EnterSearch"])
+        self.assertIn("S  Resize Pane", hints["EnterSearch"])
+        self.assertIn('bind "S" { Run "renorm" "_manage" "resize-pane-enter"',
+                      keys)
+        self.assertNotIn("shortcut:resize_pane", keys)
+        for binding in ('bind "h" { Resize "Increase Left"; }',
+                        'bind "H" { Resize "Decrease Left"; }',
+                        'bind "l" { Resize "Increase Right"; }',
+                        'bind "L" { Resize "Decrease Right"; }'):
+            self.assertIn(binding, keys)
+        self.assertRegex(keys, r'bind [^\n]*"Esc"[^\n]*\{ SwitchToMode "Normal"; \}')
         self.assertEqual(set(hints), set(renorm_keys.MODES.values()))
         self.assertNotIn("Prompt", hints)
         self.assertNotIn("Locked", hints)
@@ -90,6 +101,7 @@ class ShortcutTests(unittest.TestCase):
                                  f"{shorter} is a prefix of {longer}")
         by_id = {entry[1]: entry for entry in data["actions"]}
         for action, sequence in {"split_right": "l r", "split_below": "l b",
+                                 "resize_split": "l s", "resize_pane": "l S",
                                  "grep": "f g", "diagnostics": "c d",
                                  "history": "t h", "close_object": "b c",
                                  "close": "w c"}.items():
@@ -541,6 +553,45 @@ class WorkspaceRuntimeTests(unittest.TestCase):
             leave.assert_not_called()
             self.assertEqual(request.read_text(), "{}")
         self.assertEqual(self.manager.index.read_bytes(), before)
+
+    def test_resize_pane_enter_checks_the_focused_tab(self):
+        name = self.names["attached"]
+        focused = dict(id=2, tab_id=1, is_plugin=False, exited=False,
+                       is_suppressed=False, is_floating=False, is_fullscreen=False)
+        other = dict(focused, id=3)
+        with patch.dict(os.environ, {"ZELLIJ_ORIGIN_PANE_ID": "terminal_2"}), \
+                patch.object(self.manager, "identify_client", return_value="client"), \
+                patch.object(self.manager, "panes", return_value=[focused, other]), \
+                patch.object(self.manager, "editor", return_value="1") as editor, \
+                patch.object(self.manager, "send_client") as send:
+            self.manager.menu("resize-pane-enter", "client", name)
+            self.assertIn("exit_resize", editor.call_args.args[1])
+            send.assert_called_once_with("client", "presize")
+        focused["is_fullscreen"] = True
+        with patch.dict(os.environ, {"ZELLIJ_ORIGIN_PANE_ID": "terminal_2"}), \
+                patch.object(self.manager, "identify_client", return_value="client"), \
+                patch.object(self.manager, "panes", return_value=[focused, other]), \
+                patch.object(self.manager, "editor", return_value="1") as editor, \
+                patch.object(self.manager, "send_client") as send:
+            self.manager.menu("resize-pane-enter", "client", name)
+            self.assertTrue(any("Pane Zoom" in call.args[1] for call in editor.call_args_list))
+            send.assert_called_once_with("client", "pcancel")
+        focused["is_fullscreen"] = False
+        with patch.dict(os.environ, {"ZELLIJ_ORIGIN_PANE_ID": "terminal_2"}), \
+                patch.object(self.manager, "identify_client", return_value="client"), \
+                patch.object(self.manager, "panes", return_value=[focused]), \
+                patch.object(self.manager, "editor", return_value="1") as editor, \
+                patch.object(self.manager, "send_client") as send:
+            self.manager.menu("resize-pane-enter", "client", name)
+            self.assertTrue(any("another tiled pane" in call.args[1] for call in editor.call_args_list))
+            send.assert_called_once_with("client", "pcancel")
+
+    def test_resize_pane_is_a_client_action(self):
+        name = self.names["attached"]
+        with patch.object(self.manager, "identify_client", return_value="client"), \
+                patch.object(self.manager, "send_client") as send:
+            self.manager.queue_action(name, "resize_pane", token="client")
+        send.assert_called_once_with("client", "rzpane")
 
     def test_retired_popup_and_client_queue_cannot_stop_a_project(self):
         name = self.names["attached"]
@@ -1053,7 +1104,10 @@ class GithubTests(unittest.TestCase):
         output = StringIO()
         with redirect_stdout(output):
             github.review("nested", "private", "ssh")
-        self.assertIn("SSH", output.getvalue())
+        text = output.getvalue()
+        self.assertIn("SSH", text)
+        self.assertNotIn("Cancel", text)
+        self.assertEqual(len(text.strip().splitlines()), 1, text)
 
     def test_protocol_menu_offers_both_and_pins_a_pending_publication(self):
         def menu():

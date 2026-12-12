@@ -8,6 +8,8 @@ local attach_pending, restoring, zoom
 local recent, members = {}, {}
 local unzoom, choose_client, reconcile_layout, file_label
 local closed_windows = {}
+local restore_pending = {}
+local layout_protected = false
 local refreshed, scheduled = false, false
 local save_timer
 local pointer, terminal_exit
@@ -152,6 +154,9 @@ end
 
 local function track(win)
   if not main(win) then return end
+  if restore_pending[win] and api.nvim_win_get_buf(win) ~= welcome.empty() then
+    restore_pending[win] = nil
+  end
   recent[api.nvim_win_get_tabpage(win)] = win
   assign(win, api.nvim_win_get_buf(win))
 end
@@ -972,11 +977,14 @@ end
 
 function M.quit(input)
   local options = vim.json.decode(input)
-  if not quit_input_unchanged(options) or not M.save_layout() then return 0 end
+  local function layout_saved()
+    return M.save_layout() or layout_protected
+  end
+  if not quit_input_unchanged(options) or not layout_saved() then return 0 end
   vim.schedule(function()
     if not quit_input_unchanged(options) then return end
     require("renorm.preview").checkpoint(true)
-    if not quit_input_unchanged(options) or not M.save_layout() then return end
+    if not quit_input_unchanged(options) or not layout_saved() then return end
     if options.discard then pcall(vim.cmd, "qa!") else pcall(vim.cmd.qa) end
   end)
   return 1
@@ -1010,6 +1018,7 @@ end
 function M.save_layout()
   local file = layout_file()
   if not file or restoring or not refreshed then return end
+  if layout_protected then return false end
   local active_window = editor_window()
   local function leaf(win)
     if not api.nvim_win_is_valid(win) then return end
@@ -1022,7 +1031,25 @@ function M.save_layout()
       if ref then refs[#refs + 1] = ref end
     end
     local data = reference(buf) or {}
-    if data.file then data.cursor = api.nvim_win_get_cursor(win) end
+    local pending = restore_pending[win]
+    if pending and not data.file then
+      if api.nvim_buf_is_valid(pending.buf) and vim.bo[pending.buf].buflisted
+          and vim.tbl_contains(members[win] or {}, pending.buf)
+          and buf == welcome.empty() then
+        data = { file = pending.file, cursor = pending.cursor }
+      else
+        restore_pending[win] = nil
+      end
+    elseif pending and data.file then
+      restore_pending[win] = nil
+    end
+    if data.file then
+      if pending and buf == welcome.empty() then
+        data.cursor = pending.cursor
+      else
+        data.cursor = api.nvim_win_get_cursor(win)
+      end
+    end
     data.members = refs
     return { "leaf", data, size and size[1] or api.nvim_win_get_width(win),
       size and size[2] or api.nvim_win_get_height(win), active_window == win }
@@ -1053,15 +1080,32 @@ function M.save_layout()
   return ok
 end
 
+function M.layout_protected()
+  return layout_protected
+end
+
 function M.load_layout(restore_previews)
   local file = layout_file()
   local files = require("renorm.files")
+  if not file or vim.fn.filereadable(file) ~= 1 then
+    files.restore()
+    return
+  end
   local ok, info = pcall(function() return vim.json.decode(table.concat(vim.fn.readfile(file), "\n")) end)
-  if not ok or type(info) ~= "table" then files.restore(); return end
+  if not ok or type(info) ~= "table" then
+    layout_protected = true
+    files.restore()
+    vim.notify("Could not read the saved editor layout. The saved layout was preserved.",
+      vim.log.levels.WARN)
+    return
+  end
   if zoom then unzoom() end
   files.suspend()
   restoring = true
+  layout_protected = false
+  restore_pending = {}
   local active_window
+  local failed_files = {}
   members = {}
   local filetype = require("renorm.filetype")
   local function restore_file(path)
@@ -1086,13 +1130,26 @@ function M.load_layout(restore_previews)
     local kind, data = node[1], node[2]
     if kind == "leaf" then
       local buf = resolve(data)
-      api.nvim_win_set_buf(win, buf or welcome.empty())
+      local load_ok = true
+      if buf then
+        load_ok = pcall(api.nvim_win_set_buf, win, buf)
+      else
+        api.nvim_win_set_buf(win, welcome.empty())
+      end
       members[win] = {}
+      if not load_ok then
+        pcall(api.nvim_win_set_buf, win, welcome.empty())
+        if type(data) == "table" and type(data.file) == "string" and buf then
+          restore_pending[win] = { file = data.file, cursor = data.cursor, buf = buf }
+          failed_files[#failed_files + 1] = data.file
+          members[win][1] = buf
+        end
+      end
       for _, ref in ipairs(type(data.members) == "table" and data.members or {}) do
         local member = resolve(ref)
         if member and not vim.tbl_contains(members[win], member) then table.insert(members[win], member) end
       end
-      if data.cursor and buf then pcall(api.nvim_win_set_cursor, win, data.cursor) end
+      if load_ok and data.cursor and buf then pcall(api.nvim_win_set_cursor, win, data.cursor) end
       if node[3] then pcall(api.nvim_win_set_width, win, node[3]) end
       -- Without a vertical split, setting the window height resizes the command area.
       if vertically_split and node[4] then pcall(api.nvim_win_set_height, win, node[4]) end
@@ -1137,9 +1194,19 @@ function M.load_layout(restore_previews)
   end)
   files.restore(info.tree)
   if restore_previews then require("renorm.preview").restore(info.previews) end
+  if not loaded then
+    layout_protected = true
+  end
   restoring = false
   track(editor_window())
-  if not loaded then vim.notify("Could not restore the editor layout: " .. tostring(load_error), vim.log.levels.WARN) end
+  if failed_files[1] then
+    vim.notify("Some saved files could not be opened: " .. table.concat(failed_files, ", ")
+      .. ". Their tabs and split positions were kept.", vim.log.levels.WARN)
+  end
+  if not loaded then
+    vim.notify("Could not restore the editor layout: " .. tostring(load_error)
+      .. " The saved layout was preserved.", vim.log.levels.WARN)
+  end
   welcome.update()
   sync_later()
 end
@@ -1362,6 +1429,143 @@ local function client_action(action, token, argument)
   if token then dispatch(token) else choose_client(dispatch) end
 end
 
+local split_resize_win, split_resize_ns
+
+local function window_box(win)
+  if not api.nvim_win_is_valid(win) then return end
+  local pos = vim.fn.win_screenpos(win)
+  if not pos or pos[1] == 0 then return end
+  return { row = pos[1], col = pos[2],
+    width = api.nvim_win_get_width(win), height = api.nvim_win_get_height(win) }
+end
+
+local function overlaps(first, first_size, second, second_size)
+  return first <= second + second_size - 1 and second <= first + first_size - 1
+end
+
+local function boundary_window(box, side)
+  local best, best_overlap
+  for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+    if win ~= split_resize_win and main(win) then
+      local other = window_box(win)
+      if other then
+        local match, amount
+        if side == "left" then
+          match = other.col + other.width == box.col - 1
+            and overlaps(other.row, other.height, box.row, box.height)
+          amount = math.min(other.row + other.height, box.row + box.height)
+            - math.max(other.row, box.row)
+        elseif side == "up" then
+          match = other.row + other.height == box.row - 1
+            and overlaps(other.col, other.width, box.col, box.width)
+          amount = math.min(other.col + other.width, box.col + box.width)
+            - math.max(other.col, box.col)
+        end
+        if match and (not best or amount > best_overlap) then
+          best, best_overlap = win, amount
+        end
+      end
+    end
+  end
+  return best
+end
+
+local function move_boundary(win, kind, amount)
+  if not win then return end
+  local fn = kind == "separator" and vim.fn.win_move_separator or vim.fn.win_move_statusline
+  pcall(fn, win, amount)
+end
+
+local function resize_split_step(key)
+  local box = window_box(split_resize_win)
+  if not box then return false end
+  if key == "h" then
+    move_boundary(boundary_window(box, "left"), "separator", -1)
+  elseif key == "H" then
+    move_boundary(boundary_window(box, "left"), "separator", 1)
+  elseif key == "l" then
+    move_boundary(split_resize_win, "separator", 1)
+  elseif key == "L" then
+    move_boundary(split_resize_win, "separator", -1)
+  elseif key == "k" then
+    move_boundary(boundary_window(box, "up"), "statusline", -1)
+  elseif key == "K" then
+    move_boundary(boundary_window(box, "up"), "statusline", 1)
+  elseif key == "j" then
+    move_boundary(split_resize_win, "statusline", 1)
+  elseif key == "J" then
+    move_boundary(split_resize_win, "statusline", -1)
+  else
+    return false
+  end
+  return true
+end
+
+local function stop_split_resize()
+  if not split_resize_win and not split_resize_ns then return end
+  split_resize_win = nil
+  if split_resize_ns then
+    vim.on_key(nil, split_resize_ns)
+    split_resize_ns = nil
+  end
+  pcall(api.nvim_del_augroup_by_name, "RenormSplitResize")
+  vim.cmd.redrawtabline()
+end
+
+function M.exit_resize()
+  stop_split_resize()
+end
+
+local function enter_split_resize()
+  local win = api.nvim_get_current_win()
+  if not main(win) then
+    return vim.notify("Focus an editor split before resizing.", vim.log.levels.INFO)
+  end
+  if zoom then
+    return vim.notify("Exit Split Zoom before resizing splits.", vim.log.levels.INFO)
+  end
+  if #main_windows() < 2 then
+    return vim.notify("Open another split before resizing.", vim.log.levels.INFO)
+  end
+  stop_split_resize()
+  split_resize_win = win
+  local ns = api.nvim_create_namespace("renorm_split_resize")
+  split_resize_ns = ns
+  local group = api.nvim_create_augroup("RenormSplitResize", { clear = true })
+  vim.on_key(function(key)
+    if split_resize_ns ~= ns then return end
+    local name = vim.fn.keytrans(key)
+    if name == "<Esc>" or name == "<C-c>" then
+      stop_split_resize()
+      return ""
+    end
+    if name:find("Mouse", 1, true) or name:find("ScrollWheel", 1, true) then
+      stop_split_resize()
+      return nil
+    end
+    if resize_split_step(name) then return "" end
+    -- Keep the modal state until Esc; do not leak keys into normal mappings.
+    return ""
+  end, ns)
+  api.nvim_create_autocmd({ "WinLeave", "BufLeave", "InsertEnter", "CmdlineEnter" },
+    { group = group, callback = stop_split_resize })
+  api.nvim_create_autocmd("WinClosed", { group = group, callback = function(event)
+    if tonumber(event.match) == split_resize_win then stop_split_resize() end
+  end })
+  vim.cmd.redrawtabline()
+end
+
+local function enter_pane_resize(token)
+  if not workspace then
+    return vim.notify("Pane resizing requires a RenormTerm workspace.", vim.log.levels.WARN)
+  end
+  if not vim.env.ZELLIJ_PANE_ID then
+    return vim.notify("Pane resizing requires a Zellij pane.", vim.log.levels.WARN)
+  end
+  stop_split_resize()
+  client_action("resize_pane", token)
+end
+
 local function cycle(step)
   local target = api.nvim_get_current_win()
   if not main(target) then return end
@@ -1405,6 +1609,8 @@ function M.action(id, token)
     tab_rename = function() M.rename() end,
     tab_menu = function() M.menu(api.nvim_get_current_buf()) end,
     zoom_local = local_zoom,
+    resize_split = enter_split_resize,
+    resize_pane = enter_pane_resize,
     close_split = function() M.merge(false) end,
     only_split = function() M.merge(true) end,
     close_object = function()
@@ -1668,6 +1874,11 @@ local function tab_at(pos)
 end
 
 function M.zoom_indicator()
+  if split_resize_win then
+    local text = vim.o.columns >= 80
+      and "  Split Resize · hjkl/HJKL · Esc " or "  Split Resize · Esc "
+    return { text = text, link = "RenormStatusInactive" }
+  end
   if not zoom then return end
   return { text = "  Split Zoom · lz ", link = "RenormStatusInactive" }
 end
@@ -1899,6 +2110,7 @@ function M.setup()
   end })
   api.nvim_create_autocmd("WinClosed", { callback = function(event)
     local win = tonumber(event.match)
+    restore_pending[win] = nil
     if tab_press and tab_press.context.source == win then cancel_press() end
     if not restoring and (main(win) or members[win]) then
       closed_windows[win] = api.nvim_win_get_tabpage(win)
@@ -1912,6 +2124,9 @@ function M.setup()
     end
   end })
   api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, { callback = function(event)
+    for win, pending in pairs(restore_pending) do
+      if pending.buf == event.buf then restore_pending[win] = nil end
+    end
     local native = native_id(event.buf)
     if native and native_buffers[native] == event.buf then native_buffers[native] = nil end
     local position = vim.fn.index(tab_order, event.buf)

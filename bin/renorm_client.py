@@ -146,10 +146,19 @@ class Client:
                         # This is our unreaped direct child, so its PID cannot be reused.
                         os.kill(self.pid, signal.SIGTERM)
                         continue
+                    if request == b"presize":
+                        # The Layout submenu is already active; the hidden R
+                        # binding switches it to native Pane Resize.
+                        write_all(self.master, b"R")
+                        continue
+                    if request == b"pcancel":
+                        write_all(self.master, b"\x1b")
+                        continue
                     key = {
                         b"popup": b"\x1b[20~", b"left": b"\x1b[15~",
                         b"down": b"\x1b[17~", b"up": b"\x1b[18~",
                         b"right": b"\x1b[21~", b"zoom": b"\x1b[23~",
+                        b"rzpane": b"lS",
                         **PROJECT_KEYS,
                     }.get(request)
                     if key is not None:

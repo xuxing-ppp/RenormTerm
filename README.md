@@ -568,6 +568,8 @@ F8 as a prefix, with double-F8 passthrough.
 | `l Z` | Zoom Pane | Focused pane |
 | `l c` | Close Split and Move Its Tabs | Focused split |
 | `l o` | Keep Only This Split and Merge Tabs | Focused split |
+| `l s` | Resize Split | Focused split |
+| `l S` | Resize Pane | Focused pane |
 | `b b` | Switch Tab | Editor workspace |
 | `b h` / `b Left` | Previous Tab | Editor workspace |
 | `b l` / `b Right` | Next Tab | Editor workspace |

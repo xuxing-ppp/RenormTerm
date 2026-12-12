@@ -8,6 +8,9 @@ ui {
     pane_frames { border_style "heavy"; }
 }
 mouse_hover_effects false
+// Ctrl+wheel belongs to the focused application (TermPDF zoom/scroll);
+// pane resizing stays on the native frame drag.
+mouse_scroll_resize false
 on_force_close "detach"
 on_quit "detach"
 session_serialization false

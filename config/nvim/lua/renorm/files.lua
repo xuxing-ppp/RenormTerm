@@ -787,7 +787,7 @@ local function options(cwd, shell)
   end
   local header = table.concat(toolbar, "   ")
   if shell then
-    local hint = folder and "o open   Esc cancel" or "q cd   o project   Esc cancel"
+    local hint = folder and "o open   Esc cancel" or "q cd   o open project   Esc cancel"
     header = header == "" and hint or hint .. "   " .. header
   end
   return {
