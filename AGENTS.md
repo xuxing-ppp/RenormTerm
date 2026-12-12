@@ -175,6 +175,16 @@ Before starting a long-running test, report:
 
 During prolonged validation, periodically report completed checks, current activity, confirmed failures, and remaining work. Do not wait until the final report to disclose repeated failures or substantial delays.
 
+### Bundled artifacts
+
+Whenever the bundled Zellij popup WASM is rebuilt:
+
+- Update the current `renorm-popup.wasm` SHA-256 in `config/zellij/popup/THIRD_PARTY_NOTICES.txt`.
+- Build and verify a local release artifact before reporting completion:
+  - `python3 -B scripts/package_release.py build --local --output-dir <dir>`
+  - `python3 -B scripts/package_release.py verify <archive>`
+- Do not report completion with a stale WASM notice checksum.
+
 ### Completion and stopping
 
 Once the agreed implementation and validation requirements are satisfied:

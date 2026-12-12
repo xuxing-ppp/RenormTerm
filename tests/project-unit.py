@@ -763,6 +763,35 @@ class TermpdfLaunchTests(unittest.TestCase):
             self.assertEqual(path.stat().st_mode & 0o777, 0o700)
             self.assertTrue((path / "permissions.kdl").is_file())
 
+    def test_unsafe_writable_permission_file_is_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="rt-perm-", dir="/tmp") as directory:
+            path = Path(directory) / "permissions.kdl"
+            path.write_text("granted")
+            path.chmod(0o666)
+            with self.assertRaisesRegex(RuntimeError, "Unsafe plugin permission file"):
+                self.app.private_permission_file(path)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o666)
+
+    def test_readable_permission_file_is_tightened_before_use(self):
+        with tempfile.TemporaryDirectory(prefix="rt-perm-", dir="/tmp") as directory:
+            path = Path(directory) / "permissions.kdl"
+            path.write_text("granted")
+            path.chmod(0o644)
+            self.app.private_permission_file(path)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_symlinked_or_foreign_permission_file_is_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="rt-perm-", dir="/tmp") as directory:
+            target = Path(directory) / "target"
+            target.write_text("granted")
+            link = Path(directory) / "permissions.kdl"
+            link.symlink_to(target)
+            with self.assertRaisesRegex(RuntimeError, "Unsafe plugin permission file"):
+                self.app.private_permission_file(link)
+            with patch.object(self.app.os, "getuid", return_value=os.getuid() + 1):
+                with self.assertRaisesRegex(RuntimeError, "Unsafe plugin permission file"):
+                    self.app.private_permission_file(target)
+
     def test_foreign_or_symlinked_cache_directory_is_rejected(self):
         with tempfile.TemporaryDirectory(prefix="rt-cache-", dir="/tmp") as directory:
             target = Path(directory) / "target"

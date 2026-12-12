@@ -263,6 +263,22 @@ def private_directory(path, label):
         os.chmod(path, 0o700)
 
 
+def private_permission_file(path):
+    """Return an existing private permission file or reject an untrusted one."""
+    info = path.lstat() if os.path.lexists(path) else None
+    if info is None:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError(f"Unsafe plugin permission file: {path}")
+    # A file that was group/other-writable may already have been modified.
+    # Tightening its mode is not enough to make its contents trustworthy.
+    if info.st_mode & 0o022:
+        raise RuntimeError(f"Unsafe plugin permission file: {path}")
+    if info.st_mode & 0o077:
+        os.chmod(path, 0o600)
+    return info
+
+
 def zellij_env(make_runtime=True):
     env = editor_env()
     sockets = host.socket_root(RUNTIME, xdg("XDG_CACHE_HOME", HOME / ".cache"), make_runtime, namespace=STATE)
@@ -351,18 +367,14 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
         quoted_plugin = json.dumps(str(plugin), ensure_ascii=False)
         previous_grant = f"{quoted_plugin} {{ {grant} }}\n"
         new_grant = f"{quoted_plugin} {{ {grant} MessageAndLaunchOtherPlugins; }}\n"
-        info = permissions.lstat() if os.path.lexists(permissions) else None
-        if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()):
-            raise RuntimeError(f"Unsafe plugin permission file: {permissions}")
-        if info is not None and info.st_mode & 0o077:
-            os.chmod(permissions, 0o600)
+        info = private_permission_file(permissions)
         if info is None:
             Manager.write_file(permissions, new_grant)
         else:
             grants = permissions.read_text()
             if grants == previous_grant:
                 Manager.write_file(permissions, new_grant)
-            elif (quoted_plugin not in grants and permissions.stat().st_uid == os.getuid()
+            elif (quoted_plugin not in grants
                   and renorm_deployment.inspect(sys.modules[__name__], {})["owner"] == "renormterm"):
                 # A migrated installation keeps the existing private permission
                 # cache. Grant the bundled plugin at its new versioned path.
