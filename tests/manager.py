@@ -31,6 +31,7 @@ import renorm_maintenance
 import renorm_manager
 import renorm_manager_ui
 import renorm_platform
+import renorm_settings_ui
 import renorm_validation
 
 
@@ -112,9 +113,10 @@ class FakeManager:
         self.calls.append(args)
         if "new-pane" in args:
             self.created += 1
+            argument = args[-1] if args and args[-1] in ("_manager", "_settings") else "_manager"
             self.panes_value = [{
                 "id": 5, "pane_id": "terminal_5", "is_plugin": False, "exited": False,
-                "terminal_command": str(ROOT / "bin/renorm") + " _manager",
+                "terminal_command": str(ROOT / "bin/renorm") + " " + argument,
             }]
             return SimpleNamespace(returncode=0, stdout="terminal_5\n", stderr="")
         if "list-panes" in args:
@@ -229,10 +231,11 @@ class ManagerTests(unittest.TestCase):
             {"id": 4, "terminal_command": str(ROOT / "bin/renorm") + " _manager",
              "is_plugin": False, "exited": True},
         ]
-        found = renorm_manager.manager_pane(panes)
+        found = renorm_manager.internal_pane(panes, argument=renorm_manager.MANAGER_ARGUMENT)
         self.assertEqual(renorm_manager.pane_id(found), "terminal_1")
         self.assertEqual(
-            renorm_manager.pane_id(renorm_manager.manager_pane(panes, {"pane": "terminal_1"})),
+            renorm_manager.pane_id(renorm_manager.internal_pane(
+                panes, {"pane": "terminal_1"}, renorm_manager.MANAGER_ARGUMENT)),
             "terminal_1")
 
     def test_open_workspace_reuses_and_focuses_an_existing_manager(self):
@@ -245,6 +248,33 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(renorm_manager.open_workspace(self.app), 0)
         self.assertEqual(self.manager.created, 0)
         self.assertTrue(self.manager.focused)
+
+    def test_internal_pane_argument_is_independent(self):
+        panes = [
+            {"id": 1, "terminal_command": str(ROOT / "bin/renorm") + " _manager",
+             "is_plugin": False, "exited": False},
+            {"id": 2, "terminal_command": str(ROOT / "bin/renorm") + " _settings",
+             "is_plugin": False, "exited": False},
+        ]
+        self.assertEqual(
+            renorm_manager.pane_id(renorm_manager.internal_pane(
+                panes, argument=renorm_settings_ui.SETTINGS_ARGUMENT)), "terminal_2")
+        self.assertEqual(
+            renorm_manager.pane_id(renorm_manager.internal_pane(
+                panes, argument=renorm_manager.MANAGER_ARGUMENT)), "terminal_1")
+
+    def test_settings_pane_uses_its_own_namespace(self):
+        self.manager.origin_value = "renormterm-abcdef012345"
+        with patch.dict(os.environ, {"ZELLIJ_ORIGIN_PANE_ID": "terminal_1",
+                                     "ZELLIJ_PANE_ID": "1"}, clear=False):
+            renorm_settings_ui.open_settings(self.app)
+            self.assertEqual(self.manager.created, 1)
+            self.manager.focused = False
+            renorm_settings_ui.open_settings(self.app)
+        self.assertEqual(self.manager.created, 1)
+        self.assertTrue(self.manager.focused)
+        self.assertFalse(renorm_manager.record_path(
+            self.app, "renormterm-abcdef012345", "manager").exists())
 
     def test_open_workspace_creates_once_then_reuses(self):
         with patch.dict(os.environ, {"ZELLIJ_ORIGIN_PANE_ID": "terminal_1",

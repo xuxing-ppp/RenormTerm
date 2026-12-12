@@ -94,6 +94,16 @@ then **Ctrl-r t t** to open a shell in the project.
 File search, content search, Git and new terminals start from the project
 root. The tree can browse a different directory without changing that root.
 
+## RenormTerm Settings
+
+Run `renorm settings` from an external terminal, press **Space ,** in Neovim,
+or press **Ctrl-r ,** in the workspace. Inside a workspace Settings opens in a
+floating Zellij pane; externally it runs in the current terminal. The same
+fixed three sections are available in both forms: Appearance, Editor and
+Preview. Stored preferences live in `settings.json` under the XDG configuration
+directory. Runtime `local.lua` overrides and `RENORM_MENU_THEME` are shown as
+read-only when Settings can verify them.
+
 ## RenormTerm Manager
 
 Run `renorm manage` from an external terminal, press **Space m** in Neovim, or
@@ -239,8 +249,8 @@ or **Open in Split** from the tab menu to show a file in both.
 Zellij draws a native frame around every tiled pane: the focused pane uses
 the RenormTerm cyan accent and inactive panes use a low-contrast gray. The
 same cue applies to terminals, the Neovim workspace, and preview panes. The
-frame palette follows the `menu-theme` setting instead of guessing from the
-host terminal; reopen an existing workspace after changing that setting.
+frame palette follows the menu theme instead of guessing from the host
+terminal; reopen an existing workspace after changing that setting.
 Zellij 0.46 cannot hide the frame when only one pane is open, so a single
 pane keeps its border as well. The Neovim pane is titled **Workspace**;
 preview and terminal panes keep their document or terminal names. The terminal
@@ -536,6 +546,7 @@ F8 as a prefix, with double-F8 passthrough.
 | `c v` | Select Python Interpreter | Python buffer |
 | `c d` | Show Diagnostics | File buffer |
 | `m` | Manage |  |
+| `,` | Settings |  |
 | `?` | Keyboard Shortcuts |  |
 | `t t` | New Terminal Tab | Editor workspace |
 | `t r` | New Terminal to the Right | Editor workspace |
@@ -580,6 +591,7 @@ and [document previews](#document-previews) for their local keys.
 | Command | Use it to |
 | --- | --- |
 | `renorm manage` | Open RenormTerm Manager. Use `--direct` to keep it in the current terminal. |
+| `renorm settings` | Open RenormTerm Settings. |
 | `renorm manage upgrade --dry-run` | Review an Application Upgrade. Add `--version VERSION` to choose a release. The private runtime is reused for application-only changes. |
 | `renorm manage rollback --dry-run` | Review switching back to the previous successful managed application. |
 | `renorm manage update --dry-run` | Refresh installed, provisioned runtime dependencies without changing application code. In a checkout, commit local changes first. Add `--only NAME` to refresh a reviewed subset. |

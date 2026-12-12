@@ -17,6 +17,7 @@
     ["c v","python","Select Python Interpreter","Python buffer"],
     ["c d","diagnostics","Show Diagnostics","File buffer"],
     ["m","manager","Manage"],
+    [",","settings","Settings"],
     ["?","help","Keyboard Shortcuts"],
     ["t t","terminal","New Terminal Tab","Editor workspace"],
     ["t r","terminal_right","New Terminal to the Right","Editor workspace"],

@@ -100,6 +100,15 @@ ownership evidence and external Shared installations are protected.
 `renorm manage clean --remove-mason NAME` explicitly requests removal of one
 managed package.
 
+## Settings
+
+RenormTerm Settings is a fixed three-section view over
+`settings.json` in the XDG configuration directory. `renorm_settings` owns
+validation, migration and atomic writes; Neovim reads the same file directly.
+`renorm_settings_ui` draws the page and reuses the Manager updates only for
+the originating workspace. Settings never writes `config.json` or package
+state.
+
 ## Workspace components
 
 | Component | Role |
@@ -125,9 +134,10 @@ independent feature gates even though they share packages.
 Preview settings only change the automatic preview method for binary documents
 and `P`; Typst defaults to Live PDF. Editable text always opens for editing and
 explicit preview commands ignore the settings. Legacy Edit overrides are
-treated as the automatic preview choice. The user-level setting file is
-written atomically under Neovim's state directory so separate workspaces do
-not drop each other's changes.
+treated as the automatic preview choice. User-level preferences share one
+`settings.json` store under the XDG configuration directory. The Python
+settings module is the only writer and writes atomically under an independent
+bounded lock; Neovim reads the same file directly.
 
 One workspace keeps at most one unpinned preview instance. Opening a
 different preview replaces that pane in place through Zellij's in-place

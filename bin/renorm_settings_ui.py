@@ -1,0 +1,568 @@
+"""RenormTerm Settings presentation.
+
+The store, validation and writes live in ``renorm_settings``. This module only
+draws the fixed settings page and keeps the originating workspace in sync when
+an already-running editor can apply a setting immediately.
+"""
+
+import curses
+import json
+import os
+import subprocess as sp
+import sys
+
+import renorm_display
+import renorm_manager
+import renorm_prompt
+import renorm_settings
+import renorm_title
+
+
+SETTINGS_TITLE = "RenormTerm Settings"
+SETTINGS_ARGUMENT = "_settings"
+SECTIONS = (("appearance", "Appearance"), ("editor", "Editor"), ("preview", "Preview"))
+MODE_LABELS = {"pdf": "PDF", "live": "Live PDF", "markdown": "Markdown", "disabled": "Disabled"}
+REFRESH_VALUES = (("change", "On change"), ("save", "On save"))
+
+
+def _session(app):
+    try:
+        return app.manager().origin()
+    except (OSError, RuntimeError, sp.SubprocessError):
+        return None
+
+
+def _remote(app, session, expression):
+    if not session:
+        return None
+    try:
+        value = app.manager().editor(session, expression)
+    except (OSError, RuntimeError, sp.SubprocessError):
+        return None
+    return value
+
+
+class SettingsUI:
+    def __init__(self, app):
+        self.app = app
+        self.config = app.CONFIG
+        self.root = app.ROOT
+        self.session = _session(app)
+        self.remote = None
+        self.remote_error = None
+        self.screen = None
+        self.mouse = None
+        self.prompt = None
+        self.section = 0
+        self.row = 0
+        self.offset = 0
+        self.notice = ""
+        self.notice_role = "hint"
+        self.hits = []
+        self.data = {}
+        self.status = "missing"
+        self.catalog = {}
+        self.env_theme = os.environ.get("RENORM_MENU_THEME")
+        self.defaults = renorm_settings.defaults()
+        try:
+            self.migration = renorm_settings.ensure_migrated(app)
+        except (OSError, RuntimeError, ValueError, ImportError):
+            self.migration = "failed"
+        self.reload()
+        self.query_effective()
+
+    def reload(self):
+        self.data, self.status = renorm_settings.read(self.config, self.root)
+        try:
+            self.catalog = renorm_settings.load_catalog(self.root)
+        except renorm_settings.SettingsError as error:
+            self.catalog = {}
+            self.notice = str(error)
+            self.notice_role = "warning"
+
+    def query_effective(self):
+        value = _remote(
+            self.app, self.session,
+            'luaeval("vim.json.encode(require(\'renorm.settings\').effective())")')
+        if value:
+            try:
+                parsed = json.loads(value)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                self.remote = parsed
+                self.remote_error = None
+                return
+        self.remote = None
+        if self.session:
+            self.remote_error = "The running editor did not report override state."
+        else:
+            self.remote_error = "local.lua overrides cannot be checked outside a workspace."
+
+    def theme(self):
+        if self.env_theme in renorm_settings.THEMES:
+            return self.env_theme
+        value = self.data.get("menu_theme", self.defaults["menu_theme"])
+        return value if value in renorm_settings.THEMES else self.defaults["menu_theme"]
+
+    def read_only(self):
+        return self.migration == "failed" or self.status in ("malformed", "newer")
+
+    def can_reset_all(self):
+        return self.migration != "failed" and self.status != "newer"
+
+    def rows(self):
+        section = SECTIONS[self.section][0]
+        rows = []
+        if section == "appearance":
+            value = self.theme()
+            readonly = self.env_theme in renorm_settings.THEMES
+            rows.append({
+                "kind": "menu_theme", "key": "menu_theme", "label": "Menu theme",
+                "value": value, "options": [("dark", "Dark"), ("light", "Light")],
+                "readonly": readonly,
+                "note": "Environment override (RENORM_MENU_THEME)" if readonly else "",
+            })
+        elif section == "editor":
+            stored_icons = self.data.get("tab_icons", self.defaults["tab_icons"])
+            effective = self._effective("tab_icons")
+            icon_value = effective[0] if effective else stored_icons
+            rows.append({
+                "kind": "tab_icons", "key": "tab_icons", "label": "Tab icons",
+                "value": "on" if icon_value else "off",
+                "options": [("on", "On"), ("off", "Off")],
+                "readonly": bool(effective and effective[1] == "local.lua"),
+                "note": self._override_note("tab_icons", effective),
+            })
+            stored_tabs = self.data.get("temporary_file_tabs", self.defaults["temporary_file_tabs"])
+            rows.append({
+                "kind": "temporary_file_tabs", "key": "temporary_file_tabs",
+                "label": "Temporary file tabs", "value": "on" if stored_tabs else "off",
+                "options": [("on", "On"), ("off", "Off")],
+                "readonly": False,
+                "note": "",
+            })
+        else:
+            for ext in sorted(self.catalog):
+                entry = self.catalog[ext]
+                value = self.data.get("preview_defaults", {}).get(ext, entry["default"])
+                options = [(mode, MODE_LABELS.get(mode, mode)) for mode in entry["modes"]]
+                options.append(("disabled", "Disabled"))
+                rows.append({
+                    "kind": "preview", "ext": ext,
+                    "label": "." + ext + "  " + entry["name"],
+                    "value": value, "options": options, "readonly": False, "note": "",
+                })
+            stored = self.data.get("typst_save_only", self.defaults["typst_save_only"])
+            effective = self._effective("typst_save_only")
+            rows.append({
+                "kind": "typst_save_only", "key": "typst_save_only",
+                "label": "Typst live-preview refresh",
+                "value": "save" if (effective[0] if effective else stored) else "change",
+                "options": list(REFRESH_VALUES),
+                "readonly": bool(effective and effective[1] == "local.lua"),
+                "note": self._override_note("typst_save_only", effective),
+            })
+        return rows
+
+    def _effective(self, key):
+        if self.remote and isinstance(self.remote.get(key), dict):
+            entry = self.remote[key]
+            value = bool(entry.get("value"))
+            return value, entry.get("source", "unavailable"), bool(entry.get("stored", value))
+        return None
+
+    def _override_note(self, key, effective):
+        if effective:
+            value, source, stored = effective
+            if source == "local.lua":
+                return "local.lua override"
+            if stored != value:
+                if key == "typst_save_only":
+                    return "stored " + ("save" if stored else "change")
+                return "stored " + ("On" if stored else "Off")
+            return ""
+        if self.session:
+            return "override state unavailable"
+        return "local.lua overrides cannot be checked outside a workspace"
+
+    def _value_index(self, row):
+        values = [value for value, _ in row["options"]]
+        try:
+            return values.index(row["value"])
+        except ValueError:
+            return 0
+
+    def _change(self, row, step=1):
+        if self.read_only() or row["readonly"]:
+            return
+        values = [value for value, _ in row["options"]]
+        index = self._value_index(row)
+        value = values[(index + step) % len(values)]
+        self._save(row, value)
+
+    def _save(self, row, value):
+        self.notice = ""
+        self.notice_role = "hint"
+        try:
+            if row["kind"] == "menu_theme":
+                renorm_settings.set_value(self.config, self.root, "menu_theme", value)
+            elif row["kind"] == "tab_icons":
+                enabled = value == "on"
+                renorm_settings.set_value(self.config, self.root, "tab_icons", enabled)
+                self._apply('luaeval("require(\'renorm.settings\').apply_tab_icons(%s)")'
+                            % ("true" if enabled else "false"))
+            elif row["kind"] == "temporary_file_tabs":
+                enabled = value == "on"
+                renorm_settings.set_value(self.config, self.root,
+                                          "temporary_file_tabs", enabled)
+                if not enabled:
+                    self._apply('luaeval("require(\'renorm.file_tabs\').promote_all()")')
+            elif row["kind"] == "typst_save_only":
+                renorm_settings.set_value(self.config, self.root,
+                                          "typst_save_only", value == "save")
+            elif row["kind"] == "preview":
+                renorm_settings.set_preview(self.config, self.root, row["ext"], value)
+            if self.notice_role != "warning":
+                self.notice = "Saved"
+                self.notice_role = "title"
+        except (OSError, renorm_settings.SettingsError) as error:
+            self.notice = str(error) or "Could not update settings"
+            self.notice_role = "warning"
+            return
+        self.reload()
+        if row["kind"] == "menu_theme":
+            self._refresh_theme()
+        self.query_effective()
+        key = row.get("key")
+        state = self._effective(key) if key else None
+        if self.notice_role != "warning":
+            if key in ("tab_icons", "typst_save_only") and self.remote is None:
+                self.notice = "Saved; active overrides could not be verified."
+            elif state and state[1] == "local.lua":
+                self.notice = "Stored; the local.lua override remains active."
+
+    def _apply(self, expression):
+        if not self.session:
+            return
+        if _remote(self.app, self.session, expression) is None:
+            self.notice = "Saved; the running editor could not apply it."
+            self.notice_role = "warning"
+
+    def _refresh_theme(self):
+        if self.screen is not None:
+            self.prompt = renorm_prompt.Prompt(self.screen, self.theme(), mouse=self.mouse)
+
+    def _apply_reset_icons(self):
+        state = self._effective("tab_icons")
+        if self.session and state and state[1] != "local.lua":
+            self._apply('luaeval("require(\'renorm.settings\').apply_tab_icons(true)")')
+
+    def _reset_current(self):
+        if self.read_only():
+            return
+        rows = self.rows()
+        if not rows:
+            return
+        row = rows[min(self.row, len(rows) - 1)]
+        if row["readonly"]:
+            self.notice = "This setting is overridden for the current session"
+            self.notice_role = "warning"
+            return
+        try:
+            if row["kind"] == "preview":
+                renorm_settings.set_preview(self.config, self.root, row["ext"], "default")
+            else:
+                renorm_settings.reset_key(self.config, self.root, row["key"])
+            self.notice = "Reset"
+            self.notice_role = "title"
+        except (OSError, renorm_settings.SettingsError) as error:
+            self.notice = str(error)
+            self.notice_role = "warning"
+            return
+        self.reload()
+        self._refresh_theme()
+        self.query_effective()
+        if row["kind"] == "tab_icons":
+            self._apply_reset_icons()
+
+    def _reset_section(self):
+        if self.read_only():
+            return
+        try:
+            renorm_settings.reset_section(self.config, self.root, SECTIONS[self.section][0])
+            self.notice = "Section reset"
+            self.notice_role = "title"
+        except (OSError, renorm_settings.SettingsError) as error:
+            self.notice = str(error)
+            self.notice_role = "warning"
+            return
+        self.reload()
+        self._refresh_theme()
+        self.query_effective()
+        if SECTIONS[self.section][0] == "editor":
+            self._apply_reset_icons()
+
+    def _reset_all(self):
+        if not self.can_reset_all():
+            return
+        try:
+            renorm_settings.reset_all(self.config, self.root,
+                                      force=self.status == "malformed")
+            self.notice = "All settings reset"
+            self.notice_role = "title"
+        except (OSError, renorm_settings.SettingsError) as error:
+            self.notice = str(error)
+            self.notice_role = "warning"
+            return
+        self.reload()
+        self.query_effective()
+        self._refresh_theme()
+        self._apply_reset_icons()
+        icons = self._effective("tab_icons")
+        typst = self._effective("typst_save_only")
+        if self.notice_role != "warning":
+            if (self.env_theme in renorm_settings.THEMES
+                    or (icons and icons[1] == "local.lua")
+                    or (typst and typst[1] == "local.lua")):
+                self.notice = "Stored values reset; active overrides still apply."
+            elif self.session and self.remote is None:
+                self.notice = "Stored values reset; override state could not be checked."
+
+    def _reset_dialog(self):
+        if self.migration == "failed":
+            self.notice = "Legacy settings could not be migrated; Settings is read-only."
+            self.notice_role = "warning"
+            return
+        if self.status == "newer":
+            self.notice = "Newer settings are read-only"
+            self.notice_role = "warning"
+            return
+        if self.status == "malformed":
+            choice = self.prompt.confirm(
+                "Reset damaged settings?",
+                [("confirm", "Yes"), ("cancel", "No")], "cancel", ("confirm",))
+            if choice == "confirm":
+                self._reset_all()
+            return
+        choice = self.prompt.confirm(
+            "Reset stored settings",
+            [("current", "Current setting"), ("section", "Current section"),
+             ("all", "All settings")],
+            "current", ("all",))
+        if choice == "current":
+            self._reset_current()
+        elif choice == "section":
+            self._reset_section()
+        elif choice == "all":
+            self._reset_all()
+
+    def _handle(self, key):
+        rows = self.rows()
+        if key in ("\x1b", "q", "\x03", renorm_prompt.ESCAPE):
+            return True
+        if key in ("1", "2", "3"):
+            self.section = int(key) - 1
+            self.row = 0
+            return False
+        if key in (curses.KEY_UP, "k"):
+            self.row = max(0, self.row - 1)
+        elif key in (curses.KEY_DOWN, "j"):
+            self.row = min(max(0, len(rows) - 1), self.row + 1)
+        elif key == curses.KEY_HOME:
+            self.row = 0
+        elif key == curses.KEY_END:
+            self.row = max(0, len(rows) - 1)
+        elif key == "\t":
+            self.section = (self.section + 1) % len(SECTIONS)
+            self.row = 0
+        elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, "h", "l", "\n", "\r",
+                     curses.KEY_ENTER, " "):
+            if rows:
+                row = rows[min(self.row, len(rows) - 1)]
+                if row["kind"] in ("tab_icons", "temporary_file_tabs") and key in (
+                        "\n", "\r", curses.KEY_ENTER, " "):
+                    self._change(row)
+                else:
+                    self._change(row, -1 if key in (curses.KEY_LEFT, "h") else 1)
+        elif key == "r":
+            if self.read_only():
+                self.notice = "Read-only settings"
+                self.notice_role = "warning"
+            else:
+                self._reset_current()
+        elif key == "R":
+            self._reset_dialog()
+        elif key == curses.KEY_MOUSE:
+            self._mouse()
+        return False
+
+    def _mouse(self):
+        try:
+            _, x, y, _, event = self.mouse.getmouse()
+        except curses.error:
+            return
+        if not event & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
+            return
+        for top, bottom, left, right, action in self.hits:
+            if top <= y < bottom and left <= x < right:
+                action(x)
+                return
+
+    def _draw(self):
+        prompt = self.prompt
+        if prompt is None or not prompt.frame(SETTINGS_TITLE):
+            return
+        height, width = prompt.height, prompt.width
+        self.hits = []
+        narrow = width < 72
+        y = 1
+        content_x = 2
+        if narrow:
+            x = 2
+            for index, (_, name) in enumerate(SECTIONS):
+                text = f"{index + 1} {name}"
+                prompt.put(y, x, text, "selected" if index == self.section else "hint")
+                self.hits.append((y, y + 1, x, x + renorm_display.display_width(text),
+                                  lambda _x, index=index: self._select_section(index)))
+                x += renorm_display.display_width(text) + 3
+            y += 1
+        else:
+            nav_width = 18
+            for index, (_, name) in enumerate(SECTIONS):
+                role = "selected" if index == self.section else "body"
+                prompt.put(y + index, 2, ("› " if index == self.section else "  ") + name, role)
+                self.hits.append((y + index, y + index + 1, 2, 2 + nav_width,
+                                  lambda _x, index=index: self._select_section(index)))
+            content_x = nav_width + 2
+        section_name = SECTIONS[self.section][1]
+        rows = self.rows()
+        selected = min(self.row, max(0, len(rows) - 1))
+        self.row = selected
+        title = section_name
+        if rows:
+            title += " › " + ("Preview defaults" if rows[selected]["kind"] == "preview"
+                              else rows[selected]["label"])
+        prompt.put(y, content_x, renorm_display.clip(title, width - content_x - 2), "title")
+        y += 2
+        bottom = height - 3
+        # One line per row plus the choice line below the selection.
+        capacity = max(1, bottom - y - 1)
+        offset = self.offset
+        if selected < offset:
+            offset = selected
+        elif selected >= offset + capacity:
+            offset = selected - capacity + 1
+        offset = max(0, min(offset, max(0, len(rows) - 1)))
+        self.offset = offset
+        for index in range(offset, min(len(rows), offset + capacity)):
+            row = rows[index]
+            active = index == selected
+            role = "selected" if active else "body"
+            mark = "› " if active else "  "
+            value = next(label for value, label in row["options"] if value == row["value"])
+            note = row.get("note", "")
+            prefix = mark + row["label"]
+            suffix = value + (("  ·  " + note) if note else "")
+            room = max(1, width - content_x - 4)
+            left = renorm_display.clip(prefix, room)
+            gap = max(2, room - renorm_display.display_width(left)
+                      - renorm_display.display_width(suffix))
+            prompt.put(y, content_x, left, role)
+            prompt.put(y, content_x + renorm_display.display_width(left) + gap,
+                       renorm_display.clip(suffix, max(1, room - renorm_display.display_width(left) - gap)),
+                       role if not note else "hint")
+            self.hits.append((y, y + 1, content_x, width - 2,
+                              lambda _x, index=index: self._select_row(index)))
+            y += 1
+            if active:
+                line = "   ".join(
+                    ("(•) " if value == row["value"] else "( ) ") + label
+                    for value, label in row["options"])
+                prompt.put(y, content_x + 2, renorm_display.clip(line, width - content_x - 4),
+                           "hint" if row["readonly"] else "body")
+                x = content_x + 2
+                for value, label in row["options"]:
+                    text = ("(•) " if value == row["value"] else "( ) ") + label
+                    self.hits.append((y, y + 1, x, x + renorm_display.display_width(text),
+                                      lambda _x, row=row, value=value:
+                                      self._mouse_value(row, value)))
+                    x += renorm_display.display_width(text) + 3
+                y += 1
+        hints = "↑↓ Move  ←→ Change  Enter Select  r Reset  R Reset…  Esc Close"
+        if self.migration == "failed":
+            hints = "Read-only  Esc Close"
+        elif self.read_only():
+            hints = "Read-only  " + ("Reset all unavailable" if self.status == "newer"
+                                     else "R Reset all") + "  Esc Close"
+        prompt.put(height - 2, 2, renorm_display.clip(hints, width - 20), "hint")
+        if self.notice:
+            prompt.put(height - 2, max(2, width - renorm_display.display_width(self.notice) - 2),
+                       self.notice, self.notice_role)
+        if self.migration == "failed":
+            prompt.put(height - 3, 2, "Legacy settings could not be migrated; Settings is read-only.",
+                       "warning")
+        elif self.status == "malformed":
+            prompt.put(height - 3, 2, "Settings are damaged; reset all to recover.", "warning")
+        elif self.status == "newer":
+            prompt.put(height - 3, 2, "Settings were written by a newer version.", "warning")
+        elif self.remote_error:
+            prompt.put(height - 3, 2, renorm_display.clip(self.remote_error, width - 4), "hint")
+        prompt.screen.refresh()
+
+    def _select_section(self, index):
+        self.section = index
+        self.row = 0
+
+    def _select_row(self, index):
+        self.row = index
+
+    def _mouse_value(self, row, value):
+        if not self.read_only() and not row["readonly"]:
+            self._save(row, value)
+
+    def _main(self, screen):
+        self.screen = screen
+        screen.keypad(True)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        self.mouse = renorm_prompt.MouseInput(screen)
+        self.prompt = renorm_prompt.Prompt(screen, self.theme(), mouse=self.mouse)
+        try:
+            self.mouse.enable(True)
+            redraw = True
+            while True:
+                if redraw:
+                    self._draw()
+                redraw = True
+                try:
+                    key = self.mouse.read()
+                except curses.error:
+                    continue
+                if self._handle(key):
+                    break
+        finally:
+            self.mouse.enable(False)
+
+    def run(self):
+        return renorm_prompt.terminal_ui(self._main)
+
+
+def run_ui(app):
+    renorm_title.set_title("RenormTerm | Settings")
+    return SettingsUI(app).run()
+
+
+def run(app):
+    if not sys.stdin.isatty():
+        raise RuntimeError("A terminal is required for RenormTerm Settings")
+    if _session(app):
+        return open_settings(app)
+    return run_ui(app)
+
+
+def open_settings(app):
+    return renorm_manager.open_workspace(
+        app, argument=SETTINGS_ARGUMENT, title=SETTINGS_TITLE, namespace="settings")

@@ -3,6 +3,7 @@ local workspace = require("renorm.workspace")
 local filetype = require("renorm.filetype")
 local features = require("renorm.features")
 local settings = require("renorm.preview_settings")
+local preferences = require("renorm.settings")
 local sync = require("renorm.sync")
 local instances = {}
 local exports = {}
@@ -1116,7 +1117,7 @@ function M.open(path, mode, record)
     return current
   end
   local events = { "BufReadPost", "BufWritePost" }
-  if not vim.g.renorm_typst_save_only then vim.list_extend(events, { "TextChanged", "TextChangedI" }) end
+  if not preferences.typst_save_only() then vim.list_extend(events, { "TextChanged", "TextChangedI" }) end
   vim.api.nvim_create_autocmd(events, { group = current.group, pattern = "*.typ",
     callback = function(event)
       -- Tinymist resolves imports, but it only exports when asked. Refresh for

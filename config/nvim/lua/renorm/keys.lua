@@ -65,6 +65,13 @@ local actions = {
     end
     vim.fn.jobstart({ vim.env.RENORM_ENTRY, "_manager-open" }, { detach = true })
   end,
+  settings = function()
+    if not vim.env.RENORM_ENTRY then
+      vim.notify("RenormTerm Settings is unavailable outside RenormTerm", vim.log.levels.WARN)
+      return
+    end
+    vim.fn.jobstart({ vim.env.RENORM_ENTRY, "_settings-open" }, { detach = true })
+  end,
 }
 local conditions = {
   format = main_file,
@@ -122,7 +129,8 @@ local function help()
     local keys = vim.list_extend({ entry[1] }, type(entry[5]) == "table" and entry[5] or {})
     lines[#lines + 1] = ("%-16s %s"):format(table.concat(keys, " / "), description(entry))
   end
-  vim.list_extend(lines, { "", "Press Ctrl-r or F8 twice to pass it through.", "",
+  vim.list_extend(lines, { "", "Space , or renorm settings opens RenormTerm Settings.", "",
+    "Press Ctrl-r or F8 twice to pass it through.", "",
     "Detach keeps the workspace running. With multiple clients, use Ctrl-r or enabled F8 on your connection.",
     "In an editor split, :q and :close move its tabs. The last editor split stays open.",
     ":wq saves first. :only merges editor splits. :bd closes a file tab. :qa exits the editor.", "", "File tree" })

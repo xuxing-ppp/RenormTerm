@@ -48,6 +48,11 @@ require("lazy").setup({
 })
 if vim.env.RENORM_BOOTSTRAP ~= "1" then
   local overrides = vim.fn.fnamemodify(vim.fn.stdpath("config"), ":h") .. "/local.lua"
-  if vim.fn.filereadable(overrides) == 1 then dofile(overrides) end
+  if vim.fn.filereadable(overrides) == 1 then
+    local settings = require("renorm.settings")
+    settings.begin_override()
+    dofile(overrides)
+    settings.end_override()
+  end
   require("renorm.editor").setup()
 end

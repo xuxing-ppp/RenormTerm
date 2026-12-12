@@ -520,6 +520,76 @@ class ManagerZellijTests(unittest.TestCase):
             lambda: "Categories" not in self._screen_text(pane), timeout=5),
             self._screen_text(pane))
 
+    def test_settings_pane_focus_duplicate_and_close(self):
+        result = self.cli("_zellij", "attach", "--create-background", self.session)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.client = Frontend([self.entry, "_zellij", "attach", self.session],
+                               self.env, cwd=str(self.project))
+        time.sleep(0.8)
+        self.client.drain()
+        self.assertEqual(self.cli("_zellij", "--session", self.session, "action", "new-pane",
+                                  "--cwd", str(self.project)).returncode, 0)
+        origin = self.wait_for(lambda: next(
+            (pane for pane in self.panes() if not pane.get("is_plugin")), None))
+        self.assertIsNotNone(origin)
+        attached = self.wait_for(lambda: self.clients() or None)
+        self.assertIsNotNone(attached)
+        origin_id = attached[0]["pane"]
+        env = dict(self.env, ZELLIJ_SESSION_NAME=self.session,
+                   ZELLIJ_PANE_ID=origin_id.removeprefix("terminal_"),
+                   ZELLIJ_ORIGIN_PANE_ID=origin_id)
+        result = subprocess.run([self.entry, "_settings-open"], env=env, text=True,
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        settings = self.wait_for(lambda: next(
+            (pane for pane in self.panes()
+             if "_settings" in (pane.get("terminal_command") or "")), None))
+        self.assertIsNotNone(settings)
+        settings_id = f"terminal_{settings['id']}"
+        time.sleep(0.8)
+        screen = self.cli("_zellij", "--session", self.session, "action",
+                          "dump-screen", "--pane-id", settings_id, "--full")
+        self.assertEqual(screen.returncode, 0)
+        self.assertIn("RenormTerm Settings", screen.stdout)
+        second = subprocess.run([self.entry, "_settings-open"], env=env, text=True,
+                                capture_output=True, timeout=20)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        panes = [pane for pane in self.panes()
+                 if "_settings" in (pane.get("terminal_command") or "")]
+        self.assertEqual(len(panes), 1)
+        result = subprocess.run([self.entry, "_manager-open"], env=env, text=True,
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manager = self.wait_for(lambda: next(
+            (pane for pane in self.panes()
+             if "_manager" in (pane.get("terminal_command") or "")), None))
+        self.assertIsNotNone(manager)
+        manager_id = f"terminal_{manager['id']}"
+        self.assertEqual(self.cli("_zellij", "--session", self.session, "action",
+                                  "close-pane", "--pane-id", settings_id).returncode, 0)
+        self.assertTrue(self.wait_for(lambda: any(
+            pane.get("id") == manager["id"] for pane in self.panes())))
+        result = subprocess.run([self.entry, "_settings-open"], env=env, text=True,
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        settings = self.wait_for(lambda: next(
+            (pane for pane in self.panes()
+             if "_settings" in (pane.get("terminal_command") or "")), None))
+        self.assertIsNotNone(settings)
+        self.assertEqual(self.cli("_zellij", "--session", self.session, "action",
+                                  "close-pane", "--pane-id", manager_id).returncode, 0)
+        self.assertTrue(self.wait_for(lambda: any(
+            pane.get("id") == settings["id"] for pane in self.panes())))
+        self.assertEqual(self.cli("_zellij", "--session", self.session, "action",
+                                  "close-pane", "--pane-id", f"terminal_{settings['id']}").returncode, 0)
+        restored = self.wait_for(lambda: next(
+            (row for row in self.clients() if row["pane"] == origin_id), None))
+        self.assertIsNotNone(restored)
+        self.assertEqual([pane for pane in self.panes()
+                          if "_settings" in (pane.get("terminal_command") or "")], [])
+        store = self.base / "state/renormterm/managed"
+        self.assertEqual(list(store.glob("settings*.json")), [])
+
     def test_manager_pane_focus_duplicate_and_restore(self):
         result = self.cli("_zellij", "attach", "--create-background", self.session)
         self.assertEqual(result.returncode, 0, result.stderr)

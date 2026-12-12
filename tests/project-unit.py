@@ -60,6 +60,8 @@ class ShortcutTests(unittest.TestCase):
         self.assertNotIn('"renorm-popup" "stop"', keys)
         self.assertNotIn('bind "F8" { SwitchToMode "Pane";',
                          renorm_keys.bindings(data, "renorm", "workspace", "client"))
+        self.assertIn('bind "," { SwitchToMode "Normal"; Run "renorm" "_manage" "shortcut:settings"',
+                      keys)
         self.assertIn("s  Save Current File", hints["RenameTab"])
         self.assertIn("l/Right  Focus Right", hints["Resize"])
         self.assertEqual(set(hints), set(renorm_keys.MODES.values()))

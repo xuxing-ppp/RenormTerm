@@ -15,18 +15,28 @@ local pandoc_formats = {
   html = "html", htm = "html", rst = "rst", tex = "latex", org = "org", rtf = "rtf", csv = "csv",
 }
 local pandoc_text = { html = true, htm = true, rst = true, tex = true, org = true, rtf = true, csv = true }
-local format_names = {
-  docx = "Word document", pptx = "PowerPoint presentation", odt = "OpenDocument text",
-  epub = "EPUB book", xlsx = "Excel spreadsheet", md = "Markdown document",
-  markdown = "Markdown document", typ = "Typst document", html = "HTML document",
-  htm = "HTML document", rst = "reStructuredText document", tex = "LaTeX document",
-  org = "Org document", rtf = "Rich Text document", csv = "CSV table",
-}
-local category_names = {
-  image = "Image", pdf = "PDF", document = "Document", spreadsheet = "Spreadsheet",
-  markdown = "Markdown", watch = "Typst", text = "Pandoc text",
-}
 local typst_readers = {}
+local catalog
+
+local function catalog_path()
+  local config = vim.env.RENORM_CONFIG
+  if config and config ~= "" then return config .. "/preview-formats.json" end
+  local source = debug.getinfo(1, "S").source:sub(2)
+  return vim.fn.fnamemodify(source, ":p:h:h:h") .. "/preview-formats.json"
+end
+
+local function formats_catalog()
+  if catalog then return catalog end
+  local path = catalog_path()
+  local ok, data = pcall(function()
+    return vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
+  end)
+  if not ok or type(data) ~= "table" or data.version ~= 1 or type(data.formats) ~= "table" then
+    error("Preview format catalog is unavailable: " .. path)
+  end
+  catalog = data.formats
+  return catalog
+end
 
 function M.classify(path)
   local stat = vim.uv.fs_stat(path)
@@ -118,39 +128,38 @@ local function settings_kind(ext)
   return kind
 end
 
-function M.default_mode(ext)
+local function settings_entry(ext)
   ext = ext:lower()
   local kind = settings_kind(ext)
   if not kind then return end
-  local automatic = backend(kind, ext, "auto")
-  if automatic == "watch" then return "live" end
-  return automatic
+  return kind, formats_catalog()[ext]
+end
+
+function M.default_mode(ext)
+  local kind, entry = settings_entry(ext)
+  if not kind or not entry then return end
+  return entry.default
 end
 
 function M.modes(ext)
-  ext = ext:lower()
-  local kind = settings_kind(ext)
-  if not kind then return end
+  local kind, entry = settings_entry(ext)
+  if not kind or not entry then return end
   local modes = { disabled = true }
-  if backend(kind, ext, "pdf") then modes.pdf = true end
-  if backend(kind, ext, "live") then modes.live = true end
-  if backend(kind, ext, "markdown") then modes.markdown = true end
+  for _, mode in ipairs(entry.modes or {}) do modes[mode] = true end
   return modes
 end
 
 function M.formats()
-  local seen, result = {}, {}
-  local function consider(ext)
+  local entries = formats_catalog()
+  local result = {}
+  for ext, entry in pairs(entries) do
     ext = ext:lower()
-    if seen[ext] then return end
-    seen[ext] = true
-    local modes = M.modes(ext)
-    if not modes then return end
-    local kind = kind_for_ext(ext)
-    result[#result + 1] = { ext = ext, kind = kind, name = format_names[ext] or category_names[kind],
-      modes = modes, default = M.default_mode(ext) }
+    local kind = settings_kind(ext)
+    if kind then
+      result[#result + 1] = { ext = ext, kind = kind, name = entry.name,
+        modes = M.modes(ext), default = entry.default }
+    end
   end
-  for ext in pairs(pandoc_formats) do consider(ext) end
   table.sort(result, function(a, b) return a.ext < b.ext end)
   return result
 end

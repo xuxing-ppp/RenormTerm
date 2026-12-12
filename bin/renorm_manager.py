@@ -99,16 +99,16 @@ def file_lock(path, *, blocking=True):
         os.close(fd)
 
 
-def record_path(app, session=None):
+def record_path(app, session=None, namespace="manager"):
     store = manager_store(app)
     if not session:
-        return store / "manager.json"
+        return store / f"{namespace}.json"
     tag = hashlib.sha256(session.encode()).hexdigest()[:16]
-    return store / f"manager-{tag}.json"
+    return store / f"{namespace}-{tag}.json"
 
 
-def read_record(app, session=None):
-    path = record_path(app, session)
+def read_record(app, session=None, namespace="manager"):
+    path = record_path(app, session, namespace)
     try:
         if path.is_symlink():
             return None
@@ -140,9 +140,9 @@ def process_live(pid):
     return True
 
 
-def clear_record(app, pid=None, session=None):
-    path = record_path(app, session)
-    data = read_record(app, session)
+def clear_record(app, pid=None, session=None, namespace="manager"):
+    path = record_path(app, session, namespace)
+    data = read_record(app, session, namespace)
     try:
         if data is None or (pid is not None and data.get("pid") != pid):
             return
@@ -151,7 +151,7 @@ def clear_record(app, pid=None, session=None):
         pass
 
 
-def write_record(app, session, pane):
+def write_record(app, session, pane, namespace="manager"):
     data = {
         "version": 1,
         "pid": os.getpid(),
@@ -160,16 +160,16 @@ def write_record(app, session, pane):
         "pane": pane,
         "revision": revision(app),
     }
-    app.manager().write_file(record_path(app, session),
+    app.manager().write_file(record_path(app, session, namespace),
                              json.dumps(data, indent=2) + "\n")
 
 
-def stale_record(app, session=None):
-    data = read_record(app, session)
+def stale_record(app, session=None, namespace="manager"):
+    data = read_record(app, session, namespace)
     if data is None:
         return None
     if not process_live(data["pid"]):
-        clear_record(app, data["pid"], session)
+        clear_record(app, data["pid"], session, namespace)
         return None
     return data
 
@@ -189,18 +189,18 @@ def terminal_parts(pane):
         return command.split()
 
 
-def is_manager_pane(pane):
+def is_internal_pane(pane, argument=MANAGER_ARGUMENT):
     """Match the exact internal argument, not a title or a substring."""
     if pane.get("is_plugin") or pane.get("exited"):
         return False
     parts = terminal_parts(pane)
-    if MANAGER_ARGUMENT not in parts:
+    if argument not in parts:
         return False
     return any(Path(part).name == "renorm" or part.endswith("/bin/renorm") for part in parts)
 
 
-def manager_pane(panes, record=None):
-    candidates = [pane for pane in panes or [] if is_manager_pane(pane)]
+def internal_pane(panes, record=None, argument=MANAGER_ARGUMENT):
+    candidates = [pane for pane in panes or [] if is_internal_pane(pane, argument)]
     if not candidates:
         return None
     if record:
@@ -324,36 +324,37 @@ def workspace_path(app, session):
         return Path(record["path"])
 
 
-def open_workspace(app, session=None):
-    """Open exactly one floating Manager pane in the current workspace."""
+def open_workspace(app, session=None, *, argument=MANAGER_ARGUMENT,
+                   title=MANAGER_TITLE, namespace="manager"):
+    """Open exactly one floating internal pane in the current workspace."""
     manager = app.manager()
     session = session or manager.origin()
     if not session:
-        raise RuntimeError("RenormTerm Manager can only open a pane inside a RenormTerm workspace")
+        raise RuntimeError("RenormTerm can only open this pane inside a RenormTerm workspace")
     manager.private(manager.store)
-    with file_lock(manager.store / "manager-open.lock"):
+    with file_lock(manager.store / f"{namespace}-open.lock"):
         panes = manager.panes(session)
         if panes is None:
             raise RuntimeError(f"Could not query workspace: {session}")
-        existing = manager_pane(panes, stale_record(app, session))
+        existing = internal_pane(panes, stale_record(app, session, namespace), argument)
         if existing is not None:
             if focus_manager(manager, session, existing):
                 return 0
-            raise RuntimeError("The existing RenormTerm Manager pane could not be focused")
-        record = stale_record(app, session)
+            raise RuntimeError("The existing RenormTerm pane could not be focused")
+        record = stale_record(app, session, namespace)
         if record and record.get("pane") not in {pane_id(pane) for pane in panes}:
-            clear_record(app, session=session)
+            clear_record(app, session=session, namespace=namespace)
         cwd = workspace_path(app, session)
         try:
             result = _run_zellij(
                 manager, session, "action", "new-pane", "--floating",
                 "--width", "100%", "--height", "100%", "--close-on-exit",
-                "--name", MANAGER_TITLE, "--no-focus", "--cwd", str(cwd),
-                "--", str(Path(app.ROOT) / "bin/renorm"), MANAGER_ARGUMENT)
+                "--name", title, "--no-focus", "--cwd", str(cwd),
+                "--", str(Path(app.ROOT) / "bin/renorm"), argument)
         except (OSError, sp.SubprocessError) as error:
-            raise RuntimeError(f"Could not open RenormTerm Manager: {error}") from error
+            raise RuntimeError(f"Could not open {title}: {error}") from error
         if result.returncode:
-            raise RuntimeError(result.stderr.strip() or "Could not open RenormTerm Manager")
+            raise RuntimeError(result.stderr.strip() or f"Could not open {title}")
         created = None
         for token in result.stdout.split():
             if re.fullmatch(r"terminal_\d+", token):
@@ -362,14 +363,14 @@ def open_workspace(app, session=None):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             panes = manager.panes(session) or []
-            existing = manager_pane(panes, {"pane": created} if created else None)
+            existing = internal_pane(panes, {"pane": created} if created else None, argument)
             if existing is not None:
                 break
             time.sleep(0.05)
         if existing is None:
-            raise RuntimeError("The RenormTerm Manager pane was not created")
+            raise RuntimeError(f"The {title} pane was not created")
         if not focus_manager(manager, session, existing):
-            raise RuntimeError("RenormTerm Manager opened, but its pane could not be focused")
+            raise RuntimeError(f"{title} opened, but its pane could not be focused")
         return 0
 
 

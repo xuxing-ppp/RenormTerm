@@ -22,6 +22,8 @@ bin/renorm_platform.py
 bin/renorm_process.py
 bin/renorm_prompt.py
 bin/renorm_python.py
+bin/renorm_settings.py
+bin/renorm_settings_ui.py
 bin/renorm_test.py
 bin/renorm_test_linux.py
 bin/renorm_tinymist_sync.py
@@ -59,6 +61,7 @@ config/nvim/lua/renorm/truncate.lua
 config/nvim/lua/renorm/welcome.lua
 config/nvim/lua/renorm/workspace.lua
 config/nvim/markdown-preview.lua
+config/nvim/preview-formats.json
 config/shell/init.bash
 config/shell/init.zsh
 config/shell/rc.bash

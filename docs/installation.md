@@ -463,8 +463,13 @@ uncommitted edits remain under the developer's control.
 
 ## Local settings
 
-With the default XDG paths, add the following to
-`~/.config/renormterm/local.lua` to update Typst Live Preview on save.
+Open RenormTerm Settings with `renorm settings`, **Space ,** or **Ctrl-r ,**.
+The fixed Appearance, Editor and Preview sections are also available outside a
+workspace. Stored preferences live in
+`${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/settings.json`.
+
+Persisted settings and `local.lua` overrides remain distinct. The following
+overrides Typst Live Preview to update on save:
 
 ```lua
 vim.g.renorm_typst_save_only = true
@@ -472,9 +477,7 @@ vim.g.renorm_typst_save_only = true
 
 Tab icons are enabled by default. Run `:IdeTabIcons off` to use the text
 fallback, where persistent terminals have a `[P]` prefix; the bare command
-toggles. The choice is stored in `tab-icons` in this configuration directory
-and is applied immediately and on future launches. `vim.g.renorm_tab_icons`
-in `local.lua` overrides the stored value:
+toggles. `vim.g.renorm_tab_icons` in `local.lua` overrides the stored value:
 
 ```lua
 vim.g.renorm_tab_icons = true
@@ -482,8 +485,7 @@ vim.g.renorm_tab_icons = true
 
 Temporary file tabs are enabled by default. Run `:IdeFileTabs persistent` to
 open files permanently; `:IdeFileTabs preview` restores the default and
-`:IdeFileTabs` toggles. The choice is stored in `file-tabs` in this
-configuration directory. Switching to Persistent promotes an existing
+`:IdeFileTabs` toggles. Switching to Persistent promotes an existing
 temporary tab instead of closing it.
 
 File-type icons come from the bundled, locked internal Neovim plugin
@@ -492,11 +494,15 @@ your terminal client's font. Without a Nerd Font, text-only indicators remain
 fully functional, including when RenormTerm runs over SSH.
 
 If you set `XDG_CONFIG_HOME`, use its `renormterm` directory instead.
-Dialogs use a dark palette by default. Set `RENORM_MENU_THEME=light` or
-put `light` in `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/menu-theme`
-for a light palette. The same setting pins the native Zellij pane-frame
-palette so focused and inactive borders match the rest of RenormTerm.
-Reopen an existing workspace after changing it.
+Dialogs use a dark palette by default. Set `RENORM_MENU_THEME=light` or choose
+Light in Settings for a light palette. The same setting pins the native Zellij
+pane-frame palette so focused and inactive borders match the rest of
+RenormTerm. Reopen an existing workspace after changing it.
+
+The first start after upgrading migrates `menu-theme`, `tab-icons`,
+`file-tabs` and the old preview settings into `settings.json`. The original
+files are renamed with a `.migrated` suffix only after the new store has been
+written and verified.
 
 ## Cleanup
 

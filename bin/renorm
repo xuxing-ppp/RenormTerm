@@ -27,6 +27,8 @@ import renorm_keys
 import renorm_maintenance
 import renorm_managed
 import renorm_manager
+import renorm_settings
+import renorm_settings_ui
 import renorm_title
 import renorm_test
 import renorm_validation
@@ -222,6 +224,10 @@ def nvim_log_file():
 
 
 def nvim_env(runtime=RUNTIME_DATA):
+    try:
+        renorm_settings.ensure_migrated(sys.modules[__name__])
+    except (OSError, RuntimeError, ValueError, ImportError):
+        pass
     env = editor_env(runtime)
     env["NVIM_APPNAME"] = APP + "/nvim"
     # Neovim's private run directory is independent of the login's systemd bus.
@@ -284,6 +290,10 @@ def undo_zellij_env():
 
 
 def zellij(*args, layout=None, make_runtime=True, client_token=None):
+    try:
+        renorm_settings.ensure_migrated(sys.modules[__name__])
+    except (OSError, RuntimeError, ValueError, ImportError):
+        pass
     env = zellij_env(make_runtime)
     env[SHELL_BASELINE] = shell_baseline()
     for key in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
@@ -300,7 +310,7 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
         # Zellij otherwise follows the host terminal's light/dark report.
         # RenormTerm already owns the palette choice, so pin the matching
         # native frame theme before the first render.
-        contents += f'\nexplicit_theme_hue "{menu_theme(CONFIG)}"\n'
+        contents += f'\nexplicit_theme_hue "{menu_theme(sys.modules[__name__])}"\n'
         contents += "\n" + renorm_keys.bindings(shortcuts, str(ROOT / "bin/renorm"),
                                                 quit_graphics=layout == "graphics")
         plugin = source / "popup/renorm-popup.wasm"
@@ -2407,6 +2417,7 @@ Workspace:
 
 Management:
   manage          Open the interactive Manager
+  settings        Open RenormTerm Settings
   manage --help   Show management commands
   --version       Show application version and revision
 
@@ -2544,6 +2555,12 @@ def main():
         else:
             renorm_maintenance.print_python(report)
         return int(bool(report.get("error")))
+    if action == "settings":
+        return renorm_settings_ui.run(sys.modules[__name__])
+    if action == "_settings":
+        return renorm_settings_ui.run_ui(sys.modules[__name__])
+    if action == "_settings-open":
+        return renorm_settings_ui.open_settings(sys.modules[__name__])
     if action == "_manager":
         return renorm_manager.run_ui(sys.modules[__name__])
     if action == "_manager-open":

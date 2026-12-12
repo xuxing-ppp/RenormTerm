@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "formats": {
+    "csv": {"name": "CSV table", "default": "markdown", "modes": ["pdf", "markdown"]},
+    "docx": {"name": "Word document", "default": "pdf", "modes": ["pdf", "markdown"]},
+    "epub": {"name": "EPUB book", "default": "pdf", "modes": ["pdf", "markdown"]},
+    "htm": {"name": "HTML document", "default": "markdown", "modes": ["pdf", "markdown"]},
+    "html": {"name": "HTML document", "default": "markdown", "modes": ["pdf", "markdown"]},
+    "md": {"name": "Markdown document", "default": "markdown", "modes": ["pdf", "markdown"]},
+    "markdown": {"name": "Markdown document", "default": "markdown", "modes": ["pdf", "markdown"]},
+    "odt": {"name": "OpenDocument text", "default": "pdf", "modes": ["pdf", "markdown"]},
+    "org": {"name": "Org document", "default": "markdown", "modes": ["pdf", "markdown"]},
+    "pptx": {"name": "PowerPoint presentation", "default": "pdf", "modes": ["pdf", "markdown"]},
+    "rst": {"name": "reStructuredText document", "default": "markdown", "modes": ["pdf", "markdown"]},
+    "rtf": {"name": "Rich Text document", "default": "markdown", "modes": ["pdf", "markdown"]},
+    "tex": {"name": "LaTeX document", "default": "markdown", "modes": ["pdf", "markdown"]},
+    "typ": {"name": "Typst document", "default": "live", "modes": ["pdf", "live", "markdown"]},
+    "xlsx": {"name": "Excel spreadsheet", "default": "markdown", "modes": ["pdf", "markdown"]}
+  }
+}

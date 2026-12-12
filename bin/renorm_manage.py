@@ -23,6 +23,7 @@ import uuid
 
 from renorm_client import Client
 import renorm_managed
+import renorm_settings
 import renorm_title
 import renorm_display as display
 import renorm_prompt
@@ -89,14 +90,19 @@ def shell_command(root, shell=None):
     return [shell, "-i"], {}
 
 
-def menu_theme(config):
+def menu_theme(app):
     """Return the palette also used by Zellij pane frames and prompts."""
+    try:
+        renorm_settings.ensure_migrated(app)
+    except (OSError, RuntimeError, ValueError, ImportError):
+        pass
     theme = os.environ.get("RENORM_MENU_THEME")
     if not theme:
         try:
-            theme = (config / "menu-theme").read_text().strip()
-        except (OSError, UnicodeError):
-            pass
+            data, status = renorm_settings.read(app.CONFIG, app.ROOT)
+            theme = data.get("menu_theme") if status in ("ok", "missing") else None
+        except (OSError, RuntimeError, ValueError):
+            theme = None
     return theme if theme in renorm_prompt.PALETTES else "dark"
 
 
@@ -905,7 +911,7 @@ class Manager:
             return rows
 
     def menu_theme(self):
-        return menu_theme(self.app.CONFIG)
+        return menu_theme(self.app)
 
     def project_choices(self):
         rows = sorted(self.workspaces(), key=lambda row: (-row.get("opened", 0), row["path"]))

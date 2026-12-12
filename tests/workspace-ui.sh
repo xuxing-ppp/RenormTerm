@@ -82,9 +82,12 @@ RENORM_TEST_PREVIEW_LUA="$repo/tests/preview-unit.lua" \
     nvim --headless -i NONE -n -u NONE -c "set rtp+=$repo/config/nvim" \
     -c 'lua local ok, err = xpcall(dofile, debug.traceback, vim.env.RENORM_TEST_PREVIEW_LUA); if not ok then io.stderr:write(err, "\n"); vim.cmd.cquit() end; vim.cmd("qa!")'
 mkdir -p "$temp/icons-config/renormterm"
-printf 'on\n' >"$temp/icons-config/renormterm/tab-icons"
+printf '{"version":1,"tab_icons":false}\n' >"$temp/icons-config/renormterm/settings.json"
 XDG_CONFIG_HOME="$temp/icons-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
-    -c 'lua assert(vim.g.renorm_tab_icons == true); print("Tab icon setting passed.")' -c qa
+    -c 'lua assert(vim.g.renorm_tab_icons == false); local e=require("renorm.settings").effective(); assert(e.tab_icons.source=="store"); print("Tab icon setting passed.")' -c qa
+printf 'vim.g.renorm_tab_icons = true\n' >"$temp/icons-config/renormterm/local.lua"
+XDG_CONFIG_HOME="$temp/icons-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
+    -c 'lua assert(vim.g.renorm_tab_icons == true); local e=require("renorm.settings").effective(); assert(e.tab_icons.source=="local.lua"); print("Tab icon override passed.")' -c qa
 rm -rf -- "$temp/icons-config"
 for mode in approved; do
     printf '[]\n' >"$temp/state/terminals.json"

@@ -678,26 +678,25 @@ local function native_checks(terminals)
 
   -- Tab icons are enabled by default and remain a persisted setting.
   local settings = require("renorm.settings")
-  settings.load()
+  local function stored()
+    local ok, value = pcall(function()
+      return vim.json.decode(table.concat(vim.fn.readfile(settings.path()), "\n"))
+    end)
+    return ok and value or {}
+  end
   assert(vim.g.renorm_tab_icons == true)
   assert(settings.set(false))
-  assert(vim.trim(table.concat(vim.fn.readfile(settings.path()), "\n")) == "off")
-  vim.g.renorm_tab_icons = nil
-  settings.load()
+  assert(stored().tab_icons == false)
   assert(not (vim.g.renorm_tab_icons == true or vim.g.renorm_tab_icons == 1))
   assert(settings.set(true))
   assert(vim.g.renorm_tab_icons == true)
-  assert(vim.trim(table.concat(vim.fn.readfile(settings.path()), "\n")) == "on")
-  vim.g.renorm_tab_icons = nil
-  settings.load()
-  assert(vim.g.renorm_tab_icons == true)
+  assert(stored().tab_icons == nil)
   settings.command({ args = "" })
   assert(not (vim.g.renorm_tab_icons == true or vim.g.renorm_tab_icons == 1))
+  assert(stored().tab_icons == false)
   settings.command({ args = "on" })
   assert(vim.g.renorm_tab_icons == true)
-  vim.g.renorm_tab_icons = nil
-  settings.load()
-  assert(vim.g.renorm_tab_icons == true)
+  assert(stored().tab_icons == nil)
 
   -- Text fallback remains available and terminal tabs are distinguishable.
   vim.g.renorm_tab_icons = false
@@ -1959,13 +1958,15 @@ local function test()
   preview_defaults.set("x.typ", "markdown")
   local settings_path = preview_defaults.path()
   local stored = vim.json.decode(table.concat(vim.fn.readfile(settings_path), "\n"))
-  assert(stored.docx == "markdown" and stored.typ == "markdown")
-  stored.docx = "pdf"
-  stored.typ = "edit"
-  stored.csv = "pdf"
+  assert(stored.preview_defaults.docx == "markdown" and stored.preview_defaults.typ == "markdown")
+  stored.preview_defaults.docx = "pdf"
+  stored.preview_defaults.typ = "edit"
+  stored.preview_defaults.csv = "pdf"
   vim.fn.writefile({ vim.json.encode(stored) }, settings_path)
   assert(preview_defaults.get(office) == nil and preview_defaults.get("x.csv") == "pdf")
   assert(preview_defaults.get("x.typ") == nil, "legacy Edit is the default preview")
+  stored.preview_defaults = { csv = "pdf" }
+  vim.fn.writefile({ vim.json.encode(stored) }, settings_path)
   first, second = nil, nil
   preview_defaults.pick()
   docx_entry = find_entry(first.items, ".docx")
@@ -1974,8 +1975,7 @@ local function test()
   assert(preview_defaults.set(html, "pdf"))
   assert(preview_defaults.get("x.csv") == "pdf" and preview_defaults.get("x.typ") == nil
     and preview_defaults.get(html) == "pdf")
-  assert(vim.fn.glob(settings_path .. ".tmp*", false, true)[1] == nil)
-  assert(not uv.fs_stat(settings_path .. ".lock"))
+  assert(vim.fn.glob(vim.fs.dirname(settings_path) .. "/.renorm-settings-*", false, true)[1] == nil)
   preview_defaults.reset_all()
   Snacks.picker.select = filetype_select
   dialog.confirm = dialog_confirm
@@ -2705,6 +2705,7 @@ local function test()
   assert(require("render-markdown.api").preview == nil)
   assert(vim.fn.maparg("<Space>pm", "n") ~= "")
   assert(vim.fn.maparg("<Space>ps", "n") ~= "")
+  assert(vim.fn.maparg("<Space>,", "n") ~= "")
 
   local function input(keys)
     api.nvim_feedkeys(api.nvim_replace_termcodes(keys, true, false, true), "mxt", false)

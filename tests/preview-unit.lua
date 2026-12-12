@@ -3,6 +3,40 @@
 -- state deterministic without a real Zellij session.
 local api = vim.api
 
+-- The settings-visible preview metadata is shared with the Python settings
+-- store; keep the Lua view identical to the pre-extraction behavior.
+local filetype = require("renorm.filetype")
+local expected_formats = {
+  csv = { "CSV table", "markdown", { "pdf", "markdown" } },
+  docx = { "Word document", "pdf", { "pdf", "markdown" } },
+  epub = { "EPUB book", "pdf", { "pdf", "markdown" } },
+  htm = { "HTML document", "markdown", { "pdf", "markdown" } },
+  html = { "HTML document", "markdown", { "pdf", "markdown" } },
+  md = { "Markdown document", "markdown", { "pdf", "markdown" } },
+  markdown = { "Markdown document", "markdown", { "pdf", "markdown" } },
+  odt = { "OpenDocument text", "pdf", { "pdf", "markdown" } },
+  org = { "Org document", "markdown", { "pdf", "markdown" } },
+  pptx = { "PowerPoint presentation", "pdf", { "pdf", "markdown" } },
+  rst = { "reStructuredText document", "markdown", { "pdf", "markdown" } },
+  rtf = { "Rich Text document", "markdown", { "pdf", "markdown" } },
+  tex = { "LaTeX document", "markdown", { "pdf", "markdown" } },
+  typ = { "Typst document", "live", { "pdf", "live", "markdown" } },
+  xlsx = { "Excel spreadsheet", "markdown", { "pdf", "markdown" } },
+}
+local formats = filetype.formats()
+assert(#formats == 15, "preview format count")
+for _, format in ipairs(formats) do
+  local expected = assert(expected_formats[format.ext], format.ext)
+  assert(format.name == expected[1] and format.default == expected[2], format.ext)
+  assert(format.modes.disabled, format.ext)
+  for _, mode in ipairs(expected[3]) do assert(format.modes[mode], format.ext .. " " .. mode) end
+  for mode in pairs(format.modes) do
+    if mode ~= "disabled" then
+      assert(vim.tbl_contains(expected[3], mode), format.ext .. " " .. mode)
+    end
+  end
+end
+
 local cache = vim.fn.tempname()
 vim.fn.mkdir(cache, "p")
 vim.env.RENORM_CACHE = cache
