@@ -81,6 +81,10 @@ class ShortcutTests(unittest.TestCase):
             self.assertIn('bind "Ctrl Alt F12" { Run "/bin/true"', block)
         self.assertIn('bind "Ctrl F12" { SwitchToMode "Resize"; }', entersearch)
         self.assertIn('bind "Ctrl Alt F12" { SwitchToMode "Normal"; }', entersearch)
+        self.assertIn('bind "Esc" { SwitchToMode "Normal"; }', resize)
+        self.assertIn('bind "q" { SwitchToMode "Normal"; }', resize)
+        self.assertIn("NoOp;", resize)
+        self.assertNotIn('bind "i" { SwitchToMode "Normal"; }', resize)
         for binding in ('bind "h" { Resize "Increase Left"; }',
                         'bind "H" { Resize "Decrease Left"; }',
                         'bind "l" { Resize "Increase Right"; }',
@@ -92,6 +96,13 @@ class ShortcutTests(unittest.TestCase):
         self.assertNotIn("Locked", hints)
         documented = (ROOT / "README.md").read_text().split("<!-- shortcuts:start -->")[1]
         self.assertEqual(documented.split("<!-- shortcuts:end -->")[0].strip(), renorm_keys.readme_table(data))
+
+    def test_ctrl_wheel_is_forwarded_to_the_focused_application(self):
+        config = (ROOT / "config/zellij/config.kdl").read_text()
+        self.assertIn('bind "Ctrl ScrollUp" { Write 27 91 60 56 48 59 49 59 49 77; }', config)
+        self.assertIn('bind "Ctrl ScrollDown" { Write 27 91 60 56 49 59 49 59 49 77; }', config)
+        self.assertNotIn('bind "Ctrl ScrollUp" { ResizeScroll', config)
+        self.assertNotIn('bind "Ctrl ScrollDown" { ResizeScroll', config)
 
     def test_registry_groups_and_sequences_are_consistent(self):
         data = self.data
@@ -129,6 +140,19 @@ class ShortcutTests(unittest.TestCase):
                     for action, seq in by_id.items()
                     if action in {"folder", "recent", "close"}}
         self.assertEqual(PROJECT_KEYS, expected)
+
+
+class StartupReadinessTests(unittest.TestCase):
+    def test_timeout_reports_the_failed_readiness_condition(self):
+        from renorm_macos import DarwinManager
+        with self.assertRaisesRegex(RuntimeError, "Workspace editor RPC did not initialize"):
+            DarwinManager.wait_for(lambda: False, lambda: "Workspace editor RPC did not initialize",
+                                   timeout=0)
+
+    def test_failed_client_cleanup_disables_mouse_reporting(self):
+        self.assertIn(b"\x1b[?1000l", renorm_client.TERMINAL_RESET)
+        self.assertIn(b"\x1b[?1006l", renorm_client.TERMINAL_RESET)
+        self.assertIn(b"\x1b[?25h", renorm_client.TERMINAL_RESET)
 
 
 class ResizeHandoffTests(unittest.TestCase):
@@ -728,6 +752,25 @@ class TermpdfLaunchTests(unittest.TestCase):
         spec = importlib.util.spec_from_loader(loader.name, loader)
         cls.app = importlib.util.module_from_spec(spec)
         loader.exec_module(cls.app)
+
+    def test_owned_cache_directory_is_tightened_without_touching_contents(self):
+        with tempfile.TemporaryDirectory(prefix="rt-cache-", dir="/tmp") as directory:
+            path = Path(directory) / "zellij"
+            path.mkdir()
+            (path / "permissions.kdl").write_text("")
+            path.chmod(0o775)
+            self.app.private_directory(path, "Unsafe plugin permission directory")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+            self.assertTrue((path / "permissions.kdl").is_file())
+
+    def test_foreign_or_symlinked_cache_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="rt-cache-", dir="/tmp") as directory:
+            target = Path(directory) / "target"
+            target.mkdir()
+            link = Path(directory) / "zellij"
+            link.symlink_to(target)
+            with self.assertRaisesRegex(RuntimeError, "Unsafe plugin permission directory"):
+                self.app.private_directory(link, "Unsafe plugin permission directory")
 
     def fake(self, directory, body):
         path = Path(directory) / "termpdf"

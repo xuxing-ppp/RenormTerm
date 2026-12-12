@@ -320,9 +320,9 @@ impl Popup {
 
 fn resize_indicator(cols: usize) -> &'static str {
     if cols >= 44 {
-        "Pane Resize · hjkl/HJKL · Esc"
+        "Pane Resize · hjkl/HJKL · q/Esc"
     } else {
-        "Pane Resize · Esc"
+        "Pane Resize · q/Esc"
     }
 }
 
@@ -604,10 +604,10 @@ mod tests {
         assert!(text.contains("NORMAL"), "{text:?}");
         assert!(text.width() <= 12);
         let text = project_bar_text("/long/project/path", "", Some(resize_indicator(44)), 44);
-        assert!(text.contains("Pane Resize · hjkl/HJKL · Esc"), "{text:?}");
+        assert!(text.contains("Pane Resize · hjkl/HJKL · q/Esc"), "{text:?}");
         assert!(text.width() <= 44);
         let text = project_bar_text("/long/project/path", "", Some(resize_indicator(30)), 30);
-        assert!(text.contains("Pane Resize · Esc"), "{text:?}");
+        assert!(text.contains("Pane Resize · q/Esc"), "{text:?}");
         assert!(text.width() <= 30);
     }
 }

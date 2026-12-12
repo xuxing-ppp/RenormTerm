@@ -105,6 +105,8 @@ def bindings(data, entry, session="", token=None, f8=False, quit_graphics=False)
         key: f'Resize "{amount} {direction}";'
         for key, (amount, direction) in RESIZE_KEYS.items()
     }
+    modes["Resize"]["Esc"] = reset
+    modes["Resize"]["q"] = reset
     no_op = run("/bin/true")
     for keys in modes.values():
         keys[HANDOFF_APPROVE] = no_op
@@ -131,7 +133,7 @@ def bindings(data, entry, session="", token=None, f8=False, quit_graphics=False)
         block.append(f"    {mode.lower()} {{")
         if mode != "Normal":
             unused = " ".join(map(quote, sorted(simple_keys - keys.keys())))
-            block.append(f"        bind {unused} {{ {reset} }}")
+            block.append(f"        bind {unused} {{ {'NoOp;' if mode == 'Resize' else reset} }}")
         block.extend(f"        bind {quote(key)} {{ {call} }}" for key, call in keys.items())
         block.append("    }")
     return "\n".join([*block, "}", ""])

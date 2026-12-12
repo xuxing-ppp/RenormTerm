@@ -1443,10 +1443,10 @@ local function overlaps(first, first_size, second, second_size)
   return first <= second + second_size - 1 and second <= first + first_size - 1
 end
 
-local function boundary_window(box, side)
+local function boundary_window(box, side, tree)
   local best, best_overlap
   for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
-    if win ~= split_resize_win and main(win) then
+    if win ~= split_resize_win and (main(win) or win == tree) then
       local other = window_box(win)
       if other then
         local match, amount
@@ -1481,27 +1481,44 @@ local function move_boundary(win, kind, amount)
   pcall(fn, win, amount)
 end
 
+local resize_keys = { h = true, H = true, j = true, J = true, k = true, K = true, l = true, L = true }
+
 local function resize_split_step(key)
+  local files = require("renorm.files")
+  if files.is_sidebar(split_resize_win) then
+    if key == "l" then files.resize_width(1) end
+    if key == "L" then files.resize_width(-1) end
+    return true
+  end
   local box = window_box(split_resize_win)
   if not box then return false end
+  local tree = files.root_window()
+  local function left(amount)
+    local other = boundary_window(box, "left", tree)
+    if other == tree then
+      files.resize_width(amount)
+    else
+      move_boundary(other, "separator", amount)
+    end
+  end
   if key == "h" then
-    move_boundary(boundary_window(box, "left"), "separator", -1)
+    left(-1)
   elseif key == "H" then
-    move_boundary(boundary_window(box, "left"), "separator", 1)
+    left(1)
   elseif key == "l" then
     move_boundary(split_resize_win, "separator", 1)
   elseif key == "L" then
     move_boundary(split_resize_win, "separator", -1)
   elseif key == "k" then
-    move_boundary(boundary_window(box, "up"), "statusline", -1)
+    move_boundary(boundary_window(box, "up", tree), "statusline", -1)
   elseif key == "K" then
-    move_boundary(boundary_window(box, "up"), "statusline", 1)
+    move_boundary(boundary_window(box, "up", tree), "statusline", 1)
   elseif key == "j" then
-    if boundary_window(box, "down") then
+    if boundary_window(box, "down", tree) then
       move_boundary(split_resize_win, "statusline", 1)
     end
   elseif key == "J" then
-    if boundary_window(box, "down") then
+    if boundary_window(box, "down", tree) then
       move_boundary(split_resize_win, "statusline", -1)
     end
   else
@@ -1526,14 +1543,19 @@ function M.exit_resize()
 end
 
 local function enter_split_resize()
+  local files = require("renorm.files")
   local win = api.nvim_get_current_win()
-  if not main(win) then
-    return vim.notify("Focus an editor split before resizing.", vim.log.levels.INFO)
+  local tree = files.root_window()
+  local sidebar = files.is_sidebar(win)
+  if not sidebar and not main(win) then
+    return vim.notify("Focus the file tree or an editor split before resizing.", vim.log.levels.INFO)
   end
   if zoom then
     return vim.notify("Exit Split Zoom before resizing splits.", vim.log.levels.INFO)
   end
-  if #main_windows() < 2 then
+  local enough = sidebar and #main_windows() >= 1
+    or (not sidebar and (#main_windows() >= 2 or tree ~= nil))
+  if not enough then
     return vim.notify("Open another split before resizing.", vim.log.levels.INFO)
   end
   stop_split_resize()
@@ -1541,10 +1563,21 @@ local function enter_split_resize()
   local ns = api.nvim_create_namespace("renorm_split_resize")
   split_resize_ns = ns
   local group = api.nvim_create_augroup("RenormSplitResize", { clear = true })
-  vim.on_key(function(key)
+  vim.on_key(function(key, typed)
     if split_resize_ns ~= ns then return end
-    local name = vim.fn.keytrans(key)
-    if name == "<Esc>" or name == "<C-c>" then
+    -- on_key runs after mappings, so only the pre-mapping input identifies
+    -- the key the user pressed. Mapping output and programmatic input are
+    -- consumed without acting, so mapped Resize keys cannot perform edits.
+    local name = typed ~= "" and vim.fn.keytrans(typed) or nil
+    if not name then
+      name = vim.fn.keytrans(key)
+      if name:find("Mouse", 1, true) or name:find("ScrollWheel", 1, true) then
+        stop_split_resize()
+        return nil
+      end
+      return ""
+    end
+    if name == "<Esc>" or name == "<C-c>" or name == "q" then
       stop_split_resize()
       return ""
     end
@@ -1552,8 +1585,8 @@ local function enter_split_resize()
       stop_split_resize()
       return nil
     end
-    if resize_split_step(name) then return "" end
-    -- Keep the modal state until Esc; do not leak keys into normal mappings.
+    if resize_keys[name] then resize_split_step(name) end
+    -- Keep the modal state until q/Esc; do not leak keys into normal mappings.
     return ""
   end, ns)
   api.nvim_create_autocmd({ "WinLeave", "BufLeave", "InsertEnter", "CmdlineEnter" },
@@ -1885,7 +1918,7 @@ end
 function M.zoom_indicator()
   if split_resize_win then
     local text = vim.o.columns >= 80
-      and "  Split Resize · hjkl/HJKL · Esc " or "  Split Resize · Esc "
+      and "  Split Resize · hjkl/HJKL · q/Esc " or "  Split Resize · q/Esc "
     return { text = text, link = "RenormStatusInactive" }
   end
   if not zoom then return end

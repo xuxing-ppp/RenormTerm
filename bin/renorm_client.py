@@ -19,6 +19,10 @@ _TITLE = re.compile(rb"\x1b\](?:0|2);([^\x07\x1b]*)(\x07|\x1b\\)")
 # every mode except the Layout submenu, so a delayed response is harmless.
 RESIZE_APPROVE = b"\x1b[24;5~"   # Ctrl-F12
 RESIZE_CANCEL = b"\x1b[24;7~"    # Ctrl-Alt-F12
+# Zellij normally restores these on exit. A failed or killed client cannot, so
+# reset the modes we may have enabled before returning the terminal to the shell.
+TERMINAL_RESET = (b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l"
+                  b"\x1b[?1004l\x1b[?2004l\x1b[?1049l\x1b[?25h")
 
 
 def resize_handoff(request, pending):
@@ -195,6 +199,7 @@ class Client:
         fcntl.ioctl(self.master, termios.TIOCSWINSZ, size)
 
     def close(self):
+        interrupted = self.status is None
         os.close(self.master)
         if self.status is None:
             # Closing the only master delivers SIGHUP to our foreground child.
@@ -203,7 +208,13 @@ class Client:
                 pid, status = os.waitpid(self.pid, os.WNOHANG)
                 if pid:
                     self.status = status
-                    return
+                    break
                 time.sleep(.02)
-            os.kill(self.pid, signal.SIGKILL)
-            _, self.status = os.waitpid(self.pid, 0)
+            else:
+                os.kill(self.pid, signal.SIGKILL)
+                _, self.status = os.waitpid(self.pid, 0)
+        if interrupted or os.waitstatus_to_exitcode(self.status) != 0:
+            try:
+                write_all(self.output, TERMINAL_RESET)
+            except OSError:
+                pass

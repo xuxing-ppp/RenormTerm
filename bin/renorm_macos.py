@@ -149,8 +149,8 @@ class DarwinManager(Manager):
             self.wait_for(lambda: self.panes(name), "Project session did not initialize")
 
     @staticmethod
-    def wait_for(check, message, child=None):
-        deadline = time.monotonic() + 7
+    def wait_for(check, message, child=None, timeout=7):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if child:
                 child.drain_startup()
@@ -158,7 +158,7 @@ class DarwinManager(Manager):
             if value:
                 return value
             time.sleep(.05)
-        raise RuntimeError(message)
+        raise RuntimeError(message() if callable(message) else message)
 
     @staticmethod
     def bootstrap_pane(pane):
@@ -186,13 +186,23 @@ class DarwinManager(Manager):
 
     def client_ready(self, name, child):
         with self.startup_lock(name), child.terminal_mode():
+            state = {"reason": "editor pane"}
+
             def ready():
                 panes = self.panes(name) or []
                 editors = [pane for pane in panes if self.is_editor(pane)]
-                if len(editors) == 1 and self.editor(name, "1") == "1":
-                    tab = editors[0]["tab_id"]
-                    return any(pane["tab_id"] == tab and self.project_bar(pane) for pane in panes)
-                return False
+                if len(editors) != 1:
+                    state["reason"] = "editor pane"
+                    return False
+                if self.editor(name, "1", timeout=3) != "1":
+                    state["reason"] = "editor RPC"
+                    return False
+                tab = editors[0]["tab_id"]
+                if not any(pane["tab_id"] == tab and self.project_bar(pane) for pane in panes):
+                    state["reason"] = "project bar"
+                    return False
+                state["reason"] = "editor or project bar"
+                return True
 
             panes = self.wait_for(lambda: self.panes(name), "Could not query attached project", child)
             placeholders = {pane["tab_id"] for pane in panes if self.bootstrap_pane(pane)}
@@ -217,7 +227,13 @@ class DarwinManager(Manager):
                     if result.returncode:
                         raise RuntimeError(result.stderr.strip() or "Could not load the workspace layout")
                 try:
-                    self.wait_for(ready, "Workspace editor or project bar did not initialize", child)
+                    # The pane appears before Neovim finishes loading. Give
+                    # layout startup and editor startup separate, named budgets
+                    # so a cold start is reported as the condition that failed.
+                    self.wait_for(lambda: any(self.is_editor(pane) for pane in self.panes(name) or []),
+                                  "Workspace editor pane did not appear", child, timeout=10)
+                    self.wait_for(ready, lambda: f"Workspace {state['reason']} did not initialize",
+                                  child, timeout=15)
                 except RuntimeError as error:
                     observed = self.panes(name) or []
                     labels = ", ".join(str(pane.get("plugin_url") or pane.get("terminal_command") or pane.get("title"))

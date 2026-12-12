@@ -67,7 +67,8 @@ class PromptRequired(RuntimeError):
 
 
 def command(args, **kwargs):
-    return sp.run(args, text=True, errors="replace", capture_output=True, timeout=15, **kwargs)
+    timeout = kwargs.pop("timeout", 15)
+    return sp.run(args, text=True, errors="replace", capture_output=True, timeout=timeout, **kwargs)
 
 
 def default_shell():
@@ -606,12 +607,16 @@ class Manager:
         suffix = name.removeprefix("renormterm-")
         return self.socket.parent / f"nvim-{suffix}.sock"
 
-    def editor(self, name, expression):
+    def editor(self, name, expression, timeout=15):
         path = self.editor_socket(name)
         if not path.is_socket():
             return None
         env = self.app.nvim_env()
-        result = command([self.app.tool_command("nvim"), "--server", path, "--remote-expr", expression], env=env, stdin=sp.DEVNULL)
+        try:
+            result = command([self.app.tool_command("nvim"), "--server", path, "--remote-expr", expression],
+                             env=env, stdin=sp.DEVNULL, timeout=timeout)
+        except sp.TimeoutExpired:
+            return None
         if result.returncode:
             return None
         return result.stdout.strip()

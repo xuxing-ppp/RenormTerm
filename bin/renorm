@@ -253,6 +253,16 @@ def nvim_env(runtime=RUNTIME_DATA):
     return env
 
 
+def private_directory(path, label):
+    """Create a RenormTerm-owned private directory without touching its contents."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError(f"{label}: {path}")
+    if info.st_mode & 0o077:
+        os.chmod(path, 0o700)
+
+
 def zellij_env(make_runtime=True):
     env = editor_env()
     sockets = host.socket_root(RUNTIME, xdg("XDG_CACHE_HOME", HOME / ".cache"), make_runtime, namespace=STATE)
@@ -260,6 +270,11 @@ def zellij_env(make_runtime=True):
     env["XDG_CACHE_HOME"] = str(CACHE / "zellij-runtime")
     env["XDG_DATA_HOME"] = str(DATA / "multiplexer")
     env["XDG_STATE_HOME"] = str(STATE / "multiplexer")
+    if make_runtime:
+        private_directory(CACHE, "Unsafe RenormTerm cache directory")
+        private_directory(CACHE / "zellij-runtime", "Unsafe Zellij cache directory")
+        if host.DARWIN:
+            private_directory(CACHE / "zellij-home", "Unsafe Zellij home directory")
     if host.DARWIN:
         env["RENORM_OUTER_HOME"] = str(HOME)
         env["HOME"] = str(CACHE / "zellij-home")
@@ -329,24 +344,25 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
             permission_dir = Path(env["HOME"]) / "Library/Caches/org.Zellij-Contributors.Zellij"
         else:
             permission_dir = Path(env["XDG_CACHE_HOME"]) / "zellij"
-        permission_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if (permission_dir.is_symlink() or permission_dir.stat().st_uid != os.getuid()
-                or permission_dir.stat().st_mode & 0o022):
-            raise RuntimeError(f"Unsafe plugin permission directory: {permission_dir}")
+        private_directory(permission_dir, "Unsafe plugin permission directory")
         permissions = permission_dir / "permissions.kdl"
         grant = ("ChangeApplicationState; InterceptInput; RunCommands; OpenTerminalsOrPlugins; "
                  "ReadApplicationState; WriteToStdin; ReadPaneContents;")
         quoted_plugin = json.dumps(str(plugin), ensure_ascii=False)
         previous_grant = f"{quoted_plugin} {{ {grant} }}\n"
         new_grant = f"{quoted_plugin} {{ {grant} MessageAndLaunchOtherPlugins; }}\n"
-        if not permissions.exists():
+        info = permissions.lstat() if os.path.lexists(permissions) else None
+        if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()):
+            raise RuntimeError(f"Unsafe plugin permission file: {permissions}")
+        if info is not None and info.st_mode & 0o077:
+            os.chmod(permissions, 0o600)
+        if info is None:
             Manager.write_file(permissions, new_grant)
-        elif not permissions.is_symlink() and permissions.is_file():
+        else:
             grants = permissions.read_text()
             if grants == previous_grant:
                 Manager.write_file(permissions, new_grant)
             elif (quoted_plugin not in grants and permissions.stat().st_uid == os.getuid()
-                  and not permissions.stat().st_mode & 0o022
                   and renorm_deployment.inspect(sys.modules[__name__], {})["owner"] == "renormterm"):
                 # A migrated installation keeps the existing private permission
                 # cache. Grant the bundled plugin at its new versioned path.

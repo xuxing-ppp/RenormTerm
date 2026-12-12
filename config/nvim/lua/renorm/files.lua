@@ -1004,6 +1004,18 @@ function M.restore_width()
   resize()
 end
 
+function M.resize_width(delta)
+  if not tree or tree.closed or not tree.layout:valid() or full then return false end
+  local win = tree.layout.root.win
+  local before = api.nvim_win_get_width(win)
+  state.width = before + delta
+  resize()
+  local after = api.nvim_win_get_width(win)
+  state.width = after
+  request_save()
+  return after ~= before
+end
+
 function M.focused()
   if not tree or tree.closed then return false end
   return M.is_sidebar(api.nvim_get_current_win())

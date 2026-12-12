@@ -9,8 +9,18 @@ ui {
 }
 mouse_hover_effects false
 // Ctrl+wheel belongs to the focused application (TermPDF zoom/scroll);
-// pane resizing stays on the native frame drag.
+// pane resizing stays on the native frame drag. Zellij's default ResizeScroll
+// binding silently consumes Ctrl+wheel when mouse_scroll_resize is false, so
+// route it to the application explicitly.
 mouse_scroll_resize false
+mousebinds {
+    shared {
+        // Zellij's PassToApp rebuilds wheel reports without modifiers. Write
+        // the SGR Ctrl-wheel reports (80/81) to the focused pane unchanged.
+        bind "Ctrl ScrollUp" { Write 27 91 60 56 48 59 49 59 49 77; }
+        bind "Ctrl ScrollDown" { Write 27 91 60 56 49 59 49 59 49 77; }
+    }
+}
 on_force_close "detach"
 on_quit "detach"
 session_serialization false
