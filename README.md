@@ -101,8 +101,12 @@ or press **Ctrl-r ,** in the workspace. Inside a workspace Settings opens in a
 floating Zellij pane; externally it runs in the current terminal. The same
 fixed three sections are available in both forms: Appearance, Editor and
 Preview. Stored preferences live in `settings.json` under the XDG configuration
-directory. Runtime `local.lua` overrides and `RENORM_MENU_THEME` are shown as
-read-only when Settings can verify them.
+directory. Theme controls Manager, Settings, prompts, Zellij frames and the
+Neovim editor, including the tree, statusline, tabs and Snacks pickers.
+Advanced `vim.o.background` overrides in `local.lua` and
+`RENORM_MENU_THEME` are shown as read-only when Settings can verify them.
+`RENORM_MENU_THEME` applies to the editor and Python surfaces; a `local.lua`
+background assignment takes precedence in Neovim.
 
 ## RenormTerm Manager
 
@@ -249,7 +253,7 @@ or **Open in Split** from the tab menu to show a file in both.
 Zellij draws a native frame around every tiled pane: the focused pane uses
 the RenormTerm cyan accent and inactive panes use a low-contrast gray. The
 same cue applies to terminals, the Neovim workspace, and preview panes. The
-frame palette follows the menu theme instead of guessing from the host
+frame palette follows the Theme preference instead of guessing from the host
 terminal; reopen an existing workspace after changing that setting.
 Zellij 0.46 cannot hide the frame when only one pane is open, so a single
 pane keeps its border as well. The Neovim pane is titled **Workspace**;

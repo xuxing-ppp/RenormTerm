@@ -53,6 +53,7 @@ class SettingsUI:
         self.screen = None
         self.mouse = None
         self.prompt = None
+        self.focus = "nav"
         self.section = 0
         self.row = 0
         self.offset = 0
@@ -102,6 +103,9 @@ class SettingsUI:
     def theme(self):
         if self.env_theme in renorm_settings.THEMES:
             return self.env_theme
+        effective = self._effective("theme")
+        if effective and effective[1] == "local.lua" and effective[0] in renorm_settings.THEMES:
+            return effective[0]
         value = self.data.get("menu_theme", self.defaults["menu_theme"])
         return value if value in renorm_settings.THEMES else self.defaults["menu_theme"]
 
@@ -115,13 +119,21 @@ class SettingsUI:
         section = SECTIONS[self.section][0]
         rows = []
         if section == "appearance":
-            value = self.theme()
-            readonly = self.env_theme in renorm_settings.THEMES
+            effective = self._effective("theme")
+            value = (self.env_theme if self.env_theme in renorm_settings.THEMES
+                     else effective[0] if effective else self.theme())
+            readonly = (self.env_theme in renorm_settings.THEMES
+                        or bool(effective and effective[1] == "local.lua"))
+            if self.env_theme in renorm_settings.THEMES:
+                note = "Environment override (RENORM_MENU_THEME)"
+                if effective and effective[0] != self.env_theme:
+                    note += "; editor: " + str(effective[0])
+            else:
+                note = self._override_note("theme", effective)
             rows.append({
-                "kind": "menu_theme", "key": "menu_theme", "label": "Menu theme",
+                "kind": "menu_theme", "key": "menu_theme", "label": "Theme",
                 "value": value, "options": [("dark", "Dark"), ("light", "Light")],
-                "readonly": readonly,
-                "note": "Environment override (RENORM_MENU_THEME)" if readonly else "",
+                "readonly": readonly, "note": note,
             })
         elif section == "editor":
             stored_icons = self.data.get("tab_icons", self.defaults["tab_icons"])
@@ -168,8 +180,8 @@ class SettingsUI:
     def _effective(self, key):
         if self.remote and isinstance(self.remote.get(key), dict):
             entry = self.remote[key]
-            value = bool(entry.get("value"))
-            return value, entry.get("source", "unavailable"), bool(entry.get("stored", value))
+            value = entry.get("value")
+            return value, entry.get("source", "unavailable"), entry.get("stored", value)
         return None
 
     def _override_note(self, key, effective):
@@ -178,6 +190,8 @@ class SettingsUI:
             if source == "local.lua":
                 return "local.lua override"
             if stored != value:
+                if key == "theme":
+                    return "stored " + str(stored).capitalize()
                 if key == "typst_save_only":
                     return "stored " + ("save" if stored else "change")
                 return "stored " + ("On" if stored else "Off")
@@ -207,6 +221,7 @@ class SettingsUI:
         try:
             if row["kind"] == "menu_theme":
                 renorm_settings.set_value(self.config, self.root, "menu_theme", value)
+                self._apply('luaeval("require(\'renorm.settings\').apply_theme(\'%s\')")' % value)
             elif row["kind"] == "tab_icons":
                 enabled = value == "on"
                 renorm_settings.set_value(self.config, self.root, "tab_icons", enabled)
@@ -283,12 +298,17 @@ class SettingsUI:
         self.reload()
         self._refresh_theme()
         self.query_effective()
-        if row["kind"] == "tab_icons":
+        if row["kind"] == "menu_theme" and self.remote is not None:
+            self._apply('luaeval("require(\'renorm.settings\').apply_theme(\'dark\')")')
+        elif row["kind"] == "tab_icons":
             self._apply_reset_icons()
 
     def _reset_section(self):
         if self.read_only():
             return
+        theme = self._effective("theme")
+        theme_overridden = (self.env_theme in renorm_settings.THEMES
+                            or bool(theme and theme[1] == "local.lua"))
         try:
             renorm_settings.reset_section(self.config, self.root, SECTIONS[self.section][0])
             self.notice = "Section reset"
@@ -300,12 +320,18 @@ class SettingsUI:
         self.reload()
         self._refresh_theme()
         self.query_effective()
-        if SECTIONS[self.section][0] == "editor":
+        if (SECTIONS[self.section][0] == "appearance" and not theme_overridden
+                and self.remote is not None):
+            self._apply('luaeval("require(\'renorm.settings\').apply_theme(\'dark\')")')
+        elif SECTIONS[self.section][0] == "editor":
             self._apply_reset_icons()
 
     def _reset_all(self):
         if not self.can_reset_all():
             return
+        theme = self._effective("theme")
+        theme_overridden = (self.env_theme in renorm_settings.THEMES
+                            or bool(theme and theme[1] == "local.lua"))
         try:
             renorm_settings.reset_all(self.config, self.root,
                                       force=self.status == "malformed")
@@ -318,6 +344,8 @@ class SettingsUI:
         self.reload()
         self.query_effective()
         self._refresh_theme()
+        if not theme_overridden and self.remote is not None:
+            self._apply('luaeval("require(\'renorm.settings\').apply_theme(\'dark\')")')
         self._apply_reset_icons()
         icons = self._effective("tab_icons")
         typst = self._effective("typst_save_only")
@@ -359,40 +387,67 @@ class SettingsUI:
 
     def _handle(self, key):
         rows = self.rows()
-        if key in ("\x1b", "q", "\x03", renorm_prompt.ESCAPE):
+        if key in ("q", "Q"):
             return True
+        if key in ("\x1b", "\x03", renorm_prompt.ESCAPE):
+            if self.focus == "content":
+                self.focus = "nav"
+            return False
         if key in ("1", "2", "3"):
             self.section = int(key) - 1
             self.row = 0
+            self.offset = 0
+            self.focus = "content"
+            return False
+        if key == "\t":
+            if self.focus == "content":
+                self.section = (self.section + 1) % len(SECTIONS)
+                self.row = 0
+                self.offset = 0
+            return False
+        if key in ("\n", "\r", curses.KEY_ENTER):
+            if self.focus == "nav":
+                self.focus = "content"
+                return False
+            if rows:
+                self._change(rows[min(self.row, len(rows) - 1)])
             return False
         if key in (curses.KEY_UP, "k"):
-            self.row = max(0, self.row - 1)
-        elif key in (curses.KEY_DOWN, "j"):
-            self.row = min(max(0, len(rows) - 1), self.row + 1)
-        elif key == curses.KEY_HOME:
-            self.row = 0
-        elif key == curses.KEY_END:
-            self.row = max(0, len(rows) - 1)
-        elif key == "\t":
-            self.section = (self.section + 1) % len(SECTIONS)
-            self.row = 0
-        elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, "h", "l", "\n", "\r",
-                     curses.KEY_ENTER, " "):
-            if rows:
-                row = rows[min(self.row, len(rows) - 1)]
-                if row["kind"] in ("tab_icons", "temporary_file_tabs") and key in (
-                        "\n", "\r", curses.KEY_ENTER, " "):
-                    self._change(row)
-                else:
-                    self._change(row, -1 if key in (curses.KEY_LEFT, "h") else 1)
-        elif key == "r":
-            if self.read_only():
-                self.notice = "Read-only settings"
-                self.notice_role = "warning"
+            if self.focus == "nav":
+                self.section = max(0, self.section - 1)
+                self.row = 0
+                self.offset = 0
             else:
-                self._reset_current()
+                self.row = max(0, self.row - 1)
+        elif key in (curses.KEY_DOWN, "j"):
+            if self.focus == "nav":
+                self.section = min(len(SECTIONS) - 1, self.section + 1)
+                self.row = 0
+                self.offset = 0
+            else:
+                self.row = min(max(0, len(rows) - 1), self.row + 1)
+        elif key == curses.KEY_HOME:
+            if self.focus == "content":
+                self.row = 0
+        elif key == curses.KEY_END:
+            if self.focus == "content":
+                self.row = max(0, len(rows) - 1)
+        elif key in (curses.KEY_LEFT, "h"):
+            if self.focus == "content" and rows:
+                self._change(rows[min(self.row, len(rows) - 1)], -1)
+        elif key in (curses.KEY_RIGHT, "l", " "):
+            if self.focus == "content" and rows:
+                self._change(rows[min(self.row, len(rows) - 1)], 1)
+        elif key == "r":
+            if self.focus == "content":
+                if self.read_only():
+                    self.notice = "Read-only settings"
+                    self.notice_role = "warning"
+                else:
+                    self._reset_current()
         elif key == "R":
-            self._reset_dialog()
+            if self.focus == "content":
+                self._reset_dialog()
         elif key == curses.KEY_MOUSE:
             self._mouse()
         return False
@@ -422,7 +477,10 @@ class SettingsUI:
             x = 2
             for index, (_, name) in enumerate(SECTIONS):
                 text = f"{index + 1} {name}"
-                prompt.put(y, x, text, "selected" if index == self.section else "hint")
+                active = index == self.section
+                role = "selected" if active and self.focus == "nav" else (
+                    "title" if active else "hint")
+                prompt.put(y, x, text, role)
                 self.hits.append((y, y + 1, x, x + renorm_display.display_width(text),
                                   lambda _x, index=index: self._select_section(index)))
                 x += renorm_display.display_width(text) + 3
@@ -430,8 +488,10 @@ class SettingsUI:
         else:
             nav_width = 18
             for index, (_, name) in enumerate(SECTIONS):
-                role = "selected" if index == self.section else "body"
-                prompt.put(y + index, 2, ("› " if index == self.section else "  ") + name, role)
+                active = index == self.section
+                role = "selected" if active and self.focus == "nav" else (
+                    "title" if active else "body")
+                prompt.put(y + index, 2, ("› " if active else "  ") + name, role)
                 self.hits.append((y + index, y + index + 1, 2, 2 + nav_width,
                                   lambda _x, index=index: self._select_section(index)))
             content_x = nav_width + 2
@@ -446,8 +506,8 @@ class SettingsUI:
         prompt.put(y, content_x, renorm_display.clip(title, width - content_x - 2), "title")
         y += 2
         bottom = height - 3
-        # One line per row plus the choice line below the selection.
-        capacity = max(1, bottom - y - 1)
+        # Reserve one line for choices only while the content has focus.
+        capacity = max(1, bottom - y - (1 if self.focus == "content" else 0))
         offset = self.offset
         if selected < offset:
             offset = selected
@@ -458,8 +518,9 @@ class SettingsUI:
         for index in range(offset, min(len(rows), offset + capacity)):
             row = rows[index]
             active = index == selected
-            role = "selected" if active else "body"
-            mark = "› " if active else "  "
+            focused = active and self.focus == "content"
+            role = "selected" if focused else "body"
+            mark = "› " if focused else "  "
             value = next(label for value, label in row["options"] if value == row["value"])
             note = row.get("note", "")
             prefix = mark + row["label"]
@@ -475,7 +536,7 @@ class SettingsUI:
             self.hits.append((y, y + 1, content_x, width - 2,
                               lambda _x, index=index: self._select_row(index)))
             y += 1
-            if active:
+            if focused:
                 line = "   ".join(
                     ("(•) " if value == row["value"] else "( ) ") + label
                     for value, label in row["options"])
@@ -489,13 +550,25 @@ class SettingsUI:
                                       self._mouse_value(row, value)))
                     x += renorm_display.display_width(text) + 3
                 y += 1
-        hints = "↑↓ Move  ←→ Change  Enter Select  r Reset  R Reset…  Esc Close"
-        if self.migration == "failed":
-            hints = "Read-only  Esc Close"
+        narrow = width < 72
+        if self.focus == "nav":
+            hints = ("↑↓ Move  Enter Open  q" if narrow
+                     else "↑↓ Move   Enter Open   q Close")
+        elif self.migration == "failed":
+            hints = ("Read-only  Esc Nav  q" if narrow
+                     else "Read-only   Esc Nav   q Close")
         elif self.read_only():
-            hints = "Read-only  " + ("Reset all unavailable" if self.status == "newer"
-                                     else "R Reset all") + "  Esc Close"
-        prompt.put(height - 2, 2, renorm_display.clip(hints, width - 20), "hint")
+            hints = ("Read-only  " + ("No reset" if self.status == "newer"
+                                      else "R Reset all") + "  Esc Nav  q" if narrow
+                     else "Read-only  " + ("Reset all unavailable" if self.status == "newer"
+                                           else "R Reset all") + "  Esc Nav  q Close")
+        else:
+            hints = ("↑↓ Move  ←→ Change  Enter  r  R  Esc Nav  q" if narrow
+                     else "↑↓ Move   ←→ Change   Enter Select   r Reset   R Reset…   Esc Nav   q Close")
+        available = width - 4
+        if self.notice:
+            available = max(8, width - renorm_display.display_width(self.notice) - 4)
+        prompt.put(height - 2, 2, renorm_display.clip(hints, available), "hint")
         if self.notice:
             prompt.put(height - 2, max(2, width - renorm_display.display_width(self.notice) - 2),
                        self.notice, self.notice_role)
@@ -513,9 +586,12 @@ class SettingsUI:
     def _select_section(self, index):
         self.section = index
         self.row = 0
+        self.offset = 0
+        self.focus = "content"
 
     def _select_row(self, index):
         self.row = index
+        self.focus = "content"
 
     def _mouse_value(self, row, value):
         if not self.read_only() and not row["readonly"]:

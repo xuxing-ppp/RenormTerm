@@ -580,8 +580,16 @@ class ManagerZellijTests(unittest.TestCase):
                                   "close-pane", "--pane-id", manager_id).returncode, 0)
         self.assertTrue(self.wait_for(lambda: any(
             pane.get("id") == settings["id"] for pane in self.panes())))
-        self.assertEqual(self.cli("_zellij", "--session", self.session, "action",
-                                  "close-pane", "--pane-id", f"terminal_{settings['id']}").returncode, 0)
+        settings_id = f"terminal_{settings['id']}"
+        for key in (27, 106, 13, 27, 113):
+            self.assertEqual(self.cli("_zellij", "--session", self.session, "action",
+                                      "write", "--pane-id", settings_id, str(key)).returncode, 0)
+            time.sleep(0.2)
+            if key == 27:
+                self.assertTrue(any(pane.get("id") == settings["id"]
+                                    for pane in self.panes()))
+        self.assertTrue(self.wait_for(lambda: not any(
+            pane.get("id") == settings["id"] for pane in self.panes())))
         restored = self.wait_for(lambda: next(
             (row for row in self.clients() if row["pane"] == origin_id), None))
         self.assertIsNotNone(restored)

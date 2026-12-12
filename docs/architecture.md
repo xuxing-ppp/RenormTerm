@@ -107,7 +107,10 @@ RenormTerm Settings is a fixed three-section view over
 validation, migration and atomic writes; Neovim reads the same file directly.
 `renorm_settings_ui` draws the page and reuses the Manager updates only for
 the originating workspace. Settings never writes `config.json` or package
-state.
+state. The single persisted Theme preference drives the Python TUI palette,
+Zellij frame hue and Neovim's `background`; the editor change is applied
+through the existing workspace RPC so Neovim's default highlights and the
+RenormTerm/Snacks highlight groups refresh together.
 
 ## Workspace components
 

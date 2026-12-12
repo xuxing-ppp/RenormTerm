@@ -285,6 +285,67 @@ class SettingsUITests(unittest.TestCase):
         self.assertFalse((self.config / "settings.json").exists())
         self.assertEqual(ui.notice_role, "warning")
 
+    def test_theme_row_uses_effective_editor_override(self):
+        manager = SimpleNamespace(
+            origin=lambda: "renormterm-abcdef012345",
+            editor=lambda *args: json.dumps({
+                "theme": {"value": "light", "stored": "dark", "source": "local.lua"},
+                "tab_icons": {"value": True, "stored": True, "source": "default"},
+                "typst_save_only": {"value": False, "stored": False, "source": "default"},
+            }))
+        app = SimpleNamespace(CONFIG=self.config, STATE=self.state, ROOT=ROOT,
+                              manager=lambda: manager)
+        ui = renorm_settings_ui.SettingsUI(app)
+        row = ui.rows()[0]
+        self.assertEqual(row["label"], "Theme")
+        self.assertEqual(row["value"], "light")
+        self.assertTrue(row["readonly"])
+        self.assertIn("local.lua", row["note"])
+        self.assertEqual(ui.theme(), "light")
+
+    def test_environment_theme_override_is_read_only(self):
+        with mock.patch.dict(os.environ, {"RENORM_MENU_THEME": "light"}):
+            ui = renorm_settings_ui.SettingsUI(self.app())
+        row = ui.rows()[0]
+        self.assertEqual(row["value"], "light")
+        self.assertTrue(row["readonly"])
+        self.assertIn("Environment override", row["note"])
+        manager = SimpleNamespace(
+            origin=lambda: "renormterm-abcdef012345",
+            editor=lambda *args: json.dumps({
+                "theme": {"value": "dark", "stored": "light", "source": "local.lua"},
+                "tab_icons": {"value": True, "stored": True, "source": "default"},
+                "typst_save_only": {"value": False, "stored": False, "source": "default"},
+            }))
+        app = SimpleNamespace(CONFIG=self.config, STATE=self.state, ROOT=ROOT,
+                              manager=lambda: manager)
+        with mock.patch.dict(os.environ, {"RENORM_MENU_THEME": "light"}):
+            ui = renorm_settings_ui.SettingsUI(app)
+        row = ui.rows()[0]
+        self.assertEqual(row["value"], "light")
+        self.assertIn("editor: dark", row["note"])
+
+    def test_theme_write_applies_editor_rpc(self):
+        calls = []
+
+        def editor(_session, expression):
+            calls.append(expression)
+            if "effective" in expression:
+                return json.dumps({
+                    "theme": {"value": "light", "stored": "light", "source": "store"},
+                    "tab_icons": {"value": True, "stored": True, "source": "default"},
+                    "typst_save_only": {"value": False, "stored": False, "source": "default"},
+                })
+            return "1"
+
+        manager = SimpleNamespace(origin=lambda: "renormterm-abcdef012345", editor=editor)
+        app = SimpleNamespace(CONFIG=self.config, STATE=self.state, ROOT=ROOT,
+                              manager=lambda: manager)
+        ui = renorm_settings_ui.SettingsUI(app)
+        ui._save(ui.rows()[0], "light")
+        self.assertEqual(renorm_settings.read(self.config, ROOT)[0]["menu_theme"], "light")
+        self.assertTrue(any("apply_theme('light')" in call for call in calls))
+
     def test_workspace_writes_use_the_existing_editor_rpc(self):
         calls = []
 
@@ -343,6 +404,44 @@ class SettingsUITests(unittest.TestCase):
         self.assertFalse(renorm_settings.read(self.config, ROOT)[0]["tab_icons"])
         self.assertIn("could not apply", ui.notice)
         self.assertEqual(ui.notice_role, "warning")
+
+    def test_keyboard_navigation_matches_manager(self):
+        ui = renorm_settings_ui.SettingsUI(self.app())
+        self.assertEqual(ui.focus, "nav")
+        self.assertFalse(ui._handle("j"))
+        self.assertEqual((ui.focus, ui.section), ("nav", 1))
+        self.assertFalse(ui._handle("k"))
+        self.assertEqual((ui.focus, ui.section), ("nav", 0))
+        self.assertFalse(ui._handle("\n"))
+        self.assertEqual(ui.focus, "content")
+        self.assertFalse(ui._handle("\x1b"))
+        self.assertEqual(ui.focus, "nav")
+        self.assertFalse(ui._handle("\x1b"))
+        self.assertEqual(ui.focus, "nav")
+        self.assertTrue(ui._handle("q"))
+        self.assertFalse(ui._handle("2"))
+        self.assertEqual((ui.focus, ui.section), ("content", 1))
+        self.assertFalse(ui._handle("\x1b"))
+        self.assertEqual(ui.focus, "nav")
+        self.assertTrue(ui._handle("Q"))
+
+    def test_narrow_navigation_and_footer_hints(self):
+        ui = renorm_settings_ui.SettingsUI(self.app())
+        ui.prompt = FakePrompt(height=30, width=60)
+        ui._draw()
+        self.assertTrue(any("Enter Open" in line[2] for line in ui.prompt.lines))
+        ui.mouse = SimpleNamespace(getmouse=lambda: (
+            0, ui.hits[1][2], ui.hits[1][0], 0, renorm_settings_ui.curses.BUTTON1_CLICKED))
+        ui._mouse()
+        self.assertEqual((ui.focus, ui.section), ("content", 1))
+        ui.prompt = FakePrompt(height=30, width=60)
+        ui._draw()
+        self.assertTrue(any("Esc Nav" in line[2] for line in ui.prompt.lines))
+        option = [hit for hit in ui.hits if hit[0] == 5][-1]
+        ui.mouse = SimpleNamespace(getmouse=lambda: (
+            0, option[2], option[0], 0, renorm_settings_ui.curses.BUTTON1_CLICKED))
+        ui._mouse()
+        self.assertFalse(renorm_settings.read(self.config, ROOT)[0]["tab_icons"])
 
     def test_draw_is_direct_and_mouse_targets_exist(self):
         ui = renorm_settings_ui.SettingsUI(self.app())
@@ -420,6 +519,10 @@ class SettingsUITests(unittest.TestCase):
                     output += os.read(fd, 4096)
             self.assertIn(b"RenormTerm Settings", output)
             os.write(fd, b"\x1b")
+            time.sleep(0.2)
+            pid, _ = os.waitpid(child, os.WNOHANG)
+            self.assertEqual(pid, 0, "Esc closed Settings at the top level")
+            os.write(fd, b"q")
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 pid, status = os.waitpid(child, os.WNOHANG)
@@ -429,7 +532,7 @@ class SettingsUITests(unittest.TestCase):
             else:
                 os.kill(child, 9)
                 os.waitpid(child, 0)
-                self.fail("Settings did not close after Esc")
+                self.fail("Settings did not close after q")
             self.assertEqual(os.waitstatus_to_exitcode(status), 0)
         finally:
             try:

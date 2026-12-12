@@ -494,10 +494,16 @@ your terminal client's font. Without a Nerd Font, text-only indicators remain
 fully functional, including when RenormTerm runs over SSH.
 
 If you set `XDG_CONFIG_HOME`, use its `renormterm` directory instead.
-Dialogs use a dark palette by default. Set `RENORM_MENU_THEME=light` or choose
-Light in Settings for a light palette. The same setting pins the native Zellij
-pane-frame palette so focused and inactive borders match the rest of
-RenormTerm. Reopen an existing workspace after changing it.
+Theme controls Manager, Settings, prompts, Zellij pane frames and the Neovim
+editor, including the file tree, statusline, tabs and Snacks pickers. Choose
+Dark or Light in Settings. The editor updates immediately in the originating
+workspace; Manager and Settings repaint immediately, while Zellij frames and
+other open workspaces use the new theme after reopening. Advanced users can
+set `vim.o.background` in `local.lua` to override the editor theme, or
+`RENORM_MENU_THEME` to override the application theme. `local.lua` takes
+precedence in Neovim; the environment override covers the editor and Python
+surfaces. These advanced overrides can intentionally diverge from the
+persisted application theme.
 
 The first start after upgrading migrates `menu-theme`, `tab-icons`,
 `file-tabs` and the old preview settings into `settings.json`. The original

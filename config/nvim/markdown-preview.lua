@@ -3,6 +3,7 @@ local config = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
 vim.opt.runtimepath:prepend(config)
 vim.opt.runtimepath:prepend(data .. "/site")
 vim.opt.runtimepath:prepend(data .. "/lazy/render-markdown.nvim")
+require("renorm.settings").load()
 vim.opt.loadplugins = false
 vim.opt.modeline = false
 vim.opt.swapfile = false

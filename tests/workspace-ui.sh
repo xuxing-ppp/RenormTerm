@@ -89,6 +89,17 @@ printf 'vim.g.renorm_tab_icons = true\n' >"$temp/icons-config/renormterm/local.l
 XDG_CONFIG_HOME="$temp/icons-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
     -c 'lua assert(vim.g.renorm_tab_icons == true); local e=require("renorm.settings").effective(); assert(e.tab_icons.source=="local.lua"); print("Tab icon override passed.")' -c qa
 rm -rf -- "$temp/icons-config"
+mkdir -p "$temp/theme-config/renormterm"
+printf '{"version":1,"menu_theme":"light"}\n' >"$temp/theme-config/renormterm/settings.json"
+XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
+    -c 'lua local function bg(name) return vim.api.nvim_get_hl(0,{name=name}).bg end; assert(vim.o.background=="light"); local light, light_snacks = bg("Normal"), bg("SnacksPicker"); local light_status, light_tree = bg("RenormStatusActive"), bg("RenormTreeCursorActive"); assert(type(light)=="number" and type(light_snacks)=="number" and type(light_status)=="number" and type(light_tree)=="number"); local s=require("renorm.settings"); local e=s.effective(); assert(e.theme.value=="light" and e.theme.stored=="light" and e.theme.source=="store"); s.apply_theme("dark"); assert(vim.o.background=="dark" and bg("Normal")~=light and bg("SnacksPicker")~=light_snacks and bg("RenormStatusActive")~=light_status and bg("RenormTreeCursorActive")~=light_tree and bg("SnacksPicker")<0x808080); s.apply_theme("light"); assert(bg("Normal")==light and bg("SnacksPicker")==light_snacks and bg("RenormStatusActive")==light_status and bg("RenormTreeCursorActive")==light_tree); print("Editor theme appearance passed.")' -c qa
+printf 'vim.o.background = "dark"\n' >"$temp/theme-config/renormterm/local.lua"
+XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
+    -c 'lua assert(vim.o.background=="dark"); local e=require("renorm.settings").effective(); assert(e.theme.value=="dark" and e.theme.stored=="light" and e.theme.source=="local.lua"); assert(vim.api.nvim_get_hl(0,{name="SnacksPicker"}).bg < 0x808080); print("Editor theme override passed.")' -c qa
+rm -f "$temp/theme-config/renormterm/local.lua"
+RENORM_MENU_THEME=dark XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
+    -c 'lua assert(vim.o.background=="dark"); local e=require("renorm.settings").effective(); assert(e.theme.value=="dark" and e.theme.stored=="light" and e.theme.source=="environment"); print("Environment theme passed.")' -c qa
+rm -rf -- "$temp/theme-config"
 for mode in approved; do
     printf '[]\n' >"$temp/state/terminals.json"
     rm -f -- "$temp/state/layout.json"
