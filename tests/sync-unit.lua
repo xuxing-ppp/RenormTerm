@@ -20,51 +20,191 @@ lines, pending = sync.feed_lines(pending, { '{"a":1}', '{"b":2}', "" })
 assert(#lines == 2 and lines[1] == '{"a":1}' and lines[2] == '{"b":2}',
   "complete bridge lines are split")
 
-local before = vim.uv.now()
-local current = { sync = {
-  forward = { token = "request" },
-  forward_attempt = { token = "request" },
-  goto_pending = { token = "request" },
-  pending_kind = "goto",
-} }
-local echo = vim.api.nvim_echo
-vim.api.nvim_echo = function() end
-sync.export_failed(current, "broken")
-vim.api.nvim_echo = echo
-assert(current.sync.forward == nil, "export failure clears the queued request")
-assert(current.sync.forward_attempt == nil, "export failure clears the in-flight attempt")
-assert(current.sync.goto_pending == nil, "export failure clears the pending goto")
-assert(current.sync.pending_kind == nil, "export failure clears the pending command")
-assert(current.sync.forward_retry_at and current.sync.forward_retry_at >= before,
-  "export failure preserves the retry window for an abandoned mapping")
-
-local requests = 0
 local original = vim.lsp.get_client_by_id
-vim.lsp.get_client_by_id = function()
-  return { request = function() requests = requests + 1; return true end }
+local function exercise_requests()
+  local schedules, deadlines, requests, writes, mappings = {}, {}, {}, {}, {}
+  local previous = {
+    schedule = vim.schedule, defer = vim.defer_fn, echo = vim.api.nvim_echo,
+    new_pipe = vim.uv.new_pipe, stat = vim.uv.fs_stat, send = vim.fn.chansend,
+    exepath = vim.fn.exepath, system = vim.system, sockets = vim.env.RENORM_SOCKETS,
+    jobstop = vim.fn.jobstop,
+  }
+  vim.schedule = function(callback) schedules[#schedules + 1] = callback end
+  vim.defer_fn = function(callback, ms)
+    deadlines[#deadlines + 1] = { callback = callback, ms = ms }
+  end
+  vim.api.nvim_echo = function() end
+  vim.fn.chansend = function(_, data)
+    mappings[#mappings + 1] = vim.json.decode(data)
+    return #data
+  end
+  vim.lsp.get_client_by_id = function()
+    return { name = "tinymist", request = function(_, _, params, callback)
+      requests[#requests + 1] = { params = params, callback = callback }
+      return true
+    end }
+  end
+  vim.env.RENORM_SOCKETS = vim.uv.cwd()
+  vim.fn.exepath = function(name) return name end
+  vim.system = function()
+    return { wait = function() return { code = 0, stdout = "--control-socket" } end }
+  end
+  vim.uv.fs_stat = function(path)
+    if path:match("termpdf%-.+%.sock$") then return { type = "socket" } end
+    return previous.stat(path)
+  end
+  vim.uv.new_pipe = function()
+    return {
+      connect = function(_, _, done) done() end,
+      write = function(_, line)
+        writes[#writes + 1] = vim.json.decode(line)
+        return true
+      end,
+      read_start = function(pipe, read) pipe.read = read; return true end,
+      close = function() end,
+    }
+  end
+  local setup = function(path, id)
+    local current = {
+      key = path, path = path, realpath = path, realroot = vim.fs.dirname(path),
+      order = id, backend = "watch", source = vim.fn.bufadd(path),
+      revision = 1, exported_revision = 1, pdf_digest = "pdf",
+    }
+    sync.prepare(current)
+    current.sync.client_id = id
+    current.sync.task_id = "task" .. id
+    current.sync.bridge_ready = true
+    current.sync.job = id
+    sync.viewer_ready(current)
+    assert(deadlines[#deadlines].ms == 50)
+    deadlines[#deadlines].callback()
+    return current
+  end
+  local function event(current, message)
+    current.sync.pipe.read(nil, vim.json.encode(message) .. "\n")
+    table.remove(schedules, #schedules)()
+  end
+  local function state(current, digest, height)
+    event(current, { event = "state", generation = digest,
+      pages = { { index = 0, x = 0, y = 0, height = height, width = 320 } } })
+  end
+  local function click(current)
+    event(current, { event = "click", generation = current.pdf_digest, page_index = 0, x = 30, y = 360 })
+  end
+  local function source(current, line)
+    vim.lsp.handlers["tinymist/preview/scrollSource"](nil,
+      { filepath = current.path, start = { line = line, character = 0 } },
+      { client_id = current.sync.client_id })
+  end
+  local position = { { page = 1, x = 30, y = 40 } }
+  local path = vim.uv.cwd() .. "/tests/sync-unit.lua"
+  local another = vim.uv.cwd() .. "/tests/tinymist-lifecycle.lua"
+  local a, b = setup(path, 1), setup(another, 2)
+  sync.setup()
+  state(a, "pdf", 400)
+  state(b, "pdf", 400)
+  click(a)
+  assert(#mappings == 1 and writes[#writes].command == "highlight" and writes[#writes].indicator_color)
+  local reverse_timeout, highlight_timeout = deadlines[#deadlines - 1], deadlines[#deadlines]
+  local sent = #writes
+  click(a)
+  click(b)
+  sync.jump(path)
+  assert(#mappings == 1 and #writes == sent and #requests == 0, "busy input has no side effects")
+  -- Capture a scheduled LSP reply for the first point, then complete that point.
+  vim.lsp.handlers["window/showDocument"](nil,
+    { uri = vim.uri_from_fname(path), selection = { start = { line = 6, character = 0 } } },
+    { client_id = 1 })
+  source(a, 1)
+  event(a, { event = "highlight" })
+  assert(#mappings == 1, "busy clicks are never replayed")
+  click(b)
+  assert(#mappings == 2, "another preview can map after completion")
+  table.remove(schedules, #schedules)()
+  reverse_timeout.callback()
+  highlight_timeout.callback()
+  assert(not a.sync.failed and not b.sync.failed)
+  source(b, 2)
+  assert(vim.api.nvim_win_get_cursor(0)[1] == 3, "old callback did not consume the new point")
+  event(b, { event = "stale" })
+
+  sync.jump(path)
+  local old_mapping = deadlines[#deadlines]
+  sync.jump(path)
+  click(a)
+  assert(#requests == 1 and #mappings == 2)
+  sync.on_jump(a, position)
+  assert(writes[#writes].command == "goto" and writes[#writes].indicator_color)
+  local old_goto = deadlines[#deadlines]
+  event(a, { event = "error", message = "unknown indicator" })
+  assert(writes[#writes].command == "goto" and not writes[#writes].indicator_color)
+  old_goto.callback()
+  old_mapping.callback()
+  requests[1].callback("late error")
+  assert(not a.sync.failed and a.sync.forward.phase == "goto")
+  event(a, { event = "error", message = "navigation unavailable" })
+  assert(not a.sync.forward and sync.message():find("rejected"))
+
+  a.pdf_digest = "new"
+  event(a, { event = "reload", generation = "new" })
+  sync.jump(path)
+  local waiting = a.sync.forward
+  sync.jump(path)
+  assert(a.sync.forward ~= waiting and a.sync.forward.phase == "waiting" and #requests == 1)
+  click(a)
+  assert(#mappings == 2)
+  state(a, "new", 500)
+  assert(#requests == 2)
+  sync.on_jump(a, position)
+  assert(writes[#writes].y == 460 and writes[#writes].expected_generation == "new")
+  event(a, { event = "goto" })
+  sync.jump(path)
+  assert(#requests == 3)
+  sync.on_jump(a, position)
+  local missing_goto = deadlines[#deadlines]
+  assert(missing_goto.ms == 1200)
+  missing_goto.callback()
+  assert(a.sync.failed and not a.sync.viewer_command and not a.sync.forward)
+  event(a, { event = "goto" })
+  assert(a.sync.failed)
+
+  click(b)
+  local missing_source = deadlines[#deadlines - 1]
+  assert(missing_source.ms == 2000)
+  event(b, { event = "highlight" })
+  missing_source.callback()
+  assert(not b.sync.failed and b.sync.reverse_retry_at and sync.message():find("timed out"))
+  click(b)
+  assert(#mappings == 3, "cooldown declines clicks without replay")
+  b.sync.pipe.read(nil, nil)
+  table.remove(schedules, #schedules)()
+  assert(b.sync.failed and not b.sync.connected)
+
+  local interrupted = { sync = { forward = { phase = "mapping" } } }
+  sync.export_failed(interrupted, "broken")
+  assert(not interrupted.sync.forward and interrupted.sync.forward_retry_at)
+
+  -- Close the failed preview, then establish independent state for a reopened one.
+  a.closed = true
+  sync.stop(a)
+  local stop_fallback = deadlines[#deadlines]
+  vim.fn.jobstop = function() end
+  stop_fallback.callback()
+  vim.fn.jobstop = previous.jobstop
+  local reopened = setup(path, 3)
+  state(reopened, "pdf", 400)
+  sync.jump(path)
+  assert(reopened.sync.forward.phase == "mapping")
+  missing_goto.callback()
+  assert(not reopened.sync.failed)
+
+  vim.schedule, vim.defer_fn, vim.api.nvim_echo = previous.schedule, previous.defer, previous.echo
+  vim.uv.new_pipe, vim.uv.fs_stat, vim.fn.chansend = previous.new_pipe, previous.stat, previous.send
+  vim.fn.exepath, vim.system, vim.env.RENORM_SOCKETS = previous.exepath, previous.system, previous.sockets
+  vim.lsp.get_client_by_id = original
 end
-local state = {
-  revision = 1,
-  exported_revision = 1,
-  pdf_digest = "digest",
-  compile_failed = false,
-  sync = {
-    forward = { page = 1, x = 1, y = 1, path = "doc.typ", line = 0,
-      character = 0, revision = 1 },
-    connected = true,
-    generation = "digest",
-    client_id = 1,
-    task_id = "task",
-    bridge_ready = true,
-  },
-}
-state.sync.forward_attempt = state.sync.forward
-sync.exported(state)
-assert(requests == 0, "an in-flight mapping is not duplicated")
-state.sync.forward_attempt = nil
-sync.exported(state)
-assert(requests == 1, "the control case issues one mapping request")
-vim.lsp.get_client_by_id = original
+
+exercise_requests()
 
 -- Visibility gates both directions without changing any service state.
 local preview = require("renorm.preview")
