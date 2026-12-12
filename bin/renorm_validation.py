@@ -446,15 +446,16 @@ def probe_candidate(deps, name, path, *, recheck=False):
             "unverified": False}
 
 
-def probe_tool(deps, name, path, *, recheck=False):
+def probe_tool(deps, name, path, *, recheck=False, verify_execution=True):
     """Return reusable behavioral evidence after authoritative runtime checks."""
     def run():
         return _behavioral_probe(deps, name, path)()
 
-    execution_error = execution_target_error(deps, name, path)
-    if execution_error:
-        return {"ok": False, "version": "unavailable", "target": str(path),
-                "error": execution_error, "cached": False, "unverified": False}
+    if verify_execution:
+        execution_error = execution_target_error(deps, name, path)
+        if execution_error:
+            return {"ok": False, "version": "unavailable", "target": str(path),
+                    "error": execution_error, "cached": False, "unverified": False}
     integrity, unavailable = _private_integrity_check(deps, name, path)
     if integrity:
         return {"ok": False, "version": "unavailable", "target": str(path),
@@ -484,7 +485,7 @@ def _mason_receipt_error(deps, name):
 
 
 def probe_mason(deps, config, name, *, runtime_results=None, recheck=False,
-                applied=None):
+                applied=None, verify_execution=True):
     """Validate one required Mason tool through the authoritative resolver."""
     if applied is not None:
         target = Path(applied)
@@ -499,19 +500,21 @@ def probe_mason(deps, config, name, *, runtime_results=None, recheck=False,
         error = decision["error"]
     if target is None:
         return {"ok": False, "version": "unavailable", "target": None,
-                "error": error, "cached": False, "provider": provider}
+                "error": error, "cached": False, "provider": provider,
+                "status": decision["status"]}
     import renorm_deps
-    aliases = renorm_deps.mason_wrapper_aliases(
-        deps, {name: deps.encode(target)}, deps.app.RUNTIME_DATA)
-    for alias, alias_target in sorted(aliases.items()):
-        alias_path = Path(alias_target)
-        if not alias_path.is_absolute():
-            alias_path = deps.app.RUNTIME_DATA / alias_path
-        execution_error = execution_target_error(deps, alias, alias_path)
-        if execution_error:
-            return {"ok": False, "version": result.get("version", "unavailable"),
-                    "target": str(target), "error": execution_error,
-                    "cached": False, "provider": provider}
+    if verify_execution:
+        aliases = renorm_deps.mason_wrapper_aliases(
+            deps, {name: deps.encode(target)}, deps.app.RUNTIME_DATA)
+        for alias, alias_target in sorted(aliases.items()):
+            alias_path = Path(alias_target)
+            if not alias_path.is_absolute():
+                alias_path = deps.app.RUNTIME_DATA / alias_path
+            execution_error = execution_target_error(deps, alias, alias_path)
+            if execution_error:
+                return {"ok": False, "version": result.get("version", "unavailable"),
+                        "target": str(target), "error": execution_error,
+                        "cached": False, "provider": provider}
     if provider == "private":
         receipt_error = _mason_receipt_error(deps, name)
         if receipt_error:
@@ -691,7 +694,7 @@ def _applied_target(deps, name):
 
 
 def evaluate(app, config, *, command=None, recheck=False,
-             platform=None, names=None, applied_targets=()):
+             platform=None, names=None, applied_targets=(), verify_execution=True):
     """Evaluate one configuration through the authoritative resolver."""
     import renorm_config
     import renorm_deps
@@ -738,7 +741,8 @@ def evaluate(app, config, *, command=None, recheck=False,
         names_to_probe = list(targets)
         with ThreadPoolExecutor(max_workers=min(4, len(names_to_probe))) as pool:
             values = pool.map(
-                lambda name: probe_tool(deps, name, targets[name], recheck=False),
+                lambda name: probe_tool(deps, name, targets[name], recheck=False,
+                                        verify_execution=verify_execution),
                 names_to_probe)
             results.update(zip(names_to_probe, values))
     for name in sorted(mason_names):
@@ -753,7 +757,8 @@ def evaluate(app, config, *, command=None, recheck=False,
                 continue
         results[name] = probe_mason(deps, config, name,
                                     runtime_results=results, recheck=recheck,
-                                    applied=applied)
+                                    applied=applied,
+                                    verify_execution=verify_execution)
         if results[name].get("target"):
             targets[name] = results[name]["target"]
     if _probe_env(deps) != environment:

@@ -590,6 +590,35 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn("timg", report["staged_required"])
         self.assertNotIn("gio", report["staged_required"])
 
+    def test_staged_status_does_not_require_the_applied_wrapper(self):
+        config = self.save_config()
+        config["languages"]["typst"]["compiler"] = True
+        config["preset"] = "custom"
+        renorm_config.save(self.app, config)
+        runtime = self.runtime()
+        private = fake_tool(runtime / "tools/typst/typst")
+        deps = self.deps()
+        self.selection({"typst": "tools/typst/typst"},
+                       releases={"typst": deps.releases["typst"]["sha256"]},
+                       verified={"typst": renorm_deps.signature(private)})
+        commands = runtime / "commands"
+        commands.mkdir(parents=True)
+        (commands / "typst").write_text(renorm_deps.command_script("typst", str(private)))
+        fake_tool(self.app.ENTRY.parent / "typst")
+        staged = json.loads(json.dumps(config))
+        staged["dependencies"]["overrides"]["typst"] = "shared"
+        with patch.object(renorm_deps.Dependencies, "public_path",
+                          return_value=[self.app.ENTRY.parent]):
+            report = maintenance.status(self.app, staged)
+            applied = renorm_validation.evaluate(
+                self.app, staged, platform="linux", names={"typst"})
+        typst = report["validation"]["tools"]["typst"]
+        self.assertTrue(typst["ok"], typst)
+        self.assertEqual(report["validation"]["targets"]["typst"],
+                         str(self.app.ENTRY.parent / "typst"))
+        self.assertFalse(applied["tools"]["typst"]["ok"])
+        self.assertIn("execution target", applied["tools"]["typst"]["error"])
+
     def test_inventory_actual_provider_is_independent_of_staged_policy(self):
         config = self.save_config()
         config["languages"]["python"]["lsp"] = True

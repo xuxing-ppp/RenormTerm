@@ -1224,14 +1224,23 @@ class ManagerUI:
 
     def _validation_results(self, config=None):
         config = self.base_config if config is None else config
-        base_overrides = (self.base_config.get("dependencies") or {}).get("overrides") or {}
-        overrides = (config.get("dependencies") or {}).get("overrides") or {}
-        if config == self.base_config or overrides == base_overrides:
+        if config == self.base_config:
             if self.validation is not None:
                 return self.validation.get("tools") or {}
             status = self._status() or {}
         else:
-            status = self._status(config) or {}
+            base_overrides = (self.base_config.get("dependencies") or {}).get("overrides") or {}
+            overrides = (config.get("dependencies") or {}).get("overrides") or {}
+            base_tools = self.catalog.runtime_tools(self.base_config, self.platform)
+            tools = self.catalog.runtime_tools(config, self.platform)
+            # Staged evidence is only needed when the proposal needs tools that
+            # were outside the previously validated scope.
+            if overrides == base_overrides and tools <= base_tools:
+                if self.validation is not None:
+                    return self.validation.get("tools") or {}
+                status = self._status() or {}
+            else:
+                status = self._status(config) or {}
         return ((status.get("validation") or {}).get("tools") or {})
 
     def _availability(self, config=None):

@@ -2896,6 +2896,25 @@ Keep manually installed Mason packages: ruff
             self.assertFalse(ui._validation_results(ui.stage)["clangd"]["ok"])
         status.assert_called_once_with(ui.stage)
 
+    def test_enabled_feature_uses_staged_validation_scope(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        for identifier in ("pdf_preview", "typst_static_preview",
+                           "typst_preview", "document_preview"):
+            ui.base_config["features"][identifier] = False
+        ui.stage["features"]["pdf_preview"] = True
+        ui.validation = {"tools": {"timg": {"ok": True, "status": "available"}}}
+        staged = {"validation": {"features": {}, "components": {}, "tools": {
+            "termpdf": {"ok": True, "status": "available"}}}}
+        with patch.object(ui, "_status", return_value=staged) as status:
+            available = ui._availability(ui.stage)
+            label, _detail, _role = ui._availability_status(
+                available[0].get("pdf_preview"), True, ["termpdf"], config=ui.stage)
+        self.assertTrue(available[0]["pdf_preview"])
+        self.assertEqual(label, "Available")
+        status.assert_called_with(ui.stage)
+
     def test_feature_rows_explain_missing_optional_dependencies_neutrally(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)

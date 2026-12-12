@@ -929,7 +929,9 @@ def _status_with_duplicates(context, *, include_python=True):
     if validation is None:
         try:
             validation = renorm_validation.evaluate(
-                context.app, context.config, platform=context.platform)
+                context.app, context.config, platform=context.platform,
+                # A staged target is proposed, not yet applied to its wrapper.
+                verify_execution=context.config_source != "staged")
         except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
             report["validation_error"] = str(error)
     report["validation"] = validation

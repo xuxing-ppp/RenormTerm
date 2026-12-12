@@ -281,7 +281,7 @@ class ValidationTests(unittest.TestCase):
         self.config["features"]["pdf_preview"] = True
         failures = {"termpdf"}
 
-        def probe(deps, name, path, recheck=False):
+        def probe(deps, name, path, recheck=False, **options):
             return {"ok": name not in failures, "version": name,
                     "error": "" if name not in failures else "missing",
                     "target": str(path), "cached": False}
@@ -303,7 +303,7 @@ class ValidationTests(unittest.TestCase):
             self.assertTrue(status["features"]["pdf_preview"])
 
     def test_core_failure_is_actionable_and_recorded(self):
-        def probe(deps, name, path, recheck=False):
+        def probe(deps, name, path, recheck=False, **options):
             ok = name != "nvim"
             return {"ok": ok, "version": name, "error": "" if ok else "missing",
                     "target": str(path), "cached": False}
@@ -468,7 +468,7 @@ class ValidationTests(unittest.TestCase):
         failures = {"node"}
         original = renorm_validation.probe_tool
 
-        def probe(deps, name, path, recheck=False):
+        def probe(deps, name, path, recheck=False, **options):
             result = original(deps, name, path, recheck=recheck)
             if name in failures:
                 result = dict(result, ok=False, error="missing")
@@ -553,6 +553,34 @@ class ValidationTests(unittest.TestCase):
             status = self.validate({"rg"})
         self.assertTrue(status["tools"]["rg"]["ok"], status["tools"]["rg"])
 
+    def test_staged_evaluation_does_not_require_the_applied_wrapper(self):
+        private = self.private("rg")
+        self.tool(self.public / "rg", "rg 16.0.0")
+        commands = self.runtime / "commands"
+        commands.mkdir()
+        (commands / "rg").write_text(renorm_deps.command_script("rg", str(private)))
+        self.config["dependencies"]["overrides"]["rg"] = "shared"
+        with patch.object(renorm_deps.Dependencies, "public_path",
+                          return_value=[self.public]):
+            staged = renorm_validation.evaluate(
+                self.app, self.config, platform="linux", names={"rg"},
+                verify_execution=False)
+            applied = renorm_validation.evaluate(
+                self.app, self.config, platform="linux", names={"rg"})
+        self.assertTrue(staged["tools"]["rg"]["ok"], staged["tools"]["rg"])
+        self.assertEqual(staged["targets"]["rg"], str(self.public / "rg"))
+        self.assertFalse(applied["tools"]["rg"]["ok"])
+        self.assertIn("execution target", applied["tools"]["rg"]["error"])
+
+    def test_missing_mason_dependency_retains_resolver_status(self):
+        self.config["languages"]["python"]["lsp"] = True
+        self.config["preset"] = "custom"
+        with patch.object(renorm_deps.Dependencies, "public_path",
+                          return_value=[self.public]):
+            status = self.validate({"pyright"})
+        self.assertFalse(status["tools"]["pyright"]["ok"])
+        self.assertEqual(status["tools"]["pyright"]["status"], "missing")
+
     def test_private_release_integrity_fails_closed_without_evidence(self):
         self.config["features"]["pdf_preview"] = True
         self.private("termpdf")
@@ -633,7 +661,7 @@ class ValidationTests(unittest.TestCase):
         self.private("rg")
         config_path = self.config_dir / "config.json"
 
-        def probe(deps, name, path, recheck=False):
+        def probe(deps, name, path, recheck=False, **options):
             config = dict(self.config)
             config["preset"] = "recommended"
             config_path.write_text(json.dumps(config))
