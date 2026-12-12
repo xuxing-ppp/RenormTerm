@@ -144,7 +144,7 @@ def shell_baseline():
 
 def terminal_env():
     baseline = json.loads(shell_baseline())
-    retained = {"RENORM_MENU_THEME", "RENORM_WORKSPACE_PREFIX",
+    retained = {"RENORM_WORKSPACE_PREFIX",
                 "RENORM_TEST_RUN", "RENORM_ORIGINAL_XDG_RUNTIME_DIR"}
     env = {key: value for key, value in os.environ.items()
            if key not in SHELL_VARIABLES and key not in ("NVIM", "NVIM_LISTEN_ADDRESS", "ZELLIJ")

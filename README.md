@@ -101,12 +101,12 @@ or press **Ctrl-r ,** in the workspace. Inside a workspace Settings opens in a
 floating Zellij pane; externally it runs in the current terminal. The same
 fixed three sections are available in both forms: Appearance, Editor and
 Preview. Stored preferences live in `settings.json` under the XDG configuration
-directory. Theme controls Manager, Settings, prompts, Zellij frames and the
-Neovim editor, including the tree, statusline, tabs and Snacks pickers.
-Advanced `vim.o.background` overrides in `local.lua` and
-`RENORM_MENU_THEME` are shown as read-only when Settings can verify them.
-`RENORM_MENU_THEME` applies to the editor and Python surfaces; a `local.lua`
-background assignment takes precedence in Neovim.
+directory. Theme is a global persisted preference: changing it updates the
+saved value, and the workspace applies it when reopened. Detach/reattach keeps
+the current theme. Settings always shows the persisted preference. Theme
+controls Manager, Settings, prompts, Zellij frames and the Neovim editor,
+including the tree, statusline, tabs and Snacks pickers. `local.lua` remains
+available for unrelated customization; it is not a theme preference.
 
 ## RenormTerm Manager
 

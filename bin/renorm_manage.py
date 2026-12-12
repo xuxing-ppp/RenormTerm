@@ -92,18 +92,16 @@ def shell_command(root, shell=None):
 
 
 def menu_theme(app):
-    """Return the palette also used by Zellij pane frames and prompts."""
+    """Return the persisted theme used by Zellij and Python surfaces."""
     try:
         renorm_settings.ensure_migrated(app)
     except (OSError, RuntimeError, ValueError, ImportError):
         pass
-    theme = os.environ.get("RENORM_MENU_THEME")
-    if not theme:
-        try:
-            data, status = renorm_settings.read(app.CONFIG, app.ROOT)
-            theme = data.get("menu_theme") if status in ("ok", "missing") else None
-        except (OSError, RuntimeError, ValueError):
-            theme = None
+    try:
+        data, status = renorm_settings.read(app.CONFIG, app.ROOT)
+        theme = data.get("menu_theme") if status in ("ok", "missing") else None
+    except (OSError, RuntimeError, ValueError):
+        theme = None
     return theme if theme in renorm_prompt.PALETTES else "dark"
 
 
