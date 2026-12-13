@@ -185,7 +185,7 @@ assert termios.tcgetattr(0) == previous
                           for key in ("CONFIG", "DATA", "STATE", "CACHE")})
             result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", "manage", "install",
                                      "--dry-run", "--preset", "full", "--dep", "gh=shared"],
-                                    env=env, text=True, capture_output=True)
+                                    env=env, text=True, capture_output=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(f"gh: {gh} -> {gh.resolve()} | gh version 2.105.0 | existing shared | compatible",
                           result.stdout)
@@ -212,7 +212,8 @@ assert termios.tcgetattr(0) == previous
             (managed.parent / "deployment.json").write_text(json.dumps({"root": str(ROOT), "links": {}}))
 
             result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", "stop", str(base)],
-                                    env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL)
+                                    env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL,
+                                    timeout=30)
             self.assertEqual(result.returncode, 1)
             self.assertIn("zellij has no established execution target; run renorm manage install",
                           result.stderr)

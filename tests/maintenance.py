@@ -166,6 +166,14 @@ class MaintenanceTests(unittest.TestCase):
     def deps(self):
         return renorm_deps.Dependencies(self.app)
 
+    def isolated_bin(self):
+        """Hide host tools from resolver probes but keep required utilities."""
+        binaries = self.base / "bin"
+        binaries.mkdir(exist_ok=True)
+        if not (binaries / "cp").is_symlink():
+            (binaries / "cp").symlink_to(shutil.which("cp"))
+        return binaries
+
     def dependency_options(self, config, mode=None, dep=(), dry_run=True):
         return SimpleNamespace(config_data=config, update=False, local=False, dry_run=dry_run,
                                mode=None, dependency_mode=mode, dep=list(dep), preset=None,
@@ -964,7 +972,7 @@ class MaintenanceTests(unittest.TestCase):
         config = self.catalog.default_config()
         config["dependencies"]["overrides"]["nvim"] = "shared"
         runtime = self.runtime()
-        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+        private = fake_tool(runtime / "tools/nvim" / self.deps().release_entry("nvim"),
                             "nvim", "NVIM v0.13.0")
         deps = self.deps()
         self.selection({"nvim": str(private.relative_to(runtime))},
@@ -1647,7 +1655,7 @@ class MaintenanceTests(unittest.TestCase):
         config = self.catalog.default_config()
         config["dependencies"]["overrides"]["nvim"] = "shared"
         runtime = self.runtime()
-        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+        private = fake_tool(runtime / "tools/nvim" / self.deps().release_entry("nvim"),
                             "nvim", "NVIM v0.13.0")
         shared = fake_tool(self.base / "shared/nvim", "nvim", "NVIM v0.13.0")
         self.selection({"nvim": str(private.relative_to(runtime))},
@@ -1666,7 +1674,7 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_application_upgrade_refreshes_an_old_private_nvim_pin(self):
         config = self.catalog.default_config()
-        path = self.app.RUNTIME_DATA / "tools/nvim/nvim-macos-arm64/bin/nvim"
+        path = self.app.RUNTIME_DATA / "tools/nvim" / self.deps().release_entry("nvim")
         path.parent.mkdir(parents=True)
         path.write_text("#!/bin/sh\nprintf '%s\n' 'NVIM v0.12.6'\n")
         path.chmod(0o755)
@@ -1684,7 +1692,7 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_private_to_shared_without_pruning_keeps_the_private_copy(self):
         runtime = self.runtime()
-        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim", "nvim", "NVIM v0.13.0")
+        private = fake_tool(runtime / "tools/nvim" / self.deps().release_entry("nvim"), "nvim", "NVIM v0.13.0")
         shared = fake_tool(self.base / "shared/nvim", "nvim", "NVIM v0.13.0")
         self.selection({"nvim": str(private.relative_to(runtime))},
                        releases={"nvim": "0" * 64},
@@ -1700,7 +1708,7 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_simultaneous_shared_switches_and_unused_pruning(self):
         runtime = self.runtime()
-        private_nvim = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+        private_nvim = fake_tool(runtime / "tools/nvim" / self.deps().release_entry("nvim"),
                                  "nvim", "NVIM v0.13.0")
         private_pandoc = fake_tool(runtime / "tools/pandoc/pandoc", "pandoc", "pandoc 3.14")
         unused = fake_tool(runtime / "tools/old/old", "old", "old 1")
@@ -1740,7 +1748,7 @@ class MaintenanceTests(unittest.TestCase):
         with patch.object(renorm_deps.Dependencies, "unpack", unpack):
             self.app.setup_runtime(deps, {"nvim": shared}, {"nvim": ("private", None)},
                                    policy, True)
-        private = runtime / "tools/nvim/nvim-macos-arm64/bin/nvim"
+        private = runtime / "tools/nvim" / self.deps().release_entry("nvim")
         self.assertTrue(private.is_file())
         self.assertTrue(renorm_deps.command_matches(runtime, "nvim", private))
         data = json.loads((runtime / "dependencies.json").read_text())
@@ -1751,7 +1759,7 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_failed_provider_switch_preserves_the_previous_runtime(self):
         runtime = self.runtime()
-        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+        private = fake_tool(runtime / "tools/nvim" / self.deps().release_entry("nvim"),
                             "nvim", "NVIM v0.13.0")
         self.selection({"nvim": str(private.relative_to(runtime))},
                        releases={"nvim": "0" * 64},
@@ -2050,7 +2058,7 @@ class MaintenanceTests(unittest.TestCase):
         config["dependencies"]["overrides"]["nvim"] = preference
         renorm_config.save(self.app, config)
         runtime = self.runtime()
-        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+        private = fake_tool(runtime / "tools/nvim" / self.deps().release_entry("nvim"),
                             "nvim", "NVIM v0.13.0")
         shared = self.app.ENTRY.parent / "nvim"
         shared.parent.mkdir(parents=True, exist_ok=True)
@@ -2069,7 +2077,7 @@ class MaintenanceTests(unittest.TestCase):
     def test_shared_preference_falls_back_to_verified_private_and_restores_shared(self):
         _config, private, shared = self._provider_fixture(shared_ok=False)
         (self.base / "bin").mkdir(exist_ok=True)
-        with patch.dict(os.environ, {"PATH": str(self.base / "bin")}), \
+        with patch.dict(os.environ, {"PATH": str(self.isolated_bin())}), \
                 patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
                 patch.object(maintenance, "activity", return_value={
                     "sessions": [], "terminals": [], "previews": [],
@@ -2092,7 +2100,7 @@ class MaintenanceTests(unittest.TestCase):
 
         fake_tool(shared, "nvim", "NVIM v0.13.0")
         (self.base / "bin").mkdir(exist_ok=True)
-        with patch.dict(os.environ, {"PATH": str(self.base / "bin")}), \
+        with patch.dict(os.environ, {"PATH": str(self.isolated_bin())}), \
                 patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
                 patch.object(maintenance, "activity", return_value={
                     "sessions": [], "terminals": [], "previews": [],
@@ -2109,7 +2117,7 @@ class MaintenanceTests(unittest.TestCase):
         self._provider_fixture(preference="private", shared_ok=True)
         self.selection({})
         (self.base / "bin").mkdir(exist_ok=True)
-        with patch.dict(os.environ, {"PATH": str(self.base / "bin")}), \
+        with patch.dict(os.environ, {"PATH": str(self.isolated_bin())}), \
                 patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
                 patch.object(maintenance, "activity", return_value={
                     "sessions": [], "terminals": [], "previews": [],
@@ -2161,7 +2169,7 @@ class MaintenanceTests(unittest.TestCase):
         config["dependencies"]["overrides"]["nvim"] = "shared"
         renorm_config.save(self.app, config)
         runtime = self.runtime()
-        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+        private = fake_tool(runtime / "tools/nvim" / self.deps().release_entry("nvim"),
                             "nvim", "NVIM v0.13.0")
         shared = fake_tool(self.base / "shared/nvim", "nvim", "NVIM v0.13.0")
         self.selection({"nvim": str(private.relative_to(runtime))},
@@ -2210,7 +2218,7 @@ class MaintenanceTests(unittest.TestCase):
         _config, _private, _shared = self._provider_fixture(shared_ok=False)
         before = json.loads((self.runtime() / "dependencies.json").read_text())["selected"]
         (self.base / "bin").mkdir(exist_ok=True)
-        with patch.dict(os.environ, {"PATH": str(self.base / "bin")}), \
+        with patch.dict(os.environ, {"PATH": str(self.isolated_bin())}), \
                 patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
                 patch.object(maintenance, "activity", return_value={
                     "sessions": ["renormterm-other"], "terminals": [], "previews": [],
@@ -2228,7 +2236,7 @@ class MaintenanceTests(unittest.TestCase):
                        verified={"nvim": renorm_deps.signature(private)})
         shutil.rmtree(private.parents[2])
         (self.base / "bin").mkdir(exist_ok=True)
-        with patch.dict(os.environ, {"PATH": str(self.base / "bin")}), \
+        with patch.dict(os.environ, {"PATH": str(self.isolated_bin())}), \
                 patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
                 patch.object(maintenance, "activity", return_value={
                     "sessions": [], "terminals": [], "previews": [],
@@ -2241,7 +2249,7 @@ class MaintenanceTests(unittest.TestCase):
         _config, private, shared = self._provider_fixture(shared_ok=True)
         # First switch to Shared, preserving the private copy and provenance.
         (self.base / "bin").mkdir(exist_ok=True)
-        with patch.dict(os.environ, {"PATH": str(self.base / "bin")}), \
+        with patch.dict(os.environ, {"PATH": str(self.isolated_bin())}), \
                 patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
                 patch.object(maintenance, "activity", return_value={
                     "sessions": [], "terminals": [], "previews": [],
@@ -2277,7 +2285,7 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_pruning_a_private_installation_keeps_its_shared_selection(self):
         runtime = self.runtime()
-        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim", "nvim", "NVIM v0.13.0")
+        private = fake_tool(runtime / "tools/nvim" / self.deps().release_entry("nvim"), "nvim", "NVIM v0.13.0")
         shared = fake_tool(self.base / "shared/nvim", "nvim", "NVIM v0.13.0")
         self.selection({"nvim": str(private.relative_to(runtime))},
                        releases={"nvim": "0" * 64},
@@ -2298,7 +2306,7 @@ class MaintenanceTests(unittest.TestCase):
     def test_explicit_shared_preference_falls_back_to_private_in_install_plan(self):
         config = self.catalog.default_config()
         config["dependencies"]["overrides"]["nvim"] = "shared"
-        private = fake_tool(self.runtime() / "tools/nvim/nvim-macos-arm64/bin/nvim",
+        private = fake_tool(self.runtime() / "tools/nvim" / self.deps().release_entry("nvim"),
                             "nvim", "NVIM v0.13.0")
         options = self.dependency_options(config)
         options.preset = "minimal"
@@ -2320,7 +2328,7 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_historical_dependency_metadata_requires_clean_reinstall(self):
         runtime = self.runtime()
-        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+        private = fake_tool(runtime / "tools/nvim" / self.deps().release_entry("nvim"),
                             "nvim", "NVIM v0.13.0")
         path = runtime / "dependencies.json"
         data = {"policy": {"overrides": {"nvim": "private"}},
@@ -2334,7 +2342,7 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_public_v010_installation_is_rejected(self):
         runtime = self.runtime()
-        private = fake_tool(runtime / "tools/nvim/nvim-macos-arm64/bin/nvim",
+        private = fake_tool(runtime / "tools/nvim" / self.deps().release_entry("nvim"),
                             "nvim", "NVIM v0.13.0")
         metadata = {
             "policy": {"default": "private", "overrides": {}},
@@ -2577,7 +2585,7 @@ class MaintenanceTests(unittest.TestCase):
             config, base=base, shared={"nvim"}, provided=False)
         self.assertEqual(captured["policies"]["nvim"], "shared")
 
-        self.selection({"nvim": "tools/nvim/nvim-macos-arm64/bin/nvim"})
+        self.selection({"nvim": f"tools/nvim/{self.deps().release_entry('nvim')}"})
         base = self.catalog.default_config()
         config = self.catalog.default_config()
         (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(

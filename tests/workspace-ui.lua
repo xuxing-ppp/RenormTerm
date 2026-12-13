@@ -77,6 +77,15 @@ local function trash_roundtrip(picker, path)
 end
 
 local function tab_drag_feedback(terminals)
+  -- Workspace startup opens the file tree asynchronously. Its window switch
+  -- cancels an in-flight tab press, so settle and close it before dragging.
+  local files = require("renorm.files")
+  wait("initial file tree opened", function()
+    local picker = Snacks.picker.get({ source = "explorer" })[1]
+    return picker ~= nil and picker.list.win:valid()
+  end)
+  files.close_sidebar()
+  wait("file tree closed before tab drag", function() return files.root_window() == nil end)
   vim.cmd.edit("drag-a.txt")
   vim.cmd.badd("drag-b.txt")
   vim.cmd.badd("drag-c.txt")

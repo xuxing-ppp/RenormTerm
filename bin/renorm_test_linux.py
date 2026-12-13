@@ -19,7 +19,10 @@ def systemctl(*args):
 
 
 def root():
-    return Path("/tmp") / f"rt-tests-{os.getuid()}"
+    # Integration workers copy the installed runtime; keep large test state on
+    # disk rather than a possibly memory-backed /tmp. Keep the path short for
+    # Zellij's IPC socket limit.
+    return Path("/var/tmp") / f"rt-{os.getuid()}"
 
 
 def private(path):

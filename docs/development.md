@@ -311,10 +311,12 @@ systemd user session and run the regression from the candidate checkout.
 (
     set -e
     runtime="${XDG_DATA_HOME:-$HOME/.local/share}/renormterm/runtime"
+    original_config="${XDG_CONFIG_HOME:-$HOME/.config}"
+    original_state="${XDG_STATE_HOME:-$HOME/.local/state}"
     test -d "$runtime"
     systemctl --user show-environment >/dev/null
     test -r /sys/fs/cgroup/cgroup.controllers
-    tmp=$(mktemp -d)
+    tmp=$(mktemp -d /var/tmp/rt-accept.XXXXXX)
     trap 'rm -rf -- "$tmp"' EXIT
     mkdir -p "$tmp/data/renormterm" "$tmp/home" "$tmp/run" "$tmp/tmp"
     chmod 700 "$tmp/run" "$tmp/tmp"
@@ -330,7 +332,11 @@ systemd user session and run the regression from the candidate checkout.
     python3 -B tests/project-unit.py
     python3 -B tests/platform-contract.py
     bash tests/workspace-ui.sh
-    python3 -B tests/project-host.py
+    # project-host reuses the installed overrides and ownership records without
+    # redirecting the other isolated tests to the user's real XDG directories.
+    RENORM_ORIGINAL_XDG_CONFIG_HOME="$original_config" \
+    RENORM_ORIGINAL_XDG_STATE_HOME="$original_state" \
+        python3 -B tests/project-host.py
 )
 ```
 

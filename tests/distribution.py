@@ -36,7 +36,7 @@ import renorm_managed as managed
 class DistributionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        temp = TemporaryDirectory(prefix="rtd-", dir="/tmp")
+        temp = TemporaryDirectory(prefix="rtd-", dir="/var/tmp")
         cls.addClassCleanup(temp.cleanup)
         cls.base = Path(temp.name)
         cls.checkout = cls.base / "src"
@@ -725,6 +725,11 @@ esac
         deps = app.renorm_deps.Dependencies(app)
         deps.sync_mason_records(["pyright"], before={},
                                 packages=deps.mason_receipts())
+        # Ownership records are not a selection: record the applied target too.
+        (runtime / "dependencies.json").write_text(json.dumps({
+            "schema": 3, "selected": {"pyright": "mason/bin/pyright-langserver"},
+            "verified": {}, "releases": {}}))
+        (runtime / "mason-selected.txt").write_text("pyright\n")
         config = app.renorm_config.Catalog(app.ROOT).default_config()
         config["languages"]["python"]["lsp"] = True
         config["preset"] = "custom"
@@ -742,13 +747,12 @@ esac
                 patch.object(app, "editor_check"), patch.object(app, "install_lazy"), \
                 patch.object(app, "runtime_repairs",
                              return_value={"lua_launcher": False,
-                                           "native_source": None}), \
-                patch.object(app.renorm_config.Catalog, "runtime_tools",
-                             lambda _catalog, _config, _platform: {"pyright"}):
+                                           "native_source": None}):
             managed.deploy(app, self.managed_options())
         saved = json.loads((runtime / "dependencies.json").read_text())
         self.assertEqual(saved["selected"]["pyright"],
                          "mason/bin/pyright-langserver")
+        self.assertEqual((runtime / "mason-selected.txt").read_text(), "pyright\n")
         self.assertTrue(app.renorm_deps.command_matches(
             runtime, "pyright", "mason/bin/pyright"))
         self.assertTrue(app.MANIFEST.is_file())

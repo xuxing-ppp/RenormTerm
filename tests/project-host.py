@@ -221,7 +221,8 @@ def isolated_environment(base, runtime):
     # Provider preference is user configuration, so reuse the installed
     # overrides rather than inventing a second dependency policy in the test.
     overrides = {}
-    real_config = Path(previous.get("XDG_CONFIG_HOME")
+    real_config = Path(previous.get("RENORM_ORIGINAL_XDG_CONFIG_HOME")
+                       or previous.get("XDG_CONFIG_HOME")
                        or Path(previous.get("HOME", Path.home())) / ".config") / "renormterm/config.json"
     try:
         overrides = ((json.loads(real_config.read_text()).get("dependencies") or {})
@@ -230,7 +231,8 @@ def isolated_environment(base, runtime):
         pass
     # Private tools are reused from the installed runtime, so carry their
     # ownership evidence instead of treating them as unowned manual packages.
-    real_state = Path(previous.get("XDG_STATE_HOME")
+    real_state = Path(previous.get("RENORM_ORIGINAL_XDG_STATE_HOME")
+                      or previous.get("XDG_STATE_HOME")
                       or Path(previous.get("HOME", Path.home())) / ".local/state") / "renormterm/dependencies.json"
     try:
         if not previous.get("DBUS_SESSION_BUS_ADDRESS"):
@@ -975,7 +977,8 @@ def verify_supervisor(base):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     args = parser.parse_args()
-    deployment = load_app("renorm_deployment")
+    # Must not shadow the real renorm_deployment module imported by the app.
+    deployment = load_app("renorm_project_host")
     subprocess.run(["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL, check=True)
     if not deployment.RUNTIME_DATA.is_dir():
         raise SystemExit("Install the RenormTerm dependencies before running this test")
