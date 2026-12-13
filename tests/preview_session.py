@@ -251,9 +251,9 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         keys(b"\x12ln")
         wait("Hide Neovim while a preview remains", lambda: editor_pane().get("is_suppressed"))
         keys(b"\x12ln")
-        wait("Restore the same editor in its tiled layout", lambda: editor_focused()
-             and not editor_pane().get("is_floating") and editor_pane().get("id") == editor
-             and geometry(editor_pane()) == editor_geometry)
+        wait("Restore the same editor in the tiled layout", lambda: editor_focused()
+             and not editor_pane().get("is_floating") and editor_pane().get("id") == editor)
+        assert geometry(editor_pane()) == editor_geometry, "hide/show changed the editor layout"
         keys(b"\x12ln")
         wait("Editor hidden again", lambda: editor_pane().get("is_suppressed"))
         keys(b"\x1b")
@@ -266,6 +266,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         assert not editor_pane().get("is_suppressed")
         open_file(image)
         image_mode = wait("Image preview can open after Esc", preview_focused)
+        editor_geometry = geometry(editor_pane())
 
         keys(b"\x12lZ")
         wait("Zoom enters outer fullscreen", lambda: (p := preview_focused()) and p["is_fullscreen"])
@@ -273,11 +274,8 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         wait("Hide from fullscreen restores the normal layout first", lambda:
              editor_pane().get("is_suppressed") and not preview_panes()[0].get("is_fullscreen"))
         keys(b"\x12ln")
-        # A single-preview fullscreen cycle can leave Neovim's size options
-        # stale relative to the UI; exact geometry is asserted above where the
-        # reported size and the pane layout are consistent.
-        wait("Editor returns after hide from fullscreen",
-             lambda: editor_focused() and preview())
+        wait("Editor returns after hide from fullscreen", editor_focused)
+        assert geometry(editor_pane()) == editor_geometry, "hide from fullscreen changed layout"
 
         keys(b"\x12ln")
         wait("Editor hidden before zoom", lambda: editor_pane().get("is_suppressed"))
@@ -286,7 +284,8 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
              not editor_pane().get("is_suppressed") and (p := preview_focused()) and p["is_fullscreen"])
         keys(b"\x12lZ")
         wait("Second zoom returns to the normal layout", lambda:
-             all(not item.get("is_fullscreen") for item in preview_panes()))
+             all(not item.get("is_fullscreen") for item in preview_panes())
+             and geometry(editor_pane()) == editor_geometry)
 
         keys(b"\x12pp")
         keys(b"\x12bn")

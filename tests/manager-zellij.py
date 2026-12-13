@@ -47,16 +47,20 @@ class ManagerZellijTests(unittest.TestCase):
                        or zellij_binary(self.source))
         if not self.zellij.is_file() or not os.access(self.zellij, os.X_OK):
             self.skipTest("Zellij is not installed")
-        # Keep the path short enough for Zellij's IPC socket and off tmpfs.
+        # Keep the path short enough for Zellij's IPC socket. Under the test
+        # supervisor, the run directory owns the tree, so interruption and
+        # external timeout cleanup happen after the slice stops.
+        owner = renorm_test.current()
         self.directory = TemporaryDirectory(
-            prefix="rt-manager-zellij-", ignore_cleanup_errors=True,
-            dir="/private/tmp" if sys.platform == "darwin" else "/var/tmp")
+            prefix="m" if owner is not None else "rt-manager-zellij-",
+            dir=str(owner) if owner is not None
+            else "/private/tmp" if sys.platform == "darwin" else "/var/tmp")
         self.addCleanup(self.directory.cleanup)
         self.base = Path(self.directory.name)
         self.env = dict(os.environ)
         for key, sub in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
                          ("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state"),
-                         ("XDG_CACHE_HOME", "cache"), ("TMPDIR", "tmp")):
+                         ("XDG_CACHE_HOME", "cache"), ("TMPDIR", "t")):
             path = self.base / sub
             path.mkdir(parents=True, mode=0o700)
             self.env[key] = str(path)
@@ -119,17 +123,45 @@ class ManagerZellijTests(unittest.TestCase):
     def cleanup_session(self):
         if self.client is not None:
             self.client.cleanup()
-        subprocess.run([self.entry, "_zellij", "kill-session", self.session],
-                       env=self.env, text=True, capture_output=True, timeout=20)
+            self.client = None
+        result = subprocess.run([self.entry, "_zellij", "kill-session", self.session],
+                                env=self.env, text=True, capture_output=True, timeout=20)
+        kill_error = result.stderr.strip() if result.returncode else ""
         deadline = time.monotonic() + 10
+        confirmed = False
+        list_error = ""
         while time.monotonic() < deadline:
-            if self.session not in self.cli("_zellij", "list-sessions").stdout:
+            listing = self.cli("_zellij", "list-sessions")
+            combined = (listing.stdout + "\n" + listing.stderr).lower()
+            if "no active zellij sessions found" in combined:
+                confirmed = True
+                break
+            if listing.returncode:
+                list_error = listing.stderr.strip()
+            elif self.session not in listing.stdout:
+                confirmed = True
                 break
             time.sleep(0.1)
+        if not confirmed:
+            raise RuntimeError(
+                f"Could not verify that test session {self.session} closed: "
+                + (kill_error or list_error or "deadline expired"))
 
     def cli(self, *args):
         return subprocess.run([self.entry, *args], env=self.env, text=True,
                               capture_output=True, timeout=20)
+
+    def shared_editor(self):
+        """Return a distinct, compatible test-owned Shared Neovim candidate."""
+        private = renorm_deps.command_target(self.source, "nvim")
+        if not private or not (self.source / "tools/nvim").is_dir():
+            self.skipTest("Private Neovim is required for the Shared fixture")
+        directory = self.base / "shared-nvim"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        wrapper = directory / "nvim"
+        wrapper.write_text(f'#!/bin/sh\nexec "{private}" "$@"\n')
+        wrapper.chmod(0o755)
+        return wrapper
 
     def panes(self):
         result = self.cli("_zellij", "--session", self.session, "action",
@@ -307,13 +339,9 @@ class ManagerZellijTests(unittest.TestCase):
     def test_workspace_launches_across_private_and_shared_switches(self):
         from renorm_test import Frontend
         runtime = self.base / "data/renormterm/runtime"
-        # A host editor older than the compatibility minimum is not a usable
-        # Shared dependency. Use the verified Private binary through the
-        # isolated PATH as the Shared candidate instead.
-        shared = renorm_deps.command_target(runtime, "nvim")
-        if not shared or not (runtime / "tools/nvim").is_dir():
-            self.skipTest("private and shared Neovim are required")
-        shared = str(Path(shared).resolve())
+        shared = self.shared_editor().resolve()
+        private = (runtime / "tools/nvim").resolve()
+        self.assertFalse(shared.is_relative_to(private))
         env = dict(self.env, PATH=f"{self.bin}:{os.environ.get('PATH', '')}")
         config_path = self.base / "config/renormterm/config.json"
 
@@ -352,14 +380,14 @@ class ManagerZellijTests(unittest.TestCase):
                 stop()
 
         target = lambda: Path(renorm_deps.command_target(runtime, "nvim")).resolve()
-        private = (runtime / "tools/nvim").resolve()
         policy("private")
         launch("private")
         self.assertTrue(target().is_relative_to(private))
         (self.bin / "nvim").symlink_to(shared)
         policy("shared")
         launch("shared")
-        self.assertEqual(target(), Path(shared).resolve())
+        self.assertEqual(target(), shared)
+        self.assertFalse(target().is_relative_to(private))
         before = (runtime / "tools/nvim").stat().st_mtime_ns
         (self.bin / "nvim").unlink()
         (self.bin / "nvim").write_text(
@@ -373,7 +401,7 @@ class ManagerZellijTests(unittest.TestCase):
         (self.bin / "nvim").unlink()
         (self.bin / "nvim").symlink_to(shared)
         launch("restored")
-        self.assertEqual(target(), Path(shared).resolve())
+        self.assertEqual(target(), shared)
         policy("private")
         launch("private")
         self.assertTrue(target().is_relative_to(private))
@@ -445,9 +473,7 @@ class ManagerZellijTests(unittest.TestCase):
         tools.symlink_to(isolated_tools)
         config_path = self.base / "config/renormterm/config.json"
         config = json.loads(config_path.read_text())
-        shared_nvim = renorm_deps.command_target(runtime, "nvim")
-        if not shared_nvim:
-            self.skipTest("a compatible Neovim is required")
+        shared_nvim = self.shared_editor()
         (self.bin / "nvim").symlink_to(shared_nvim)
         config["features"]["pdf_preview"] = True
         config["preset"] = "custom"

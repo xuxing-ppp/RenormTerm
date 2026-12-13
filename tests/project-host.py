@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import termios
+from tempfile import TemporaryDirectory
 import time
 
 
@@ -979,6 +980,10 @@ def main():
     if not deployment.RUNTIME_DATA.is_dir():
         raise SystemExit("Install the RenormTerm dependencies before running this test")
     if renorm_test.current() is None:
+        # Run the supervisor regression checks as siblings of the project-host
+        # run, not inside its slice.
+        with TemporaryDirectory(prefix="rt-supervisor-", dir="/var/tmp") as folder:
+            verify_supervisor(Path(folder))
         status = renorm_test.supervise(sys.executable, __file__)
         if status:
             raise SystemExit(status)
@@ -987,7 +992,6 @@ def main():
         with isolated_environment(base, deployment.RUNTIME_DATA):
             app = load_app("renorm_isolated")
             manager = app.manager()
-            verify_supervisor(base)
             source, destination = base / "project-a", base / "switch-destination"
             source.mkdir()
             destination.mkdir()
