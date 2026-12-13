@@ -11,7 +11,6 @@ local pane_states = {}
 local sequence = 0
 local queued = {}
 local finalized
-local checkpointed
 local mark_command = "renorm-session"
 -- Neovim 0.12 can turn a notification into a blocking hit-enter prompt, which
 -- stops the event loop while a preview has focus and would freeze conversions.
@@ -28,7 +27,6 @@ local live_export_timeout = 30000
 local owned_clients = {}
 local lifecycle = vim.api.nvim_create_augroup("RenormPreviewLifecycle", { clear = true })
 local stop_sweep
-local checked_live
 
 local function request_save()
   local terminals = package.loaded["renorm.terminals"]
@@ -499,12 +497,11 @@ function M.snapshot(observed)
   return result
 end
 
-function M.checkpoint(force)
-  if checkpointed and not force then return end
-  checkpointed = true
+-- One observation for the finalization that requested it. An abandoned quit
+-- attempt must not leave evidence for a later one.
+function M.checkpoint()
   local live = next(instances) and live_panes()
-  checked_live = live
-  if not live then return end
+  if not live then return nil end
   local bookmarks = {}
   for _, current in pairs(instances) do
     if current.started and not current.starting and current.pane
@@ -544,12 +541,13 @@ function M.checkpoint(force)
       end
     end
   end
+  return live
 end
 
 -- Final persistence uses one fresh observation shared with the layout save.
 function M.finalize()
-  M.checkpoint()
-  finalized = finalized or M.snapshot(checked_live)
+  if finalized then return finalized end
+  finalized = M.snapshot(M.checkpoint())
   return finalized
 end
 

@@ -420,5 +420,23 @@ alive[gone.pane] = false
 wait("external closure was not observed", function() return gone.closed end)
 assert(snapshot()[gone_path] == nil, "an externally closed preview stayed persisted")
 
+-- A checkpoint observation belongs to that quit attempt. An aborted quit
+-- must not omit previews opened later from the next finalization.
+local quit_first_path = write("quit-first.png")
+local quit_first = opened(quit_first_path)
+ready(quit_first)
+wait("first quit preview was not verified", function() return quit_first.started end)
+assert(preview.pin(quit_first.pane), "quit fixture could not be pinned")
+preview.checkpoint()
+local quit_second_path = write("quit-second.png")
+local quit_second = opened(quit_second_path)
+ready(quit_second)
+wait("second quit preview was not verified", function() return quit_second.started end)
+local final = preview.finalize()
+local final_paths = {}
+for _, item in ipairs(final) do final_paths[item.path] = true end
+assert(final_paths[quit_first_path] and final_paths[quit_second_path],
+  "a stale quit checkpoint omitted a later preview: " .. vim.inspect(final))
+
 vim.fn.delete(cache, "rf")
 print("Preview startup, pinning, concurrency and persistence checks passed.")

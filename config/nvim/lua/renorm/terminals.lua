@@ -983,7 +983,9 @@ function M.quit(input)
   if not quit_input_unchanged(options) or not layout_saved() then return 0 end
   vim.schedule(function()
     if not quit_input_unchanged(options) then return end
-    require("renorm.preview").checkpoint(true)
+    -- Final persistence performs its own fresh observation in VimLeavePre.
+    -- Capturing one here would survive an aborted quit and could omit
+    -- previews opened later in this session.
     if not quit_input_unchanged(options) or not layout_saved() then return end
     if options.discard then pcall(vim.cmd, "qa!") else pcall(vim.cmd.qa) end
   end)

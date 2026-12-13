@@ -126,9 +126,10 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         wait("Layout returns to the editor", editor_focused)
 
     def dismiss_blocking_prompt():
-        # A hit-enter message prompt suspends Neovim's resize handling. Clear it
-        # before asserting dimensions; this is test-terminal noise (E1568), not
-        # an editor or workspace state.
+        # Nvim's ttyfast startup DSR query times out in the test's raw PTY
+        # (E1568) and leaves a hit-enter prompt, which suspends resize
+        # handling. Real terminals answer the query; clear it before
+        # asserting dimensions.
         if manager.editor(project, "mode(1)") in ("r", "rm", "r?"):
             keys(b"\x1b")
             wait("Editor input prompt dismissed",
