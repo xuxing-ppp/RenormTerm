@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 sys.path.insert(0, str(ROOT / "bin"))
 
+import renorm_test
 from renorm_test import Frontend
 import renorm_config
 import renorm_deps
@@ -40,20 +41,32 @@ def zellij_binary(source):
 class ManagerZellijTests(unittest.TestCase):
     def setUp(self):
         self.source = runtime_source()
-        self.zellij = zellij_binary(self.source)
+        # Accept the established execution target so a shared Zellij is tested
+        # through the same contract as the installed Private runtime.
+        self.zellij = (renorm_deps.command_target(self.source, "zellij")
+                       or zellij_binary(self.source))
         if not self.zellij.is_file() or not os.access(self.zellij, os.X_OK):
-            self.skipTest("private Zellij is not installed")
-        self.directory = TemporaryDirectory(ignore_cleanup_errors=True)
+            self.skipTest("Zellij is not installed")
+        # Keep the path short enough for Zellij's IPC socket and off tmpfs.
+        self.directory = TemporaryDirectory(
+            prefix="rt-manager-zellij-", ignore_cleanup_errors=True,
+            dir="/private/tmp" if sys.platform == "darwin" else "/var/tmp")
         self.addCleanup(self.directory.cleanup)
         self.base = Path(self.directory.name)
         self.env = dict(os.environ)
         for key, sub in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
                          ("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state"),
-                         ("XDG_CACHE_HOME", "cache"), ("XDG_RUNTIME_DIR", "run"),
-                         ("TMPDIR", "tmp")):
+                         ("XDG_CACHE_HOME", "cache"), ("TMPDIR", "tmp")):
             path = self.base / sub
             path.mkdir(parents=True, mode=0o700)
             self.env[key] = str(path)
+        # Keep the login's user manager reachable for systemctl while
+        # RenormTerm's own sockets stay inside the disposable directory.
+        run = self.base / "run"
+        run.mkdir(mode=0o700)
+        self.env["RENORM_ORIGINAL_XDG_RUNTIME_DIR"] = str(run)
+        self.env["XDG_RUNTIME_DIR"] = os.environ.get(
+            "XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
         self.env["RENORM_PYTHON"] = sys.executable
         data = self.base / "data/renormterm"
         data.mkdir(parents=True, mode=0o700)
@@ -108,7 +121,11 @@ class ManagerZellijTests(unittest.TestCase):
             self.client.cleanup()
         subprocess.run([self.entry, "_zellij", "kill-session", self.session],
                        env=self.env, text=True, capture_output=True, timeout=20)
-        time.sleep(0.5)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if self.session not in self.cli("_zellij", "list-sessions").stdout:
+                break
+            time.sleep(0.1)
 
     def cli(self, *args):
         return subprocess.run([self.entry, *args], env=self.env, text=True,
@@ -289,10 +306,14 @@ class ManagerZellijTests(unittest.TestCase):
 
     def test_workspace_launches_across_private_and_shared_switches(self):
         from renorm_test import Frontend
-        shared = shutil.which("nvim", path=os.environ.get("PATH", ""))
         runtime = self.base / "data/renormterm/runtime"
+        # A host editor older than the compatibility minimum is not a usable
+        # Shared dependency. Use the verified Private binary through the
+        # isolated PATH as the Shared candidate instead.
+        shared = renorm_deps.command_target(runtime, "nvim")
         if not shared or not (runtime / "tools/nvim").is_dir():
             self.skipTest("private and shared Neovim are required")
+        shared = str(Path(shared).resolve())
         env = dict(self.env, PATH=f"{self.bin}:{os.environ.get('PATH', '')}")
         config_path = self.base / "config/renormterm/config.json"
 
@@ -321,7 +342,8 @@ class ManagerZellijTests(unittest.TestCase):
                         panes = self.panes()
                     except (AssertionError, ValueError):
                         panes = []
-                    if len([pane for pane in panes if not pane.get("is_plugin")]) >= 2:
+                    if any("_edit" in (pane.get("terminal_command") or "")
+                           for pane in panes if not pane.get("is_plugin")):
                         return
                     time.sleep(0.2)
                 self.fail(f"{label}: workspace did not initialize: {client.output[-2000:]!r}")
@@ -423,9 +445,9 @@ class ManagerZellijTests(unittest.TestCase):
         tools.symlink_to(isolated_tools)
         config_path = self.base / "config/renormterm/config.json"
         config = json.loads(config_path.read_text())
-        shared_nvim = shutil.which("nvim", path=os.environ.get("PATH", ""))
+        shared_nvim = renorm_deps.command_target(runtime, "nvim")
         if not shared_nvim:
-            self.skipTest("shared Neovim is required")
+            self.skipTest("a compatible Neovim is required")
         (self.bin / "nvim").symlink_to(shared_nvim)
         config["features"]["pdf_preview"] = True
         config["preset"] = "custom"
@@ -443,7 +465,8 @@ class ManagerZellijTests(unittest.TestCase):
                     panes = self.panes()
                 except (AssertionError, ValueError):
                     panes = []
-                if len([pane for pane in panes if not pane.get("is_plugin")]) >= 2:
+                if any("_edit" in (pane.get("terminal_command") or "")
+                       for pane in panes if not pane.get("is_plugin")):
                     break
                 time.sleep(0.2)
             else:
@@ -508,16 +531,19 @@ class ManagerZellijTests(unittest.TestCase):
 
         self._key(pane, 9)
         self.assertTrue(self.wait_for(
-            lambda: "Review uninstall" in self._screen_text(pane), timeout=10),
+            lambda: "External Uninstall" in self._screen_text(pane), timeout=10),
             self._screen_text(pane))
         screen = self._screen_text(pane)
-        self.assertIn("Categories", screen)
+        # Uninstall is deliberately external; Manager must point at the
+        # authoritative commands instead of running it inside a workspace.
+        self.assertIn("renorm manage uninstall --dry-run", screen)
+        self.assertIn("renorm manage uninstall", screen)
         self.assertNotIn("Loading…", screen)
         self.assertNotIn("timed out", screen)
 
         self._key(pane, 9)
         self.assertTrue(self.wait_for(
-            lambda: "Categories" not in self._screen_text(pane), timeout=5),
+            lambda: "External Uninstall" not in self._screen_text(pane), timeout=5),
             self._screen_text(pane))
 
     def test_settings_pane_focus_duplicate_and_close(self):
@@ -603,7 +629,7 @@ class ManagerZellijTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.client = Frontend([self.entry, "_zellij", "attach", self.session],
                                self.env, cwd=str(self.project))
-        time.sleep(0.8)
+        self.assertTrue(self.wait_for(lambda: self.clients() or None))
         self.client.drain()
         self.assertFalse(self.client.exited())
         self.assertEqual(self.cli("_zellij", "--session", self.session, "action", "new-pane",
@@ -631,10 +657,8 @@ class ManagerZellijTests(unittest.TestCase):
         focused = self.wait_for(lambda: next(
             (row for row in self.clients() if row["pane"] == manager_id), None))
         self.assertIsNotNone(focused)
-        screen = self.cli("_zellij", "--session", self.session, "action",
-                          "dump-screen", "--pane-id", manager_id, "--full")
-        self.assertEqual(screen.returncode, 0)
-        self.assertIn("RenormTerm Manager", screen.stdout)
+        self.assertTrue(self.wait_for(
+            lambda: "RenormTerm Manager" in self._screen_text(manager_id), timeout=10))
         second = subprocess.run([self.entry, "_manager-open"], env=env, text=True,
                                 capture_output=True, timeout=20)
         self.assertEqual(second.returncode, 0, second.stderr)
@@ -650,5 +674,14 @@ class ManagerZellijTests(unittest.TestCase):
         self.assertIsNotNone(restored)
 
 
-if __name__ == "__main__":
+def main():
+    # Reuse the existing supervisor so interruption also stops test-owned
+    # Zellij servers and pane processes on Linux.
+    if sys.platform.startswith("linux") and renorm_test.current() is None:
+        raise SystemExit(renorm_test.supervise(
+            sys.executable, "-B", str(Path(__file__).resolve())))
     unittest.main()
+
+
+if __name__ == "__main__":
+    main()

@@ -214,7 +214,8 @@ assert termios.tcgetattr(0) == previous
             result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", "stop", str(base)],
                                     env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL)
             self.assertEqual(result.returncode, 1)
-            self.assertIn("Zellij is unavailable", result.stderr)
+            self.assertIn("zellij has no established execution target; run renorm manage install",
+                          result.stderr)
             migrated = json.loads((managed / "index.json").read_text())
             self.assertEqual(migrated["version"], 3)
             self.assertEqual(migrated["terminals"], {})

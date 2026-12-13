@@ -97,8 +97,15 @@ local function exercise_requests()
       { client_id = current.sync.client_id })
   end
   local position = { { page = 1, x = 30, y = 40 } }
-  local path = vim.uv.cwd() .. "/tests/sync-unit.lua"
-  local another = vim.uv.cwd() .. "/tests/tinymist-lifecycle.lua"
+  -- Reverse navigation requires readable files, and the test suite runs from
+  -- an isolated project rather than the checkout.
+  local fixture = vim.fn.tempname()
+  vim.fn.mkdir(vim.fs.dirname(fixture), "p")
+  local path = fixture .. "-sync.typ"
+  local another = fixture .. "-lifecycle.typ"
+  for _, file in ipairs({ path, another }) do
+    vim.fn.writefile({ "= Fixture", "", "Third line", "Fourth line" }, file)
+  end
   local a, b = setup(path, 1), setup(another, 2)
   sync.setup()
   state(a, "pdf", 400)

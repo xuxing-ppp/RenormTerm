@@ -28,6 +28,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / "bin/renorm"
 sys.path.insert(0, str(ENTRY.parent))
+import renorm_config
 import renorm_test
 from renorm_display import ANSI, display_width
 from preview_session import preview_shortcuts
@@ -216,10 +217,48 @@ def folder_browser_running(manager, project):
 def isolated_environment(base, runtime):
     previous = os.environ.copy()
     session_runtime = previous.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    # Provider preference is user configuration, so reuse the installed
+    # overrides rather than inventing a second dependency policy in the test.
+    overrides = {}
+    real_config = Path(previous.get("XDG_CONFIG_HOME")
+                       or Path(previous.get("HOME", Path.home())) / ".config") / "renormterm/config.json"
+    try:
+        overrides = ((json.loads(real_config.read_text()).get("dependencies") or {})
+                     .get("overrides") or {})
+    except (OSError, ValueError):
+        pass
+    # Private tools are reused from the installed runtime, so carry their
+    # ownership evidence instead of treating them as unowned manual packages.
+    real_state = Path(previous.get("XDG_STATE_HOME")
+                      or Path(previous.get("HOME", Path.home())) / ".local/state") / "renormterm/dependencies.json"
     try:
         if not previous.get("DBUS_SESSION_BUS_ADDRESS"):
             os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={session_runtime}/bus"
-        isolated = renorm_test.environment(base, runtime)
+        # Share installed read-only runtimes, but keep the writable metadata in
+        # this run so startup reconciliation cannot modify the deployment.
+        isolated_runtime = base / "runtime"
+        isolated_runtime.mkdir(mode=0o700)
+        for entry in runtime.iterdir():
+            if entry.name not in ("commands", "dependencies.json"):
+                (isolated_runtime / entry.name).symlink_to(entry)
+        shutil.copytree(runtime / "commands", isolated_runtime / "commands")
+        (isolated_runtime / "dependencies.json").write_text(
+            (runtime / "dependencies.json").read_text())
+        isolated = renorm_test.environment(base, isolated_runtime)
+        # The current package contract treats a runtime without configuration
+        # as a legacy v0.1.0 installation. Write the authoritative default.
+        config = base / "config/renormterm"
+        config.mkdir(parents=True, mode=0o700)
+        values = renorm_config.Catalog(ROOT).default_config()
+        values["dependencies"]["overrides"].update(overrides)
+        (config / "config.json").write_text(json.dumps(values, indent=2) + "\n")
+        state = base / "state/renormterm"
+        state.mkdir(parents=True, mode=0o700)
+        try:
+            shutil.copyfile(real_state, state / "dependencies.json")
+            (state / "dependencies.json").chmod(0o600)
+        except OSError:
+            pass
         isolated.setdefault("XDG_RUNTIME_DIR", session_runtime)
         isolated["HISTFILE"] = str(base / "history")
         os.environ.clear()
@@ -865,6 +904,73 @@ def lifecycle(manager, source, destination):
     return other
 
 
+def _await(predicate, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(.05)
+    return False
+
+
+def verify_supervisor(base):
+    """Check failure and interruption cleanup, including detached children."""
+    unrelated = subprocess.Popen(["sleep", "60"])
+    try:
+        marker = base / "detached.pid"
+        code = ("import subprocess, sys\n"
+                "child = subprocess.Popen(['setsid', 'sleep', '60'], stdin=subprocess.DEVNULL,"
+                " stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                f"open({str(marker)!r}, 'w').write(str(child.pid))\n"
+                "sys.exit(7)\n")
+        assert renorm_test.supervise(sys.executable, "-B", "-c", code) == 7
+        detached = int(marker.read_text())
+        assert _await(lambda: not Path(f"/proc/{detached}").exists()), "detached child survived"
+        assert unrelated.poll() is None, "unrelated process was terminated"
+
+        marker = base / "interrupted.pid"
+        code = ("import os, time\n"
+                f"open({str(marker)!r}, 'w').write(str(os.getpid()))\n"
+                "time.sleep(60)\n")
+        bridge = ("import sys\n"
+                  f"sys.path.insert(0, {str(ENTRY.parent)!r})\n"
+                  "import renorm_test\n"
+                  f"sys.exit(renorm_test.supervise(sys.executable, '-B', '-c', {code!r}))\n")
+        supervisor = subprocess.Popen([sys.executable, "-B", "-c", bridge])
+        try:
+            assert _await(marker.exists), "supervisor worker did not start"
+            interrupted = int(marker.read_text())
+            supervisor.terminate()
+            assert supervisor.wait(timeout=15) == 143, supervisor.returncode
+            assert _await(lambda: not Path(f"/proc/{interrupted}").exists()), \
+                "interrupted child survived"
+        finally:
+            if supervisor.poll() is None:
+                supervisor.kill()
+                supervisor.wait()
+
+        # An external timeout delivers the same signal path as interruption.
+        marker = base / "timed-out.pid"
+        code = ("import os, time\n"
+                f"open({str(marker)!r}, 'w').write(str(os.getpid()))\n"
+                "time.sleep(60)\n")
+        bridge = ("import sys\n"
+                  f"sys.path.insert(0, {str(ENTRY.parent)!r})\n"
+                  "import renorm_test\n"
+                  f"sys.exit(renorm_test.supervise(sys.executable, '-B', '-c', {code!r}))\n")
+        result = subprocess.run(["timeout", "5", sys.executable, "-B", "-c", bridge],
+                                timeout=20)
+        assert result.returncode == 124, result.returncode
+        assert _await(marker.exists), "timed-out worker did not start"
+        timed_out = int(marker.read_text())
+        assert _await(lambda: not Path(f"/proc/{timed_out}").exists()), \
+            "timed-out child survived"
+    finally:
+        unrelated.kill()
+        unrelated.wait()
+    print("Supervisor lifecycle checks passed.", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     args = parser.parse_args()
@@ -881,6 +987,7 @@ def main():
         with isolated_environment(base, deployment.RUNTIME_DATA):
             app = load_app("renorm_isolated")
             manager = app.manager()
+            verify_supervisor(base)
             source, destination = base / "project-a", base / "switch-destination"
             source.mkdir()
             destination.mkdir()

@@ -175,6 +175,12 @@ local function tab_drag_feedback(terminals)
   api.nvim_exec_autocmds("FocusGained", {})
   assert(vim.deep_equal(snapshot(), narrow))
   vim.o.columns = columns
+  -- Bufferline publishes the narrow visible set until the resize settles.
+  -- Pressing a tab that is still hidden would make the drag a no-op.
+  wait("full tabline restored after resize", function()
+    local current = vim.tbl_map(function(tab) return tab.id end, state.visible_components)
+    return vim.deep_equal(current, entries)
+  end)
   snapshot()
 
   begin(3)

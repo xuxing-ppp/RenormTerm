@@ -211,6 +211,12 @@ assert(not features.supports_component("bib", "formatter"))
 assert(not features.supports_component("bib", "linter"))
 assert(features.supports_component("bib", "lsp"))
 
+local function remove(path)
+  local buffer = vim.fn.bufnr(path)
+  if buffer ~= -1 then vim.api.nvim_buf_delete(buffer, { force = true }) end
+  vim.fn.delete(path)
+end
+
 local function toml_case(enabled)
   local config = base_config()
   config.languages.toml.lsp = not enabled
@@ -231,7 +237,7 @@ local function toml_case(enabled)
   require("renorm.keys").run("format")
   vim.notify = previous_notify
   local after = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
-  vim.fn.delete(file)
+  remove(file)
   return before, after, notices
 end
 
@@ -256,13 +262,13 @@ local lint = require("lint")
 assert(not vim.tbl_contains(lint.linters_by_ft.markdown or {}, "markdownlint-cli2"),
   "disabled Markdown linter was registered")
 
-vim.fn.delete(config_path)
-vim.fn.delete(python_file)
-vim.fn.delete(markdown_file)
-vim.fn.delete(typst_file)
 for _, client in ipairs(vim.lsp.get_clients()) do
   client:stop()
 end
 vim.wait(1000, function() return #vim.lsp.get_clients() == 0 end, 100)
+remove(config_path)
+remove(python_file)
+remove(markdown_file)
+remove(typst_file)
 print("features config checks passed")
 vim.cmd("qa!")

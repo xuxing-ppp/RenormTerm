@@ -27,11 +27,10 @@ switching and terminal resize. The launcher requires Python 3.11+ with
 `tarfile` extraction filters, so run it with the same interpreter used for the
 other tests. Run it once with `umask 022` and once with `umask 077` when
 changing installed paths or file permissions. `tests/manager-zellij.py` starts
-an isolated real Zellij session,
-reuses the installed private Zellij through a temporary runtime path, and
-checks Manager creation, duplicate focus, rendering and focus restoration. It
-also checks the Settings pane. It
-is optional because it requires an existing private runtime:
+an isolated real Zellij session, reuses the established Private or Shared
+Zellij target through a temporary runtime path, and checks Manager creation,
+duplicate focus, rendering and focus restoration. It also checks the Settings
+pane. It is optional because it requires an installed Zellij:
 
 ```bash
 python3 -B tests/manager-zellij.py
