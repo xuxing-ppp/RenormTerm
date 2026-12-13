@@ -67,9 +67,16 @@ def pdf_text(path):
 
 def preview_shortcuts(manager, project, source, keys, resize, wait, attach_second=None):
     def preview_panes():
-        return [pane for pane in manager.panes(project) or [] if manager.is_preview(pane)]
+        return [pane for pane in manager.panes(project) or []
+                if manager.is_preview(pane) and not pane["exited"]
+                and not pane.get("is_suppressed")]
 
     def all_preview_panes():
+        return [pane for pane in manager.panes(project) or []
+                if manager.is_preview(pane) and not pane["exited"]
+                and not pane.get("is_suppressed")]
+
+    def preview_records():
         return [pane for pane in manager.panes(project) or [] if manager.is_preview(pane)]
 
     def preview():
@@ -88,6 +95,9 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
 
     def geometry(pane):
         return tuple(pane.get(key) for key in ("pane_x", "pane_y", "pane_columns", "pane_rows"))
+
+    def preview_resource(pane):
+        return Path(pane["terminal_command"].rsplit(" ", 1)[-1])
 
     def close_viewer(pane):
         manager.zellij("--session", project, "action", "write-chars",
@@ -115,6 +125,27 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         keys(b"\x12lh")
         wait("Layout returns to the editor", editor_focused)
 
+    def dismiss_blocking_prompt():
+        # A hit-enter message prompt suspends Neovim's resize handling. Clear it
+        # before asserting dimensions; this is test-terminal noise (E1568), not
+        # an editor or workspace state.
+        if manager.editor(project, "mode(1)") in ("r", "rm", "r?"):
+            keys(b"\x1b")
+            wait("Editor input prompt dismissed",
+                 lambda: manager.editor(project, "mode(1)") not in ("r", "rm", "r?"))
+
+    def tiled_panes():
+        return [pane for pane in manager.panes(project) or []
+                if not pane.get("is_plugin") and not pane.get("is_floating")
+                and not pane.get("is_suppressed") and not pane.get("exited")]
+
+    def editor_top_left():
+        editor, panes = editor_pane(), tiled_panes()
+        if not editor or not panes:
+            return False
+        return (editor.get("pane_x") == min(pane["pane_x"] for pane in panes)
+                and editor.get("pane_y") == min(pane["pane_y"] for pane in panes))
+
     with TemporaryDirectory(prefix="preview-", dir=source) as folder:
         image = Path(folder) / "image.png"
         image.write_bytes(PIXEL_PNG)
@@ -138,6 +169,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         open_file(image)
         refocused = wait("Repeated image open focused the preview", preview_focused)
         assert refocused["id"] == original["id"] and not refocused["is_fullscreen"]
+        zoom_geometry = geometry(editor_pane())
         keys(b"\x12lZ")
         wait("Layout put the image preview in fullscreen", lambda: (p := preview_focused()) and p["is_fullscreen"])
         open_file(image)
@@ -149,6 +181,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
              lambda: (p := preview_focused()) and p["id"] == original["id"] and p["is_fullscreen"])
         keys(b"\x12lZ")
         wait("Layout restored the image split", lambda: (p := preview()) and not p["is_fullscreen"])
+        assert geometry(editor_pane()) == zoom_geometry, "pure zoom changed the editor layout"
         focus_editor()
 
         open_file(pdf)
@@ -165,10 +198,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         pin(reading)
         assert len(preview_panes()) == 3
         assert manager.editor(project, f"bufnr('{markdown}')") == "-1"
-        editor_three = geometry(editor_pane())
-        # The first lZ -> ln -> ln in this workspace has no earlier hide/show
-        # geometry to reuse. Zoom must not leave the editor without a restore.
-        editor_first = geometry(editor_pane())
+        editor_id = editor_pane()["id"]
         keys(b"\x12lZ")
         wait("First zoom enters outer fullscreen", lambda:
              (p := preview_focused()) and p["is_fullscreen"])
@@ -177,15 +207,17 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
              editor_pane().get("is_suppressed")
              and all(not item.get("is_fullscreen") for item in preview_panes()))
         keys(b"\x12ln")
-        wait("First editor restore after fullscreen returns to its tiled position", lambda:
-             editor_focused() and geometry(editor_pane()) == editor_first)
+        wait("First editor restore after fullscreen places it top-left", lambda:
+             editor_focused() and editor_top_left()
+             and editor_pane().get("id") == editor_id)
         for cycle in (1, 2):
             keys(b"\x12ln")
             wait(f"Editor hidden with multiple pinned previews ({cycle})",
                  lambda: editor_pane().get("is_suppressed"))
             keys(b"\x12ln")
-            wait(f"Editor restored in its normal position ({cycle})", lambda:
-                 editor_focused() and geometry(editor_pane()) == editor_three)
+            wait(f"Editor restored top-left with multiple pinned previews ({cycle})", lambda:
+                 editor_focused() and editor_top_left()
+                 and editor_pane().get("id") == editor_id)
 
         def markdown_screen():
             return manager.zellij("--session", project, "action", "dump-screen",
@@ -242,7 +274,6 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         wait("Image remains available after the other panes close", preview_focused)
         editor_pane_before = editor_pane()
         editor = editor_pane_before["id"]
-        editor_geometry = geometry(editor_pane_before)
         live = image.with_name("live.txt")
         live.write_text("on disk\n")
         assert manager.editor(project, f"execute('edit {live}')") is not None
@@ -251,13 +282,14 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         keys(b"\x12ln")
         wait("Hide Neovim while a preview remains", lambda: editor_pane().get("is_suppressed"))
         keys(b"\x12ln")
-        wait("Restore the same editor in the tiled layout", lambda: editor_focused()
-             and not editor_pane().get("is_floating") and editor_pane().get("id") == editor)
-        assert geometry(editor_pane()) == editor_geometry, "hide/show changed the editor layout"
+        wait("Restore the same editor top-left in the tiled layout", lambda: editor_focused()
+             and not editor_pane().get("is_floating") and editor_pane().get("id") == editor
+             and editor_top_left())
         keys(b"\x12ln")
         wait("Editor hidden again", lambda: editor_pane().get("is_suppressed"))
         keys(b"\x1b")
-        wait("Image Esc restored the hidden editor", lambda: not preview_panes() and editor_focused())
+        wait("Image Esc restored the hidden editor top-left", lambda:
+             not preview_records() and editor_focused() and editor_top_left())
         assert manager.editor(project, "getline(1)") == "unsaved preview regression"
         assert manager.editor(project, "&modified") == "1"
         assert manager.editor(project, "string(winlayout())") == layout
@@ -266,7 +298,6 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         assert not editor_pane().get("is_suppressed")
         open_file(image)
         image_mode = wait("Image preview can open after Esc", preview_focused)
-        editor_geometry = geometry(editor_pane())
 
         keys(b"\x12lZ")
         wait("Zoom enters outer fullscreen", lambda: (p := preview_focused()) and p["is_fullscreen"])
@@ -274,8 +305,8 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         wait("Hide from fullscreen restores the normal layout first", lambda:
              editor_pane().get("is_suppressed") and not preview_panes()[0].get("is_fullscreen"))
         keys(b"\x12ln")
-        wait("Editor returns after hide from fullscreen", editor_focused)
-        assert geometry(editor_pane()) == editor_geometry, "hide from fullscreen changed layout"
+        wait("Editor returns top-left after hide from fullscreen", lambda:
+             editor_focused() and editor_top_left() and editor_pane().get("id") == editor)
 
         keys(b"\x12ln")
         wait("Editor hidden before zoom", lambda: editor_pane().get("is_suppressed"))
@@ -285,7 +316,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         keys(b"\x12lZ")
         wait("Second zoom returns to the normal layout", lambda:
              all(not item.get("is_fullscreen") for item in preview_panes())
-             and geometry(editor_pane()) == editor_geometry)
+             and editor_top_left() and editor_pane().get("id") == editor)
 
         keys(b"\x12pp")
         keys(b"\x12bn")
@@ -303,7 +334,8 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         open_file(image)
         wait("The preview can regain focus after a workspace shortcut", preview_focused)
         keys(b"\x12bc")
-        wait("Tabs closes the preview and restores the editor", lambda: not preview_panes() and editor_focused())
+        wait("Tabs closes the preview and restores the editor", lambda: not preview_records() and editor_focused())
+        dismiss_blocking_prompt()
         resize(28, 100)
         wait("Editor restored its original width",
              lambda: manager.editor(project, "&columns") == original_columns)
@@ -316,7 +348,8 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         assert wait("Narrow preview was focused again", preview_focused)["id"] == narrow["id"]
         time.sleep(.3)
         keys(b"q")
-        wait("Closing the narrow preview restores the editor", lambda: not preview_panes() and editor_focused())
+        wait("Closing the narrow preview restores the editor", lambda: not preview_records() and editor_focused())
+        dismiss_blocking_prompt()
         resize(34, 140)
         same_name = [Path(folder) / directory / "shared.typ" for directory in ("one", "two")]
         for index, path in enumerate(same_name):
@@ -510,9 +543,18 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
             manager.editor(project, f"execute('IdePdfPreview {typst_source.relative_to(source)}')")
             typst_static = wait("Typst static PDF preview opened", static_pane)
             wait("Typst static PDF preview focused", lambda: client_focused(typst_static))
+            # The normalized layout can leave the replacement slot narrow. A
+            # fullscreen round-trip gives the reader room without changing the
+            # tiled layout contract.
+            keys(b"\x12lZ")
+            wait("Typst static preview entered fullscreen", lambda: (p := static_pane())
+                 and p.get("is_fullscreen"))
             wait("Typst static reader started", lambda: "NORMAL" in manager.zellij(
                 "--session", project, "action", "dump-screen",
                 "--pane-id", f"terminal_{typst_static['id']}").stdout)
+            keys(b"\x12lZ")
+            wait("Typst static preview returned to the tiled layout", lambda: (p := static_pane())
+                 and not p.get("is_fullscreen"))
             assert typst_static["id"] != typst_native["id"]
             assert resource(typst_static) != resource(typst_native)
             static_pdf = resource(typst_static) / "preview.pdf"
@@ -610,34 +652,42 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         open_file(image)
         replaced = wait("Unpinned image preview opened", preview_focused)
         in_place_geometry = {key: replaced[key] for key in ("pane_x", "pane_y", "pane_columns", "pane_rows")}
+        replaced_resource = preview_resource(replaced)
         open_file(pdf)
         in_place = wait("Unpinned preview replaced in place",
                         lambda: (p := preview_focused()) and p["id"] != replaced["id"] and p)
         assert {key: in_place[key] for key in in_place_geometry} == in_place_geometry, (
             in_place_geometry, in_place)
-        wait("Suppressed predecessor was released",
-             lambda: all(item["id"] != replaced["id"] for item in preview_panes()))
+        wait("Suppressed predecessor owned resources were released",
+             lambda: not replaced_resource.exists())
+        wait("Suppressed predecessor is not a live viewer", lambda: all(
+            item["id"] != replaced["id"] or item["exited"] or item.get("is_suppressed")
+            for item in manager.panes(project) or [] if manager.is_preview(item)))
         wait("Replacement viewer is ready", lambda: "NORMAL" in manager.zellij(
             "--session", project, "action", "dump-screen",
             "--pane-id", f"terminal_{in_place['id']}").stdout)
         keys(b"q")
-        wait("In-place preview closed", lambda: not preview_panes())
+        wait("In-place preview closed", lambda: not preview_records())
 
         # Closing the replacement must not restore its suppressed predecessor.
         for first, second in ((pdf, markdown), (markdown, pdf)):
             open_file(first)
             original_pane = wait("Replacement regression first preview opened",
                                  lambda: preview_focused())
+            original_resource = preview_resource(original_pane)
             open_file(second)
             replacement_pane = wait("Replacement regression second preview opened",
                                     lambda: (p := preview_focused()) and p["id"] != original_pane["id"] and p)
-            wait("Replaced predecessor is fully removed", lambda: all(
-                item["id"] != original_pane["id"] for item in all_preview_panes()))
+            wait("Replaced predecessor owned resources were released",
+                 lambda: not original_resource.exists())
+            wait("Replaced predecessor is not a live viewer", lambda: all(
+                item["id"] != original_pane["id"] or item["exited"] or item.get("is_suppressed")
+                for item in manager.panes(project) or [] if manager.is_preview(item)))
             time.sleep(0.8)
             close_viewer(replacement_pane)
-            wait("Closing the replacement leaves no pane", lambda: not all_preview_panes())
+            wait("Closing the replacement leaves no preview record", lambda: not preview_records())
             time.sleep(0.4)
-            assert not all_preview_panes(), "a closed replacement resurrected its predecessor"
+            assert not preview_records(), "a closed replacement resurrected its predecessor"
 
         # Repeated alternating replacements keep one owner and one directory.
         def titled(name):
@@ -653,8 +703,13 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
             wait(f"Alternating PDF replaces Markdown ({cycle})", lambda: titled("document.pdf"))
         dirs = [pane["terminal_command"].rsplit(" ", 1)[-1] for pane in all_preview_panes()]
         assert len(dirs) == len(set(dirs)), dirs
+        records = preview_records()
+        live = [pane for pane in records if not pane["exited"] and not pane.get("is_suppressed")]
+        stale = [pane for pane in records if pane["exited"] or pane.get("is_suppressed")]
+        assert len(live) == 1, records
+        assert len(stale) <= 1, records
         close_viewer(titled("document.pdf"))
-        wait("Alternating replacement closed", lambda: not all_preview_panes())
+        wait("Alternating replacement closed", lambda: not preview_records())
 
         # Rapid Markdown opens cancel older pending requests without creating a
         # second pane for one resource directory.
@@ -670,7 +725,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         commands = [pane["terminal_command"] for pane in all_preview_panes()]
         assert len(commands) == len(set(commands)), commands
         close_viewer(final)
-        wait("Rapid Markdown preview closed", lambda: not all_preview_panes())
+        wait("Rapid Markdown preview closed", lambda: not preview_records())
 
         # p P is contextual: an unrelated preview must not be selected.
         open_file(image)
@@ -691,11 +746,10 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
                         if item["id"] == unrelated["id"])["title"].endswith(" ⚑")
         assert "E482" not in messages, messages
         close_viewer(unrelated)
-        wait("Contextual pin regression closed", lambda: not all_preview_panes())
+        wait("Contextual pin regression closed", lambda: not preview_records())
 
-        # A manual pane move before entering fullscreen must be reflected when
-        # hiding and restoring the editor. This runs last so its deliberate
-        # layout change does not affect the earlier preview checks.
+        # A manual pane move must persist until an actual hide/show; restoring
+        # the hidden editor then normalizes it to the top-left.
         open_file(image)
         wait("Manual layout preview opened", preview_focused)
         focus_editor()
@@ -706,20 +760,41 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         assert moved.returncode == 0, moved.stderr
         moved_geometry = wait("Manual pane movement changes the editor position", lambda:
                               (value := geometry(editor_pane())) != before_move and value)
-        time.sleep(0.5)
         keys(b"\x12lZ")
         wait("Zoom after manual movement enters fullscreen", lambda:
+             any(item.get("is_fullscreen") for item in manager.panes(project) or []))
+        keys(b"\x12lZ")
+        wait("Pure zoom leaves the manual layout untouched", lambda:
+             all(not item.get("is_fullscreen") for item in manager.panes(project) or [])
+             and geometry(editor_pane()) == moved_geometry)
+        keys(b"\x12lZ")
+        wait("Zoom after manual movement enters fullscreen again", lambda:
              any(item.get("is_fullscreen") for item in manager.panes(project) or []))
         keys(b"\x12ln")
         wait("Hide after manual movement restores the tiled layout", lambda:
              editor_pane().get("is_suppressed")
              and all(not item.get("is_fullscreen") for item in preview_panes()))
         keys(b"\x12ln")
-        wait("Editor restores the manually moved geometry", lambda:
-             editor_focused() and geometry(editor_pane()) == moved_geometry)
+        wait("Hidden-editor restore normalizes the manual layout to top-left", lambda:
+             editor_focused() and editor_top_left() and editor_pane().get("id") == editor_id)
+
+        # A visible floating pane (the Manager uses one) must not become part of
+        # tiled placement decisions.
+        floating = manager.zellij("--session", project, "action", "new-pane", "--floating",
+                                  "--name", "Manager", "--", "/bin/sh", "-c", "sleep 600").stdout.strip()
+        wait("Floating Manager pane opened", lambda: any(
+            not pane.get("is_plugin") and pane.get("is_floating")
+            and pane.get("id") == int(floating.split("_")[-1])
+            for pane in manager.panes(project) or []))
+        keys(b"\x12ln")
+        wait("Editor hides with a floating Manager pane", lambda: editor_pane().get("is_suppressed"))
+        keys(b"\x12ln")
+        wait("Editor restores top-left with a floating Manager pane", lambda:
+             editor_focused() and editor_top_left() and editor_pane().get("id") == editor_id)
+        manager.zellij("--session", project, "action", "close-pane", "--pane-id", floating)
         close_viewer(next(pane for pane in all_preview_panes()
                           if not pane["exited"]))
-        wait("Manual layout preview closed", lambda: not all_preview_panes())
+        wait("Manual layout preview closed", lambda: not preview_records())
 
         # Temporary source tabs from this scenario must not survive into later
         # workspace switching, where a deleted file would block the close.

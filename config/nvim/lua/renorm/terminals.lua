@@ -2203,6 +2203,9 @@ function M.setup()
     api.nvim_create_autocmd("VimLeavePre", { once = true, callback = function()
       save_timer:stop()
       save_timer:close()
+      -- The final layout must use one fresh observation shared with preview
+      -- persistence, before the viewer panes are closed.
+      require("renorm.preview").finalize()
       M.save_layout()
     end })
   end })

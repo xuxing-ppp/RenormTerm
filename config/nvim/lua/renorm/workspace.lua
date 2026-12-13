@@ -16,11 +16,38 @@ function M.action(args)
   if argv then return vim.system(argv, { text = true }):wait(3000) end
 end
 
-function M.panes()
-  local result = M.action({ "list-panes", "--json" })
+local pane_args = { "list-panes", "--json" }
+
+local function panes_command()
+  return command(vim.list_extend({ "action" }, pane_args))
+end
+
+local function decode_panes(result)
   if not result or result.code ~= 0 then return nil end
-  local ok, list = pcall(vim.json.decode, result.stdout)
+  local ok, list = pcall(vim.json.decode, result.stdout or "")
   if ok and type(list) == "table" and vim.islist(list) then return list end
+end
+
+function M.panes()
+  return decode_panes(M.action(pane_args))
+end
+
+-- Bounded pane listing for callers that must not block the editor. nil means
+-- the pane state is unknown; a valid empty list confirms that no pane exists.
+-- Returns the process handle so observation owners can terminate it.
+function M.panes_async(callback, timeout)
+  local argv = panes_command()
+  if not argv then
+    vim.schedule(function() callback(nil) end)
+    return nil
+  end
+  local ok, job = pcall(vim.system, argv, { text = true, timeout = timeout or 1000 },
+    vim.schedule_wrap(function(result) callback(decode_panes(result)) end))
+  if not ok then
+    vim.schedule(function() callback(nil) end)
+    return nil
+  end
+  return job
 end
 
 function M.close_pane(id)
@@ -140,31 +167,6 @@ function M.focus(id, from)
   return nil, "Could not identify the client to focus the requested pane"
 end
 
--- Focus without blocking Neovim. Used where the caller only needs the pane to
--- become visible and must not delay editor updates or socket replies.
-function M.reveal_async(id)
-  if not M.available() then return end
-  local list = command({ "action", "list-panes", "--json" })
-  if not list then return end
-  vim.system(list, { text = true }, vim.schedule_wrap(function(result)
-    local suppressed = false
-    if result and result.code == 0 then
-      local ok, panes = pcall(vim.json.decode, result.stdout or "")
-      if ok and type(panes) == "table" then
-        for _, pane in ipairs(panes) do
-          if (pane.pane_id or ("terminal_" .. tostring(pane.id))) == id then
-            suppressed = pane.is_suppressed
-            break
-          end
-        end
-      end
-    end
-    if suppressed then M.toggle_editor() end
-    local focus = command({ "action", "focus-pane-id", id })
-    if focus then vim.system(focus, { text = true }, function() end) end
-  end))
-end
-
 function M.toggle_editor()
   if not M.available() then return end
   local editor = editor_pane()
@@ -184,12 +186,35 @@ function M.toggle_editor()
   end
 end
 
+-- Automatic placement fits the preview beside the visible tiled extent of the
+-- editor tab. The attached UI width only covers an unknown tab geometry.
+local function automatic_direction(tab, panes)
+  local width
+  if tab ~= nil then
+    for _, pane in ipairs(panes or {}) do
+      if pane.tab_id == tab and not pane.is_suppressed and not pane.is_floating
+        and not pane.exited
+        and type(pane.pane_x) == "number" and type(pane.pane_columns) == "number" then
+        width = math.max(width or 0, pane.pane_x + pane.pane_columns)
+      end
+    end
+  end
+  if not width then
+    local ui = vim.api.nvim_list_uis()[1]
+    width = ui and ui.width
+  end
+  return width and width >= 105 and "right" or "down"
+end
+
 function M.open(name, args, opts)
+  -- One fresh pane list decides the editor tab, the first duplicate check and
+  -- automatic placement for this allocation.
+  local panes = M.panes()
   local no_focus = opts.background or #clients() > 1
   local suffix = args[#args] and (" " .. args[#args]) or nil
-  local function existing()
+  local function existing(list)
     if not suffix then return end
-    for _, pane in ipairs(M.panes() or {}) do
+    for _, pane in ipairs(list or M.panes() or {}) do
       local command = pane.terminal_command
       if not pane.is_plugin and not pane.exited and type(command) == "string"
         and command:sub(-#suffix) == suffix then
@@ -197,16 +222,16 @@ function M.open(name, args, opts)
       end
     end
   end
-  local function split(direction)
+  local function split(direction, list)
     -- A repeated or acknowledgement-delayed new-pane must reuse the pane it
     -- already created instead of allocating a second owner of the same
     -- preview resource directory.
-    local found = existing()
+    local found = existing(list)
     if found then return found end
     local command
     if opts.replace then
       command = { "new-pane", "--name", name, "--cwd", opts.cwd,
-        "--in-place", "--close-replaced-pane", "--pane-id", opts.replace }
+        "--in-place", "--pane-id", opts.replace }
     else
       command = { "new-pane", "--name", name, "--cwd", opts.cwd,
         "--direction", direction, "--near-current-pane" }
@@ -228,11 +253,14 @@ function M.open(name, args, opts)
   end
   -- Zellij cannot split a tiled pane while floating panes are visible.
   -- Hide them for the split, then restore their visibility.
-  local function editor_tab()
-    local editor = M.pane("terminal_" .. (vim.env.ZELLIJ_PANE_ID or ""))
-    return editor and editor.tab_id or nil
+  local tab
+  local editor = editor_pane()
+  for _, pane in ipairs(panes or {}) do
+    if (pane.pane_id or ("terminal_" .. tostring(pane.id))) == editor then
+      tab = pane.tab_id
+      break
+    end
   end
-  local tab = editor_tab()
   local function floating_visible()
     if tab == nil then return false end
     local result = M.action({ "are-floating-panes-visible", "--tab-id", tostring(tab) })
@@ -242,11 +270,16 @@ function M.open(name, args, opts)
   if tab ~= nil and floating_visible() then
     hidden = M.action({ "hide-floating-panes", "--tab-id", tostring(tab) }) ~= nil
   end
-  local direction = opts.direction or "right"
-  local id = split(direction)
+  local direction = opts.direction or automatic_direction(tab, panes)
+  local id = split(direction, panes)
   if not id and not opts.replace and direction ~= "down" then
-    direction = "down"
-    id = split(direction)
+    -- An unacknowledged split may already own the preview resource directory;
+    -- reconcile it before starting a second allocation.
+    id = existing()
+    if not id then
+      direction = "down"
+      id = split(direction, {})
+    end
   end
   if hidden then
     M.action({ "show-floating-panes", "--tab-id", tostring(tab) })

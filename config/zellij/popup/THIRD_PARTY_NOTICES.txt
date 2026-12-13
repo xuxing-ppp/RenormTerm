@@ -1,7 +1,7 @@
 Third-party notices for the RenormTerm Zellij popup
 
 Current renorm-popup.wasm SHA-256:
-  93332664bf6447303b801f6ff5145162d28de29ed0f6eaf8ceb27dcf27110569
+  629f4b1c0cc7f8b09b8b154a27fa9315ed3c8b0bea54a0f1105dfd5acbf58648
 Earlier blob introduced at 324f4b9, reviewed against the same lockfile:
   8cdf09a6f6ebf84817917fb9c4aca239108118e48838da019979a93d87557032
 Cargo.lock SHA-256:

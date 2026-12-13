@@ -18,16 +18,6 @@ struct Popup {
     panes: PaneManifest,
     modal: Option<Modal>,
     generation: usize,
-    editor_restore: Option<EditorRestore>,
-}
-
-#[derive(Clone, Copy)]
-struct EditorRestore {
-    moves: u8,
-    left: bool,
-    right: bool,
-    top: bool,
-    bottom: bool,
 }
 
 struct Modal {
@@ -98,25 +88,29 @@ fn is_preview(pane: &PaneInfo) -> bool {
         && pane.title.starts_with("Preview · ")
 }
 
-fn editor_restore_for(editor: &PaneInfo, panes: &[PaneInfo]) -> EditorRestore {
-    let mut ordered: Vec<_> = panes.iter()
-        .filter(|pane| !pane.is_plugin && !pane.exited && !pane.is_suppressed && pane.is_selectable)
-        .collect();
-    ordered.sort_by_key(|pane| (pane.pane_x, pane.pane_y));
-    let min_x = ordered.iter().map(|pane| pane.pane_x).min().unwrap_or(editor.pane_x);
-    let max_x = ordered.iter().map(|pane| pane.pane_x).max().unwrap_or(editor.pane_x);
-    let min_y = ordered.iter().map(|pane| pane.pane_y).min().unwrap_or(editor.pane_y);
-    let max_y = ordered.iter().map(|pane| pane.pane_y).max().unwrap_or(editor.pane_y);
-    EditorRestore {
-        moves: ordered.len() as u8,
-        left: editor.pane_x == min_x,
-        right: editor.pane_x == max_x,
-        top: editor.pane_y == min_y,
-        bottom: editor.pane_y == max_y,
-    }
+fn is_tiled_placement_pane(pane: &PaneInfo) -> bool {
+    !pane.is_plugin && !pane.is_floating && !pane.is_suppressed
+        && !pane.exited && pane.is_selectable
 }
 
 impl Popup {
+    // Showing a suppressed pane splits the focused/available pane. Normalize a
+    // restored editor to the top-left tiled position with bounded native moves.
+    fn restore_editor(&self, editor: &PaneInfo, focus: bool) {
+        let id = PaneId::Terminal(editor.id);
+        show_pane_with_id(id, false, focus);
+        let moves = self.panes.panes.values()
+            .find(|panes| panes.iter().any(|pane| !pane.is_plugin && pane.id == editor.id))
+            .map(|panes| panes.iter().filter(|pane| is_tiled_placement_pane(pane)).count() + 1)
+            .unwrap_or(1);
+        for _ in 0..moves {
+            move_pane_with_pane_id_in_direction(id, Direction::Up);
+        }
+        for _ in 0..moves {
+            move_pane_with_pane_id_in_direction(id, Direction::Left);
+        }
+    }
+
     fn toggle_editor(&mut self, origin: u32) {
         let Some(panes) = self.panes.panes.values().find(|panes| {
             panes.iter().any(|pane| !pane.is_plugin && pane.id == origin)
@@ -124,23 +118,12 @@ impl Popup {
         let Some(editor) = panes.iter().find(|pane| is_editor(pane)) else { return };
         let id = PaneId::Terminal(editor.id);
         if editor.is_suppressed {
-            show_pane_with_id(id, false, true);
-            if let Some(restore) = self.editor_restore {
-                for _ in 0..restore.moves {
-                    if restore.left { move_pane_with_pane_id_in_direction(id, Direction::Left); }
-                    if restore.right { move_pane_with_pane_id_in_direction(id, Direction::Right); }
-                    if restore.top { move_pane_with_pane_id_in_direction(id, Direction::Up); }
-                    if restore.bottom { move_pane_with_pane_id_in_direction(id, Direction::Down); }
-                }
-            }
+            self.restore_editor(editor, true);
         } else if panes.iter().any(|pane| is_preview(pane) && !pane.exited
             && !pane.is_suppressed && pane.is_selectable && !pane.is_floating)
         {
             let fullscreen = editor.is_fullscreen
                 || panes.iter().any(|pane| is_preview(pane) && pane.is_fullscreen);
-            if !fullscreen || (self.editor_restore.is_none() && !editor.is_fullscreen) {
-                self.editor_restore = Some(editor_restore_for(editor, panes));
-            }
             if fullscreen {
                 toggle_focus_fullscreen();
             }
@@ -157,22 +140,8 @@ impl Popup {
             panes.iter().any(|pane| !pane.is_plugin && pane.id == focused)
         }) else { return };
         if let Some(editor) = panes.iter().find(|pane| is_editor(pane) && pane.is_suppressed) {
-            show_pane_with_id(PaneId::Terminal(editor.id), false, true);
-            if let Some(restore) = self.editor_restore {
-                let id = PaneId::Terminal(editor.id);
-                for _ in 0..restore.moves {
-                    if restore.left { move_pane_with_pane_id_in_direction(id, Direction::Left); }
-                    if restore.right { move_pane_with_pane_id_in_direction(id, Direction::Right); }
-                    if restore.top { move_pane_with_pane_id_in_direction(id, Direction::Up); }
-                    if restore.bottom { move_pane_with_pane_id_in_direction(id, Direction::Down); }
-                }
-            }
+            self.restore_editor(editor, false);
             focus_terminal_pane(focused, false, false);
-        }
-        if let Some(editor) = panes.iter().find(|pane| is_editor(pane)) {
-            if !editor.is_suppressed && !editor.is_fullscreen {
-                self.editor_restore = Some(editor_restore_for(editor, panes));
-            }
         }
         toggle_focus_fullscreen();
     }
@@ -184,7 +153,7 @@ impl Popup {
             if let Some(editor) = panes.iter().find(|pane| is_editor(pane) && pane.is_suppressed) {
                 if !panes.iter().any(|pane| is_preview(pane) && !pane.exited && !pane.is_suppressed) {
                     // A held pane keeps the tab alive until the editor is tiled again.
-                    show_pane_with_id(PaneId::Terminal(editor.id), false, false);
+                    self.restore_editor(editor, false);
                     continue;
                 }
             }
@@ -389,7 +358,14 @@ impl ZellijPlugin for Popup {
                             self.panes.panes.values().flatten().any(|pane|
                                 !pane.is_plugin && focused == PaneId::Terminal(pane.id) && pane.is_fullscreen)
                         });
-                        focus_terminal_pane(id, false, false);
+                        let suppressed_editor = self.panes.panes.values().flatten()
+                            .find(|pane| is_editor(pane) && pane.id == id && pane.is_suppressed)
+                            .cloned();
+                        if let Some(editor) = suppressed_editor {
+                            self.restore_editor(&editor, true);
+                        } else {
+                            focus_terminal_pane(id, false, false);
+                        }
                         if fullscreen { toggle_focus_fullscreen(); }
                     },
                     _ => (),

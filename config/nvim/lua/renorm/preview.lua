@@ -9,7 +9,6 @@ local instances = {}
 local exports = {}
 local pane_states = {}
 local sequence = 0
-local sweep
 local queued = {}
 local finalized
 local checkpointed
@@ -28,6 +27,8 @@ local live_start_timeout = 10000
 local live_export_timeout = 30000
 local owned_clients = {}
 local lifecycle = vim.api.nvim_create_augroup("RenormPreviewLifecycle", { clear = true })
+local stop_sweep
+local checked_live
 
 local function request_save()
   local terminals = package.loaded["renorm.terminals"]
@@ -128,6 +129,13 @@ function M.release_service()
   maybe_release_preview_service()
 end
 
+local function displayed_owner()
+  for _, current in pairs(instances) do
+    if not current.closed and current.pane then return true end
+  end
+  return false
+end
+
 local function dispose(current)
   instances[current.key] = nil
   current.closed = true
@@ -138,7 +146,6 @@ local function dispose(current)
   end
   if current.timer then current.timer:stop(); current.timer:close() end
   if current.startup then current.startup:stop(); current.startup:close() end
-  if current.readiness then current.readiness:stop(); current.readiness:close() end
   if current.group then vim.api.nvim_del_augroup_by_id(current.group) end
   if current.backend == "watch" and current.output then vim.fn.delete(current.output) end
   vim.fn.delete(current.dir, "rf")
@@ -147,7 +154,7 @@ local function dispose(current)
     if current_export == current then exporting = true; break end
   end
   if not exporting then cleanup_source(current) end
-  if not next(instances) and sweep then sweep:stop(); sweep:close(); sweep = nil end
+  if not displayed_owner() then stop_sweep() end
   request_save()
   maybe_release_preview_service()
 end
@@ -155,24 +162,13 @@ end
 local function live_panes()
   local list = workspace.panes()
   if not list then return end
-  local live, states = {}, {}
+  local live = {}
   for _, entry in ipairs(list) do
     if not entry.is_plugin and not entry.exited then
-      local id = entry.pane_id or ("terminal_" .. tostring(entry.id))
-      live[id] = true
-      states[id] = entry
+      live[entry.pane_id or ("terminal_" .. tostring(entry.id))] = true
     end
   end
-  pane_states = states
   return live
-end
-
-local function stop_readiness(current)
-  if current.readiness then
-    current.readiness:stop()
-    current.readiness:close()
-    current.readiness = nil
-  end
 end
 
 local function preview_title(current)
@@ -284,7 +280,6 @@ end
 
 local function finish_started(current)
   if current.closed or current.started then return end
-  stop_readiness(current)
   current.started = true
   current.starting = false
   close_predecessor(current)
@@ -297,7 +292,6 @@ end
 
 local function close_slot(current)
   if current.closed then return end
-  stop_readiness(current)
   local old = current.predecessor
   current.predecessor = nil
   release(current)
@@ -312,7 +306,6 @@ end
 
 local function cancel_pending(current)
   if current.closed then return end
-  stop_readiness(current)
   local old = current.predecessor
   current.predecessor = nil
   if old then old.superseded = nil end
@@ -321,7 +314,6 @@ end
 
 local function fail_started(current, reason)
   if current.closed then return end
-  stop_readiness(current)
   local old = current.predecessor
   current.predecessor = nil
   if old then old.superseded = nil end
@@ -330,41 +322,129 @@ local function fail_started(current, reason)
     .. ": " .. reason, vim.log.levels.WARN) end
 end
 
-local function verify_started(current)
-  if current.closed or current.started then return end
-  local deadline = vim.uv.now() + 6000
-  local readiness_checked = false
-  local function poll()
-    if current.closed or current.started then return end
-    -- An explicit close outranks committing the pending preview, even when
-    -- the viewer became ready in the same interval.
-    if current.close_requested then return close_slot(current) end
-    local ready = vim.fn.filereadable(current.dir .. "/ready") == 1
-    -- Query Zellij only when readiness appears and at the deadline. Polling
-    -- the pane list on every tick blocks the editor while a viewer starts.
-    if ready and not readiness_checked then
-      readiness_checked = true
-      local pane = workspace.pane(current.pane)
-      if pane then return finish_started(current) end
-      if pane == false then
-        -- A ready marker can outlive its pane. Never treat that as success or
-        -- release the predecessor it was replacing.
-        return fail_started(current, "the viewer did not start")
+local observer = { timer = nil, generation = 0, pending = nil, job = nil }
+
+local function visibility(entry)
+  if not entry then return end
+  return { is_suppressed = entry.is_suppressed == true,
+    is_floating = entry.is_floating == true,
+    is_fullscreen = entry.is_fullscreen == true }
+end
+
+local function apply_observation(batch, list)
+  local found = {}
+  for _, entry in ipairs(list) do
+    if not entry.is_plugin and not entry.exited then
+      found[entry.pane_id or ("terminal_" .. tostring(entry.id))] = entry
+    end
+  end
+  local states = {}
+  local editor = "terminal_" .. (vim.env.ZELLIJ_PANE_ID or "")
+  states[editor] = visibility(found[editor])
+  for _, item in ipairs(batch) do
+    local current, pane = item.current, item.pane
+    if not current.closed and instances[current.key] == current and current.pane == pane then
+      states[pane] = visibility(found[pane])
+      local live = found[pane]
+      if not current.started then
+        -- An explicit close outranks committing the pending preview.
+        if current.close_requested then
+          close_slot(current)
+        elseif item.ready and live then
+          finish_started(current)
+        elseif not live then
+          fail_started(current, "the viewer did not start")
+        elseif vim.uv.now() >= (current.verify_deadline or 0) then
+          fail_started(current, "the viewer startup could not be verified")
+        end
+      elseif current.close_requested then
+        if not live then
+          dispose(current)
+        elseif (current.close_attempts or 0) < 3 then
+          -- A delayed close is retried here; ownership remains until Zellij
+          -- confirms the pane is gone.
+          current.close_attempts = (current.close_attempts or 0) + 1
+          workspace.close_pane_forced(pane)
+        end
+      elseif not live then
+        -- Confirmed external closure releases ownership and persists the
+        -- remaining previews through the existing disposal path.
+        dispose(current)
       end
     end
-    if vim.uv.now() >= deadline then
-      local pane = workspace.pane(current.pane)
-      if ready and pane then return finish_started(current) end
-      if pane == false then return fail_started(current, "the viewer did not start") end
-      -- An unavailable pane query is ambiguous, not verified success. The
-      -- predecessor stays on screen so a failed replacement loses nothing.
-      return fail_started(current, "the viewer startup could not be verified")
-    end
-    current.readiness = current.readiness or vim.uv.new_timer()
-    current.readiness:start(150, 0, vim.schedule_wrap(poll))
   end
-  current.readiness = current.readiness or vim.uv.new_timer()
-  current.readiness:start(150, 0, vim.schedule_wrap(poll))
+  pane_states = states
+end
+
+local sweep_tick
+
+-- A failed observation cannot verify a candidate, but the bounded startup
+-- deadline still ends in failure handling; release itself still requires
+-- confirmed pane closure before deleting the viewer's files.
+local function expire_unverified(batch)
+  local now = vim.uv.now()
+  for _, item in ipairs(batch) do
+    local current = item.current
+    if not current.closed and instances[current.key] == current and current.pane == item.pane
+      and not current.started and not current.close_requested
+      and now >= (current.verify_deadline or 0) then
+      fail_started(current, "the viewer startup could not be verified")
+    end
+  end
+end
+
+local function arm_sweep()
+  if observer.timer then observer.timer:start(750, 0, vim.schedule_wrap(sweep_tick)) end
+end
+
+sweep_tick = function()
+  if not observer.timer then return end
+  if observer.pending then arm_sweep(); return end
+  local batch = {}
+  for _, current in pairs(instances) do
+    if not current.closed and current.pane then
+      batch[#batch + 1] = {
+        current = current,
+        pane = current.pane,
+        ready = vim.fn.filereadable(current.dir .. "/ready") == 1,
+      }
+    end
+  end
+  if #batch == 0 then stop_sweep(); return end
+  local generation = observer.generation
+  observer.pending = generation
+  local job
+  job = workspace.panes_async(function(list)
+    -- Only this observation may release its own in-flight markers.
+    if observer.pending == generation then observer.pending = nil end
+    if observer.job == job then observer.job = nil end
+    -- A stopped or replaced sweep must not apply an older reply.
+    if generation ~= observer.generation or not observer.timer then return end
+    if list then apply_observation(batch, list) else expire_unverified(batch) end
+    if observer.timer then arm_sweep() end
+  end, 1200)
+  observer.job = job
+end
+
+stop_sweep = function()
+  observer.generation = observer.generation + 1
+  -- Terminate an in-flight query normally; its completion callback reaps it and
+  -- only clears markers that still belong to that observation.
+  if observer.job then
+    pcall(function() observer.job:kill(15) end)
+  end
+  if observer.timer then
+    observer.timer:stop()
+    observer.timer:close()
+    observer.timer = nil
+  end
+end
+
+local function ensure_sweep()
+  if not observer.timer then observer.timer = vim.uv.new_timer() end
+  -- A new owner is sampled promptly; later samples keep the 750 ms cadence.
+  if observer.pending then arm_sweep()
+  else observer.timer:start(0, 0, vim.schedule_wrap(sweep_tick)) end
 end
 
 
@@ -392,10 +472,12 @@ local function acquire_preview_client(current)
   return true
 end
 
-function M.snapshot()
+-- Ordinary saves serialize lifecycle records without querying Zellij. A fresh
+-- checkpoint observation may be supplied for the final save; unknown liveness
+-- keeps the record.
+function M.snapshot(observed)
   if finalized then return finalized end
   local result, ordered = {}, {}
-  local live = next(instances) and live_panes()
   for _, current in pairs(instances) do
     -- Verified previews persist. A committed predecessor stays recoverable
     -- while an unfinished replacement is pending, but the pending request
@@ -403,7 +485,7 @@ function M.snapshot()
     -- already committed by an earlier session.
     local persistable = not current.closed and not current.starting and not current.close_requested
       and (current.started or current.restored)
-    if persistable and (not live or not current.pane or live[current.pane]) then
+    if persistable and (not observed or not current.pane or observed[current.pane]) then
       ordered[#ordered + 1] = current
     end
   end
@@ -421,6 +503,7 @@ function M.checkpoint(force)
   if checkpointed and not force then return end
   checkpointed = true
   local live = next(instances) and live_panes()
+  checked_live = live
   if not live then return end
   local bookmarks = {}
   for _, current in pairs(instances) do
@@ -463,9 +546,16 @@ function M.checkpoint(force)
   end
 end
 
-vim.api.nvim_create_autocmd("VimLeavePre", { group = lifecycle, callback = function()
+-- Final persistence uses one fresh observation shared with the layout save.
+function M.finalize()
   M.checkpoint()
-  finalized = M.snapshot()
+  finalized = finalized or M.snapshot(checked_live)
+  return finalized
+end
+
+vim.api.nvim_create_autocmd("VimLeavePre", { group = lifecycle, callback = function()
+  M.finalize()
+  stop_sweep()
   for _, current in pairs(instances) do
     if current.pane then workspace.action({ "close-pane", "--pane-id", current.pane }) end
     dispose(current)
@@ -476,19 +566,11 @@ end })
 local function display(current, path)
   if current.closed or current.pane then return end
   local title = preview_title(current)
-  local width = vim.o.columns
-  local editor = workspace.pane("terminal_" .. (vim.env.ZELLIJ_PANE_ID or ""))
-  if editor then
-    for _, pane in ipairs(workspace.panes() or {}) do
-      if pane.tab_id == editor.tab_id and not pane.is_suppressed and not pane.is_floating then
-        width = math.max(width, pane.pane_x + pane.pane_columns)
-      end
-    end
-  end
   local old = not current.restored and committed_unpinned(current) or nil
   if old and old.pinned then old = nil end
+  -- Saved and predecessor directions take precedence. Otherwise the workspace
+  -- derives automatic placement from its own pane observation.
   local direction = current.direction or (old and old.direction)
-    or ((width < 105 or vim.o.columns < 40) and "down" or "right")
   local pane, err, placed = workspace.open(title, { "_view", current.backend, path, current.dir }, {
     cwd = current.root, direction = direction, background = current.restored,
     replace = old and old.pane,
@@ -522,30 +604,8 @@ local function display(current, path)
   end
   -- Restoration also has to prove the viewer is alive; a pane allocation alone
   -- is not a successful start. finish_started() skips tab promotion for it.
-  verify_started(current)
-  if sweep then return end
-  sweep = vim.uv.new_timer()
-  local tick
-  tick = vim.schedule_wrap(function()
-    if not sweep then return end
-    local live = live_panes()
-    if live then
-      for _, instance in pairs(instances) do
-        if instance.pane and not instance.starting then
-          if not live[instance.pane] then
-            dispose(instance)
-          elseif instance.close_requested and (instance.close_attempts or 0) < 3 then
-            -- A delayed close is retried here; ownership remains until Zellij
-            -- confirms the pane is gone.
-            instance.close_attempts = (instance.close_attempts or 0) + 1
-            workspace.close_pane_forced(instance.pane)
-          end
-        end
-      end
-    end
-    if sweep then sweep:start(750, 0, tick) end
-  end)
-  sweep:start(750, 0, tick)
+  current.verify_deadline = vim.uv.now() + 6000
+  ensure_sweep()
 end
 
 local function executable(name)

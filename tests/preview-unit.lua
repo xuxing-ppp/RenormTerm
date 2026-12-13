@@ -68,6 +68,7 @@ local focus_result = true
 local focus_calls = 0
 local focus_panes = {}
 local wait_closed_override
+local panes_async_fail = false
 local workspace = {}
 function workspace.available() return true end
 function workspace.action() return { code = 0, stdout = "", stderr = "" } end
@@ -77,6 +78,19 @@ function workspace.panes()
     if value then list[#list + 1] = { pane_id = id, is_plugin = false, exited = false } end
   end
   return list
+end
+function workspace.panes_async(callback)
+  vim.schedule(function()
+    if panes_async_fail then return callback(nil) end
+    local list = {}
+    for id, value in pairs(alive) do
+      if value then
+        list[#list + 1] = { pane_id = id, id = tonumber(id:match("%d+")), is_plugin = false,
+          exited = false, is_suppressed = false, is_floating = false, is_fullscreen = false }
+      end
+    end
+    callback(list)
+  end)
 end
 function workspace.pane(id)
   local value = alive[id]
@@ -158,6 +172,17 @@ local function snapshot()
   return result
 end
 
+local function live_list()
+  local list = {}
+  for id, value in pairs(alive) do
+    if value then
+      list[#list + 1] = { pane_id = id, id = tonumber(id:match("%d+")), is_plugin = false,
+        exited = false }
+    end
+  end
+  return list
+end
+
 -- Restoration still has to prove the viewer is alive and must never promote a
 -- source tab.
 local restored_path = write("restored.png")
@@ -222,14 +247,14 @@ ready(rapid_two)
 wait("latest replacement was not verified", function() return rapid_two.started end)
 assert(restored.closed, "a verified replacement did not release its predecessor")
 
--- A zellij query failure is ambiguous, not verified success, and the previous
--- preview stays available.
+-- An unreadable pane observation at the deadline is ambiguous, not verified
+-- success, and the previous preview stays available.
 promoted = {}
 local ambiguous_path = write("ambiguous.png")
 local ambiguous = opened(ambiguous_path)
 assert(ambiguous.predecessor == rapid_two)
 ready(ambiguous)
-alive[ambiguous.pane] = nil
+panes_async_fail = true
 local real_now = vim.uv.now
 local base = real_now()
 local patched = pcall(function() vim.uv.now = function() return base + 7000 end end)
@@ -241,6 +266,7 @@ else
   vim.uv.now = real_now
   assert(ok, err)
 end
+panes_async_fail = false
 assert(not rapid_two.closed, "an ambiguous startup disposed the previous preview")
 assert(#promoted == 0, "an ambiguous startup promoted its source tab")
 
@@ -336,6 +362,63 @@ preview.open(closing_path)
 for index = focus_before + 1, #focus_panes do
   assert(focus_panes[index] ~= closing_pane, "workspace.focus() was called for a closing preview")
 end
+
+-- A reply captured before an explicit close must not commit the candidate it
+-- would otherwise verify.
+local real_async = workspace.panes_async
+local dispatched = {}
+workspace.panes_async = function(callback) dispatched[#dispatched + 1] = callback end
+local stale_path = write("stale-reply.png")
+local stale = opened(stale_path)
+local stale_pane = stale.pane
+ready(stale)
+wait("stale-reply sample was not dispatched", function() return #dispatched > 0 end)
+local stale_reply = table.remove(dispatched, 1)
+assert(preview.mark_close_request(stale_pane))
+stale_reply(live_list())
+wait("a stale reply survived its close request", function() return stale.closed end)
+assert(not stale.started, "a stale reply committed a closed candidate")
+assert(snapshot()[stale_path] == nil, "a stale reply persisted a closed preview")
+workspace.panes_async = real_async
+
+-- A ready marker that appears only after a sample was requested cannot verify
+-- that sample.
+local race_path = write("ready-race.png")
+local race = opened(race_path)
+vim.wait(1600)
+assert(not race.started, "a preview without a ready marker was committed")
+ready(race)
+wait("the next sample verified the ready preview", function() return race.started end)
+
+-- An unreadable sample neither commits the candidate nor releases its
+-- predecessor or resources.
+dispatched = {}
+workspace.panes_async = function(callback) dispatched[#dispatched + 1] = callback end
+local unread_path = write("unread-sample.png")
+local unread = opened(unread_path)
+local unread_predecessor = unread.predecessor
+ready(unread)
+wait("unread sample was not dispatched", function() return #dispatched > 0 end)
+local unread_reply = table.remove(dispatched, 1)
+unread_reply(nil)
+vim.wait(100)
+assert(not unread.started and not unread.closed, "an unreadable sample changed the candidate")
+if unread_predecessor then
+  assert(not unread_predecessor.closed,
+    "an unreadable sample released the predecessor: " .. unread_predecessor.path)
+end
+workspace.panes_async = real_async
+wait("a readable sample verified the unread candidate", function() return unread.started end)
+
+-- Confirmed external closure disposes the record, so the next save omits it.
+local gone_path = write("external-close.png")
+local gone = opened(gone_path)
+ready(gone)
+wait("external-close preview was not verified", function() return gone.started end)
+assert(snapshot()[gone_path], "a verified preview was not persisted")
+alive[gone.pane] = false
+wait("external closure was not observed", function() return gone.closed end)
+assert(snapshot()[gone_path] == nil, "an externally closed preview stayed persisted")
 
 vim.fn.delete(cache, "rf")
 print("Preview startup, pinning, concurrency and persistence checks passed.")

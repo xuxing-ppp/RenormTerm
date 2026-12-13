@@ -1957,7 +1957,11 @@ local function test()
 
   local workspace = require("renorm.workspace")
   local action = workspace.action
+  local panes_async = workspace.panes_async
   local panes, created, focused = {}, 0, nil
+  workspace.panes_async = function(callback)
+    vim.schedule(function() callback(vim.deepcopy(vim.tbl_values(panes))) end)
+  end
   workspace.action = function(args)
     local result = { code = 0, stdout = "", stderr = "" }
     if args[1] == "list-panes" then
@@ -2762,6 +2766,7 @@ local function test()
   wait_for("Typst conversion directory removed on exit", function() return not uv.fs_stat(typst_dir) end)
   wait_for("conversion child reaped after exit", function() return not alive(pid) end)
   workspace.action = action
+  workspace.panes_async = panes_async
   vim.fn.delete(image)
 
   picker:close()
