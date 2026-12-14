@@ -139,8 +139,8 @@ The Manager has four pages:
   pending. Open an item to see both providers independently with compatibility,
   version, path, provenance, ownership and the active execution binding. A
   compatible configured provider without a usable binding reports Activation
-  pending; use Review and Apply to activate it. A compatible alternative exposes
-  Switch to Shared or Switch to Private. Uninstall Package removes a
+  pending; use Review and Apply to activate it. A compatible alternative is
+  available under Provider. Uninstall Private removes a
   RenormTerm-owned Private installation and shows the resulting feature and
   component availability. Python Runtime has its own Auto/Explicit selection.
 - **Maintenance** is a concise menu for environment-wide work. Runtime Changes

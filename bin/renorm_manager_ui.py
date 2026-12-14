@@ -3402,29 +3402,54 @@ class ManagerUI:
         configured = str(policy.get("provider") or policy.get("configured")).title()
         provider_status = str(policy.get("status") or "uninstalled").replace("-", " ").title()
         candidates = record.get("candidates") or []
+        core = name in self.catalog.core
+        active = record.get("active_candidate") or {}
+        damaged = bool(record.get("damaged"))
+        owned = record.get("ownership") == "renormterm"
+        repair_blocks = []
+        if damaged:
+            if owned:
+                repair_blocks.append(self._block(
+                    "action", label="Repair", button=True,
+                    action="repair-package", name=name))
+            elif record.get("backend") == "Mason":
+                repair_blocks.append(self._block(
+                    "note", text="Not RenormTerm-owned; repair it outside RenormTerm."))
         if record.get("supported", True):
             blocks.append(self._block("section", text="Provider"))
             blocks.append(self._block(
                 "text", text=f"  {configured} — {provider_status}", role="title"))
             alternative = policy.get("alternative")
-            if (alternative and alternative.get("ok")
-                    and not alternative.get("unverified")
-                    and alternative.get("source") != policy.get("provider")):
-                label = str(alternative["source"]).title()
+            alternative_source = str(alternative.get("source")) if alternative else None
+            alternative_usable = bool(
+                alternative and alternative.get("ok")
+                and not alternative.get("unverified")
+                and alternative_source != policy.get("provider"))
+            options = policy.get("options") or ()
+            configured_options = options if len(options) > 1 else ()
+            if alternative_usable and alternative_source not in configured_options:
                 blocks.append(self._block(
-                    "action", label=f"Switch to {label}", button=True,
-                    action="select-provider", name=name, id=alternative["source"],
-                    right="Compatible"))
-            elif provider_status != "Compatible":
-                if policy.get("installable"):
-                    blocks.append(self._block(
-                        "action", label="Install Private", button=True,
-                        action="install-package", name=name,
-                        right="Configured provider"))
-                elif policy.get("provider") == "shared":
-                    blocks.append(self._block(
-                        "note", text="Install, update, downgrade, or reorder a compatible "
-                                     "Shared installation in PATH, then recheck."))
+                    "action", label=f"Switch to {alternative_source.title()}",
+                    button=True, action="select-provider", name=name,
+                    id=alternative_source, right="Compatible"))
+            if (policy.get("installable")
+                    and (provider_status != "Compatible" or not record.get("installed"))):
+                blocks.append(self._block(
+                    "action", label="Install Private", button=True,
+                    action="install-package", name=name,
+                    right="Configured provider"))
+            elif (provider_status != "Compatible" and not alternative_usable
+                    and policy.get("provider") == "shared"):
+                blocks.append(self._block(
+                    "note", text="Install, update, downgrade, or reorder a compatible "
+                                 "Shared installation in PATH, then recheck."))
+            if (record.get("installed") and not core
+                    and active.get("source") == "private"
+                    and active.get("ownership") == "renormterm"):
+                blocks.append(self._block(
+                    "action", label="Uninstall Private", button=True,
+                    action="remove-package", name=name))
+            blocks.extend(repair_blocks)
             if record.get("activation_pending"):
                 blocks.append(self._block(
                     "action", label="Activate", button=True,
@@ -3432,10 +3457,9 @@ class ManagerUI:
                     right="Apply binding"))
             dependencies = self.base_config["dependencies"]
             applied = dependencies["overrides"].get(name) or self._deps().default_policy(name)
-            options = policy.get("options") or ()
-            if len(options) > 1:
+            if configured_options:
                 blocks.append(self._block("section", text="Configured Provider"))
-                for value in options:
+                for value in configured_options:
                     label = ("Mason (Private)" if value == "private" and name in self.catalog.mason
                              else value.title())
                     current = value == applied
@@ -3445,6 +3469,8 @@ class ManagerUI:
                         "action", label=label, button=True,
                         configured=bool(current), action="select-provider",
                         name=name, id=value, right=state))
+        else:
+            blocks.extend(repair_blocks)
         if candidates:
             blocks.append(self._block("section", text="Installed Providers"))
             for index, candidate in enumerate(sorted(candidates, key=lambda item: not item.get("active"))):
@@ -3529,6 +3555,10 @@ class ManagerUI:
             reason = record.get("refresh_reason") or ""
             blocks.append(self._block("text", text="  " + label
                                       + ((" — " + reason) if reason else "")))
+            if name in self._deps().releases and not damaged and owned:
+                blocks.append(self._block(
+                    "action", label=record.get("refresh_label") or "Redeploy",
+                    button=True, action="redeploy-package", name=name))
         used_by = record.get("used_by") or []
         blocks.append(self._block("section", text="Used By"))
         if used_by:
@@ -3544,35 +3574,8 @@ class ManagerUI:
         if dependents:
             blocks.append(self._block("section", text="Required By"))
             blocks.append(self._block("text", text="  " + ", ".join(dependents)))
-        core = name in self.catalog.core
         external = (record.get("ownership") not in ("renormterm",)
                     and record.get("source") in ("shared", "system"))
-        blocks.append(self._block("section", text="Package Actions"))
-        if (record.get("needs_update") and name in self._deps().releases
-                and not record.get("damaged")
-                and record.get("ownership") == "renormterm"):
-            label = record.get("refresh_label") or "Redeploy"
-            blocks.append(self._block("action", label=label, button=True,
-                                      action="redeploy-package", name=name))
-        private_backend = name in self._deps().mason or name in self._deps().releases
-        if (not record.get("installed") and private_backend
-                and record.get("policy", {}).get("installable")):
-            blocks.append(self._block("action", label="Install", button=True,
-                                      action="install-package", name=name))
-        active = record.get("active_candidate") or {}
-        if (record.get("installed") and not core
-                and active.get("source") == "private"
-                and active.get("ownership") == "renormterm"):
-            blocks.append(self._block("action", label="Uninstall Package", button=True,
-                                      action="remove-package", name=name))
-        if record.get("damaged"):
-            owned = (record.get("ownership") == "renormterm")
-            if owned:
-                blocks.append(self._block("action", label="Repair", button=True,
-                                          action="repair-package", name=name))
-            elif record.get("backend") == "Mason":
-                blocks.append(self._block(
-                    "note", text="Not RenormTerm-owned; repair it outside RenormTerm."))
         if external:
             blocks.append(self._block(
                 "note", text="Managed outside RenormTerm. Change its policy instead of "

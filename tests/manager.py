@@ -2906,7 +2906,8 @@ Keep manually installed Mason packages: ruff
         self.assertNotIn("Actual Provider", rendered)
         self.assertIn("Missing pin: redeploy", rendered)
         self.assertIn("Active", rendered)
-        self.assertIn("Uninstall Package", actions)
+        self.assertIn("Uninstall Private", actions)
+        self.assertNotIn("Uninstall Package", actions)
         self.assertNotIn("Install", actions)
         self.assertNotIn("Repair", actions)
 
@@ -3751,7 +3752,8 @@ Keep manually installed Mason packages: ruff
         self.assertFalse(any(block.get("path") for block in blocks))
         actions = [block.get("label") for block in blocks
                    if block.get("type") == "action"]
-        self.assertIn("Uninstall Package", actions)
+        self.assertIn("Uninstall Private", actions)
+        self.assertNotIn("Uninstall Package", actions)
         self.assertNotIn("Install", actions)
 
     def test_package_detail_explains_compatible_inactive_provider(self):
@@ -3801,7 +3803,8 @@ Keep manually installed Mason packages: ruff
         ui.detail = {"kind": "package", "name": "texlab"}
         labels = [block.get("label") for block in ui._detail_blocks()
                   if block.get("type") == "action"]
-        self.assertIn("Install", labels)
+        self.assertIn("Install Private", labels)
+        self.assertNotIn("Install", labels)
 
         shared_only = self.package_record(
             name="chktex", label="ChkTeX", source="shared", ownership="user",
@@ -3814,7 +3817,7 @@ Keep manually installed Mason packages: ruff
         ui.detail = {"kind": "package", "name": "chktex"}
         blocks = ui._detail_blocks()
         actions = [block for block in blocks if block.get("type") == "action"]
-        self.assertNotIn("Install", [block.get("label") for block in actions])
+        self.assertNotIn("Install Private", [block.get("label") for block in actions])
         self.assertFalse(any(block.get("action") == "select-provider"
                              for block in actions))
         self.assertIn("Managed outside RenormTerm",
@@ -3831,7 +3834,8 @@ Keep manually installed Mason packages: ruff
         ui.detail = {"kind": "package", "name": "typst"}
         labels = [block.get("label") for block in ui._detail_blocks()
                   if block.get("type") == "action"]
-        self.assertIn("Install", labels)
+        self.assertIn("Install Private", labels)
+        self.assertNotIn("Install", labels)
 
         retained = self.package_record(
             installed=True, compatible=True, evidence=True, source="private",
@@ -3843,6 +3847,7 @@ Keep manually installed Mason packages: ruff
                                  "packages": [retained]}
         labels = [block.get("label") for block in ui._detail_blocks()
                   if block.get("type") == "action"]
+        self.assertNotIn("Uninstall Private", labels)
         self.assertNotIn("Uninstall Package", labels)
         self.assertNotIn("Release Retention", labels)
 
@@ -3853,6 +3858,246 @@ Keep manually installed Mason packages: ruff
         labels = [block.get("label") for block in ui._detail_blocks()
                   if block.get("type") == "action"]
         self.assertIn("Repair", labels)
+
+    def test_package_detail_actions_are_unique_and_consolidated(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._planned_provider_for = lambda name: None
+
+        def blocks_for(record):
+            ui._inventory = lambda: {"by_name": {record["name"]: record},
+                                     "packages": [record]}
+            ui.detail = {"kind": "package", "name": record["name"]}
+            return ui._detail_blocks()
+
+        def unique_selectable(blocks):
+            selectable = [block for block in blocks if block.get("payload")]
+            ids = [ui._block_id(block) for block in selectable]
+            self.assertEqual(len(ids), len(set(ids)))
+            return selectable
+
+        sections = lambda blocks: [block.get("text") for block in blocks
+                                   if block.get("type") == "section"]
+        labels = lambda selectable: [block.get("label") for block in selectable
+                                     if block.get("type") == "action"]
+        provider_ids = lambda selectable: [
+            block["payload"]["id"] for block in selectable
+            if (block.get("payload") or {}).get("action") == "select-provider"]
+
+        installable = self.package_record(
+            name="texlab",
+            policy={"configured": "private", "provider": "private",
+                    "status": "uninstalled", "explicit": True,
+                    "exception": None, "capabilities": {"private": True},
+                    "installable": True, "options": ["private", "shared"],
+                    "alternative": None})
+        blocks = blocks_for(installable)
+        selectable = unique_selectable(blocks)
+        self.assertEqual(labels(selectable).count("Install Private"), 1)
+        self.assertNotIn("Install", labels(selectable))
+        self.assertEqual(sorted(provider_ids(selectable)), ["private", "shared"])
+        self.assertNotIn("Package Actions", sections(blocks))
+
+        alternative = dict(installable)
+        alternative["policy"] = dict(
+            installable["policy"],
+            alternative={"source": "shared", "ok": True, "unverified": False})
+        blocks = blocks_for(alternative)
+        selectable = unique_selectable(blocks)
+        self.assertNotIn("Switch to Shared", labels(selectable))
+        self.assertEqual(provider_ids(selectable).count("shared"), 1)
+
+        switch_only = dict(alternative)
+        switch_only["policy"] = dict(alternative["policy"], options=["private"])
+        blocks = blocks_for(switch_only)
+        selectable = unique_selectable(blocks)
+        self.assertEqual(labels(selectable).count("Switch to Shared"), 1)
+        self.assertEqual(provider_ids(selectable).count("shared"), 1)
+
+        active = {"source": "private", "backend": "Mason",
+                  "ownership": "renormterm", "version": "1.0",
+                  "path": str(self.base / "private/texlab"),
+                  "installation": str(self.base / "private/texlab"),
+                  "ready": True, "active": True, "unverified": False}
+        inactive = {"source": "private", "backend": "Mason",
+                    "ownership": "renormterm", "version": "0.9",
+                    "path": str(self.base / "private/texlab-old"),
+                    "installation": str(self.base / "private/texlab-old"),
+                    "ready": True, "active": False, "unverified": False}
+        shared = {"source": "shared", "backend": "External",
+                  "ownership": "user", "version": "1.0",
+                  "path": "/shared/texlab", "installation": "/shared/texlab",
+                  "ready": True, "active": False, "unverified": False}
+        installed = self.package_record(
+            name="texlab", installed=True, compatible=False, evidence=True,
+            source="private", backend="Mason", ownership="renormterm",
+            path=active["path"], version="1.0", status="incompatible",
+            status_label="Incompatible", damaged=True,
+            error="declared executable missing",
+            activation_pending=True, candidates=[active, inactive, shared],
+            active_candidate=active,
+            policy={"configured": "private", "provider": "private",
+                    "status": "incompatible", "explicit": True,
+                    "exception": None, "capabilities": {"private": True},
+                    "installable": True, "options": ["private", "shared"],
+                    "alternative": {"source": "shared", "ok": True,
+                                    "unverified": False}})
+        blocks = blocks_for(installed)
+        selectable = unique_selectable(blocks)
+        actions = labels(selectable)
+        for label in ("Install Private", "Uninstall Private", "Repair",
+                      "Activate", "Remove Copy", "Validate providers", "Back"):
+            self.assertEqual(actions.count(label), 1, label)
+        self.assertNotIn("Uninstall Package", actions)
+        self.assertNotIn("Switch to Shared", actions)
+        self.assertNotIn("Package Actions", sections(blocks))
+        provider_index = next(i for i, block in enumerate(blocks)
+                              if block.get("text") == "Provider")
+        uninstall_index = next(i for i, block in enumerate(blocks)
+                               if block.get("label") == "Uninstall Private")
+        configured_index = next(i for i, block in enumerate(blocks)
+                                if block.get("text") == "Configured Provider")
+        self.assertTrue(provider_index < uninstall_index < configured_index)
+        candidates_index = next(i for i, block in enumerate(blocks)
+                                if block.get("text") == "Installed Providers")
+        remove_index = next(i for i, block in enumerate(blocks)
+                            if block.get("label") == "Remove Copy")
+        validation_index = next(i for i, block in enumerate(blocks)
+                                if block.get("text") == "Provider Validation")
+        self.assertTrue(candidates_index < remove_index < validation_index)
+
+        release = {"source": "private", "backend": "Official Release",
+                   "ownership": "renormterm", "version": "0.15.1",
+                   "path": str(self.base / "private/typst"),
+                   "installation": str(self.base / "private/typst"),
+                   "ready": True, "active": True, "unverified": False}
+        refresh = self.package_record(
+            name="typst", label="Typst", installed=True, compatible=True,
+            evidence=True, source="private", backend="Official Release",
+            ownership="renormterm", path=release["path"], version="0.15.1",
+            status="compatible", status_label="Compatible",
+            candidates=[release], active_candidate=release, needs_update=True,
+            refresh_label="Redeploy", refresh_reason="Missing pin: redeploy",
+            policy={"configured": "private", "provider": "private",
+                    "status": "compatible", "explicit": False,
+                    "exception": None, "capabilities": {"private": True},
+                    "installable": True, "options": ["private", "shared"],
+                    "alternative": None})
+        blocks = blocks_for(refresh)
+        selectable = unique_selectable(blocks)
+        actions = labels(selectable)
+        self.assertEqual(actions.count("Redeploy"), 1)
+        self.assertEqual(actions.count("Uninstall Private"), 1)
+        self.assertNotIn("Install Private", actions)
+        self.assertNotIn("Package Actions", sections(blocks))
+        maintenance_index = next(i for i, block in enumerate(blocks)
+                                 if block.get("text") == "Maintenance")
+        redeploy_index = next(i for i, block in enumerate(blocks)
+                              if block.get("label") == "Redeploy")
+        used_by_index = next(i for i, block in enumerate(blocks)
+                             if block.get("text") == "Used By")
+        self.assertTrue(maintenance_index < redeploy_index < used_by_index)
+
+    def test_package_detail_keyboard_and_mouse_navigation_visit_every_action(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._planned_provider_for = lambda name: None
+        ui._screen = FakeScreen(height=180, width=120)
+        ui._fill = lambda *args: None
+        ui._put = lambda *args, **kwargs: None
+        ui._put_line = lambda *args, **kwargs: None
+        ui._stage_policy = Mock()
+        installable = self.package_record(
+            name="texlab",
+            policy={"configured": "private", "provider": "private",
+                    "status": "uninstalled", "explicit": True,
+                    "exception": None, "capabilities": {"private": True},
+                    "installable": True, "options": ["private", "shared"],
+                    "alternative": None})
+        active = {"source": "private", "backend": "Mason",
+                  "ownership": "renormterm", "version": "1.0",
+                  "path": str(self.base / "private/texlab"),
+                  "installation": str(self.base / "private/texlab"),
+                  "ready": True, "active": True, "unverified": False}
+        inactive = {"source": "private", "backend": "Mason",
+                    "ownership": "renormterm", "version": "0.9",
+                    "path": str(self.base / "private/texlab-old"),
+                    "installation": str(self.base / "private/texlab-old"),
+                    "ready": True, "active": False, "unverified": False}
+        shared = {"source": "shared", "backend": "External",
+                  "ownership": "user", "version": "1.0",
+                  "path": "/shared/texlab", "installation": "/shared/texlab",
+                  "ready": True, "active": False, "unverified": False}
+        damaged = self.package_record(
+            name="texlab", installed=True, compatible=False, evidence=True,
+            source="private", backend="Mason", ownership="renormterm",
+            path=active["path"], version="1.0", status="incompatible",
+            status_label="Incompatible", damaged=True,
+            error="declared executable missing",
+            activation_pending=True, candidates=[active, inactive, shared],
+            active_candidate=active,
+            policy={"configured": "private", "provider": "private",
+                    "status": "incompatible", "explicit": True,
+                    "exception": None, "capabilities": {"private": True},
+                    "installable": True, "options": ["private", "shared"],
+                    "alternative": {"source": "shared", "ok": True,
+                                    "unverified": False}})
+        for record in (installable, damaged):
+            ui._inventory = lambda record=record: {
+                "by_name": {record["name"]: record}, "packages": [record]}
+            ui.detail = {"kind": "package", "name": record["name"]}
+            ui.focus = "content"
+            ui._rows_cache.clear()
+            ui.views[ui._view_key()] = {"index": 0, "offset": 0}
+            blocks = ui._detail_blocks()
+            selectable = [index for index, block in enumerate(blocks)
+                          if block.get("payload")]
+            self.assertGreaterEqual(len(selectable), 4)
+            self.assertEqual(blocks[selectable[-1]].get("label"), "Back")
+
+            visited = []
+            for expected in selectable:
+                ui._handle(curses.KEY_DOWN)
+                ui._row_positions = {}
+                ui._draw_blocks(0, 0, 120, 180, blocks)
+                state = ui._current_state()
+                self.assertEqual(state["index"], expected)
+                self.assertEqual(state.get("id"), ui._block_id(blocks[expected]))
+                visited.append(expected)
+            self.assertEqual(visited, selectable)
+
+            for index in selectable:
+                ui.views[ui._view_key()] = {"index": 0, "offset": 0}
+                ui._row_positions = {}
+                ui._draw_blocks(0, 0, 120, 180, blocks)
+                y = next(y for y, row in ui._row_positions.items()
+                         if row == index)
+                ui._review_action_hit = None
+                ui._search_hit = None
+                ui._status_hit = None
+                ui._primary_hits = {}
+                ui._tab_hits = {}
+                ui._nav_positions = {}
+                ui._get_mouse = lambda y=y: (0, 80, y, 0,
+                                             curses.BUTTON1_CLICKED)
+                ui._mouse()
+                ui._draw_blocks(0, 0, 120, 180, blocks)
+                state = ui._current_state()
+                self.assertEqual(state["index"], index)
+                self.assertEqual(state.get("id"), ui._block_id(blocks[index]))
+
+            ui.views[ui._view_key()] = {"index": 0, "offset": 0}
+            ui._row_positions = {}
+            ui._draw_blocks(0, 0, 120, 180, blocks)
+            back = selectable[-1]
+            y = next(y for y, row in ui._row_positions.items() if row == back)
+            ui._get_mouse = lambda: (0, 80, y, 0, curses.BUTTON1_CLICKED)
+            ui._mouse()
+            self.assertIsNotNone(ui.detail)
+            ui._mouse()
+            self.assertIsNone(ui.detail)
 
     def test_config_apply_reports_workspace_restart_for_language_changes(self):
         from renorm_manager_ui import ManagerUI
@@ -4020,6 +4265,7 @@ Keep manually installed Mason packages: ruff
         labels = [block.get("label") for block in blocks
                   if block.get("type") == "action"]
         self.assertIn("Remove Copy", labels)
+        self.assertNotIn("Uninstall Private", labels)
         self.assertNotIn("Uninstall Package", labels)
         note = next(block.get("text") for block in blocks
                     if block.get("text", "").startswith("The configured runtime-core"))
