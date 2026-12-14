@@ -39,6 +39,10 @@ class Harness:
         for directory in ("alpha-dir", "beta.dir"):
             (self.project / directory).mkdir()
             (self.project / directory / "inside.txt").write_text("inside\n")
+        for directory in ("RenormTerm/child-one", "RenormTerm/child-two/deep",
+                          "other/RenormTerm-tools"):
+            (self.project / directory).mkdir(parents=True)
+            (self.project / directory / "inside.txt").write_text("inside\n")
         for name, content in {
             "alpha.txt": "alpha\n",
             "beta.q.txt": "beta\n",
@@ -333,6 +337,30 @@ def interaction_checks(harness):
     harness.wait("normal tree shows a file", lambda: harness.check(f'BUI_visible({json.dumps(str(alpha))})'))
     harness.wait("normal tree shows a directory",
                  lambda: harness.check(f'BUI_visible({json.dumps(str(root / "sub"))})'))
+
+    # Search matches directory basenames, not the full tree paths.
+    renormterm = root / "RenormTerm"
+    renormterm_child = renormterm / "child-one"
+    renormterm_deep = renormterm / "child-two"
+    renormterm_other = root / "other/RenormTerm-tools"
+    start_search(harness, "RenormTerm")
+    harness.wait("matching directory basename is found",
+                 lambda: harness.check(f'BUI_visible({json.dumps(str(renormterm))})'))
+    harness.wait("independent matching directory is found",
+                 lambda: harness.check(f'BUI_visible({json.dumps(str(renormterm_other))})'))
+    harness.wait("ancestor directory is retained for context",
+                 lambda: harness.check(f'BUI_visible({json.dumps(str(root / "other"))})'))
+    harness.wait("nonmatching child is not included",
+                 lambda: not harness.check(f'BUI_visible({json.dumps(str(renormterm_child))})'))
+    harness.wait("nonmatching deep child is not included",
+                 lambda: not harness.check(f'BUI_visible({json.dumps(str(renormterm_deep))})'))
+    assert harness.string("BUI_result_text", str(renormterm)) == "RenormTerm"
+    assert harness.string("BUI_result_text", str(renormterm_other)) == "RenormTerm-tools"
+    harness.send(ESCAPE)
+    harness.wait("Esc from input preserves the basename search",
+                 lambda: harness.check("BUI_filtered_search('RenormTerm')"))
+    harness.send(ESCAPE)
+    wait_search_cleared(harness)
 
     # Active searches show directories only; Esc from input keeps filter/results.
     alpha_dir = root / "alpha-dir"

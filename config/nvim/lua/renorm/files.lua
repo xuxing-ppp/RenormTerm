@@ -797,7 +797,12 @@ local function options(cwd, shell)
     cwd = cwd,
     title = not shell and tree_title(cwd, sidebar_width()) or (folder and "Browse" or "Files"),
     transform = function(item, ctx)
-      if folder or (standalone and ctx.filter.meta.searching) then return item.dir == true end
+      if folder then return item.dir == true end
+      if standalone and ctx.filter.meta.searching then
+        if not item.dir then return false end
+        item.text = vim.fs.basename(item.file)
+        return item
+      end
     end,
     follow_file = false,
     diagnostics = not shell,

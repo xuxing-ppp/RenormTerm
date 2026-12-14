@@ -52,6 +52,14 @@ function BUI_visible(path)
   return false
 end
 
+function BUI_result_text(path)
+  local picker = explorer()
+  for item in picker:iter() do
+    if item.file == path then return item.text end
+  end
+  return ""
+end
+
 function BUI_is_dialog()
   local picker = explorer()
   if not picker then return false end
