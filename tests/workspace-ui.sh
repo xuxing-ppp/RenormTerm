@@ -179,6 +179,9 @@ rm -f -- "$temp/state/layout.json"
 if [[ ${RENORM_TEST_TAB_DRAG_ONLY:-} == 1 ]]; then exit; fi
 RENORM_TEST_YANK_LUA="$repo/tests/yank-restore.lua" \
     nvim --headless -i NONE -n -u NONE -c 'lua dofile(vim.env.RENORM_TEST_YANK_LUA)'
+RENORM_TEST_ARROWS_LUA="$repo/tests/editor-arrows.lua" \
+    nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
+    -c 'lua local ok, err = xpcall(dofile, debug.traceback, vim.env.RENORM_TEST_ARROWS_LUA); if not ok then io.stderr:write(err, "\n"); vim.cmd.cquit() end; vim.cmd("qa!")'
 RENORM_TEST_SYNC_LUA="$repo/tests/sync-unit.lua" \
     nvim --headless -i NONE -n -u NONE -c "set rtp+=$repo/config/nvim" \
     -c 'lua local ok, err = xpcall(dofile, debug.traceback, vim.env.RENORM_TEST_SYNC_LUA); if not ok then io.stderr:write(err, "\n"); vim.cmd.cquit() end; vim.cmd("qa!")'
