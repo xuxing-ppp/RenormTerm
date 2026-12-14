@@ -753,6 +753,7 @@ local function options(cwd, shell)
   end
   if shell then keys.P = "renorm_normal" end
   local folder = shell and vim.env.RENORM_BROWSE_MODE == "folder"
+  local standalone = shell and not folder
   local function focus_main()
     local win = require("renorm.terminals").editor_window()
     if win then api.nvim_set_current_win(win) end
@@ -795,7 +796,9 @@ local function options(cwd, shell)
   return {
     cwd = cwd,
     title = not shell and tree_title(cwd, sidebar_width()) or (folder and "Browse" or "Files"),
-    transform = folder and function(item) return item.dir == true end or nil,
+    transform = function(item, ctx)
+      if folder or (standalone and ctx.filter.meta.searching) then return item.dir == true end
+    end,
     follow_file = false,
     diagnostics = not shell,
     git_status = not shell,
@@ -876,12 +879,16 @@ local function options(cwd, shell)
       end,
       renorm_cancel = function(picker)
         if api.nvim_get_current_win() == picker.input.win.win then
-          if picker.input.filter.meta.searching then
+          if standalone then
+            picker:focus("list")
+          elseif picker.input.filter.meta.searching then
             require("snacks.explorer.actions").update(picker)
           else
             picker.input:set("", "")
             picker:focus("list")
           end
+        elseif standalone and picker.input.filter.meta.searching then
+          require("snacks.explorer.actions").update(picker)
         elseif shell then
           browse_exit()
         else

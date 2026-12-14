@@ -36,6 +36,9 @@ class Harness:
         self.base = Path(os.path.realpath(self.base))
         self.project = self.base / "project"
         (self.project / "sub").mkdir(parents=True)
+        for directory in ("alpha-dir", "beta.dir"):
+            (self.project / directory).mkdir()
+            (self.project / directory / "inside.txt").write_text("inside\n")
         for name, content in {
             "alpha.txt": "alpha\n",
             "beta.q.txt": "beta\n",
@@ -63,13 +66,33 @@ class Harness:
             "XDG_STATE_HOME": str(self.base / "state"),
             "XDG_CACHE_HOME": str(self.base / "cache"),
             "XDG_RUNTIME_DIR": str(self.base / "run"),
-            "RENORM_BROWSE_START": str(self.project),
-            "RENORM_BROWSE_MODE": mode,
-            "RENORM_BROWSE_RESULT": str(self.result),
             "NVIM_LOG_FILE": str(self.log),
         })
-        self.env.pop("RENORM_ROOT", None)
         self.env.setdefault("RENORM_DATA", str(Path.home() / ".local/share/renormterm/runtime"))
+        if mode == "sidebar":
+            state = self.base / "state"
+            (state / "renormterm").mkdir()
+            (state / "layout.json").write_text(json.dumps({
+                "version": 3, "tabs": [], "files": [], "tree": {"visible": True},
+            }) + "\n")
+            (state / "terminals.json").write_text("[]\n")
+            self.env.update({
+                "RENORM_WORKSPACE": "test",
+                "RENORM_WORKSPACE_STATE": str(state),
+                "RENORM_STATE": str(state / "renormterm"),
+                "RENORM_CACHE": str(self.base / "cache/renormterm"),
+                "RENORM_TEST_FIXTURE": "1",
+                "RENORM_ENTRY": str(ROOT / "tests/workspace-ui.sh"),
+                "RENORM_ROOT": str(ROOT),
+                "NVIM_APPNAME": "renormterm/nvim",
+            })
+        else:
+            self.env.update({
+                "RENORM_BROWSE_START": str(self.project),
+                "RENORM_BROWSE_MODE": mode,
+                "RENORM_BROWSE_RESULT": str(self.result),
+            })
+            self.env.pop("RENORM_ROOT", None)
         self.pid = None
         self.master = None
         self.output = bytearray()
@@ -306,37 +329,90 @@ def interaction_checks(harness):
     harness.send("u")
     harness.wait("undo restored mouse-trashed file", trash_mouse.exists)
 
-    # Punctuation and q stay editable; Backspace edits; Esc cancels search.
-    start_search(harness, "beta.qx")
-    harness.send(BACKSPACE)
-    harness.wait("Backspace edits search text",
-                 lambda: harness.check("BUI_search_ready('beta.q')"))
-    harness.assert_call("BUI_assert_search_text", "beta.q")
+    # Normal browsing keeps files and directories.
+    harness.wait("normal tree shows a file", lambda: harness.check(f'BUI_visible({json.dumps(str(alpha))})'))
+    harness.wait("normal tree shows a directory",
+                 lambda: harness.check(f'BUI_visible({json.dumps(str(root / "sub"))})'))
+
+    # Active searches show directories only; Esc from input keeps filter/results.
+    alpha_dir = root / "alpha-dir"
+    alpha_dir_inside = alpha_dir / "inside.txt"
+    start_search(harness, "alpha")
+    harness.wait("search results are directories",
+                 lambda: harness.check("BUI_all_results_directories()"))
+    harness.wait("directory matches search",
+                 lambda: harness.check(f'BUI_visible({json.dumps(str(alpha_dir))})'))
+    harness.wait("file is excluded from search",
+                 lambda: not harness.check(f'BUI_visible({json.dumps(str(alpha))})'))
+    harness.send(ESCAPE)
+    harness.wait("Esc from input preserves the filtered list",
+                 lambda: harness.check("BUI_filtered_search('alpha')"))
+    harness.assert_call("BUI_assert_filtered_search", "alpha")
     harness.send(ESCAPE)
     wait_search_cleared(harness)
-    assert str(harness.string("BUI_cwd")) == str(root)
-    navigation_checks(harness, root)
+    harness.wait("ordinary browsing returns files",
+                 lambda: harness.check(f'BUI_visible({json.dumps(str(alpha))})'))
 
-    # Search results select with arrow keys and Enter reveals in the tree.
+    # q and punctuation remain editable; "/" re-edits the preserved query.
+    beta_dir = root / "beta.dir"
+    start_search(harness, "beta.dirq")
+    harness.send(BACKSPACE)
+    harness.wait("Backspace edits search text",
+                 lambda: harness.check("BUI_search_ready('beta.dir')"))
+    harness.assert_call("BUI_assert_search_text", "beta.dir")
+    harness.wait("edited query shows a directory",
+                 lambda: harness.check(f'BUI_visible({json.dumps(str(beta_dir))})'))
+    harness.wait("edited query excludes the matching file",
+                 lambda: not harness.check(f'BUI_visible({json.dumps(str(root / "beta.q.txt"))})'))
+    harness.send(ESCAPE)
+    harness.wait("Esc from input keeps the edited query",
+                 lambda: harness.check("BUI_filtered_search('beta.dir')"))
+    harness.send("/")
+    harness.wait("slash reopens the preserved query",
+                 lambda: harness.check("BUI_search_ready('beta.dir')"))
+    harness.assert_call("BUI_assert_search_text", "beta.dir")
+    harness.send(ESCAPE)
+    harness.wait("Esc returns to the same filtered list",
+                 lambda: harness.check("BUI_filtered_search('beta.dir')"))
+    harness.wait("filtered selection is the matching directory",
+                 lambda: harness.string("BUI_current_path") == str(beta_dir))
+    harness.send(".")
+    wait_search_cleared(harness)
+    harness.wait("dot enters the filtered directory",
+                 lambda: harness.string("BUI_cwd") == str(beta_dir))
+    harness.wait("ordinary tree returns inside the directory",
+                 lambda: harness.check(f'BUI_visible({json.dumps(str(beta_dir / "inside.txt"))})'))
+    harness.send("R")
+    harness.wait("R returns to the initial root", lambda: harness.string("BUI_cwd") == str(root))
+
+    # Enter still reveals a selected directory result and clears search.
     select_path(harness, str(alpha))
-    start_search(harness, "txt")
+    start_search(harness, "dir")
+    harness.wait("multiple directory results are filtered",
+                 lambda: harness.check("BUI_all_results_directories()"))
     first = harness.string("BUI_current_path")
     harness.send(DOWN)
-    harness.wait("Down changes selected result",
+    harness.wait("Down changes selected directory",
                  lambda: harness.string("BUI_current_path") != first)
     second = harness.string("BUI_current_path")
     harness.send(UP)
-    harness.wait("Up restores first result", lambda: harness.string("BUI_current_path") == first)
+    harness.wait("Up restores first directory", lambda: harness.string("BUI_current_path") == first)
     harness.send(DOWN)
-    harness.wait("Down restores second result", lambda: harness.string("BUI_current_path") == second)
+    harness.wait("Down restores second directory", lambda: harness.string("BUI_current_path") == second)
     harness.send(ENTER)
     wait_search_cleared(harness)
-    harness.wait("Enter reveals selected result",
+    harness.wait("Enter reveals selected directory",
                  lambda: harness.string("BUI_current_path") == second)
     navigation_checks(harness, root)
 
-    # Repeated searches and navigation, including directory reveal.
+    # Repeated searches, filtered Esc, directory entry and navigation.
     sub = root / "sub"
+    start_search(harness, "sub")
+    harness.send(ESCAPE)
+    harness.wait("Esc preserves a repeated search",
+                 lambda: harness.check("BUI_filtered_search('sub')"))
+    harness.send(ESCAPE)
+    wait_search_cleared(harness)
     start_search(harness, "sub")
     harness.send(ENTER)
     wait_search_cleared(harness)
@@ -346,19 +422,25 @@ def interaction_checks(harness):
                  lambda: harness.string("BUI_cwd") == str(sub))
     harness.send(BACKSPACE)
     harness.wait("browse parent after reveal", lambda: harness.string("BUI_cwd") == str(root))
-    start_search(harness, "gamma")
+    start_search(harness, "alpha-dir")
     harness.send(ESCAPE)
+    harness.wait("Esc preserves the directory filter",
+                 lambda: harness.check("BUI_filtered_search('alpha-dir')"))
+    harness.send(".")
     wait_search_cleared(harness)
-    navigation_checks(harness, root)
-    start_search(harness, "alpha.txt")
-    harness.send(ENTER)
-    wait_search_cleared(harness)
-    harness.wait("alpha revealed", lambda: harness.string("BUI_current_path") == str(alpha))
+    harness.wait("filtered directory entry clears search",
+                 lambda: harness.string("BUI_cwd") == str(alpha_dir))
+    harness.wait("ordinary tree returns in the entered directory",
+                 lambda: harness.check(f'BUI_visible({json.dumps(str(alpha_dir_inside))})'))
+    harness.send("R")
+    harness.wait("reset after filtered entry returns to root",
+                 lambda: harness.string("BUI_cwd") == str(root))
     navigation_checks(harness, root)
 
-    start_search(harness, "beta.q.txt")
-    harness.send(ENTER)
-    wait_search_cleared(harness)
+    start_search(harness, "sub")
+    harness.send(ESCAPE)
+    harness.wait("q starts from a filtered list",
+                 lambda: harness.check("BUI_filtered_search('sub')"))
     harness.send("q")
     code = harness.wait_exit()
     assert code == 0, f"q exit code {code}"
@@ -367,7 +449,7 @@ def interaction_checks(harness):
 
 def open_checks(harness):
     root = harness.project
-    start_search(harness, "alpha.txt")
+    start_search(harness, "sub")
     harness.send(ENTER)
     wait_search_cleared(harness)
     harness.send("o")
@@ -378,6 +460,9 @@ def open_checks(harness):
 
 def cancel_checks(harness):
     start_search(harness, "alpha")
+    harness.send(ESCAPE)
+    harness.wait("Esc from input keeps search active",
+                 lambda: harness.check("BUI_filtered_search('alpha')"))
     harness.send(ESCAPE)
     wait_search_cleared(harness)
     harness.send(ESCAPE)
@@ -398,11 +483,30 @@ def folder_checks(harness):
     assert harness.result.read_bytes() == b"open\0" + str(sub).encode() + b"\0"
 
 
+def sidebar_checks(harness):
+    root = harness.project
+    alpha = root / "alpha.txt"
+    alpha_dir = root / "alpha-dir"
+    harness.assert_call("BUI_focus_sidebar")
+    harness.wait("workspace sidebar list focused", lambda: harness.check("BUI_list_normal()"))
+    start_search(harness, "alpha")
+    harness.wait("workspace search keeps file results",
+                 lambda: harness.check(f'BUI_visible({json.dumps(str(alpha))})'))
+    harness.wait("workspace search keeps directory results",
+                 lambda: harness.check(f'BUI_visible({json.dumps(str(alpha_dir))})'))
+    harness.send(ESCAPE)
+    wait_search_cleared(harness)
+    harness.send(":qa!\r")
+    code = harness.wait_exit()
+    assert code == 0, f"sidebar exit code {code}"
+
+
 def run_scenario(name, checks, mode="shell"):
     harness = Harness(mode)
     try:
         harness.start()
-        harness.wait("browser ready", lambda: harness.check("BUI_ready()"))
+        ready = "BUI_sidebar_ready()" if mode == "sidebar" else "BUI_ready()"
+        harness.wait("browser ready", lambda: harness.check(ready), timeout=20 if mode == "sidebar" else 8)
         checks(harness)
     except Exception:
         try:
@@ -424,3 +528,4 @@ if __name__ == "__main__":
     run_scenario("open", open_checks)
     run_scenario("cancel", cancel_checks)
     run_scenario("folder", folder_checks, mode="folder")
+    run_scenario("sidebar", sidebar_checks, mode="sidebar")

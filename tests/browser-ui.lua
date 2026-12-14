@@ -15,6 +15,16 @@ function BUI_ready()
     and api.nvim_get_mode().mode == "n"
 end
 
+function BUI_sidebar_ready()
+  local picker = explorer()
+  return picker ~= nil and not picker.closed and picker.list.win:valid()
+end
+
+function BUI_focus_sidebar()
+  require("renorm.files").focus()
+  return true
+end
+
 function BUI_list_normal()
   local picker = explorer()
   return picker ~= nil and not picker.closed
@@ -136,6 +146,36 @@ end
 
 function BUI_assert_search_cleared()
   assert(BUI_search_cleared(), "search was not cleared or list focus/mode was not restored")
+  return true
+end
+
+function BUI_all_results_directories()
+  local picker = explorer()
+  if not picker or picker.input.filter.meta.searching ~= true then return false end
+  for item in picker:iter() do
+    if not item.dir then return false end
+  end
+  return true
+end
+
+function BUI_filtered_search(text)
+  local picker = explorer()
+  local item = picker and picker:current()
+  return picker ~= nil and not picker.closed
+    and api.nvim_get_current_win() == picker.list.win.win
+    and api.nvim_get_mode().mode == "n"
+    and picker.input:get() == text
+    and picker.input.filter.pattern == text
+    and picker.input.filter.meta.searching == true
+    and item ~= nil and item.dir == true
+end
+
+function BUI_assert_filtered_search(text)
+  local picker = explorer()
+  assert(BUI_filtered_search(text), "search input or filtered list was not preserved")
+  for item in picker:iter() do
+    assert(item.dir == true, "search result is not a directory: " .. item.file)
+  end
   return true
 end
 
