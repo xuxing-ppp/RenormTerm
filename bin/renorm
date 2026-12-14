@@ -2286,11 +2286,11 @@ def _doctor(context, full, validation=None):
     if host.DARWIN:
         print("Python:", sys.executable)
     print(f"TERM: {os.environ.get('TERM', 'unset')}")
+    selection = deps.mason_selection()
     stamp = RUNTIME_DATA / ".locks"
     print("Runtime lock:", "matches application"
           if stamp.is_file() and stamp.read_text() == lock_hash(selection)
           else "differs from application")
-    selection = deps.mason_selection()
     expected_private = {name for name in mason_names
                         if deps.resolve(name, config)["provider"] == "private"}
     mason_expected = bool(selection) if selection is not None else bool(mason_names)

@@ -453,6 +453,28 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn("Unavailable features/components: feature.pdf_preview",
                       sys.stdout.getvalue())
 
+    def test_doctor_handles_present_runtime_lock(self):
+        runtime = self.runtime()
+        (runtime / "lazy").mkdir(exist_ok=True)
+        (runtime / "site").mkdir(exist_ok=True)
+        (runtime / ".locks").write_text(self.app.lock_hash())
+        config = self.save_config()
+        renorm_config.save(self.app, config)
+        report = {"duplicates": [], "unused_private": [],
+                  "mason": {"managed_unused": [], "manual": []},
+                  "update": {"refresh_private": []}}
+        with self.required_context(), \
+                patch.object(self.app.renorm_validation, "validate_startup",
+                             return_value={"status": "ok", "core_errors": [],
+                                           "unavailable": [], "tools": {}}), \
+                patch.object(self.app.host, "diagnose_processes",
+                             return_value=set(), create=True), \
+                patch.object(maintenance, "_status_with_duplicates",
+                             return_value=report):
+            code = self.app.doctor()
+        self.assertEqual(code, 0)
+        self.assertIn("Runtime lock: matches application", sys.stdout.getvalue())
+
     def test_validation_failure_alone_marks_doctor_failed(self):
         self.assertTrue(self.app.validation_failed(
             {"status": "error", "core_errors": ["nvim: missing"]}))
