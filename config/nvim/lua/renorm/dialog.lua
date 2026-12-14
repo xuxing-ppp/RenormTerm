@@ -71,6 +71,8 @@ function M.choose(message, choices, callback, opts)
   for _, choice in ipairs(choices) do
     preferred_width = math.max(preferred_width, vim.fn.strdisplaywidth("› " .. choice[1] .. " [" .. choice[2] .. "]"))
   end
+  -- Snacks ignores windows at zindex >= 100 when stacking new layouts.
+  local zindex = math.max(Snacks and Snacks.win and Snacks.win.zindex() or 50, 100)
   local function geometry(width, height)
     local rows, cols = math.max(1, vim.o.lines - vim.o.cmdheight), vim.o.columns
     local frame = rows >= 3 and cols >= 3 and 2 or 0
@@ -82,7 +84,7 @@ function M.choose(message, choices, callback, opts)
       col = math.floor((cols - width - frame) / 2),
       border = frame == 2 and "rounded" or "none",
       title = frame == 2 and width >= 10 and " Confirm " or nil,
-      style = "minimal",
+      style = "minimal", zindex = zindex,
     }
   end
   local buf = api.nvim_create_buf(false, true)

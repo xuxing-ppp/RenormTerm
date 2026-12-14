@@ -414,6 +414,7 @@ for key in Q o; do
         printf 'open\0%s\0' "$temp/project/browser folder" | cmp - "$result"
     fi
 done
+python3 -B "$repo/tests/browser-ui.py"
 RENORM_ROOT="$repo" RENORM_TEST_FEATURES_LUA="$repo/tests/features-config.lua" \
     nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
     -c 'lua local ok, err = xpcall(dofile, debug.traceback, vim.env.RENORM_TEST_FEATURES_LUA); if not ok then io.stderr:write(err, "\n"); vim.cmd.cquit() end'

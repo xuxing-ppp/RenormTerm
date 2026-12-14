@@ -324,7 +324,8 @@ local function browse_here(picker, path, target)
           require("snacks.explorer.actions").update(picker, { target = request.target, refresh = true })
         else
           picker.list:set_target(1, 1, { force = true })
-          if picker.input.filter.meta.searching then picker.input:set("", "") else picker:find() end
+          if picker.input.filter.meta.searching then picker.input:set("", "") end
+          picker:find()
         end
       end)
     end
@@ -510,7 +511,8 @@ local function navigate(picker, path)
     if picker:cwd() == path then return end
     picker:set_cwd(path)
     picker.list:set_target(1, 1, { force = true })
-    if picker.input.filter.meta.searching then picker.input:set("", "") else picker:find() end
+    if picker.input.filter.meta.searching then picker.input:set("", "") end
+    picker:find()
   else
     browse_here(picker, path)
   end
@@ -813,7 +815,10 @@ local function options(cwd, shell)
     end,
     win = {
       list = { keys = keys, wo = header ~= "" and { winbar = header } or nil },
-      input = { keys = { ["<CR>"] = "renorm_open", ["<Esc>"] = "renorm_cancel" } },
+      input = { keys = {
+        ["<CR>"] = { "renorm_open", mode = { "n", "i" } },
+        ["<Esc>"] = { "renorm_cancel", mode = { "n", "i" } },
+      } },
     },
     actions = vim.tbl_extend("force", actions, {
       renorm_open = function(picker, item)
@@ -870,7 +875,18 @@ local function options(cwd, shell)
         browse_exit("open", picker:cwd())
       end,
       renorm_cancel = function(picker)
-        if shell then browse_exit() else focus_main() end
+        if api.nvim_get_current_win() == picker.input.win.win then
+          if picker.input.filter.meta.searching then
+            require("snacks.explorer.actions").update(picker)
+          else
+            picker.input:set("", "")
+            picker:focus("list")
+          end
+        elseif shell then
+          browse_exit()
+        else
+          focus_main()
+        end
       end,
     }),
   }
