@@ -72,8 +72,12 @@ def scope_processes(self, kind, key=""):
             continue
         try:
             lines = (entry / "cgroup").read_text().splitlines()
-        except (OSError, ValueError):
+        except (FileNotFoundError, ProcessLookupError, NotADirectoryError):
+            # The process exited while /proc was being inspected.
             continue
+        except (OSError, ValueError):
+            # Relevant evidence was present but could not be read.
+            return None
         if any(line.rstrip("/").endswith(marker) for line in lines):
             members.add(int(entry.name))
     return members

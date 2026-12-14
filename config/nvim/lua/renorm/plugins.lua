@@ -115,23 +115,29 @@ local plugins = {
   { "mfussenegger/nvim-lint", ft = { "markdown", "tex", "plaintex" }, config = function()
     local lint = require("lint")
     if features.language("markdown", "linter") then
-      lint.linters_by_ft.markdown = { "markdownlint-cli2" }
+      local command = features.executable("markdownlint-cli2")
       local linter = lint.linters["markdownlint-cli2"]
-      if linter then linter.cmd = features.executable("markdownlint-cli2") or linter.cmd end
-      vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost" }, {
-        pattern = "*.md",
-        callback = function() lint.try_lint() end,
-      })
+      if command and linter then
+        linter.cmd = command
+        lint.linters_by_ft.markdown = { "markdownlint-cli2" }
+        vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost" }, {
+          pattern = "*.md",
+          callback = function() lint.try_lint() end,
+        })
+      end
     end
     if features.language("latex", "linter") then
-      lint.linters_by_ft.tex = { "chktex" }
-      lint.linters_by_ft.plaintex = { "chktex" }
+      local command = features.executable("chktex")
       local linter = lint.linters.chktex
-      if linter then linter.cmd = features.executable("chktex") or linter.cmd end
-      vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost" }, {
-        pattern = "*.tex",
-        callback = function() lint.try_lint() end,
-      })
+      if command and linter then
+        linter.cmd = command
+        lint.linters_by_ft.tex = { "chktex" }
+        lint.linters_by_ft.plaintex = { "chktex" }
+        vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost" }, {
+          pattern = "*.tex",
+          callback = function() lint.try_lint() end,
+        })
+      end
     end
   end },
   { "linux-cultist/venv-selector.nvim", ft = "python", opts = function()

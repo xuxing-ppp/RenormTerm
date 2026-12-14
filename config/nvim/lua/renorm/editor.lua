@@ -81,15 +81,17 @@ function M.setup()
   local features = require("renorm.features")
   local servers = features.lsp_servers() or { "bashls", "clangd", "jsonls", "lua_ls", "marksman", "pyright",
     "ruff", "taplo", "tinymist" }
+  local enabled = {}
   for _, server in ipairs(servers) do
     local cmd = features.lsp_command(server)
     if cmd then
       local current = vim.lsp.config[server] or {}
       local arguments = type(current.cmd) == "table" and current.cmd or {}
       vim.lsp.config(server, { cmd = vim.list_extend({ cmd }, vim.list_slice(arguments, 2)) })
+      enabled[#enabled + 1] = server
     end
   end
-  vim.lsp.enable(servers)
+  vim.lsp.enable(enabled)
   require("renorm.tinymist").setup()
 
   vim.api.nvim_create_autocmd("FileType", {

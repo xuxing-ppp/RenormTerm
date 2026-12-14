@@ -1000,6 +1000,44 @@ class ProjectTests(unittest.TestCase):
         with patch.object(self.manager, "scope_processes", side_effect=OSError):
             self.assertIsNone(self.manager.scope("backend"))
 
+    def test_scope_processes_distinguishes_disappearing_and_unreadable(self):
+        import renorm_linux
+        unit = self.manager.unit("backend")
+
+        class Entry:
+            def __init__(self, name, read):
+                self.name = name
+                self.read = read
+
+            def __truediv__(self, _other):
+                return self
+
+            def read_text(self):
+                return self.read()
+
+        class Proc:
+            def __init__(self, entries):
+                self.entries = entries
+
+            def iterdir(self):
+                return iter(self.entries)
+
+        def failing(error):
+            def read():
+                raise error
+            return read
+
+        def run(entries):
+            with patch.object(renorm_linux, "Path",
+                              side_effect=lambda value: Proc(entries)
+                              if value == "/proc" else Path(value)):
+                return self.manager.scope_processes("backend")
+
+        self.assertEqual(run([Entry("10", lambda: f"0::/user.slice/{unit}\n")]), {10})
+        self.assertEqual(run([Entry("10", failing(FileNotFoundError))]), set())
+        self.assertEqual(run([Entry("10", failing(ProcessLookupError))]), set())
+        self.assertIsNone(run([Entry("10", failing(PermissionError))]))
+
     def test_git_subdirectories_are_separate_projects(self):
         subprocess.run(["git", "init", "-q", self.project], check=True)
         nested = self.project / "sub directory"

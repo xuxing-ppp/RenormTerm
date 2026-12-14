@@ -2069,6 +2069,8 @@ def install(options, refresh=(), drop=(), prune_mason=None):
         info["previous_artifact_id"] = previous
     info["python"] = (getattr(options, "python_record", None)
                       or (current.get("python") if review else None) or sys.executable)
+    if getattr(options, "config_only", False) and current.get("bash_hook"):
+        info["bash_hook"] = current["bash_hook"]
     deps, selected, actions, policy = plan
     scope = getattr(options, "scope", None)
     changed_bindings = binding_changes(deps, selected)

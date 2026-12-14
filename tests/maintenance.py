@@ -2160,6 +2160,10 @@ class MaintenanceTests(unittest.TestCase):
         wrapper.write_text(renorm_deps.command_script("nvim", "/stale/nvim"))
         wrapper.chmod(0o755)
         original = wrapper.read_text()
+        hook = self.base / "home/.bashrc"
+        hook.parent.mkdir(parents=True)
+        hook.write_text("# existing hook\n")
+        hook_metadata = {"path": str(hook), "created": True}
         options = SimpleNamespace(
             config_data=None, update=False, local=False, dry_run=False, mode=None,
             dep=[], dependency_mode=None, preset=None,
@@ -2168,7 +2172,7 @@ class MaintenanceTests(unittest.TestCase):
             pilot=True)
         with patch.object(self.app, "manifest", return_value={
                     "application_owner": "checkout", "links": {},
-                    "python": sys.executable}), \
+                    "bash_hook": hook_metadata, "python": sys.executable}), \
                 patch.object(renorm_deployment, "inspect", return_value={
                     "root": str(ROOT), "owner": "checkout", "artifact": None,
                     "artifact_id": None, "registered": False}), \
@@ -2183,6 +2187,9 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(renorm_config.load(
             self.app, self.catalog)["features"]["document_preview"])
         self.assertEqual(wrapper.read_text(), original)
+        self.assertEqual(json.loads(self.app.MANIFEST.read_text())["bash_hook"],
+                         hook_metadata)
+        self.assertEqual(hook.read_text(), "# existing hook\n")
 
     def test_configuration_install_prunes_without_dropping_shared_selection(self):
         import renorm_deployment

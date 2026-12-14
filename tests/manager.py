@@ -3289,7 +3289,10 @@ Keep manually installed Mason packages: ruff
         ui.stage["features"]["pdf_preview"] = True
         ui.stage["features"]["typst_preview"] = True
         ui.status = {"validation": {"features": {}, "components": {}, "tools": {
-            "termpdf": {"ok": False, "status": "missing", "target": None},
+            "termpdf": {"ok": False, "status": "uninstalled", "target": None,
+                        "provider": "private",
+                        "alternative": {"ok": True, "source": "shared",
+                                        "unverified": False}},
             "tinymist": {"ok": False, "status": "missing", "target": None},
         }}}
         ui._inventory = lambda: {"by_name": {
@@ -3301,6 +3304,7 @@ Keep manually installed Mason packages: ruff
                    if (row.get("payload") or {}).get("id") == "pdf_preview")
         self.assertEqual(pdf["right"], "Unavailable (not installed)")
         self.assertIn("Missing: termpdf", pdf["detail"])
+        self.assertIn("Shared is compatible — switch in Packages", pdf["detail"])
         typst = next(row for row in rows
                      if (row.get("payload") or {}).get("id") == "typst_preview")
         self.assertEqual(typst["right"], "Unavailable (not installed)")

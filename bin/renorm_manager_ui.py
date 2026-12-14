@@ -1311,7 +1311,7 @@ class ManagerUI:
         if available is True:
             return "Available", "", "success"
         results = self._validation_results(config)
-        missing, incompatible, unchecked, activation = [], [], [], []
+        missing, incompatible, unchecked, activation, alternatives = [], [], [], [], []
         for tool in tools:
             result = results.get(tool)
             if result is None:
@@ -1320,6 +1320,13 @@ class ManagerUI:
                 continue
             if result.get("ok"):
                 continue
+            alternative = result.get("alternative") or {}
+            if (alternative.get("ok") and not alternative.get("unverified")
+                    and alternative.get("source") != result.get("provider")):
+                label = str(alternative["source"]).title()
+                guidance = f"{tool}: {label} is compatible — switch in Packages"
+                if guidance not in alternatives:
+                    alternatives.append(guidance)
             status = result.get("status")
             if status == "activation":
                 bucket = activation
@@ -1353,6 +1360,7 @@ class ManagerUI:
             reasons.append("Activation pending: " + ", ".join(activation))
         if unchecked:
             reasons.append("Not checked: " + ", ".join(unchecked))
+        reasons.extend(alternatives)
         return label, "; ".join(reasons), "hint"
 
     def _feature_blocks(self):

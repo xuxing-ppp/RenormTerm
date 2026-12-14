@@ -802,6 +802,29 @@ class ValidationTests(unittest.TestCase):
             env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_editor_consumers_do_not_fallback_without_checked_commands(self):
+        import shutil
+        import subprocess
+        nvim = shutil.which("nvim")
+        if nvim is None:
+            self.skipTest("Neovim is required for the consumer integration test")
+        config = self.base / "config"
+        state = self.base / "state"
+        data = self.base / "data"
+        for path in (config, state, data, self.base / "run"):
+            path.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, RENORM_ROOT=str(ROOT), RENORM_STATE=str(state),
+                   RENORM_DATA=str(data), RENORM_CONFIG=str(ROOT / "config/nvim"),
+                   RENORM_VALIDATION_CONTEXT="strict-consumers-test",
+                   XDG_CONFIG_HOME=str(config), XDG_STATE_HOME=str(state),
+                   XDG_RUNTIME_DIR=str(self.base / "run"),
+                   NVIM_APPNAME="renormterm/nvim")
+        result = subprocess.run(
+            [nvim, "--headless", "-i", "NONE", "-n", "-u", "NONE",
+             "-l", str(ROOT / "tests/strict-consumers.lua")],
+            env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
