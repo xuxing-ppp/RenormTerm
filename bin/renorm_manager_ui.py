@@ -62,6 +62,8 @@ class QueryTimedOut(RuntimeError):
 
 class ManagerUI:
     QUERY_TIMEOUT = 10.0
+    VALIDATE_ALL = ("Validate all discovered installations, including inactive "
+                    "and optional packages.")
 
     def __init__(self, app):
         self.app = app
@@ -133,6 +135,8 @@ class ManagerUI:
         self._duplicate_pending = False
         self._duplicate_request = 0
         self._duplicate_candidates = []
+        self._duplicate_kind = None
+        self._validate_all_requested = False
         self._duplicate_events = queue.SimpleQueue()
 
     # -- lifecycle ---------------------------------------------------------
@@ -1741,7 +1745,8 @@ class ManagerUI:
                     self._block("action", label="Run Diagnostics",
                                 action="diagnostics-run", button=True),
                     self._block("action", label="Recheck Dependencies",
-                                action="diagnostics-recheck", button=True)]
+                                action="diagnostics-recheck", button=True),
+                    *self._validate_all_blocks()]
         code, output, summary = self._diagnostics
         status = self._status() or {}
         python = status.get("python", {})
@@ -1817,7 +1822,36 @@ class ManagerUI:
                                   action="diagnostics-run", button=True))
         blocks.append(self._block("action", label="Recheck Dependencies",
                                   action="diagnostics-recheck", button=True))
+        blocks.extend(self._validate_all_blocks())
         return blocks
+
+    def _validate_all_blocks(self):
+        if self._validate_all_requested and not self._duplicate_pending:
+            try:
+                self._start_validate_all()
+            except QueryPending:
+                return [
+                    self._status_block("Loading package inventory…", "note"),
+                    self._block("note", text=self.VALIDATE_ALL),
+                ]
+        if self._duplicate_pending:
+            if self._duplicate_kind == "all":
+                progress = (f"Validating {len(self._duplicate_results)}/"
+                            f"{len(self._duplicate_candidates)} installations…")
+            else:
+                progress = "Another candidate validation is running…"
+            return [
+                self._status_block(progress, "note"),
+                self._block("action", label="Cancel validation",
+                            action="maintenance-action", sub="duplicates-cancel",
+                            button=True, right="Stops after the current candidate"),
+                self._block("note", text=self.VALIDATE_ALL),
+            ]
+        return [
+            self._block("action", label="Validate All",
+                        action="maintenance-action", sub="validate-all", button=True),
+            self._block("note", text=self.VALIDATE_ALL),
+        ]
 
     def _duplicate_candidate_key(self, deps, name, path):
         identity = renorm_validation.identity(deps, name, Path(path))
@@ -1894,7 +1928,52 @@ class ManagerUI:
                 f"{summary.get('checked', len(self._duplicate_results))}"
                 f"/{summary.get('total', len(self._duplicate_candidates))} checked", "ok")
 
+    def _begin_candidate_validation(self, candidates, notice, *, kind, clear_results):
+        self._duplicate_request += 1
+        self._duplicate_kind = kind
+        self._validate_all_requested = False
+        if clear_results:
+            self._duplicate_results.clear()
+        else:
+            deps = self._deps()
+            for name, path in candidates:
+                self._duplicate_results.pop(
+                    self._duplicate_candidate_key(deps, name, path), None)
+        self._duplicate_candidates = candidates
+        self._query_timeout_key = None
+        self._duplicate_pending = bool(candidates)
+        self._invalidate_duplicates()
+        self._set_notice(notice if candidates
+                         else "No candidate installations to validate")
+        self._schedule_duplicate_validation()
+
+    def _candidate_validation_busy(self):
+        if not self._duplicate_pending:
+            return False
+        self._set_notice(
+            "Candidate validation is already running; cancel it before starting another",
+            "warning")
+        return True
+
+    def _start_validate_all(self):
+        inventory = self._inventory()
+        if inventory is None:
+            self._validate_all_requested = False
+            self._set_notice("Package inventory unavailable", "warning")
+            return False
+        candidates = [(record["name"], candidate.get("path"))
+                      for record in inventory.get("packages", ())
+                      if record.get("supported")
+                      for candidate in record.get("candidates") or ()
+                      if candidate.get("path")]
+        self._begin_candidate_validation(
+            candidates, "Validating all discovered installations…",
+            kind="all", clear_results=True)
+        return True
+
     def _validate_package_providers(self, name):
+        if self._candidate_validation_busy():
+            return
         data = self._inventory() or {}
         record = (data.get("by_name") or {}).get(name) or {}
         candidates = [(name, candidate.get("path"))
@@ -1903,17 +1982,9 @@ class ManagerUI:
         if not candidates:
             self._set_notice("No installed providers to validate for " + name, "warning")
             return
-        deps = self._deps()
-        for candidate_name, path in candidates:
-            self._duplicate_results.pop(
-                self._duplicate_candidate_key(deps, candidate_name, path), None)
-        self._duplicate_request += 1
-        self._duplicate_candidates = candidates
-        self._query_timeout_key = None
-        self._duplicate_pending = True
-        self._rows_cache.clear()
-        self._set_notice(f"Validating providers for {name}…")
-        self._schedule_duplicate_validation()
+        self._begin_candidate_validation(
+            candidates, f"Validating providers for {name}…",
+            kind="package", clear_results=False)
 
     def _maintenance_duplicates_blocks(self):
         inventory = self._inventory()
@@ -1945,9 +2016,12 @@ class ManagerUI:
                 rows.append(self._block("blank"))
         blocks = self._table_blocks(columns, rows)
         if self._duplicate_pending:
-            checked = len(self._duplicate_results)
-            blocks.append(self._status_block(
-                f"Validating {checked}/{len(self._duplicate_candidates)} candidates…", "note"))
+            if self._duplicate_kind == "duplicates":
+                progress = (f"Validating {len(self._duplicate_results)}/"
+                            f"{len(self._duplicate_candidates)} candidates…")
+            else:
+                progress = "Another candidate validation is running…"
+            blocks.append(self._status_block(progress, "note"))
             blocks.append(self._block("action", label="Cancel validation",
                                       action="maintenance-action", sub="duplicates-cancel",
                                       button=True,
@@ -3773,20 +3847,24 @@ class ManagerUI:
                 return
             self._operation_review({"kind": "clean", "paths": selected}, "Clean up")
         elif action == "duplicates-validate":
+            if self._candidate_validation_busy():
+                return
             inventory = self._inventory() or {}
             candidates = [(item["name"], candidate.get("path"))
                           for item in inventory.get("duplicates", [])
                           for candidate in item["candidates"]
                           if candidate.get("path")]
-            self._duplicate_request += 1
-            self._duplicate_candidates = candidates
-            self._duplicate_results.clear()
-            self._query_timeout_key = None
-            self._duplicate_pending = bool(candidates)
-            self._invalidate_duplicates()
-            self._set_notice("Validating candidate installations…" if candidates
-                             else "No candidate installations to validate")
-            self._schedule_duplicate_validation()
+            self._begin_candidate_validation(
+                candidates, "Validating candidate installations…",
+                kind="duplicates", clear_results=True)
+        elif action == "validate-all":
+            if self._candidate_validation_busy():
+                return
+            self._validate_all_requested = True
+            try:
+                self._start_validate_all()
+            except QueryPending:
+                self._set_notice("Loading package inventory…", "note")
         elif action == "duplicates-cancel":
             self._cancel_duplicate_validation()
             self._set_notice("Cancellation requested; the current candidate may still finish",

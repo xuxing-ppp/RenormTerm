@@ -133,14 +133,6 @@ def editor_env(runtime=RUNTIME_DATA):
         *((runtime / "bin",) if not (runtime / "commands").is_dir() else ()),
         *map(Path, env["PATH"].split(os.pathsep)),
     ))))
-    try:
-        status = renorm_validation.load_status(
-            sys.modules[__name__], context=os.environ.get("RENORM_VALIDATION_CONTEXT"))
-        approved = (status or {}).get("approved") or {}
-        env["RENORM_FZF"] = str(approved.get("fzf") or "")
-        env["RENORM_ZOXIDE"] = str(approved.get("zoxide") or "")
-    except (OSError, RuntimeError, ValueError):
-        pass
     return env
 
 

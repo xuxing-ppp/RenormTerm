@@ -150,7 +150,8 @@ class CatalogTests(unittest.TestCase):
             self.assertIn(name, install)
             self.assertNotIn(name, runtime)
         for name in ("fzf", "zoxide"):
-            self.assertIn(name, install)
+            self.assertNotIn(name, self.catalog.tool_names())
+            self.assertNotIn(name, install)
             self.assertNotIn(name, runtime)
         self.assertIn("git", runtime)
         self.assertIn("tmux", runtime)
@@ -619,16 +620,14 @@ class OptionalDependencyTests(unittest.TestCase):
         return path
 
     def test_private_and_shared_copy_are_reported_as_duplicate(self):
-        shared = self.base / "home/.local/bin/fzf"
+        shared = self.base / "home/.local/bin/gh"
         shared.parent.mkdir(parents=True, exist_ok=True)
-        shared.write_text("#!/bin/sh\ncase \"$1\" in --version) echo 'fzf 0.75.0';; *) echo '--bash';; esac\n")
+        shared.write_text("#!/bin/sh\ncase \"$1\" in --version) echo 'gh 2.106.0';; *) exit 0;; esac\n")
         shared.chmod(0o755)
-        private = self.app.RUNTIME_DATA / "tools/fzf/fzf"
-        self.tool(private, "fzf 0.75.0")
-        private.write_text("#!/bin/sh\ncase \"$1\" in --version) echo 'fzf 0.75.0';; *) echo '--bash';; esac\n")
-        private.chmod(0o755)
+        private = self.app.RUNTIME_DATA / "tools/gh/gh"
+        self.tool(private, "gh 2.106.0")
         self.deps.base_path = [shared.parent]
-        self.deps.names = ["fzf"]
+        self.deps.names = ["gh"]
         self.deps.libraries = {}
         self.app.host = SimpleNamespace(DARWIN=False)
         context = renorm_maintenance.Context(self.app, deps=self.deps)

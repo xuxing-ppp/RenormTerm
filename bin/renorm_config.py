@@ -34,7 +34,6 @@ class Catalog:
         self.groups = {item["id"]: item for item in data.get("groups", [])}
         self.core = list(data.get("core", []))
         self.install = list(data.get("install", []))
-        self.optional = list(data.get("optional", []))
         self.features = {item["id"]: item for item in data.get("features", [])}
         self.languages = {item["id"]: item for item in data.get("languages", [])}
         self.mason = dict(data.get("mason", {}))
@@ -59,7 +58,7 @@ class Catalog:
         components = {tool for language in self.languages.values()
                       for tools in language.get("components", {}).values()
                       for tool in tools}
-        return (set(self.core) | set(self.install) | set(self.optional)
+        return (set(self.core) | set(self.install)
                 | {tool for feature in self.features.values()
                    for tool in feature.get("tools", [])}
                 | components | set(self.mason) | runtime)
@@ -126,7 +125,7 @@ class Catalog:
                 identifier: set((wanted or {}).get(identifier, []))
                 for identifier in self.languages
             }
-        tools = set(self.core) | set(self.install) | set(self.optional)
+        tools = set(self.core) | set(self.install)
         for identifier in features:
             feature = self.features.get(identifier)
             if (feature and self.feature_applies(feature, platform)
@@ -279,8 +278,8 @@ class Catalog:
 
     CORE_USAGE = {
         "nvim": "Core editor", "zellij": "Workspace",
-        "fzf": "File finder", "rg": "Search", "fd": "File finder",
-        "zoxide": "Directory navigation", "git": "Version control",
+        "rg": "Search", "fd": "File finder",
+        "git": "Version control",
         "tree-sitter": "Syntax highlighting", "cc": "Native builds",
         "c++": "Native builds", "make": "Native builds", "curl": "Downloads",
         "gio": "Linux integration", "systemctl": "Linux integration",

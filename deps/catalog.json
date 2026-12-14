@@ -9,7 +9,6 @@
     "nvim", "zellij", "rg", "fd", "git", "gio", "systemctl", "systemd-run"
   ],
   "install": ["cc", "c++", "make", "curl", "tree-sitter"],
-  "optional": ["fzf", "zoxide"],
   "features": [
     {
       "id": "persistent_terminals",

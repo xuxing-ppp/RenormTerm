@@ -1707,12 +1707,6 @@ class Manager:
             env = self.app.terminal_env()
             env.update(RENORM_ROOT=str(self.app.ROOT), RENORM_WORKSPACE=workspace,
                        RENORM_PYTHON_ENV=venv)
-            import renorm_validation
-            status = renorm_validation.load_status(
-                self.app, context=os.environ.get("RENORM_VALIDATION_CONTEXT"))
-            approved = (status or {}).get("approved") or {}
-            env["RENORM_FZF"] = str(approved.get("fzf") or "")
-            env["RENORM_ZOXIDE"] = str(approved.get("zoxide") or "")
             argv, extra = shell_command(self.app.ROOT, shell)
             if "ZDOTDIR" in extra:
                 env["RENORM_USER_ZDOTDIR"] = env.get("ZDOTDIR", "")

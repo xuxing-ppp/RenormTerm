@@ -463,47 +463,47 @@ class DependencyTests(unittest.TestCase):
                                                     "private"), "private")
             self.assertEqual(app.dependency_backend(deps, "gh", "gh", deps.releases["gh"],
                                                     "shared"), "manual")
-            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None, "shared"), "manual")
+            self.assertEqual(app.dependency_backend(deps, "rg", "rg", None, "shared"), "manual")
 
     def test_private_policy_never_falls_back_to_a_shared_backend(self):
         deps = SimpleNamespace(
-            brew={"fzf": "fzf"}, packages={}, releases={},
+            brew={"rg": "ripgrep"}, packages={}, releases={},
             shared_destination=lambda name: self.home / ".local/opt" / name,
             accepts_version=lambda name, version: True,
             apt_available=lambda name, package: True,
         )
         with patch.object(app.host, "DARWIN", True), patch.object(app.host, "LINUX", False):
-            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None, "private"), "manual")
+            self.assertEqual(app.dependency_backend(deps, "rg", "rg", None, "private"), "manual")
         with patch.object(app.host, "DARWIN", False), patch.object(app.host, "LINUX", True):
-            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None, "private"), "manual")
+            self.assertEqual(app.dependency_backend(deps, "rg", "rg", None, "private"), "manual")
 
     def test_macos_auto_prefers_private_and_shared_policy_keeps_external(self):
-        shared = self.public / "fzf"
+        shared = self.public / "gh"
         shared.parent.mkdir(parents=True, exist_ok=True)
         shared.write_text("#!/bin/sh\n"
-                          "case \"$1\" in --version) echo 0.75.0 ;; "
-                          "--help) echo --bash ;; *) echo ok ;; esac\n")
+                          "case \"$1\" in --version) echo 2.106.0 ;; "
+                          "*) exit 0 ;; esac\n")
         shared.chmod(0o755)
-        private = self.runtime / "tools/fzf" / self.deps.release_entry("fzf")
+        private = self.runtime / "tools/gh" / self.deps.release_entry("gh")
         private.parent.mkdir(parents=True, exist_ok=True)
         private.write_text("#!/bin/sh\n"
-                           "case \"$1\" in --version) echo 0.75.0 ;; "
-                           "--help) echo --bash ;; *) echo ok ;; esac\n")
+                           "case \"$1\" in --version) echo 2.106.0 ;; "
+                           "*) exit 0 ;; esac\n")
         private.chmod(0o755)
         write_selection(self.runtime, {}, {"overrides": {}}, {
             "schema": 3, "selected": {},
-            "releases": {"fzf": self.deps.releases["fzf"]["sha256"]},
-            "verified": {"fzf": renorm_deps.signature(private)}})
+            "releases": {"gh": self.deps.releases["gh"]["sha256"]},
+            "verified": {"gh": renorm_deps.signature(private)}})
         self.deps.base_path = [self.public]
-        self.deps.names = ["fzf"]
+        self.deps.names = ["gh"]
         self.deps.libraries = {}
         with patch.object(app.host, "DARWIN", True), patch.object(app.host, "LINUX", False), \
                 patch.object(self.deps, "verify"):
-            self.assertIn("fzf", self.deps.releases)
+            self.assertIn("gh", self.deps.releases)
             selected = self.deps.scan()
-            self.assertEqual(selected["fzf"], private)
-            selected = self.deps.scan(policies={"fzf": "shared"})
-            self.assertEqual(selected["fzf"], shared)
+            self.assertEqual(selected["gh"], private)
+            selected = self.deps.scan(policies={"gh": "shared"})
+            self.assertEqual(selected["gh"], shared)
 
     def test_mason_shared_compatibility_and_versions_are_independent(self):
 
@@ -703,22 +703,22 @@ class DependencyTests(unittest.TestCase):
 
     def test_shared_policy_never_falls_back_to_a_private_release(self):
 
-        method = app.dependency_backend(self.deps, "fzf", "fzf",
-                                        self.deps.releases["fzf"], "shared")
+        method = app.dependency_backend(self.deps, "gh", "gh",
+                                        self.deps.releases["gh"], "shared")
         self.assertEqual(method, "manual")
 
     def test_shared_availability_stops_at_the_first_incompatible_candidate(self):
 
-        bad = self.tool(self.home / "first/fzf", "fzf 0.75.0")
-        self.tool(self.home / "later/fzf", "fzf 0.75.0")
+        bad = self.tool(self.home / "first/gh", "gh 2.106.0")
+        self.tool(self.home / "later/gh", "gh 2.106.0")
         self.deps.base_path = [bad.parent, self.home / "later"]
         probed = []
         def evidence(_deps, name, path, **options):
             probed.append(Path(path))
-            return {"ok": False, "version": "0.75.0",
+            return {"ok": False, "version": "2.106.0",
                     "error": "behavioral check failed", "unverified": False}
         with patch.object(renorm_validation, "probe_candidate", side_effect=evidence):
-            decision = self.deps.resolve("fzf", policy="shared", recheck=True)
+            decision = self.deps.resolve("gh", policy="shared", recheck=True)
         self.assertEqual(decision["status"], "incompatible")
         self.assertIn("takes precedence", decision["error"])
         self.assertEqual(decision["candidates"][0]["path"], bad)
@@ -773,7 +773,7 @@ class DependencyTests(unittest.TestCase):
 
     def test_no_shared_provisioning_backend(self):
         deps = SimpleNamespace(
-            brew={"nvim": "neovim", "fzf": "fzf"}, packages={}, releases={"nvim": {"url": "fixture"}},
+            brew={"nvim": "neovim", "rg": "ripgrep"}, packages={}, releases={"nvim": {"url": "fixture"}},
             shared_destination=lambda name: self.home / ".local/opt" / name,
             accepts_version=lambda name, version: True,
             apt_available=lambda name, package: False,
@@ -783,7 +783,7 @@ class DependencyTests(unittest.TestCase):
                                                     "shared"), "manual")
             self.assertEqual(app.dependency_backend(deps, "nvim", "neovim", deps.releases["nvim"],
                                                     "private"), "private")
-            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None,
+            self.assertEqual(app.dependency_backend(deps, "rg", "rg", None,
                                                     "shared"), "manual")
 
 

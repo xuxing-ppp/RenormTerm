@@ -24,11 +24,11 @@ TRANSIENT_MARKERS = ("timed out", "timeout", "temporarily unavailable", "resourc
 
 # Existing isolated checks which are cheap enough for a first startup.  Heavier
 # acceptance probes stay in doctor --full.
-BEHAVIORAL = {"fzf", "lazygit", "nvim", "pandoc", "termpdf", "typst", "zellij", "zoxide"}
+BEHAVIORAL = {"lazygit", "nvim", "pandoc", "termpdf", "typst", "zellij"}
 
-# Install/build prerequisites and optional shell enhancements are catalogued
-# separately from runtime core dependencies.  Git remains a runtime dependency
-# for file and editor operations.
+# Install/build prerequisites are catalogued separately from runtime core
+# dependencies.  Git remains a runtime dependency for file and editor
+# operations.
 EDITOR_CORE = {"nvim", "git", "rg", "fd"}
 RUNTIME_COMMANDS = {"workspace", "editor", "browse"}
 

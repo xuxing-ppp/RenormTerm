@@ -1130,17 +1130,17 @@ Keep manually installed Mason packages: ruff
 
     def test_unused_shared_candidate_drift_requires_review(self):
         config = renorm_config.load(self.app, self.catalog)
-        config["dependencies"]["overrides"].pop("fzf", None)
+        config["dependencies"]["overrides"].pop("gh", None)
         renorm_config.save(self.app, config)
         staged = json.loads(json.dumps(config))
-        staged["dependencies"]["overrides"]["fzf"] = "shared"
-        shared = self.tool(self.app.ENTRY.parent / "fzf", "fzf 0.75.0")
+        staged["dependencies"]["overrides"]["gh"] = "shared"
+        shared = self.tool(self.app.ENTRY.parent / "gh", "gh 2.106.0")
         with patch.dict(os.environ, {"PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}):
             plan = renorm_manager.config_plan(self.app, staged)
             plan["config"] = staged
             plan["base"] = renorm_manager.snapshot_digest(renorm_config.snapshot(self.app))
             self.assertFalse(plan["blockers"])
-            self.assertEqual(plan["providers"].get("fzf"), "shared", plan)
+            self.assertEqual(plan["providers"].get("gh"), "shared", plan)
             shared.write_text(shared.read_text() + "# drifted\n")
             shared.chmod(0o755)
             with self.assertRaises(renorm_manager.PlanChanged):
@@ -1600,7 +1600,7 @@ Keep manually installed Mason packages: ruff
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        candidates = self._duplicate_candidates(["nvim", "rg", "fzf", "fd", "typst"])
+        candidates = self._duplicate_candidates(["nvim", "rg", "tmux", "fd", "typst"])
         ui._inventory = lambda: {"duplicates": [
             {"name": name, "candidates": [{
                 "path": path, "source": "shared", "backend": "External",
@@ -1633,7 +1633,7 @@ Keep manually installed Mason packages: ruff
             self.assertEqual([cell[4] for cell in cells], ["Compatible"] * 5)
             self.assertEqual(len(calls), 5)
             self.assertEqual({name for name, _path in calls},
-                             {"nvim", "rg", "fzf", "fd", "typst"})
+                             {"nvim", "rg", "tmux", "fd", "typst"})
 
             blocks = ui._maintenance_duplicates_blocks()
             action = next(block for block in blocks
@@ -1645,6 +1645,233 @@ Keep manually installed Mason packages: ruff
             self._wait_duplicate_worker(ui)
             ui._maintenance_duplicates_blocks()
             self.assertEqual(len(calls), 10)
+        self._wait_manager_threads()
+
+    def test_validate_all_checks_supported_inventory_and_refreshes(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        paths = [self.base / "shared/nvim", self.base / "private/nvim"]
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\nexit 0\n")
+            path.chmod(0o755)
+        missing = self.base / "shared/missing"
+        retired = self.base / "shared/retired"
+        retired.parent.mkdir(parents=True, exist_ok=True)
+        retired.write_text("#!/bin/sh\nexit 0\n")
+        retired.chmod(0o755)
+        ui._inventory = lambda: {"packages": [
+            {"name": "nvim", "supported": True,
+             "candidates": [{"path": str(paths[0])}, {"path": str(paths[1])}]},
+            {"name": "cc", "supported": True,
+             "candidates": [{"path": str(missing)}]},
+            {"name": "retired", "supported": False,
+             "candidates": [{"path": str(retired)}]},
+            {"name": "curl", "supported": True, "candidates": []},
+        ]}
+        ui._inventory_cache = object()
+        ui.status = object()
+        ui._rows_cache["stale"] = object()
+        calls = []
+
+        def probe(deps, name, path, *, recheck=False):
+            calls.append((name, str(path), recheck))
+            return {"ok": True, "version": "v", "error": "", "cached": False}
+
+        with patch.object(renorm_validation, "probe_candidate", side_effect=probe):
+            blocks = ui._maintenance_diagnostics_blocks()
+            self.assertIn(ManagerUI.VALIDATE_ALL,
+                          " ".join(block.get("text", "") for block in blocks))
+            action = next(block for block in blocks
+                          if block.get("label") == "Validate All")
+            ui._run_action(action["payload"])
+            self.assertTrue(ui._duplicate_pending)
+            self.assertEqual(ui._duplicate_kind, "all")
+            self.assertEqual(ui._duplicate_candidates,
+                             [("nvim", str(paths[0])), ("nvim", str(paths[1])),
+                              ("cc", str(missing))])
+            self.assertEqual(ui._duplicate_results, {})
+            self.assertIsNone(ui._inventory_cache)
+            self.assertIsNone(ui.status)
+            self.assertEqual(ui._rows_cache, {})
+            progress = " ".join(block.get("text", "")
+                                for block in ui._maintenance_diagnostics_blocks())
+            labels = [block.get("label")
+                      for block in ui._maintenance_diagnostics_blocks()]
+            self.assertIn("Validating 0/3 installations", progress)
+            self.assertIn("Cancel validation", labels)
+            self._wait_duplicate_worker(ui)
+            ui._maintenance_diagnostics_blocks()
+        self.assertFalse(ui._duplicate_pending)
+        self.assertEqual([(name, path) for name, path, _ in calls],
+                         [("nvim", str(paths[0])), ("nvim", str(paths[1]))])
+        self.assertTrue(all(recheck for _name, _path, recheck in calls))
+        self.assertEqual(len(ui._duplicate_results), 3)
+        missing_key = ui._duplicate_candidate_key(ui._deps(), "cc", str(missing))
+        self.assertIn("missing or not executable",
+                      ui._duplicate_results[missing_key]["error"])
+        self.assertNotIn(("retired", str(retired)),
+                         [(name, path) for name, path, _ in calls])
+        self.assertIn("Candidate validation finished: 3/3 checked", ui.notice)
+        self._wait_manager_threads()
+
+    def test_validate_all_empty_inventory_and_busy_request(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        available = self.base / "shared/tool"
+        available.parent.mkdir(parents=True, exist_ok=True)
+        available.write_text("#!/bin/sh\nexit 0\n")
+        available.chmod(0o755)
+        ui._inventory = lambda: {"packages": [
+            {"name": "nvim", "supported": True, "candidates": []},
+            {"name": "retired", "supported": False,
+             "candidates": [{"path": str(available)}]},
+        ]}
+        calls = []
+
+        def probe(*_args, **_kwargs):
+            calls.append(True)
+            return {"ok": True, "version": "v", "error": "", "cached": False}
+
+        with patch.object(renorm_validation, "probe_candidate", side_effect=probe):
+            ui._run_action({"action": "maintenance-action", "sub": "validate-all"})
+            self.assertFalse(ui._duplicate_pending)
+            self.assertEqual(ui.notice, "No candidate installations to validate")
+            self.assertEqual(ui._duplicate_results, {})
+            self.assertEqual(calls, [])
+
+            ui._duplicate_pending = True
+            ui._duplicate_kind = "package"
+            ui._duplicate_candidates = [("nvim", str(available))]
+            request = ui._duplicate_request
+            blocks = ui._maintenance_diagnostics_blocks()
+            text = " ".join(block.get("text", "") for block in blocks)
+            labels = [block.get("label") for block in blocks]
+            self.assertIn("Another candidate validation is running…", text)
+            self.assertIn("Cancel validation", labels)
+            self.assertFalse("Validate All" in labels)
+            ui._run_action({"action": "maintenance-action", "sub": "validate-all"})
+            self.assertEqual(ui._duplicate_request, request)
+            self.assertIn("already running", ui.notice)
+            self.assertEqual(calls, [])
+
+    def test_validate_all_waits_for_pending_inventory(self):
+        from renorm_manager_ui import ManagerUI, QueryPending
+        ui = ManagerUI(self.app)
+        ui.session = None
+        path = self.base / "shared/nvim"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o755)
+        inventory = {"packages": [{"name": "nvim", "supported": True,
+                                   "candidates": [{"path": str(path)}]}]}
+        reads = [QueryPending(), inventory]
+
+        def read_inventory():
+            item = reads.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with patch.object(ui, "_inventory", side_effect=read_inventory), \
+                patch.object(renorm_validation, "probe_candidate",
+                             return_value={"ok": True, "version": "v",
+                                           "error": "", "cached": False}):
+            ui._run_action({"action": "maintenance-action", "sub": "validate-all"})
+            self.assertTrue(ui._validate_all_requested)
+            self.assertFalse(ui._duplicate_pending)
+            self.assertIn("Loading package inventory", ui.notice)
+            ui._maintenance_diagnostics_blocks()
+            self.assertFalse(ui._validate_all_requested)
+            self.assertTrue(ui._duplicate_pending)
+            self.assertEqual(ui._duplicate_kind, "all")
+            self.assertEqual(ui._duplicate_candidates, [("nvim", str(path))])
+            self._wait_duplicate_worker(ui)
+            ui._maintenance_diagnostics_blocks()
+        self.assertFalse(ui._duplicate_pending)
+        self._wait_manager_threads()
+
+    def test_candidate_validation_entry_points_refuse_while_busy(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        path = self.base / "shared/nvim"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o755)
+        ui._duplicate_pending = True
+        ui._duplicate_kind = "package"
+        ui._duplicate_candidates = [("nvim", str(path))]
+        request = ui._duplicate_request
+        with patch.object(renorm_validation, "probe_candidate",
+                          side_effect=AssertionError("another validation started")):
+            ui._maintenance_action("duplicates-validate")
+            self.assertTrue(ui._duplicate_pending)
+            self.assertEqual(ui._duplicate_request, request)
+            self.assertEqual(ui._duplicate_candidates, [("nvim", str(path))])
+            self.assertIn("already running", ui.notice)
+
+            ui._validate_package_providers("nvim")
+            self.assertTrue(ui._duplicate_pending)
+            self.assertEqual(ui._duplicate_request, request)
+            self.assertEqual(ui._duplicate_candidates, [("nvim", str(path))])
+            self.assertIn("already running", ui.notice)
+
+            ui._run_action({"action": "maintenance-action", "sub": "validate-all"})
+            self.assertTrue(ui._duplicate_pending)
+            self.assertEqual(ui._duplicate_request, request)
+            self.assertEqual(ui._duplicate_candidates, [("nvim", str(path))])
+            self.assertIn("already running", ui.notice)
+
+    def test_validate_all_retry_clears_canceled_results(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        paths = [self.base / "shared/one", self.base / "shared/two"]
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\nexit 0\n")
+            path.chmod(0o755)
+        ui._inventory = lambda: {"packages": [{
+            "name": "nvim", "supported": True,
+            "candidates": [{"path": str(path)} for path in paths]}]}
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def slow_probe(deps, name, path, *, recheck=False):
+            calls.append((name, str(path)))
+            started.set()
+            release.wait(30)
+            return {"ok": True, "version": "v", "error": "", "cached": False}
+
+        with patch.object(renorm_validation, "probe_candidate", side_effect=slow_probe):
+            ui._run_action({"action": "maintenance-action", "sub": "validate-all"})
+            self.assertTrue(started.wait(5))
+            first_request = ui._duplicate_request
+            ui._maintenance_action("duplicates-cancel")
+            self.assertFalse(ui._duplicate_pending)
+            self.assertIsNone(ui._query)
+            release.set()
+            self._wait_manager_threads()
+            ui._drain_duplicate_events()
+            self.assertFalse(ui._duplicate_pending)
+            self.assertEqual(ui._duplicate_results, {})
+
+            started.clear()
+            release.clear()
+            ui._run_action({"action": "maintenance-action", "sub": "validate-all"})
+            self.assertGreater(ui._duplicate_request, first_request)
+            self.assertEqual(ui._duplicate_results, {})
+            self.assertTrue(started.wait(5))
+            release.set()
+            self._wait_duplicate_worker(ui)
+            ui._maintenance_diagnostics_blocks()
+        self.assertFalse(ui._duplicate_pending)
+        self.assertEqual(len(ui._duplicate_results), 2)
+        self.assertEqual(len(calls), 3)
         self._wait_manager_threads()
 
     def test_package_details_validate_providers_starts_and_reaches_a_result(self):
@@ -1768,7 +1995,7 @@ Keep manually installed Mason packages: ruff
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        candidates = self._duplicate_candidates(["nvim", "rg", "fzf", "fd"])
+        candidates = self._duplicate_candidates(["nvim", "rg", "tmux", "fd"])
         ui._inventory = lambda: {"duplicates": [
             {"name": name, "candidates": [{
                 "path": path, "source": "shared", "backend": "External",
@@ -1788,7 +2015,7 @@ Keep manually installed Mason packages: ruff
             ui._maintenance_duplicates_blocks()
             self._wait_duplicate_worker(ui)
             blocks = ui._maintenance_duplicates_blocks()
-        self.assertEqual(calls, ["nvim", "rg", "fzf", "fd"])
+        self.assertEqual(calls, ["nvim", "rg", "tmux", "fd"])
         cells = [row["cells"] for row in blocks if row.get("type") == "table_row"]
         self.assertEqual([cell[4] for cell in cells],
                          ["Compatible", "Incompatible", "Compatible", "Compatible"])
@@ -1974,7 +2201,7 @@ Keep manually installed Mason packages: ruff
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        candidates = self._duplicate_candidates(["nvim", "rg", "fzf"])
+        candidates = self._duplicate_candidates(["nvim", "rg", "tmux"])
         ui._inventory = lambda: {"duplicates": [
             {"name": name, "candidates": [{
                 "path": path, "source": "shared", "backend": "External",
@@ -2941,18 +3168,18 @@ Keep manually installed Mason packages: ruff
 
         view = ("packages", "core")
         ui.views[view] = {"index": 1, "offset": 0, "id": ("package", "tmux")}
-        ui._draw_blocks(3, 25, 90, 36, [row("git"), row("tmux"), row("fzf")])
+        ui._draw_blocks(3, 25, 90, 36, [row("git"), row("tmux"), row("pandoc")])
         self.assertEqual(ui.views[view]["id"], ("package", "tmux"))
         self.assertEqual(ui.views[view]["index"], 1)
-        ui._draw_blocks(3, 25, 90, 36, [row("new"), row("git"), row("tmux"), row("fzf")])
+        ui._draw_blocks(3, 25, 90, 36, [row("new"), row("git"), row("tmux"), row("pandoc")])
         self.assertEqual(ui.views[view]["id"], ("package", "tmux"))
         self.assertEqual(ui.views[view]["index"], 2)
         screen.size = [24, 80]
-        ui._draw_blocks(3, 25, 70, 20, [row("new"), row("git"), row("tmux"), row("fzf")])
+        ui._draw_blocks(3, 25, 70, 20, [row("new"), row("git"), row("tmux"), row("pandoc")])
         self.assertEqual(ui.views[view]["id"], ("package", "tmux"))
-        ui._draw_blocks(3, 25, 70, 20, [row("new"), row("git"), row("fzf")])
+        ui._draw_blocks(3, 25, 70, 20, [row("new"), row("git"), row("pandoc")])
         self.assertIn(ui.views[view]["id"],
-                      {("package", "new"), ("package", "git"), ("package", "fzf")})
+                      {("package", "new"), ("package", "git"), ("package", "pandoc")})
         self.assertIn(ui.views[view]["index"], (0, 1, 2))
 
     def test_staged_policy_and_pending_count_follow_stage_and_revert(self):

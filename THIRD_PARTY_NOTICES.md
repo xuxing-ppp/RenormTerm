@@ -39,15 +39,13 @@ components under their own terms.
 | Neovim | 0.12.6 | Apache-2.0 and Vim-licensed portions. [License](https://github.com/neovim/neovim/blob/v0.12.6/LICENSE.txt) |
 | lazygit | 0.66.3 | MIT. [Source release](https://github.com/jesseduffield/lazygit/tree/v0.66.3) |
 | GitHub CLI | 2.106.0 | MIT. [Release](https://github.com/cli/cli/releases/tag/v2.106.0) |
-| fzf | 0.75.0 | MIT. [License](https://github.com/junegunn/fzf/blob/v0.75.0/LICENSE) |
 | ripgrep | 16.0.0 | Unlicense OR MIT. [License statement](https://github.com/BurntSushi/ripgrep/blob/16.0.0/COPYING) |
 | fd | 10.5.2 | MIT OR Apache-2.0. [Source release](https://github.com/sharkdp/fd/tree/v10.5.2) |
-| zoxide | 0.10.0 | MIT. [License](https://github.com/ajeetdsouza/zoxide/blob/v0.10.0/LICENSE) |
 
 Both pinned TermPDF archives contain the same PDFium libraries as the
 corresponding chromium/7789 archives. The installer adds their accompanying
-PDFium notices to the installation. The pinned Zellij, Tree-sitter CLI,
-fzf and Pandoc archives contain only an executable; Pandoc's copyright and
+PDFium notices to the installation. The pinned Zellij, Tree-sitter CLI
+and Pandoc archives contain only an executable; Pandoc's copyright and
 GPL notices are added from the source release. Neovim's archives include the
 netrw license in the runtime tree, while the top-level Neovim license is in
 the source release. Before mirroring or repackaging any upstream binary, check its
@@ -104,13 +102,13 @@ APT and Homebrew install separate packages. The OS release, repositories, and
 local tool selection determine the installed version. See
 [apt.txt](deps/apt.txt) and the actual Ubuntu package's
 `/usr/share/doc/<package>/copyright` for its full terms. The main licenses for
-Git, Neovim, ripgrep, fd, fzf, zoxide, lazygit, GitHub CLI, curl, tmux,
+Git, Neovim, ripgrep, fd, lazygit, GitHub CLI, curl, tmux,
 and utf8proc are GPL-2.0-only, Apache-2.0 with Vim terms, Unlicense OR MIT,
-MIT OR Apache-2.0, MIT, MIT, MIT, MIT, curl, ISC, and MIT with Unicode data
+MIT OR Apache-2.0, MIT, MIT, curl, ISC, and MIT with Unicode data
 terms respectively. [Ubuntu package catalog](https://packages.ubuntu.com/)
 The remaining package families include timg (GPL v2), Node.js (MIT plus
 third-party terms), npm (Artistic-2.0 plus additional terms), Ubuntu build tools
-(package-specific terms including GPL), Info-ZIP unzip (Info-ZIP), GLib utilities (LGPL-2.1-or-later),
+(package-specific terms including GPL), GLib utilities (LGPL-2.1-or-later),
 systemd utilities (primarily LGPL-2.1-or-later, with file-level exceptions), and
 ChkTeX on Ubuntu or an existing MacTeX installation (GPL-2.0-or-later).
 The macOS installer can use Homebrew's [tmux formula](https://formulae.brew.sh/formula/tmux)

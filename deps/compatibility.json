@@ -28,9 +28,7 @@
   "timg": {"interfaces": [[["--help"], ["--frames", "--threads"]]]},
   "lazygit": {"interfaces": [[["--help"], ["--use-config-file"]]]},
   "gh": {"interfaces": [[["auth", "switch", "--help"], []], [["pr", "create", "--help"], []]]},
-  "fzf": {"interfaces": [[["--help"], ["--bash"]]]},
   "rg": {"interfaces": [[["--help"], ["--files", "--json"]]]},
   "fd": {"aliases": ["fdfind"], "interfaces": [[["--help"], ["--hidden"]]]},
-  "zoxide": {"interfaces": [[["init", "--help"], ["shell"]]]},
   "chktex": {"version": "--version"}
 }

@@ -194,7 +194,7 @@ class Dependencies:
             self.libraries = {"utf8proc": host.utf8proc()}
             self.brew = {
                 "tmux": "tmux", "utf8proc": "utf8proc", "node": "node", "npm": "node",
-                "fzf": "fzf", "rg": "ripgrep", "fd": "fd", "zoxide": "zoxide",
+                "rg": "ripgrep", "fd": "fd",
                 "gh": "gh", "lazygit": "lazygit", "nvim": "neovim",
                 "pandoc": "pandoc", "typst": "typst", "tree-sitter": "tree-sitter",
                 "zellij": "zellij",
@@ -1247,10 +1247,6 @@ class Dependencies:
                     raise RuntimeError("timg did not emit Kitty graphics")
             elif name == "lazygit":
                 checked("--use-config-file", self.app.ROOT / "config/lazygit/config.yml", "--print-config-dir")
-            elif name == "fzf":
-                checked("--bash")
-            elif name == "zoxide":
-                checked("init", "bash")
             elif name == "zellij":
                 self.verify_zellij(path, temp, env, checked)
 

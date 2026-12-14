@@ -567,8 +567,6 @@ class ValidationTests(unittest.TestCase):
         self.assertIn("nvim", editor)
         self.assertNotIn("zellij", editor)
         self.assertIn("zellij", workspace)
-        self.assertNotIn("fzf", editor)
-        self.assertNotIn("zoxide", workspace)
         self.assertNotIn("cc", editor)
         self.assertIn("git", editor)
 

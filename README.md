@@ -146,6 +146,8 @@ The Manager has four pages:
 - **Maintenance** is a concise menu for environment-wide work. Runtime Changes
   coordinates updates and plugin/Mason lock synchronization; Diagnostics
   reports runtime, ownership, validation and unfinished-transaction problems.
+  Diagnostics also offers Validate All, which rechecks every discovered
+  installation without changing configuration or providers.
   Find Duplicates opens the same package details as Packages. Clean Up separates
   disposable resources, inactive Private copies and unused Private packages.
   Disposable resources start selected; package copies never do. Uninstall
@@ -173,8 +175,9 @@ Restoring a dependency recovers the feature after the next validation.
 
 Validation is cached per installation, execution context and command. The cache
 tracks executables, companion files, Private pins, Mason receipts and relevant
-environment inputs. Inventory lists reuse cached evidence; use Recheck, Validate
-providers or Doctor to validate further candidates. Corrupt or stale derived
+environment inputs. Inventory lists reuse cached evidence; use Recheck,
+Validate All, Validate providers or Doctor to validate further candidates.
+Corrupt or stale derived
 status is ignored, a changed execution target is never silently substituted,
 and unverified installations never authorize execution.
 
