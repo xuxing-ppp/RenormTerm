@@ -26,6 +26,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 
 import renorm_config
+import renorm_deployment
 import renorm_deps
 import renorm_maintenance
 import renorm_manager
@@ -997,6 +998,85 @@ Keep manually installed Mason packages: ruff
             with self.assertRaisesRegex(RuntimeError, "recovery"):
                 Manager(self.app).ensure_ui("missing")
 
+    def test_workspace_open_preflights_before_project_discovery(self):
+        from renorm_manage import Manager
+        calls = []
+        manager = Manager(self.app)
+
+        def preflight(_app, command="workspace", *, recover=True):
+            calls.append("preflight")
+            self.assertEqual(command, "workspace")
+
+        with patch("renorm_manage.dependency_preflight", preflight), \
+                patch.object(manager, "project_for",
+                             side_effect=lambda *_a, **_k: calls.append("project") or "project"), \
+                patch.object(manager, "origin", return_value=None), \
+                patch.object(manager, "frontend", return_value=0), \
+                patch.dict(os.environ, {"ZELLIJ": "", "TMUX": ""}, clear=False):
+            self.assertEqual(manager.open(self.base / "project"), 0)
+        self.assertEqual(calls, ["preflight", "project"])
+
+        manager = Manager(self.app)
+        with patch("renorm_manage.dependency_preflight",
+                   side_effect=RuntimeError("blocked")), \
+                patch.object(manager, "project_for") as project_for:
+            with self.assertRaisesRegex(RuntimeError, "blocked"):
+                manager.open(self.base / "project")
+        project_for.assert_not_called()
+
+    def test_startup_summary_runs_only_after_workspace_creation(self):
+        from contextlib import contextmanager
+        from renorm_manage import Manager
+        editor = {"terminal_command": str(ROOT / "bin/renorm") + " _edit",
+                  "pane_command": "nvim", "exited": False}
+        state = {"panes": [editor], "summary": Mock()}
+
+        @contextmanager
+        def locked(_self, write=False):
+            yield {"workspaces": {"project": {"path": str(self.base)}}}
+
+        @contextmanager
+        def workspace_start(_app):
+            yield
+
+        def zellij(*args, **_kwargs):
+            if args[0] == "attach":
+                return ["/bin/true"], {}
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        manager = Manager(self.app)
+        with patch("renorm_manage.renorm_managed.workspace_start", workspace_start), \
+                patch("renorm_manage.dependency_preflight", return_value={}), \
+                patch.object(Manager, "locked", locked), \
+                patch.object(Manager, "write_index"), \
+                patch.object(Manager, "zellij", side_effect=zellij), \
+                patch.object(self.app, "zellij", side_effect=zellij), \
+                patch.object(Manager, "scoped", return_value=["/bin/true"]), \
+                patch.object(Manager, "scope", return_value=set()), \
+                patch.object(Manager, "panes", side_effect=lambda _name: state["panes"]), \
+                patch.object(Manager, "print_startup_summary", state["summary"]), \
+                patch("renorm_manage.sp.run",
+                      return_value=SimpleNamespace(returncode=0, stdout="", stderr=b"")):
+            manager.ensure_ui("project")
+        self.assertEqual(state["summary"].call_count, 0)
+
+        state["panes"] = []
+        with patch("renorm_manage.renorm_managed.workspace_start", workspace_start), \
+                patch("renorm_manage.dependency_preflight", return_value={}), \
+                patch.object(Manager, "locked", locked), \
+                patch.object(Manager, "write_index"), \
+                patch.object(Manager, "zellij", side_effect=zellij), \
+                patch.object(self.app, "zellij", side_effect=zellij), \
+                patch.object(Manager, "scoped", return_value=["/bin/true"]), \
+                patch.object(Manager, "scope", return_value=set()), \
+                patch.object(Manager, "panes",
+                             side_effect=[[], [editor]]), \
+                patch.object(Manager, "print_startup_summary", state["summary"]), \
+                patch("renorm_manage.sp.run",
+                      return_value=SimpleNamespace(returncode=0, stdout="", stderr=b"")):
+            manager.ensure_ui("project")
+        state["summary"].assert_called_once()
+
     def test_feature_only_apply_does_not_provision_dependencies(self):
         config = renorm_config.load(self.app, self.catalog)
         config["features"]["document_preview"] = False
@@ -1008,6 +1088,45 @@ Keep manually installed Mason packages: ruff
         for name in ("pandoc", "termpdf", "typst"):
             self.assertNotIn(name, plan["paths"])
         self.assertNotIn("Plan pandoc", plan["output"])
+
+    def test_feature_only_review_and_apply_ignore_an_unrelated_stale_binding(self):
+        config = renorm_config.load(self.app, self.catalog)
+        config["features"]["document_preview"] = False
+        renorm_config.save(self.app, config)
+        staged = json.loads(json.dumps(config))
+        staged["features"]["document_preview"] = True
+        runtime = self.app.RUNTIME_DATA
+        runtime.mkdir(parents=True, exist_ok=True)
+        (runtime / "dependencies.json").write_text(json.dumps({
+            "schema": 3, "selected": {"nvim": "tools/nvim/nvim"},
+            "verified": {}, "releases": {}}))
+        wrapper = runtime / "commands/nvim"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text(renorm_deps.command_script("nvim", "/stale/nvim"))
+        wrapper.chmod(0o755)
+        original = wrapper.read_text()
+        current = {"application_owner": "checkout", "links": {}, "python": sys.executable}
+        with patch.object(self.app, "manifest", return_value=current), \
+                patch.object(renorm_deployment, "inspect", return_value={
+                    "root": str(ROOT), "owner": "checkout", "artifact": None,
+                    "artifact_id": None, "registered": False}), \
+                patch.object(renorm_deployment, "check_install"), \
+                patch.object(renorm_deployment, "revision_info", return_value={
+                    "revision": "test", "version": "test", "summary": "test",
+                    "dirty": False, "provenance": "checkout"}), \
+                patch.object(renorm_maintenance, "activity",
+                             side_effect=AssertionError("dependencies were replanned")), \
+                patch.object(self.app, "editor_check"):
+            plan = renorm_manager.config_plan(self.app, staged)
+            self.assertFalse(plan["blockers"])
+            self.assertNotIn("Plan nvim", plan["output"])
+            plan["config"] = staged
+            plan["base"] = renorm_manager.snapshot_digest(
+                renorm_config.snapshot(self.app))
+            self.assertEqual(renorm_manager.apply_config_plan(self.app, plan), 0)
+        self.assertTrue(renorm_config.load(
+            self.app, self.catalog)["features"]["document_preview"])
+        self.assertEqual(wrapper.read_text(), original)
 
     def test_unused_shared_candidate_drift_requires_review(self):
         config = renorm_config.load(self.app, self.catalog)
@@ -3347,14 +3466,20 @@ Keep manually installed Mason packages: ruff
             path="/shared/chktex", version="chktex 1.7.8",
             status="activation", status_label="Activation pending",
             activation_pending=True, candidates=[shared],
-            policy={"configured": "shared", "effective": "shared", "explicit": False,
-                    "exception": None, "capabilities": {}, "options": ["shared"]})
+            policy={"configured": "shared", "effective": "shared", "status": "compatible",
+                    "explicit": False, "exception": None,
+                    "capabilities": {}, "options": ["shared"]})
         ui._inventory = lambda: {"by_name": {"chktex": record}, "packages": [record]}
         ui.detail = {"kind": "package", "name": "chktex"}
-        text = "\n".join(block.get("text", "") for block in ui._detail_blocks())
+        blocks = ui._detail_blocks()
+        text = "\n".join(block.get("text", "") for block in blocks)
         self.assertIn("Activation pending", text)
         self.assertIn("execution binding needs activation", text)
         self.assertNotIn("Repair or install", text)
+        activate = next(block for block in blocks
+                        if block.get("type") == "action"
+                        and block.get("action") == "activate-package")
+        self.assertEqual(activate["label"], "Activate")
 
     def test_package_actions_follow_install_and_repair_state(self):
         from renorm_manager_ui import ManagerUI

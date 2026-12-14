@@ -707,7 +707,8 @@ def _bound_result(app, decision, *, require_binding, aliases=None, deps=None):
         "version": base.get("version", "unavailable"),
         "target": str(target),
         "provider": decision["provider"],
-        "status": ("available" if ok else "activation") if usable else decision["status"],
+        "status": ("available" if ok else
+                   ("activation" if require_binding else decision["status"])),
         "error": "" if ok or not require_binding else error,
         "binding": applied,
         "binding_ok": ok,

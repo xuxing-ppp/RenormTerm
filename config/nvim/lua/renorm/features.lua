@@ -292,16 +292,84 @@ function M.feature_name(identifier)
   return names[identifier] or identifier
 end
 
--- Managed calls use the validated execution binding. A missing or stale
--- context never falls back to bare executable discovery.
-function M.executable(name)
-  local data = validation()
-  if data and type(data.approved) == "table" then
-    local path = data.approved[name]
-    if type(path) == "string" and path ~= "" then return path end
-    return nil
+local executable_cache = {}
+
+local function unquote(value)
+  if value:sub(1, 1) == "'" and value:sub(-1) == "'" then
+    return (value:sub(2, -2):gsub("'\\''", "'"))
+  end
+  return value
+end
+
+local function wrapper_target(path)
+  local ok, lines = pcall(vim.fn.readfile, path)
+  if not ok then return nil end
+  for _, line in ipairs(lines) do
+    local value = line:match("^target=(.+)$")
+    if value then
+      value = vim.trim(value)
+      local relative = '"${0%/*}/../"'
+      if value:sub(1, #relative) == relative then
+        return vim.env.RENORM_DATA .. "/" .. unquote(value:sub(#relative + 1))
+      end
+      return unquote(value)
+    end
   end
   return nil
+end
+
+local function binding_stamp(name, approved, seen)
+  local root = vim.env.RENORM_DATA
+  if type(root) ~= "string" or root == "" then return name end
+  seen = seen or {}
+  if seen[name] then return name end
+  seen[name] = true
+  local path = root .. "/commands/" .. name
+  local stat = vim.uv.fs_stat(path)
+  local parts = { name, approved[name] or "",
+    stat and tostring(stat.mtime.sec) or "missing",
+    stat and tostring(stat.mtime.nsec) or "",
+    stat and tostring(stat.size) or "" }
+  local info = ((catalog() or {}).mason or {})[name]
+  for _, prerequisite in ipairs((info or {}).runtime or {}) do
+    parts[#parts + 1] = binding_stamp(prerequisite, approved, seen)
+  end
+  return table.concat(parts, "|")
+end
+
+-- Managed calls use the checked wrapper, never a mutable target path or PATH
+-- fallback. Mason packages also require their checked runtime wrappers.
+function M.executable(name)
+  local data = validation()
+  if not data or type(data.approved) ~= "table" then return nil end
+  local approved = data.approved[name]
+  local root = vim.env.RENORM_DATA
+  if type(approved) ~= "string" or approved == ""
+      or type(root) ~= "string" or root == "" then
+    return nil
+  end
+  local path = root .. "/commands/" .. name
+  local stat = vim.uv.fs_stat(path)
+  local key = binding_stamp(name, data.approved)
+  if executable_cache[key] ~= nil then
+    return executable_cache[key] or nil
+  end
+  if not stat or vim.fn.executable(path) ~= 1
+      or wrapper_target(path) ~= approved then
+    executable_cache[key] = false
+    return nil
+  end
+  local info = ((catalog() or {}).mason or {})[name]
+  if info then
+    for _, prerequisite in ipairs(info.runtime or {}) do
+      if not M.executable(prerequisite) then
+        executable_cache[key] = false
+        return nil
+      end
+    end
+  end
+  executable_cache[key] = path
+  return path
 end
 
 function M.lsp_command(server)
@@ -324,6 +392,17 @@ function M.configured(identifier)
   return enabled == true
 end
 
+local function with_alternative(reason, result)
+  local alternative = type(result) == "table" and result.alternative or nil
+  if type(alternative) ~= "table" or alternative.ok ~= true
+      or alternative.unverified or alternative.source == result.provider then
+    return reason
+  end
+  local source = tostring(alternative.source or "")
+  local label = source:sub(1, 1):upper() .. source:sub(2)
+  return reason .. "; " .. label .. " is compatible — switch it in Manager"
+end
+
 function M.reason(identifier)
   local data = validation()
   if not data then return "compatibility has not been checked" end
@@ -334,10 +413,11 @@ function M.reason(identifier)
   end
   if feature then
     for _, tool in ipairs(feature.tools or {}) do
-      if reasons[tool] then return reasons[tool] end
       local result = (data.tools or {})[tool]
+      if reasons[tool] then return with_alternative(reasons[tool], result) end
       if not result or result.ok ~= true then
-        return tool .. ": " .. ((result and result.error) or "unavailable")
+        return with_alternative(
+          tool .. ": " .. ((result and result.error) or "unavailable"), result)
       end
     end
     for _, required in ipairs(feature.requires or {}) do

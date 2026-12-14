@@ -3333,11 +3333,11 @@ class ManagerUI:
                     blocks.append(self._block(
                         "note", text="Install, update, downgrade, or reorder a compatible "
                                      "Shared installation in PATH, then recheck."))
-                if record.get("activation_pending"):
-                    blocks.append(self._block(
-                        "action", label="Activate", button=True,
-                        action="activate-package", name=name,
-                        right="Apply binding"))
+            if record.get("activation_pending"):
+                blocks.append(self._block(
+                    "action", label="Activate", button=True,
+                    action="activate-package", name=name,
+                    right="Apply binding"))
             dependencies = self.base_config["dependencies"]
             applied = dependencies["overrides"].get(name) or self._deps().default_policy(name)
             options = policy.get("options") or ()

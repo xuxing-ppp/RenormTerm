@@ -991,6 +991,15 @@ class ProjectTests(unittest.TestCase):
         with patch.object(self.manager, "scope_info", side_effect=PermissionError):
             self.assertIsNone(self.manager.scope("workspace"))
 
+    def test_missing_systemctl_uses_process_evidence(self):
+        self.manager.app.RUNTIME_DATA = self.base / "runtime"
+        with patch.object(self.manager, "scope_processes", return_value={123}):
+            self.assertEqual(self.manager.scope("backend"), {123})
+        with patch.object(self.manager, "scope_processes", return_value=set()):
+            self.assertEqual(self.manager.scope("backend"), set())
+        with patch.object(self.manager, "scope_processes", side_effect=OSError):
+            self.assertIsNone(self.manager.scope("backend"))
+
     def test_git_subdirectories_are_separate_projects(self):
         subprocess.run(["git", "init", "-q", self.project], check=True)
         nested = self.project / "sub directory"

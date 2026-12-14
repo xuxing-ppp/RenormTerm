@@ -16,15 +16,33 @@ local formatter_commands = {
   ["tex-fmt"] = "tex-fmt",
 }
 
+local formatter_overrides = {
+  ["markdownlint-cli2"] = {
+    args = function(_, ctx) return { "--fix", "--no-globs", ":" .. ctx.filename } end,
+    cwd = function(_, ctx) return ctx.dirname end,
+    tmpfile_format = vim.fs.dirname(vim.fn.tempname()) .. "/.conform.$RANDOM.$FILENAME",
+  },
+}
+
+-- Conform requires formatter names in formatters_by_ft. Checked executable
+-- overrides belong in the formatter definitions so built-in arguments remain.
+local formatters = {}
+for name, executable in pairs(formatter_commands) do
+  local command = features.executable(executable)
+  if command then
+    formatters[name] = vim.tbl_extend("force",
+      formatter_overrides[name] or {}, { command = command })
+  end
+end
+
 local function formatters_for(filetype, names)
   return function()
     local spec = { lsp_format = "never" }
     if features.component(filetype, "formatter") then
       local index = 1
       for _, name in ipairs(names) do
-        local command = features.executable(formatter_commands[name] or name)
-        if command then
-          spec[index] = { command = command }
+        if formatters[name] then
+          spec[index] = name
           index = index + 1
         end
       end
@@ -90,14 +108,7 @@ local plugins = {
     sources = { default = { "lsp", "path", "snippets", "buffer" } },
   } },
   { "stevearc/conform.nvim", cmd = "ConformInfo", opts = {
-    formatters = {
-      ["markdownlint-cli2"] = {
-        command = features.executable("markdownlint-cli2"),
-        args = function(_, ctx) return { "--fix", "--no-globs", ":" .. ctx.filename } end,
-        cwd = function(_, ctx) return ctx.dirname end,
-        tmpfile_format = vim.fs.dirname(vim.fn.tempname()) .. "/.conform.$RANDOM.$FILENAME",
-      },
-    },
+    formatters = formatters,
     formatters_by_ft = formatters_by_ft,
     default_format_opts = { lsp_format = "fallback" },
   } },

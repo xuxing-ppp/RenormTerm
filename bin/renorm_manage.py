@@ -108,7 +108,7 @@ def menu_theme(app):
 
 
 class Manager:
-    from renorm_linux import (scope, scope_info, scope_snapshot, scoped,
+    from renorm_linux import (scope, scope_info, scope_processes, scope_snapshot, scoped,
                               stop_scope, systemctl, unit, worker, worker_args, workspace_instance)
     from renorm_linux import process_handle, process_name, raise_walk_error, signal_client
     raise_walk_error = staticmethod(raise_walk_error)
@@ -641,6 +641,7 @@ class Manager:
 
     def ensure_ui(self, name):
         failure = None
+        self.created = False
         with renorm_managed.workspace_start(self.app):
             try:
                 self.validation = dependency_preflight(self.app, "workspace",
@@ -690,6 +691,8 @@ class Manager:
                     self.write_index(data)
         if failure is not None:
             dependency_preflight(self.app, "workspace", recover=True)
+        elif self.created:
+            self.print_startup_summary()
 
 
     @staticmethod
@@ -775,6 +778,8 @@ class Manager:
         raise RuntimeError("Cannot identify the originating client. Use Ctrl-r w b or Ctrl-r w p to switch, or Ctrl-r w c to close.")
 
     def open(self, directory):
+        # Validate before Zellij discovery uses the configured multiplexer.
+        dependency_preflight(self.app, "workspace")
         name = self.project_for(directory, opening=True)
         origin = self.origin()
         if origin:

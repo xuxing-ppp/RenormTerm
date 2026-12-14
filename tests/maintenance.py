@@ -729,6 +729,27 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse(applied["tools"]["typst"]["ok"])
         self.assertIn("activation", applied["tools"]["typst"]["error"])
 
+    def test_feature_only_staged_status_requires_the_applied_binding(self):
+        config = self.save_config()
+        config["languages"]["typst"]["compiler"] = True
+        renorm_config.save(self.app, config)
+        runtime = self.runtime()
+        private = fake_tool(runtime / "tools/typst/typst")
+        deps = self.deps()
+        self.selection({"typst": "tools/typst/typst"},
+                       releases={"typst": deps.releases["typst"]["sha256"]},
+                       verified={"typst": renorm_deps.signature(private)})
+        fake_tool(self.app.ENTRY.parent / "typst")
+        staged = json.loads(json.dumps(config))
+        staged["features"]["typst_static_preview"] = True
+        with patch.object(renorm_deps.Dependencies, "public_path",
+                          return_value=[self.app.ENTRY.parent]):
+            report = maintenance.status(self.app, staged)
+        typst = report["validation"]["tools"]["typst"]
+        self.assertFalse(typst["ok"], typst)
+        self.assertEqual(typst["status"], "activation")
+        self.assertIn("activation", typst["error"])
+
     def test_uninstalled_provider_does_not_show_another_binding_version(self):
         config = self.save_config()
         config["dependencies"]["overrides"]["typst"] = "shared"
@@ -2126,6 +2147,42 @@ class MaintenanceTests(unittest.TestCase):
                              return_value=(deps, {}, {}, {"overrides": {}})):
             with self.assertRaisesRegex(RuntimeError, "Close running"):
                 self.app.install(options)
+
+    def test_cli_feature_only_install_does_not_plan_or_touch_bindings(self):
+        import renorm_deployment
+        self.save_config()
+        runtime = self.runtime()
+        (runtime / "dependencies.json").write_text(json.dumps({
+            "schema": 3, "selected": {"nvim": "tools/nvim/nvim"},
+            "verified": {}, "releases": {}}))
+        wrapper = runtime / "commands/nvim"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text(renorm_deps.command_script("nvim", "/stale/nvim"))
+        wrapper.chmod(0o755)
+        original = wrapper.read_text()
+        options = SimpleNamespace(
+            config_data=None, update=False, local=False, dry_run=False, mode=None,
+            dep=[], dependency_mode=None, preset=None,
+            feature=[("document_preview", True)], language=[], component=[],
+            archives=None, prune_unused_private=False, manager_apply=False,
+            pilot=True)
+        with patch.object(self.app, "manifest", return_value={
+                    "application_owner": "checkout", "links": {},
+                    "python": sys.executable}), \
+                patch.object(renorm_deployment, "inspect", return_value={
+                    "root": str(ROOT), "owner": "checkout", "artifact": None,
+                    "artifact_id": None, "registered": False}), \
+                patch.object(renorm_deployment, "check_install"), \
+                patch.object(renorm_deployment, "revision_info", return_value={
+                    "revision": "test", "version": "test", "summary": "test",
+                    "dirty": False, "provenance": "checkout"}), \
+                patch.object(maintenance, "activity",
+                             side_effect=AssertionError("dependencies were replanned")), \
+                patch.object(self.app, "editor_check"):
+            maintenance.install(self.app, options)
+        self.assertTrue(renorm_config.load(
+            self.app, self.catalog)["features"]["document_preview"])
+        self.assertEqual(wrapper.read_text(), original)
 
     def test_configuration_install_prunes_without_dropping_shared_selection(self):
         import renorm_deployment

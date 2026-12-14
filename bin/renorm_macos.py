@@ -124,6 +124,7 @@ class DarwinManager(Manager):
 
     def ensure_ui(self, name):
         failure = None
+        self.created = False
         with renorm_managed.workspace_start(self.app), self.startup_lock(name):
             try:
                 self.validation = dependency_preflight(self.app, "workspace",
@@ -155,6 +156,8 @@ class DarwinManager(Manager):
                     self.wait_for(lambda: self.panes(name), "Project session did not initialize")
         if failure is not None:
             dependency_preflight(self.app, "workspace", recover=True)
+        elif self.created:
+            self.print_startup_summary()
 
     @staticmethod
     def wait_for(check, message, child=None, timeout=7):

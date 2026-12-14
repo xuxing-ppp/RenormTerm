@@ -108,3 +108,55 @@ vim.fn.writefile({ "{ invalid" }, status_path)
 reload()
 assert(features.enabled("pdf_preview") == false, "damaged status enabled unverified preview")
 assert(features.language("python", "lsp") == false, "damaged status enabled unverified LSP")
+
+-- A compatible alternative provider is named when the configured one fails.
+write(path, config)
+status({ pdf_preview = false, typst_preview = true },
+  { python = { lsp = true } }, {
+    tools = { termpdf = {
+      ok = false, status = "uninstalled", provider = "private",
+      error = "Private termpdf is not installed; install it in Manager",
+      alternative = { ok = true, source = "shared", unverified = false },
+    } },
+    reasons = { termpdf = "Private termpdf is not installed; install it in Manager" },
+  })
+reload()
+local reason = features.reason("pdf_preview")
+assert(reason:find("Shared is compatible", 1, true), reason)
+
+-- Managed launches use the checked wrapper and fail closed once it is stale.
+local commands = vim.env.RENORM_DATA .. "/commands"
+vim.fn.mkdir(commands, "p", 448)
+local target = vim.env.RENORM_DATA .. "/tools/typst/typst"
+vim.fn.mkdir(vim.fn.fnamemodify(target, ":h"), "p", 448)
+vim.fn.writefile({ "fixture" }, target)
+local wrapper = commands .. "/typst"
+vim.fn.writefile({ "#!/bin/sh", "target=" .. target, 'exec "$target" "$@"' }, wrapper)
+vim.fn.setfperm(wrapper, "rwxr-xr-x")
+status({ pdf_preview = true, typst_preview = true },
+  { python = { lsp = true } }, { approved = { typst = target } })
+reload()
+assert(features.executable("typst") == wrapper, "checked wrapper was not used")
+vim.fn.delete(wrapper)
+assert(features.executable("typst") == nil, "removed wrapper still produced an executable")
+
+-- Mason launches require every checked runtime prerequisite wrapper.
+local approved = { typst = target }
+for _, name in ipairs({ "node", "npm", "pyright" }) do
+  local prerequisite = vim.env.RENORM_DATA .. "/tools/" .. name .. "/" .. name
+  vim.fn.mkdir(vim.fn.fnamemodify(prerequisite, ":h"), "p", 448)
+  vim.fn.writefile({ "fixture" }, prerequisite)
+  local path = commands .. "/" .. name
+  vim.fn.writefile({ "#!/bin/sh", "target=" .. prerequisite,
+    'exec "$target" "$@"' }, path)
+  vim.fn.setfperm(path, "rwxr-xr-x")
+  approved[name] = prerequisite
+end
+status({ pdf_preview = true, typst_preview = true },
+  { python = { lsp = true } }, { approved = approved })
+reload()
+assert(features.lsp_command("pyright") == commands .. "/pyright",
+  "checked Mason wrapper was not used")
+vim.fn.delete(commands .. "/node")
+assert(features.lsp_command("pyright") == nil,
+  "missing runtime prerequisite still launched the language server")

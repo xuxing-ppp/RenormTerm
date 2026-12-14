@@ -902,6 +902,34 @@ def _dependency_plan(deps, options, refresh):
             base_config = renorm_config.load(base_app, deps.catalog)
         except RuntimeError:
             base_config = None
+    config_only = bool(
+        base_config is not None
+        and renorm_config.activation_only(base_config, config)
+        and not any((getattr(options, "update", False),
+                     getattr(options, "local", False),
+                     getattr(options, "repair", None),
+                     getattr(options, "preset", None),
+                     getattr(options, "runtime_only", False),
+                     getattr(options, "installation_to_remove", None),
+                     getattr(options, "prune_unused_private", False),
+                     getattr(options, "archives", None)))
+    )
+    if config_only:
+        options.config_only = True
+        options.scope = None
+        options.prior_mason = None
+        options.mason_selection = []
+        options.plan_providers = {}
+        options.plan_paths = {}
+        options.plan_actions = {}
+        options.plan_bindings = {}
+        options.plan_binding_changes = []
+        options.plan_blockers = []
+        options.plan_clangd = None
+        if getattr(options, "dry_run", False):
+            print("Feature and language component changes apply to newly opened workspaces.")
+        return None, {}, {}, {"overrides": dict(
+            (config.get("dependencies") or {}).get("overrides") or {})}
     initial = base_config is None and not saved_selected
     preset = getattr(options, "preset", None)
     if preset is None and initial:
@@ -1915,12 +1943,16 @@ def feature_message(identifier):
                 "or recheck in Manager.")
     feature = catalog.features.get(identifier) or {}
     for tool in feature.get("tools", []):
+        result = (status.get("tools") or {}).get(tool) or {}
         reason = (status.get("reasons") or {}).get(tool)
-        if not reason:
-            result = (status.get("tools") or {}).get(tool) or {}
-            if result.get("ok") is not True:
-                reason = result.get("error") or "unavailable"
+        if not reason and result.get("ok") is not True:
+            reason = result.get("error") or "unavailable"
         if reason:
+            alternative = result.get("alternative") or {}
+            if (alternative.get("ok") and not alternative.get("unverified")
+                    and alternative.get("source") != result.get("provider")):
+                reason += (f"; {str(alternative['source']).title()} is compatible "
+                           "— switch it in Manager")
             return (f"{identifier} is unavailable: {reason}. "
                     "Install or activate it in Packages.")
     return f"{identifier} is unavailable. Install or activate it in Packages."
@@ -2081,11 +2113,12 @@ def install(options, refresh=(), drop=(), prune_mason=None):
                           "removed_mason": removed_mason} if scope is not None else {})
         if getattr(options, "manager_progress", False):
             print(renorm_manager.APPLY_STAGING, flush=True)
-        temp = setup_runtime(deps, selected, actions, options.local, options.archives, rollback,
-                             mason_selection=getattr(options, "mason_selection", None),
-                             mason_update_only=bool(getattr(options, "update", False)),
-                             drop=drop, refresh=refresh, prune_mason=prune_mason,
-                             **({"prepare": True} if managed else {}), **runtime_scope)
+        temp = (None if getattr(options, "config_only", False) else setup_runtime(
+            deps, selected, actions, options.local, options.archives, rollback,
+            mason_selection=getattr(options, "mason_selection", None),
+            mason_update_only=bool(getattr(options, "update", False)),
+            drop=drop, refresh=refresh, prune_mason=prune_mason,
+            **({"prepare": True} if managed else {}), **runtime_scope))
         config_data = getattr(options, "config_data", None)
         files, runtime = {}, None
         if managed:
@@ -2140,7 +2173,7 @@ def install(options, refresh=(), drop=(), prune_mason=None):
 
             deps.sync_mason_records(names, before=before_packages, removed=removed)
             rollback.callback(restore_mason, previous_mason)
-        if host.LINUX:
+        if host.LINUX and not getattr(options, "config_only", False):
             hook = current.get("bash_hook")
             if scope is None and not options.pilot and not hook:
                 if managed:

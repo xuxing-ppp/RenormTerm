@@ -751,13 +751,20 @@ def _status_with_duplicates(context, *, include_python=True):
         validation = renorm_validation.load_status(
             context.app, context=os.environ.get("RENORM_VALIDATION_CONTEXT"),
             deps=context.deps)
+    require_binding = context.config_source != "staged"
+    if not require_binding:
+        try:
+            base_config = renorm_config.load(context.app, context.catalog)
+        except (OSError, RuntimeError, ValueError):
+            base_config = None
+        # Activation-only proposals leave existing wrappers untouched, so a
+        # compatible but unbound installation is not usable after Apply.
+        require_binding = renorm_config.activation_only(base_config, context.config)
     if validation is None:
         try:
             validation = renorm_validation.evaluate(
                 context.app, context.config, platform=context.platform,
-                # A staged target is proposed, not yet applied to its wrapper.
-                # A staged target is proposed, not yet applied to its wrapper.
-                require_binding=context.config_source != "staged")
+                require_binding=require_binding)
         except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
             report["validation_error"] = str(error)
     report["validation"] = validation
@@ -1095,7 +1102,10 @@ def _activity(app):
             result["unknown"] = True
     if app.host.MANAGED or app.host.DARWIN:
         try:
-            if manager.scope("backend") != set():
+            members = manager.scope("backend")
+            if members is None:
+                result["unknown"] = True
+            elif members != set():
                 result["terminals"].append("private backend")
         except (OSError, RuntimeError, sp.SubprocessError):
             result["unknown"] = True
