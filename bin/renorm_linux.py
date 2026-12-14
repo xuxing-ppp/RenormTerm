@@ -96,7 +96,13 @@ def scope(self, kind, key=""):
             return None
     try:
         return self.scope_snapshot(kind, key)[2]
-    except (OSError, ValueError, KeyError, RuntimeError, sp.SubprocessError):
+    except RuntimeError:
+        # Strict execution may not be validated yet during deployment.
+        try:
+            return self.scope_processes(kind, key)
+        except OSError:
+            return None
+    except (OSError, ValueError, KeyError, sp.SubprocessError):
         return None
 
 

@@ -3744,8 +3744,10 @@ def _uninstall_blockers_impl(app):
             messages.append("persistent terminal state is unverified")
     try:
         sessions = control.zellij_sessions(make_runtime=False) if control.socket.parent.exists() else {}
-    except (OSError, sp.SubprocessError):
+    except (OSError, RuntimeError, sp.SubprocessError):
         sessions = None
+    if sessions is None:
+        sessions = _fallback_sessions(app, control)
     if sessions is None:
         messages.append("Could not verify active RenormTerm sessions")
     else:

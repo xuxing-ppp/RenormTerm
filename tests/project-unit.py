@@ -1000,6 +1000,16 @@ class ProjectTests(unittest.TestCase):
         with patch.object(self.manager, "scope_processes", side_effect=OSError):
             self.assertIsNone(self.manager.scope("backend"))
 
+    def test_scope_uses_process_evidence_when_strict_tool_is_unvalidated(self):
+        with patch.object(self.manager, "scope_snapshot",
+                          side_effect=RuntimeError("compatibility not checked")), \
+                patch.object(self.manager, "scope_processes", return_value={123}):
+            self.assertEqual(self.manager.scope("workspace", "project"), {123})
+        with patch.object(self.manager, "scope_snapshot",
+                          side_effect=RuntimeError("compatibility not checked")), \
+                patch.object(self.manager, "scope_processes", return_value=None):
+            self.assertIsNone(self.manager.scope("workspace", "project"))
+
     def test_scope_processes_distinguishes_disappearing_and_unreadable(self):
         import renorm_linux
         unit = self.manager.unit("backend")
@@ -1159,6 +1169,28 @@ class ProjectTests(unittest.TestCase):
         self.manager.app.manifest = lambda: {"root": str(ROOT)}
         self.manager.migrate()
         self.assertEqual(json.loads(self.manager.index.read_text())["version"], 3)
+
+    def test_deployment_blockers_fall_back_when_zellij_is_unverified(self):
+        import renorm_maintenance as maintenance
+        self.manager.private(self.manager.store)
+        self.manager.write_json(self.manager.index, {
+            "version": 3, "workspaces": {}, "terminals": {}})
+        self.manager.socket.parent.mkdir(parents=True, exist_ok=True)
+        app = SimpleNamespace(manager=lambda: self.manager, CACHE=self.base / "cache",
+                              host=SimpleNamespace(MANAGED=False, DARWIN=False,
+                                                   preview_ended=lambda pid: True))
+        with patch.object(self.manager, "zellij_sessions",
+                          side_effect=RuntimeError("compatibility not checked")), \
+                patch.object(maintenance, "_fallback_sessions", return_value={}):
+            blockers = maintenance._uninstall_blockers(app)
+        self.assertEqual(blockers, [])
+
+        with patch.object(self.manager, "zellij_sessions",
+                          side_effect=RuntimeError("compatibility not checked")), \
+                patch.object(maintenance, "_fallback_sessions", return_value=None):
+            blockers = maintenance._uninstall_blockers(app)
+        self.assertTrue(any("Could not verify active RenormTerm sessions" in message
+                            for message in blockers), blockers)
 
     def test_macos_owner_backend_blocks_deployment_without_records_or_socket(self):
         import renorm_maintenance as maintenance
