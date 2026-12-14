@@ -468,9 +468,13 @@ class ManagerUI:
         self._invalidate_duplicates()
 
     def _invalidate_duplicates(self):
-        for key in list(self._rows_cache):
-            if key[:2] in (("maintenance", "duplicates"), ("detail", "package")):
-                self._rows_cache.pop(key, None)
+        self._rows_cache.clear()
+        self.status = None
+        self.status_error = None
+        self._staged_status.clear()
+        self._inventory_cache = None
+        self._inventory_key = None
+        self._inventory_pending = False
 
     def _drain_duplicate_events(self):
         changed = False
@@ -1128,8 +1132,14 @@ class ManagerUI:
             if core_missing:
                 items.append(("warning", "Missing core tools: " + ", ".join(core_missing)))
             if status.get("duplicates"):
-                items.append(("warning", "Duplicate installations: " + ", ".join(
-                    item["name"] for item in status["duplicates"])))
+                duplicates = [
+                    item["name"] for item in status["duplicates"]
+                    if sum(1 for candidate in item.get("candidates") or ()
+                           if candidate.get("ready") and not candidate.get("unverified")) >= 2
+                ]
+                if duplicates:
+                    items.append(("warning", "Duplicate installations: "
+                                  + ", ".join(duplicates)))
             validation = status.get("validation")
             if validation:
                 if validation.get("status") == "error":

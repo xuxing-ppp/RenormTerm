@@ -1225,6 +1225,7 @@ class ProjectTests(unittest.TestCase):
             renorm_managed.check_inactive(app, maintenance)
         self.assertEqual(report["sessions"], [])
         self.assertEqual(report["terminals"], [])
+        self.assertEqual(report["previews"], [])
         self.assertFalse(report["unknown"])
         self.assertEqual(self.manager.index.read_bytes(), before)
 
@@ -1243,6 +1244,7 @@ class ProjectTests(unittest.TestCase):
 
     def test_live_tmux_backend_without_records_blocks(self):
         import renorm_maintenance as maintenance
+        import renorm_managed
         self.manager.private(self.manager.store)
         self.manager.write_json(self.manager.index, {"version": 3, "workspaces": {}, "terminals": {}})
         self.manager.socket = self.base / "runtime/tmux"
@@ -1257,9 +1259,12 @@ class ProjectTests(unittest.TestCase):
                 patch.object(self.manager, "live", side_effect=AssertionError("tmux executed")):
             report = maintenance.activity(app)
             blockers = maintenance._uninstall_blockers(app)
+        self.assertEqual(report["sessions"], [])
         self.assertEqual(report["terminals"], ["private backend"])
         self.assertTrue(blockers, blockers)
         self.assertIn("private backend", blockers[0])
+        with self.assertRaisesRegex(RuntimeError, "private backend"):
+            renorm_managed.check_inactive(app, maintenance)
 
     def test_pending_workspace_operation_and_live_preview_block(self):
         import renorm_maintenance as maintenance
@@ -1316,6 +1321,27 @@ class ProjectTests(unittest.TestCase):
             blockers = maintenance._uninstall_blockers(app)
         self.assertTrue(report["unknown"])
         self.assertTrue(blockers, blockers)
+        self.assertIn("unverified process state", blockers[0])
+
+    def test_unreadable_preview_evidence_is_unknown_without_hiding_activity(self):
+        import renorm_maintenance as maintenance
+        self.manager.private(self.manager.store)
+        self.manager.write_json(self.manager.index, {"version": 3, "workspaces": {}, "terminals": {}})
+        self.zellij_socket("abcdef123456")
+        preview = self.base / "cache" / "preview"
+        preview.mkdir(parents=True)
+        preview.chmod(0)
+        try:
+            app = self.activity_app()
+            report = maintenance.activity(app)
+            blockers = maintenance._uninstall_blockers(app)
+        finally:
+            preview.chmod(0o700)
+        self.assertEqual(report["sessions"], ["abcdef123456"])
+        self.assertEqual(report["previews"], [])
+        self.assertTrue(report["unknown"])
+        self.assertTrue(blockers, blockers)
+        self.assertIn("abcdef123456", blockers[0])
         self.assertIn("unverified process state", blockers[0])
 
     def test_scope_activity_includes_descendants_and_orphan_scopes(self):

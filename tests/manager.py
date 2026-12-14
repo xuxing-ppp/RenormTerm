@@ -2098,6 +2098,47 @@ Keep manually installed Mason packages: ruff
         ui._mouse()
         self.assertEqual(ui.detail, {"kind": "package", "name": "nvim"})
 
+    def test_duplicate_validation_invalidates_overview_and_inventory_caches(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.status = {"duplicates": [{"name": "nvim", "candidates": []}]}
+        ui.status_error = "old"
+        ui._staged_status = {"key": ({"duplicates": []}, None)}
+        ui._inventory_cache = {"duplicates": [{"name": "nvim", "candidates": []}]}
+        ui._inventory_key = ("staged", "base")
+        ui._rows_cache = {("overview", None, False, False, "", "all"): []}
+        ui._invalidate_duplicates()
+        self.assertIsNone(ui.status)
+        self.assertIsNone(ui.status_error)
+        self.assertEqual(ui._staged_status, {})
+        self.assertIsNone(ui._inventory_cache)
+        self.assertIsNone(ui._inventory_key)
+        self.assertEqual(ui._rows_cache, {})
+
+    def test_overview_duplicate_attention_requires_two_compatible_candidates(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        compatible = {"ready": True, "unverified": False}
+        incompatible = {"ready": False, "unverified": False}
+        unchecked = {"ready": False, "unverified": True}
+
+        def attention(candidates):
+            ui._status = lambda: {
+                "duplicates": [{"name": "typst", "candidates": candidates}],
+                "missing": [], "unused_private": [], "mason": {"manual": []},
+                "update": {},
+            }
+            return [text for _role, text in ui._attention_items()
+                    if text.startswith("Duplicate installations")]
+
+        self.assertEqual(attention([compatible]), [])
+        self.assertEqual(attention([compatible, incompatible]), [])
+        self.assertEqual(attention([compatible, unchecked]), [])
+        self.assertEqual(attention([incompatible, incompatible]), [])
+        self.assertIn("typst", attention([compatible, compatible])[0])
+
     def test_duplicate_keyboard_navigation_reaches_cancel(self):
         private = self.base / "private/nvim"
         shared = self.base / "shared/nvim"

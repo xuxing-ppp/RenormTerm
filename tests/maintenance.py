@@ -467,7 +467,10 @@ class MaintenanceTests(unittest.TestCase):
         renorm_config.save(self.app, config)
         private = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
         shared = fake_tool(self.app.ENTRY.parent / "typst")
-        self.selection({"typst": "tools/typst/typst"})
+        deps = self.deps()
+        self.selection({"typst": "tools/typst/typst"},
+                       releases={"typst": deps.releases["typst"]["sha256"]},
+                       verified={"typst": renorm_deps.signature(private)})
         package, _ = self.receipt("ruff")
         manual, _ = self.receipt("marksman", "2026-02-08")
         deps = self.deps()
@@ -478,6 +481,9 @@ class MaintenanceTests(unittest.TestCase):
 
         with patch.object(renorm_deps.Dependencies, "public_path",
                           return_value=[self.app.ENTRY.parent]):
+            deps = self.deps()
+            for path in (private, shared):
+                deps.candidate_evidence("typst", path, recheck=True)
             report = maintenance.status(self.app)
         self.assertIsInstance(report["shared"], list)
         self.assertEqual([item["name"] for item in report["duplicates"]], ["typst"])
@@ -493,6 +499,78 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(report["python"]["configuration"]["mode"], "auto")
         self.assertTrue(private.is_file() and shared.is_file())
         self.assertTrue(package.is_dir() and manual.is_dir())
+
+    def test_status_retains_all_duplicates_regardless_of_compatibility(self):
+        self.save_config("document_preview")
+        private = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst")
+        shared = fake_tool(self.app.ENTRY.parent / "typst")
+        deps = self.deps()
+        self.selection({"typst": "tools/typst/typst"},
+                       releases={"typst": deps.releases["typst"]["sha256"]},
+                       verified={"typst": renorm_deps.signature(private)})
+        public = [self.app.ENTRY.parent]
+        with patch.object(renorm_deps.Dependencies, "public_path", return_value=public):
+            deps = self.deps()
+            deps.candidate_evidence("typst", private, recheck=True)
+            one = maintenance.status(self.app)
+            inventory = maintenance.inventory(self.app)
+            self.assertEqual([item["name"] for item in one["duplicates"]], ["typst"])
+            self.assertEqual([item["name"] for item in inventory["duplicates"]], ["typst"])
+
+            deps = self.deps()
+            deps.candidate_evidence("typst", shared, recheck=True)
+            both = maintenance.status(self.app)
+            self.assertEqual([item["name"] for item in both["duplicates"]], ["typst"])
+
+            shared.write_text("#!/bin/sh\nexit 1\n")
+            shared.chmod(0o755)
+            deps = self.deps()
+            deps.candidate_evidence("typst", shared, recheck=True)
+            incompatible = maintenance.status(self.app)
+            remaining = maintenance.inventory(self.app)
+        self.assertEqual([item["name"] for item in incompatible["duplicates"]], ["typst"])
+        self.assertEqual([item["name"] for item in remaining["duplicates"]], ["typst"])
+
+    def test_overview_includes_shared_and_system_installations(self):
+        shared_dir = self.base / "shared"
+        system_dir = self.base / "system"
+        shared = fake_tool(shared_dir / "typst")
+        system = fake_tool(system_dir / "typst")
+        original = renorm_deps.Dependencies.source
+
+        def source(instance, name, path, origin):
+            return "system" if Path(path).parent == system_dir else original(
+                instance, name, path, origin)
+
+        with patch.object(renorm_deps.Dependencies, "public_path",
+                          return_value=[shared_dir, system_dir]), \
+                patch.object(renorm_deps.Dependencies, "source", source):
+            deps = self.deps()
+            for path in (shared, system):
+                deps.candidate_evidence("typst", path, recheck=True)
+            report = maintenance.status(self.app)
+            inventory = maintenance.inventory(self.app)
+        self.assertEqual([item["name"] for item in report["duplicates"]], ["typst"])
+        self.assertEqual({item["source"] for item in report["duplicates"][0]["candidates"]},
+                         {"shared", "system"})
+        self.assertEqual([item["name"] for item in inventory["duplicates"]], ["typst"])
+
+    def test_duplicate_aliases_do_not_create_false_overview_warnings(self):
+        target = fake_tool(self.base / "installations/typst")
+        first = self.base / "first"
+        second = self.base / "second"
+        first.mkdir()
+        second.mkdir()
+        (first / "typst").symlink_to(target)
+        (second / "typst").symlink_to(target)
+        with patch.object(renorm_deps.Dependencies, "public_path",
+                          return_value=[first, second]):
+            deps = self.deps()
+            deps.candidate_evidence("typst", first / "typst", recheck=True)
+            report = maintenance.status(self.app)
+            inventory = maintenance.inventory(self.app)
+        self.assertEqual(report["duplicates"], [])
+        self.assertEqual(inventory["duplicates"], [])
 
     def test_display_inventory_reuses_observations_and_reads_changes_next_time(self):
         config = self.save_config("document_preview")

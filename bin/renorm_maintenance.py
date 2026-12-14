@@ -768,8 +768,7 @@ def _status_with_duplicates(context, *, include_python=True):
         except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
             report["validation_error"] = str(error)
     report["validation"] = validation
-    names = context.required | set(context.deps.private_tools())
-    duplicates = _inventory(context, context.config, report, names=names)["duplicates"]
+    duplicates = _inventory(context, context.config, report)["duplicates"]
     report["duplicates"] = duplicates
     names = {item["name"] for item in duplicates}
     for item in report["tools"]:
@@ -1024,7 +1023,7 @@ def _endpoint_state(path):
 _ZELLIJ_INFRASTRUCTURE = {"api", "web_server_bus"}
 
 
-def _zellij_sockets(root):
+def _zellij_sockets(root, exclude=None):
     """Return (session states, unknown) from direct Zellij session sockets."""
     states, unknown = {}, False
     try:
@@ -1050,6 +1049,8 @@ def _zellij_sockets(root):
             unknown = True
             continue
         for path in children:
+            if path == exclude:
+                continue
             if path.name in _ZELLIJ_INFRASTRUCTURE or path.name.startswith("."):
                 continue
             try:
@@ -1069,7 +1070,7 @@ def _zellij_sockets(root):
     return states, unknown
 
 
-def _zellij_activity(app):
+def _zellij_activity(app, manager):
     """Read direct Zellij session sockets without executing any client."""
     root = Path(app.zellij_env(False)["ZELLIJ_SOCKET_DIR"])
     try:
@@ -1079,7 +1080,7 @@ def _zellij_activity(app):
             return {}, False
     except OSError:
         return {}, True
-    return _zellij_sockets(root)
+    return _zellij_sockets(root, getattr(manager, "socket", None))
 
 
 def _terminal_label(records, identifier):
@@ -1143,7 +1144,7 @@ def activity(app):
         clients, client_unknown = {}, True
     result["unknown"] |= client_unknown
 
-    sessions, session_unknown = _zellij_activity(app)
+    sessions, session_unknown = _zellij_activity(app, manager)
     result["unknown"] |= session_unknown
     states = dict(sessions)
     for name in clients:
@@ -1175,18 +1176,34 @@ def activity(app):
 
     previews = [app.CACHE / "preview"]
     workspaces = app.CACHE / "workspaces"
-    if workspaces.is_dir() and not workspaces.is_symlink():
-        try:
+    try:
+        if workspaces.is_symlink():
+            result["unknown"] = True
+        else:
             previews.extend(path / "preview" for path in workspaces.iterdir()
-                            if path.name.startswith(app.APP + "-") and not path.is_symlink())
-        except OSError:
-            pass
+                            if path.name.startswith(app.APP + "-")
+                            and not path.is_symlink())
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        result["unknown"] = True
     for preview in previews:
-        if not preview.is_dir() or preview.is_symlink():
+        try:
+            info = preview.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            result["unknown"] = True
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            result["unknown"] = True
+            continue
+        if not stat.S_ISDIR(info.st_mode):
             continue
         try:
             entries = list(preview.iterdir())
         except OSError:
+            result["unknown"] = True
             continue
         for path in entries:
             if path.name.isdecimal() and not app.host.preview_ended(path.name):
@@ -1227,7 +1244,6 @@ def _activity_message(activity_result):
                 label = str(item)
             labels.append(label)
         parts.append("operations: " + ", ".join(labels))
-    known = {item.get("session") for item in workspaces if item.get("path")}
     unresolved = [name for name in activity_result.get("sessions") or [] if name not in known]
     if unresolved:
         parts.append("sessions: " + ", ".join(unresolved))
