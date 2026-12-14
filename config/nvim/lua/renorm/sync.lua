@@ -840,10 +840,7 @@ end
 function M.on_jump(current, positions)
   local sync = current and current.sync
   local request = sync and sync.forward
-  if not request or request.phase ~= "mapping" or closing(current) then
-    if request then sync.forward = nil end
-    return
-  end
+  if not request or request.phase ~= "mapping" or closing(current) then return end
   if not synchronization_visible(current) or not ready_for_forward(current)
       or request.revision ~= current.revision or request.generation ~= sync.generation then
     sync.forward = nil

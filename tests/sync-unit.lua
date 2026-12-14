@@ -20,6 +20,21 @@ lines, pending = sync.feed_lines(pending, { '{"a":1}', '{"b":2}', "" })
 assert(#lines == 2 and lines[1] == '{"a":1}' and lines[2] == '{"b":2}',
   "complete bridge lines are split")
 
+-- A stale mapping event only owns the mapping phase. Requests that are still
+-- waiting for an export or already navigating to a position must survive it.
+local waiting = { sync = { forward = { phase = "waiting" } } }
+sync.on_jump(waiting, {})
+assert(waiting.sync.forward and waiting.sync.forward.phase == "waiting",
+  "a stale mapping event cleared a waiting request")
+local navigating = { sync = { forward = { phase = "goto" } } }
+sync.on_jump(navigating, {})
+assert(navigating.sync.forward and navigating.sync.forward.phase == "goto",
+  "a stale mapping event cleared a goto request")
+local closing_mapping = { close_requested = true, sync = { forward = { phase = "mapping" } } }
+sync.on_jump(closing_mapping, {})
+assert(closing_mapping.sync.forward and closing_mapping.sync.forward.phase == "mapping",
+  "a stale mapping event cleared a closing request")
+
 local original = vim.lsp.get_client_by_id
 local function exercise_requests()
   local schedules, deadlines, requests, writes, mappings = {}, {}, {}, {}, {}
