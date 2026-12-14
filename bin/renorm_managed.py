@@ -822,7 +822,6 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
                 if name not in required and isinstance(value, str):
                     selected.setdefault(name, app.RUNTIME_DATA / value)
             before = mason_before_upgrade(app, deps, settings.mason_selection)
-            app.check_multiplexer_switch(saved, selected, actions)
             runtime_plan = deps, selected, actions, policy, settings.mason_selection, before
         else:
             print("Reuse the current private runtime.")

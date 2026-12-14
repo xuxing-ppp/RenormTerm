@@ -218,6 +218,17 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(app.manifest()["application_owner"], "user")
             self.assertTrue(deployment.inspect(app)["registered"])
             self.assertEqual(app.renorm_maintenance.locked_update_blockers(app), [])
+            deps = SimpleNamespace(saved=lambda: {"selected": {}})
+            with patch.object(
+                app, "dependency_plan",
+                return_value=(deps, {}, {"zellij": ("private", "zellij")}, {}),
+            ), patch.object(app.renorm_maintenance, "activity", return_value={
+                "sessions": ["renormterm-live"], "terminals": [],
+                "previews": [], "unknown": False,
+            }) as activity:
+                with self.assertRaisesRegex(RuntimeError, "Close running RenormTerm work"):
+                    app.renorm_maintenance.install(app, options)
+            activity.assert_called_once()
             current = app.manifest()
             app.MANIFEST.write_text(json.dumps(dict(current, artifact_id="0" * 64)))
             with self.assertRaisesRegex(RuntimeError, "different application or artifact"):
@@ -970,7 +981,7 @@ esac
 
             with managed.using_root(app, target), patch.object(
                 app, "dependency_plan", side_effect=dependency_plan
-            ), patch.object(app, "check_multiplexer_switch"), patch.object(
+            ), patch.object(
                 app, "setup_runtime", side_effect=prepare
             ) as runtime:
                 with patch.object(app, "replace_file", side_effect=interrupted):

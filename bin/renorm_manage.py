@@ -108,8 +108,9 @@ def menu_theme(app):
 
 
 class Manager:
-    from renorm_linux import (scope, scope_info, scope_processes, scope_snapshot, scoped,
-                              stop_scope, systemctl, unit, worker, worker_args, workspace_instance)
+    from renorm_linux import (activity_scopes, scope, scope_info, scope_processes, scope_snapshot,
+                              scoped, stop_scope, systemctl, unit, worker, worker_args,
+                              workspace_instance)
     from renorm_linux import process_handle, process_name, raise_walk_error, signal_client
     raise_walk_error = staticmethod(raise_walk_error)
     process_handle = staticmethod(process_handle)
@@ -511,24 +512,35 @@ class Manager:
             affected.add(record["workspace"])
         return affected
 
-    def terminal_activity(self):
-        """Return terminals that may still be live without migrating or pruning records."""
+    def client_snapshot(self):
+        """Return live client records grouped by workspace without changing state."""
         try:
-            data = self.read_json(self.index) or {}
-        except (OSError, ValueError, UnicodeError):
-            return None
-        records = data.get("terminals") if isinstance(data, dict) else None
-        if not isinstance(records, dict):
-            return None
-        if not records:
-            return []
-        if not self.tmux_available():
-            return sorted(records)
-        live = self.live()
-        if live is None:
-            return sorted(records)
-        return sorted(identifier for identifier in records
-                      if identifier in live or self.terminal_scope(identifier) != set())
+            paths = list(self.clients_dir.glob("*/client.json"))
+        except OSError:
+            return {}, True
+        if self.clients_dir.is_symlink():
+            return {}, True
+        result, unknown = {}, False
+        for path in paths:
+            if not self.valid_identifier(path.parent.name) or path.parent.is_symlink():
+                unknown = True
+                continue
+            try:
+                record = self.read_json(path)
+            except (OSError, ValueError, UnicodeError):
+                unknown = True
+                continue
+            if not record:
+                continue
+            try:
+                process = self.client_process(record["pid"])
+                if process.start == record["start"] and process.state not in ("Z", "X"):
+                    result.setdefault(record["project"], {})[path.parent.name] = record
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                unknown = True
+        return result, unknown
 
     def terminals(self, workspace=None):
         try:
@@ -762,10 +774,12 @@ class Manager:
                 continue
         return records
 
-    def origin(self):
+    def origin(self, workspaces=None):
         origin = os.environ.get("ZELLIJ_SESSION_NAME")
         if not origin and os.environ.get("RENORM_TERMINAL_ID"):
             origin = os.environ.get("RENORM_WORKSPACE")
+        if workspaces is not None:
+            return origin if origin and origin in workspaces else None
         return origin if origin and self.is_workspace(origin) else None
 
     def identify_client(self, name, provided=None):

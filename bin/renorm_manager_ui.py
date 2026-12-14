@@ -1919,16 +1919,16 @@ class ManagerUI:
                    ("State", 9, 3), ("Compatibility", 26, 2)]
         rows = []
         for index, item in enumerate(matches):
-            for candidate in item["candidates"]:
+            for candidate_index, candidate in enumerate(item["candidates"]):
                 status, _reason = self._duplicate_candidate_status(deps, item["name"], candidate)
                 rows.append(self._block(
                     "table_row", columns=columns,
-                    cells=[item["name"], str(candidate.get("source") or "unknown").title(),
+                    cells=[item["name"] if candidate_index == 0 else "",
+                           str(candidate.get("source") or "unknown").title(),
                            self._short_version(candidate.get("version")),
                            "Active" if candidate.get("active") else "Inactive", status],
-                    payload={"kind": "package", "name": item["name"],
-                             "id": (candidate.get("installation"), candidate.get("path"),
-                                    candidate.get("source"))},
+                    payload={"kind": "package", "name": item["name"]}
+                            if candidate_index == 0 else None,
                     role="warning" if status == "Incompatible" else
                          "hint" if status == "Not checked" else "body"))
             if index + 1 < len(matches):

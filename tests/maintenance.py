@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -56,9 +57,6 @@ class FakeManager:
 
     def terminals(self, workspace=None):
         return []
-
-    def terminal_activity(self):
-        return [row["id"] for row in self.terminals()]
 
     def scope(self, kind, key=""):
         return set()
@@ -940,9 +938,18 @@ class MaintenanceTests(unittest.TestCase):
         other = "renormterm-other"
         unresolved = "renormterm-unresolved"
         self.manager.origin = lambda: current
-        self.manager.zellij_sessions = lambda **options: {
-            current: True, other: True, unresolved: True}
-        self.manager.socket.parent.mkdir(parents=True)
+        socket_root = Path("/var/tmp") / ("rt-zs-" + uuid.uuid4().hex[:8])
+        root = socket_root / "contract_version_1"
+        root.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, socket_root)
+        self.app.zellij_env = lambda make=True: {"ZELLIJ_SOCKET_DIR": str(socket_root)}
+        listeners = []
+        for name in (current, other, unresolved):
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(root / name))
+            listener.listen(8)
+            listeners.append(listener)
+        self.addCleanup(lambda: [listener.close() for listener in listeners])
         self.manager.store.mkdir(parents=True)
         current_path = self.app.HOME / "Data/project"
         other_path = self.base / "other-project"
@@ -1226,13 +1233,28 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse((self.app.RUNTIME_DATA / "tools/typst").exists())
         self.assertFalse((self.app.STATE / "clean-journal.json").exists())
 
+    @contextmanager
+    def running_workspace(self, name="renormterm-active"):
+        socket_root = Path("/var/tmp") / ("rt-zs-" + uuid.uuid4().hex[:8])
+        root = socket_root / "contract_version_1"
+        root.mkdir(parents=True)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(root / name))
+        listener.listen(32)
+        original = self.app.zellij_env
+        self.app.zellij_env = lambda make=True: {"ZELLIJ_SOCKET_DIR": str(socket_root)}
+        try:
+            yield
+        finally:
+            listener.close()
+            self.app.zellij_env = original
+            shutil.rmtree(socket_root)
+
     def test_running_workspace_blocks_private_cleanup(self):
         self.save_config()
         self.selection({})
         fake_tool(self.app.RUNTIME_DATA / "tools/pandoc/pandoc")
-        self.manager.socket.parent.mkdir(parents=True)
-        with patch.object(self.manager, "zellij_sessions",
-                          return_value={"renormterm-active": True}):
+        with self.running_workspace():
             plan = maintenance.plan_clean(self.app)
             maintenance.apply_clean(self.app, plan)
         private = [item for item in plan["items"] if item.get("kind") == "package"]
@@ -1325,8 +1347,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(any("selected for execution" in error
                             for error in explicit["errors"]))
         self.manager.socket.parent.mkdir(parents=True)
-        with patch.object(self.manager, "zellij_sessions",
-                          return_value={"renormterm-active": True}):
+        with self.running_workspace():
             maintenance.apply_clean(self.app, plan)
         for name in ("pyright", "marksman", "ruff"):
             self.assertTrue(self.deps().mason_owned(name))
@@ -1384,8 +1405,7 @@ class MaintenanceTests(unittest.TestCase):
         plan = maintenance.plan_mason_removal(self.app, ["marksman"])
         self.assertEqual(plan["errors"], [])
         self.manager.socket.parent.mkdir(parents=True)
-        with patch.object(self.manager, "zellij_sessions",
-                          return_value={"renormterm-active": True}):
+        with self.running_workspace():
             with self.assertRaisesRegex(RuntimeError, "Close running RenormTerm work"):
                 maintenance.apply_mason_removal(self.app, plan)
         self.assertTrue((self.app.RUNTIME_DATA / "mason/packages/marksman").is_dir())

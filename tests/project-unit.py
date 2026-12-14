@@ -9,6 +9,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -564,7 +565,7 @@ class WorkspaceRuntimeTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertFalse(rows[0]["available"])
 
-    def test_deployment_blockers_report_live_and_unverified_terminals(self):
+    def test_deployment_blockers_use_native_terminal_evidence_and_record_labels(self):
         import renorm_maintenance as maintenance
         from types import SimpleNamespace as NS
         name = self.names["attached"]
@@ -572,15 +573,18 @@ class WorkspaceRuntimeTests(unittest.TestCase):
         with self.manager.locked(write=True) as data:
             data["terminals"][identifier] = {"workspace": name, "name": "term",
                                              "default_name": "term", "name_auto": True, "created": 1}
-        app = NS(manager=lambda: self.manager, host=NS(MANAGED=False, DARWIN=False), CACHE=self.base / "cache")
-        with patch.object(self.manager, "tmux_available", return_value=False):
+        app = NS(manager=lambda: self.manager, host=NS(MANAGED=False, DARWIN=False),
+                 CACHE=self.base / "cache", APP="renormterm", HOME=self.base / "home",
+                 zellij_env=lambda _: {"ZELLIJ_SOCKET_DIR": str(self.base / "runtime")})
+        with patch.object(self.manager, "tmux_available", side_effect=AssertionError("tmux probed")):
             blockers = maintenance._uninstall_blockers(app)
-        self.assertTrue(any("tmux unavailable" in message for message in blockers), blockers)
-        with patch.object(self.manager, "tmux_available", return_value=True), \
-                patch.object(self.manager, "live", return_value={identifier: (False, False, 123, "/dev/tty", False)}), \
-                patch.object(self.manager, "scope", return_value={123}):
+        self.assertEqual(blockers, [])
+        app.host.MANAGED = True
+        with patch.object(self.manager, "zellij_sessions", return_value={}), \
+                patch.object(self.manager, "activity_scopes",
+                             return_value=(set(), {identifier}, False, False)):
             blockers = maintenance._uninstall_blockers(app)
-        self.assertTrue(any("is live" in message for message in blockers), blockers)
+        self.assertTrue(any("terminals: term" in message for message in blockers), blockers)
 
     def test_detach_requires_a_single_verified_client_and_leaves_records_untouched(self):
         name = self.names["attached"]
@@ -1129,7 +1133,7 @@ class ProjectTests(unittest.TestCase):
         with patch.object(self.manager, "capture", return_value="line one\nline two\n\n\n"):
             self.assertEqual(self.manager.history("a" * 32), "line one\nline two\n")
 
-    def test_resource_inspection_does_not_migrate_project_metadata(self):
+    def test_resource_inspection_does_not_migrate_or_treat_stale_records_as_live(self):
         import renorm_maintenance as maintenance
         name = self.manager.workspace_name(self.project)
         identifier = "f" * 32
@@ -1143,14 +1147,19 @@ class ProjectTests(unittest.TestCase):
         self.manager.write_json(layout, {"version": 3, "tabs": [["leaf", {"id": identifier}]], "files": []})
         index_before, layout_before = self.manager.index.read_bytes(), layout.read_bytes()
         app = SimpleNamespace(manager=lambda: self.manager, CACHE=self.base / "cache",
+                              APP="renormterm", HOME=self.base / "home",
+                              zellij_env=lambda _: {"ZELLIJ_SOCKET_DIR": str(self.base / "runtime")},
                               host=SimpleNamespace(MANAGED=False, DARWIN=False,
                                                    preview_ended=lambda pid: True))
-        with patch.object(self.manager, "tmux_available", return_value=False), \
-                patch.object(self.manager, "zellij_sessions", return_value={}):
+        with patch.object(self.manager, "live", side_effect=AssertionError("tmux executed")), \
+                patch.object(self.manager, "tmux_available", side_effect=AssertionError("tmux probed")), \
+                patch.object(self.manager, "zellij_sessions", side_effect=RuntimeError("unverified")):
             report = maintenance.activity(app)
             blockers = maintenance._uninstall_blockers(app)
-        self.assertEqual(report["terminals"], [identifier])
-        self.assertTrue(any("tmux unavailable" in message for message in blockers), blockers)
+        self.assertEqual(report["terminals"], [])
+        self.assertEqual(report["operations"], [])
+        self.assertFalse(report["unknown"])
+        self.assertEqual(blockers, [])
         self.assertEqual(self.manager.index.read_bytes(), index_before)
         self.assertEqual(layout.read_bytes(), layout_before)
 
@@ -1170,42 +1179,222 @@ class ProjectTests(unittest.TestCase):
         self.manager.migrate()
         self.assertEqual(json.loads(self.manager.index.read_text())["version"], 3)
 
-    def test_deployment_blockers_fall_back_when_zellij_is_unverified(self):
+    def activity_app(self, **host):
+        values = {"MANAGED": False, "DARWIN": False,
+                  "preview_ended": lambda pid: True}
+        values.update(host)
+        return SimpleNamespace(manager=lambda: self.manager, CACHE=self.base / "cache",
+                               APP="renormterm", HOME=self.base / "home",
+                               zellij_env=lambda make=True: self.manager.app.zellij_env(False),
+                               host=SimpleNamespace(**values))
+
+    def zellij_socket(self, name, root=None):
+        root = root or Path(self.manager.app.zellij_env(False)["ZELLIJ_SOCKET_DIR"]) / "contract_version_1"
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / name
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(path))
+        listener.listen(8)
+        self.addCleanup(listener.close)
+        return path
+
+    def test_deployment_gate_passes_empty_or_stale_installations(self):
         import renorm_maintenance as maintenance
+        import renorm_managed
         self.manager.private(self.manager.store)
+        name = self.manager.workspace_name(self.project)
+        identifier = "e" * 32
         self.manager.write_json(self.manager.index, {
-            "version": 3, "workspaces": {}, "terminals": {}})
-        self.manager.socket.parent.mkdir(parents=True, exist_ok=True)
-        app = SimpleNamespace(manager=lambda: self.manager, CACHE=self.base / "cache",
-                              host=SimpleNamespace(MANAGED=False, DARWIN=False,
-                                                   preview_ended=lambda pid: True))
-        with patch.object(self.manager, "zellij_sessions",
-                          side_effect=RuntimeError("compatibility not checked")), \
-                patch.object(maintenance, "_fallback_sessions", return_value={}):
-            blockers = maintenance._uninstall_blockers(app)
-        self.assertEqual(blockers, [])
+            "version": 3, "workspaces": {name: {"path": str(self.project)}},
+            "terminals": {identifier: {"workspace": name, "name": "term",
+                                       "default_name": "term", "name_auto": True,
+                                       "created": 1}},
+        })
+        root = Path(self.manager.app.zellij_env(False)["ZELLIJ_SOCKET_DIR"])
+        root.mkdir(parents=True, exist_ok=True)
+        stale = root / "stale-session"
+        stale_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale_listener.bind(str(stale))
+        stale_listener.close()
+        before = self.manager.index.read_bytes()
+        app = self.activity_app()
+        with patch.object(self.manager, "live", side_effect=AssertionError("tmux executed")), \
+                patch.object(self.manager, "tmux_available", side_effect=AssertionError("tmux probed")), \
+                patch.object(self.manager, "zellij_sessions", side_effect=RuntimeError("unverified")):
+            report = maintenance.activity(app)
+            renorm_managed.check_inactive(app, maintenance)
+        self.assertEqual(report["sessions"], [])
+        self.assertEqual(report["terminals"], [])
+        self.assertFalse(report["unknown"])
+        self.assertEqual(self.manager.index.read_bytes(), before)
 
-        with patch.object(self.manager, "zellij_sessions",
-                          side_effect=RuntimeError("compatibility not checked")), \
-                patch.object(maintenance, "_fallback_sessions", return_value=None):
-            blockers = maintenance._uninstall_blockers(app)
-        self.assertTrue(any("Could not verify active RenormTerm sessions" in message
-                            for message in blockers), blockers)
-
-    def test_macos_owner_backend_blocks_deployment_without_records_or_socket(self):
+    def test_live_zellij_socket_blocks_with_an_opaque_session_id(self):
         import renorm_maintenance as maintenance
         self.manager.private(self.manager.store)
         self.manager.write_json(self.manager.index, {"version": 3, "workspaces": {}, "terminals": {}})
-        self.manager.socket = self.base / "absent-tmux"
-        app = SimpleNamespace(manager=lambda: self.manager, CACHE=self.base / "cache",
-                              host=SimpleNamespace(MANAGED=False, DARWIN=True,
-                                                   preview_ended=lambda pid: True))
-        with patch.object(self.manager, "tmux_available", return_value=True), \
-                patch.object(self.manager, "zellij_sessions", return_value={}), \
-                patch.object(self.manager, "scope",
-                             side_effect=lambda kind, key="": None if kind == "backend" else set()):
+        self.zellij_socket("0123456789ab")
+        app = self.activity_app()
+        with patch.object(self.manager, "zellij_sessions", side_effect=RuntimeError("unverified")):
+            report = maintenance.activity(app)
             blockers = maintenance._uninstall_blockers(app)
-        self.assertTrue(any("unverified" in message for message in blockers), blockers)
+        self.assertEqual(report["sessions"], ["0123456789ab"])
+        self.assertTrue(blockers, blockers)
+        self.assertIn("0123456789ab", blockers[0])
+
+    def test_live_tmux_backend_without_records_blocks(self):
+        import renorm_maintenance as maintenance
+        self.manager.private(self.manager.store)
+        self.manager.write_json(self.manager.index, {"version": 3, "workspaces": {}, "terminals": {}})
+        self.manager.socket = self.base / "runtime/tmux"
+        self.manager.socket.parent.mkdir(parents=True, exist_ok=True)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(self.manager.socket))
+        listener.listen(8)
+        self.addCleanup(listener.close)
+        app = self.activity_app()
+        with patch.object(self.manager, "zellij_sessions", return_value={}), \
+                patch.object(self.manager, "tmux_available", return_value=False), \
+                patch.object(self.manager, "live", side_effect=AssertionError("tmux executed")):
+            report = maintenance.activity(app)
+            blockers = maintenance._uninstall_blockers(app)
+        self.assertEqual(report["terminals"], ["private backend"])
+        self.assertTrue(blockers, blockers)
+        self.assertIn("private backend", blockers[0])
+
+    def test_pending_workspace_operation_and_live_preview_block(self):
+        import renorm_maintenance as maintenance
+        name = self.manager.workspace_name(self.project)
+        identifier = "12345"
+        self.manager.private(self.manager.store)
+        self.manager.write_json(self.manager.index, {
+            "version": 3,
+            "workspaces": {name: {"path": str(self.project), "operation": "close"}},
+            "terminals": {},
+        })
+        preview = self.base / "cache" / "preview" / identifier
+        preview.mkdir(parents=True, exist_ok=True)
+        app = self.activity_app(preview_ended=lambda pid: False)
+        with patch.object(self.manager, "zellij_sessions", return_value={}):
+            report = maintenance.activity(app)
+            blockers = maintenance._uninstall_blockers(app)
+        self.assertEqual(report["operations"], [name])
+        self.assertEqual(report["previews"], [str(preview)])
+        self.assertTrue(blockers, blockers)
+        self.assertIn("operations:", blockers[0])
+        self.assertIn("previews: 1", blockers[0])
+        self.assertIn(name, blockers[0])
+
+    def test_confirmed_activity_survives_an_unrelated_probe_failure(self):
+        import renorm_maintenance as maintenance
+        self.manager.private(self.manager.store)
+        self.manager.write_json(self.manager.index, {"version": 3, "workspaces": {}, "terminals": {}})
+        root = Path(self.manager.app.zellij_env(False)["ZELLIJ_SOCKET_DIR"])
+        self.zellij_socket("abcdef123456", root / "contract_version_1")
+        unsafe = root / "contract_version_2"
+        unsafe.symlink_to(self.base / "outside")
+        app = self.activity_app()
+        with patch.object(self.manager, "zellij_sessions", side_effect=RuntimeError("unverified")):
+            report = maintenance.activity(app)
+            blockers = maintenance._uninstall_blockers(app)
+        self.assertEqual(report["sessions"], ["abcdef123456"])
+        self.assertTrue(report["unknown"])
+        self.assertTrue(blockers, blockers)
+        self.assertIn("abcdef123456", blockers[0])
+        self.assertIn("unverified process state", blockers[0])
+
+    def test_unreadable_client_state_blocks_as_unknown(self):
+        import renorm_maintenance as maintenance
+        self.manager.private(self.manager.store)
+        self.manager.write_json(self.manager.index, {"version": 3, "workspaces": {}, "terminals": {}})
+        outside = self.base / "outside-clients"
+        outside.mkdir()
+        self.manager.clients_dir.parent.mkdir(parents=True, exist_ok=True)
+        self.manager.clients_dir.symlink_to(outside)
+        app = self.activity_app()
+        with patch.object(self.manager, "zellij_sessions", return_value={}):
+            report = maintenance.activity(app)
+            blockers = maintenance._uninstall_blockers(app)
+        self.assertTrue(report["unknown"])
+        self.assertTrue(blockers, blockers)
+        self.assertIn("unverified process state", blockers[0])
+
+    def test_scope_activity_includes_descendants_and_orphan_scopes(self):
+        proc = self.base / "proc"
+        workspace = "renormterm-abc123def456"
+        terminal = "a" * 32
+        tag = self.manager.tag
+        root = f"/user.slice/renorm-{tag}-"
+        entries = {
+            "10": f"0::/{root}workspace-{workspace}.scope/child.scope",
+            "11": f"0::/{root}terminal-{terminal}.scope",
+            "12": f"0::/{root}backend.scope",
+            "13": "0::/user.slice/unrelated.scope",
+        }
+        for pid, cgroup in entries.items():
+            (proc / pid).mkdir(parents=True)
+            (proc / pid / "cgroup").write_text(cgroup + "\n")
+        with patch("renorm_linux.Path", lambda value: proc if value == "/proc" else Path(value)):
+            workspaces, terminals, backend, unknown = self.manager.activity_scopes()
+        self.assertEqual(workspaces, {workspace})
+        self.assertEqual(terminals, {terminal})
+        self.assertTrue(backend)
+        self.assertFalse(unknown)
+
+    def test_scope_activity_ignores_unreadable_unrelated_processes(self):
+        proc = self.base / "proc"
+        (proc / "20").mkdir(parents=True)
+        (proc / "20" / "cgroup").mkdir()
+        with patch("renorm_linux.Path", lambda value: proc if value == "/proc" else Path(value)), \
+                patch("renorm_linux.os.getuid", return_value=os.getuid() + 1):
+            self.assertEqual(self.manager.activity_scopes(), (set(), set(), False, False))
+        with patch("renorm_linux.Path", lambda value: proc if value == "/proc" else Path(value)):
+            self.assertTrue(self.manager.activity_scopes()[3])
+
+    def test_macos_owner_evidence_blocks_survives_staleness_and_reports_pending(self):
+        import renorm_maintenance as maintenance
+        from renorm_macos import DarwinManager
+
+        def fixture(record):
+            manager = DarwinManager(self.manager.app)
+            manager.__dict__["boot"] = "boot-a"
+            manager.socket = self.base / "owner/tmux"
+            manager.socket.parent.mkdir(parents=True, exist_ok=True)
+            owner = manager.socket.parent / "tmux-owner.json"
+            owner.write_text(json.dumps(record))
+            manager.private(manager.store)
+            manager.write_json(manager.index, {"version": 3, "workspaces": {}, "terminals": {}})
+            app = SimpleNamespace(manager=lambda: manager, CACHE=self.base / "cache",
+                                  APP="renormterm", HOME=self.base / "home",
+                                  zellij_env=lambda make=True: manager.app.zellij_env(False),
+                                  host=SimpleNamespace(MANAGED=False, DARWIN=True,
+                                                       preview_ended=lambda pid: True))
+            before = (manager.index.read_bytes(), owner.read_bytes())
+            with patch.object(manager, "zellij_sessions", return_value={}):
+                report = maintenance.activity(app)
+                blockers = maintenance._uninstall_blockers(app)
+            self.assertEqual((manager.index.read_bytes(), owner.read_bytes()), before)
+            return report, blockers
+
+        process = DarwinManager.client_process(os.getpid())
+        report, blockers = fixture({"boot": "boot-a", "pid": os.getpid(),
+                                    "start": process.start})
+        self.assertEqual(report["terminals"], ["private backend"])
+        self.assertTrue(blockers, blockers)
+
+        report, blockers = fixture({"boot": "different", "pid": os.getpid(),
+                                    "start": process.start})
+        self.assertEqual(report["terminals"], [])
+        self.assertEqual(blockers, [])
+
+        report, blockers = fixture({"boot": "boot-a", "pid": os.getpid(),
+                                    "start": "reused"})
+        self.assertEqual(report["terminals"], [])
+        self.assertEqual(blockers, [])
+
+        report, blockers = fixture({"boot": "boot-a", "pending": True})
+        self.assertTrue(report["unknown"])
+        self.assertTrue(blockers, blockers)
+        self.assertIn("unverified process state", blockers[0])
 
     def test_darwin_stop_revalidates_its_target_under_the_index_lock(self):
         from contextlib import contextmanager

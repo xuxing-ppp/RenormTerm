@@ -66,21 +66,37 @@ class DarwinManager(Manager):
     def scoped(self, kind, key=None):
         return []
 
-    def scope(self, kind, key=None):
-        if kind == "backend" and not self.socket.is_symlink():
-            record = self.read_json(self.socket.parent / "tmux-owner.json")
-            if record and record.get("boot") == self.boot:
-                if record.get("pending"):
-                    return None
-                try:
-                    process = self.client_process(record["pid"])
-                    if process.start == record["start"] and process.state != "Z":
-                        return None
-                except ProcessLookupError:
-                    pass
-            elif not record and self.socket.exists():
+    def backend_owner(self):
+        """Return whether tmux-owner.json proves a live private backend.
+
+        ``True`` is a matching live owner, ``False`` is verified stale evidence
+        and ``None`` means ownership is pending or cannot be verified.
+        """
+        if self.socket.is_symlink():
+            return None
+        record = self.read_json(self.socket.parent / "tmux-owner.json")
+        if record is None:
+            return None if self.socket.exists() else False
+        if not isinstance(record, dict) or not record or not isinstance(record.get("boot"), str):
+            return None
+        try:
+            if record.get("boot") != self.boot:
+                return False
+            if record.get("pending"):
                 return None
-            return set()
+            process = self.client_process(record["pid"])
+            if process.start == record["start"] and process.state != "Z":
+                return True
+        except ProcessLookupError:
+            return False
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            return None
+        return False
+
+    def scope(self, kind, key=None):
+        if kind == "backend":
+            owner = self.backend_owner()
+            return None if owner is not False else set()
         return None
 
     def tmux(self, *args, start=False):

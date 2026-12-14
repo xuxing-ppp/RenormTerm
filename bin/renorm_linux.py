@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import subprocess as sp
@@ -81,6 +82,49 @@ def scope_processes(self, kind, key=""):
         if any(line.rstrip("/").endswith(marker) for line in lines):
             members.add(int(entry.name))
     return members
+
+
+def activity_scopes(self):
+    """Return live workspace, terminal and backend scopes from one /proc pass.
+
+    Descendant cgroups and scopes without an index record are included. Only an
+    unreadable cgroup owned by this user makes the result unknown, so unrelated
+    processes cannot block maintenance.
+    """
+    pattern = re.compile(
+        re.escape(f"renorm-{self.tag}-")
+        + r"(?:(workspace|terminal)(?:-([^/]+))?|(backend))\.scope(?:/|$)")
+    workspaces, terminals, backend, unknown = set(), set(), False, False
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return workspaces, terminals, backend, True
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            lines = (entry / "cgroup").read_text().splitlines()
+        except (FileNotFoundError, ProcessLookupError, NotADirectoryError):
+            continue
+        except (OSError, ValueError):
+            # An unreadable cgroup from another user cannot belong to this
+            # deployment; same-user evidence may be relevant and stays unknown.
+            try:
+                if entry.stat().st_uid == os.getuid():
+                    unknown = True
+            except OSError:
+                pass
+            continue
+        for line in lines:
+            for match in pattern.finditer(line):
+                kind, key = match.group(1), match.group(2)
+                if kind == "workspace" and key:
+                    workspaces.add(key)
+                elif kind == "terminal" and key:
+                    terminals.add(key)
+                else:
+                    backend = True
+    return workspaces, terminals, backend, unknown
 
 
 def scope(self, kind, key=""):

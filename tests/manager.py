@@ -1307,7 +1307,14 @@ Keep manually installed Mason packages: ruff
         ui._duplicate_results[ui._duplicate_candidate_key(deps, "nvim", bad)] = {
             "ok": False, "error": "behavioral check failed"}
         blocks = ui._maintenance_duplicates_blocks()
-        cells = [row["cells"] for row in blocks if row.get("type") == "table_row"]
+        rows = [row for row in blocks if row.get("type") == "table_row"]
+        cells = [row["cells"] for row in rows]
+        self.assertEqual(cells[0][0], "nvim")
+        self.assertEqual(cells[1][0], "")
+        self.assertEqual(cells[2][0], "")
+        self.assertIsNotNone(rows[0].get("payload"))
+        self.assertIsNone(rows[1].get("payload"))
+        self.assertIsNone(rows[2].get("payload"))
         self.assertEqual(cells[0][3], "Active")
         self.assertEqual(cells[0][4], "Compatible")
         self.assertEqual(cells[1][3], "Inactive")
@@ -2030,7 +2037,43 @@ Keep manually installed Mason packages: ruff
                 for source, path in candidates]}]}
         return ui
 
-    def test_duplicate_rows_have_distinct_keyboard_identities(self):
+    def test_duplicate_rows_select_one_per_tool_and_open_detail(self):
+        private = self.base / "private/nvim"
+        shared = self.base / "shared/nvim"
+        other = self.base / "shared/rg"
+        for path in (private, shared, other):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\nexit 0\n")
+            path.chmod(0o755)
+        ui = self._duplicate_page([("private", str(private)), ("shared", str(shared))])
+        ui._inventory = lambda: {"duplicates": [
+            {"name": "nvim", "candidates": [
+                {"path": str(private), "source": "private", "backend": "Mason",
+                 "active": False, "version": "v", "error": ""},
+                {"path": str(shared), "source": "shared", "backend": "External",
+                 "active": True, "version": "v", "error": ""}]},
+            {"name": "rg", "candidates": [
+                {"path": str(other), "source": "shared", "backend": "External",
+                 "active": True, "version": "v", "error": ""}]}]}
+        blocks = ui._section_rows()
+        rows = [block for block in blocks if block.get("type") == "table_row"]
+        self.assertEqual([row["cells"][0] for row in rows], ["nvim", "", "rg"])
+        packages = [row for row in rows
+                    if (row.get("payload") or {}).get("kind") == "package"]
+        self.assertEqual([row["payload"]["name"] for row in packages], ["nvim", "rg"])
+        ids = [ui._block_id(block) for block in packages]
+        self.assertEqual(len(set(ids)), 2)
+
+        ui._draw()
+        first = ui._block_id(ui._rows()[ui._current_state()["index"]])
+        ui._handle("j")
+        ui._draw()
+        second = ui._block_id(ui._rows()[ui._current_state()["index"]])
+        self.assertNotEqual(second, first)
+        ui._activate_current()
+        self.assertEqual(ui.detail, {"kind": "package", "name": "rg"})
+
+    def test_duplicate_mouse_ignores_continuation_copies(self):
         private = self.base / "private/nvim"
         shared = self.base / "shared/nvim"
         for path in (private, shared):
@@ -2038,36 +2081,22 @@ Keep manually installed Mason packages: ruff
             path.write_text("#!/bin/sh\nexit 0\n")
             path.chmod(0o755)
         ui = self._duplicate_page([("private", str(private)), ("shared", str(shared))])
-        blocks = ui._section_rows()
-        ids = [ui._block_id(block) for block in blocks
-               if (block.get("payload") or {}).get("kind") == "package"]
-        self.assertEqual(len(ids), 2)
-        self.assertEqual(len(set(ids)), 2)
-
         ui._draw()
-        state = ui._current_state()
-        first = ui._block_id(ui._rows()[state["index"]])
-        ui._handle("j")
-        ui._draw()
-        second = ui._block_id(ui._rows()[ui._current_state()["index"]])
-        self.assertNotEqual(second, first)
-        ui._handle("j")
-        ui._draw()
-        action = ui._rows()[ui._current_state()["index"]]
-        self.assertEqual(ui._block_id(action)[:3],
-                         ("action", "maintenance-action", "duplicates-validate"))
-        ui._handle(curses.KEY_UP)
-        ui._draw()
-        self.assertEqual(ui._block_id(ui._rows()[ui._current_state()["index"]]),
-                         second)
-        ui._handle(curses.KEY_END)
-        ui._draw()
-        self.assertEqual(ui._block_id(ui._rows()[ui._current_state()["index"]])[:3],
-                         ("action", "maintenance-action", "duplicates-validate"))
-        ui._handle(curses.KEY_HOME)
-        ui._draw()
-        self.assertEqual(ui._block_id(ui._rows()[ui._current_state()["index"]]),
-                         first)
+        rows = ui._rows()
+        selectable = next(index for index, row in enumerate(rows)
+                          if (row.get("payload") or {}).get("kind") == "package")
+        continuation = next(index for index, row in enumerate(rows)
+                            if row.get("type") == "table_row" and row["cells"][0] == "")
+        before = ui._current_state().get("index")
+        y = next(y for y, index in ui._row_positions.items() if index == continuation)
+        ui._get_mouse = lambda: (0, 40, y, 0, curses.BUTTON1_CLICKED)
+        ui._mouse()
+        self.assertEqual(ui._current_state().get("index"), before)
+        self.assertIsNone(ui.detail)
+        y = next(y for y, index in ui._row_positions.items() if index == selectable)
+        ui._get_mouse = lambda: (0, 40, y, 0, curses.BUTTON1_CLICKED)
+        ui._mouse()
+        self.assertEqual(ui.detail, {"kind": "package", "name": "nvim"})
 
     def test_duplicate_keyboard_navigation_reaches_cancel(self):
         private = self.base / "private/nvim"

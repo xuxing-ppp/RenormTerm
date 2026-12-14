@@ -941,25 +941,27 @@ def _status(context, *, include_python=True):
     return _json(report)
 
 
-def _workspace_registry(manager):
-    """Read the existing workspace registry without creating another one."""
+def _manager_index(manager):
+    """Read the existing project index once without creating a missing store."""
+    empty = {"workspaces": {}, "terminals": {}, "operations": []}
     store = getattr(manager, "store", None)
-    if store is None:
-        return {}
-    index = Path(store) / "index.json"
+    if store is None or not os.path.lexists(store):
+        return empty, False
     try:
-        data = json.loads(index.read_text())
-    except (OSError, ValueError):
-        return {}
-    workspaces = data.get("workspaces") if isinstance(data, dict) else None
-    if not isinstance(workspaces, dict):
-        return {}
-    result = {}
-    for session, record in workspaces.items():
-        path = record.get("path") if isinstance(record, dict) else None
-        if isinstance(path, str) and path:
-            result[session] = path
-    return result
+        with manager.locked() as data:
+            workspaces = data.get("workspaces") or {}
+            terminals = data.get("terminals") or {}
+            registry = {name: record.get("path") for name, record in workspaces.items()
+                        if isinstance(record, dict) and isinstance(record.get("path"), str)
+                        and record["path"]}
+            records = {identifier: dict(record) for identifier, record in terminals.items()
+                       if isinstance(record, dict)}
+            operations = [name for name, record in workspaces.items()
+                          if isinstance(record, dict) and record.get("operation")]
+    except (OSError, RuntimeError, ValueError, AttributeError, TypeError, KeyError):
+        return empty, True
+    return {"workspaces": registry, "terminals": records,
+            "operations": operations}, False
 
 
 def _display_project_path(app, value):
@@ -975,12 +977,7 @@ def _display_project_path(app, value):
     return str(path)
 
 
-def _session_labels(app, manager, sessions):
-    registry = _workspace_registry(manager)
-    try:
-        origin = manager.origin()
-    except (OSError, RuntimeError, AttributeError):
-        origin = None
+def _session_labels(app, registry, origin, sessions):
     labels, details = [], []
     for session in sessions:
         path = registry.get(session)
@@ -1010,105 +1007,172 @@ def _session_endpoint_live(path):
         return None
 
 
-def _socket_sessions(app):
-    """Return (session states, verifiable) from private Zellij endpoints."""
-    root = Path(app.zellij_env(False)["ZELLIJ_SOCKET_DIR"])
-    states = {}
+def _endpoint_state(path):
+    """Return (live, unknown) for one Unix socket endpoint."""
     try:
-        if root.is_symlink() or not root.is_dir():
-            return {}, not root.exists()
-        entries = list(root.rglob("*"))
+        info = path.lstat()
+    except FileNotFoundError:
+        return False, False
     except OSError:
-        return {}, False
-    verifiable = True
-    for path in entries:
-        try:
-            info = path.lstat()
-        except OSError:
-            continue
-        if not stat.S_ISSOCK(info.st_mode) or not path.name.startswith(app.APP + "-"):
-            continue
-        live = _session_endpoint_live(path)
-        if live is None:
-            verifiable = False
-            continue
-        states[path.name] = states.get(path.name, False) or live
-    return states, verifiable
+        return False, True
+    if not stat.S_ISSOCK(info.st_mode):
+        return False, True
+    live = _session_endpoint_live(path)
+    return bool(live), live is None
 
 
-def _fallback_sessions(app, manager):
-    """Infer workspace activity when the Zellij client cannot be executed."""
+_ZELLIJ_INFRASTRUCTURE = {"api", "web_server_bus"}
+
+
+def _zellij_sockets(root):
+    """Return (session states, unknown) from direct Zellij session sockets."""
+    states, unknown = {}, False
     try:
-        data = manager.read_json(manager.index) or {}
-    except (OSError, ValueError, TypeError):
-        return None
-    workspaces = data.get("workspaces") if isinstance(data, dict) else None
-    if not isinstance(workspaces, dict):
-        return None
-    sockets, verifiable = _socket_sessions(app)
-    result = {}
-    unknown = not verifiable
-    for name in workspaces:
-        clients = manager.client_records(name)
-        scope = manager.scope("workspace", name)
-        if scope is None:
-            scope_live = False
+        entries = list(root.iterdir())
+    except OSError:
+        return states, True
+    directories = [root]
+    for entry in entries:
+        if not entry.name.startswith("contract_version_"):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                unknown = True
+                continue
+        except OSError:
             unknown = True
-        else:
-            scope_live = bool(scope)
-        live = bool(clients) or scope_live or sockets.get(name) is True
-        if live:
-            result[name] = True
-        elif name in sockets or verifiable:
-            result[name] = False
-        else:
+            continue
+        directories.append(entry)
+    for directory in directories:
+        try:
+            children = list(directory.iterdir())
+        except OSError:
             unknown = True
-    for name, live in sockets.items():
-        if name not in result:
-            result[name] = live
-    return None if unknown else result
+            continue
+        for path in children:
+            if path.name in _ZELLIJ_INFRASTRUCTURE or path.name.startswith("."):
+                continue
+            try:
+                info = path.lstat()
+            except OSError:
+                unknown = True
+                continue
+            if not stat.S_ISSOCK(info.st_mode):
+                continue
+            live = _session_endpoint_live(path)
+            if live is None:
+                unknown = True
+            elif live:
+                states[path.name] = True
+            else:
+                states.setdefault(path.name, False)
+    return states, unknown
+
+
+def _zellij_activity(app):
+    """Read direct Zellij session sockets without executing any client."""
+    root = Path(app.zellij_env(False)["ZELLIJ_SOCKET_DIR"])
+    try:
+        if root.is_symlink() or (root.exists() and not root.is_dir()):
+            return {}, True
+        if not root.exists():
+            return {}, False
+    except OSError:
+        return {}, True
+    return _zellij_sockets(root)
+
+
+def _terminal_label(records, identifier):
+    record = records.get(identifier) or {}
+    return record.get("name") or identifier
+
+
+def _tmux_terminals(manager, records):
+    """Return (labels, unknown) from bounded private tmux socket evidence."""
+    control = getattr(manager, "socket", None)
+    if control is None:
+        return [], False
+    live, unknown = _endpoint_state(control)
+    if not live:
+        return [], unknown
+    labels = [_terminal_label(records, identifier) for identifier in sorted(records)]
+    return labels or ["private backend"], unknown
+
+
+def _platform_activity(app, manager, records):
+    """Return (workspace sessions, terminal labels, unknown) from host evidence."""
+    sessions, terminals, unknown = set(), [], False
+    if app.host.DARWIN and hasattr(manager, "backend_owner"):
+        try:
+            owner = manager.backend_owner()
+        except (OSError, RuntimeError, ValueError, AttributeError):
+            owner = None
+        if owner is None:
+            unknown = True
+        elif owner:
+            terminals.append("private backend")
+    elif app.host.MANAGED and hasattr(manager, "activity_scopes"):
+        try:
+            workspaces, identifiers, backend, uncertain = manager.activity_scopes()
+        except (OSError, RuntimeError, ValueError, AttributeError):
+            workspaces, identifiers, backend, uncertain = set(), set(), False, True
+        sessions.update(workspaces)
+        terminals.extend(_terminal_label(records, identifier)
+                          for identifier in sorted(identifiers))
+        if backend:
+            terminals.append("private backend")
+        unknown = uncertain
+    return sessions, terminals, unknown
 
 
 def activity(app):
-    return _activity(app)
-
-
-def _activity(app):
     """Describe running components without changing them."""
     manager = app.manager()
     result = {"sessions": [], "terminals": [], "previews": [],
-              "workspaces": [], "unknown": False}
+              "workspaces": [], "operations": [], "unknown": False}
+    snapshot, index_unknown = _manager_index(manager)
+    result["operations"] = snapshot["operations"]
+    result["unknown"] |= index_unknown
     try:
-        sessions = (manager.zellij_sessions(make_runtime=False)
-                    if manager.socket.parent.exists() else {})
-    except (OSError, RuntimeError, sp.SubprocessError):
-        sessions = None
-    if sessions is None:
-        sessions = _fallback_sessions(app, manager)
-    if sessions is None:
-        result["unknown"] = True
-    else:
-        result["sessions"] = sorted(name for name, live in sessions.items() if live)
-        _labels, result["workspaces"] = _session_labels(
-            app, manager, result["sessions"])
-    if manager.store.exists():
+        snapshot_method = getattr(manager, "client_snapshot", None)
+        if snapshot_method is None:
+            clients, client_unknown = {}, False
+        else:
+            clients, client_unknown = snapshot_method()
+    except (OSError, RuntimeError, ValueError, AttributeError):
+        clients, client_unknown = {}, True
+    result["unknown"] |= client_unknown
+
+    sessions, session_unknown = _zellij_activity(app)
+    result["unknown"] |= session_unknown
+    states = dict(sessions)
+    for name in clients:
+        states[name] = True
+    scope_sessions, terminals, scope_unknown = _platform_activity(
+        app, manager, snapshot["terminals"])
+    for name in scope_sessions:
+        states[name] = True
+    result["unknown"] |= scope_unknown
+
+    tmux_terminals, tmux_unknown = _tmux_terminals(manager, snapshot["terminals"])
+    result["unknown"] |= tmux_unknown
+    for label in (*terminals, *tmux_terminals):
+        if label not in result["terminals"]:
+            result["terminals"].append(label)
+
+    result["sessions"] = sorted(name for name, live in states.items() if live)
+    try:
+        origin = manager.origin(snapshot["workspaces"])
+    except TypeError:
         try:
-            terminals = manager.terminal_activity()
-            if terminals is None:
-                result["unknown"] = True
-            else:
-                result["terminals"] = terminals
-        except (OSError, RuntimeError, sp.SubprocessError):
-            result["unknown"] = True
-    if app.host.MANAGED or app.host.DARWIN:
-        try:
-            members = manager.scope("backend")
-            if members is None:
-                result["unknown"] = True
-            elif members != set():
-                result["terminals"].append("private backend")
-        except (OSError, RuntimeError, sp.SubprocessError):
-            result["unknown"] = True
+            origin = manager.origin()
+        except (OSError, RuntimeError, AttributeError):
+            origin = None
+    except (OSError, RuntimeError, AttributeError):
+        origin = None
+    _labels, result["workspaces"] = _session_labels(
+        app, snapshot["workspaces"], origin, result["sessions"])
+
     previews = [app.CACHE / "preview"]
     workspaces = app.CACHE / "workspaces"
     if workspaces.is_dir() and not workspaces.is_symlink():
@@ -1131,35 +1195,47 @@ def _activity(app):
 
 
 def _active(activity_result, include_previews=True):
-    return bool(activity_result["sessions"] or activity_result["terminals"]
-                or activity_result["unknown"]
-                or (include_previews and activity_result["previews"]))
+    return bool(activity_result.get("sessions") or activity_result.get("terminals")
+                or activity_result.get("operations")
+                or activity_result.get("unknown")
+                or (include_previews and activity_result.get("previews")))
 
 
 def _activity_message(activity_result):
     parts = []
     workspaces = activity_result.get("workspaces") or []
-    if workspaces:
+    known = {item.get("session") for item in workspaces if item.get("path")}
+    labeled = [item for item in workspaces if item.get("path")]
+    if labeled:
         labels = []
-        for item in workspaces:
+        for item in labeled:
             path = item.get("path")
-            if path:
-                label = item.get("display") or path
-                if item.get("current") and not label.endswith(" (Current)"):
-                    label += " (Current)"
-            else:
-                label = item.get("session")
+            label = item.get("display") or path
+            if item.get("current") and not label.endswith(" (Current)"):
+                label += " (Current)"
             labels.append(label)
         parts.append("workspaces: " + ", ".join(labels))
+    operations = activity_result.get("operations") or []
+    if operations:
+        labels = []
+        for item in operations:
+            if isinstance(item, dict):
+                label = item.get("workspace") or "workspace"
+                if item.get("operation"):
+                    label += f" ({item['operation']})"
+            else:
+                label = str(item)
+            labels.append(label)
+        parts.append("operations: " + ", ".join(labels))
     known = {item.get("session") for item in workspaces if item.get("path")}
-    unresolved = [name for name in activity_result["sessions"] if name not in known]
+    unresolved = [name for name in activity_result.get("sessions") or [] if name not in known]
     if unresolved:
         parts.append("sessions: " + ", ".join(unresolved))
-    if activity_result["terminals"]:
+    if activity_result.get("terminals"):
         parts.append("terminals: " + ", ".join(activity_result["terminals"]))
-    if activity_result["previews"]:
+    if activity_result.get("previews"):
         parts.append("previews: " + str(len(activity_result["previews"])))
-    if activity_result["unknown"]:
+    if activity_result.get("unknown"):
         parts.append("unverified process state")
     return "; ".join(parts)
 
@@ -3677,90 +3753,8 @@ def print_clean(plan):
 
 
 def _uninstall_blockers(app):
-    return _uninstall_blockers_impl(app)
-
-
-def _uninstall_blockers_impl(app):
-    control = app.manager()
-    messages = []
-    if os.path.lexists(control.store):
-        try:
-            with control.locked() as state:
-                records = dict(state["terminals"])
-                active = [name for name, record in state["workspaces"].items()
-                          if record.get("operation")]
-                workspaces = list(state["workspaces"])
-            messages.extend(f"workspace '{name}' has an active operation" for name in active)
-            if records and not control.tmux_available():
-                messages.append("persistent terminal state is unverified (tmux unavailable)")
-            else:
-                if records or control.socket.exists():
-                    live = control.live()
-                elif app.host.MANAGED or app.host.DARWIN:
-                    # macOS records a live server in tmux-owner.json even when
-                    # the socket is gone; Linux uses the backend scope.
-                    members = control.scope("backend")
-                    live = None if members is None else control.live() if members else {}
-                else:
-                    live = {}
-                if live is None:
-                    messages.append("persistent terminal state is unverified")
-                else:
-                    for identifier, record in sorted(records.items()):
-                        row = live.get(identifier)
-                        if row:
-                            messages.append(
-                                f"persistent terminal '{record.get('name', identifier)}' "
-                                f"(workspace '{record['workspace']}', id={identifier}) is live")
-                            continue
-                        if app.host.DARWIN:
-                            continue
-                        scope = control.scope("terminal", identifier)
-                        if scope is None:
-                            messages.append(
-                                f"persistent terminal '{record.get('name', identifier)}' "
-                                f"(workspace '{record['workspace']}', id={identifier}) state is unverified")
-                        elif scope != set():
-                            messages.append(
-                                f"persistent terminal '{record.get('name', identifier)}' "
-                                f"(workspace '{record['workspace']}', id={identifier}) still has processes")
-                    orphans = set(live) - set(records)
-                    if orphans:
-                        messages.append(f"unverified private terminal backend: {len(orphans)} session(s)")
-            if app.host.MANAGED:
-                for name in workspaces:
-                    if control.scope("workspace", name) != set():
-                        messages.append(f"workspace '{name}' has an active process or unverified scope")
-        except (OSError, RuntimeError, sp.SubprocessError, AttributeError):
-            messages.append("persistent terminal state is unverified")
-    elif control.socket.exists():
-        try:
-            live = control.live()
-            if live is None:
-                messages.append("persistent terminal state is unverified")
-            elif live:
-                messages.append(f"private terminal backend has {len(live)} live session(s)")
-        except (OSError, RuntimeError, sp.SubprocessError, AttributeError):
-            messages.append("persistent terminal state is unverified")
-    try:
-        sessions = control.zellij_sessions(make_runtime=False) if control.socket.parent.exists() else {}
-    except (OSError, RuntimeError, sp.SubprocessError):
-        sessions = None
-    if sessions is None:
-        sessions = _fallback_sessions(app, control)
-    if sessions is None:
-        messages.append("Could not verify active RenormTerm sessions")
-    else:
-        active = sorted(name for name, live in sessions.items() if live)
-        if active:
-            labels, _details = _session_labels(app, control, active)
-            messages.append("active workspaces: " + ", ".join(labels))
     running = activity(app)
-    if running["previews"]:
-        messages.append("running previews: " + str(len(running["previews"])))
-    if running["unknown"] and not messages:
-        messages.append("unverified process state")
-    return messages
+    return [_activity_message(running)] if _active(running) else []
 
 def _category_paths(app, selected):
     items = []

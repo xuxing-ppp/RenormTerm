@@ -1438,7 +1438,6 @@ def _dependency_plan(deps, options, refresh):
     if not options.local and not options.update and sys.stdin.isatty() and not getattr(options, "yes", False):
         if input("Apply the dependency installation plan? [y/N] ").strip().lower() not in ("y", "yes"):
             raise RuntimeError("Installation cancelled")
-    check_multiplexer_switch(saved, selected, actions)
     if getattr(options, "manager_progress", False) and actions:
         print(renorm_manager.APPLY_INSTALLING, flush=True)
     for package, library in deps.libraries.items():
@@ -1476,35 +1475,6 @@ def review_pins(deps, actions):
                                   for line in file.read_text().splitlines() if "@" in line)
             result[name] = mason_pins.get(name)
     return result
-
-
-def check_multiplexer_switch(saved, selected, actions):
-    if not MANIFEST.is_file():
-        return
-    env = editor_env()
-    control = manager()
-    for name in ("zellij", "tmux"):
-        current = saved.get("selected", {}).get(name)
-        if current is None:
-            try:
-                current = tool_command(name)
-            except RuntimeError:
-                current = None
-        target = selected.get(name)
-        if current and target and (RUNTIME_DATA / current).resolve() == target.resolve():
-            continue
-        if target is None and name not in actions:
-            continue
-        if name == "zellij":
-            socket_dir = control.socket.parent
-            if not socket_dir.exists():
-                continue
-            sessions = control.zellij_sessions(make_runtime=False)
-            busy = sessions is None or any(sessions.values())
-        else:
-            busy = control.socket.exists() and control.live() != {}
-        if busy:
-            raise RuntimeError(f"Close active RenormTerm sessions before switching {name}")
 
 
 def dependency_backend(deps, name, package, release, mode):
