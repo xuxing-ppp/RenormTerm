@@ -161,6 +161,38 @@ feed("<Up>")
 check(cursor()[1] == 1 and cursor()[2] == 0, "Up failed after a window-width change")
 vim.o.columns = 40
 
+-- nowrap: every logical line is one display line, even when screenpos()
+-- reports row 0 for a horizontally off-screen boundary column.
+local verylong = string.rep("y", 2000)
+reset({ verylong, "second", verylong }, { 1, 1900 })
+vim.o.wrap = false
+vim.cmd("normal! zz")
+vim.cmd("redraw")
+check(vim.fn.screenpos(0, 1, 1).row == 0, "nowrap fixture hid the wrong edge")
+feed("<Up>")
+check(cursor()[1] == 1 and cursor()[2] == 0, "nowrap Up missed the document start")
+api.nvim_win_set_cursor(0, { 3, 1900 })
+vim.cmd("normal! zz")
+vim.cmd("redraw")
+check(vim.fn.screenpos(0, 3, #verylong).row == 0, "nowrap fixture hid the wrong edge")
+feed("<Down>")
+check(cursor()[1] == 3 and cursor()[2] == last_char_col(3), "nowrap Down missed the document end")
+reset({ verylong, "second" }, { 1, 1900 })
+vim.o.wrap = false
+vim.cmd("normal! zz")
+vim.cmd("redraw")
+feed("i<Up>X<Esc>")
+check(cursor()[1] == 1 and cursor()[2] == 0 and vim.fn.getline(1):sub(1, 1) == "X",
+  "nowrap Insert Up missed the document start")
+reset({ "first", verylong }, { 2, 1900 })
+vim.o.wrap = false
+vim.cmd("normal! zz")
+vim.cmd("redraw")
+feed("i<Down>X<Esc>")
+check(cursor()[1] == 2 and cursor()[2] == last_char_col(2)
+  and #vim.fn.getline(2) == #verylong + 1 and vim.fn.getline(2):sub(-1) == "X",
+  "nowrap Insert Down missed the document end")
+
 -- Counts keep their native meaning; j/k remain native above.
 reset({ "line 1", "line 2", "line 3", "line 4", "line 5",
   "line 6", "line 7", "line 8", "line 9", "line 10" }, { 8, 3 })

@@ -8,16 +8,21 @@ local function vertical_edge(insert, down)
     if vim.v.count > 0 or vim.bo.buftype ~= "" then return native end
     local win = vim.api.nvim_get_current_win()
     local cursor = vim.api.nvim_win_get_cursor(win)
-    local row = vim.fn.screenpos(win, cursor[1], cursor[2] + 1).row
     if not down then
       if cursor[1] > 1 then return native end
-      if row ~= vim.fn.screenpos(win, 1, 1).row then return insert and "<C-o>gk" or "gk" end
+      if vim.wo.wrap then
+        local row = vim.fn.screenpos(win, cursor[1], cursor[2] + 1).row
+        if row ~= vim.fn.screenpos(win, 1, 1).row then return insert and "<C-o>gk" or "gk" end
+      end
       return insert and "<C-Home>" or "gg0"
     end
     local last = vim.api.nvim_buf_line_count(0)
     if cursor[1] < last then return native end
-    local lastrow = vim.fn.screenpos(win, last, math.max(1, #vim.fn.getline(last))).row
-    if row ~= lastrow then return insert and "<C-o>gj" or "gj" end
+    if vim.wo.wrap then
+      local row = vim.fn.screenpos(win, cursor[1], cursor[2] + 1).row
+      local lastrow = vim.fn.screenpos(win, last, math.max(1, #vim.fn.getline(last))).row
+      if row ~= lastrow then return insert and "<C-o>gj" or "gj" end
+    end
     return "<C-End>"
   end
 end
