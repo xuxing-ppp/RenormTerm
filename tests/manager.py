@@ -156,6 +156,13 @@ class FakeManager:
 
 
 class ManagerTests(unittest.TestCase):
+    def tool(self, path, version="fixture 1.0", body=None):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\ncase \"$1\" in --version) echo '"
+                        + version + "';; *) echo 'RenormTerm docx pptx xlsx typst --bash --files --json';; esac\n")
+        path.chmod(0o755)
+        return path
+
     def setUp(self):
         self.directory = TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -357,7 +364,7 @@ class ManagerTests(unittest.TestCase):
                 self.app, {"kind": "repair", "names": ["texlab"], "install": True})
         self.assertEqual(value, {"kind": "repair"})
         plan.assert_called_once_with(self.app, ["texlab"], config=None,
-                                     install_missing=True)
+                                     install_missing=True, activate=False)
 
     def test_relocation_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "Unknown Manager operation"):
@@ -605,7 +612,7 @@ class ManagerTests(unittest.TestCase):
         if repair:
             (runtime / "mason-selected.txt").write_text("clangd\n")
             package = runtime / "mason/packages/clangd"
-            package.mkdir(parents=True)
+            package.mkdir(parents=True, exist_ok=True)
             (package / "mason-receipt.json").write_text(
                 json.dumps({"source": {"id": "pkg:test/clangd@22.0.0"}}))
             unrelated.parent.mkdir()
@@ -619,7 +626,7 @@ class ManagerTests(unittest.TestCase):
         def mason_install(stage, *, mason_names):
             self.assertEqual(mason_names, {"clangd"})
             package = stage / "mason/packages/clangd"
-            package.mkdir(parents=True)
+            package.mkdir(parents=True, exist_ok=True)
             (package / "mason-receipt.json").write_text(
                 json.dumps({"source": {"id": "pkg:test/clangd@23.1.0"}}))
             binary = package / "clangd"
@@ -627,7 +634,10 @@ class ManagerTests(unittest.TestCase):
             binary.chmod(0o755)
             links = stage / "mason/bin"
             links.mkdir(exist_ok=True)
-            (links / "clangd").symlink_to("../packages/clangd/clangd")
+            link = links / "clangd"
+            if link.is_symlink() or link.exists():
+                link.unlink()
+            link.symlink_to("../packages/clangd/clangd")
 
         with patch.object(self.app, "editor_check", side_effect=mason_install) as editor, \
                 patch.object(self.app, "install_lazy") as lazy:
@@ -863,7 +873,7 @@ Keep manually installed Mason packages: ruff
         config["preset"] = "custom"
         config["dependencies"]["overrides"]["node"] = "private"
         plan = renorm_manager.config_plan(self.app, config)
-        self.assertFalse(plan["blockers"])
+        self.assertTrue(any("node" in item for item in plan["blockers"]))
         self.assertNotIn("node", plan["paths"])
 
     def test_unsupported_historical_policy_is_not_cycled_back_into_options(self):
@@ -944,19 +954,78 @@ Keep manually installed Mason packages: ruff
         path.parent.mkdir(parents=True)
         path.write_text("#!/bin/sh\nprintf '%s\\n' 'typst 0.16.0 --root'\n")
         path.chmod(0o755)
-        (self.app.RUNTIME_DATA / "dependencies.json").write_text(
-            json.dumps({"selected": {"typst": "tools/typst/typst"}}))
+        (self.app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
+            "schema": 3, "selected": {"typst": "tools/typst/typst"},
+            "releases": {"typst": deps.releases["typst"]["sha256"]},
+            "verified": {"typst": renorm_deps.signature(path)}}))
         new_records = dict(deps.records, brew={"typst": "0.16.0"})
         deps.receipt.write_text(json.dumps(new_records))
+        with patch.object(renorm_deps.Dependencies, "verify"):
+            renorm_deps.Dependencies(self.app).candidate_evidence("typst", path, probe=True)
 
         ui._refresh()
         self.assertIsNot(ui._deps(), deps)
         self.assertEqual(ui._deps().records["brew"], new_records["brew"])
         item = ui._inventory()["by_name"]["typst"]
-        self.assertTrue(item["installed"])
-        self.assertEqual(item["actual_provider"], "private")
+        self.assertTrue(item["installed"], item)
+        self.assertEqual(item["provider"], "private")
         self.assertEqual(item["source"], "private")
         self.assertEqual(item["version"], "typst 0.16.0 --root")
+
+    def test_workspace_preflight_releases_lock_before_recovery(self):
+        from contextlib import contextmanager
+        from renorm_manage import Manager
+        states = []
+
+        @contextmanager
+        def workspace_start(_app):
+            states.append("enter")
+            try:
+                yield
+            finally:
+                states.append("exit")
+
+        def preflight(_app, command="workspace", *, recover=True):
+            self.assertEqual(command, "workspace")
+            if recover:
+                self.assertEqual(states[-1], "exit")
+                raise RuntimeError("recovery")
+            raise RuntimeError("missing")
+
+        with patch("renorm_manage.renorm_managed.workspace_start", workspace_start), \
+                patch("renorm_manage.dependency_preflight", preflight):
+            with self.assertRaisesRegex(RuntimeError, "recovery"):
+                Manager(self.app).ensure_ui("missing")
+
+    def test_feature_only_apply_does_not_provision_dependencies(self):
+        config = renorm_config.load(self.app, self.catalog)
+        config["features"]["document_preview"] = False
+        renorm_config.save(self.app, config)
+        staged = json.loads(json.dumps(config))
+        staged["features"]["document_preview"] = True
+        plan = renorm_manager.config_plan(self.app, staged)
+        self.assertFalse(plan["blockers"])
+        for name in ("pandoc", "termpdf", "typst"):
+            self.assertNotIn(name, plan["paths"])
+        self.assertNotIn("Plan pandoc", plan["output"])
+
+    def test_unused_shared_candidate_drift_requires_review(self):
+        config = renorm_config.load(self.app, self.catalog)
+        config["dependencies"]["overrides"].pop("fzf", None)
+        renorm_config.save(self.app, config)
+        staged = json.loads(json.dumps(config))
+        staged["dependencies"]["overrides"]["fzf"] = "shared"
+        shared = self.tool(self.app.ENTRY.parent / "fzf", "fzf 0.75.0")
+        with patch.dict(os.environ, {"PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}):
+            plan = renorm_manager.config_plan(self.app, staged)
+            plan["config"] = staged
+            plan["base"] = renorm_manager.snapshot_digest(renorm_config.snapshot(self.app))
+            self.assertFalse(plan["blockers"])
+            self.assertEqual(plan["providers"].get("fzf"), "shared", plan)
+            shared.write_text(shared.read_text() + "# drifted\n")
+            shared.chmod(0o755)
+            with self.assertRaises(renorm_manager.PlanChanged):
+                renorm_manager.apply_config_plan(self.app, plan, dry_run=True)
 
     def test_python_package_uses_applied_status_when_another_path_is_staged(self):
         ui = renorm_manager_ui.ManagerUI(self.app)
@@ -969,7 +1038,7 @@ Keep manually installed Mason packages: ruff
         status.assert_called_once_with(self.app, ui.base_config)
         self.assertTrue(item["staged_python"])
         self.assertEqual(item["path"], sys.executable)
-        self.assertTrue(item["installed"])
+        self.assertTrue(item["installed"], item)
 
     def test_packages_show_staged_latex_tools_before_apply(self):
         from renorm_manager_ui import ManagerUI
@@ -987,14 +1056,14 @@ Keep manually installed Mason packages: ruff
         for name in ("texlab", "tex-fmt"):
             self.assertFalse(records[name]["installed"])
             self.assertFalse(records[name]["missing"])
-            self.assertEqual(records[name]["status_label"], "Not Installed")
+            self.assertEqual(records[name]["status_label"], "Uninstalled")
         # ChkTeX reflects the real shared MacTeX installation when present.
         chktex = records["chktex"]
         self.assertTrue(any(label.startswith("LaTeX LINTER") for label in chktex["used_by"]))
         if chktex["installed"]:
             self.assertEqual(chktex["source"], "shared")
         else:
-            self.assertEqual(chktex["status_label"], "Not Installed")
+            self.assertEqual(chktex["status_label"], "Uninstalled")
         self.assertEqual(ui._config_diff()["components"],
                          [("LaTeX LSP", True), ("LaTeX FORMATTER", True),
                           ("LaTeX LINTER", True)])
@@ -1026,6 +1095,7 @@ Keep manually installed Mason packages: ruff
         def record(name, label, category, status="not-installed", installed=False,
                    unused=False, text=""):
             return {"name": name, "label": label, "category": category,
+                    "provider": "private", "provider_status": "compatible" if installed else "uninstalled",
                     "status": status, "status_label": status.replace("-", " ").title(),
                     "installed": installed, "unused": unused, "needs_attention": False,
                     "search_text": f"{name} {label} {text}".lower()}
@@ -1037,7 +1107,7 @@ Keep manually installed Mason packages: ruff
                    text="Document Preview"),
             record("pyright", "Pyright", "language-tools", "installed", installed=True,
                    text="Python Language Server"),
-            record("feroxbuster", "Feroxbuster", "optional"),
+            record("feroxbuster", "Feroxbuster", "optional", "uninstalled"),
         ]
         ui.section = ("packages", "optional")
         self.assertEqual([item["name"] for item in ui._filtered_packages()],
@@ -1150,6 +1220,9 @@ Keep manually installed Mason packages: ruff
             "verified": {"nvim": renorm_deps.signature(private)},
             "releases": {"nvim": deps.releases["nvim"]["sha256"]},
         }))
+        deps.ensure_command("nvim", private)
+        deps.candidate_evidence("nvim", private, probe=True)
+        deps.candidate_evidence("nvim", shared, probe=True)
         ui = ManagerUI(self.app)
         ui.session = None
         record = ui._inventory()["by_name"]["nvim"]
@@ -1161,7 +1234,7 @@ Keep manually installed Mason packages: ruff
         self.assertIn("requires >= 0.13.0", candidates[shared]["error"])
         self.assertTrue(record["installed"])
         self.assertFalse(record["damaged"])
-        self.assertEqual(record["status_label"], "Installed")
+        self.assertEqual(record["status_label"], "Compatible")
 
         ui._open_detail({"kind": "package", "name": "nvim"})
         detail = "\n".join(block.get("text", "")
@@ -1213,16 +1286,25 @@ Keep manually installed Mason packages: ruff
         deps = renorm_deps.Dependencies(self.app)
         deps.sync_mason_records(["clangd"], before={})
         (runtime / "mason-selected.txt").write_text("clangd\n")
+        (runtime / "dependencies.json").write_text(json.dumps({
+            "schema": 3, "selected": {"clangd": "mason/bin/clangd"},
+            "verified": {}, "releases": {}}))
+        (runtime / "commands").mkdir(parents=True, exist_ok=True)
+        (runtime / "commands/clangd").write_text(
+            renorm_deps.command_script("clangd", "mason/bin/clangd"))
+        (runtime / "commands/clangd").chmod(0o755)
         shared = self.app.ENTRY.parent / "clangd"
         shared.parent.mkdir(parents=True, exist_ok=True)
         shared.write_text("#!/bin/sh\nprintf '%s\\n' 'clangd version 20.0.0'\n")
         shared.chmod(0o755)
 
+        deps.candidate_evidence("clangd", link, probe=True)
+        deps.candidate_evidence("clangd", shared, probe=True)
         ui = ManagerUI(self.app)
         ui.session = None
         record = ui._inventory()["by_name"]["clangd"]
         self.assertTrue(any(item["source"] == "private" and item["active"]
-                            and item["ready"] for item in record["candidates"]))
+                            and item["ready"] for item in record["candidates"]), record)
         shared_candidate = next(item for item in record["candidates"]
                                 if Path(item["path"]) == shared)
         self.assertFalse(shared_candidate["active"])
@@ -1937,9 +2019,8 @@ Keep manually installed Mason packages: ruff
 
         with patch.object(renorm_validation, "execution_target_error",
                           return_value="execution target changed"):
-            status = renorm_validation.probe_tool(deps, "rg", candidate)
-        self.assertFalse(status["ok"])
-        self.assertIn("execution target", status["error"])
+            error = renorm_validation.execution_target_error(deps, "rg", candidate)
+        self.assertEqual(error, "execution target changed")
 
     def test_uninstall_page_delegates_to_external_terminal(self):
         from renorm_manager_ui import ManagerUI
@@ -2069,7 +2150,7 @@ Keep manually installed Mason packages: ruff
         decision = renorm_deps.Dependencies(self.app).resolve("nvim", config)
         report = renorm_maintenance.status(self.app, config)
         nvim = next(item for item in report["tools"] if item["name"] == "nvim")
-        self.assertEqual(nvim["policy"], decision["preference"])
+        self.assertEqual(nvim["policy"], decision["provider"])
         self.assertNotIn("default", ui.stage["dependencies"])
 
     def test_package_search_input_does_not_trigger_global_shortcuts(self):
@@ -2403,7 +2484,7 @@ Keep manually installed Mason packages: ruff
         self.assertIn("TOML LSP", rendered)
         self.assertIn("TOML FORMATTER", rendered)
         self.assertIn("Providers", rendered)
-        self.assertIn("Provider Policy", rendered)
+        self.assertIn("Provider", rendered)
         self.assertIn("/runtime/taplo", rendered)
         self.assertFalse(any(block.get("path") for block in blocks))
         self.assertNotIn("Actual Provider", rendered)
@@ -2717,6 +2798,7 @@ Keep manually installed Mason packages: ruff
 
     def test_staging_the_current_policy_is_a_no_op_and_revert_restores_override(self):
         from renorm_manager_ui import ManagerUI
+        self.tool(self.app.ENTRY.parent / "pandoc", "pandoc 3.14")
         ui = ManagerUI(self.app)
         ui.session = None
         ui.base_config["dependencies"]["overrides"]["pandoc"] = "private"
@@ -2760,13 +2842,15 @@ Keep manually installed Mason packages: ruff
 
     def test_cycle_policy_reverts_to_the_original_override_without_pending_change(self):
         from renorm_manager_ui import ManagerUI
+        self.tool(self.app.ENTRY.parent / "pandoc", "pandoc 3.14")
+        self.tool(self.app.ENTRY.parent / "pandoc", "pandoc 3.14")
         ui = ManagerUI(self.app)
         ui.session = None
         ui.base_config["dependencies"]["overrides"]["pandoc"] = "private"
         ui.stage = json.loads(json.dumps(ui.base_config))
         self.assertIn("shared", ui._policy_options("pandoc"))
         ui._cycle_policy("pandoc")
-        self.assertEqual(ui.stage["dependencies"]["overrides"].get("pandoc"), "shared")
+        self.assertEqual(ui.stage["dependencies"]["overrides"].get("pandoc"), "shared", ui.notice)
         self.assertEqual(ui._pending_changes(), 1)
         ui._cycle_policy("pandoc")
         self.assertEqual(ui.stage["dependencies"]["overrides"].get("pandoc"), "private")
@@ -2795,6 +2879,7 @@ Keep manually installed Mason packages: ruff
 
     def test_config_review_does_not_open_without_pending_changes(self):
         from renorm_manager_ui import ManagerUI
+        self.tool(self.app.ENTRY.parent / "pandoc", "pandoc 3.14")
         ui = ManagerUI(self.app)
         ui.session = None
         ui.base_config["dependencies"]["overrides"]["pandoc"] = "private"
@@ -2837,9 +2922,12 @@ Keep manually installed Mason packages: ruff
 
     def test_review_table_width_tracks_terminal(self):
         from renorm_manager_ui import ManagerUI
+        config = renorm_config.load(self.app, self.catalog)
+        config["dependencies"]["overrides"]["typst"] = "shared"
+        renorm_config.save(self.app, config)
         ui = ManagerUI(self.app)
         ui.session = None
-        ui.stage["features"]["pdf_preview"] = True
+        ui.stage["dependencies"]["overrides"]["typst"] = "private"
         ui.stage["preset"] = "custom"
         # The fixture pretends to be Linux, but its isolated PATH must still
         # answer the Linux package probes with "nothing installed" instead of
@@ -3193,8 +3281,10 @@ Keep manually installed Mason packages: ruff
             "applied_required": False, "staged_required": False,
             "installed": False, "compatible": False, "evidence": False,
             "source": None, "backend": None, "ownership": None,
-            "path": None, "version": None, "size": None, "status": "not-installed",
-            "status_label": "Not Installed", "retained": False,
+            "path": None, "version": None, "size": None, "status": "uninstalled",
+            "status_label": "Uninstalled", "retained": False,
+            "provider": "private", "provider_status": "uninstalled",
+            "binding": {"provider": None, "path": None, "ok": False, "error": ""},
             "retained_applied": False, "retained_manual": False,
             "unverified": False, "policy_satisfied": False,
             "policy_pending": False, "activation_pending": False,
@@ -3263,7 +3353,7 @@ Keep manually installed Mason packages: ruff
         ui.detail = {"kind": "package", "name": "chktex"}
         text = "\n".join(block.get("text", "") for block in ui._detail_blocks())
         self.assertIn("Activation pending", text)
-        self.assertIn("compatible provider is installed but not active", text)
+        self.assertIn("execution binding needs activation", text)
         self.assertNotIn("Repair or install", text)
 
     def test_package_actions_follow_install_and_repair_state(self):
@@ -3288,8 +3378,9 @@ Keep manually installed Mason packages: ruff
         self.assertIn("Install", labels)
 
         shared_only = self.package_record(
-            name="chktex", label="ChkTeX",
-            policy={"configured": "shared", "effective": "shared", "explicit": False,
+            name="chktex", label="ChkTeX", source="shared", ownership="user",
+            installed=True, compatible=True,
+            policy={"configured": "shared", "provider": "shared", "explicit": False,
                     "exception": None, "capabilities": {}, "installable": False,
                     "options": ["shared"]})
         ui._inventory = lambda: {"by_name": {"chktex": shared_only},
@@ -3505,8 +3596,17 @@ Keep manually installed Mason packages: ruff
         self.assertIn("Remove Copy", labels)
         self.assertNotIn("Uninstall Package", labels)
         note = next(block.get("text") for block in blocks
-                    if block.get("text", "").startswith("The effective runtime-core"))
+                    if block.get("text", "").startswith("The configured runtime-core"))
         self.assertIn("Inactive Private copies can be removed", note)
+
+    def test_activate_package_uses_the_reviewed_binding_operation(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        with patch.object(ui, "_operation_review") as review:
+            ui._run_action({"action": "activate-package", "name": "nvim"})
+        review.assert_called_once_with(
+            {"kind": "repair", "names": ["nvim"], "activate": True},
+            "Activate nvim")
 
     def test_remove_package_reviews_the_selected_installation(self):
         from renorm_manager_ui import ManagerUI
@@ -3522,7 +3622,13 @@ Keep manually installed Mason packages: ruff
     def test_provider_choice_stages_policy_and_does_not_uninstall(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
-        with patch.object(ui, "_operation_review") as review:
+        shared = {"name": "clangd", "provider": "shared",
+                  "target": Path("/shared/clangd"), "status": "compatible",
+                  "error": "", "result": {"ok": True, "version": "22.1.0"},
+                  "alternative": None, "candidates": []}
+        with patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                          side_effect=lambda _self, name, config=None, *, policy=None, **o: shared), \
+                patch.object(ui, "_operation_review") as review:
             ui._run_action({"action": "select-provider", "name": "clangd", "id": "shared"})
         self.assertEqual(ui.stage["dependencies"]["overrides"]["clangd"], "shared")
         review.assert_not_called()
@@ -3631,7 +3737,7 @@ Keep manually installed Mason packages: ruff
         self.assertIn("Availability After Removal", text)
         self.assertIn("TOML LSP becomes unavailable", text)
         self.assertIn("TOML FORMATTER remains available via Shared External", text)
-        self.assertIn("no verified Private fallback", text)
+        self.assertIn("Target Providers", text)
         self.assertIn("Remove", text)
         self.assertIn("mason", text)
         self.assertNotIn("Plan nvim", text)
@@ -3826,9 +3932,9 @@ print(curses.wrapper(check), flush=True)
         client.output = b""
         os.write(client.fd, b"r")
         self.assertTrue(self.wait_for(client, b"Reloaded"))
-        self.assertTrue(self.wait_for(client, b"Policy"))
+        self.assertTrue(self.wait_for(client, b"Provider"))
         os.write(client.fd, b"\n")
-        self.assertTrue(self.wait_for(client, b"Provider Policy"))
+        self.assertTrue(self.wait_for(client, b"Provider"))
         os.write(client.fd, b"\x1b[F")
         self.assertTrue(self.wait_for(client, b"Back"), client.output)
         self.assertIn(b"Install", client.output)

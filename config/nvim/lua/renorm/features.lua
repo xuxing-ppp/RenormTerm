@@ -109,9 +109,9 @@ local function validation()
   local ok, value = pcall(function()
     return vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
   end)
-  if not ok or type(value) ~= "table" or value.version ~= 2
+  if not ok or type(value) ~= "table" or value.version ~= 3
       or type(value.context) ~= "string" or type(value.environment) ~= "table"
-      or type(value.targets) ~= "table"
+      or type(value.targets) ~= "table" or type(value.approved) ~= "table"
       or type(value.features) ~= "table" or type(value.components) ~= "table" then
     validation_cache = false
     return nil
@@ -292,9 +292,72 @@ function M.feature_name(identifier)
   return names[identifier] or identifier
 end
 
+-- Managed calls use the validated execution binding. A missing or stale
+-- context never falls back to bare executable discovery.
+function M.executable(name)
+  local data = validation()
+  if data and type(data.approved) == "table" then
+    local path = data.approved[name]
+    if type(path) == "string" and path ~= "" then return path end
+    return nil
+  end
+  return nil
+end
+
+function M.lsp_command(server)
+  local data = catalog()
+  if not data then return nil end
+  for tool, info in pairs(data.mason or {}) do
+    if info.lsp == server then
+      return M.executable(tool)
+    end
+  end
+  return nil
+end
+
+function M.configured(identifier)
+  local value, state = config()
+  if state == "missing" then return true end
+  if state == "invalid" then return false end
+  local enabled = (value.features or {})[identifier]
+  if enabled == nil then enabled = true end
+  return enabled == true
+end
+
+function M.reason(identifier)
+  local data = validation()
+  if not data then return "compatibility has not been checked" end
+  local reasons = data.reasons or {}
+  local feature
+  for _, item in ipairs((catalog() or {}).features or {}) do
+    if item.id == identifier then feature = item break end
+  end
+  if feature then
+    for _, tool in ipairs(feature.tools or {}) do
+      if reasons[tool] then return reasons[tool] end
+      local result = (data.tools or {})[tool]
+      if not result or result.ok ~= true then
+        return tool .. ": " .. ((result and result.error) or "unavailable")
+      end
+    end
+    for _, required in ipairs(feature.requires or {}) do
+      if not M.configured(required) then
+        return M.feature_name(required) .. " is off"
+      end
+    end
+  end
+  return "a dependency is unavailable"
+end
+
 function M.notify(identifier)
-  vim.notify(M.feature_name(identifier)
-    .. " is disabled. Enable it in RenormTerm Manager.", vim.log.levels.INFO)
+  if not M.configured(identifier) then
+    vim.notify(M.feature_name(identifier)
+      .. " is off. Enable it in RenormTerm Manager.", vim.log.levels.INFO)
+  else
+    vim.notify(M.feature_name(identifier)
+      .. " is unavailable: " .. M.reason(identifier)
+      .. ". Install or activate it in Packages.", vim.log.levels.WARN)
+  end
   return false
 end
 

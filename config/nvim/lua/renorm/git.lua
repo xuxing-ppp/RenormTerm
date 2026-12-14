@@ -28,11 +28,12 @@ end
 M.attach = attach
 
 function M.open()
-  if not require("renorm.features").enabled("git") then
-    return require("renorm.features").notify("git")
+  local features = require("renorm.features")
+  if not features.enabled("git") then
+    return features.notify("git")
   end
-  if vim.fn.executable("lazygit") ~= 1 then
-    vim.notify("Git Integration is not installed. Install it in RenormTerm Manager.", vim.log.levels.WARN)
+  if not features.executable("lazygit") then
+    vim.notify("Git Integration is not installed. Install or activate it in RenormTerm Manager.", vim.log.levels.WARN)
     return
   end
   local root = vim.fs.root(require("renorm.project").root(), ".git")

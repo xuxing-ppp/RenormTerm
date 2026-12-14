@@ -546,7 +546,7 @@ def deploy_locked(app, source, metadata, options, maintenance):
                 deps, selected, actions, policy, mason, before = runtime_plan
                 with using_root(app, destination):
                     temp = app.setup_runtime(
-                        deps, selected, actions, policy, False,
+                        deps, selected, actions, False,
                         archives=getattr(options, "archives", None),
                         mason_selection=mason, prepare=True)
                 if temp is not None:
@@ -795,6 +795,9 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
     verb = "Roll back" if rollback_version else "Upgrade"
     print(f'{verb} application: {old["version"]} ({old["artifact_id"][:12]})'
           f' -> {metadata["version"]} ({metadata["artifact_id"][:12]})')
+    if rollback_version:
+        print("Rollback warning: the target artifact restores its historical dependency "
+              "behavior, including automatic provider fallback.", file=sys.stderr)
     runtime_plan = None
     with using_root(app, source):
         stamp = app.RUNTIME_DATA / ".locks"
@@ -837,7 +840,7 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
         with using_root(app, destination):
             if runtime_plan:
                 deps, selected, actions, policy, mason, before = runtime_plan
-                temp = app.setup_runtime(deps, selected, actions, policy, False,
+                temp = app.setup_runtime(deps, selected, actions, False,
                                          archives=getattr(options, "archives", None),
                                          mason_selection=mason, prepare=True)
                 if temp is not None:

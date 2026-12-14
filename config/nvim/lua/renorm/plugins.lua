@@ -7,11 +7,27 @@ end
 -- A disabled formatter must not fall back to an LSP formatter. Per-filetype
 -- format options let us return no formatter while explicitly disabling that
 -- fallback, without changing unrelated languages.
+local formatter_commands = {
+  ruff_format = "ruff",
+  ["markdownlint-cli2"] = "markdownlint-cli2",
+  shfmt = "shfmt",
+  stylua = "stylua",
+  taplo = "taplo",
+  ["tex-fmt"] = "tex-fmt",
+}
+
 local function formatters_for(filetype, names)
   return function()
     local spec = { lsp_format = "never" }
     if features.component(filetype, "formatter") then
-      for index, name in ipairs(names) do spec[index] = name end
+      local index = 1
+      for _, name in ipairs(names) do
+        local command = features.executable(formatter_commands[name] or name)
+        if command then
+          spec[index] = { command = command }
+          index = index + 1
+        end
+      end
     end
     return spec
   end
@@ -76,6 +92,7 @@ local plugins = {
   { "stevearc/conform.nvim", cmd = "ConformInfo", opts = {
     formatters = {
       ["markdownlint-cli2"] = {
+        command = features.executable("markdownlint-cli2"),
         args = function(_, ctx) return { "--fix", "--no-globs", ":" .. ctx.filename } end,
         cwd = function(_, ctx) return ctx.dirname end,
         tmpfile_format = vim.fs.dirname(vim.fn.tempname()) .. "/.conform.$RANDOM.$FILENAME",
@@ -88,6 +105,8 @@ local plugins = {
     local lint = require("lint")
     if features.language("markdown", "linter") then
       lint.linters_by_ft.markdown = { "markdownlint-cli2" }
+      local linter = lint.linters["markdownlint-cli2"]
+      if linter then linter.cmd = features.executable("markdownlint-cli2") or linter.cmd end
       vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost" }, {
         pattern = "*.md",
         callback = function() lint.try_lint() end,
@@ -96,6 +115,8 @@ local plugins = {
     if features.language("latex", "linter") then
       lint.linters_by_ft.tex = { "chktex" }
       lint.linters_by_ft.plaintex = { "chktex" }
+      local linter = lint.linters.chktex
+      if linter then linter.cmd = features.executable("chktex") or linter.cmd end
       vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost" }, {
         pattern = "*.tex",
         callback = function() lint.try_lint() end,

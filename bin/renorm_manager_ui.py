@@ -791,6 +791,16 @@ class ManagerUI:
             return
         base_overrides = self.base_config["dependencies"]["overrides"]
         base = base_overrides.get(name) or default
+        if policy == "private" and not self._deps().policy_supported(name, "private"):
+            self._set_notice(f"{name}: Private is not provided by RenormTerm", "warning")
+            return
+        if policy == "shared" and base != "shared":
+            decision = self._deps().resolve(name, policy="shared", probe=True)
+            if decision["status"] != "compatible":
+                self._set_notice(
+                    f"{name}: no compatible Shared installation is available; "
+                    + decision["error"], "warning")
+                return
         if policy == base and base_overrides.get(name) is not None:
             # Restore the original explicit override when reverting a change.
             overrides[name] = policy
@@ -1301,7 +1311,7 @@ class ManagerUI:
         if available is True:
             return "Available", "", "success"
         results = self._validation_results(config)
-        missing, incompatible, unchecked = [], [], []
+        missing, incompatible, unchecked, activation = [], [], [], []
         for tool in tools:
             result = results.get(tool)
             if result is None:
@@ -1311,10 +1321,12 @@ class ManagerUI:
             if result.get("ok"):
                 continue
             status = result.get("status")
-            if result.get("unverified") or status in ("not-checked", "not_checked",
-                                                       "unverified"):
+            if status == "activation":
+                bucket = activation
+            elif result.get("unverified") or status in ("not-checked", "not_checked",
+                                                        "unverified"):
                 bucket = unchecked
-            elif status in ("missing", "not-installed"):
+            elif status in ("missing", "not-installed", "uninstalled"):
                 bucket = missing
             else:
                 bucket = incompatible
@@ -1324,6 +1336,8 @@ class ManagerUI:
             label = "Unavailable (incompatible)"
         elif missing:
             label = "Unavailable (not installed)"
+        elif activation:
+            label = "Unavailable (activation pending)"
         elif unchecked:
             label = "Not checked"
         else:
@@ -1335,6 +1349,8 @@ class ManagerUI:
             reasons.append("Missing: " + ", ".join(missing))
         if incompatible:
             reasons.append("Incompatible: " + ", ".join(incompatible))
+        if activation:
+            reasons.append("Activation pending: " + ", ".join(activation))
         if unchecked:
             reasons.append("Not checked: " + ", ".join(unchecked))
         return label, "; ".join(reasons), "hint"
@@ -1546,7 +1562,7 @@ class ManagerUI:
         if status == "installed":
             records = [record for record in records if record["installed"]]
         elif status == "not-installed":
-            records = [record for record in records if record["status"] == "not-installed"]
+            records = [record for record in records if record["status"] == "uninstalled"]
         elif status == "unused":
             records = [record for record in records if record["unused"]]
         elif status == "attention":
@@ -1556,11 +1572,11 @@ class ManagerUI:
     def _package_policy_label(self, record):
         if record.get("kind") == "python":
             return record["policy"]["effective"]
-        return record["policy"].get("configured", record["policy"]["effective"]).title()
+        return str(record.get("provider") or record["policy"].get("configured", "")).title()
 
     def _package_columns(self):
-        return [("Package", 22, 5), ("Policy", 10, 5), ("Source", 12, 4),
-                ("Status", 16, 4), ("Version", 12, 3)]
+        return [("Package", 22, 5), ("Provider", 12, 5), ("Status", 18, 4),
+                ("Version", 12, 3)]
 
     def _package_row(self, record):
         name = record["name"]
@@ -1576,15 +1592,14 @@ class ManagerUI:
                 staged = True
                 staged_field = 0
         status = record["status"]
-        role = ("warning" if status in ("missing", "damaged", "policy", "update",
-                                        "unverified")
-                else "hint" if status == "not-installed"
+        role = ("warning" if status in ("uninstalled", "incompatible", "unsupported",
+                                        "not-checked", "activation")
+                else "hint" if status == "uninstalled"
                 else "body")
         version = (self._short_version(record.get("version"))
                    if record.get("installed") else "—")
         cells = [record["label"], self._package_policy_label(record),
-                 str(record.get("source") or "—").title(), record["status_label"],
-                 version]
+                 record["status_label"], version]
         payload = ({"kind": "python"} if record.get("kind") == "python"
                    else {"kind": "package", "name": name})
         return self._block("table_row", columns=self._package_columns(), aligned=True,
@@ -1951,8 +1966,6 @@ class ManagerUI:
             if "/commands/" in item["path"]:
                 name += " (wrapper)"
             detail = item.get("description") or ""
-            if item.get("fallback_lost"):
-                detail += " · removes the last Private fallback"
             blocks.append(self._block(
                 "table_row", columns=columns,
                 cells=[self._checkbox("on" if chosen else "off") + " " + name,
@@ -2921,6 +2934,8 @@ class ManagerUI:
             self.detail = None
             self.focus = "content"
             self._rows_cache.clear()
+        elif action == "open-package":
+            self._open_detail({"kind": "package", "name": payload["name"]})
         elif action == "overview-details":
             status = self._status() or {}
             python = status.get("python", {})
@@ -2990,6 +3005,8 @@ class ManagerUI:
             self._install_package(payload["name"])
         elif action == "repair-package":
             self._repair_package(payload["name"])
+        elif action == "activate-package":
+            self._activate_package(payload["name"])
         elif action == "select-python":
             self._python_picker()
         elif action == "back":
@@ -3264,6 +3281,10 @@ class ManagerUI:
             request["installation"] = installation
         self._operation_review(request, "Uninstall " + name)
 
+    def _activate_package(self, name):
+        self._operation_review({"kind": "repair", "names": [name], "activate": True},
+                               "Activate " + name)
+
     def _repair_package(self, name):
         if self._dirty():
             self._set_notice("Apply or discard staged changes before repairing a package",
@@ -3280,51 +3301,68 @@ class ManagerUI:
         if record.get("kind") == "python":
             return self._python_detail_blocks()
         status = record["status"]
-        role = {"missing": "warning", "damaged": "error", "policy": "warning",
-                "activation": "note", "update": "warning", "not-installed": "hint",
-                "unused": "hint", "unverified": "warning", "installed": "ok"}.get(
-                    status, "hint")
+        role = {"incompatible": "error", "unsupported": "warning",
+                "activation": "note", "uninstalled": "hint",
+                "not-checked": "warning", "compatible": "ok"}.get(status, "hint")
         text = record["status_label"]
         blocks = [self._status_block(text, role)]
         policy = record["policy"]
-        configured = str(policy["configured"]).title()
-        effective = str(policy["effective"]).title()
-        installed = bool(record.get("installed") or record.get("unverified"))
+        configured = str(policy.get("provider") or policy.get("configured")).title()
+        provider_status = str(policy.get("status") or "uninstalled").replace("-", " ").title()
         candidates = record.get("candidates") or []
         if record.get("supported", True):
-            blocks.append(self._block("section", text="Provider Policy"))
+            blocks.append(self._block("section", text="Provider"))
+            blocks.append(self._block(
+                "text", text=f"  {configured} — {provider_status}", role="title"))
+            alternative = policy.get("alternative")
+            if (alternative and alternative.get("ok")
+                    and not alternative.get("unverified")
+                    and alternative.get("source") != policy.get("provider")):
+                label = str(alternative["source"]).title()
+                blocks.append(self._block(
+                    "action", label=f"Switch to {label}", button=True,
+                    action="select-provider", name=name, id=alternative["source"],
+                    right="Compatible"))
+            elif provider_status != "Compatible":
+                if policy.get("installable"):
+                    blocks.append(self._block(
+                        "action", label="Install Private", button=True,
+                        action="install-package", name=name,
+                        right="Configured provider"))
+                elif policy.get("provider") == "shared":
+                    blocks.append(self._block(
+                        "note", text="Install, update, downgrade, or reorder a compatible "
+                                     "Shared installation in PATH, then recheck."))
+                if record.get("activation_pending"):
+                    blocks.append(self._block(
+                        "action", label="Activate", button=True,
+                        action="activate-package", name=name,
+                        right="Apply binding"))
             dependencies = self.base_config["dependencies"]
             applied = dependencies["overrides"].get(name) or self._deps().default_policy(name)
             options = policy.get("options") or ()
-            if len(options) <= 1:
-                value = options[0] if options else policy["configured"]
-                label = ("Mason (Private)" if value == "private" and name in self.catalog.mason
-                         else str(value).title())
-                detail = ("Managed outside RenormTerm" if value == "shared"
-                          else "No alternative provider is available")
-                blocks.append(self._block("text", text="  " + label + " — " + detail,
-                                          role="hint"))
-            else:
+            if len(options) > 1:
+                blocks.append(self._block("section", text="Configured Provider"))
                 for value in options:
                     label = ("Mason (Private)" if value == "private" and name in self.catalog.mason
                              else value.title())
-                    current = value == policy["configured"]
-                    state = ("Staged" if current and value != applied else
-                             "Configured" if value == applied else "")
+                    current = value == applied
+                    staged = value == policy.get("provider") and not current
+                    state = "Staged" if staged else "Configured" if current else ""
                     blocks.append(self._block(
                         "action", label=label, button=True,
-                        configured=bool(current and state == "Configured"),
-                        action="select-provider", name=name, id=value, right=state))
+                        configured=bool(current), action="select-provider",
+                        name=name, id=value, right=state))
         if candidates:
             blocks.append(self._block("section", text="Installed Providers"))
             for index, candidate in enumerate(sorted(candidates, key=lambda item: not item.get("active"))):
                 if index:
                     blocks.append(self._block("blank"))
                 backend = candidate.get("backend") or "Provider"
-                source = str(candidate.get("source") or "unknown").title()
-                deps = renorm_deps.Dependencies(self.app)
+                source = "Private" if str(candidate.get("source")) == "private" else "Shared"
+                deps = self._deps()
                 status, reason = self._duplicate_candidate_status(deps, name, candidate)
-                title = join(backend, source,
+                title = join(f"{source} ({backend})",
                              "Active" if candidate.get("active") else "",
                              status)
                 blocks.append(self._block("text", text=title, role="title"))
@@ -3370,21 +3408,22 @@ class ManagerUI:
                     action="validate-providers", name=name,
                     detail="Checks every installed provider for this package."))
         else:
-            blocks.append(self._block("note", text="No active provider"))
-        if policy.get("exception"):
-            blocks.append(self._block("note", text=policy["exception"]))
+            blocks.append(self._block("note", text="No installation is present"))
         if record.get("policy_incompatible"):
             blocks.append(self._status_block(
-                "The configured policy has no supported backend. Use Fix incompatible "
-                "policies or change this package's policy.", "warning"))
-        elif record.get("policy_pending"):
-            blocks.append(self._status_block(
-                f"The installed provider does not satisfy the {effective} policy. "
-                "Repair or install the required provider.", "warning"))
+                "The configured provider has no supported backend. Use Fix incompatible "
+                "providers or change this package's provider.", "warning"))
         elif record.get("activation_pending"):
-            blocks.append(self._status_block(
-                "A compatible provider is installed but not active. Safe activation "
-                "is pending; no repair is required.", "note"))
+            binding = record.get("binding") or {}
+            if binding.get("path") and binding.get("provider") != record.get("provider"):
+                blocks.append(self._status_block(
+                    f"The applied binding is {str(binding['provider']).title()} "
+                    f"({self._display_path(binding['path'])}) but the configured provider is "
+                    f"{configured}. Activate the configured provider in Manager.", "warning"))
+            else:
+                blocks.append(self._status_block(
+                    "The configured provider is compatible but its execution binding "
+                    "needs activation. Use Review and Apply.", "note"))
         if record.get("damaged") and record.get("error"):
             blocks.append(self._status_block(record["error"], "warning"))
         if record.get("unverified"):
@@ -3448,7 +3487,7 @@ class ManagerUI:
                              "removing it here."))
         if core:
             blocks.append(self._block(
-                "note", text="The effective runtime-core target is protected. Inactive "
+                "note", text="The configured runtime-core provider is protected. Inactive "
                              "Private copies can be removed without changing the target."))
         blocks.append(self._block("action", label="Back", button=True, action="back"))
         return blocks
@@ -3520,6 +3559,14 @@ class ManagerUI:
             ]}]))
         if enabled and reason:
             blocks.append(self._block("text", text=reason, role="hint"))
+        if enabled:
+            results = self._validation_results(self.stage)
+            for tool in tools:
+                if (results.get(tool) or {}).get("ok"):
+                    continue
+                blocks.append(self._block(
+                    "action", label=f"Inspect {tool}", button=True,
+                    action="open-package", name=tool))
         blocks.append(self._block("blank"))
         blocks.append(self._block("action", label="Turn Off" if enabled else "Turn On",
                                   button=True, action="toggle-feature", id=identifier))
@@ -3548,6 +3595,14 @@ class ManagerUI:
             ]}]))
         if enabled and reason:
             blocks.append(self._block("text", text=reason, role="hint"))
+        if enabled:
+            results = self._validation_results(self.stage)
+            for tool in tools:
+                if (results.get(tool) or {}).get("ok"):
+                    continue
+                blocks.append(self._block(
+                    "action", label=f"Inspect {tool}", button=True,
+                    action="open-package", name=tool))
         blocks.append(self._block("blank"))
         blocks.append(self._block("action", label="Turn Off" if enabled else "Turn On",
                                   button=True, action="toggle-component",
@@ -4045,14 +4100,6 @@ class ManagerUI:
                         lines.append(("hint", f"{kind}: {item['name']} was already unavailable"))
             else:
                 lines.append(("hint", "No enabled feature or component becomes unavailable."))
-            if impact.get("fallback_lost"):
-                if impact.get("provider_after"):
-                    lines.append(("warning", "Removes the Private fallback; "
-                                             f"{impact['provider_after']} remains the "
-                                             "effective target."))
-                else:
-                    lines.append(("warning", "Removes the last Private copy; no verified "
-                                             "Private fallback remains."))
             if plan.get("dependents"):
                 lines.append(("section", "Affected Packages"))
                 lines.append(("body", ", ".join(plan["dependents"])))

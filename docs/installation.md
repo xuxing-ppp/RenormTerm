@@ -60,13 +60,13 @@ Missing optional dependencies remain unavailable until installed. Persistent
 terminals depend on tmux and remain optional.
 
 **Private** is the default for tools with a RenormTerm release or Mason package;
-other tools use **Shared**. Existing policy overrides and selections are
+other tools use **Shared**. Existing configured providers and selections are
 preserved, and Manager Packages can set Private or Shared for an individual
 tool. See [Dependency choices](#dependency-choices).
 
 The installer prints the tools it found, their compatibility and the proposed
 changes. Add `--dry-run` to review without applying. An unattended install that
-adds dependencies must pass an explicit preset, policy or selection override.
+adds dependencies must pass an explicit preset, provider or selection override.
 After installing on Ubuntu, open a new Bash shell. On macOS, complete the
 [zsh setup](#macos) before launching.
 
@@ -145,7 +145,7 @@ curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.
 ## Lossless checkout migration
 
 A registered checkout can move to managed application storage without losing
-configuration, dependency policy or user data. Save work and stop workspaces
+configuration, provider selection or user data. Save work and stop workspaces
 so persistent tasks can finish, then run the release bootstrap from a trusted
 checkout or use the downloaded script:
 
@@ -161,7 +161,7 @@ curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.
 
 Migration requires a compatible private runtime and unchanged dependency
 contract files. It preserves the existing configuration and dependencies,
-rejects configuration or policy overrides, and refuses to run while workspaces
+rejects configuration or provider overrides, and refuses to run while workspaces
 or persistent terminals are active or unverified. The Git checkout itself is not
 modified. After migration, editing that checkout has no effect until you deploy
 again explicitly.
@@ -282,8 +282,9 @@ still use the existing managed transactions.
 ./bin/renorm manage install --dependency-mode advanced --dep lazygit=shared --dry-run
 ```
 
-Dependency installation modes plan the initial selection; the configuration
-stores only the resulting concrete Private/Shared policies.
+Dependency installation modes plan a first installation only. The configuration
+stores concrete Private/Shared overrides that differ from the static default;
+later installs, updates, repairs and application upgrades preserve them.
 
 | Mode | Behaviour |
 | --- | --- |
@@ -291,34 +292,40 @@ stores only the resulting concrete Private/Shared policies.
 | Private | Prefer Private wherever Private is supported; shared-only tools remain Shared. |
 | Advanced | Use the Auto plan, then apply `--dep NAME=shared\|private` adjustments. |
 
-Interactive installations prompt for the mode on a terminal; Advanced then
-offers a per-dependency adjustment prompt (leave blank to keep Auto). On a
+Interactive first installations prompt for the mode on a terminal; Advanced
+then offers a per-dependency adjustment prompt (leave blank to keep Auto). On a
 terminal, an explicit `--dependency-mode auto` or `private` skips the mode
 prompt, while `advanced` opens the adjustment prompts unless `--dep` is also
-given. `--dep` or `--yes` skips the prompts; without a terminal the run is
-non-interactive.
+given. Established installations reject bulk modes; use `--dep NAME=shared|private`
+or Manager Packages for explicit per-package changes. `--dep` or `--yes` skips
+the prompts; without a terminal the run is non-interactive.
 
-Private is required only for tools with no supported Shared backend. Shared
-means a compatible user-owned installation. RenormTerm
-verifies and executes it but never installs, updates, relocates or removes it.
-Private means a pinned RenormTerm release or an owned Mason package. Existing
-saved policies are retained by later installs, repairs, updates, deployments
-and application upgrades; only dependencies without an established policy use
-Auto planning. Manager Packages can set Private or Shared for an individual tool.
+Each package has exactly one configured provider. Shared means a compatible
+user-owned installation; RenormTerm verifies and executes it but never installs,
+updates, relocates or removes it. Private means a pinned RenormTerm release or an
+owned Mason package. A new Shared choice requires a compatible Shared
+installation before Review; Private requires a supported Private backend.
+Existing configured providers are retained by later installs, repairs, updates,
+deployments and application upgrades. Automatic cross-provider fallback does not
+exist.
 
 ## Validation, Recheck and feature availability
 
-Workspace and editor startup verify the dependencies needed by the enabled
-features and components. Each execution context has its own cached validation
-status; one workspace cannot consume another workspace's results. Private
-releases require a recorded target, a matching installed pin and the verified
-content signature. Mason tools require a recorded receipt matching the pinned
-version and RenormTerm ownership. Shared tools must match the actual execution
-wrapper.
+Workspace and editor startup evaluate the configured providers and verify their
+applied execution bindings. Each execution context has its own cached validation
+status keyed by command and execution evidence; one workspace cannot consume
+another workspace's results. Private releases require a recorded target, a
+matching installed pin and the verified content signature. Mason tools require a
+recorded receipt matching the pinned version and RenormTerm ownership. Shared
+tools must match the actual execution wrapper.
 
-A missing or incompatible optional dependency disables only its dependent
-feature or language component. A missing runtime-core dependency produces an
-actionable startup error. Do not edit the validation cache manually. After
+Startup never rewrites an execution binding. A compatible configured provider
+without a usable binding reports Activation pending and requires Review and
+Apply in Manager; a binding from the other provider is a mismatch. A missing or
+incompatible optional dependency disables only its dependent feature or language
+component and prints one summary when a workspace is created. A missing
+runtime-core dependency produces an actionable startup error and opens the
+standalone recovery Manager. Do not edit the validation cache manually. After
 changing an installation, run:
 
 ```sh
@@ -371,9 +378,11 @@ defaults to On and is independent of provisioning.
 ```
 
 Use `--language NAME=on|off` to toggle all roles for a language. These switches
-change activation only; they do not install packages. Missing optional
-dependencies leave the configured On item unavailable until provisioned or
-installed externally. Install one Private package explicitly without changing
+change activation only; they do not install packages. A feature-only Review and
+Apply succeeds even when optional dependencies are unavailable; it schedules no
+installation, activation or Provider change. Enabling a feature only makes it
+available once Packages installs or activates its configured providers. Missing
+optional dependencies leave the configured On item unavailable until then. Install one Private package explicitly without changing
 activation through Manager Package Details or:
 
 ```bash
@@ -384,18 +393,19 @@ activation through Manager Package Details or:
 Shared software remains the user's responsibility. The user configuration lives
 at `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/config.json`.
 
-### Install policies
+### Provider selection
 
-| Policy | How the installer handles dependencies |
+| Provider | How the installer handles dependencies |
 | --- | --- |
 | Private | Uses a pinned RenormTerm release or owned Mason package. |
 | Shared | Reuses a compatible external tool. RenormTerm never installs, updates, relocates or removes Shared software. |
 
-Use `--dep NAME=shared|private` to override individual tools. Unsupported or
-unknown overrides are rejected during configuration validation; explicit
-policies are retained, including when they match the catalog default. For an
-unattended install that adds dependencies, pass an explicit preset, a
-dependency mode, or a per-tool override.
+Use `--dep NAME=shared|private` to change an individual tool. Unsupported or
+unknown providers are rejected during configuration validation. Only concrete
+choices that differ from the static backend default are persisted; startup and
+later installs never change a configured provider or fall back to the other one.
+For a first unattended installation, pass an explicit preset or dependency mode.
+For an established installation, pass explicit per-tool providers.
 
 For C/C++ support, a Shared clangd 21 or newer is validated against C and C++
 compilation databases. This includes Xcode or Homebrew LLVM on macOS and
@@ -516,11 +526,11 @@ rotated logs and obsolete owned application artifacts start selected. Inactive
 copies and unused packages are never selected automatically and show why they
 are inactive or unused. In-use packages, external Shared tools, active core
 targets and user data are excluded. Inactive core Private copies are eligible
-when a compatible Shared provider remains the effective target. Dry-run and
-execution use the same default selection. `renorm manage clean --select PATH`
-removes only reviewed items; deliberate package removal uses the same package
-transaction as Dependencies. Removing the last Private copy reports the loss of
-fallback capability. Live Zellij sessions, persistent terminals, private backends and
+when the configured provider is Shared and a compatible Shared installation
+remains. Dry-run and execution use the same default selection.
+`renorm manage clean --select PATH` removes only reviewed items; deliberate
+package removal uses the same package transaction as Dependencies. Live Zellij
+sessions, persistent terminals, private backends and
 previews block package removal. Interrupted clean transactions are recovered on
 the next run. A managed Mason package can also be removed explicitly with
 `renorm manage clean --remove-mason NAME --dry-run`; the normal command asks

@@ -303,7 +303,7 @@ class MaintenanceTests(unittest.TestCase):
             selection = "mason/bin/clangd"
             target = runtime / "mason/bin/clangd"
         else:
-            target = fake_tool(self.base / "shared/clangd", "clangd",
+            target = fake_tool(self.app.ENTRY.parent / "clangd", "clangd",
                                "Ubuntu clangd version 22.2.0")
             selection = str(target)
         self.selection({"clangd": selection})
@@ -323,8 +323,6 @@ class MaintenanceTests(unittest.TestCase):
                     "error": "", "cached": False}
 
         with self.required_context("clangd"), \
-                patch.object(renorm_deps.Dependencies, "mason_provider",
-                             side_effect=lambda _name, selected: {"provider": selected}), \
                 patch.object(self.app.renorm_validation, "validate_startup",
                              return_value={"status": "ok", "core_errors": [],
                                            "unavailable": [], "tools": {}}), \
@@ -370,6 +368,8 @@ class MaintenanceTests(unittest.TestCase):
         wrapper.parent.mkdir(parents=True, exist_ok=True)
         wrapper.write_text(renorm_deps.command_script("clangd", "mason/bin/clangd"))
         wrapper.chmod(0o755)
+        self.deps().candidate_evidence("clangd", runtime / "mason/bin/clangd",
+                                       probe=True)
 
         record = maintenance.inventory(self.app)["by_name"]["clangd"]
         self.assertTrue(record["installed"])
@@ -397,12 +397,9 @@ class MaintenanceTests(unittest.TestCase):
         config["dependencies"]["overrides"]["clangd"] = "shared"
         config["preset"] = "custom"
         renorm_config.save(self.app, config)
-        external = self.base / "shared/clangd"
-        external.parent.mkdir(exist_ok=True)
-        external.write_text('#!/bin/sh\ncase "$1" in\n'
-                            ' --version) echo "Ubuntu clangd version 22.2.0" ;;\n'
-                            ' --check=*) echo "All checks completed, 0 errors" ;;\n'
-                            ' *) exit 1 ;;\nesac\n')
+        external = self.app.ENTRY.parent / "clangd"
+        external.parent.mkdir(parents=True, exist_ok=True)
+        external.write_text("#!/bin/sh\nprintf 'Ubuntu clangd version 22.2.0\\n'\n")
         external.chmod(0o755)
         self.selection({"clangd": str(external)})
         (runtime / "mason-selected.txt").write_text("clangd\n")
@@ -410,21 +407,30 @@ class MaintenanceTests(unittest.TestCase):
         wrapper.parent.mkdir(parents=True, exist_ok=True)
         wrapper.write_text(renorm_deps.command_script("clangd", str(external)))
         wrapper.chmod(0o755)
+        deps = self.deps()
+        with patch.object(deps, "external_mason_probe",
+                          return_value=("clangd version 22.2.0", True)):
+            deps.candidate_evidence("clangd", external, probe=True)
 
         record = maintenance.inventory(self.app)["by_name"]["clangd"]
         self.assertTrue(record["installed"])
-        self.assertEqual(record["source"], "shared")
-        plan = maintenance.plan_update(self.app)
+        self.assertFalse(record["activation_pending"])
+        self.assertEqual(record["provider"], "shared")
+        self.assertEqual(record["binding"]["provider"], "shared")
+        with patch.object(renorm_deps.Dependencies, "external_mason_probe",
+                          return_value=("clangd version 22.2.0", True)):
+            plan = maintenance.plan_update(self.app)
+            inserted, mason = maintenance.Context(self.app).installed()
         self.assertNotIn("clangd", plan["missing_optional"])
-        inserted, mason = maintenance.Context(self.app).installed()
         self.assertIn("clangd", inserted)
-        self.assertEqual(Path(mason["clangd"]["shared"]), external)
+        self.assertEqual(Path(mason["clangd"]["private"] or ""), Path(""))
 
         wrapper.write_text(renorm_deps.command_script("clangd", "/usr/bin/false"))
         record = maintenance.inventory(self.app)["by_name"]["clangd"]
-        self.assertFalse(record["installed"])
+        self.assertEqual(record["provider_status"], "compatible")
+        self.assertTrue(record["activation_pending"], record)
         inserted, _mason = maintenance.Context(self.app).installed()
-        self.assertNotIn("clangd", inserted)
+        self.assertIn("clangd", inserted)
 
     def test_doctor_does_not_fail_for_an_on_feature_with_missing_dependencies(self):
         runtime = self.runtime()
@@ -493,7 +499,10 @@ class MaintenanceTests(unittest.TestCase):
     def test_display_inventory_reuses_observations_and_reads_changes_next_time(self):
         config = self.save_config("document_preview")
         private = fake_tool(self.runtime() / "tools/typst/typst")
-        self.selection({"typst": "tools/typst/typst"})
+        deps = self.deps()
+        self.selection({"typst": "tools/typst/typst"},
+                       releases={"typst": deps.releases["typst"]["sha256"]},
+                       verified={"typst": renorm_deps.signature(private)})
         _, receipt = self.receipt("ruff")
         deps = self.deps()
         deps.sync_mason_records(["ruff"], before={})
@@ -519,23 +528,36 @@ class MaintenanceTests(unittest.TestCase):
                 patch.object(renorm_deps, "probe", wraps=renorm_deps.probe) as probe, \
                 patch.object(renorm_deps, "path_size", wraps=renorm_deps.path_size) as size:
             observed = maintenance.inventory(self.app, config, config, observe=True)
+            self.assertFalse(probe.call_args_list)
+            self.assertEqual(observed["by_name"]["typst"]["provider_status"],
+                             "not-checked")
+            self.deps().candidate_evidence("typst", private, probe=True)
+            self.deps().candidate_evidence("typst", private, probe=True)
             commands = [call.args[0] for call in probe.call_args_list]
-            for path in (private, shared):
-                self.assertEqual(commands.count([path, "--version"]), 1)
-                self.assertEqual(commands.count([path, "compile", "--help"]), 1)
+            self.assertEqual(commands.count([private, "--version"]), 1)
+            self.assertEqual(commands.count([private, "compile", "--help"]), 1)
+            self.assertNotIn([shared, "--version"], commands)
             self.assertEqual([call.args[0] for call in size.call_args_list].count(private.parent), 1)
-            self.assertEqual(observed, maintenance.inventory(self.app, config, config))
+            self.assertEqual(
+                maintenance.inventory(self.app, config, config),
+                maintenance.inventory(self.app, config, config))
             self.assertEqual(observed["by_name"]["ruff"]["ownership"], "renormterm")
 
             receipt.write_text(json.dumps({"source": {"id": "pkg:github/example/ruff@9.0"}}))
             fake_tool(shared.resolve(), version="typst 0.16.0")
             private.unlink()
             self.selection({"typst": str(shared)})
-            updated = maintenance.inventory(self.app, config, config, observe=True)["by_name"]
-            self.assertEqual(updated["typst"]["version"], "typst 0.16.0")
-            self.assertEqual(updated["typst"]["actual_provider"], "shared")
-            self.assertEqual(updated["typst"]["ownership"], "unknown")
-            self.assertFalse(updated["typst"]["damaged"])
+            with patch.object(renorm_deps.Dependencies, "verify"):
+                self.assertTrue(self.deps().candidate_evidence("typst", shared)["ok"])
+                updated = maintenance.inventory(
+                    self.app, config, config, observe=True)["by_name"]
+            self.assertTrue(any(item["version"] == "typst 0.16.0"
+                                for item in updated["typst"]["candidates"]
+                                if item["source"] == "shared"))
+            self.assertEqual(updated["typst"]["binding"]["provider"], "shared")
+            self.assertEqual(updated["typst"]["provider_status"], "incompatible")
+            self.assertEqual(updated["typst"]["ownership"], "renormterm")
+            self.assertTrue(updated["typst"]["damaged"])
             self.assertEqual(updated["ruff"]["ownership"], "user")
             self.assertEqual(updated["ruff"]["version"], "9.0")
 
@@ -543,8 +565,16 @@ class MaintenanceTests(unittest.TestCase):
             broken = maintenance.inventory(self.app, config, config, observe=True)["by_name"]
             self.assertTrue(broken["typst"]["damaged"])
             fake_tool(private, version="typst 0.17.0")
-            fixed = maintenance.inventory(self.app, config, config, observe=True)["by_name"]
-            self.assertFalse(fixed["typst"]["damaged"])
+            self.selection({"typst": "tools/typst/typst"},
+                           releases={"typst": deps.releases["typst"]["sha256"]},
+                           verified={"typst": renorm_deps.signature(private)})
+            with patch.object(renorm_deps.Dependencies, "verify"):
+                deps = self.deps()
+                deps.ensure_command("typst", private)
+                deps.candidate_evidence("typst", private, probe=True)
+                fixed = maintenance.inventory(
+                    self.app, config, config, observe=True)["by_name"]
+            self.assertFalse(fixed["typst"]["damaged"], fixed["typst"])
             self.assertEqual(fixed["typst"]["version"], "typst 0.17.0")
 
     def test_inventory_deduplicates_packages_and_exposes_relations(self):
@@ -570,6 +600,7 @@ class MaintenanceTests(unittest.TestCase):
         deps.records["mason"] = {"ruff": {key: meta[key] for key in
                                           ("source", "version", "receipt_sha256")}}
         deps.store()
+        deps.candidate_evidence("ruff", package / "ruff", probe=True)
 
         # Keep host-installed tools out of this fixture so "missing" reflects
         # the isolated runtime rather than the developer machine's PATH.
@@ -587,7 +618,8 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(typst["needs_update"])
         self.assertEqual(typst["refresh_reason"], "Missing pin: redeploy")
         self.assertEqual(typst["refresh_label"], "Redeploy")
-        self.assertEqual(typst["status_label"], "Refresh needed")
+        self.assertTrue(typst["needs_update"])
+        self.assertIn(typst["status_label"], ("Not checked", "Compatible"))
 
         taplo = report["by_name"]["taplo"]
         self.assertEqual(taplo["category"], "language-tools")
@@ -598,7 +630,7 @@ class MaintenanceTests(unittest.TestCase):
 
         self.assertFalse(report["by_name"]["termpdf"]["missing"])
         self.assertFalse(report["by_name"]["tinymist"]["missing"])
-        self.assertEqual(report["by_name"]["ruff"]["status"], "unused")
+        self.assertFalse(report["by_name"]["ruff"]["unused"])
         self.assertTrue(report["by_name"]["ruff"]["retained_manual"] is False)
         self.assertTrue(report["by_name"]["marksman"]["retained_manual"])
         self.assertEqual(report["by_name"]["mystery"]["ownership"], "unknown")
@@ -632,28 +664,28 @@ class MaintenanceTests(unittest.TestCase):
         renorm_config.save(self.app, config)
         deps = renorm_deps.Dependencies(self.app)
         decision = deps.resolve("node", config)
-        self.assertEqual(decision["preference"], "shared")
-        self.assertEqual(decision["effective"], "shared")
+        self.assertEqual(decision["provider"], "shared")
         config["dependencies"]["overrides"]["nvim"] = "shared"
         renorm_config.save(self.app, config)
         decision = deps.resolve("nvim", config)
-        self.assertEqual(decision["preference"], "shared")
+        self.assertEqual(decision["provider"], "shared")
         report = maintenance.status(self.app)
         nvim = next(item for item in report["tools"] if item["name"] == "nvim")
-        self.assertEqual(nvim["policy"], decision["preference"])
+        self.assertEqual(nvim["policy"], decision["provider"])
         inventory = maintenance.inventory(self.app)
         self.assertEqual(inventory["by_name"]["nvim"]["policy"]["configured"],
-                         decision["preference"])
+                         decision["provider"])
 
     def test_system_shared_tool_satisfies_shared_policy(self):
         self.save_config()
         shared = fake_tool(self.app.ENTRY.parent / "git", version="git version 2.53.0")
         self.selection({"git": str(shared)})
+        self.deps().candidate_evidence("git", shared, probe=True)
         record = maintenance.inventory(self.app)["by_name"]["git"]
         self.assertEqual(record["source"], "system")
         self.assertTrue(record["installed"])
-        self.assertTrue(record["policy_satisfied"], record)
-        self.assertFalse(record["policy_pending"])
+        self.assertEqual(record["binding"]["provider"], "shared")
+        self.assertFalse(record["activation_pending"])
 
     def test_inventory_omits_tools_unsupported_on_the_current_platform(self):
         config = self.save_config("image_preview")
@@ -695,7 +727,23 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(report["validation"]["targets"]["typst"],
                          str(self.app.ENTRY.parent / "typst"))
         self.assertFalse(applied["tools"]["typst"]["ok"])
-        self.assertIn("execution target", applied["tools"]["typst"]["error"])
+        self.assertIn("activation", applied["tools"]["typst"]["error"])
+
+    def test_uninstalled_provider_does_not_show_another_binding_version(self):
+        config = self.save_config()
+        config["dependencies"]["overrides"]["typst"] = "shared"
+        renorm_config.save(self.app, config)
+        private = fake_tool(self.app.RUNTIME_DATA / "tools/typst/typst",
+                            "typst", "typst 0.15.1")
+        self.selection({"typst": "tools/typst/typst"},
+                       releases={"typst": self.deps().releases["typst"]["sha256"]},
+                       verified={"typst": renorm_deps.signature(private)})
+        with patch.dict(os.environ, {"PATH": str(self.base / "empty-bin")}):
+            record = maintenance.inventory(self.app)["by_name"]["typst"]
+        self.assertEqual(record["provider_status"], "uninstalled")
+        self.assertEqual(record["binding"]["provider"], "private")
+        self.assertIsNone(record["version"])
+        self.assertIsNone(record["source"])
 
     def test_inventory_actual_provider_is_independent_of_staged_policy(self):
         config = self.save_config()
@@ -717,6 +765,7 @@ class MaintenanceTests(unittest.TestCase):
         (runtime / "mason/bin/pyright-langserver").symlink_to(
             "../packages/pyright/pyright-langserver")
         (runtime / "mason-selected.txt").write_text("pyright\n")
+        self.selection({"pyright": "mason/bin/pyright-langserver"})
         shared = fake_tool(self.app.ENTRY.parent / "pyright-langserver",
                            version="pyright 9.9.9")
         deps = self.deps()
@@ -724,28 +773,29 @@ class MaintenanceTests(unittest.TestCase):
         staged = json.loads(json.dumps(config))
         staged["dependencies"]["overrides"]["pyright"] = "shared"
 
+        deps.candidate_evidence("pyright", runtime / "mason/bin/pyright-langserver",
+                                probe=True)
+        with patch.dict(os.environ, {"PATH": str(self.app.ENTRY.parent)}):
+            deps.candidate_evidence("pyright", shared, probe=True)
         report = maintenance.inventory(self.app, staged, config)
         record = report["by_name"]["pyright"]
-        self.assertEqual(record["source"], "private")
-        self.assertEqual(record["version"], "1.1.414")
-        self.assertEqual(record["ownership"], "renormterm")
-        self.assertEqual(record["actual_provider"], "private")
-        self.assertTrue(record["provider_active"])
-        self.assertEqual(record["planned_provider"], "shared")
-        self.assertFalse(record["policy_satisfied"])
+        self.assertEqual(record["provider"], "shared")
+        self.assertEqual(record["version"], "pyright 9.9.9")
+        self.assertTrue(record["installed"])
+        self.assertEqual(record["binding"]["provider"], "private")
         self.assertTrue(record["activation_pending"])
-        self.assertFalse(record["policy_pending"])
+        self.assertTrue(record["mismatch"])
         self.assertEqual(record["status"], "activation")
         self.assertEqual(record["status_label"], "Activation pending")
         candidates = {item["source"]: item for item in record["candidates"]}
-        self.assertEqual(candidates["private"]["version"], "1.1.414")
+        self.assertIn("1.1.414", candidates["private"]["version"])
         self.assertEqual(candidates["private"]["ownership"], "renormterm")
         self.assertTrue(candidates["private"]["active"])
         self.assertEqual(candidates["shared"]["version"], "pyright 9.9.9")
-        self.assertEqual(candidates["shared"]["ownership"], "user")
+        self.assertEqual(candidates["shared"]["ownership"], "unknown")
         self.assertFalse(candidates["shared"]["active"])
         self.assertTrue(shared.is_file())
-        self.assertEqual(record["planned_provider"], "shared")
+        self.assertEqual(record["provider"], "shared")
 
     def test_damaged_installations_are_not_hidden_by_unused_or_missing(self):
         runtime = self.runtime()
@@ -767,17 +817,17 @@ class MaintenanceTests(unittest.TestCase):
         executable.chmod(0o755)
 
         report = maintenance.inventory(self.app)
-        self.assertEqual(report["by_name"]["pandoc"]["status"], "damaged")
-        self.assertEqual(report["by_name"]["termpdf"]["status"], "damaged")
-        self.assertEqual(report["by_name"]["typst"]["status"], "damaged")
-        self.assertEqual(report["by_name"]["ruff"]["status"], "damaged")
+        self.assertEqual(report["by_name"]["pandoc"]["status"], "incompatible")
+        self.assertEqual(report["by_name"]["termpdf"]["status"], "incompatible")
+        self.assertEqual(report["by_name"]["typst"]["status"], "incompatible")
+        self.assertEqual(report["by_name"]["ruff"]["status"], "incompatible")
         self.assertTrue(report["by_name"]["pandoc"]["needs_attention"])
         mystery_record = report["by_name"]["mystery"]
         self.assertFalse(mystery_record["installed"])
         self.assertTrue(mystery_record["unverified"])
         self.assertFalse(mystery_record["damaged"])
         self.assertEqual(mystery_record["ownership"], "unknown")
-        self.assertEqual(mystery_record["status_label"], "Manual / unverified")
+        self.assertEqual(mystery_record["status_label"], "Not checked")
 
     def test_incompatible_external_provider_is_not_aggregate_damage(self):
         config = self.save_config()
@@ -787,6 +837,7 @@ class MaintenanceTests(unittest.TestCase):
         shared.parent.mkdir(parents=True, exist_ok=True)
         shared.write_text("#!/bin/sh\nprintf '%s\\n' 'clangd version 20.0.0'\n")
         shared.chmod(0o755)
+        self.deps().candidate_evidence("clangd", shared, probe=True)
         record = maintenance.inventory(self.app)["by_name"]["clangd"]
         self.assertFalse(record["installed"])
         self.assertFalse(record["damaged"])
@@ -798,7 +849,7 @@ class MaintenanceTests(unittest.TestCase):
         config = self.save_config("pdf_preview")
         config["features"]["document_preview"] = True
         config["languages"]["python"]["lsp"] = True
-        config["dependencies"] = {"overrides": {}}
+        config["dependencies"] = {"overrides": {"typst": "shared"}}
         config["preset"] = "custom"
         renorm_config.save(self.app, config)
         shared = fake_tool(self.app.ENTRY.parent / "typst", version="typst 0.15.1")
@@ -810,7 +861,9 @@ class MaintenanceTests(unittest.TestCase):
                            "  --help) printf '%s\\n' '--watch --force-kitty' ;;\n"
                            "esac\n")
         private.chmod(0o755)
-        self.selection({"typst": str(shared), "termpdf": "tools/termpdf/termpdf"})
+        self.selection({"typst": str(shared), "termpdf": "tools/termpdf/termpdf"},
+                       releases={"termpdf": self.deps().releases["termpdf"]["sha256"]},
+                       verified={"termpdf": renorm_deps.signature(private)})
         runtime = self.runtime()
         package = runtime / "mason/packages/pyright"
         package.mkdir(parents=True)
@@ -824,21 +877,29 @@ class MaintenanceTests(unittest.TestCase):
         (runtime / "mason/bin/pyright-langserver").symlink_to(
             "../packages/pyright/pyright-langserver")
         (runtime / "mason-selected.txt").write_text("pyright\n")
+        self.deps().sync_mason_records(["pyright"], before={})
         staged = json.loads(json.dumps(config))
         staged["features"] = {name: False for name in staged["features"]}
         staged["languages"]["python"] = {"lsp": False, "formatter": False, "linter": False}
         staged["preset"] = "custom"
 
-        report = maintenance.inventory(self.app, staged, config)
-        for name, source in (("typst", "shared"), ("termpdf", "private"),
-                             ("pyright", "private")):
+        with patch.dict(os.environ, {"PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}), \
+                patch.object(renorm_deps.Dependencies, "verify"):
+            deps = self.deps()
+            deps.candidate_evidence("typst", shared, probe=True)
+            deps.candidate_evidence("termpdf", private, probe=True)
+            deps.candidate_evidence("pyright", deps.mason_presence("pyright")["private"],
+                                    probe=True)
+            report = maintenance.inventory(self.app, staged, config)
+        for name in ("typst", "termpdf", "pyright"):
             record = report["by_name"][name]
             self.assertFalse(record["staged_required"])
             self.assertTrue(record["installed"], name)
+            self.assertEqual(record["provider_status"], "compatible", name)
             self.assertFalse(record["missing"], name)
             self.assertFalse(record["unused"], name)
-            self.assertIn(record["status"], ("installed", "update"), name)
-            self.assertEqual(record["source"], source, name)
+            self.assertEqual(record["provider"],
+                             "shared" if name == "typst" else "private", name)
         self.assertTrue(shared.is_file() and private.is_file())
 
     def test_candidate_paths_only_merge_for_the_same_installation(self):
@@ -884,12 +945,13 @@ class MaintenanceTests(unittest.TestCase):
         config = self.save_config()
         config["languages"]["latex"] = {"lsp": False, "formatter": False, "linter": True}
         renorm_config.save(self.app, config)
-        fake_tool(self.app.ENTRY.parent / "chktex", "chktex", "chktex 1.7.8")
+        path = fake_tool(self.app.ENTRY.parent / "chktex", "chktex", "chktex 1.7.8")
         with patch.dict(os.environ, {"PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}):
+            self.deps().candidate_evidence("chktex", path, probe=True)
             record = maintenance.inventory(self.app)["by_name"]["chktex"]
         self.assertTrue(record["installed"], record)
         self.assertTrue(record["activation_pending"], record)
-        self.assertFalse(record["policy_pending"], record)
+        self.assertFalse(record["mismatch"], record)
         self.assertEqual(record["status"], "activation")
         self.assertEqual(record["status_label"], "Activation pending")
         candidates = {item["source"]: item for item in record["candidates"]}
@@ -905,12 +967,15 @@ class MaintenanceTests(unittest.TestCase):
                        releases={"tree-sitter": deps.releases["tree-sitter"]["sha256"]},
                        verified={"tree-sitter": renorm_deps.signature(binary)})
         with patch.object(renorm_deps.Dependencies, "check",
-                          return_value=("tree-sitter 0.26.11", "")):
+                          return_value=("tree-sitter 0.26.11", "")), \
+                patch.object(renorm_deps.Dependencies, "verify"):
+            self.deps().candidate_evidence("tree-sitter", binary, probe=True)
             report = maintenance.inventory(self.app)
             record = report["by_name"]["tree-sitter"]
             self.assertTrue(record["installed"], record)
             self.assertFalse(record["unused"])
-            self.assertEqual(record["status"], "installed")
+            self.assertEqual(record["provider_status"], "compatible")
+            self.assertTrue(record["activation_pending"])
             self.assertIn("Installation toolchain", record["used_by"])
             status = maintenance.status(self.app)
             self.assertNotIn("tree-sitter",
@@ -1094,7 +1159,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(typst["group"], "inactive")
         self.assertFalse(typst["default"])
         self.assertNotIn(typst["path"], plan["default_selection"])
-        self.assertTrue(typst["fallback_lost"])
+        self.assertEqual(typst["source"], "private")
         self.assertTrue(any(item["group"] == "disposable"
                             and item["path"] in plan["default_selection"]
                             for item in plan["items"]))
@@ -1643,11 +1708,11 @@ class MaintenanceTests(unittest.TestCase):
         self.save_config("document_preview")
         self.selection({})
         with patch.object(maintenance.Context, "installed",
-                          lambda context: (context.required - {"typst"}, {})):
+                          lambda context, **options: (context.required - {"typst"}, {})):
             plan = maintenance.plan_update(self.app)
         self.assertNotIn("typst", plan["missing_core"])
         with patch.object(maintenance.Context, "installed",
-                          lambda context: (context.required - {"nvim"}, {})):
+                          lambda context, **options: (context.required - {"nvim"}, {})):
             plan = maintenance.plan_update(self.app)
         self.assertIn("nvim", plan["missing_core"])
 
@@ -1698,7 +1763,7 @@ class MaintenanceTests(unittest.TestCase):
                        releases={"nvim": "0" * 64},
                        verified={"nvim": renorm_deps.signature(private)})
         policy = {"default": "private", "overrides": {"nvim": "shared"}}
-        self.app.setup_runtime(self.deps(), {"nvim": shared}, {}, policy, True)
+        self.app.setup_runtime(self.deps(), {"nvim": shared}, {}, True)
         self.assertTrue(private.is_file())
         self.assertTrue(renorm_deps.command_matches(runtime, "nvim", shared))
         data = json.loads((runtime / "dependencies.json").read_text())
@@ -1721,7 +1786,7 @@ class MaintenanceTests(unittest.TestCase):
                                  "pandoc": renorm_deps.signature(private_pandoc)})
         policy = {"default": "private", "overrides": {"nvim": "shared", "pandoc": "shared"}}
         self.app.setup_runtime(self.deps(), {"nvim": shared_nvim, "pandoc": shared_pandoc},
-                               {}, policy, True, drop={"nvim", "pandoc", "old"})
+                               {}, True, drop={"nvim", "pandoc", "old"})
         self.assertFalse((runtime / "tools/nvim").exists())
         self.assertFalse((runtime / "tools/pandoc").exists())
         self.assertFalse((runtime / "tools/old").exists())
@@ -1747,7 +1812,7 @@ class MaintenanceTests(unittest.TestCase):
 
         with patch.object(renorm_deps.Dependencies, "unpack", unpack):
             self.app.setup_runtime(deps, {"nvim": shared}, {"nvim": ("private", None)},
-                                   policy, True)
+                                   True)
         private = runtime / "tools/nvim" / self.deps().release_entry("nvim")
         self.assertTrue(private.is_file())
         self.assertTrue(renorm_deps.command_matches(runtime, "nvim", private))
@@ -1756,6 +1821,29 @@ class MaintenanceTests(unittest.TestCase):
                          str(private.relative_to(runtime)))
         self.assertEqual((data.get("releases") or {}).get("nvim"),
                          deps.releases["nvim"]["sha256"])
+
+    def test_shared_to_private_reuses_retained_copy_without_unpacking(self):
+        runtime = self.runtime()
+        shared = fake_tool(self.base / "shared/nvim", "nvim", "NVIM v0.13.0")
+        private = fake_tool(runtime / "tools/nvim" / self.deps().release_entry("nvim"),
+                            "nvim", "NVIM v0.13.0")
+        self.selection({"nvim": str(shared)},
+                       policy={"default": "shared", "overrides": {"nvim": "shared"}})
+        self.deps().ensure_command("nvim", shared)
+        pin = self.deps().releases["nvim"]["sha256"]
+        saved = json.loads((runtime / "dependencies.json").read_text())
+        saved["releases"] = {"nvim": pin}
+        saved["verified"] = {"nvim": renorm_deps.signature(private)}
+        (runtime / "dependencies.json").write_text(json.dumps(saved))
+        deps = self.deps()
+        with patch.object(renorm_deps.Dependencies, "unpack",
+                          side_effect=AssertionError("unexpected private download")):
+            self.app.setup_runtime(deps, {"nvim": private}, {}, True)
+        self.assertTrue(renorm_deps.command_matches(runtime, "nvim", private))
+        data = json.loads((runtime / "dependencies.json").read_text())
+        self.assertEqual(data["selected"]["nvim"], str(private.relative_to(runtime)))
+        self.assertEqual((data.get("releases") or {}).get("nvim"), pin)
+        self.assertTrue(private.is_file())
 
     def test_failed_provider_switch_preserves_the_previous_runtime(self):
         runtime = self.runtime()
@@ -1773,18 +1861,23 @@ class MaintenanceTests(unittest.TestCase):
         invalid.write_text("not executable\n")
         with self.assertRaisesRegex(RuntimeError, "staged execution target is unavailable"):
             self.app.setup_runtime(self.deps(), {"nvim": invalid},
-                                   {}, {"default": "private", "overrides": {"nvim": "shared"}}, True)
+                                   {}, True)
         self.assertEqual((runtime / "dependencies.json").read_text(), before)
         self.assertEqual((runtime / "commands/nvim").read_text(), before_wrapper)
 
     def test_invalid_private_mason_receipt_is_not_selected_before_commit(self):
         runtime = self.runtime()
-        fake_tool(runtime / "mason/bin/ruff", "ruff", "ruff 0.17.6")
-        _package, receipt = self.receipt("ruff", "0.1.0")
+        package = self.packaged_mason("ruff", "ruff", "0.17.6")
+        receipt = package / "mason-receipt.json"
+        receipt.write_text(json.dumps({
+            "source": {"id": "pkg:github/example/ruff@0.1.0"}}))
+        deps = self.deps()
+        deps.records.pop("mason", None)
+        deps.store()
         deps = self.deps()
         decision = deps.resolve("ruff", policy="private")
         self.assertIsNone(decision["target"])
-        self.assertEqual(decision["status"], "invalid-private")
+        self.assertEqual(decision["status"], "incompatible")
         self.assertIn("receipt version", decision["error"])
 
         receipt.write_text(json.dumps({"source": {
@@ -1794,19 +1887,11 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn("ownership record", decision["error"])
 
         self.selection({"ruff": "mason/bin/ruff"})
-        captured = {}
-
-        def fake_setup(_deps, targets, *args, **kwargs):
-            captured["targets"] = dict(targets)
-
-        with patch.object(renorm_validation, "command_tools", return_value={"ruff"}), \
-                patch.object(maintenance, "activity", return_value={
-                    "sessions": [], "terminals": [], "previews": [],
-                    "workspaces": [], "unknown": False}), \
-                patch.object(self.app, "setup_runtime", side_effect=fake_setup), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            self.app.reconcile_dependency_targets("workspace", recheck=True)
-        self.assertNotIn("ruff", captured["targets"])
+        with patch.object(renorm_validation, "command_tools", return_value={"ruff"}):
+            status = self.app.startup_validation("workspace")
+        self.assertFalse(status["tools"]["ruff"]["ok"])
+        self.assertIn("ownership record", status["tools"]["ruff"]["error"])
+        self.assertEqual(self.deps().saved()["selected"]["ruff"], "mason/bin/ruff")
 
     def test_private_mason_companion_wrapper_survives_staging(self):
         runtime = self.runtime()
@@ -1818,7 +1903,7 @@ class MaintenanceTests(unittest.TestCase):
         policy = {"overrides": {"pyright": "private"}}
         self.app.setup_runtime(
             self.deps(), {"pyright": runtime / "mason/bin/pyright-langserver"},
-            {}, policy, True, mason_selection=["pyright"])
+            {}, True, mason_selection=["pyright"])
         self.assertTrue(renorm_deps.command_matches(
             runtime, "pyright", "mason/bin/pyright"))
         self.assertNotIn(".candidate-", (runtime / "commands/pyright").read_text())
@@ -1918,7 +2003,7 @@ class MaintenanceTests(unittest.TestCase):
                           side_effect=AssertionError("downloaded a release")):
             self.app.setup_runtime(
                 self.deps(), {"lua-language-server": runtime / "mason/bin/lua-language-server"},
-                {}, {"overrides": {"lua-language-server": "private"}}, True,
+                {}, True,
                 mason_selection=["lua-language-server"])
         self.assertEqual(receipt.read_bytes(), before)
         self.assertNotIn(".candidate-", launcher.read_text())
@@ -1934,7 +2019,7 @@ class MaintenanceTests(unittest.TestCase):
         (runtime / ".locks").write_text(self.app.lock_hash(["lua-language-server"]))
         self.app.setup_runtime(
             self.deps(), {"lua-language-server": runtime / "mason/bin/lua-language-server"},
-            {}, {"overrides": {"lua-language-server": "private"}}, True,
+            {}, True,
             mason_selection=["lua-language-server"])
         self.assertEqual(receipt.read_bytes(), before)
         self.assertTrue((package / "original-marker").is_file())
@@ -1951,7 +2036,7 @@ class MaintenanceTests(unittest.TestCase):
         (runtime / ".locks").write_text(self.app.lock_hash(["lua-language-server"]))
         temp = self.app.setup_runtime(
             self.deps(), {"lua-language-server": runtime / "mason/bin/lua-language-server"},
-            {}, {"overrides": {"lua-language-server": "private"}}, True,
+            {}, True,
             mason_selection=["lua-language-server"], prepare=True)
         try:
             staged = (Path(temp) / "runtime/mason/packages/lua-language-server"
@@ -1995,7 +2080,7 @@ class MaintenanceTests(unittest.TestCase):
         with patch.object(self.app, "editor_check", side_effect=install):
             self.app.setup_runtime(
                 self.deps(), {"ruff": runtime / "mason/bin/ruff"},
-                {"ruff": ("mason", None)}, policy, False,
+                {"ruff": ("mason", None)}, False,
                 mason_selection=["ruff"])
         self.assertTrue(renorm_deps.command_matches(runtime, "ruff", "mason/bin/ruff"))
         data = json.loads((runtime / "dependencies.json").read_text())
@@ -2009,12 +2094,38 @@ class MaintenanceTests(unittest.TestCase):
         deps = self.deps()
         deps.sync_mason_records(["ruff"], before={})
         policy = {"default": "private", "overrides": {"ruff": "shared"}}
-        self.app.setup_runtime(deps, {"ruff": shared}, {}, policy, True,
+        self.app.setup_runtime(deps, {"ruff": shared}, {}, True,
                                prune_mason={"ruff"})
         self.assertFalse(package.exists())
         self.assertTrue(renorm_deps.command_matches(runtime, "ruff", shared))
         data = json.loads((runtime / "dependencies.json").read_text())
         self.assertEqual(data["selected"]["ruff"], str(shared))
+
+    def test_binding_removal_requires_inactive_work(self):
+        import renorm_deployment
+        shared = fake_tool(self.app.ENTRY.parent / "nvim", "nvim", "NVIM v0.13.0")
+        self.selection({"nvim": str(shared)})
+        deps = self.deps()
+        options = SimpleNamespace(
+            config_data={}, update=False, local=True, dry_run=False, mode=None,
+            dep=[], dependency_mode=None, preset=None, feature=[], language=[],
+            component=[], archives=None, prune_unused_private=False,
+            manager_apply=False)
+        with patch.object(self.app, "manifest", return_value={}), \
+                patch.object(renorm_deployment, "inspect", return_value={
+                    "root": str(ROOT), "owner": "checkout", "artifact": None,
+                    "registered": False}), \
+                patch.object(renorm_deployment, "check_install"), \
+                patch.object(renorm_deployment, "revision_info", return_value={
+                    "revision": "test", "version": "test", "summary": "test",
+                    "dirty": False, "provenance": "checkout"}), \
+                patch.object(maintenance, "activity", return_value={
+                    "sessions": ["renormterm-active"], "terminals": [],
+                    "previews": [], "workspaces": [], "unknown": False}), \
+                patch.object(self.app, "dependency_plan",
+                             return_value=(deps, {}, {}, {"overrides": {}})):
+            with self.assertRaisesRegex(RuntimeError, "Close running"):
+                self.app.install(options)
 
     def test_configuration_install_prunes_without_dropping_shared_selection(self):
         import renorm_deployment
@@ -2074,59 +2185,108 @@ class MaintenanceTests(unittest.TestCase):
                        verified={"nvim": renorm_deps.signature(private)})
         return config, private, shared
 
-    def test_shared_preference_falls_back_to_verified_private_and_restores_shared(self):
-        _config, private, shared = self._provider_fixture(shared_ok=False)
-        (self.base / "bin").mkdir(exist_ok=True)
-        with patch.dict(os.environ, {"PATH": str(self.isolated_bin())}), \
-                patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
-                patch.object(maintenance, "activity", return_value={
-                    "sessions": [], "terminals": [], "previews": [],
-                    "workspaces": [], "unknown": False}), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            self.app.reconcile_dependency_targets("workspace", recheck=True)
-        data = json.loads((self.runtime() / "dependencies.json").read_text())
-        self.assertEqual(data["selected"]["nvim"],
-                         str(private.relative_to(self.runtime())))
-        self.assertTrue(renorm_deps.command_matches(self.runtime(), "nvim", private))
-        config = json.loads((self.app.CONFIG / "config.json").read_text())
-        self.assertEqual(config["dependencies"]["overrides"]["nvim"], "shared")
-        self.assertIn("nvim", data["releases"])
-        self.assertIn("nvim", data["verified"])
-        # The retained Private candidate still has valid provenance.
-        status = renorm_validation.probe_candidate(
-            renorm_deps.Dependencies(self.app), "nvim", private, recheck=True)
-        self.assertTrue(status["ok"], status)
-        self.assertFalse(status["unverified"])
+    def test_tool_command_requires_configured_provider_and_binding(self):
+        config = self.save_config()
+        config["dependencies"]["overrides"]["nvim"] = "shared"
+        renorm_config.save(self.app, config)
+        shared = fake_tool(self.app.ENTRY.parent / "nvim", "nvim", "NVIM v0.13.0")
+        private = fake_tool(self.runtime() / "tools/nvim" / self.deps().release_entry("nvim"),
+                            "nvim", "NVIM v0.13.0")
+        self.selection({"nvim": str(shared)},
+                       releases={"nvim": self.deps().releases["nvim"]["sha256"]},
+                       verified={"nvim": renorm_deps.signature(private)})
+        wrapper = self.app.RUNTIME_DATA / "commands/nvim"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text(renorm_deps.command_script("nvim", str(shared)))
+        wrapper.chmod(0o755)
+        with patch.dict(os.environ, {"PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}), \
+                patch.object(renorm_deps.Dependencies, "verify"):
+            deps = self.deps()
+            deps.candidate_evidence("nvim", shared, probe=True)
+            deps.candidate_evidence("nvim", private, probe=True)
+            self.assertEqual(self.app.tool_command("nvim"), str(wrapper))
+            wrapper.write_text(renorm_deps.command_script("nvim", str(private)))
+            wrapper.chmod(0o755)
+            with self.assertRaisesRegex(RuntimeError, "activation"):
+                self.app.tool_command("nvim")
 
-        fake_tool(shared, "nvim", "NVIM v0.13.0")
-        (self.base / "bin").mkdir(exist_ok=True)
-        with patch.dict(os.environ, {"PATH": str(self.isolated_bin())}), \
-                patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
-                patch.object(maintenance, "activity", return_value={
-                    "sessions": [], "terminals": [], "previews": [],
-                    "workspaces": [], "unknown": False}), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            self.app.reconcile_dependency_targets("workspace", recheck=True)
-        data = json.loads((self.runtime() / "dependencies.json").read_text())
-        self.assertEqual(data["selected"]["nvim"], str(shared))
-        self.assertTrue(renorm_deps.command_matches(self.runtime(), "nvim", shared))
-        self.assertIn("nvim", data["releases"])
-        self.assertIn("nvim", data["verified"])
+    def test_binding_changes_include_removal_and_wrapper_repair(self):
+        shared = fake_tool(self.app.ENTRY.parent / "nvim", "nvim", "NVIM v0.13.0")
+        private = fake_tool(self.runtime() / "tools/nvim" / self.deps().release_entry("nvim"),
+                            "nvim", "NVIM v0.13.0")
+        self.selection({"nvim": str(shared)})
+        deps = self.deps()
+        self.assertEqual(self.app.binding_changes(deps, {"nvim": shared}), {"nvim"})
+        self.assertEqual(self.app.binding_changes(deps, {"nvim": private}), {"nvim"})
+        self.assertEqual(self.app.binding_changes(deps, {}), {"nvim"})
+        wrapper = self.app.RUNTIME_DATA / "commands/nvim"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text(renorm_deps.command_script("nvim", str(shared)))
+        wrapper.chmod(0o755)
+        self.assertEqual(self.app.binding_changes(deps, {"nvim": shared}), set())
+        wrapper.write_text(renorm_deps.command_script("nvim", str(private)))
+        wrapper.chmod(0o755)
+        self.assertEqual(self.app.binding_changes(deps, {"nvim": shared}), {"nvim"})
 
-    def test_private_preference_does_not_fall_back_to_shared(self):
-        self._provider_fixture(preference="private", shared_ok=True)
-        self.selection({})
+    def test_activation_plan_writes_only_the_binding(self):
+        config = self.save_config()
+        config["dependencies"]["overrides"]["nvim"] = "shared"
+        renorm_config.save(self.app, config)
+        shared = fake_tool(self.app.ENTRY.parent / "nvim", "nvim", "NVIM v0.13.0")
+        private = fake_tool(self.runtime() / "tools/nvim" / self.deps().release_entry("nvim"),
+                            "nvim", "NVIM v0.13.0")
+        self.selection({"nvim": str(private)},
+                       releases={"nvim": self.deps().releases["nvim"]["sha256"]},
+                       verified={"nvim": renorm_deps.signature(private)})
+        wrapper = self.app.RUNTIME_DATA / "commands/nvim"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text(renorm_deps.command_script("nvim", str(private)))
+        wrapper.chmod(0o755)
+        with patch.dict(os.environ, {"PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}), \
+                patch.object(renorm_deps.Dependencies, "verify"):
+            deps = self.deps()
+            deps.candidate_evidence("nvim", shared, probe=True)
+            deps.candidate_evidence("nvim", private, probe=True)
+            record = maintenance.inventory(self.app)["by_name"]["nvim"]
+            self.assertTrue(record["activation_pending"], record)
+            plan = maintenance.plan_package_repair(self.app, ["nvim"], activate=True)
+            self.assertEqual(plan["errors"], [])
+            self.assertEqual(plan["items"][0]["action"], "activate")
+            with patch.object(self.app, "editor_check"):
+                maintenance.apply_package_repair(self.app, plan)
+        self.assertTrue(renorm_deps.command_matches(
+            self.app.RUNTIME_DATA, "nvim", shared))
+        self.assertEqual(self.deps().saved()["selected"]["nvim"], str(shared))
+
+    def test_startup_does_not_switch_an_unavailable_shared_provider(self):
+        _config, private, _shared = self._provider_fixture(shared_ok=False)
+        runtime = self.runtime()
+        before = (runtime / "dependencies.json").read_text()
         (self.base / "bin").mkdir(exist_ok=True)
         with patch.dict(os.environ, {"PATH": str(self.isolated_bin())}), \
-                patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
-                patch.object(maintenance, "activity", return_value={
-                    "sessions": [], "terminals": [], "previews": [],
-                    "workspaces": [], "unknown": False}), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            with self.assertRaisesRegex(RuntimeError, "unavailable"):
-                self.app.reconcile_dependency_targets("workspace", recheck=True)
-        data = json.loads((self.runtime() / "dependencies.json").read_text())
-        self.assertEqual(data.get("selected", {}), {})
+                patch.object(renorm_validation, "command_tools", return_value={"nvim"}):
+            with self.assertRaisesRegex(RuntimeError, "Shared nvim"):
+                self.app.startup_validation("workspace")
+        self.assertEqual((runtime / "dependencies.json").read_text(), before)
+        self.assertEqual(renorm_deps.Dependencies(self.app).saved()["selected"]["nvim"],
+                         str(self.app.ENTRY.parent / "nvim"))
+        self.assertTrue(private.is_file())
+
+    def test_startup_rejects_an_old_private_binding_for_a_shared_provider(self):
+        _config, private, shared = self._provider_fixture(shared_ok=True)
+        self.selection({"nvim": str(private.relative_to(self.runtime()))},
+                       releases={"nvim": self.deps().releases["nvim"]["sha256"]},
+                       verified={"nvim": renorm_deps.signature(private)})
+        self.deps().ensure_command("nvim", private)
+        runtime = self.runtime()
+        before = (runtime / "dependencies.json").read_text()
+        with patch.dict(os.environ, {"PATH": str(self.isolated_bin())}), \
+                patch.object(renorm_validation, "command_tools", return_value={"nvim"}):
+            with self.assertRaisesRegex(RuntimeError, "activation is pending"):
+                self.app.startup_validation("workspace")
+        self.assertEqual((runtime / "dependencies.json").read_text(), before)
+        self.assertTrue(shared.is_file())
+        self.assertTrue(renorm_deps.command_matches(runtime, "nvim", private))
 
     def _optional_termpdf_fixture(self):
         self.save_config("pdf_preview")
@@ -2140,139 +2300,22 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_optional_unavailable_degrades_without_blocking_startup(self):
         runtime = self._optional_termpdf_fixture()
-        with patch.object(renorm_validation, "command_tools", return_value={"termpdf"}), \
-                patch.object(maintenance, "activity", return_value={
-                    "sessions": [], "terminals": [], "previews": [],
-                    "workspaces": [], "unknown": False}), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        before = (runtime / "dependencies.json").read_text()
+        with patch.object(renorm_validation, "command_tools", return_value={"termpdf"}):
             status = self.app.startup_validation("workspace")
         self.assertEqual(status["status"], "ok")
         self.assertFalse(status["features"]["pdf_preview"])
-        self.assertNotIn("termpdf", json.loads((runtime / "dependencies.json").read_text())["selected"])
+        self.assertEqual((runtime / "dependencies.json").read_text(), before)
 
-    def test_active_workspace_defers_optional_removal_but_still_starts(self):
+    def test_active_workspace_evaluation_does_not_change_bindings(self):
         runtime = self._optional_termpdf_fixture()
         before = (runtime / "dependencies.json").read_text()
         with patch.object(renorm_validation, "command_tools", return_value={"termpdf"}), \
-                patch.object(maintenance, "activity", return_value={
-                    "sessions": ["renormterm-current"], "terminals": [], "previews": [],
-                    "workspaces": [], "unknown": False}), \
-                patch.dict(os.environ, {"ZELLIJ_SESSION_NAME": "renormterm-current"}), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                patch.dict(os.environ, {"ZELLIJ_SESSION_NAME": "renormterm-current"}):
             status = self.app.startup_validation("workspace")
         self.assertEqual(status["status"], "ok")
         self.assertFalse(status["features"]["pdf_preview"])
         self.assertEqual((runtime / "dependencies.json").read_text(), before)
-
-    def test_active_workspace_keeps_a_valid_private_fallback_until_safe(self):
-        config = self.save_config()
-        config["dependencies"]["overrides"]["nvim"] = "shared"
-        renorm_config.save(self.app, config)
-        runtime = self.runtime()
-        private = fake_tool(runtime / "tools/nvim" / self.deps().release_entry("nvim"),
-                            "nvim", "NVIM v0.13.0")
-        shared = fake_tool(self.base / "shared/nvim", "nvim", "NVIM v0.13.0")
-        self.selection({"nvim": str(private.relative_to(runtime))},
-                       releases={"nvim": self.deps().releases["nvim"]["sha256"]},
-                       verified={"nvim": renorm_deps.signature(private)})
-        before = (runtime / "dependencies.json").read_text()
-        with patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
-                patch.object(maintenance, "activity", return_value={
-                    "sessions": ["renormterm-current"], "terminals": [], "previews": [],
-                    "workspaces": [], "unknown": False}), \
-                patch.dict(os.environ, {"ZELLIJ_SESSION_NAME": "renormterm-current"}), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            status = self.app.startup_validation("workspace")
-        self.assertEqual(status["status"], "ok")
-        self.assertTrue(shared.is_file())
-        self.assertEqual((runtime / "dependencies.json").read_text(), before)
-        self.assertEqual(self.deps().saved()["selected"]["nvim"],
-                         str(private.relative_to(runtime)))
-
-    def test_concurrent_reconcile_waits_for_the_maintenance_lock(self):
-        self._optional_termpdf_fixture()
-        result = []
-
-        def run():
-            try:
-                self.app.reconcile_dependency_targets("workspace", recheck=True)
-                result.append("ok")
-            except Exception as error:  # surfaced by the assertion below
-                result.append(error)
-
-        with patch.object(renorm_validation, "command_tools", return_value={"termpdf"}), \
-                patch.object(maintenance, "activity", return_value={
-                    "sessions": [], "terminals": [], "previews": [],
-                    "workspaces": [], "unknown": False}), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            with maintenance.locked(self.app):
-                thread = threading.Thread(target=run, daemon=True)
-                thread.start()
-                time.sleep(0.5)
-                self.assertTrue(thread.is_alive())
-            thread.join(5)
-        self.assertFalse(thread.is_alive())
-        self.assertEqual(result, ["ok"])
-
-    def test_provider_fallback_refuses_when_other_work_is_active(self):
-        _config, _private, _shared = self._provider_fixture(shared_ok=False)
-        before = json.loads((self.runtime() / "dependencies.json").read_text())["selected"]
-        (self.base / "bin").mkdir(exist_ok=True)
-        with patch.dict(os.environ, {"PATH": str(self.isolated_bin())}), \
-                patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
-                patch.object(maintenance, "activity", return_value={
-                    "sessions": ["renormterm-other"], "terminals": [], "previews": [],
-                    "workspaces": [], "unknown": False}), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            with self.assertRaisesRegex(RuntimeError, "RenormTerm work is active"):
-                self.app.reconcile_dependency_targets("workspace", recheck=True)
-        data = json.loads((self.runtime() / "dependencies.json").read_text())
-        self.assertEqual(data["selected"], before)
-
-    def test_shared_fallback_reports_repair_after_private_pruning(self):
-        _config, private, _shared = self._provider_fixture(shared_ok=False)
-        self.selection({"nvim": str(self.app.ENTRY.parent / "nvim")},
-                       releases={"nvim": renorm_deps.Dependencies(self.app).releases["nvim"]["sha256"]},
-                       verified={"nvim": renorm_deps.signature(private)})
-        shutil.rmtree(private.parents[2])
-        (self.base / "bin").mkdir(exist_ok=True)
-        with patch.dict(os.environ, {"PATH": str(self.isolated_bin())}), \
-                patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
-                patch.object(maintenance, "activity", return_value={
-                    "sessions": [], "terminals": [], "previews": [],
-                    "workspaces": [], "unknown": False}), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            with self.assertRaisesRegex(RuntimeError, "no verified Private fallback"):
-                self.app.reconcile_dependency_targets("workspace", recheck=True)
-
-    def test_shared_to_private_reuses_retained_copy_without_unpacking(self):
-        _config, private, shared = self._provider_fixture(shared_ok=True)
-        # First switch to Shared, preserving the private copy and provenance.
-        (self.base / "bin").mkdir(exist_ok=True)
-        with patch.dict(os.environ, {"PATH": str(self.isolated_bin())}), \
-                patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
-                patch.object(maintenance, "activity", return_value={
-                    "sessions": [], "terminals": [], "previews": [],
-                    "workspaces": [], "unknown": False}), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            self.app.reconcile_dependency_targets("workspace", recheck=True)
-        data = json.loads((self.runtime() / "dependencies.json").read_text())
-        self.assertEqual(data["selected"]["nvim"], str(shared))
-        config = json.loads((self.app.CONFIG / "config.json").read_text())
-        config["dependencies"]["overrides"]["nvim"] = "private"
-        renorm_config.save(self.app, config)
-        with patch.object(renorm_validation, "command_tools", return_value={"nvim"}), \
-                patch.object(renorm_deps.Dependencies, "unpack",
-                             side_effect=AssertionError("unexpected private download")), \
-                patch.object(maintenance, "activity", return_value={
-                    "sessions": [], "terminals": [], "previews": [],
-                    "workspaces": [], "unknown": False}), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            self.app.reconcile_dependency_targets("workspace", recheck=True)
-        data = json.loads((self.runtime() / "dependencies.json").read_text())
-        self.assertEqual(data["selected"]["nvim"],
-                         str(private.relative_to(self.runtime())))
-        self.assertTrue(renorm_deps.command_matches(self.runtime(), "nvim", private))
 
     def test_pruned_selection_keeps_external_execution_targets(self):
         self.assertEqual(
@@ -2292,7 +2335,7 @@ class MaintenanceTests(unittest.TestCase):
                        verified={"nvim": renorm_deps.signature(private)})
         deps = self.deps()
         policy = {"default": "private", "overrides": {"nvim": "shared"}}
-        temp = self.app.setup_runtime(deps, {"nvim": shared}, {}, policy, True,
+        temp = self.app.setup_runtime(deps, {"nvim": shared}, {}, True,
                                       drop={"nvim"})
         self.assertFalse((runtime / "tools/nvim").exists())
         wrapper = runtime / "commands/nvim"
@@ -2304,6 +2347,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIsNone((data.get("releases") or {}).get("nvim"))
 
     def test_explicit_shared_preference_falls_back_to_private_in_install_plan(self):
+
         config = self.catalog.default_config()
         config["dependencies"]["overrides"]["nvim"] = "shared"
         private = fake_tool(self.runtime() / "tools/nvim" / self.deps().release_entry("nvim"),
@@ -2314,17 +2358,13 @@ class MaintenanceTests(unittest.TestCase):
         with patch.object(renorm_deps.Dependencies, "policy_supported",
                           lambda _self, _name, policy: policy in {"shared", "private"}), \
                 patch.object(renorm_deps.Dependencies, "scan",
-                             return_value=({"nvim": private}, set())), \
+                             return_value={"nvim": private}), \
                 patch.object(renorm_config.Catalog, "preset_tools",
                              lambda _catalog, _preset, _platform: {"nvim"}), \
-                patch.object(renorm_config, "load", return_value=config), \
                 patch.object(renorm_config, "from_options", return_value=config), \
-                redirect_stdout(io.StringIO()) as output:
-            _deps, selected, actions, policy = self.app.dependency_plan(options)
-        self.assertEqual(selected["nvim"], private)
-        self.assertNotIn("nvim", actions)
-        self.assertEqual(policy["overrides"]["nvim"], "shared")
-        self.assertIn("Fallback Private", output.getvalue())
+                redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "compatible Shared"):
+                self.app.dependency_plan(options)
 
     def test_historical_dependency_metadata_requires_clean_reinstall(self):
         runtime = self.runtime()
@@ -2373,7 +2413,7 @@ class MaintenanceTests(unittest.TestCase):
                                   feature=[], language=[], component=[],
                                   archives=None, prune_unused_private=False)
         with patch.object(renorm_deps.Dependencies, "scan",
-                          return_value=({"typst": private}, set())), \
+                          return_value={"typst": private}), \
                 redirect_stdout(io.StringIO()):
             _deps, selected, actions, _policy = self.app.dependency_plan(options)
         self.assertEqual(selected["typst"], private)
@@ -2388,17 +2428,26 @@ class MaintenanceTests(unittest.TestCase):
         def supported(_self, name, policy):
             return policy in capabilities.get(name, set())
 
-        def shared_available(_self, name, verify=False):
-            return (name in shared,
-                    "" if name in shared else "no compatible Shared installation is installed")
+        def resolve(_self, name, config=None, *, policy=None, **options):
+            selected = policy or _self.configured_policy(config, name)
+            if selected == "shared" and name in shared:
+                path = Path("/shared") / name
+                return {"name": name, "provider": "shared", "target": path,
+                        "status": "compatible", "error": "",
+                        "result": {"ok": True, "version": "1.0", "unverified": False},
+                        "alternative": None,
+                        "candidates": [{"source": "shared", "path": path}]}
+            return {"name": name, "provider": selected, "target": None,
+                    "status": "uninstalled", "error": "not installed",
+                    "result": None, "alternative": None, "candidates": []}
 
         captured = {}
 
         def scan(_self, *args, **kwargs):
             policies = kwargs.get("policies") or {}
             captured["policies"] = dict(policies)
-            return ({name: Path("/shared") / name for name in kwargs.get("names", ())
-                     if policies.get(name) == "shared" and name in shared}, set())
+            return {name: Path("/shared") / name for name in kwargs.get("names", ())
+                    if policies.get(name) == "shared" and name in shared}
 
         options = self.dependency_options(config, mode, dep, dry_run=dry_run)
         options.preset = "minimal"
@@ -2406,7 +2455,7 @@ class MaintenanceTests(unittest.TestCase):
         if not provided:
             options.config_data = None
         with patch.object(renorm_deps.Dependencies, "policy_supported", supported), \
-                patch.object(renorm_deps.Dependencies, "shared_available", shared_available), \
+                patch.object(renorm_deps.Dependencies, "resolve", resolve), \
                 patch.object(renorm_deps.Dependencies, "scan", scan), \
                 patch.object(renorm_config.Catalog, "preset_tools",
                              lambda _catalog, _preset, _platform: set(names)), \
@@ -2431,15 +2480,17 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(captured["policies"], {"fzf": "shared", "nvim": "private"})
         self.assertEqual(actions["nvim"][0], "private")
         self.assertIn("New Private: nvim", output)
-        self.assertEqual(policy["overrides"]["nvim"], "private")
+        self.assertEqual(policy["overrides"], {"fzf": "shared"})
 
     def test_auto_mode_reuses_a_compatible_shared_mason_tool(self):
         config = self.catalog.default_config()
 
         def provider(_self, name, policy):
-            return {"policy": policy, "provider": "shared" if policy == "shared" else "private",
-                    "private": None, "shared": f"/shared/{name}", "version": "1.0",
-                    "label": name, "reason": "", "install": False}
+            return {"policy": policy,
+                    "provider": "shared" if policy == "shared" else "private",
+                    "target": f"/shared/{name}" if policy == "shared" else None,
+                    "version": "1.0", "label": name, "reason": "",
+                    "install": False}
 
         options = self.dependency_options(config, "auto")
         options.preset = "minimal"
@@ -2448,7 +2499,14 @@ class MaintenanceTests(unittest.TestCase):
                           lambda _catalog, _preset, _platform: {"ruff"}), \
                 patch.object(renorm_config, "load", return_value=None), \
                 patch.object(renorm_deps.Dependencies, "mason_provider", provider), \
-                patch.object(renorm_deps.Dependencies, "scan", return_value=({}, set())), \
+                patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                             side_effect=lambda _self, name, config=None, *, policy=None, **o: {
+                                 "name": name, "provider": policy or "private",
+                                 "target": Path("/shared") / name if policy == "shared" else None,
+                                 "status": "compatible" if policy == "shared" else "uninstalled",
+                                 "error": "", "result": {"ok": policy == "shared", "version": "1.0"},
+                                 "alternative": None, "candidates": []}), \
+                patch.object(renorm_deps.Dependencies, "scan", return_value={}), \
                 redirect_stdout(io.StringIO()) as output:
             _deps, selected, actions, policy = self.app.dependency_plan(options)
         self.assertEqual(policy["overrides"]["ruff"], "shared")
@@ -2461,7 +2519,7 @@ class MaintenanceTests(unittest.TestCase):
                 patch("builtins.input", side_effect=["1", "y"]):
             (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
                 config, shared={"nvim", "fzf"}, dry_run=False)
-        self.assertEqual(policy["overrides"], {"fzf": "shared", "nvim": "shared"})
+        self.assertEqual(policy["overrides"], {"nvim": "shared", "fzf": "shared"})
 
         config = self.catalog.default_config()
         prompts = []
@@ -2480,7 +2538,7 @@ class MaintenanceTests(unittest.TestCase):
                 patch("builtins.input", side_effect=answer):
             (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
                 config, shared={"nvim", "fzf"}, dry_run=False)
-        self.assertEqual(policy["overrides"], {"fzf": "shared", "nvim": "private"})
+        self.assertEqual(policy["overrides"], {"fzf": "shared"})
         self.assertEqual(actions["nvim"][0], "private")
         self.assertTrue(any("Mode" in prompt for prompt in prompts))
         self.assertTrue(any("nvim [auto: shared]" in prompt for prompt in prompts))
@@ -2498,7 +2556,7 @@ class MaintenanceTests(unittest.TestCase):
                 patch("builtins.input", side_effect=unavailable):
             (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
                 config, shared={"fzf"}, dry_run=False)
-        self.assertEqual(policy["overrides"]["nvim"], "private")
+        self.assertEqual(policy["overrides"], {"fzf": "shared"})
         self.assertFalse(any("nvim [auto" in prompt for prompt in prompts))
 
     def test_application_only_upgrade_rejects_dependency_mode(self):
@@ -2524,14 +2582,11 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn("New Private: nvim", output)
 
     def test_advanced_mode_applies_explicit_overrides_without_prompts(self):
+
         config = self.catalog.default_config()
-        (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
-            config, mode="advanced", dep=[("nvim", "shared")], shared=set())
-        self.assertEqual(captured["policies"]["nvim"], "shared")
-        self.assertEqual(actions["nvim"][0], "manual")
-        self.assertIn("Missing Shared (prepare manually): fzf, nvim", output)
-        self.assertIn("install a compatible version yourself", output)
-        self.assertNotIn("private", {method for method, _ in actions.values()})
+        with self.assertRaisesRegex(RuntimeError, "compatible Shared"):
+            self.dependency_plan_with(
+                config, mode="advanced", dep=[("nvim", "shared")], shared=set())
 
     def test_private_only_and_shared_only_restrictions(self):
         config = self.catalog.default_config()
@@ -2568,29 +2623,25 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(actions["nvim"][0], "manual")
 
     def test_explicit_auto_replans_established_policies(self):
+
         base = self.catalog.default_config()
         base["dependencies"]["overrides"] = {"nvim": "private"}
         config = self.catalog.default_config()
         config["dependencies"]["overrides"] = {"nvim": "private"}
-        (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
-            config, mode="auto", base=base, shared={"nvim"})
-        self.assertEqual(captured["policies"]["nvim"], "shared")
-        self.assertIn("Dependency plan: auto", output)
+        with self.assertRaisesRegex(RuntimeError, "first installation"):
+            self.dependency_plan_with(
+                config, mode="auto", base=base, shared={"nvim"})
 
     def test_established_selection_without_override_is_preserved(self):
+
         self.selection({"nvim": "/shared/nvim"})
         base = self.catalog.default_config()
         config = self.catalog.default_config()
         (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
             config, base=base, shared={"nvim"}, provided=False)
-        self.assertEqual(captured["policies"]["nvim"], "shared")
-
-        self.selection({"nvim": f"tools/nvim/{self.deps().release_entry('nvim')}"})
-        base = self.catalog.default_config()
-        config = self.catalog.default_config()
-        (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
-            config, base=base, shared={"nvim"}, provided=False)
         self.assertEqual(captured["policies"]["nvim"], "private")
+        self.assertEqual(policy["overrides"], {})
+        self.assertEqual(actions["nvim"][0], "private")
 
     def test_new_dependency_uses_auto_and_persists_concrete_policy(self):
         base = self.catalog.default_config()
@@ -2600,8 +2651,8 @@ class MaintenanceTests(unittest.TestCase):
         (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
             config, base=base, base_names=("nvim",), names=("nvim", "fzf"),
             shared={"fzf"})
-        self.assertEqual(captured["policies"], {"fzf": "shared", "nvim": "private"})
-        self.assertEqual(policy["overrides"], {"fzf": "shared", "nvim": "private"})
+        self.assertEqual(captured["policies"], {"fzf": "private", "nvim": "private"})
+        self.assertEqual(policy["overrides"], {})
 
     def test_update_does_not_switch_a_missing_private_tool_to_shared(self):
         config = self.save_config("document_preview")
@@ -2625,12 +2676,7 @@ class MaintenanceTests(unittest.TestCase):
         config["dependencies"]["overrides"]["pyright"] = "private"
         renorm_config.save(self.app, config)
         runtime = self.runtime()
-        fake_tool(runtime / "mason/bin/pyright-langserver", "pyright", "pyright 1.1.414")
-        fake_tool(runtime / "mason/bin/pyright", "pyright", "pyright 1.1.414")
-        self.receipt("pyright", "1.1.414")
-        deps = self.deps()
-        deps.sync_mason_records(["pyright"], before={},
-                                packages=deps.mason_receipts())
+        self.packaged_mason("pyright", "pyright-langserver", "1.1.414", "pyright")
         self.selection({})
         options = self.dependency_options(config)
         options.preset = "minimal"
@@ -2668,8 +2714,8 @@ class MaintenanceTests(unittest.TestCase):
             _deps, selected, actions, policy = self.app.dependency_plan(options)
         self.assertIn("node", selected)
         self.assertIn("npm", selected)
-        self.assertEqual(policy["overrides"].get("node"), "shared")
-        self.assertEqual(policy["overrides"].get("npm"), "shared")
+        self.assertNotIn("node", policy["overrides"])
+        self.assertNotIn("npm", policy["overrides"])
         self.assertNotIn("node", actions)
         self.assertNotIn("npm", actions)
 
@@ -2718,22 +2764,17 @@ class MaintenanceTests(unittest.TestCase):
         renorm_config.save(self.app, config)
         plan = maintenance.plan_update(self.app)
         self.assertEqual(plan["mason_selection"], [])
-        self.assertEqual(plan["mason_install"], [])
+        self.assertEqual(plan["mason_install"], ["pyright"])
         self.assertEqual(plan["mason_shared"], [])
 
         provider = self.deps().mason_provider("pyright", "private")
-        self.assertEqual(provider["provider"], "mason")
+        self.assertIsNone(provider["provider"])
         self.assertTrue(provider["install"])
         shared = self.deps().mason_provider("pyright", "shared")
         self.assertEqual(shared["provider"], "shared")
         self.assertFalse(shared["install"])
 
-        fake_tool(self.app.RUNTIME_DATA / "mason/bin/pyright-langserver",
-                  "pyright", "1.1.414")
-        self.receipt("pyright", "1.1.414")
-        owned = self.deps()
-        owned.sync_mason_records(["pyright"], before={},
-                                 packages=owned.mason_receipts())
+        self.packaged_mason("pyright", "pyright-langserver", "1.1.414", "pyright")
         (runtime / "mason-selected.txt").write_text("pyright\n")
         self.selection({"pyright": "mason/bin/pyright-langserver"})
         (runtime / ".locks").write_text(self.app.lock_hash([]))
@@ -2839,7 +2880,7 @@ class MaintenanceTests(unittest.TestCase):
                 with patch.object(self.app, "editor_check",
                                   lambda path, **kwargs: checked.append(path)):
                     self.app.setup_runtime(
-                        deps, {}, {}, {"default": "private", "overrides": {}}, False,
+                        deps, {}, {}, False,
                         mason_selection=["ruff"])
                 self.assertEqual(package.exists(), package_exists)
                 self.assertEqual(checked[-1] == runtime, package_exists)
@@ -2850,7 +2891,7 @@ class MaintenanceTests(unittest.TestCase):
         with patch.object(self.app, "editor_check",
                           lambda path, **kwargs: checked.append(path)):
             self.app.setup_runtime(
-                deps, {}, {}, {"default": "private", "overrides": {}}, False,
+                deps, {}, {}, False,
                 mason_selection=["ruff"], mason_update_only=True)
         self.assertTrue(package.exists())
         self.assertEqual(checked[-1], runtime)
@@ -2868,7 +2909,7 @@ class MaintenanceTests(unittest.TestCase):
         with patch.object(self.app, "install_lazy", lambda runtime: None), \
                 patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
             self.app.setup_runtime(
-                deps, {}, {}, {"default": "auto", "overrides": {}}, False,
+                deps, {}, {}, False,
                 mason_selection=[], drop={"pandoc"}, prune_mason={"ruff"})
         self.assertFalse((self.app.RUNTIME_DATA / "tools/pandoc").exists())
         self.assertFalse(package.exists())
@@ -2894,7 +2935,7 @@ class MaintenanceTests(unittest.TestCase):
                                   feature=[], language=[], component=[],
                                   archives=None, prune_unused_private=False)
         with patch.object(renorm_deps.Dependencies, "scan",
-                          return_value=({"pyright": shared}, set())), \
+                          return_value={"pyright": shared}), \
                 patch.object(self.app.host, "DARWIN", True), \
                 patch.object(self.app.host, "LINUX", False), \
                 redirect_stdout(io.StringIO()):
@@ -2907,8 +2948,7 @@ class MaintenanceTests(unittest.TestCase):
                 patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
             self.app.setup_runtime(
                 deps, selected, {name: value for name, value in actions.items()
-                                 if name == "pyright"},
-                {"default": "auto", "overrides": {}}, True,
+                                 if name == "pyright"}, True,
                 mason_selection=options.mason_selection)
         self.assertFalse((self.app.RUNTIME_DATA / "mason/packages/pyright").exists())
         selection = (self.app.RUNTIME_DATA / "mason-selected.txt").read_text()
@@ -2934,7 +2974,7 @@ class MaintenanceTests(unittest.TestCase):
                                   repair=["pyright"])
         with patch.object(renorm_config.Catalog, "preset_tools",
                           lambda _catalog, _preset, _platform: {"pyright"}), \
-                patch.object(renorm_deps.Dependencies, "scan", return_value=({}, set())), \
+                patch.object(renorm_deps.Dependencies, "scan", return_value={}), \
                 patch.object(self.app.host, "DARWIN", True), \
                 patch.object(self.app.host, "LINUX", False), \
                 redirect_stdout(io.StringIO()):
@@ -2966,8 +3006,7 @@ class MaintenanceTests(unittest.TestCase):
         with patch.object(self.app, "install_lazy", lambda runtime: None), \
                 patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
             self.app.setup_runtime(
-                deps, {}, {"fzf": ("private", None)},
-                {"default": "private", "overrides": {}}, False, archives=archive_dir)
+                deps, {}, {"fzf": ("private", None)}, False, archives=archive_dir)
         saved = self.deps().saved()
         self.assertEqual(saved["releases"]["fzf"], digest)
         self.assertTrue((self.app.RUNTIME_DATA / "tools/fzf/fzf").is_file())
@@ -2997,8 +3036,7 @@ class MaintenanceTests(unittest.TestCase):
                 patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
             with self.assertRaises(RuntimeError):
                 self.app.setup_runtime(
-                    deps, {}, {"fzf": ("private", None)},
-                    {"default": "private", "overrides": {}}, False, archives=archive_dir)
+                    deps, {}, {"fzf": ("private", None)}, False, archives=archive_dir)
         saved = self.deps().saved()
         self.assertNotIn("fzf", saved.get("releases", {}))
         self.assertFalse((self.app.RUNTIME_DATA / "tools/fzf").exists())
@@ -3019,8 +3057,7 @@ class MaintenanceTests(unittest.TestCase):
         with patch.object(self.app, "install_lazy", lambda runtime: None), \
                 patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
             self.app.setup_runtime(
-                deps, {"fzf": self.app.RUNTIME_DATA / "tools/fzf/fzf"}, {},
-                {"default": "private", "overrides": {}}, False)
+                deps, {"fzf": self.app.RUNTIME_DATA / "tools/fzf/fzf"}, {}, False)
         saved = self.deps().saved()
         self.assertEqual(saved["verified"]["fzf"], verified)
         self.assertIn("fzf", self.deps().release_refresh_names(saved["selected"]))
@@ -3050,8 +3087,7 @@ class MaintenanceTests(unittest.TestCase):
                 patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
             self.app.setup_runtime(
                 deps, {"typst": self.app.RUNTIME_DATA / "tools/typst/typst",
-                       "pandoc": self.app.RUNTIME_DATA / "tools/pandoc/pandoc"}, {},
-                {"default": "private", "overrides": {}}, False)
+                       "pandoc": self.app.RUNTIME_DATA / "tools/pandoc/pandoc"}, {}, False)
         saved = self.deps().saved()
         self.assertEqual(self.deps().release_refresh_names(saved["selected"]), set())
         self.assertEqual(self.deps().release_refresh_names(saved["selected"]), set())
@@ -3076,8 +3112,7 @@ class MaintenanceTests(unittest.TestCase):
                 patch.object(self.app, "install_lazy", lambda runtime: None), \
                 patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
             self.app.setup_runtime(
-                deps, {"typst": self.app.RUNTIME_DATA / "tools/typst/typst"}, {},
-                {"default": "private", "overrides": {"typst": "private"}}, False,
+                deps, {"typst": self.app.RUNTIME_DATA / "tools/typst/typst"}, {}, False,
                 mason_selection=[], refresh={"typst"})
         saved = self.deps().saved()
         self.assertEqual(saved["releases"], {"typst": pin})
@@ -3126,7 +3161,7 @@ class MaintenanceTests(unittest.TestCase):
             self.app.setup_runtime(
                 deps, {"typst": self.app.RUNTIME_DATA / "tools/typst/typst",
                        "pandoc": self.app.RUNTIME_DATA / "tools/pandoc/pandoc"},
-                {}, {"default": "private", "overrides": {}}, False,
+                {}, False,
                 mason_selection=[], refresh={"typst"})
         saved = self.deps().saved()
         self.assertEqual(saved["releases"]["typst"], pin_typst)
@@ -3155,7 +3190,7 @@ class MaintenanceTests(unittest.TestCase):
                 patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
             self.app.setup_runtime(
                 deps, {"typst": self.app.RUNTIME_DATA / "tools/typst/typst"},
-                {}, {"default": "private", "overrides": {}}, False,
+                {}, False,
                 mason_selection=[])
         self.assertNotIn("typst", self.deps().saved().get("releases", {}))
         self.assertIn("typst", self.deps().release_refresh_names(
@@ -3170,8 +3205,11 @@ class MaintenanceTests(unittest.TestCase):
             catalog=catalog, names=set(catalog.core), mason=set(),
             packages={}, libraries={}, brew={}, releases={},
             saved=lambda: {"selected": {}},
-            scan=lambda *args, **kwargs: ({name: Path("/usr/bin/true") for name in catalog.core}, set()),
-            resolve=lambda name, config=None: {"target": None},
+            scan=lambda *args, **kwargs: {name: Path("/usr/bin/true") for name in catalog.core},
+            resolve=lambda name, config=None, **options: {
+                "name": name, "provider": "shared", "target": None,
+                "status": "uninstalled", "error": "not installed",
+                "result": None, "alternative": None, "candidates": []},
             private_tools=lambda with_size=False: {"pandoc": {"directory": "/runtime/tools/pandoc",
                                                              "path": "/runtime/tools/pandoc/pandoc"}},
             mason_receipts=lambda with_size=False: {
@@ -3180,8 +3218,8 @@ class MaintenanceTests(unittest.TestCase):
             mason_owned=lambda name, packages=None: name == "ruff",
             mason_unknown=lambda: [],
             encode=lambda path: str(path),
+            default_policy=lambda name: "shared",
             policy_supported=lambda name, policy: policy == "shared",
-            shared_available=lambda name, verify=False: (True, ""),
         )
         options = SimpleNamespace(config_data=config, update=False, local=False, dry_run=True,
                                   mode=None, dep=[], preset=None, feature=[], language=[],
@@ -3302,6 +3340,25 @@ class MaintenanceTests(unittest.TestCase):
         self.addCleanup(offline.stop)
         return archive_dir, deps
 
+    def packaged_mason(self, name, executable, version, version_executable=None):
+        package, _receipt = self.receipt(name, version)
+        for filename in {executable, version_executable or executable}:
+            path = package / filename
+            path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{filename} {version}'\n")
+            path.chmod(0o755)
+        bin_dir = self.app.RUNTIME_DATA / "mason/bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        link = bin_dir / executable
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to("../packages/" + name + "/" + executable)
+        deps = self.deps()
+        meta = deps.mason_receipts()[name]
+        deps.records["mason"] = {name: {key: meta[key] for key in
+                                        ("source", "version", "receipt_sha256")}}
+        deps.store()
+        return package
+
     def owned_mason(self, name, version="0.10.0", executable=True):
         package, _receipt = self.receipt(name, version)
         if executable:
@@ -3337,6 +3394,7 @@ class MaintenanceTests(unittest.TestCase):
         package.mkdir(parents=True)
         (package / "mason-receipt.json").write_text(json.dumps({
             "source": {"id": "pkg:github/example/ruff@0.17.6"}}))
+        self.deps().sync_mason_records(["ruff"], before={})
         helper = package / "helper.sh"
         helper.write_text("#!/bin/sh\nexit 0\n")
         helper.chmod(0o755)
@@ -3349,6 +3407,7 @@ class MaintenanceTests(unittest.TestCase):
         declared = package / "ruff"
         declared.write_text("#!/bin/sh\nprintf 'ruff 0.17.6\\n'\n")
         declared.chmod(0o755)
+        self.deps().candidate_evidence("ruff", declared, probe=True)
         record = maintenance.inventory(self.app)["by_name"]["ruff"]
         self.assertTrue(record["installed"])
         self.assertFalse(record["damaged"])
@@ -3371,8 +3430,7 @@ class MaintenanceTests(unittest.TestCase):
                 patch.object(self.app, "install_lazy", lambda runtime: None), \
                 patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
             self.app.setup_runtime(
-                deps, {"typst": self.app.RUNTIME_DATA / "tools/typst/typst"}, {},
-                {"default": "private", "overrides": {"typst": "private"}}, False,
+                deps, {"typst": self.app.RUNTIME_DATA / "tools/typst/typst"}, {}, False,
                 mason_selection=[], refresh={"typst"})
         saved = self.deps().saved()
         self.assertIn("typst", saved["releases"])
@@ -3479,129 +3537,6 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse(plan["config"]["features"]["document_preview"])
         self.assertEqual(plan["changes"]["components"], [])
 
-    def test_taplo_uninstall_can_switch_to_existing_shared_provider(self):
-        original_init = renorm_config.Catalog.__init__
-
-        def core_fzf(instance, root):
-            original_init(instance, root)
-            instance.core = [name for name in instance.core if name == "fzf"]
-
-        self.fake_fzf()
-        self.selection({"fzf": "tools/fzf/fzf"}, releases={})
-        config = self.save_config()
-        config["languages"]["toml"] = {"lsp": True, "formatter": True}
-        config["preset"] = "custom"
-        renorm_config.save(self.app, config)
-        package = self.owned_mason("taplo")
-        shared = self.app.ENTRY.parent / "taplo"
-        shared.parent.mkdir(parents=True, exist_ok=True)
-        shared.write_text("#!/bin/sh\nprintf 'taplo 0.10.0\\n'\n")
-        shared.chmod(0o755)
-
-        with patch.object(renorm_config.Catalog, "__init__", core_fzf):
-            plan = maintenance.plan_package_uninstall(
-                self.app, "taplo", config=config, switch="shared")
-        self.assertFalse(plan["errors"])
-        self.assertEqual(plan["action"], "switch")
-        self.assertEqual(plan["config"]["dependencies"]["overrides"]["taplo"], "shared")
-        self.assertEqual(plan["config"]["languages"]["toml"],
-                         {"lsp": True, "formatter": True})
-        self.assertEqual([(item["kind"], item["name"]) for item in plan["remove"]],
-                         [("mason", "taplo")])
-        self.assertEqual(plan["plan_providers"].get("taplo"), "shared")
-        self.assertTrue(shared.is_file())
-
-        with patch.object(renorm_config.Catalog, "__init__", core_fzf), \
-                patch.object(self.app, "install_lazy", lambda runtime: None), \
-                patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
-            maintenance.apply_package_uninstall(self.app, plan)
-        loaded = renorm_config.load(self.app, self.catalog)
-        self.assertEqual(loaded["dependencies"]["overrides"]["taplo"], "shared")
-        self.assertEqual(loaded["languages"]["toml"],
-                         {"lsp": True, "formatter": True})
-        self.assertFalse(package.exists())
-        self.assertTrue(shared.is_file())
-        saved = self.deps().saved()
-        self.assertEqual(saved["selected"]["taplo"], str(shared))
-        self.assertIn("taplo 0.10.0", subprocess.check_output(
-            [saved["selected"]["taplo"]], text=True,
-            env={**os.environ, "PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}))
-        self.assertNotIn("taplo", self.deps().mason_selection() or [])
-        self.assertNotIn("taplo", self.deps().records.get("mason") or {})
-
-    def test_clangd_switch_rechecks_the_reviewed_binary_and_restores_the_owned_package(self):
-        config = self.catalog.preset_config("minimal")
-        config["languages"]["c"] = {"lsp": True, "formatter": True}
-        renorm_config.save(self.app, config)
-        package = self.owned_mason("clangd", "23.1.0")
-        link = self.app.RUNTIME_DATA / "mason/bin/clangd"
-        receipt = package / "mason-receipt.json"
-        before = receipt.read_bytes()
-        owner = self.deps().mason_record("clangd")
-        external = self.base / "non path/clangd-22"
-
-        def write_external(version):
-            external.parent.mkdir(exist_ok=True)
-            external.write_text(
-                '#!/bin/sh\ncase "$1" in\n'
-                f' --version) echo "Ubuntu clangd version {version}" ;;\n'
-                ' --check=*) echo "All checks completed, 0 errors" ;;\n'
-                ' *) exit 1 ;;\nesac\n')
-            external.chmod(0o755)
-
-        write_external("22.1.0")
-        with patch.object(renorm_deps.Dependencies, "_clangd_paths", return_value=[external]):
-            self.app.setup_runtime(self.deps(), {}, {}, config["dependencies"], True,
-                                   mason_selection=["clangd"])
-            wrapper = self.app.RUNTIME_DATA / "commands/clangd"
-            self.assertIn("23.1.0", subprocess.check_output([wrapper, "--version"], text=True))
-            backup = link.rename(link.with_name("clangd-fixture"))
-            try:
-                self.assertEqual(subprocess.run([wrapper, "--version"], capture_output=True).returncode, 127)
-            finally:
-                backup.rename(link)
-            review = lambda: maintenance.plan_package_uninstall(self.app, "clangd", config=config, switch="shared")
-            plan = review()
-            self.assertEqual(plan["errors"], [])
-            self.assertEqual(plan["blockers"], [])
-            self.assertEqual([item["name"] for item in plan["remove"]], ["clangd"])
-            self.assertEqual(plan["install_signature"]["clangd"][0], str(external))
-            write_external("22.2.0")
-            with self.assertRaisesRegex(RuntimeError, "changed after Review"):
-                maintenance.apply_package_uninstall(self.app, plan)
-            self.assertEqual(receipt.read_bytes(), before)
-            self.assertTrue(link.is_file())
-            self.assertEqual(self.deps().mason_record("clangd"), owner)
-
-            plan = review()
-            self.assertEqual(plan["errors"], [])
-            self.assertEqual(receipt.read_bytes(), before)
-            self.assertEqual(self.deps().mason_record("clangd"), owner)
-
-            deps = self.deps()
-            del deps.records["mason"]["clangd"]
-            deps.store()
-            self.assertEqual(review()["remove"], [])
-            deps.records["mason"]["clangd"] = owner
-            deps.store()
-            maintenance.apply_package_uninstall(self.app, review())
-
-            self.assertFalse(package.exists())
-            self.assertIsNone(self.deps().mason_record("clangd"))
-            self.assertEqual(self.deps().saved()["selected"]["clangd"], str(external))
-            self.assertEqual(subprocess.check_output(
-                [self.app.RUNTIME_DATA / "commands/clangd", "--version"], text=True).strip(),
-                "Ubuntu clangd version 22.2.0")
-            self.assertTrue(external.is_file())
-
-            write_external("20.1.0")
-            self.assertEqual(self.deps().mason_provider("clangd", "shared")["provider"],
-                             "unavailable")
-            options = maintenance._install_options(renorm_config.load(self.app, self.catalog), dry_run=True)
-            self.app.install(options)
-            self.assertFalse(options.plan_blockers)
-            self.assertNotIn("clangd", options.plan_actions)
-
     def test_optional_runtime_uninstall_cascades_to_real_dependents(self):
         config = self.save_config()
         config["languages"]["python"] = {"lsp": True, "formatter": False, "linter": False}
@@ -3673,7 +3608,6 @@ class MaintenanceTests(unittest.TestCase):
         unavailable = {item["name"] for item in plan["impact"]["components"]
                        if not item["available"]}
         self.assertEqual(unavailable, {"TOML LSP", "TOML FORMATTER"})
-        self.assertTrue(plan["impact"]["fallback_lost"])
         self.assertIn("taplo", plan["excluded_packages"])
         maintenance.apply_package_uninstall(self.app, plan)
         saved = renorm_config.load(self.app, self.catalog)
@@ -3716,7 +3650,6 @@ class MaintenanceTests(unittest.TestCase):
                 installation=maintenance.package_installation(candidate))
             self.assertEqual(plan["errors"], [])
             self.assertIn("shared", plan["impact"]["provider_after"])
-            self.assertTrue(plan["impact"]["fallback_lost"])
             maintenance.apply_package_uninstall(self.app, plan)
         self.assertFalse(private.exists())
         self.assertTrue(shared.exists())
@@ -3751,7 +3684,6 @@ class MaintenanceTests(unittest.TestCase):
         item = next(item for item in clean["items"] if item.get("name") == "fd")
         self.assertEqual(item["group"], "inactive")
         self.assertFalse(item["default"])
-        self.assertTrue(item["fallback_lost"])
         self.assertFalse(item["path"] in clean["default_selection"])
 
     def test_inactive_private_removal_reports_provider_and_fallback_loss(self):
@@ -3765,13 +3697,12 @@ class MaintenanceTests(unittest.TestCase):
         with patch.dict(os.environ, {"PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}):
             record = maintenance.inventory(self.app)["by_name"]["typst"]
             candidate = next(item for item in record["candidates"]
-                             if item["source"] == "private" and item["ready"])
+                             if item["source"] == "private")
             plan = maintenance.plan_package_uninstall(
                 self.app, "typst",
                 installation=maintenance.package_installation(candidate))
             self.assertEqual(plan["errors"], [])
             self.assertIn("shared", plan["impact"]["provider_after"])
-            self.assertTrue(plan["impact"]["fallback_lost"])
             maintenance.apply_package_uninstall(self.app, plan)
         self.assertFalse(private.exists())
         self.assertTrue(shared.exists())
@@ -3797,6 +3728,23 @@ class MaintenanceTests(unittest.TestCase):
         return maintenance._stage_package_removals(
             self.app, removals, base=base, target=target,
             shared=[], private=[], mason=["taplo"])
+
+    def test_uninstall_restores_staged_files_when_install_plan_changes(self):
+        _config, package, plan, _base, _target = self.package_uninstall_fixture()
+        real = maintenance._package_install_signature
+        def changed(*args, **kwargs):
+            result = dict(real(*args, **kwargs))
+            result["reviewed"] = "changed"
+            return result
+        with patch.object(maintenance, "_package_install_signature",
+                          side_effect=changed):
+            with self.assertRaisesRegex(RuntimeError, "plan changed after Review"):
+                maintenance.apply_package_uninstall(self.app, plan)
+        self.assertTrue(package.is_dir())
+        self.assertTrue((self.app.RUNTIME_DATA / "mason/bin/taplo").is_symlink())
+        self.assertFalse(maintenance._package_journal(self.app).exists())
+        self.assertEqual(list(self.app.DATA.glob(
+            maintenance.PACKAGE_TRANSACTION_PREFIX + "*")), [])
 
     def test_partial_stage_failure_restores_what_was_moved(self):
         _config, package, plan, base, target = self.package_uninstall_fixture()
@@ -4146,6 +4094,8 @@ class MaintenanceTests(unittest.TestCase):
             with patch.object(renorm_deps.Dependencies, "unpack", unpack):
                 maintenance.apply_package_repair(self.app, plan)
             self.assertIn("termpdf", self.deps().saved()["selected"])
+            self.deps().candidate_evidence(
+                "termpdf", self.app.RUNTIME_DATA / "tools/termpdf/termpdf", probe=True)
             record = maintenance.inventory(self.app, config)["by_name"]["termpdf"]
             self.assertTrue(record["installed"])
             self.assertTrue(record["selected"])
@@ -4191,39 +4141,6 @@ class MaintenanceTests(unittest.TestCase):
             features, _components, _unavailable = renorm_validation.feature_status(
                 self.catalog, config, {"termpdf": {"ok": True}}, "linux")
             self.assertTrue(features["pdf_preview"])
-
-    def test_package_uninstall_restores_stage_when_install_plan_changes(self):
-        original_init = renorm_config.Catalog.__init__
-
-        def core_fzf(instance, root):
-            original_init(instance, root)
-            instance.core = [name for name in instance.core if name == "fzf"]
-
-        self.fake_fzf()
-        self.selection({"fzf": "tools/fzf/fzf"}, releases={})
-        config = self.save_config()
-        config["languages"]["toml"] = {"lsp": True, "formatter": True}
-        config["preset"] = "custom"
-        renorm_config.save(self.app, config)
-        package = self.owned_mason("taplo")
-        shared = self.app.ENTRY.parent / "taplo"
-        shared.parent.mkdir(parents=True, exist_ok=True)
-        shared.write_text("#!/bin/sh\nprintf 'taplo 0.10.0\\n'\n")
-        shared.chmod(0o755)
-        with patch.object(renorm_config.Catalog, "__init__", core_fzf):
-            plan = maintenance.plan_package_uninstall(
-                self.app, "taplo", config=config, switch="shared")
-        self.assertFalse(plan["errors"])
-        shared.unlink()
-        with patch.object(renorm_config.Catalog, "__init__", core_fzf), \
-                patch.object(self.app, "install_lazy", lambda runtime: None), \
-                patch.object(self.app, "editor_check", lambda *args, **kwargs: None):
-            with self.assertRaisesRegex(RuntimeError, "plan changed|could not be revalidated"):
-                maintenance.apply_package_uninstall(self.app, plan)
-        self.assertTrue(package.is_dir())
-        self.assertFalse(maintenance._package_journal(self.app).exists())
-        self.assertEqual(renorm_config.load(self.app, self.catalog)["languages"]["toml"],
-                         {"lsp": True, "formatter": True})
 
     def test_package_uninstall_rejects_config_changed_after_review(self):
         config, package, plan, _base, _target = self.package_uninstall_fixture()

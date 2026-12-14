@@ -95,9 +95,9 @@ else
     printf '%s\n' "RenormTerm: keeping the existing renorm alias or function; rp/rb were not installed." >&2
 fi
 
-if command -v zoxide >/dev/null && ! declare -F __zoxide_z >/dev/null; then
-    eval "$(zoxide init bash)"
+if [[ -n ${RENORM_ZOXIDE:-} && -x $RENORM_ZOXIDE ]] && ! declare -F __zoxide_z >/dev/null; then
+    eval "$("$RENORM_ZOXIDE" init bash)"
 fi
-if command -v fzf >/dev/null && ! declare -F __fzf_select__ >/dev/null; then
-    source <(fzf --bash)
+if [[ -n ${RENORM_FZF:-} && -x $RENORM_FZF ]] && ! declare -F __fzf_select__ >/dev/null; then
+    source <("$RENORM_FZF" --bash)
 fi

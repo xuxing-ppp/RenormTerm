@@ -402,19 +402,15 @@ class Dependencies:
                     path.unlink()
 
     def managed_resolved(self, path):
-        """True when a path or its real target belongs to the private runtime."""
+        """True when a path really resolves inside the private runtime.
+
+        A lexical path inside the runtime that resolves outside is not Private.
+        """
         try:
-            return (Path(path).is_relative_to(self.app.RUNTIME_DATA)
-                    or Path(path).resolve().is_relative_to(self.app.RUNTIME_DATA.resolve()))
+            return Path(path).resolve().is_relative_to(self.app.RUNTIME_DATA.resolve())
         except (OSError, RuntimeError):
             return False
 
-    def private_candidates(self, name):
-        """Yield the installation paths declared by the private manifests."""
-        if name in self.releases:
-            yield self.app.RUNTIME_DATA / "tools" / name / self.release_entry(name)
-        if name in self.mason:
-            yield self.app.RUNTIME_DATA / "mason/bin" / self.mason[name]["executable"]
 
     def shared_candidates(self, name):
         """Yield public installations in PATH order, excluding managed copies."""
@@ -434,130 +430,161 @@ class Dependencies:
                 seen.add(resolved)
                 yield path
 
-    def resolve(self, name, config=None, *, policy=None, recheck=False,
-                allow_fallback=True, probe=True, exclude=None):
-        """Return the authoritative provider decision for one installation.
+    def mason_target_error(self, name, path):
+        """Require a Private Mason executable to belong to its package."""
+        if name not in self.mason:
+            return ""
+        try:
+            target = Path(path).resolve()
+            package = (self.app.RUNTIME_DATA / "mason/packages" / name).resolve()
+            if not target.is_relative_to(package):
+                return "Mason package target is outside its installation"
+        except (OSError, RuntimeError):
+            return "Mason package target is unverifiable"
+        return ""
 
-        Preference is Private or Shared.  A Shared preference uses the first
-        Shared candidate when it is compatible and otherwise falls back to a
-        verified Private installation.  A Private preference never falls back
-        to Shared.  This method is the single provider decision used by
-        startup, planning, validation and Manager consumers.
-        """
+    def candidate_evidence(self, name, path, *, recheck=False, probe=True):
+        """Validate an installation independently of the configured provider."""
         import renorm_validation
 
-        preference = policy or self.configured_policy(config, name)
-        if preference not in ("private", "shared"):
-            raise RuntimeError(f"Unknown dependency policy for {name}: {preference}")
-        mason = name in self.mason
-        if mason:
-            executable = self.mason[name]["executable"]
-            private = self.app.RUNTIME_DATA / "mason/bin" / executable
-            private_paths = [private] if _executable(private) else []
-            shared_paths = self.mason_external_paths(name)[:1] if preference == "shared" else []
-            shared_hint = "no Shared installation is installed"
+        path = Path(path)
+        if probe:
+            result = renorm_validation.probe_candidate(self, name, path, recheck=recheck)
         else:
-            private_paths = [path for path in self.private_candidates(name)
-                             if _executable(path)]
-            shared_paths = list(self.shared_candidates(name))
-            shared_hint = "no Shared installation is installed"
+            result = renorm_validation.cached_candidate(self, name, path)
+            if result is None:
+                result = {"ok": False, "version": "unavailable",
+                          "error": "compatibility has not been checked; recheck in Manager",
+                          "cached": False, "unverified": True}
+        return result
+
+    def provider_paths(self, name, provider):
+        """Yield installed candidates for one provider in deterministic order."""
+        try:
+            paths = []
+            if provider == "private":
+                if name in self.releases:
+                    directory = self.app.RUNTIME_DATA / "tools" / name
+                    if directory.exists() or directory.is_symlink():
+                        entry = directory / self.release_entry(name)
+                        paths.append(entry if entry.exists() else directory)
+                if name in self.mason:
+                    private = self.app.RUNTIME_DATA / "mason/bin" / self.mason[name]["executable"]
+                    package = self.app.RUNTIME_DATA / "mason/packages" / name
+                    if private.exists():
+                        paths.append(private)
+                    elif package.is_dir() and not package.is_symlink():
+                        entry = package / self.mason[name]["executable"]
+                        paths.append(entry if entry.is_file() else package)
+            elif name in self.mason:
+                paths = self.mason_external_paths(name)
+            else:
+                paths = list(self.shared_candidates(name))
+            return paths
+        except (OSError, RuntimeError):
+            return []
+
+    def resolve(self, name, config=None, *, policy=None, recheck=False,
+                probe=True, exclude=None):
+        """Return the authoritative provider decision for one installation.
+
+        Only the configured provider is eligible. Shared candidates keep PATH
+        precedence, including Mason ordering, so an incompatible leading
+        installation is never bypassed. Later candidates remain available to
+        inventory and diagnostics.
+        """
+        provider = policy or self.configured_policy(config, name)
+        if provider not in ("private", "shared"):
+            raise RuntimeError(f"Unknown dependency policy for {name}: {provider}")
+        paths = self.provider_paths(name, provider)
         if exclude is not None:
-            private_paths = [path for path in private_paths if not exclude(name, path)]
-            shared_paths = [path for path in shared_paths if not exclude(name, path)]
+            paths = [path for path in paths if not exclude(name, path)]
 
+        target = result = None
         candidates = []
+        if paths:
+            path = Path(paths[0])
+            result = self.candidate_evidence(name, path, recheck=recheck, probe=probe)
+            candidates.append({"source": provider, "path": path, **result})
+            if result.get("ok") and not result.get("unverified"):
+                target = path
 
-        def evaluate(source, paths, validate=None):
-            for path in paths:
-                if probe:
-                    result = renorm_validation.probe_candidate(
-                        self, name, Path(path), recheck=recheck)
-                else:
-                    result = renorm_validation.cached_candidate(self, name, Path(path))
-                    if result is None:
-                        result = {"ok": False, "version": "unavailable",
-                                  "error": "behavioral validation has not run",
-                                  "cached": False, "unverified": True}
-                if validate is not None:
-                    error = validate(path)
-                    if error:
-                        result = {"ok": False,
-                                  "version": result.get("version", "unavailable"),
-                                  "error": error, "cached": False,
-                                  "invalid_private": True, "unverified": False}
-                candidates.append({"source": source, "path": Path(path), **result})
-                return Path(path), result
-            return None, None
-
-        def usable(value):
-            return bool(value and value.get("ok") and not value.get("unverified"))
-
-        shared_path = shared_result = None
-        private_path = private_result = None
-        if preference == "shared":
-            shared_path, shared_result = evaluate("shared", shared_paths[:1])
-        private_check = None
-        if mason:
-            private_check = lambda path: renorm_validation._mason_receipt_error(self, name)
-        if preference == "private" or (allow_fallback and not usable(shared_result)):
-            private_path, private_result = evaluate(
-                "private", private_paths[:1], validate=private_check)
-
-        target = result = chosen_source = None
-        reason = error = ""
-        fallback = False
-
-        if preference == "private":
-            result = private_result
-            if usable(private_result):
-                target, chosen_source = private_path, "private"
-            if target is None:
-                if self.policy_supported(name, "private"):
-                    error = ("Private installation is unavailable or unverified; "
-                             "install or repair it in Manager")
-                else:
-                    error = "no supported Private backend; install or repair it externally"
-                if private_result and private_result.get("error"):
-                    error = private_result["error"]
-        elif usable(shared_result):
-            target, result, chosen_source = shared_path, shared_result, "shared"
-        elif usable(private_result):
-            target, result, chosen_source = private_path, private_result, "private"
-            fallback = True
-            detail = ((shared_result or {}).get("error") or shared_hint)
-            reason = (f"Shared {name} is unavailable; using verified Private"
-                      + (f" ({detail})" if detail else ""))
-        else:
-            result = shared_result or private_result
-            detail = ((shared_result or {}).get("error") or shared_hint)
-            error = (f"Shared {name} is unavailable ({detail}) and no verified "
-                     "Private fallback is installed; install or repair it in Manager")
-
+        if (result is not None and result.get("missing")
+                and name in self.mason and Path(paths[0]).is_dir()):
+            result = dict(result, error="declared Mason executable is missing")
+        if (result is not None and not result.get("missing")
+                and provider == "private" and name in self.mason):
+            error = self.mason_target_error(name, paths[0])
+            if error:
+                result = dict(result, ok=False, error=error,
+                              invalid_private=True, unverified=False)
         if target is not None:
             status = "compatible"
-        elif result and result.get("invalid_private"):
-            status = "invalid-private"
-        elif result and result.get("unverified"):
-            status = "not-checked"
-        elif result:
+        elif result is None:
+            status = "uninstalled"
+        elif result.get("missing") and not Path(paths[0]).exists():
+            status = "uninstalled"
+        elif result.get("missing"):
             status = "incompatible"
+        elif result.get("unverified"):
+            status = "not-checked"
         else:
-            status = "missing"
+            status = "incompatible"
+
+        alternative = None
+        if target is None:
+            alternative = self._leading_alternative(name, provider, probe=probe,
+                                                     recheck=recheck, exclude=exclude)
+
         return {
             "name": name,
-            "preference": preference,
-            "effective": chosen_source,
+            "provider": provider,
             "target": target,
             "result": result,
-            "reason": reason,
-            "error": error,
-            "fallback": fallback,
             "status": status,
-            "installable": bool(preference == "private"
+            "error": self.provider_error(name, provider, paths, result, alternative),
+            "installable": bool(provider == "private"
                                 and self.policy_supported(name, "private")),
-            "shared_conflict": bool(shared_result and not shared_result.get("ok")),
             "candidates": candidates,
+            "alternative": alternative,
         }
+
+    def _leading_alternative(self, name, provider, *, probe, recheck, exclude):
+        other = "private" if provider == "shared" else "shared"
+        paths = self.provider_paths(name, other)
+        if exclude is not None:
+            paths = [path for path in paths if not exclude(name, path)]
+        if not paths:
+            return None
+        path = Path(paths[0])
+        result = self.candidate_evidence(name, path, probe=False)
+        if result.get("unverified") and probe:
+            result = self.candidate_evidence(name, path, recheck=recheck, probe=True)
+        return {"source": other, "path": path, **result}
+
+    def provider_error(self, name, provider, paths, result, alternative):
+        if result and result.get("ok") and not result.get("unverified"):
+            return ""
+        if provider == "private":
+            if not paths:
+                if self.policy_supported(name, "private"):
+                    return f"Private {name} is not installed; install it in Manager"
+                return f"Private {name} has no supported backend"
+            if result and result.get("unverified"):
+                detail = result.get("error") or "compatibility has not been checked"
+                return f"Private {name} at {paths[0]} is not checked: {detail}"
+            detail = (result or {}).get("error") or "compatibility check failed"
+            return (f"Private {name} at {paths[0]} is incompatible: {detail}; "
+                    "reinstall or repair it in Manager")
+        if not paths:
+            return (f"Shared {name} is not installed; install a compatible "
+                    f"Shared {name} and place it first in PATH")
+        if result and result.get("unverified"):
+            detail = result.get("error") or "compatibility has not been checked"
+            return f"Shared {name} at {paths[0]} is not checked: {detail}"
+        detail = (result or {}).get("error") or "compatibility check failed"
+        return (f"Shared {name} takes precedence at {paths[0]} but is incompatible: "
+                f"{detail}; fix, update, or remove that installation")
 
     def configured_policy(self, config, name):
         """Return the configured policy without probing installation state."""
@@ -580,8 +607,8 @@ class Dependencies:
         except OSError:
             return None
 
-    def ensure_command(self, name, target=None, config=None):
-        """Repair a wrapper, refusing to change an unknown implicit target."""
+    def ensure_command(self, name, target):
+        """Write one explicit wrapper target during a reviewed operation."""
         commands = self.app.RUNTIME_DATA / "commands"
         if commands.is_symlink():
             raise RuntimeError(f"Unsafe commands directory: {commands}")
@@ -589,34 +616,9 @@ class Dependencies:
         path = commands / name
         if path.is_symlink():
             raise RuntimeError(f"Unsafe command wrapper: {path}")
-        explicit = target is not None
-        if target is None:
-            target = self.previous_target(name)
-            if target is None:
-                decision = self.resolve(name, config, probe=False)
-                target = decision["target"]
-            if target is None:
-                policy = self.configured_policy(config, name) if config is not None else self.default_policy(name)
-                paths = (self.private_candidates(name) if policy == "private"
-                         else self.shared_candidates(name))
-                target = next((item for item in paths if _executable(item)), None)
-            if target is None:
-                raise RuntimeError(f"{name} has no established execution target; "
-                                   "run renorm manage install")
         target = Path(target)
         if not target.is_file() or not os.access(target, os.X_OK):
             raise RuntimeError(f"{name} is unavailable; run renorm manage install to repair")
-        previous = self.previous_target(name)
-        if previous is not None:
-            try:
-                same = previous.resolve() == target.resolve()
-            except OSError:
-                same = False
-            if not same:
-                raise RuntimeError(
-                    f"{name} execution target changed; run renorm manage install or switch policy")
-        elif not explicit:
-            raise RuntimeError(f"{name} has no established execution target; run renorm manage install")
         if command_matches(self.app.RUNTIME_DATA, name, str(target)):
             return path
         content = command_script(name, str(target))
@@ -633,18 +635,6 @@ class Dependencies:
                 temporary.unlink(missing_ok=True)
         return path
 
-    def ensure_commands(self, choices, aliases=None):
-        """Repair stale wrappers for an already selected runtime."""
-        entries = {name: target for name, target in choices.items() if target is not None}
-        for alias, target in (aliases or {}).items():
-            if alias and target:
-                entries[alias] = target
-        for name, target in entries.items():
-            path = Path(target)
-            if not path.is_absolute():
-                path = self.app.RUNTIME_DATA / path
-            self.ensure_command(name, path)
-
     def policy_capabilities(self, name):
         """Return the ownership choices that are actually possible.
 
@@ -654,45 +644,13 @@ class Dependencies:
         """
         mason = name in self.mason
         release = name in self.releases
-        private_existing = False
-        shared_existing = False
-        if mason:
-            try:
-                state = self.mason_state(name)
-            except (OSError, RuntimeError, sp.SubprocessError):
-                state = {"private": None, "shared": None}
-            private_existing = bool(state.get("private"))
-            shared_existing = bool(state.get("shared"))
-        else:
-            for path in self.private_candidates(name):
-                try:
-                    if path.is_file() and os.access(path, os.X_OK) and not self.check(name, path)[1]:
-                        private_existing = True
-                        break
-                except (OSError, RuntimeError, sp.SubprocessError):
-                    continue
-            for path in self.shared_candidates(name):
-                try:
-                    if not self.check(name, path)[1]:
-                        shared_existing = True
-                        break
-                except (OSError, RuntimeError, sp.SubprocessError):
-                    continue
         private = self.policy_supported(name, "private")
         shared = self.policy_supported(name, "shared")
         return {
             "shared": shared,
             "private": private,
-            "shared_backend": False,
-            "private_backend": bool(release or mason),
-            "shared_existing": shared_existing,
-            "private_existing": private_existing,
             "release": release,
-            "brew": False,
-            "apt": False,
             "mason": mason,
-            "brew_available": False,
-            "apt_available": False,
         }
 
     def default_policy(self, name):
@@ -708,15 +666,6 @@ class Dependencies:
             return True
         return False
 
-    def shared_available(self, name, verify=False):
-        """Return whether the preferred Shared provider is usable."""
-        decision = self.resolve(name, policy="shared", allow_fallback=False,
-                                probe=True, recheck=verify)
-        if decision["effective"] == "shared":
-            return True, ""
-        result = decision["candidates"][0] if decision["candidates"] else {}
-        return False, result.get("error") or "no compatible Shared installation is installed"
-
     def normalized_config(self, config):
         """Validate overrides, including explicit policies equal to the default."""
         overrides = (config.get("dependencies") or {}).get("overrides") or {}
@@ -729,34 +678,25 @@ class Dependencies:
         normalized["dependencies"] = {"overrides": result}
         return normalized
 
-    def applied_source(self, name):
-        """Return the source of the applied execution target, when recorded."""
-        value = (self.saved().get("selected") or {}).get(name)
-        if not isinstance(value, str):
-            return None
-        return "private" if self._private_selection(name, value) else "shared"
-
     def mason_provider(self, name, policy):
-        """Resolve one Mason tool through the same preference/fallback rules."""
+        """Plan one Mason tool using its configured provider.
+
+        ``provider`` is the configured Private/Shared provider.  ``install``
+        reports that a Private Mason package still needs provisioning.
+        """
         decision = self.resolve(name, policy=policy)
-        provider = decision["effective"] or "unavailable"
-        install = False
-        if policy == "private" and decision["target"] is None and self.policy_supported(name, "private"):
-            provider, install = "mason", True
+        install = (policy == "private" and decision["target"] is None
+                   and self.policy_supported(name, "private"))
         chosen = decision.get("result") or {}
-        private = decision["target"] if decision["effective"] == "private" else None
-        shared = decision["target"] if decision["effective"] == "shared" else None
         return {
             "name": name,
             "policy": policy,
-            "provider": provider,
-            "private": str(private) if private else None,
-            "shared": str(shared) if shared else None,
+            "provider": policy if decision["target"] is not None else None,
             "install": install,
+            "target": str(decision["target"]) if decision["target"] is not None else None,
             "version": chosen.get("version"),
             "label": self.mason.get(name, {}).get("label", name),
-            "reason": decision["reason"] or (decision["error"] if provider == "unavailable"
-                                             else ""),
+            "reason": decision["error"],
         }
 
     def private_tools(self, with_size=False):
@@ -918,23 +858,7 @@ class Dependencies:
         return bool(not result.returncode and version and version[1] != "(none)"
                     and self.accepts_version(name, version[1]))
 
-    def candidates(self, name, saved):
-        if self._observation is None:
-            return self._candidate_paths(name, saved)
-        key = ("candidates", name, saved, tuple(self.base_path), self.app.RUNTIME_DATA)
-        return iter(self._observe(key, lambda: tuple(self._candidate_paths(name, saved))))
 
-    def _candidate_paths(self, name, saved):
-        aliases = (name, *self.requirements.get(name, {}).get("aliases", []))
-        if saved:
-            path = Path(saved)
-            if not path.is_absolute():
-                path = self.app.RUNTIME_DATA / path
-            yield path
-        for directory in [*self.base_path, self.app.RUNTIME_DATA / "bin"]:
-            for alias in aliases:
-                yield directory / alias
-        yield self.app.RUNTIME_DATA / "tools" / name / self.release_entry(name)
 
     def mason_receipt(self, name):
         path = self.app.RUNTIME_DATA / "mason/packages" / name / "mason-receipt.json"
@@ -1058,64 +982,26 @@ class Dependencies:
             return version, False
         return version, True
 
-    def mason_version(self, name, path, private=None):
-        path = Path(path)
-        if private is None:
-            private = path.resolve().is_relative_to(self.app.RUNTIME_DATA.resolve())
-        if private:
-            receipt = self.mason_receipt(name)
-            source = (receipt or {}).get("source", {})
-            identifier = source.get("id") if isinstance(source, dict) else None
-            if isinstance(identifier, str) and "@" in identifier:
-                return identifier.rsplit("@", 1)[1]
-        import renorm_validation
-        return renorm_validation.probe_candidate(self, name, path).get(
-            "version", "unavailable")
-
-    def mason_state(self, name, full_path=None):
-        return self._observe_probe("mason state", (name, tuple(self.base_path)),
-                                   full_path or "", self.env, self._mason_state, name, full_path)
-
-    def _mason_state(self, name, full_path):
+    def mason_presence(self, name):
+        """Return installation presence for one Mason package without judging compatibility."""
         info = self.mason.get(name)
         if not info:
             raise RuntimeError(f"Unknown Mason tool: {name}")
         executable = info["executable"]
         private = self.app.RUNTIME_DATA / "mason/bin" / executable
-        private = private if private.is_file() and os.access(private, os.X_OK) else None
-        shared = None
-        runtime = self.app.RUNTIME_DATA.resolve()
-        paths = (directory / executable for directory in self.base_path)
-        if name == "clangd":
-            paths = self._clangd_paths(paths)
-        if full_path:
-            explicit = Path(full_path)
-            if not explicit.is_absolute():
-                explicit = self.app.RUNTIME_DATA / explicit
-            try:
-                resolved = explicit.resolve()
-                if explicit.is_relative_to(self.app.RUNTIME_DATA) or resolved.is_relative_to(runtime):
-                    private = (explicit if resolved.is_relative_to(runtime)
-                               and explicit.is_file() and os.access(explicit, os.X_OK) else None)
-                    paths = ()
-                else:
-                    paths = (explicit,)
-            except (OSError, RuntimeError):
-                private, paths = None, ()
-        shared, version, compatible = self._first_external_mason(name, paths)
-        package_dir = self.app.RUNTIME_DATA / "mason/packages" / name
+        private = private if _executable(private) else None
+        package = self.app.RUNTIME_DATA / "mason/packages" / name
+        receipt = self.mason_receipt(name)
+        source = (receipt or {}).get("source")
+        identifier = source.get("id") if isinstance(source, dict) else None
+        version = identifier.rsplit("@", 1)[1] if isinstance(identifier, str) and "@" in identifier else None
         return {
             "name": name,
             "label": info.get("label", name),
             "executable": executable,
             "private": private,
-            "shared": shared if compatible else None,
-            "external": str(shared) if shared else None,
-            "external_version": version,
-            "external_compatible": compatible,
-            "package": package_dir.is_dir() and not package_dir.is_symlink(),
-            "version": self.mason_version(name, private, private=True) if private else version,
-            "shared_version": version,
+            "package": package.is_dir() and not package.is_symlink(),
+            "version": version,
             "runtime": list(info.get("runtime", [])),
         }
 
@@ -1142,30 +1028,6 @@ class Dependencies:
                 yield path
             except OSError:
                 continue
-
-    def mason_external_candidates(self, name):
-        def read():
-            import renorm_validation
-            rows = []
-            for path in self.mason_external_paths(name):
-                result = renorm_validation.probe_candidate(self, name, path)
-                rows.append({
-                    "path": path,
-                    "version": result.get("version", "unavailable"),
-                    "ready": bool(result.get("ok")),
-                    "error": result.get("error") or "",
-                    "unverified": bool(result.get("unverified")),
-                })
-            return rows
-        return self._observe(("Mason external candidates", name), read)
-
-    def _first_external_mason(self, name, paths):
-        """Return the first eligible external installation through the cache."""
-        import renorm_validation
-        for path in self._external_mason_paths(name, paths):
-            result = renorm_validation.probe_candidate(self, name, path)
-            return path, result.get("version", "unavailable"), bool(result.get("ok"))
-        return None, "unavailable", False
 
     def source(self, name, path, origin):
         if origin == "private":
@@ -1207,107 +1069,97 @@ class Dependencies:
             return "System"
         return "External"
 
-    def tool_state(self, name, path, version, error, origin, selected=False):
-        state = {
-            "name": name,
-            "label": self.mason.get(name, {}).get("label", name),
-            "path": str(path),
-            "version": version,
-            "compatible": not error,
-            "error": error,
-            "source": self.source(name, path, origin),
-            "backend": self.backend(name, path, origin),
-            "origin": origin,
-            "ownership": self.ownership(name, path, origin),
-            "selected": selected,
-        }
-        if path.is_relative_to(self.app.RUNTIME_DATA / "tools"):
-            parts = path.relative_to(self.app.RUNTIME_DATA / "tools").parts
-            if parts and parts[0] in self.releases:
-                state["size"] = self.observed_size(self.app.RUNTIME_DATA / "tools" / parts[0])
-        return state
 
-    def candidate_states(self, name, saved=None):
-        states, seen = [], set()
-        for path in self.candidates(name, saved):
-            try:
-                if path in seen or not path.is_file() or not os.access(path, os.X_OK):
-                    continue
-                seen.add(path)
-                origin = self.origin(name, path)
-                version, error = self.check(name, path)
-            except (OSError, ValueError):
-                continue
-            states.append(self.tool_state(name, path, version, error, origin))
-        return states
-
-    def inventory(self, names):
+    def inventory(self, names, *, probe=False):
+        """Observe both providers for each name without judging configuration."""
+        selected = self.saved().get("selected") or {}
         result = {}
         for name in names:
-            if name in self.mason:
-                state = self.mason_state(name)
-                entries = []
-                if state["private"]:
-                    entries.append({
-                        "name": name, "label": state["label"], "path": str(state["private"]),
-                        "version": state["version"], "compatible": True, "error": "",
-                        "source": "private", "backend": "Mason", "origin": "private",
-                        "ownership": "renormterm",
-                        "selected": self.app.RUNTIME_DATA in state["private"].parents,
-                    })
-                for candidate in self.mason_external_candidates(name):
-                    entries.append({
-                        "name": name, "label": state["label"],
-                        "path": str(candidate["path"]),
-                        "version": candidate["version"],
-                        "compatible": bool(candidate["ready"]),
-                        "error": candidate["error"],
-                        "source": "shared", "backend": "External",
-                        "origin": "existing shared", "ownership": "user",
-                        "selected": False,
-                        "unverified": bool(candidate["unverified"]),
-                    })
-                result[name] = {"mason": state, "candidates": entries}
-            else:
-                result[name] = {"mason": None, "candidates": self.candidate_states(name)}
+            result[name] = {
+                "mason": self.mason_presence(name) if name in self.mason else None,
+                "candidates": self._inventory_candidates(
+                    name, selected.get(name), probe=probe),
+            }
         return result
 
-    def selected_state(self, choices):
-        if self._observation is not None:
-            key = ("selected states", tuple((choices or {}).items()),
-                   tuple(sorted(self.env.items())), os.getcwd())
-            return self._observe(key, self._selected_state, choices)
-        return self._selected_state(choices)
+    def _inventory_candidates(self, name, saved, *, probe):
+        rows, seen = [], set()
 
-    def _selected_state(self, choices):
-        states = {}
-        for name, path in (choices or {}).items():
-            if path is None:
-                continue
-            candidate = Path(path)
-            external = candidate.is_absolute() and not candidate.is_relative_to(self.app.RUNTIME_DATA)
-            if not candidate.is_absolute():
-                candidate = self.app.RUNTIME_DATA / candidate
+        def add(path, source, *, selected=False):
+            path = Path(path)
             try:
-                origin = self.origin(name, candidate)
-                if name == "clangd" and external:
-                    import renorm_validation
-                    result = renorm_validation.probe_candidate(self, name, candidate)
-                    version = result.get("version", "unavailable")
-                    error = ("" if result.get("ok") else
-                             result.get("error") or "selected external clangd is missing or incompatible")
-                else:
-                    version, error = self.check(name, candidate)
-            except (OSError, ValueError):
-                continue
-            states[name] = self.tool_state(name, candidate, version, error, origin, selected=True)
-        return states
+                identity = str(path.resolve())
+            except OSError:
+                identity = str(path)
+            if identity in seen:
+                for row in rows:
+                    if str(row["path"].resolve()) == identity:
+                        row["selected"] = row["selected"] or selected
+                        break
+                return
+            seen.add(identity)
+            origin = self.origin(name, path)
+            evidence = self.candidate_evidence(name, path, probe=probe)
+            ownership = self.ownership(name, path, origin)
+            if source == "private" and name in self.mason:
+                ownership = ("renormterm" if self.mason_owned(name)
+                             else "user")
+            rows.append({
+                "name": name,
+                "path": path,
+                "source": self.source(name, path, origin),
+                "backend": self.backend(name, path, origin),
+                "origin": origin,
+                "ownership": ownership,
+                "version": evidence.get("version", "unavailable"),
+                "compatible": bool(evidence.get("ok") and not evidence.get("unverified")),
+                "unverified": bool(evidence.get("unverified")),
+                "error": evidence.get("error") or "",
+                "selected": selected,
+            })
+
+        if name in self.mason:
+            presence = self.mason_presence(name)
+            if presence["private"] is not None:
+                add(presence["private"], "private", selected=bool(
+                    saved and self._same_selection(name, saved, presence["private"])))
+            elif presence["package"]:
+                package = self.app.RUNTIME_DATA / "mason/packages" / name
+                entry = package / self.mason[name]["executable"]
+                add(entry if entry.is_file() else package, "private", selected=bool(
+                    saved and self._same_selection(name, saved, entry)))
+        elif name in self.releases:
+            directory = self.app.RUNTIME_DATA / "tools" / name
+            if directory.exists() or directory.is_symlink():
+                entry = directory / self.release_entry(name)
+                add(entry if entry.exists() else directory, "private", selected=bool(
+                    saved and self._same_selection(name, saved, entry)))
+
+        for path in self.provider_paths(name, "shared"):
+            add(path, "shared")
+
+        if isinstance(saved, str):
+            path = Path(saved)
+            if not path.is_absolute():
+                path = self.app.RUNTIME_DATA / path
+            add(path, "private" if self._private_selection(name, saved) else "shared",
+                selected=True)
+        return rows
+
+    def _same_selection(self, name, saved, path):
+        try:
+            value = Path(saved)
+            if not value.is_absolute():
+                value = self.app.RUNTIME_DATA / value
+            return value.resolve() == Path(path).resolve()
+        except (OSError, RuntimeError):
+            return False
 
     def scan(self, names=None, full=False, quiet=False, policies=None,
              libraries=None, exclude=None):
         """Resolve the configured provider for each tool via :meth:`resolve`."""
         policies = policies or {}
-        selected, conflicts = {}, set()
+        selected = {}
         for name in (self.names if names is None else names):
             policy = policies.get(name) or self.default_policy(name)
             decision = self.resolve(name, policy=policy, probe=True,
@@ -1320,10 +1172,8 @@ class Dependencies:
                           f"{self.origin(name, path)} | {item.get('error') or 'compatible'}")
             if decision["target"] is not None:
                 selected[name] = decision["target"]
-            elif decision["shared_conflict"]:
-                conflicts.add(name)
-            if decision["target"] is None and not quiet:
-                print(f"{name}: no compatible {'shared ' if policy == 'shared' else ''}tool")
+            elif not quiet:
+                print(f"{name}: {decision['error']}")
         for package, library in self.libraries.items():
             if libraries is not None and package not in libraries:
                 continue
@@ -1335,7 +1185,7 @@ class Dependencies:
                 if not quiet:
                     print(f"{library}: missing ({package})")
                 selected[package] = None
-        return selected, conflicts
+        return selected
 
     def encode(self, path):
         return str(path.relative_to(self.app.RUNTIME_DATA) if path.is_relative_to(self.app.RUNTIME_DATA) else path)

@@ -1133,13 +1133,16 @@ esac
             _mason_probe=lambda *args: ("valid", True),
             configured_policy=lambda config, name: "private",
             managed_resolved=lambda path: Path(path).is_relative_to(app.RUNTIME_DATA),
+            mason_target_error=lambda name, path: "",
             resolve=lambda name, config: {
                 "target": (tool if name == "core" else compiler
                            if name == "compiler" else None),
                 "effective": "private" if name in ("core", "compiler") else None,
                 "error": "" if name in ("core", "compiler") else "missing"},
         )
-        with patch.object(renorm_deps, "Dependencies", return_value=deps):
+        import renorm_validation
+        with patch.object(renorm_deps, "Dependencies", return_value=deps), \
+                patch.object(renorm_validation, "_mason_receipt_error", return_value=""):
             deps.check = lambda *args: ("invalid", "requires a newer version")
             self.assertFalse(managed.runtime_compatible(app, {}, selection))
             deps.check = lambda name, path: ("compatible", "") if path == tool else self.fail(name)

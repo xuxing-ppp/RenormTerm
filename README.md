@@ -133,14 +133,16 @@ The Manager has four pages:
   Language rows are collapsed by default and use three-state checkboxes;
   Enter expands one, Space enables or disables the whole language, and expanded
   Language Server, Formatter and Linter rows can be changed independently.
-- **Packages** shows Package, Policy, Source, Status and Version with a fixed
-  table header. Open an item to see the configured Private/Shared policy, active
-  provider, compatibility, ownership, dependencies and actionable problems.
-  Use Provider Policy to stage a supported policy change and Review to see the
-  expected executable path. Installed provider paths are shown as text.
-  Uninstall Package removes a RenormTerm-owned Private installation and shows
-  the resulting feature/component availability. Python Runtime has its own
-  Auto/Explicit selection.
+- **Packages** shows Package, Provider, Status and Version with a fixed table
+  header. The Provider column is the configured Private or Shared provider;
+  Status is Compatible, Incompatible, Uninstalled, Not checked or Activation
+  pending. Open an item to see both providers independently with compatibility,
+  version, path, provenance, ownership and the active execution binding. A
+  compatible configured provider without a usable binding reports Activation
+  pending; use Review and Apply to activate it. A compatible alternative exposes
+  Switch to Shared or Switch to Private. Uninstall Package removes a
+  RenormTerm-owned Private installation and shows the resulting feature and
+  component availability. Python Runtime has its own Auto/Explicit selection.
 - **Maintenance** is a concise menu for environment-wide work. Runtime Changes
   coordinates updates and plugin/Mason lock synchronization; Diagnostics
   reports runtime, ownership, validation and unfinished-transaction problems.
@@ -158,23 +160,30 @@ removes external Shared software. Use **Recheck** in Diagnostics or
 `renorm manage doctor --recheck` after changing an installation.
 
 **Shared** uses a compatible user-owned tool outside the private runtime.
-**Private** uses a pinned RenormTerm release or Mason package. These are the
-only dependency policies. Missing or incompatible optional dependencies disable
-only their dependent feature or language component; core dependency failures
-produce an actionable startup error. Restoring a dependency recovers the
-feature after the next validation.
+**Private** uses a pinned RenormTerm release or Mason package. Each package has
+exactly one configured provider; runtime execution never falls back to the other
+provider. A new Shared choice requires a compatible Shared installation before
+Review, while Private requires a supported Private backend. Startup evaluates
+and never changes an execution binding. Missing or incompatible optional
+dependencies disable only their dependent feature or language component and
+print one summary when a workspace is created; core dependency failures produce
+an actionable startup error and open the standalone Manager. An existing binding
+from the other provider reports Activation pending, not a silent switch.
+Restoring a dependency recovers the feature after the next validation.
 
-Validation is cached per installation and execution context. The cache tracks
-executables, companion files, Private pins, Mason receipts and relevant
-environment inputs. Corrupt or stale derived status is ignored, and a changed
-execution target is never silently substituted.
+Validation is cached per installation, execution context and command. The cache
+tracks executables, companion files, Private pins, Mason receipts and relevant
+environment inputs. Inventory lists reuse cached evidence; use Recheck, Validate
+providers or Doctor to validate further candidates. Corrupt or stale derived
+status is ignored, a changed execution target is never silently substituted,
+and unverified installations never authorize execution.
 
 Package transactions with unclear evidence stay blocked and remain visible in
 Diagnostics with their journal, token and backup paths; the Manager does not
 offer an unverified automatic recovery.
 
 Configuration changes are staged. Use the visible **Review & Apply** action or
-press `a` to inspect a structured summary of enabled/disabled features, policy
+press `a` to inspect a structured summary of enabled/disabled features, provider
 changes, installs, removals and Python changes. The full install plan remains
 available from the review page. Applying rechecks the configuration snapshot
 and reconstructs the plan under the maintenance lock; if the plan changed, the
@@ -189,7 +198,7 @@ not require a workspace restart.
 Use Up and Down to move, Enter to open or activate, and Space to toggle.
 Use `1`–`4` for the primary pages, `i` for details, `r` to reload, `/` to
 search, and `o` for the last operation output. Use Tab, Shift-Tab or the
-overflow arrows to reach secondary tabs. In Packages, `p` opens Provider Policy.
+overflow arrows to reach secondary tabs. In Packages, `p` opens the configured Provider.
 Esc cancels local interactions or returns to navigation.
 Use `q` to quit. Mouse clicks and the wheel also work.
 `renorm manage --direct` runs the UI in the current terminal.

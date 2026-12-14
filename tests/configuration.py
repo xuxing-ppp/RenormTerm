@@ -658,9 +658,9 @@ class OptionalDependencyTests(unittest.TestCase):
         self.deps.names = ["nvim"]
         self.deps.libraries = {}
         with redirect_stdout(io.StringIO()):
-            selected, _ = self.deps.scan(names=["nvim"], policies={"nvim": "shared"})
+            selected = self.deps.scan(names=["nvim"], policies={"nvim": "shared"})
             self.assertEqual(selected["nvim"], shared)
-            selected, _ = self.deps.scan(names=["nvim"], policies={"nvim": "private"})
+            selected = self.deps.scan(names=["nvim"], policies={"nvim": "private"})
             self.assertEqual(selected["nvim"], private)
 
     def test_mason_state_distinguishes_private_and_shared(self):
@@ -669,9 +669,9 @@ class OptionalDependencyTests(unittest.TestCase):
         receipt = self.app.RUNTIME_DATA / "mason/packages/ruff/mason-receipt.json"
         receipt.parent.mkdir(parents=True)
         receipt.write_text(json.dumps({"source": {"id": "pkg:github/astral-sh/ruff@0.17.6"}}))
-        state = self.deps.mason_state("ruff")
-        self.assertEqual(state["private"], private)
-        self.assertEqual(state["version"], "0.17.6")
+        presence = self.deps.mason_presence("ruff")
+        self.assertEqual(presence["private"], private)
+        self.assertEqual(presence["version"], "0.17.6")
 
 
 if __name__ == "__main__":

@@ -33,10 +33,10 @@ local function write_config(value)
     end
   end
   vim.fn.writefile({ vim.json.encode({
-    version = 2,
+    version = 3,
     config = vim.fn.sha256(table.concat(vim.fn.readfile(path), "\n")),
     context = vim.env.RENORM_VALIDATION_CONTEXT,
-    environment = {}, targets = {}, platform = "darwin",
+    environment = {}, targets = {}, approved = {}, reasons = {}, platform = "darwin",
     features = {}, components = components,
     activation = {
       features = activation_features,

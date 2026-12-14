@@ -123,30 +123,38 @@ class DarwinManager(Manager):
             os.close(fd)
 
     def ensure_ui(self, name):
-        dependency_preflight(self.app)
+        failure = None
         with renorm_managed.workspace_start(self.app), self.startup_lock(name):
-            with self.locked() as data:
-                record = data["workspaces"][name]
-                if record.get("operation"):
-                    raise RuntimeError("Finish the pending project operation before reopening")
-                directory = record["path"]
-            panes = self.panes(name)
-            if panes is None:
-                raise RuntimeError("Could not query the project session")
-            if panes:
-                return
-            argv, env = self.app.zellij("attach", "--create-background", name, "--",
-                                        self.entry, "_workspace_bootstrap")
-            for key in tuple(env):
-                if (key.startswith("ZELLIJ_") and key != "ZELLIJ_SOCKET_DIR") or key == "ZELLIJ":
-                    env.pop(key)
-            with tempfile.TemporaryFile() as errors:
-                result = sp.run(argv, env=env, cwd=directory, stdin=sp.DEVNULL,
-                                stdout=sp.DEVNULL, stderr=errors, timeout=15)
-                if result.returncode:
-                    errors.seek(0)
-                    raise RuntimeError(errors.read().decode(errors="replace").strip() or "Could not start Zellij")
-            self.wait_for(lambda: self.panes(name), "Project session did not initialize")
+            try:
+                self.validation = dependency_preflight(self.app, "workspace",
+                                                       recover=False)
+            except (OSError, RuntimeError, sp.SubprocessError) as error:
+                failure = error
+            else:
+                with self.locked() as data:
+                    record = data["workspaces"][name]
+                    if record.get("operation"):
+                        raise RuntimeError("Finish the pending project operation before reopening")
+                    directory = record["path"]
+                panes = self.panes(name)
+                if panes is None:
+                    raise RuntimeError("Could not query the project session")
+                if not panes:
+                    argv, env = self.app.zellij("attach", "--create-background", name, "--",
+                                                self.entry, "_workspace_bootstrap")
+                    for key in tuple(env):
+                        if (key.startswith("ZELLIJ_") and key != "ZELLIJ_SOCKET_DIR") or key == "ZELLIJ":
+                            env.pop(key)
+                    with tempfile.TemporaryFile() as errors:
+                        result = sp.run(argv, env=env, cwd=directory, stdin=sp.DEVNULL,
+                                        stdout=sp.DEVNULL, stderr=errors, timeout=15)
+                        if result.returncode:
+                            errors.seek(0)
+                            raise RuntimeError(errors.read().decode(errors="replace").strip() or "Could not start Zellij")
+                    self.created = True
+                    self.wait_for(lambda: self.panes(name), "Project session did not initialize")
+        if failure is not None:
+            dependency_preflight(self.app, "workspace", recover=True)
 
     @staticmethod
     def wait_for(check, message, child=None, timeout=7):

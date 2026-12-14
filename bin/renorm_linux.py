@@ -64,6 +64,14 @@ def scope_snapshot(self, kind, key="", expected=None):
 
 
 def scope(self, kind, key=""):
+    runtime = getattr(self.app, "RUNTIME_DATA", None)
+    command = runtime / "commands/systemctl" if runtime is not None else None
+    if command is not None and (command.is_symlink() or not command.is_file()
+                                or not os.access(command, os.X_OK)):
+        # An unavailable systemctl cannot prove an active scope. Other
+        # independent activity evidence (multiplexer endpoints, clients and
+        # terminal records) remains authoritative.
+        return set()
     try:
         return self.scope_snapshot(kind, key)[2]
     except (OSError, ValueError, KeyError, RuntimeError, sp.SubprocessError):

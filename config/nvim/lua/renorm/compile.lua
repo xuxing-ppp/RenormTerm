@@ -13,9 +13,7 @@ local function notify(message, level)
 end
 
 local function executable(name)
-  local path = vim.fn.exepath(name)
-  if path == "" then return nil end
-  return path
+  return features.executable(name)
 end
 
 local function detail(result)

@@ -64,9 +64,10 @@ function M.put(path, stat)
     return entry
   end
   if system ~= "Linux" then return nil, "System Trash is unavailable on this platform." end
-  if vim.fn.executable("gio") ~= 1 then return nil, "System Trash is unavailable (gio not found)." end
+  local gio = require("renorm.features").executable("gio")
+  if not gio then return nil, "System Trash is unavailable (gio not available)." end
   local before = matching_entries(path, stat)
-  local result = vim.system({ "gio", "trash", "--", path }, { text = true }):wait()
+  local result = vim.system({ gio, "trash", "--", path }, { text = true }):wait()
   if result.code ~= 0 then
     return nil, vim.trim(result.stderr ~= "" and result.stderr or "Could not move to Trash: " .. path)
   end

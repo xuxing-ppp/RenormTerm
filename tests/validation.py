@@ -72,6 +72,7 @@ class ValidationTests(unittest.TestCase):
         saved.setdefault("verified", {})[name] = renorm_deps.signature(path)
         saved.setdefault("releases", {})[name] = deps.releases[name]["sha256"]
         receipt.write_text(json.dumps(saved))
+        deps.ensure_command(name, path)
 
     def private(self, name):
         path = self.tool(self.runtime / "tools" / name / name, f"{name} 1.0")
@@ -96,9 +97,9 @@ class ValidationTests(unittest.TestCase):
             "overrides": dict(self.config["dependencies"].get("overrides") or {}),
         }
         renorm_validation.write_status(self.app, {
-            "version": 2, "config": __import__("hashlib").sha256(data).hexdigest(),
-            "context": context, "environment": {}, "targets": {},
-            "platform": "linux", "status": "ok", "features": features,
+            "version": 3, "config": __import__("hashlib").sha256(data).hexdigest(),
+            "context": context, "environment": {}, "targets": {}, "approved": {},
+            "reasons": {}, "platform": "linux", "status": "ok", "features": features,
             "components": components, "tools": {}, "activation": activation,
         })
 
@@ -173,7 +174,7 @@ class ValidationTests(unittest.TestCase):
 
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
                           side_effect=replace):
-            status = renorm_validation.probe_tool(deps, "rg", path)
+            status = renorm_validation.probe_candidate(deps, "rg", path)
         self.assertFalse(status["ok"])
         self.assertIn("changed", status["error"])
         self.assertEqual(list(renorm_validation.cache_root(self.app).glob("*.json")), [])
@@ -281,44 +282,44 @@ class ValidationTests(unittest.TestCase):
         self.config["features"]["pdf_preview"] = True
         failures = {"termpdf"}
 
-        def probe(deps, name, path, recheck=False, **options):
-            return {"ok": name not in failures, "version": name,
-                    "error": "" if name not in failures else "missing",
-                    "target": str(path), "cached": False}
-
         self.private("termpdf")
 
         def resolve(_self, name, config=None, **options):
-            return {"target": self.runtime / "tools" / name / name,
-                    "effective": "private", "error": "",
-                    "result": None, "fallback": False}
+            if name in failures:
+                return {"name": name, "provider": "private", "target": None,
+                        "status": "incompatible", "error": "missing",
+                        "result": None, "alternative": None, "candidates": []}
+            return {"name": name, "provider": "private",
+                    "target": self.runtime / "tools" / name / name,
+                    "status": "compatible", "error": "",
+                    "result": {"ok": True, "version": name, "unverified": False},
+                    "alternative": None, "candidates": []}
 
         with patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
-                          side_effect=resolve), \
-                patch.object(renorm_validation, "probe_tool", side_effect=probe):
-            status = self.validate()
+                          side_effect=resolve):
+            status = self.validate({"rg", "fd", "termpdf"})
             self.assertFalse(status["features"]["pdf_preview"])
             failures.clear()
-            status = self.validate()
+            status = self.validate({"rg", "fd", "termpdf"})
             self.assertTrue(status["features"]["pdf_preview"])
 
     def test_core_failure_is_actionable_and_recorded(self):
-        def probe(deps, name, path, recheck=False, **options):
-            ok = name != "nvim"
-            return {"ok": ok, "version": name, "error": "" if ok else "missing",
-                    "target": str(path), "cached": False}
-
         self.private("nvim")
 
         def resolve(_self, name, config=None, **options):
-            return {"target": self.runtime / "tools" / name / name,
-                    "effective": "private", "error": "",
-                    "result": None, "fallback": False}
+            if name == "nvim":
+                return {"name": name, "provider": "private", "target": None,
+                        "status": "incompatible", "error": "missing",
+                        "result": None, "alternative": None, "candidates": []}
+            return {"name": name, "provider": "private",
+                    "target": self.runtime / "tools" / name / name,
+                    "status": "compatible", "error": "",
+                    "result": {"ok": True, "version": name, "unverified": False},
+                    "alternative": None, "candidates": []}
 
         with patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
-                          side_effect=resolve), \
-                patch.object(renorm_validation, "probe_tool", side_effect=probe):
-            with self.assertRaisesRegex(RuntimeError, "nvim.*renorm manage doctor"):
+                          side_effect=resolve):
+            with self.assertRaisesRegex(RuntimeError, "nvim.*renorm manage --direct"):
                 self.validate()
         status = renorm_validation.load_status(
             self.app, context=os.environ.get("RENORM_VALIDATION_CONTEXT"))
@@ -329,6 +330,12 @@ class ValidationTests(unittest.TestCase):
         private = self.private("rg")
         shared = self.tool(self.public / "rg", "rg 0.75.0")
         self.config["dependencies"]["overrides"]["rg"] = "shared"
+        deps = renorm_deps.Dependencies(self.app)
+        deps.ensure_command("rg", shared)
+        receipt = self.runtime / "dependencies.json"
+        saved = json.loads(receipt.read_text())
+        saved["selected"]["rg"] = str(shared)
+        receipt.write_text(json.dumps(saved))
         with patch.dict(os.environ, {"PATH": str(self.public)}), \
                 patch.object(renorm_deps.Dependencies, "check", autospec=True,
                              return_value=("rg 0.75.0", "")):
@@ -339,11 +346,17 @@ class ValidationTests(unittest.TestCase):
     def mason(self, name, version, executable=None):
         executable = executable or self.catalog.mason[name]["executable"]
         info = self.catalog.mason[name]
-        binary = self.tool(self.runtime / "mason/bin" / executable, version)
-        if info.get("version_executable"):
-            self.tool(self.runtime / "mason/bin" / info["version_executable"], version)
         package = self.runtime / "mason/packages" / name
-        package.mkdir(parents=True)
+        package.mkdir(parents=True, exist_ok=True)
+        self.tool(package / executable, version)
+        if info.get("version_executable"):
+            self.tool(package / info["version_executable"], version)
+        bin_dir = self.runtime / "mason/bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        binary = bin_dir / executable
+        if binary.is_symlink() or binary.exists():
+            binary.unlink()
+        binary.symlink_to("../packages/" + name + "/" + executable)
         receipt = package / "mason-receipt.json"
         receipt.write_text(json.dumps({
             "source": {"id": f"pkg:github/example/{name}@{version}"}}))
@@ -356,7 +369,32 @@ class ValidationTests(unittest.TestCase):
             "receipt_sha256": renorm_deps.file_digest(receipt),
         }
         records_path.write_text(json.dumps(records))
+        self.select_mason(name, binary)
         return binary
+
+    def select_shared(self, name, target):
+        deps = renorm_deps.Dependencies(self.app)
+        deps.ensure_command(name, target)
+        receipt = self.runtime / "dependencies.json"
+        saved = json.loads(receipt.read_text()) if receipt.is_file() else {
+            "schema": 3, "selected": {}, "verified": {}, "releases": {}}
+        saved.setdefault("selected", {})[name] = str(target)
+        receipt.write_text(json.dumps(saved))
+
+    def select_mason(self, name, target):
+        deps = renorm_deps.Dependencies(self.app)
+        encoded = deps.encode(Path(target))
+        aliases = renorm_deps.mason_wrapper_aliases(deps, {name: encoded}, self.runtime)
+        deps.ensure_command(name, Path(target))
+        for alias, alias_target in aliases.items():
+            path = Path(alias_target)
+            deps.ensure_command(alias, path if path.is_absolute() else self.runtime / path)
+        receipt = self.runtime / "dependencies.json"
+        saved = json.loads(receipt.read_text()) if receipt.is_file() else {
+            "schema": 3, "selected": {}, "verified": {}, "releases": {}}
+        saved.setdefault("selected", {})[name] = encoded
+        receipt.write_text(json.dumps(saved))
+        (self.runtime / "mason-selected.txt").write_text(name + "\n")
 
     def test_private_mason_logical_name_uses_companion_wrapper_mapping(self):
         self.config["languages"]["python"]["lsp"] = True
@@ -368,11 +406,13 @@ class ValidationTests(unittest.TestCase):
              "verified": {}, "releases": {}},
             aliases={"pyright-langserver": "mason/bin/pyright-langserver",
                      "pyright": "mason/bin/pyright"})
-        result = renorm_validation.probe_mason(
-            renorm_deps.Dependencies(self.app), self.config, "pyright",
-            runtime_results={"node": {"ok": True}, "npm": {"ok": True}})
-        self.assertTrue(result["ok"], result)
-        self.assertEqual(result["provider"], "private")
+        self.select_shared("node", self.tool(self.public / "node", "v22.0.0"))
+        self.select_shared("npm", self.tool(self.public / "npm", "10.0.0"))
+        with patch.dict(os.environ, {"PATH": str(self.public)}):
+            status = renorm_validation.evaluate(
+                self.app, self.config, platform="linux", names={"pyright"})
+        self.assertTrue(status["tools"]["pyright"]["ok"], status["tools"]["pyright"])
+        self.assertEqual(status["tools"]["pyright"]["provider"], "private")
 
     def test_private_mason_tool_enables_live_preview_consumer(self):
         import shutil
@@ -384,7 +424,7 @@ class ValidationTests(unittest.TestCase):
             status = self.validate({"tinymist", "termpdf"})
         self.assertTrue(status["tools"]["tinymist"]["ok"], status["tools"]["tinymist"])
         self.assertEqual(status["tools"]["tinymist"]["provider"], "private")
-        self.assertTrue(status["features"]["typst_preview"])
+        self.assertTrue(status["features"]["typst_preview"], status["tools"])
         nvim = shutil.which("nvim")
         if nvim is None:
             return
@@ -413,8 +453,8 @@ class ValidationTests(unittest.TestCase):
     def test_private_mason_language_server_and_runtime(self):
         self.config["languages"]["python"]["lsp"] = True
         self.mason("pyright", "1.1.414")
-        self.tool(self.public / "node", "v22.0.0")
-        self.tool(self.public / "npm", "10.0.0")
+        self.select_shared("node", self.tool(self.public / "node", "v22.0.0"))
+        self.select_shared("npm", self.tool(self.public / "npm", "10.0.0"))
         with patch.dict(os.environ, {"PATH": str(self.public)}):
             status = self.validate({"pyright", "node", "npm"})
         self.assertTrue(status["tools"]["pyright"]["ok"], status["tools"]["pyright"])
@@ -425,23 +465,24 @@ class ValidationTests(unittest.TestCase):
         self.config["features"]["typst_preview"] = True
         self.config["dependencies"]["overrides"]["tinymist"] = "shared"
         self.private("termpdf")
-        self.tool(self.public / "tinymist", "tinymist 1.0")
+        shared = self.tool(self.public / "tinymist", "tinymist 1.0")
+        self.select_mason("tinymist", shared)
         with patch.dict(os.environ, {"PATH": str(self.public)}):
             status = self.validate({"tinymist", "termpdf"})
         self.assertTrue(status["tools"]["tinymist"]["ok"], status["tools"]["tinymist"])
         self.assertEqual(status["tools"]["tinymist"]["provider"], "shared")
-        self.assertTrue(status["features"]["typst_preview"])
+        self.assertTrue(status["features"]["typst_preview"], status["tools"])
 
     def test_validated_target_must_match_execution_wrapper(self):
         self.private("rg")
         old = self.tool(self.runtime / "tools/rg/old", "rg 0.1.0")
         commands = self.runtime / "commands"
-        commands.mkdir()
+        commands.mkdir(exist_ok=True)
         (commands / "rg").write_text(renorm_deps.command_script("rg", str(old)))
         (commands / "rg").chmod(0o755)
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
                           return_value=("rg 0.75.0", "")):
-            with self.assertRaisesRegex(RuntimeError, "execution target"):
+            with self.assertRaisesRegex(RuntimeError, "activation"):
                 self.validate({"rg"})
 
     def test_feature_requires_and_component_order_are_respected(self):
@@ -463,19 +504,8 @@ class ValidationTests(unittest.TestCase):
     def test_mason_runtime_failure_degrades_only_its_component(self):
         self.config["languages"]["python"]["lsp"] = True
         self.mason("pyright", "1.1.414")
-        self.tool(self.public / "node", "v22.0.0")
         self.tool(self.public / "npm", "10.0.0")
-        failures = {"node"}
-        original = renorm_validation.probe_tool
-
-        def probe(deps, name, path, recheck=False, **options):
-            result = original(deps, name, path, recheck=recheck)
-            if name in failures:
-                result = dict(result, ok=False, error="missing")
-            return result
-
-        with patch.dict(os.environ, {"PATH": str(self.public)}), \
-                patch.object(renorm_validation, "probe_tool", side_effect=probe):
+        with patch.dict(os.environ, {"PATH": str(self.public)}):
             status = self.validate({"pyright", "node", "npm"})
         self.assertFalse(status["tools"]["pyright"]["ok"])
         self.assertIn("runtime", status["tools"]["pyright"]["error"])
@@ -493,7 +523,7 @@ class ValidationTests(unittest.TestCase):
             "stable": True}))
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
                           return_value=("rg 0.75.0", "")) as check:
-            status = renorm_validation.probe_tool(deps, "rg", path)
+            status = renorm_validation.probe_candidate(deps, "rg", path)
         self.assertTrue(status["ok"])
         self.assertEqual(check.call_count, 1)
 
@@ -503,12 +533,12 @@ class ValidationTests(unittest.TestCase):
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
                           return_value=("rg 0.75.0", "")), \
                 patch.object(renorm_validation, "_atomic_write", side_effect=OSError("full")):
-            status = renorm_validation.probe_tool(deps, "rg", path)
+            status = renorm_validation.probe_candidate(deps, "rg", path)
         self.assertTrue(status["ok"])
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
                           return_value=("rg 0.75.0", "")), \
                 patch.object(renorm_validation, "_prune", side_effect=OSError("busy")):
-            status = renorm_validation.probe_tool(deps, "rg", path)
+            status = renorm_validation.probe_candidate(deps, "rg", path)
         self.assertTrue(status["ok"])
 
     def test_cache_tracks_release_companion_and_private_integrity(self):
@@ -545,7 +575,7 @@ class ValidationTests(unittest.TestCase):
     def test_relative_execution_wrapper_matches_validated_target(self):
         self.private("rg")
         commands = self.runtime / "commands"
-        commands.mkdir()
+        commands.mkdir(exist_ok=True)
         (commands / "rg").write_text(renorm_deps.command_script("rg", "tools/rg/rg"))
         (commands / "rg").chmod(0o755)
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
@@ -557,20 +587,20 @@ class ValidationTests(unittest.TestCase):
         private = self.private("rg")
         self.tool(self.public / "rg", "rg 16.0.0")
         commands = self.runtime / "commands"
-        commands.mkdir()
+        commands.mkdir(exist_ok=True)
         (commands / "rg").write_text(renorm_deps.command_script("rg", str(private)))
         self.config["dependencies"]["overrides"]["rg"] = "shared"
         with patch.object(renorm_deps.Dependencies, "public_path",
                           return_value=[self.public]):
             staged = renorm_validation.evaluate(
                 self.app, self.config, platform="linux", names={"rg"},
-                verify_execution=False)
+                require_binding=False)
             applied = renorm_validation.evaluate(
                 self.app, self.config, platform="linux", names={"rg"})
         self.assertTrue(staged["tools"]["rg"]["ok"], staged["tools"]["rg"])
         self.assertEqual(staged["targets"]["rg"], str(self.public / "rg"))
         self.assertFalse(applied["tools"]["rg"]["ok"])
-        self.assertIn("execution target", applied["tools"]["rg"]["error"])
+        self.assertIn("activation", applied["tools"]["rg"]["error"])
 
     def test_missing_mason_dependency_retains_resolver_status(self):
         self.config["languages"]["python"]["lsp"] = True
@@ -579,7 +609,7 @@ class ValidationTests(unittest.TestCase):
                           return_value=[self.public]):
             status = self.validate({"pyright"})
         self.assertFalse(status["tools"]["pyright"]["ok"])
-        self.assertEqual(status["tools"]["pyright"]["status"], "missing")
+        self.assertEqual(status["tools"]["pyright"]["status"], "uninstalled")
 
     def test_private_release_integrity_fails_closed_without_evidence(self):
         self.config["features"]["pdf_preview"] = True
@@ -637,8 +667,9 @@ class ValidationTests(unittest.TestCase):
         app = SimpleNamespace(STATE=state)
         for context, available in (("context-a", True), ("context-b", False)):
             renorm_validation.write_status(app, {
-                "version": 2, "config": digest, "context": context,
-                "environment": {}, "targets": {}, "platform": "linux",
+                "version": 3, "config": digest, "context": context,
+                "environment": {}, "targets": {}, "approved": {}, "reasons": {},
+                "platform": "linux",
                 "status": "ok", "features": {"pdf_preview": available},
                 "components": {}, "tools": {},
                 "activation": {"features": {"pdf_preview": True},
@@ -661,14 +692,15 @@ class ValidationTests(unittest.TestCase):
         self.private("rg")
         config_path = self.config_dir / "config.json"
 
-        def probe(deps, name, path, recheck=False, **options):
+        def evidence(deps, name, path, recheck=False, probe=True):
             config = dict(self.config)
             config["preset"] = "recommended"
             config_path.write_text(json.dumps(config))
             return {"ok": True, "version": "rg 0.75.0", "error": "",
                     "target": str(path), "cached": False}
 
-        with patch.object(renorm_validation, "probe_tool", side_effect=probe):
+        with patch.object(renorm_deps.Dependencies, "candidate_evidence",
+                          autospec=True, side_effect=evidence):
             with self.assertRaisesRegex(RuntimeError, "changed during validation"):
                 self.validate({"rg"})
 
@@ -710,15 +742,15 @@ class ValidationTests(unittest.TestCase):
                                        ("rg 0.75.0", "timed out"),
                                        ("rg 0.75.0", "timed out"),
                                        ("rg 0.75.0", "timed out")]) as check:
-            status = renorm_validation.probe_tool(deps, "rg", path)
+            status = renorm_validation.probe_candidate(deps, "rg", path)
             self.assertFalse(status["ok"])
             self.assertEqual(check.call_count, 2)
-            renorm_validation.probe_tool(deps, "rg", path)
+            renorm_validation.probe_candidate(deps, "rg", path)
             self.assertEqual(check.call_count, 4)
         with patch.object(renorm_deps.Dependencies, "check", autospec=True,
                           return_value=("rg 0.1.0", "requires >= 0.75")) as check:
-            renorm_validation.probe_tool(deps, "rg", path)
-            renorm_validation.probe_tool(deps, "rg", path)
+            renorm_validation.probe_candidate(deps, "rg", path)
+            renorm_validation.probe_candidate(deps, "rg", path)
             self.assertEqual(check.call_count, 1)
 
     def test_python_feature_consumer_uses_validation_status(self):

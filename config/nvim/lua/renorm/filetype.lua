@@ -70,8 +70,8 @@ function M.pandoc_format(path)
 end
 
 function M.pandoc_typst()
-  local path = vim.fn.exepath("pandoc")
-  if path == "" then return false end
+  local path = require("renorm.features").executable("pandoc")
+  if not path then return false end
   if typst_readers[path] ~= nil then return typst_readers[path] end
   local supports = false
   local ok, job = pcall(vim.system, { path, "--list-input-formats" }, { text = true, timeout = 5000 })

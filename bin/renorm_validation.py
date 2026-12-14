@@ -17,7 +17,7 @@ import tempfile
 import time
 
 PROBE_REVISION = 4
-STATUS_VERSION = 2
+STATUS_VERSION = 3
 MAX_PROBES = 256
 ENV_KEYS = ("PATH", "LC_ALL", "LANG", "HOME", "TERM")
 TRANSIENT_MARKERS = ("timed out", "timeout", "temporarily unavailable", "resource busy")
@@ -335,35 +335,28 @@ def _behavioral_probe(deps, name, path):
 
 
 def execution_target_error(deps, name, target, *, require_established=True):
-    """Reconcile the validated target with the wrapper consumers will execute."""
+    """Check that the applied wrapper executes the validated target."""
     import renorm_deps
     commands = deps.app.RUNTIME_DATA / "commands"
     try:
         if commands.is_symlink():
             return "command wrapper directory is unsafe"
-        if not commands.exists():
-            # No derived wrapper exists yet; creation is a safe derived repair.
-            return ""
+        if not commands.is_dir():
+            return ("activation is pending; apply the reviewed installation in Manager"
+                    if require_established else "")
         script = commands / name
         if not os.path.lexists(script):
-            previous = deps.previous_target(name)
-            if previous is None:
-                return ("execution target is not established; run renorm manage install"
-                        if require_established else "")
-            try:
-                same = previous.resolve() == Path(target).resolve()
-            except OSError:
-                same = False
-            return "" if same else "execution target changed; run renorm manage install"
+            return ("activation is pending; apply the reviewed installation in Manager"
+                    if require_established else "")
         if script.is_symlink() or not script.is_file():
             return "command wrapper is unsafe or unverifiable"
         parsed = renorm_deps.command_target(deps.app.RUNTIME_DATA, name)
         if parsed is None:
-            return "command wrapper is unverifiable; run renorm manage install"
+            return "command wrapper is unverifiable; apply the reviewed installation in Manager"
         try:
             text = script.read_text()
         except (OSError, UnicodeError):
-            return "command wrapper is unverifiable; run renorm manage install"
+            return "command wrapper is unverifiable; apply the reviewed installation in Manager"
         candidates = [str(parsed)]
         try:
             if parsed.is_relative_to(deps.app.RUNTIME_DATA):
@@ -372,22 +365,71 @@ def execution_target_error(deps, name, target, *, require_established=True):
             pass
         if not any(text == renorm_deps.command_script(name, value)
                    for value in candidates):
-            return "command wrapper is unverifiable; run renorm manage install"
+            return "command wrapper is unverifiable; apply the reviewed installation in Manager"
         try:
             same = parsed.resolve() == Path(target).resolve()
         except OSError:
             same = False
         if not same:
-            return (f"execution target is {parsed}, not the validated {target}; "
-                    "run renorm manage install or switch policy")
+            return ("activation is pending for the configured provider; "
+                    "apply the reviewed installation in Manager")
         return ""
     except OSError as error:
-        return f"execution target could not be verified: {error}"
+        return f"execution binding could not be verified: {error}"
+
+
+def binding_state(deps, name, target, *, aliases=None, primary=True):
+    """Return (ok, applied_path, error) for the applied execution binding.
+
+    Compatibility is already established by the resolver.  This function only
+    reports whether the recorded selection and wrappers execute that target.
+    Logical Mason names use their executable aliases as the binding.
+    """
+    if target is None:
+        return False, None, ""
+    recorded = (deps.saved().get("selected") or {}).get(name)
+    if not isinstance(recorded, str):
+        return False, None, "activation is pending; apply the reviewed installation in Manager"
+    path = Path(recorded)
+    if not path.is_absolute():
+        path = deps.app.RUNTIME_DATA / path
+    try:
+        same = path.resolve() == Path(target).resolve()
+    except OSError:
+        same = False
+    if not same:
+        return (False, str(path),
+                "activation is pending for the configured provider; "
+                "apply the reviewed installation in Manager")
+    if not path.is_file() or not os.access(path, os.X_OK):
+        return (False, str(path),
+                "the applied executable is unavailable; apply the reviewed installation in Manager")
+    if primary:
+        error = execution_target_error(deps, name, target)
+        if error:
+            return False, str(path), error
+    for alias, alias_target in (aliases or {}).items():
+        alias_path = Path(alias_target)
+        if not alias_path.is_absolute():
+            alias_path = deps.app.RUNTIME_DATA / alias_path
+        error = execution_target_error(deps, alias, alias_path)
+        if error:
+            return False, str(path), f"{alias}: {error}"
+    return True, str(path), ""
+
+
+def _mason_private_candidate(deps, path):
+    try:
+        return Path(path).is_relative_to(deps.app.RUNTIME_DATA / "mason")
+    except (OSError, RuntimeError):
+        return False
 
 
 def _candidate_kind(deps, name, path):
     if name in deps.mason:
-        return "mason-private" if deps.managed_resolved(path) else "mason-shared"
+        return ("mason-private" if (_mason_private_candidate(deps, path)
+                                    or deps.managed_resolved(path))
+                else "mason-shared")
     return "compatibility"
 
 
@@ -403,6 +445,13 @@ def cached_candidate(deps, name, path):
     kind = _candidate_kind(deps, name, path)
     if not path.is_file() or not os.access(path, os.X_OK):
         return _missing(path, kind)
+    if name in deps.mason and (_mason_private_candidate(deps, path)
+                               or deps.managed_resolved(path)):
+        error = deps.mason_target_error(name, path) or _mason_receipt_error(deps, name)
+        if error:
+            return {"ok": False, "version": "unavailable", "target": str(path),
+                    "error": error, "cached": False, "kind": kind,
+                    "invalid_private": True, "unverified": False}
     integrity, unavailable = _private_integrity_check(deps, name, path)
     if integrity:
         return {"ok": False, "version": "unavailable", "target": str(path),
@@ -426,8 +475,15 @@ def probe_candidate(deps, name, path, *, recheck=False):
     kind = _candidate_kind(deps, name, path)
     if not path.is_file() or not os.access(path, os.X_OK):
         return _missing(path, kind)
+    if name in deps.mason and (_mason_private_candidate(deps, path)
+                               or deps.managed_resolved(path)):
+        error = deps.mason_target_error(name, path) or _mason_receipt_error(deps, name)
+        if error:
+            return {"ok": False, "version": "unavailable", "target": str(path),
+                    "error": error, "cached": False, "kind": kind,
+                    "invalid_private": True, "unverified": False}
     if name in deps.mason:
-        if deps.managed_resolved(path):
+        if _mason_private_candidate(deps, path) or deps.managed_resolved(path):
             def run():
                 version, ready = deps._mason_probe(name, path)
                 return version, "" if ready else "Mason executable is not ready"
@@ -443,26 +499,6 @@ def probe_candidate(deps, name, path, *, recheck=False):
                     "unverified": unavailable, "invalid_private": True}
         run = _behavioral_probe(deps, name, path)
     return {**_run_probe(deps, name, path, kind, run, recheck=recheck), "kind": kind,
-            "unverified": False}
-
-
-def probe_tool(deps, name, path, *, recheck=False, verify_execution=True):
-    """Return reusable behavioral evidence after authoritative runtime checks."""
-    def run():
-        return _behavioral_probe(deps, name, path)()
-
-    if verify_execution:
-        execution_error = execution_target_error(deps, name, path)
-        if execution_error:
-            return {"ok": False, "version": "unavailable", "target": str(path),
-                    "error": execution_error, "cached": False, "unverified": False}
-    integrity, unavailable = _private_integrity_check(deps, name, path)
-    if integrity:
-        return {"ok": False, "version": "unavailable", "target": str(path),
-                "error": integrity, "cached": False, "unverified": unavailable,
-                "invalid_private": True}
-    kind = "compatibility"
-    return {**_run_probe(deps, name, path, kind, run, recheck=recheck),
             "unverified": False}
 
 
@@ -482,54 +518,6 @@ def _mason_receipt_error(deps, name):
     if not deps.mason_owned(name, packages):
         return "Mason ownership record is missing or changed; run renorm manage install"
     return ""
-
-
-def probe_mason(deps, config, name, *, runtime_results=None, recheck=False,
-                applied=None, verify_execution=True):
-    """Validate one required Mason tool through the authoritative resolver."""
-    if applied is not None:
-        target = Path(applied)
-        provider = "private" if deps.managed_resolved(target) else "shared"
-        result = dict(probe_candidate(deps, name, target, recheck=recheck))
-        error = result.get("error") or ""
-    else:
-        decision = deps.resolve(name, config, recheck=recheck)
-        provider = decision["effective"] or "unavailable"
-        target = Path(decision["target"]) if decision["target"] is not None else None
-        result = dict(decision["result"] or {})
-        error = decision["error"]
-    if target is None:
-        return {"ok": False, "version": "unavailable", "target": None,
-                "error": error, "cached": False, "provider": provider,
-                "status": decision["status"]}
-    import renorm_deps
-    if verify_execution:
-        aliases = renorm_deps.mason_wrapper_aliases(
-            deps, {name: deps.encode(target)}, deps.app.RUNTIME_DATA)
-        for alias, alias_target in sorted(aliases.items()):
-            alias_path = Path(alias_target)
-            if not alias_path.is_absolute():
-                alias_path = deps.app.RUNTIME_DATA / alias_path
-            execution_error = execution_target_error(deps, alias, alias_path)
-            if execution_error:
-                return {"ok": False, "version": result.get("version", "unavailable"),
-                        "target": str(target), "error": execution_error,
-                        "cached": False, "provider": provider}
-    if provider == "private":
-        receipt_error = _mason_receipt_error(deps, name)
-        if receipt_error:
-            return {"ok": False, "version": result.get("version", "unavailable"),
-                    "target": str(target), "error": receipt_error,
-                    "cached": False, "provider": provider}
-        runtime = deps.mason.get(name, {}).get("runtime", [])
-        missing = [item for item in runtime
-                   if not (runtime_results or {}).get(item, {}).get("ok")]
-        if missing:
-            result = dict(result, ok=False,
-                          error="Mason runtime is unavailable: " + ", ".join(missing))
-    if not result.get("ok") and not result.get("error"):
-        result = dict(result, ok=False, error="Mason executable did not start")
-    return {**result, "target": str(target), "provider": provider}
 
 
 def _feature_available(catalog, config, results, platform, identifier, features,
@@ -615,13 +603,15 @@ def load_status(app, *, context=None, deps=None):
     value = _read_json(status_path(app, context))
     required = {"version", "config", "context", "environment", "platform",
                 "targets", "status", "features", "components", "tools",
-                "activation"}
+                "activation", "approved", "reasons"}
     if (not isinstance(value, dict) or not required <= set(value)
             or value.get("version") != STATUS_VERSION
             or not isinstance(value.get("config"), str)
             or not isinstance(value.get("context"), str)
             or not isinstance(value.get("environment"), dict)
             or not isinstance(value.get("targets"), dict)
+            or not isinstance(value.get("approved"), dict)
+            or not isinstance(value.get("reasons"), dict)
             or not isinstance(value.get("features"), dict)
             or not isinstance(value.get("components"), dict)
             or not isinstance(value.get("tools"), dict)
@@ -660,9 +650,11 @@ def _activation(catalog, config):
     }
 
 
-def _context(config_digest, platform, environment, targets):
+def _context(config_digest, platform, environment, targets, command=None, approved=None):
     value = {"config": config_digest, "platform": platform,
-             "environment": environment, "targets": dict(sorted(targets.items()))}
+             "command": command, "environment": environment,
+             "targets": dict(sorted(targets.items())),
+             "execution": dict(sorted((approved or {}).items()))}
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
@@ -680,28 +672,60 @@ def command_tools(catalog, config, platform, command):
     return required
 
 
-def _applied_target(deps, name):
-    value = (deps.saved().get("selected") or {}).get(name)
-    if not isinstance(value, str):
+def _serialized_alternative(value):
+    if not value:
         return None
-    path = Path(value)
-    if not path.is_absolute():
-        path = deps.app.RUNTIME_DATA / path
-    try:
-        return path if path.is_file() and os.access(path, os.X_OK) else None
-    except OSError:
-        return None
+    return {key: str(item) if isinstance(item, Path) else item
+            for key, item in value.items()}
+
+
+def _unavailable(app, decision):
+    base = decision.get("result") or {}
+    return {
+        "ok": False,
+        "version": base.get("version", "unavailable"),
+        "target": None,
+        "provider": decision["provider"],
+        "status": decision["status"],
+        "error": decision["error"],
+        "alternative": _serialized_alternative(decision.get("alternative")),
+        "cached": bool(base.get("cached")),
+        "unverified": bool(base.get("unverified")),
+        "invalid_private": bool(base.get("invalid_private")),
+    }
+
+
+def _bound_result(app, decision, *, require_binding, aliases=None, deps=None):
+    """Check the applied binding for a resolver decision without re-probing."""
+    target = decision["target"]
+    ok, applied, error = binding_state(
+        deps, decision["name"], target, aliases=aliases, primary=aliases is None)
+    usable = ok or not require_binding
+    base = decision.get("result") or {}
+    return {
+        "ok": bool(usable and decision["status"] == "compatible"),
+        "version": base.get("version", "unavailable"),
+        "target": str(target),
+        "provider": decision["provider"],
+        "status": ("available" if ok else "activation") if usable else decision["status"],
+        "error": "" if ok or not require_binding else error,
+        "binding": applied,
+        "binding_ok": ok,
+        "binding_error": error,
+        "alternative": _serialized_alternative(decision.get("alternative")),
+        "cached": bool(base.get("cached")),
+    }
 
 
 def evaluate(app, config, *, command=None, recheck=False,
-             platform=None, names=None, applied_targets=(), verify_execution=True):
+             platform=None, names=None, require_binding=True, deps=None):
     """Evaluate one configuration through the authoritative resolver."""
     import renorm_config
     import renorm_deps
 
     catalog = renorm_config.Catalog(app.ROOT)
     platform = platform or ("darwin" if app.host.DARWIN else "linux")
-    deps = renorm_deps.Dependencies(app)
+    deps = deps or renorm_deps.Dependencies(app)
     required = command_tools(catalog, config, platform, command)
     ordinary = {name for name in required if name in deps.names}
     mason_names = {name for name in required if name in deps.mason}
@@ -711,86 +735,84 @@ def evaluate(app, config, *, command=None, recheck=False,
     if names is not None:
         ordinary &= set(names)
         mason_names &= set(names)
+        ordinary |= {runtime for name in mason_names
+                     for runtime in deps.mason[name].get("runtime", ())
+                     if runtime in deps.names}
     config_digest = _config_digest(app, config)
     environment = _probe_env(deps)
-    results = {}
-    targets = {}
+    results, targets, approved, reasons = {}, {}, {}, {}
+
     for name in sorted(ordinary):
-        if name in applied_targets:
-            path = _applied_target(deps, name)
-            if path is None:
-                results[name] = {"ok": False, "version": "unavailable",
-                                 "target": None,
-                                 "error": "applied execution target is unavailable",
-                                 "cached": False}
-                continue
-            targets[name] = str(path)
-            continue
         decision = deps.resolve(name, config, recheck=recheck)
-        if decision["target"] is None:
-            base = decision.get("result") or {}
-            results[name] = {"ok": False,
-                             "version": base.get("version", "unavailable"),
-                             "target": None, "error": decision["error"],
-                             "cached": False, "status": decision["status"],
-                             "unverified": bool(base.get("unverified")),
-                             "invalid_private": bool(base.get("invalid_private"))}
+        if decision["status"] != "compatible":
+            results[name] = _unavailable(app, decision)
+            reasons[name] = decision["error"]
             continue
+        result = _bound_result(app, decision, require_binding=require_binding, deps=deps)
+        results[name] = result
         targets[name] = str(decision["target"])
-    if targets:
-        names_to_probe = list(targets)
-        with ThreadPoolExecutor(max_workers=min(4, len(names_to_probe))) as pool:
-            values = pool.map(
-                lambda name: probe_tool(deps, name, targets[name], recheck=False,
-                                        verify_execution=verify_execution),
-                names_to_probe)
-            results.update(zip(names_to_probe, values))
+        if result["binding_ok"]:
+            approved[name] = str(decision["target"])
+        elif not result["ok"]:
+            reasons[name] = result["error"]
+
     for name in sorted(mason_names):
-        applied = None
-        if name in applied_targets:
-            applied = _applied_target(deps, name)
-            if applied is None:
-                results[name] = {"ok": False, "version": "unavailable",
-                                 "target": None,
-                                 "error": "applied Mason execution target is unavailable",
-                                 "cached": False, "provider": None}
-                continue
-        results[name] = probe_mason(deps, config, name,
-                                    runtime_results=results, recheck=recheck,
-                                    applied=applied,
-                                    verify_execution=verify_execution)
-        if results[name].get("target"):
-            targets[name] = results[name]["target"]
+        decision = deps.resolve(name, config, recheck=recheck)
+        if decision["status"] != "compatible":
+            results[name] = _unavailable(app, decision)
+            reasons[name] = decision["error"]
+            continue
+        target = decision["target"]
+        aliases = renorm_deps.mason_wrapper_aliases(
+            deps, {name: deps.encode(target)}, deps.app.RUNTIME_DATA)
+        result = _bound_result(app, decision, require_binding=require_binding,
+                               aliases=aliases, deps=deps)
+        results[name] = result
+        targets[name] = str(target)
+        if result["binding_ok"]:
+            approved[name] = str(target)
+        elif not result["ok"]:
+            reasons[name] = result["error"]
+
+    for name in sorted(mason_names):
+        result = results.get(name) or {}
+        if not result.get("ok"):
+            continue
+        missing = [item for item in deps.mason[name].get("runtime", ())
+                   if not (results.get(item) or {}).get("ok")]
+        if missing:
+            error = "Mason runtime prerequisite is unavailable: " + ", ".join(missing)
+            results[name] = dict(result, ok=False, status="incompatible", error=error)
+            reasons[name] = error
+            approved.pop(name, None)
+
     if _probe_env(deps) != environment:
         raise RuntimeError("Environment changed during validation; retry")
-    for name, target in list(targets.items()):
-        if name in mason_names:
-            continue
+    expected = {name: target for name, target in targets.items()}
+    expected.update({name: target for name, target in approved.items()})
+    for name, target in sorted(expected.items()):
         try:
-            if name in applied_targets:
-                current = _applied_target(deps, name)
-            else:
-                current = deps.resolve(name, config, recheck=False)["target"]
+            current = deps.resolve(name, config, recheck=False)
         except (OSError, RuntimeError):
             raise RuntimeError("Dependency targets changed during validation; retry")
-        if current is None or str(current) != target:
+        if current["target"] is None or str(current["target"]) != target:
             raise RuntimeError("Dependency targets changed during validation; retry")
-    for result in results.values():
-        if "status" not in result:
-            result["status"] = (
-                "available" if result.get("ok")
-                else "not-checked" if result.get("unverified")
-                else "incompatible")
-    changed = [name for name, result in results.items()
-               if "changed during validation" in result.get("error", "")]
-    if changed:
-        raise RuntimeError("Dependency installation changed during validation: "
-                           + ", ".join(sorted(changed)) + "; retry")
+        if name not in approved:
+            continue
+        ok, _path, _error = binding_state(
+            deps, name, current["target"],
+            aliases=(renorm_deps.mason_wrapper_aliases(
+                deps, {name: deps.encode(current["target"])}, deps.app.RUNTIME_DATA)
+                if name in deps.mason else None),
+            primary=name not in deps.mason)
+        if not ok:
+            raise RuntimeError("Execution binding changed during validation; retry")
+
     core = runtime_core(catalog, command) & set(results)
     core_errors = [f"{name}: {results[name]['error']}" for name in sorted(core)
                    if not results[name]["ok"]]
     features, components, unavailable = feature_status(catalog, config, results, platform)
-    context = _context(config_digest, platform, environment, targets)
+    context = _context(config_digest, platform, environment, targets, command, approved)
     return {
         "version": STATUS_VERSION,
         "revision": PROBE_REVISION,
@@ -799,6 +821,8 @@ def evaluate(app, config, *, command=None, recheck=False,
         "context": context,
         "environment": environment,
         "targets": targets,
+        "approved": approved,
+        "reasons": reasons,
         "platform": platform,
         "command": command,
         "status": "error" if core_errors else "ok",
@@ -812,7 +836,7 @@ def evaluate(app, config, *, command=None, recheck=False,
 
 
 def validate_startup(app, config=None, *, command=None, recheck=False,
-                     platform=None, names=None, applied_targets=()):
+                     platform=None, names=None, require_binding=True):
     """Validate the dependencies needed by the current execution path."""
     import renorm_config
     import renorm_deps
@@ -830,7 +854,7 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
     snapshot = renorm_config.snapshot(app)
     value = evaluate(app, config, command=command, recheck=recheck,
                      platform=platform, names=names,
-                     applied_targets=applied_targets)
+                     require_binding=require_binding)
     if snapshot is not None and renorm_config.snapshot(app) != snapshot:
         raise RuntimeError("Configuration changed during validation; retry")
     try:
@@ -842,5 +866,60 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
     if value["core_errors"]:
         raise RuntimeError("Required RenormTerm dependencies are unavailable: "
                            + "; ".join(value["core_errors"])
-                           + ". Run renorm manage doctor for details.")
+                           + ". Run renorm manage --direct to repair them.")
     return value
+
+
+def unavailable_reason(catalog, config, status, name):
+    """Return the concrete failure reason for one unavailable tool."""
+    result = (status.get("tools") or {}).get(name) or {}
+    if result.get("error"):
+        return result["error"]
+    alternative = result.get("alternative")
+    if alternative and alternative.get("ok") and not alternative.get("unverified"):
+        return (f"{name}: the configured provider is unavailable; "
+                f"{alternative['source'].title()} is compatible — switch in Manager")
+    decision = result.get("status")
+    if decision == "not-checked":
+        return f"{name}: compatibility has not been checked; recheck in Manager"
+    if decision == "uninstalled":
+        return f"{name}: not installed"
+    return f"{name}: unavailable"
+
+
+def unavailable_lines(catalog, config, status):
+    """Return concise Catalog-derived lines for unavailable enabled features."""
+    lines = []
+    results = status.get("tools") or {}
+    for item in status.get("unavailable") or []:
+        if item.startswith("feature."):
+            identifier = item.split(".", 1)[1]
+            feature = catalog.features.get(identifier)
+            if not feature:
+                continue
+            reasons = [unavailable_reason(catalog, config, status, tool)
+                       for tool in feature.get("tools", [])
+                       if not (results.get(tool) or {}).get("ok")]
+            for required in feature.get("requires", []):
+                if (config.get("features") or {}).get(required, True) is not True:
+                    reasons.append(f"{catalog.features.get(required, {}).get('name', required)} is Off")
+                elif status.get("features", {}).get(required) is not True:
+                    reasons.append(f"{catalog.features.get(required, {}).get('name', required)} is unavailable")
+            lines.append(feature["name"] + (": " + "; ".join(reasons) if reasons else ""))
+        else:
+            language, _, role = item.partition(".")
+            info = catalog.languages.get(language) or {}
+            tools = (info.get("components") or {}).get(role, [])
+            reasons = [unavailable_reason(catalog, config, status, tool)
+                       for tool in tools if not (results.get(tool) or {}).get("ok")]
+            lines.append(f"{info.get('name', language)} {role.upper()}"
+                         + (": " + "; ".join(reasons) if reasons else ""))
+    return lines
+
+
+def unavailable_summary(catalog, config, status):
+    lines = unavailable_lines(catalog, config, status)
+    if not lines:
+        return ""
+    return ("Unavailable now: " + "; ".join(lines)
+            + ". Install or enable them in RenormTerm Manager (renorm manage --direct).")

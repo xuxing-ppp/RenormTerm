@@ -22,11 +22,13 @@ local function write(path, value)
 end
 local function status(features, components, overrides)
   local value = {
-    version = 2,
+    version = 3,
     config = vim.fn.sha256(table.concat(vim.fn.readfile(path), "\n")),
     context = vim.env.RENORM_VALIDATION_CONTEXT,
     environment = {},
     targets = {},
+    approved = {},
+    reasons = {},
     platform = "darwin",
     features = features,
     components = components,
@@ -41,7 +43,7 @@ local function status(features, components, overrides)
 end
 
 local config = {
-  version = 2,
+  version = 3,
   preset = "custom",
   features = { pdf_preview = true, typst_preview = true },
   languages = { python = { lsp = true } },

@@ -118,8 +118,8 @@ end
 local termpdf_path
 local termpdf_capable
 local function control_supported()
-  local path = vim.fn.exepath("termpdf")
-  if path == "" then return false end
+  local path = require("renorm.features").executable("termpdf")
+  if not path then return false end
   if termpdf_path == path then return termpdf_capable end
   termpdf_path = path
   local ok, result = pcall(function()

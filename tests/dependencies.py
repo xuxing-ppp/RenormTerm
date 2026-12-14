@@ -26,6 +26,7 @@ app = module_from_spec(spec)
 sys.modules["renorm"] = app
 spec.loader.exec_module(app)
 import renorm_deps
+import renorm_validation
 from renorm_deps import Dependencies, command_matches, write_selection
 
 
@@ -47,6 +48,22 @@ class DependencyTests(unittest.TestCase):
         path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{version}'\n")
         path.chmod(0o755)
         return path
+
+    def mason_binary(self, name, version):
+        info = self.deps.mason[name]
+        package = self.runtime / "mason/packages" / name
+        package.mkdir(parents=True, exist_ok=True)
+        executable = info["executable"]
+        self.tool(package / executable, version)
+        if info.get("version_executable"):
+            self.tool(package / info["version_executable"], version)
+        bin_dir = self.runtime / "mason/bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        link = bin_dir / executable
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to("../packages/" + name + "/" + executable)
+        return link
 
     def own_mason(self, name, version):
         package = self.runtime / "mason/packages" / name
@@ -92,7 +109,7 @@ class DependencyTests(unittest.TestCase):
         with patch.object(self.deps, "check", return_value=("fixture 1.0", "")) as check, \
                 self.deps.observation():
             for full in (False, False, True):
-                selected, _ = self.deps.scan(
+                selected = self.deps.scan(
                     names=["fixture"], policies={"fixture": "shared"}, quiet=True, full=full)
                 self.assertIn("fixture", selected)
         self.assertEqual(check.call_count, 2)
@@ -110,9 +127,9 @@ class DependencyTests(unittest.TestCase):
         self.deps.names = ["nvim"]
         self.deps.libraries = {}
         with redirect_stdout(io.StringIO()):
-            selected, _ = self.deps.scan()
+            selected = self.deps.scan()
             self.assertEqual(selected["nvim"], private)
-            selected, _ = self.deps.scan(policies={"nvim": "shared"})
+            selected = self.deps.scan(policies={"nvim": "shared"})
             self.assertEqual(selected["nvim"], old)
             self.assertNotEqual(selected["nvim"], shared)
 
@@ -132,8 +149,38 @@ class DependencyTests(unittest.TestCase):
         self.deps.names = ["nvim"]
         self.deps.libraries = {}
         with redirect_stdout(io.StringIO()):
-            selected, _ = self.deps.scan(policies={"nvim": "private"})
+            selected = self.deps.scan(policies={"nvim": "private"})
         self.assertNotIn("nvim", selected)
+
+    def test_candidate_evidence_is_independent_of_selected_provider(self):
+        shared = self.tool(self.public / "nvim", "NVIM v0.13.0")
+        self.deps.base_path = [self.public]
+        with patch.object(self.deps, "verify"):
+            private = self.deps.resolve("nvim", policy="private")
+            observed = self.deps.candidate_evidence("nvim", shared)
+            selected = self.deps.resolve("nvim", policy="shared")
+        self.assertIsNone(private["target"])
+        self.assertEqual(private["status"], "uninstalled")
+        self.assertTrue(observed["ok"])
+        self.assertEqual(selected["target"], shared)
+
+    def test_cached_resolution_never_claims_unchecked_candidate_is_compatible(self):
+        shared = self.tool(self.public / "nvim", "NVIM v0.13.0")
+        self.deps.base_path = [self.public]
+        decision = self.deps.resolve("nvim", policy="shared", probe=False)
+        self.assertIsNone(decision["target"])
+        self.assertEqual(decision["status"], "not-checked")
+        self.assertEqual(decision["candidates"][0]["path"], shared)
+
+    def test_saved_shared_target_is_not_a_provider_candidate(self):
+        shared = self.tool(self.public / "nvim", "NVIM v0.13.0")
+        (self.runtime / "dependencies.json").write_text(json.dumps({
+            "schema": 3, "selected": {"nvim": str(shared)},
+            "verified": {}, "releases": {}}))
+        self.deps.base_path = []
+        decision = self.deps.resolve("nvim", policy="shared")
+        self.assertIsNone(decision["target"])
+        self.assertEqual(decision["status"], "uninstalled")
 
     def test_private_preference_ignores_a_stale_shared_selection(self):
         private = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
@@ -146,10 +193,10 @@ class DependencyTests(unittest.TestCase):
         write_selection(self.runtime, {"nvim": str(shared)}, {"overrides": {}}, evidence)
         config = {"dependencies": {"overrides": {"nvim": "private"}}}
         decision = self.deps.resolve("nvim", config)
-        self.assertEqual(decision["effective"], "private")
+        self.assertEqual(decision["provider"], "private")
         self.assertEqual(decision["target"], private)
 
-    def test_shared_preference_falls_back_to_a_verified_private_copy(self):
+    def test_shared_selection_does_not_use_a_verified_private_copy(self):
         private = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
                             "NVIM v0.13.0")
         evidence = {
@@ -160,30 +207,34 @@ class DependencyTests(unittest.TestCase):
         self.deps.base_path = []
         config = {"dependencies": {"overrides": {"nvim": "shared"}}}
         decision = self.deps.resolve("nvim", config)
-        self.assertEqual(decision["effective"], "private")
-        self.assertTrue(decision["fallback"])
-        self.assertEqual(decision["target"], private)
-        self.assertIn("verified Private", decision["reason"])
+        self.assertIsNone(decision["target"])
+        self.assertIsNone(decision["target"])
+        self.assertEqual(decision["status"], "uninstalled")
+        self.assertIn("Shared", decision["error"])
 
     def test_automatic_wrapper_repair_uses_the_unchanged_saved_target(self):
+
         private = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
                             "NVIM v0.13.0")
         (self.runtime / "dependencies.json").write_text(json.dumps({
             "selected": {"nvim": self.deps.encode(private)}}))
         wrapper = self.runtime / "commands/nvim"
         self.assertFalse(wrapper.exists())
-        config = {"dependencies": {"overrides": {}}}
-        self.deps.ensure_command("nvim", config=config)
+        self.deps.ensure_command("nvim", private)
         self.assertTrue(wrapper.is_file())
         self.assertTrue(command_matches(self.runtime, "nvim", str(private)))
 
     def test_automatic_wrapper_repair_never_switches_the_saved_target(self):
+
         old = self.tool(self.runtime / "tools/nvim/old/nvim", "NVIM v0.13.0")
         self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
                   "NVIM v0.13.0")
+        (self.runtime / "dependencies.json").write_text(json.dumps({
+            "selected": {"nvim": self.deps.encode(old)}}))
         self.deps.ensure_command("nvim", old)
-        config = {"dependencies": {"overrides": {}}}
-        self.deps.ensure_command("nvim", config=config)
+        self.assertTrue(renorm_validation.binding_state(self.deps, "nvim", old)[0])
+        other = self.runtime / "tools/nvim" / self.deps.release_entry("nvim")
+        self.assertFalse(renorm_validation.binding_state(self.deps, "nvim", other)[0])
         self.assertTrue(command_matches(self.runtime, "nvim", str(old)))
 
     def test_shared_resolution_does_not_fall_through_an_incompatible_first_match(self):
@@ -198,9 +249,8 @@ class DependencyTests(unittest.TestCase):
         self.deps.names = ["rg"]
         self.deps.libraries = {}
         with redirect_stdout(io.StringIO()):
-            selected, conflicts = self.deps.scan(policies={"rg": "shared"})
+            selected = self.deps.scan(policies={"rg": "shared"})
         self.assertNotIn("rg", selected)
-        self.assertIn("rg", conflicts)
 
     def test_shared_resolution_excludes_aliases_into_the_private_runtime(self):
         private = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
@@ -216,8 +266,8 @@ class DependencyTests(unittest.TestCase):
         self.deps.names = ["nvim"]
         self.deps.libraries = {}
         with patch.object(self.deps, "verify"), redirect_stdout(io.StringIO()):
-            selected, _ = self.deps.scan(policies={"nvim": "shared"})
-        self.assertEqual(selected["nvim"], private)
+            selected = self.deps.scan(policies={"nvim": "shared"})
+        self.assertNotIn("nvim", selected)
 
     def test_missing_wrapper_is_regenerated_without_reinstalling(self):
         target = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
@@ -410,10 +460,10 @@ class DependencyTests(unittest.TestCase):
         )
         with patch.object(app.host, "DARWIN", False), patch.object(app.host, "LINUX", True):
             self.assertEqual(app.dependency_backend(deps, "gh", "gh", deps.releases["gh"],
-                                                    "private", set()), "private")
+                                                    "private"), "private")
             self.assertEqual(app.dependency_backend(deps, "gh", "gh", deps.releases["gh"],
-                                                    "shared", set()), "manual")
-            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None, "shared", set()), "manual")
+                                                    "shared"), "manual")
+            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None, "shared"), "manual")
 
     def test_private_policy_never_falls_back_to_a_shared_backend(self):
         deps = SimpleNamespace(
@@ -423,11 +473,9 @@ class DependencyTests(unittest.TestCase):
             apt_available=lambda name, package: True,
         )
         with patch.object(app.host, "DARWIN", True), patch.object(app.host, "LINUX", False):
-            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None,
-                                                    "private", set()), "manual")
+            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None, "private"), "manual")
         with patch.object(app.host, "DARWIN", False), patch.object(app.host, "LINUX", True):
-            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None,
-                                                    "private", set()), "manual")
+            self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None, "private"), "manual")
 
     def test_macos_auto_prefers_private_and_shared_policy_keeps_external(self):
         shared = self.public / "fzf"
@@ -452,48 +500,47 @@ class DependencyTests(unittest.TestCase):
         with patch.object(app.host, "DARWIN", True), patch.object(app.host, "LINUX", False), \
                 patch.object(self.deps, "verify"):
             self.assertIn("fzf", self.deps.releases)
-            selected, _ = self.deps.scan()
+            selected = self.deps.scan()
             self.assertEqual(selected["fzf"], private)
-            selected, _ = self.deps.scan(policies={"fzf": "shared"})
+            selected = self.deps.scan(policies={"fzf": "shared"})
             self.assertEqual(selected["fzf"], shared)
 
     def test_mason_shared_compatibility_and_versions_are_independent(self):
+
         self.deps.base_path = [self.public]
-        shared = self.tool(self.public / "pyright-langserver", "pyright 9.9.9")
-        version_tool = self.tool(self.public / "pyright", "pyright 9.9.9")
-        state = self.deps.mason_state("pyright")
-        self.assertEqual(state["shared"], shared)
-        self.assertEqual(self.deps.mason_version("pyright", shared, private=False),
-                         "pyright 9.9.9")
+        self.tool(self.public / "pyright-langserver", "pyright 9.9.9")
+        self.tool(self.public / "pyright", "pyright 9.9.9")
+        decision = self.deps.resolve("pyright", policy="shared")
+        self.assertEqual(decision["status"], "compatible")
+        self.assertEqual(decision["target"], self.public / "pyright-langserver")
 
         package = self.runtime / "mason/packages/pyright"
         package.mkdir(parents=True)
         (package / "mason-receipt.json").write_text(json.dumps({
             "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
-        private = self.tool(self.runtime / "mason/bin/pyright-langserver", "private")
-        self.tool(self.runtime / "mason/bin/pyright", "private")
+        private = self.mason_binary("pyright", "1.1.414")
         self.own_mason("pyright", "1.1.414")
-        state = self.deps.mason_state("pyright")
-        self.assertEqual(state["private"], private)
-        self.assertEqual(self.deps.mason_version("pyright", private, private=True), "1.1.414")
+        presence = self.deps.mason_presence("pyright")
+        self.assertEqual(presence["private"], private)
+        self.assertEqual(presence["version"], "1.1.414")
         self.assertEqual(self.deps.mason_provider("pyright", "private")["provider"], "private")
 
-        version_tool.write_text("#!/bin/sh\nexit 1\n")
-        version_tool.chmod(0o755)
-        state = self.deps.mason_state("pyright")
-        self.assertIsNone(state["shared"])
+        (self.public / "pyright").write_text("#!/bin/sh\nexit 1\n")
+        (self.public / "pyright").chmod(0o755)
+        self.assertEqual(self.deps.resolve("pyright", policy="shared")["status"],
+                         "incompatible")
         private.unlink()
-        state = self.deps.mason_state("pyright")
-        self.assertIsNone(state["shared"])
-        self.assertEqual(self.deps.mason_provider("pyright", "private")["provider"], "mason")
+        (package / "pyright-langserver").unlink()
+        self.assertIsNone(self.deps.mason_presence("pyright")["private"])
+        self.assertTrue(self.deps.mason_provider("pyright", "private")["install"])
 
     def test_mason_shared_resolution_uses_first_installation(self):
+
         package = self.runtime / "mason/packages/pyright"
         package.mkdir(parents=True)
         (package / "mason-receipt.json").write_text(json.dumps({
             "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
-        self.tool(self.runtime / "mason/bin/pyright-langserver", "private")
-        self.tool(self.runtime / "mason/bin/pyright", "private")
+        self.mason_binary("pyright", "1.1.414")
         self.own_mason("pyright", "1.1.414")
         first = self.home / "first"
         second = self.home / "second"
@@ -503,27 +550,24 @@ class DependencyTests(unittest.TestCase):
         self.tool(second / "pyright", "pyright 8.8.8")
         self.deps.base_path = [first, second]
 
-        self.assertEqual(self.deps.mason_provider("pyright", "shared")["shared"],
+        self.assertEqual(self.deps.mason_provider("pyright", "shared")["target"],
                          str(first / "pyright-langserver"))
         self.assertEqual(self.deps.mason_provider("pyright", "private")["provider"], "private")
 
         for path in first.iterdir():
             path.write_text("#!/bin/sh\nexit 1\n")
             path.chmod(0o755)
-        state = self.deps.mason_state("pyright")
-        self.assertIsNone(state["shared"])
-        self.assertEqual(state["external"], str(first / "pyright-langserver"))
         provider = self.deps.mason_provider("pyright", "shared")
-        self.assertEqual(provider["provider"], "private")
-        self.assertIn("verified Private", provider["reason"])
+        self.assertIsNone(provider["provider"])
+        self.assertIn("first", provider["reason"])
 
     def test_mason_shared_provider_is_restored_when_compatible_again(self):
+
         package = self.runtime / "mason/packages/pyright"
         package.mkdir(parents=True)
         (package / "mason-receipt.json").write_text(json.dumps({
             "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
-        self.tool(self.runtime / "mason/bin/pyright-langserver", "private")
-        self.tool(self.runtime / "mason/bin/pyright", "private")
+        self.mason_binary("pyright", "1.1.414")
         self.own_mason("pyright", "1.1.414")
         shared = self.home / "shared"
         self.tool(shared / "pyright-langserver", "pyright 9.9.9")
@@ -533,7 +577,7 @@ class DependencyTests(unittest.TestCase):
         for path in shared.iterdir():
             path.write_text("#!/bin/sh\nexit 1\n")
             path.chmod(0o755)
-        self.assertEqual(self.deps.mason_provider("pyright", "shared")["provider"], "private")
+        self.assertIsNone(self.deps.mason_provider("pyright", "shared")["provider"])
         self.tool(shared / "pyright-langserver", "pyright 9.9.9")
         self.tool(shared / "pyright", "pyright 9.9.9")
         self.assertEqual(self.deps.mason_provider("pyright", "shared")["provider"], "shared")
@@ -552,13 +596,16 @@ class DependencyTests(unittest.TestCase):
         with patch.object(self.deps, "external_mason_probe", side_effect=probe):
             first = self.deps.resolve("pyright", policy="shared")
             second = self.deps.resolve("pyright", policy="shared")
-            self.assertEqual(first["effective"], "shared")
-            self.assertEqual(second["effective"], "shared")
+            self.assertEqual(first["provider"], "shared")
+            self.assertEqual(first["target"], shared)
+            self.assertEqual(first["status"], "compatible")
+            self.assertEqual(second["provider"], "shared")
+            self.assertEqual(second["target"], shared)
             self.assertEqual(len(calls), 1)
             shared.write_text(shared.read_text() + "# changed\n")
             shared.chmod(0o755)
             third = self.deps.resolve("pyright", policy="shared")
-        self.assertEqual(third["effective"], "shared")
+        self.assertEqual(third["provider"], "shared")
         self.assertEqual(len(calls), 2)
 
     def test_private_mason_resolution_does_not_probe_shared_candidate(self):
@@ -566,8 +613,7 @@ class DependencyTests(unittest.TestCase):
         package.mkdir(parents=True)
         (package / "mason-receipt.json").write_text(json.dumps({
             "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
-        private = self.tool(self.runtime / "mason/bin/pyright-langserver", "private")
-        self.tool(self.runtime / "mason/bin/pyright", "private")
+        private = self.mason_binary("pyright", "1.1.414")
         self.own_mason("pyright", "1.1.414")
         self.tool(self.public / "pyright-langserver", "pyright 9.9.9")
         self.tool(self.public / "pyright", "pyright 9.9.9")
@@ -575,10 +621,24 @@ class DependencyTests(unittest.TestCase):
         with patch.object(self.deps, "external_mason_probe",
                           side_effect=AssertionError("shared probe must not run")):
             decision = self.deps.resolve("pyright", policy="private")
-        self.assertEqual(decision["effective"], "private")
+        self.assertEqual(decision["provider"], "private")
         self.assertEqual(decision["target"], private)
 
+    def test_mason_retargeted_symlink_is_rejected(self):
+        link = self.mason_binary("pyright", "1.1.414")
+        self.own_mason("pyright", "1.1.414")
+        self.assertEqual(self.deps.resolve("pyright", policy="private")["status"],
+                         "compatible")
+        outside = self.tool(self.home / "outside/pyright-langserver", "pyright 1.1.414")
+        link.unlink()
+        link.symlink_to(outside)
+        decision = self.deps.resolve("pyright", policy="private")
+        self.assertIsNone(decision["target"])
+        self.assertEqual(decision["status"], "incompatible")
+        self.assertIn("outside its installation", decision["error"])
+
     def test_mason_first_candidate_probe_error_does_not_advance(self):
+
         first = self.home / "first"
         second = self.home / "second"
         self.tool(first / "pyright-langserver", "pyright 9.9.9")
@@ -589,17 +649,16 @@ class DependencyTests(unittest.TestCase):
         with self.deps.observation(), patch.object(
                 self.deps, "external_mason_probe",
                 side_effect=[RuntimeError("probe failed"), ("pyright 8.8.8", True)]):
-            state = self.deps.mason_state("pyright")
             self.assertEqual(self.deps.mason_provider("pyright", "shared")["provider"],
-                             "unavailable")
-        self.assertEqual(state["external"], str(first / "pyright-langserver"))
-        self.assertIsNone(state["shared"])
+                             None)
+        self.assertEqual(self.deps.mason_provider("pyright", "shared")["target"], None)
 
     def test_clangd_versioned_candidate_and_explicit_path_are_validated(self):
+
         old = self.tool(self.public / "clangd", "clangd version 20.1.0")
         good = self.tool(self.home / "system/clangd-22", "Ubuntu clangd version 22.1.0")
         older = self.tool(self.home / "system/clangd-21", "clangd version 21.1.0")
-        private = self.tool(self.runtime / "mason/bin/clangd", "clangd version 23.1.0")
+        private = self.mason_binary("clangd", "clangd version 23.1.0")
         self.own_mason("clangd", "23.1.0")
         self.deps.base_path = []
         calls = []
@@ -618,16 +677,16 @@ class DependencyTests(unittest.TestCase):
         with patch("renorm_deps.host.DARWIN", False), patch("renorm_deps.host.LINUX", True), \
                 patch.object(Path, "glob", return_value=[older, good]), \
                 patch("renorm_deps.probe", side_effect=run), self.deps.observation():
-            self.assertEqual(self.deps.mason_provider("clangd", "shared")["shared"], str(good))
+            self.assertEqual(self.deps.mason_provider("clangd", "shared")["target"], str(good))
             self.assertEqual(self.deps.mason_provider("clangd", "private")["provider"], "private")
-            self.assertEqual(self.deps.mason_state("clangd", good)["shared"], good)
-            self.assertIsNone(self.deps.mason_state("clangd", old)["shared"])
-            self.assertEqual(self.deps.mason_state("clangd", private)["private"], private)
-            self.assertIsNone(self.deps.mason_state("clangd", private.with_name("missing"))["private"])
+            self.assertEqual(self.deps.resolve("clangd", policy="shared")["target"], good)
+            self.assertFalse(self.deps.candidate_evidence("clangd", old)["ok"])
+            self.assertEqual(self.deps.mason_presence("clangd")["private"], private)
         self.assertGreaterEqual(sum(binary == good for binary, _ in calls), 1)
         self.assertFalse(any(binary == older for binary, _ in calls))
 
     def test_clangd_rejects_an_unproven_candidate_and_rechecks_next_request(self):
+
         shared = self.tool(self.public / "clangd", "clangd version 22.1.0")
         self.deps.base_path = [self.public]
         version = SimpleNamespace(returncode=0, stdout="clangd version 22.1.0")
@@ -636,36 +695,34 @@ class DependencyTests(unittest.TestCase):
         with patch.object(self.deps, "_clangd_paths", side_effect=lambda paths: paths), \
                 patch("renorm_deps.probe", side_effect=[version, bogus, version, timed_out]):
             with self.deps.observation():
-                self.assertEqual(self.deps.mason_provider("clangd", "private")["provider"], "mason")
-                self.assertEqual(self.deps.mason_provider("clangd", "shared")["provider"], "unavailable")
-            self.assertIsNone(self.deps.mason_state("clangd", shared)["shared"])
+                private = self.deps.mason_provider("clangd", "private")
+                self.assertIsNone(private["provider"])
+                self.assertTrue(private["install"])
+                self.assertIsNone(self.deps.mason_provider("clangd", "shared")["provider"])
+            self.assertFalse(self.deps.candidate_evidence("clangd", shared)["ok"])
 
     def test_shared_policy_never_falls_back_to_a_private_release(self):
-        with patch.object(self.deps, "policy_capabilities", return_value={
-                "auto": True, "shared": False, "private": True,
-                "shared_backend": False, "private_backend": True,
-                "shared_existing": False, "private_existing": False,
-                "release": True, "brew": False, "apt": False, "mason": False,
-                "brew_available": False, "apt_available": False}):
-            method = app.dependency_backend(self.deps, "fzf", "fzf",
-                                            self.deps.releases["fzf"], "shared", set())
+
+        method = app.dependency_backend(self.deps, "fzf", "fzf",
+                                        self.deps.releases["fzf"], "shared")
         self.assertEqual(method, "manual")
 
     def test_shared_availability_stops_at_the_first_incompatible_candidate(self):
+
         bad = self.tool(self.home / "first/fzf", "fzf 0.75.0")
-        good = self.tool(self.home / "later/fzf", "fzf 0.75.0")
-        checked = []
-
-        def check(_name, path, env=None):
-            checked.append(path)
-            return ("", "incompatible") if path == bad else ("fzf 0.75.0", "")
-
-        with patch.object(self.deps, "shared_candidates", return_value=[bad, good]), \
-                patch.object(self.deps, "check", side_effect=check):
-            available, reason = self.deps.shared_available("fzf")
-        self.assertFalse(available)
-        self.assertIn("incompatible", reason)
-        self.assertEqual(checked, [bad])
+        self.tool(self.home / "later/fzf", "fzf 0.75.0")
+        self.deps.base_path = [bad.parent, self.home / "later"]
+        probed = []
+        def evidence(_deps, name, path, **options):
+            probed.append(Path(path))
+            return {"ok": False, "version": "0.75.0",
+                    "error": "behavioral check failed", "unverified": False}
+        with patch.object(renorm_validation, "probe_candidate", side_effect=evidence):
+            decision = self.deps.resolve("fzf", policy="shared", recheck=True)
+        self.assertEqual(decision["status"], "incompatible")
+        self.assertIn("takes precedence", decision["error"])
+        self.assertEqual(decision["candidates"][0]["path"], bad)
+        self.assertEqual(probed, [bad])
 
     def test_nvim_baseline_requires_013_or_newer(self):
         self.assertFalse(self.deps.accepts_version("nvim", "NVIM v0.12.6"))
@@ -685,14 +742,16 @@ class DependencyTests(unittest.TestCase):
         self.assertTrue(any("OptionSet" in " ".join(map(str, args)) for args in calls))
 
     def test_shared_availability_runs_behavioral_verification(self):
+
         candidate = self.tool(self.home / "shared/nvim", "NVIM v0.13.0")
-        with patch.object(self.deps, "shared_candidates", return_value=[candidate]), \
-                patch.object(self.deps, "check", return_value=("NVIM v0.13.0", "")), \
-                patch.object(self.deps, "verify",
-                             side_effect=RuntimeError("behavior requires newer Lua API")):
-            available, reason = self.deps.shared_available("nvim", verify=True)
-        self.assertFalse(available)
-        self.assertIn("newer Lua API", reason)
+        self.deps.base_path = [candidate.parent]
+        with patch.object(renorm_validation, "probe_candidate",
+                          return_value={"ok": False, "version": "NVIM v0.13.0",
+                                        "error": "behavior new Lua API unavailable",
+                                        "unverified": False}):
+            decision = self.deps.resolve("nvim", policy="shared", recheck=True)
+        self.assertEqual(decision["status"], "incompatible")
+        self.assertIn("Lua API", decision["error"])
 
     def test_configured_policy_uses_catalog_defaults(self):
         config = {"dependencies": {"overrides": {}}}
@@ -721,11 +780,11 @@ class DependencyTests(unittest.TestCase):
         )
         with patch.object(app.host, "DARWIN", True), patch.object(app.host, "LINUX", False):
             self.assertEqual(app.dependency_backend(deps, "nvim", "neovim", deps.releases["nvim"],
-                                                    "shared", set()), "manual")
+                                                    "shared"), "manual")
             self.assertEqual(app.dependency_backend(deps, "nvim", "neovim", deps.releases["nvim"],
-                                                    "private", set()), "private")
+                                                    "private"), "private")
             self.assertEqual(app.dependency_backend(deps, "fzf", "fzf", None,
-                                                    "shared", set()), "manual")
+                                                    "shared"), "manual")
 
 
 
@@ -767,9 +826,8 @@ esac
         self.deps.base_path = [path.parent]
         self.deps.libraries = {}
         with patch.object(self.deps, "verify"), redirect_stdout(io.StringIO()):
-            selected, conflicts = self.deps.scan(policies={"pandoc": "shared"})
+            selected = self.deps.scan(policies={"pandoc": "shared"})
         self.assertEqual(selected["pandoc"], path)
-        self.assertEqual(conflicts, set())
         path.write_text("""#!/bin/sh
 case "$1" in
   --version) printf '%s\\n' 'pandoc 3.14' ;;
@@ -778,9 +836,8 @@ case "$1" in
 esac
 """)
         with patch.object(self.deps, "verify"), redirect_stdout(io.StringIO()):
-            selected, conflicts = self.deps.scan(policies={"pandoc": "shared"})
+            selected = self.deps.scan(policies={"pandoc": "shared"})
         self.assertNotIn("pandoc", selected)
-        self.assertIn("pandoc", conflicts)
 
 
 

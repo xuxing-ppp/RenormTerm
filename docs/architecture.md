@@ -45,7 +45,7 @@ after running tasks finish. New and restarted workspaces never enable it.
 
 The Manager UI is a view over the same maintenance code used by the CLI.
 `renorm_config` owns the user configuration and catalog, `renorm_deps` owns
-package policy and installed records, and `renorm_maintenance` combines them
+provider selection and installed records, and `renorm_maintenance` combines them
 into a plan before any change. The Manager does not keep a separate model of
 what is installed.
 
@@ -53,8 +53,8 @@ what is installed.
 | --- | --- |
 | Configuration | `config.json` under the XDG config directory records presets, enabled features and languages, Private/Shared dependency overrides, and Python selection. It is validated and written atomically under a lock. |
 | Catalog | `deps/catalog.json` declares runtime-core, install/build prerequisites, optional shell tools, feature and language tools, Mason packages and presets. Initial provisioning uses a preset's prerequisites; ordinary installs use core plus recorded selections, while startup validation uses only runtime requirements. |
-| Policy | Resolves the effective `private` or `shared` provider per tool from the configuration default and explicit overrides. Installation capabilities are observed separately from configured policy. |
-| Inventory | Joins catalog requirements, runtime observations, package records and saved selections into the package list shown in the Manager. Requirements determine usage and the target provider; they do not rewrite what was observed on disk. |
+| Provider | Resolves the configured `private` or `shared` provider per tool from the static default and explicit overrides. Only that provider is eligible; there is no cross-provider fallback. Installation capabilities are observed separately from the configured provider. |
+| Inventory | Joins catalog requirements, one operation-scoped observation of both providers, package records and saved selections into the package list shown in the Manager. Requirements determine usage and the configured provider; cached evidence is used for listings and never rewrites what was observed on disk. |
 
 These records answer different questions and are deliberately separate:
 

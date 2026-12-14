@@ -33,19 +33,21 @@ import renorm_test
 
 SSH_KEYS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "SSH_AUTH_SOCK")
 
-def dependency_preflight(app):
-    """Validate dependencies once and open the Manager on interactive failure."""
+def dependency_preflight(app, command="workspace", *, recover=True):
+    """Validate one execution path and optionally open interactive recovery."""
     validate = getattr(app, "startup_validation", None)
     if validate is None:
-        return
+        return None
     try:
-        validate("workspace")
+        return validate(command)
     except (OSError, RuntimeError, sp.SubprocessError) as error:
+        if not recover:
+            raise
         message = str(error)
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise RuntimeError(
                 "Workspace dependencies are unavailable: " + message
-                + ". Run 'renorm manage doctor' from an interactive terminal.") from error
+                + ". Run 'renorm manage --direct' from an interactive terminal.") from error
         print("Workspace dependencies require attention: " + message, file=sys.stderr)
         print("Opening the standalone RenormTerm Manager for review and repair actions.",
               file=sys.stderr)
@@ -121,6 +123,24 @@ class Manager:
         self.tag = hashlib.sha256(os.fsencode(app.STATE)).hexdigest()[:10]
         self.socket = Path(app.zellij_env(False)["ZELLIJ_SOCKET_DIR"]) / "tmux"
         self.clients_dir = self.socket.parent / "clients"
+        self.validation = None
+        self.created = False
+
+    def print_startup_summary(self):
+        import renorm_config
+        import renorm_validation
+        if self.validation is None:
+            return
+        try:
+            catalog = renorm_config.Catalog(self.app.ROOT)
+            config = renorm_config.load(self.app, catalog)
+        except (OSError, ValueError, RuntimeError):
+            return
+        if config is None:
+            config = catalog.default_config()
+        text = renorm_validation.unavailable_summary(catalog, config, self.validation)
+        if text:
+            print(text, file=sys.stderr)
 
     @staticmethod
     def private(path):
@@ -620,46 +640,57 @@ class Manager:
         return result.stdout.strip()
 
     def ensure_ui(self, name):
-        dependency_preflight(self.app)
-        with renorm_managed.workspace_start(self.app), self.locked() as data:
-            record = data["workspaces"].get(name)
-            if not record:
-                raise RuntimeError(f"Unknown project: {name}")
-            if record.get("operation"):
-                raise RuntimeError("Finish the pending project operation before reopening")
-            panes = self.panes(name)
-            if panes is None:
-                raise RuntimeError(f"Cannot query project: {name}")
-            if not panes:
-                if self.scope("workspace", name) != set():
-                    raise RuntimeError(f"Project still has processes or its process state is unknown: {name}")
-                self.zellij("delete-session", name)
-                argv, env = self.app.zellij("attach", "--create-background", name, layout="workspace")
-                for key in tuple(env):
-                    if (key.startswith("ZELLIJ_") and key != "ZELLIJ_SOCKET_DIR") or key == "ZELLIJ":
-                        env.pop(key, None)
-                with tempfile.TemporaryFile(mode="w+t") as output:
-                    result = sp.run(self.scoped("workspace", name) + argv, env=env, cwd=record["path"],
-                                    stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=output, timeout=15)
-                    if result.returncode:
-                        output.seek(0)
-                        raise RuntimeError(output.read().strip() or f"Could not open project: {name}")
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
+        failure = None
+        with renorm_managed.workspace_start(self.app):
+            try:
+                self.validation = dependency_preflight(self.app, "workspace",
+                                                       recover=False)
+            except (OSError, RuntimeError, sp.SubprocessError) as error:
+                failure = error
+            else:
+                with self.locked() as data:
+                    record = data["workspaces"].get(name)
+                    if not record:
+                        raise RuntimeError(f"Unknown project: {name}")
+                    if record.get("operation"):
+                        raise RuntimeError("Finish the pending project operation before reopening")
                     panes = self.panes(name)
-                    if panes:
-                        break
-                    time.sleep(.05)
-                else:
-                    raise RuntimeError(f"Project UI did not initialize: {name}")
-            elif not any(self.is_editor(pane) for pane in panes):
-                result = self.zellij("--session", name, "action", "new-pane", "--name", "Workspace",
-                                     "--close-on-exit", "--cwd", record["path"], "--",
-                                     self.entry, "_edit")
-                if result.returncode:
-                    raise RuntimeError(result.stderr.strip() or "Could not reopen the editor")
-            record["closed"] = False
-            self.write_index(data)
+                    if panes is None:
+                        raise RuntimeError(f"Cannot query project: {name}")
+                    if not panes:
+                        if self.scope("workspace", name) != set():
+                            raise RuntimeError(f"Project still has processes or its process state is unknown: {name}")
+                        self.zellij("delete-session", name)
+                        argv, env = self.app.zellij("attach", "--create-background", name, layout="workspace")
+                        for key in tuple(env):
+                            if (key.startswith("ZELLIJ_") and key != "ZELLIJ_SOCKET_DIR") or key == "ZELLIJ":
+                                env.pop(key, None)
+                        with tempfile.TemporaryFile(mode="w+t") as output:
+                            result = sp.run(self.scoped("workspace", name) + argv, env=env, cwd=record["path"],
+                                            stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=output, timeout=15)
+                            if result.returncode:
+                                output.seek(0)
+                                raise RuntimeError(output.read().strip() or f"Could not open project: {name}")
+                        self.created = True
+                        deadline = time.monotonic() + 5
+                        while time.monotonic() < deadline:
+                            panes = self.panes(name)
+                            if panes:
+                                break
+                            time.sleep(.05)
+                        else:
+                            raise RuntimeError(f"Project UI did not initialize: {name}")
+                    elif not any(self.is_editor(pane) for pane in panes):
+                        result = self.zellij("--session", name, "action", "new-pane", "--name", "Workspace",
+                                             "--close-on-exit", "--cwd", record["path"], "--",
+                                             self.entry, "_edit")
+                        if result.returncode:
+                            raise RuntimeError(result.stderr.strip() or "Could not reopen the editor")
+                    record["closed"] = False
+                    self.write_index(data)
+        if failure is not None:
+            dependency_preflight(self.app, "workspace", recover=True)
+
 
     @staticmethod
     def is_editor(pane):
@@ -1655,7 +1686,14 @@ class Manager:
         elif action == "_terminal_shell":
             workspace, identifier, venv, shell = args
             env = self.app.terminal_env()
-            env.update(RENORM_ROOT=str(self.app.ROOT), RENORM_WORKSPACE=workspace, RENORM_PYTHON_ENV=venv)
+            env.update(RENORM_ROOT=str(self.app.ROOT), RENORM_WORKSPACE=workspace,
+                       RENORM_PYTHON_ENV=venv)
+            import renorm_validation
+            status = renorm_validation.load_status(
+                self.app, context=os.environ.get("RENORM_VALIDATION_CONTEXT"))
+            approved = (status or {}).get("approved") or {}
+            env["RENORM_FZF"] = str(approved.get("fzf") or "")
+            env["RENORM_ZOXIDE"] = str(approved.get("zoxide") or "")
             argv, extra = shell_command(self.app.ROOT, shell)
             if "ZDOTDIR" in extra:
                 env["RENORM_USER_ZDOTDIR"] = env.get("ZDOTDIR", "")

@@ -621,9 +621,7 @@ local function display(current, path)
 end
 
 local function executable(name)
-  local path = vim.fn.exepath(name)
-  if path == "" then return nil end
-  return path
+  return features.executable(name)
 end
 
 local function canonical(path)

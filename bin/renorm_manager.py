@@ -466,7 +466,8 @@ def build_operation_plan(app, request):
         names = sorted(set(request.get("names") or []))
         return renorm_maintenance.plan_package_repair(
             app, names, config=request.get("config"),
-            install_missing=bool(request.get("install")))
+            install_missing=bool(request.get("install")),
+            activate=bool(request.get("activate")))
     if kind == "clean":
         paths = sorted(set(request.get("paths") or []))
         plan = renorm_maintenance.plan_clean(app)
