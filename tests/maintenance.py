@@ -2372,6 +2372,74 @@ class MaintenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "activation"):
                 self.app.tool_command("nvim")
 
+    def test_tool_command_reuses_cached_evidence_and_probes_changed_environment(self):
+        _config, _private, shared = self._provider_fixture()
+        wrapper = self.app.RUNTIME_DATA / "commands/nvim"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text(renorm_deps.command_script("nvim", str(shared)))
+        wrapper.chmod(0o755)
+        installed = {"PATH": f"{self.app.ENTRY.parent}:/usr/bin:/bin"}
+        changed = {"PATH": f"{self.base / 'empty'}:" + installed["PATH"]}
+        with patch.dict(os.environ, installed), \
+                patch.object(renorm_deps.Dependencies, "verify"):
+            self.deps().candidate_evidence("nvim", shared, probe=True)
+            with patch.object(renorm_deps.Dependencies, "check",
+                              side_effect=AssertionError("cached evidence was reprobed")):
+                self.assertEqual(self.app.tool_command("nvim"), str(wrapper))
+        calls = []
+        real_check = renorm_deps.Dependencies.check
+
+        def counting(deps, name, path, env=None):
+            calls.append(name)
+            return real_check(deps, name, path, env)
+
+        with patch.dict(os.environ, changed), \
+                patch.object(renorm_deps.Dependencies, "verify"), \
+                patch.object(renorm_deps.Dependencies, "check", counting):
+            self.assertEqual(self.app.tool_command("nvim"), str(wrapper))
+        self.assertEqual(calls, ["nvim"])
+
+    def test_tool_command_rejects_unavailable_or_incompatible_shared_without_fallback(self):
+        for label, shared_ok, remove in (("missing", True, True),
+                                         ("incompatible", False, False)):
+            with self.subTest(label=label):
+                _config, private, shared = self._provider_fixture(shared_ok=shared_ok)
+                candidates = [shared.parent]
+                if remove:
+                    shared.unlink()
+                    candidates = [self.base / "empty"]
+                wrapper = self.app.RUNTIME_DATA / "commands/nvim"
+                wrapper.parent.mkdir(parents=True, exist_ok=True)
+                wrapper.write_text(renorm_deps.command_script("nvim", str(private)))
+                wrapper.chmod(0o755)
+                receipt = self.app.RUNTIME_DATA / "dependencies.json"
+                before = receipt.read_text()
+                with patch.object(renorm_deps.Dependencies, "public_path",
+                                  return_value=candidates):
+                    with self.assertRaisesRegex(RuntimeError, "Shared nvim") as raised:
+                        self.app.tool_command("nvim")
+                self.assertIn("not installed" if remove else "incompatible",
+                              str(raised.exception))
+                self.assertEqual(receipt.read_text(), before)
+                self.assertEqual(wrapper.read_text(),
+                                 renorm_deps.command_script("nvim", str(private)))
+                self.assertTrue(private.is_file())
+                self.assertEqual(self.deps().saved()["selected"]["nvim"], str(shared))
+
+    def test_name_workspace_pane_is_best_effort(self):
+        calls = []
+        with patch.dict(os.environ, {"ZELLIJ_PANE_ID": "1"}, clear=False):
+            with patch.object(self.app, "tool_command",
+                              side_effect=RuntimeError("zellij unavailable")):
+                self.app.name_workspace_pane()
+            with patch.object(self.app, "tool_command", return_value="/opt/zellij"), \
+                    patch.object(self.app.sp, "run",
+                                 side_effect=lambda *args, **kwargs: calls.append((args, kwargs))):
+                self.app.name_workspace_pane()
+        self.assertEqual(calls[0][0][0][:2], ["/opt/zellij", "action"])
+        self.assertEqual(calls[0][0][0][2:], [
+            "rename-pane", "--pane-id", "terminal_1", "Workspace"])
+
     def test_binding_changes_include_removal_and_wrapper_repair(self):
         shared = fake_tool(self.app.ENTRY.parent / "nvim", "nvim", "NVIM v0.13.0")
         private = fake_tool(self.runtime() / "tools/nvim" / self.deps().release_entry("nvim"),

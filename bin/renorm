@@ -168,7 +168,7 @@ def tool_command(name):
     config = renorm_config.load(app, deps.catalog)
     if config is None:
         config = deps.catalog.default_config()
-    decision = deps.resolve(name, config, probe=False)
+    decision = deps.resolve(name, config, probe=True)
     if decision["status"] != "compatible" or decision["target"] is None:
         raise RuntimeError(
             f"{name} is not available from its configured "
@@ -316,9 +316,9 @@ def name_workspace_pane():
     if not pane:
         return
     env = dict(os.environ)
-    executable = tool_command("zellij")
     pane_id = pane if pane.startswith("terminal_") else f"terminal_{pane}"
-    with suppress(OSError, sp.SubprocessError):
+    with suppress(OSError, RuntimeError, sp.SubprocessError):
+        executable = tool_command("zellij")
         sp.run([executable, "action", "rename-pane", "--pane-id", pane_id, "Workspace"],
                env=env, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
                timeout=2, check=False)
