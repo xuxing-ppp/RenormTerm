@@ -51,10 +51,10 @@ what is installed.
 
 | Layer | Responsibility |
 | --- | --- |
-| Configuration | `config.json` under the XDG config directory records presets, enabled features and languages, Private/Shared dependency overrides, and Python selection. It is validated and written atomically under a lock. |
-| Catalog | `deps/catalog.json` declares runtime-core, install/build prerequisites, feature and language tools, Mason packages and presets. Initial provisioning uses a preset's prerequisites; ordinary installs use core plus recorded selections, while startup validation uses only runtime requirements. |
-| Provider | Resolves the configured `private` or `shared` provider per tool from the static default and explicit overrides. Only that provider is eligible; there is no cross-provider fallback. Installation capabilities are observed separately from the configured provider. |
-| Inventory | Joins catalog requirements, one operation-scoped observation of both providers, package records and saved selections into the package list shown in the Manager. Requirements determine usage and the configured provider; cached evidence is used for listings and never rewrites what was observed on disk. |
+| Configuration | `config.json` under the XDG config directory records the provisioning preset, enabled features and languages, Private/Shared provider overrides, and Python selection. It is validated and written atomically under a lock. Incompatible historical formats are rejected without modification. |
+| Catalog | `deps/catalog.json` declares runtime-core, install/build prerequisites, feature and language tools, Mason packages and presets. Initial provisioning uses a preset's prerequisites; ordinary installs use core plus recorded selections, while startup validation uses only runtime requirements. Presets do not control ongoing feature activation. |
+| Provider | Resolves the configured `private` or `shared` provider per tool from the static default and explicit overrides. Only that provider is eligible; there is no cross-provider fallback. The static default is Private for tools with a RenormTerm release or Mason backend and Shared otherwise. First-install Auto planning may choose a compatible Shared installation or provision Private; that provisioning decision is recorded as an explicit override when it differs from the static default and never creates runtime fallback. Installation capabilities are observed separately from the configured provider. |
+| Inventory | Joins catalog requirements, one operation-scoped observation of both providers, package records and saved selections into the package list shown in the Manager. Requirements determine usage and the configured provider; cached evidence is used for listings and never rewrites what was observed on disk. Compatibility status and applied execution binding are reported separately; a compatible configured provider without an appropriate binding is `Activation pending`. |
 
 These records answer different questions and are deliberately separate:
 
@@ -117,8 +117,8 @@ it is reopened.
 | Component | Role |
 | --- | --- |
 | Zellij | Hosts the project interface and its clients, including preview panes and project menus. |
-| Neovim | Hosts editing, the file tree, splits and the shared file and terminal tab bar. |
-| Private tmux server | Keeps project shells, local jobs and terminal history independent of the editor UI. |
+| Neovim | Hosts editing, the file tree, splits, temporary terminals and the shared file and terminal tab bar. |
+| Optional private tmux backend | Keeps persistent terminal shells, jobs and terminal history independent of the editor UI. |
 | Lazygit and GitHub CLI | Handle repository operations and GitHub account, publishing and pull request actions. |
 | TermPDF and image backends | Display PDF and typeset Typst output. Images use timg on Ubuntu and AppKit on macOS. |
 | Typst CLI | Compiles static Typst previews and persistent PDF output. |
@@ -126,21 +126,24 @@ it is reopened.
 
 ## Document conversion
 
-DOCX, PPTX, ODT and EPUB default to PDF; XLSX defaults to Markdown. HTML,
-RST, TeX, Org, RTF and CSV stay edit-only until previewed explicitly. `p p`
-always selects a non-live PDF view: PDFs open directly, Typst is compiled with
-the Typst CLI into a temporary PDF, and other converted documents use the
-Pandoc-to-Typst pipeline. `p l` uses Tinymist live output for Typst and never
-falls back to static compilation. `p m` keeps native Markdown and Pandoc
+DOCX, PPTX, ODT and EPUB open in PDF preview; XLSX opens in Markdown preview.
+HTML, RST, TeX, Org, RTF, CSV, Markdown and Typst are editable text and open in
+the editor; Preview Settings controls their automatic method for `P` (Typst
+defaults to Live PDF; Markdown, HTML, RST, TeX, Org, RTF and CSV default to
+Markdown). `p p` always selects a non-live PDF view: PDFs open directly, Typst is
+compiled with the Typst CLI into a temporary PDF, and other converted documents
+use the Pandoc-to-Typst pipeline. `p l` uses Tinymist live output for Typst and
+never falls back to static compilation. `p m` keeps native Markdown and Pandoc
 Markdown conversion. Typst static, Typst live and Pandoc conversion have
-independent feature gates even though they share packages.
+independent feature gates even though they share packages; Markdown preview is
+core.
 Preview settings only change the automatic preview method for binary documents
-and `P`; Typst defaults to Live PDF. Editable text always opens for editing and
-explicit preview commands ignore the settings. Legacy Edit overrides are
-treated as the automatic preview choice. User-level preferences share one
-`settings.json` store under the XDG configuration directory. The Python
-settings module is the only writer and writes atomically under an independent
-bounded lock; Neovim reads the same file directly.
+and `P`. Editable text always opens for editing and explicit preview commands
+ignore the settings. Old saved Edit overrides are treated as the automatic
+preview choice. User-level preferences share one `settings.json` store under the
+XDG configuration directory. The Python settings module is the only writer and
+writes atomically under an independent bounded lock; Neovim reads the same file
+directly.
 
 One workspace keeps at most one unpinned preview instance. Opening a
 different preview replaces that pane in place through Zellij's in-place
@@ -153,8 +156,8 @@ Different viewer backends for one source remain distinct instances. A preview
 started for a temporary file tab promotes that tab after viewer startup.
 
 Editor hide/show and outer pane zoom are exclusive display modes derived from
-the current Zellij pane state. Showing the editor restores its captured tiled
-position and resets fullscreen first; entering pane zoom while the editor is
+the current Zellij pane state. Showing the editor restores its prior tiled
+placement and resets fullscreen first; entering pane zoom while the editor is
 suppressed restores it before zooming. The project bar renders the active outer
 mode, while internal split zoom is rendered in the Neovim tab bar from the live
 zoom state.
@@ -178,19 +181,24 @@ viewer type. Pandoc writes the converted document and extracted media into a
 staging directory inside that preview's private instance directory; the
 conversion's Typst compiler uses the staging directory as its root. Successful
 conversions publish the document, extracted media, auxiliary assets and PDF
-atomically into the preview directory. A static Typst preview compiles the source into a staging directory
-using the document's Git root, or its directory outside a repository, then
-atomically replaces `preview.pdf`. Closing the preview or the Workspace removes
-the private directory. Restoring a saved preview runs the conversion again.
-Conversion failures show a notification, remove the staging directory and do
-not open a pane; a failed refresh keeps the previous valid preview.
+atomically into the preview directory. A static Typst preview compiles into a
+staging directory using the workspace project root when the source is inside the
+project, or its directory outside a workspace, then atomically replaces
+`preview.pdf`. Typst compilation via `c c` uses the document's Git root instead,
+or its directory outside a repository. Closing the preview or the Workspace
+removes the private directory. Restoring a saved preview runs the conversion
+again. Conversion failures show a notification, remove the staging directory and
+do not open a pane; a failed refresh keeps the previous valid preview.
 
 Static Typst and Pandoc previews listen for `BufWritePost` and coalesce saves
-through one active conversion per instance. TermPDF is started with its
-supported watch mode, so an atomically replaced PDF reloads without losing the
-reader position or zoom. Native Markdown keeps its existing `checktime` reload.
-Images remain on their automatic viewer with manual `r`; `p p` is PDF Preview
-only.
+through one active conversion per instance. Static Typst previews refresh when
+the source or a `.typ` file below the workspace root is saved; converted
+previews refresh when the source is saved, and Typst-to-Pandoc conversions also
+refresh for imported `.typ` files below the project root. TermPDF is started with
+its supported watch mode, so an atomically replaced PDF reloads without losing
+the reader position or zoom. Native Markdown keeps its existing `checktime`
+reload. Images remain on their automatic viewer with manual `r`; `p p` is PDF
+Preview only.
 
 Typst live preview uses the Typst language client when its Language Server
 component is enabled. Otherwise it starts a Tinymist client scoped to the
@@ -199,6 +207,9 @@ preview and any in-flight export finish. When the language component owns the
 client, it stops after the last Typst editing buffer closes unless a live
 preview still needs it. Static preview and persistent compilation never start
 Tinymist. Feature tools only describe packages; they do not activate an LSP.
+The Settings preference `Typst live-preview refresh` (`On change` or `On save`,
+or `vim.g.renorm_typst_save_only` in `local.lua`) narrows live refresh events to
+buffer writes; pending unsaved import edits are flushed before export.
 
 ## Typst source/PDF synchronization
 
@@ -340,12 +351,13 @@ terminal blocks just like a busy one. If the private backend or terminal
 state cannot be verified, the operation fails safely. Unrelated user tmux
 sessions are ignored. No deployment path reclaims, freezes, restarts or
 migrates terminal processes. Application switching also requires the target
-artifact to support the current project index version; older artifacts that
-predate this schema are rejected.
+artifact to support the current project index version and dependency
+configuration schema; older artifacts that predate these schemas are rejected,
+and cross-format rollback is unsupported.
 
-Exporting a project session or replacing the application version requires
-closing workspaces and persistent terminal tabs first. Stop and Forget are
-the explicit ways to terminate persistent terminals.
+Replacing the application version requires closing workspaces and persistent
+terminal tabs first. Stop and Forget are the explicit ways to terminate
+persistent terminals.
 
 ## Neovim command behavior
 

@@ -12,8 +12,10 @@ is missing from an interactive shell, check the platform’s
 moved; managed releases upgrade with `renorm manage upgrade`.
 
 If Lazygit cannot use GitHub CLI, check its executable with `renorm manage doctor`.
-Use the [dependency installer](installation.md#dependency-choices) to add
-or repair it.
+Configure or repair a Private package from Manager Packages or with
+`renorm manage install --package NAME`. Shared tools are installed and updated
+outside RenormTerm; place a compatible installation in `PATH` and recheck. See
+[dependency choices](installation.md#dependency-choices).
 
 ## A document preview fails
 
@@ -24,15 +26,17 @@ TermPDF. Extended Document Preview uses Pandoc 3.8.3 or newer with the `docx`,
 CLI and TermPDF. The Typst Compiler component uses the Typst CLI and does not
 require a preview feature.
 `renorm manage doctor` reports the selected tools and compatibility.
-A conversion failure notification removes the temporary preview; fix or
-re-save the source document and open it again. RenormTerm does not modify the
-source file. The same document can have static/live PDF and Markdown previews,
-so close the specific pane before retrying it. A failed `c c` compilation
-leaves the previous PDF in place and reports the first error.
+A conversion failure notification removes the failed preview attempt; fix the
+source document and try again. A failed refresh of an existing preview keeps
+the previous valid rendering and reports the failure when you save again.
+RenormTerm does not modify the source file. The same document can have
+static/live PDF and Markdown previews, so close the specific pane before
+retrying it. A failed `c c` compilation leaves the previous PDF in place and
+reports the first error.
 
 If `p j` or PDF-to-source navigation says synchronization is unavailable,
 check that the selected TermPDF build advertises `--control-socket`. An older
-or shared viewer still provides ordinary PDF viewing. A mapping timeout briefly
+or Shared viewer still provides ordinary PDF viewing. A mapping timeout briefly
 pauses synchronization for that preview so a late response is not applied to a
 newer request; try again after a moment, or close and reopen the live preview
 if it persists.
@@ -82,9 +86,9 @@ Recreated shells use the connection described in
 
 On Ubuntu, check `renorm manage doctor` for user systemd, cgroup and runtime
 status. Persistent terminals remain alive across Close and Detach while the
-host keeps the private tmux server running. See
-[Ubuntu prerequisites](installation.md#ubuntu) and
-[persistent terminals](architecture.md#terminal-types).
+host keeps the private tmux server running; ensure the user systemd manager
+survives the last SSH logout. See [Ubuntu prerequisites](installation.md#ubuntu)
+and [persistent terminals](architecture.md#terminal-types).
 
 A reboot can restore saved editor state and layout. Running computations
 end when the host reboots.
@@ -96,7 +100,7 @@ Kitty image previews in disposable Zellij and XDG directories. Exit with
 Ctrl-r followed by `w c`, or close the client. To inspect abandoned runs,
 use `renorm manage test-reap --dry-run`, then `renorm manage test-reap` to remove them.
 Active tests are skipped. On macOS, open a
-[preview inside the workspace](../README.md#document-previews).
+[preview inside the workspace](user-guide.md#document-previews).
 
 Color and image support depend on the terminal and multiplexer connection.
 Check fullscreen and split panes, orientation changes and reconnecting.
@@ -137,24 +141,16 @@ are empty, user-owned and contain no unknown files. A retained version is
 reported when its contents changed. Inspect the remaining path before removing
 it manually; RenormTerm deliberately keeps unknown content.
 
+## Upgrade reports incompatible RenormTerm data
+
+RenormTerm rejects existing data in an older format instead of modifying or
+converting it. Save work, stop all workspaces and persistent terminals, and
+follow [Upgrading from v0.1.0](installation.md#upgrading-from-v010). The default
+v0.1.0 uninstall retains some incompatible records, so move them aside or
+remove them as described there before installing the current release. Do not
+delete entire XDG configuration, state or data directories.
+
 ## CUDA completion and GPU tests
 
-CUDA completion depends on the project’s compile database and headers.
+CUDA completion depends on the project's compile database and headers.
 GPU tests require a working driver and device.
-
-## Old Ubuntu reaper units after upgrading
-
-This architecture removes automatic terminal reclamation. If an older
-deployment installed a `renorm-<tag>-reap.timer` or `.service` user unit, it is
-no longer used. After closing workspaces and persistent terminals, remove any
-leftover unit explicitly:
-
-```bash
-systemctl --user list-units 'renorm-*-reap.*'
-systemctl --user disable --now 'renorm-<tag>-reap.timer'
-systemctl --user reset-failed 'renorm-<tag>-reap.service' 2>/dev/null || true
-```
-
-The reclamation receipt and freeze/guard files under the RenormTerm state
-directory are also unused and may be removed after confirming no old worker is
-running. RenormTerm does not add compatibility machinery for these old units.

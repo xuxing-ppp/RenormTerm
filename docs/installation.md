@@ -1,6 +1,6 @@
 # Installation
 
-[Back to README](../README.md)
+[Back to README](../README.md) · [User guide](user-guide.md)
 
 Install RenormTerm on the machine that will run the workspace. Normal use
 installs a verified GitHub Release. Use a Git checkout when you develop
@@ -9,10 +9,119 @@ RenormTerm itself or verify unreleased changes.
 The launcher requires Python 3.11.4 or later with `tarfile` extraction
 filters. The release bootstrap also needs `curl` and a POSIX shell.
 
+## Upgrading from v0.1.0
+
+**An in-place upgrade from v0.1.0 is not supported.** RenormTerm rejects
+incompatible retained data instead of migrating it automatically; the error
+begins "Existing RenormTerm data uses an incompatible format and cannot be
+upgraded directly." Uninstall v0.1.0, move its incompatible retained records
+aside (recommended) or remove them, then install the current release.
+
+Save your work and stop all RenormTerm workspaces and persistent terminals. Use
+an external Bash or zsh terminal with the same `HOME` and XDG settings as the
+original installation. Review `renorm manage uninstall --dry-run` first. Do not
+continue if uninstall fails or is cancelled.
+
+### Reinstall with a backup (recommended)
+
+Run the v0.1.0 uninstaller:
+
+```sh
+renorm manage uninstall --dry-run
+renorm manage uninstall
+```
+
+After confirming that uninstall succeeded, move only the incompatible retained
+records into a unique backup directory:
+
+```sh
+(
+  set -eu
+  config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/renormterm"
+  state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/renormterm"
+  backup=$(mktemp -d "$HOME/renorm-v0.1.0-backup.XXXXXXXX")
+  mkdir -p "$backup/config" "$backup/state"
+  if [ -e "$config_dir/config.json" ] || [ -L "$config_dir/config.json" ]; then
+    mv "$config_dir/config.json" "$backup/config/config.json"
+  fi
+  for name in dependencies.json managed; do
+    if [ -e "$state_dir/$name" ] || [ -L "$state_dir/$name" ]; then
+      mv "$state_dir/$name" "$backup/state/$name"
+    fi
+  done
+  printf 'Backup: %s\n' "$backup"
+)
+```
+
+Confirm that the backup succeeded, then install the current stable release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh \
+  | sh -s -- --preset minimal
+```
+
+Do not copy the backed-up records back into the new installation. They are kept
+only for reference or manual inspection.
+
+### Reinstall without a backup
+
+**This permanently discards the old dependency configuration, ownership records
+and project recovery records.** Use the backup procedure instead if you may
+need those records.
+
+```sh
+renorm manage uninstall --dry-run
+renorm manage uninstall
+```
+
+After confirming that uninstall succeeded, remove the incompatible retained
+records:
+
+```sh
+(
+  set -eu
+  config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/renormterm"
+  state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/renormterm"
+  rm -f -- "$config_dir/config.json" "$state_dir/dependencies.json"
+  rm -rf -- "$state_dir/managed"
+)
+```
+
+After confirming that removal succeeded, install the current stable release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh \
+  | sh -s -- --preset minimal
+```
+
+### What is preserved?
+
+| Data | Result |
+| --- | --- |
+| Project files and Git repositories | Remain in place. |
+| Shared software | Remains installed and externally managed. |
+| `local.lua`, an old `menu-theme` file and unrelated user files | Remain in place; review customization compatibility. Settings can migrate a remaining `menu-theme` value on first start; old preview settings under the state directory are removed by the v0.1.0 uninstaller and others must be configured again. |
+| Shell startup files | The recorded Bash hook is removed by the uninstaller; a manually added zsh line or other customizations remain. Reapply the platform shell setup as needed. |
+| Old dependency configuration and ownership records | Kept only in the optional backup; not imported. Configure features, providers and Python selection again as needed. |
+| Project recovery records | Kept only in the optional backup; not imported. Reopen projects and recreate saved layouts and persistent terminal registrations as needed. |
+| Private runtime and application | Removed by the old uninstaller and installed again as required by the new configuration. |
+
+The commands above use `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm` and
+`${XDG_STATE_HOME:-$HOME/.local/state}/renormterm`. If you use custom XDG
+directories, run the uninstaller, snippets and installer in the same shell
+environment (same `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`
+and `XDG_CACHE_HOME` settings). The uninstaller and installer handle custom
+XDG data/cache paths themselves. Do not delete entire XDG configuration, state
+or data directories.
+
+After installing, complete the platform-specific shell setup above, run
+`renorm --version` and `renorm manage doctor`, and open a project to verify the
+new installation.
+
 ## Release installation
 
-Download the bootstrap, review the dry-run plan and install the latest
-stable release:
+Download the bootstrap, review the dry-run plan and install the latest stable
+release:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh \
@@ -25,44 +134,53 @@ The same script can be piped to `sh -s --`. It opens the controlling terminal
 for confirmation even when the script arrives on stdin. Use `--yes` or
 `--non-interactive` for unattended installation.
 
-Install a specific release with `--version`. The bootstrap uses tag
+Install a specific release with `--version VERSION`. The bootstrap uses tag
 `vVERSION` and the assets `renormterm-VERSION.tar.gz` and
 `renormterm-VERSION.tar.gz.sha256`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh \
-  | sh -s -- --version 0.1.0 --dry-run
+  | sh -s -- --version VERSION --dry-run
 curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh \
-  | sh -s -- --version 0.1.0 --preset minimal
+  | sh -s -- --version VERSION --preset minimal
 ```
 
-Without `--version`, the bootstrap resolves the latest stable GitHub
-Release. Keep the checksum sidecar beside an archive when using
-`--archive /path/to/renormterm-VERSION.tar.gz`; the bootstrap verifies the
-archive, artifact identity, file hashes and permissions before executing
-the packaged launcher.
+Without `--version`, the bootstrap resolves the latest stable GitHub Release.
+Keep the checksum sidecar beside an archive when using `--archive
+/path/to/renormterm-VERSION.tar.gz`; the bootstrap verifies the archive,
+artifact identity, file hashes and permissions before executing the packaged
+launcher.
 
 Managed application files live under
 `${XDG_DATA_HOME:-$HOME/.local/share}/renormterm-app/versions/<artifact-id>/`.
-The existing `deployment.json` records the active application, links and
-Python runtime. A checkout installation that was not migrated keeps its
-application files under the checkout.
+The existing `deployment.json` records the active application, links and Python
+runtime. A checkout installation that was not migrated keeps its application
+files under the checkout.
 
-### Minimal preset and dependency policies
+### Minimal preset and provider defaults
 
 Every feature and language component defaults to **On** and becomes usable when
 its optional dependencies are available. A fresh configuration starts with the
 **Minimal** provisioning preset: the core workspace and its build prerequisites.
-Use `--preset recommended` to provision PDF and image previews, the Lazygit panel
-and persistent terminals, or `--preset full` to provision the full catalog.
-Presets choose packages to install; they do not change feature activation.
-Missing optional dependencies remain unavailable until installed. Persistent
-terminals depend on tmux and remain optional.
+Use `--preset recommended` to provision PDF and image previews, the Lazygit
+panel and persistent terminals, or `--preset full` to provision the full
+catalog. Presets choose packages to install; they do not change feature
+activation. Missing optional dependencies remain unavailable until installed.
+Persistent terminals depend on tmux and remain optional.
 
-**Private** is the default for tools with a RenormTerm release or Mason package;
-other tools use **Shared**. Existing configured providers and selections are
-preserved, and Manager Packages can set Private or Shared for an individual
-tool. See [Dependency choices](#dependency-choices).
+Each tool has a static default provider: **Private** for tools with a RenormTerm
+release or Mason backend, and **Shared** for tools without a Private backend.
+The first-install dependency mode **Auto** is a provisioning plan: it chooses a
+compatible Shared installation when one is available, otherwise provisions
+Private when supported, and leaves Shared-only tools Shared. A first-install
+choice that differs from the static default is stored as an explicit provider
+override. This planning choice does not create runtime fallback. After
+installation, only the configured provider is eligible.
+
+Existing configured providers and selections are preserved, and Manager Packages
+can set Private or Shared for an individual tool. See
+[Dependency choices](#dependency-choices) and
+[Install strategies](#install-strategies).
 
 The installer prints the tools it found, their compatibility and the proposed
 changes. Add `--dry-run` to review without applying. An unattended install that
@@ -95,8 +213,8 @@ Review either operation first:
 ```sh
 renorm --version
 renorm manage upgrade --dry-run
-renorm manage upgrade --version 0.2.0 --dry-run
-renorm manage upgrade --archive /path/to/renormterm-0.2.0.tar.gz --dry-run
+renorm manage upgrade --version VERSION --dry-run
+renorm manage upgrade --archive /path/to/renormterm-VERSION.tar.gz --dry-run
 renorm manage update --dry-run
 ```
 
@@ -110,13 +228,18 @@ incompatible Shared dependency changes separately through their package
 manager before upgrading. Rollback checks the current configuration and runtime
 against the previous application.
 
+Application switching and rollback are available only between compatible
+application formats: the target artifact must support the current project
+index and dependency configuration schema. Cross-format rollback and switching
+to older artifacts are rejected.
+
 `renorm manage update` refreshes only provisioned components that are already
 installed, reuses the saved dependency strategy, and verifies the private
 runtime before swapping it in. A missing optional tool is reported and points
-back to the installer. In a Git checkout, commit local changes first. Mason
-tools, plugin locks, parsers and private or shared release bundles are updated
-only when selected. System, APT and Homebrew tools remain with their own package
-managers. Manage Git revisions separately.
+back to `renorm manage install`. In a Git checkout, commit local changes first.
+Mason tools, plugin locks, parsers and private release bundles are updated when
+selected. Shared tools, APT/Homebrew packages and system tools remain with
+their own owners and package managers. Manage Git revisions separately.
 
 To roll back a managed application:
 
@@ -130,24 +253,19 @@ version it replaced, so the operation is reversible. It is available only after
 a later managed application has replaced the active one. A first managed
 installation or checkout migration records no previous application, so rollback
 becomes available after the next Application Upgrade or local deployment. It
-does not select an older release by tag. To install a specific older release
-instead, use `renorm manage upgrade --version VERSION`. A checkout deployment
-rolls back with Git: check out the intended revision and rerun its installer.
-
-For a managed installation created before these commands were bundled, use the
-release bootstrap with `--upgrade`:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.sh \
-  | sh -s -- --upgrade
-```
+does not select an older release by tag. To install a specific older compatible
+release instead, use `renorm manage upgrade --version VERSION`. A checkout
+deployment rolls back with Git: check out the intended revision and rerun its
+installer.
 
 ## Lossless checkout migration
 
-A registered checkout can move to managed application storage without losing
-configuration, provider selection or user data. Save work and stop workspaces
-so persistent tasks can finish, then run the release bootstrap from a trusted
-checkout or use the downloaded script:
+A registered checkout using the current data formats and dependency contract can
+move to managed application storage without losing configuration, provider
+selection or user data. This migration applies only to a compatible
+current-format checkout deployment; it is not a migration path for v0.1.0
+legacy data. Save work and stop workspaces so persistent tasks can finish, then
+run the release bootstrap from a trusted checkout or use the downloaded script:
 
 ```sh
 # from the trusted checkout
@@ -173,23 +291,28 @@ catalog or installers. Daily local development should use
 `scripts/deploy-local.sh`, which keeps the checkout separate from the managed
 application that is running. The commands below install directly from the
 checkout, so edits become live after restarting workspaces; use them only when
-you want that behavior. An existing checkout can be migrated to managed storage
-at any time without losing configuration.
+you want that behavior. A compatible current-format checkout can be migrated to
+managed storage at any time without losing configuration.
+
+Shared software is never installed, updated or removed by RenormTerm. Install
+compatible Shared tools and system libraries yourself through their own package
+managers; installation plans show manual guidance when something is missing.
 
 ### Ubuntu
 
 RenormTerm targets Ubuntu 26.04 on x86-64. Workspaces require a user systemd
 manager and cgroup v2. The user manager must survive the last SSH logout for
 disconnected jobs to keep running. Check these conditions with
-`renorm manage doctor`.
+`renorm manage doctor`. Install any required Shared system packages or libraries
+(for example `libutf8proc3`) with `apt` yourself.
 
 ```bash
 ./bin/renorm manage install --dry-run
 ./bin/renorm manage install
 ```
 
-APT changes require sudo authorization. The installer adds a Bash startup
-hook. Open a new Bash shell, or load the hook in the current shell with:
+The installer adds a Bash startup hook. Open a new Bash shell, or load the hook
+in the current shell with:
 
 ```bash
 source "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.bash"
@@ -204,11 +327,11 @@ overwriting it; it warns when a shortcut was not installed.
 
 ### macOS
 
-Use Apple Silicon with the Xcode Command Line Tools for native builds.
-The launcher discovers system, PATH, Homebrew, uv and Conda/Miniforge
-interpreters. Auto reuses a stable compatible interpreter and avoids project
-virtual environments. Set `RENORM_PYTHON` to an absolute path for a one-run
-override, or choose a persistent interpreter with:
+Use Apple Silicon with the Xcode Command Line Tools for native builds. The
+launcher discovers system, PATH, Homebrew, uv and Conda/Miniforge interpreters.
+Auto reuses a stable compatible interpreter and avoids project virtual
+environments. Set `RENORM_PYTHON` to an absolute path for a one-run override, or
+choose a persistent interpreter with:
 
 ```zsh
 renorm manage python
@@ -225,11 +348,14 @@ removes Python, uv, Homebrew or Conda environments.
 ./bin/renorm manage install
 ```
 
-Auto can reuse a compatible Shared Zellij, including Homebrew Zellij, or a
-pinned Private Zellij. It can also use Homebrew for missing tmux or utf8proc.
-It uses your existing zsh configuration. Add the following
-line to `~/.zshrc` and open a new shell to enable `renorm`, `rp` and `rb`. To
-enable them immediately, run the line in the current zsh session.
+Auto provisioning can select a compatible Shared Zellij, including Homebrew
+Zellij, or provision a pinned Private Zellij. Homebrew installations of tools
+such as Zellij, tmux and `utf8proc` remain user-managed Shared packages; install
+them with Homebrew and recheck. RenormTerm does not install or update them.
+
+Installation uses your existing zsh configuration. Add the following line to
+`~/.zshrc` and open a new shell to enable `renorm`, `rp` and `rb`. To enable
+them immediately, run the line in the current zsh session.
 
 ```zsh
 [[ -r "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.zsh" ]] && source "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.zsh"
@@ -255,15 +381,15 @@ or unverified workspace or persistent terminal blocks the switch.
 The wrapper selects the operation automatically:
 
 - no deployment: first managed installation;
-- a registered checkout: lossless migration to managed storage;
+- a registered compatible checkout: lossless migration to managed storage;
 - another managed application: an Application Upgrade;
 - the same artifact: no change, after verifying the deployment.
 
 Only tracked, allowlisted files are included. `git add` a new file and list it
-in `scripts/release-files.txt` before building. Editing source does not affect the running
-managed application; only an explicit deploy does. A pure application change
-reuses the private runtime. `--dry-run`, `--yes`, `--non-interactive`,
-`--interactive` and installer options such as `--preset`,
+in `scripts/release-files.txt` before building. Editing source does not affect
+the running managed application; only an explicit deploy does. A pure
+application change reuses the private runtime. `--dry-run`, `--yes`,
+`--non-interactive`, `--interactive` and installer options such as `--preset`,
 `--dependency-mode`, `--dep`, `--feature`, `--language`, `--component`,
 `--archives` and `--pilot` are forwarded. `--archive`, `--version` and
 `--upgrade` are selected by the wrapper and cannot be passed through.
@@ -282,13 +408,15 @@ still use the existing managed transactions.
 ./bin/renorm manage install --dependency-mode advanced --dep lazygit=shared --dry-run
 ```
 
-Dependency installation modes plan a first installation only. The configuration
+Dependency installation modes plan a first installation only. They choose which
+provider to provision; they are not runtime resolution rules. The configuration
 stores concrete Private/Shared overrides that differ from the static default;
-later installs, updates, repairs and application upgrades preserve them.
+later installs, updates, repairs and application upgrades preserve configured
+providers.
 
 | Mode | Behaviour |
 | --- | --- |
-| Auto | Reuse a compatible Shared installation when supported, otherwise install Private. Shared-only tools remain Shared. This is the default for new installations. |
+| Auto | Reuse a compatible Shared installation when supported, otherwise install Private when supported. Shared-only tools remain Shared. This is the default for new installations. |
 | Private | Prefer Private wherever Private is supported; shared-only tools remain Shared. |
 | Advanced | Use the Auto plan, then apply `--dep NAME=shared\|private` adjustments. |
 
@@ -296,18 +424,20 @@ Interactive first installations prompt for the mode on a terminal; Advanced
 then offers a per-dependency adjustment prompt (leave blank to keep Auto). On a
 terminal, an explicit `--dependency-mode auto` or `private` skips the mode
 prompt, while `advanced` opens the adjustment prompts unless `--dep` is also
-given. Established installations reject bulk modes; use `--dep NAME=shared|private`
-or Manager Packages for explicit per-package changes. `--dep` or `--yes` skips
-the prompts; without a terminal the run is non-interactive.
+given. Established installations reject bulk modes; use `--dep
+NAME=shared|private` or Manager Packages for explicit per-package changes.
+`--dep` or `--yes` skips the prompts; without a terminal the run is
+non-interactive, and an auto plan that needs to add dependencies requires an
+explicit preset or provider choice (or `--yes` to accept the defaults).
 
 Each package has exactly one configured provider. Shared means a compatible
 user-owned installation; RenormTerm verifies and executes it but never installs,
 updates, relocates or removes it. Private means a pinned RenormTerm release or an
-owned Mason package. A new Shared choice requires a compatible Shared
-installation before Review; Private requires a supported Private backend.
-Existing configured providers are retained by later installs, repairs, updates,
-deployments and application upgrades. Automatic cross-provider fallback does not
-exist.
+owned Mason package. Switching an existing package to a new Shared choice
+requires a compatible Shared installation before Review; Private requires a
+supported Private backend. Existing configured providers are retained by later
+installs, repairs, updates, deployments and application upgrades. Automatic
+cross-provider fallback does not exist.
 
 ## Validation, Recheck and feature availability
 
@@ -317,16 +447,18 @@ status keyed by command and execution evidence; one workspace cannot consume
 another workspace's results. Private releases require a recorded target, a
 matching installed pin and the verified content signature. Mason tools require a
 recorded receipt matching the pinned version and RenormTerm ownership. Shared
-tools must match the actual execution wrapper.
+tools must match the actual execution wrapper. Unverified installations never
+authorize execution.
 
 Startup never rewrites an execution binding. A compatible configured provider
-without a usable binding reports Activation pending and requires Review and
-Apply in Manager; a binding from the other provider is a mismatch. A missing or
+without a usable binding reports `Activation pending` and requires **Review &
+Apply** in Manager; a binding from the other provider is a mismatch. A missing or
 incompatible optional dependency disables only its dependent feature or language
 component and prints one summary when a workspace is created. A missing
 runtime-core dependency produces an actionable startup error and opens the
-standalone recovery Manager. Do not edit the validation cache manually. After
-changing an installation, run:
+standalone recovery Manager. Restoring a dependency recovers the feature after
+the next validation. Do not edit the validation cache manually. After changing
+an installation, run:
 
 ```sh
 renorm manage doctor
@@ -334,7 +466,9 @@ renorm manage doctor --recheck
 ```
 
 `--recheck` ignores cached behavioural probes. Probe failures are bounded and
-transient failures are not retained as stable incompatibilities.
+transient failures are not retained as stable incompatibilities. Manager
+Diagnostics also offers **Validate All**, which rechecks every discovered
+installation without changing configuration or providers.
 
 ## Dependency choices
 
@@ -344,9 +478,9 @@ transient failures are not retained as stable incompatibilities.
 | --- | --- |
 | Minimal | Core workspace and build prerequisites. Default for a fresh install. |
 | Recommended | Adds PDF and image preview packages, the Lazygit panel and persistent terminals. |
-| Full | Provisions all catalog feature and language packages. The host and available providers determine which tools can be installed. |
+| Full | Provisions all catalog feature and language packages. The host and available providers determine which tools can be installed or reused. |
 
-Existing Custom configurations remain loadable, but the preset is no longer
+Existing `custom` configurations remain loadable, but the preset is no longer
 used as an ongoing package requirement. Installed packages are preserved and
 missing optional packages are not restored automatically.
 
@@ -362,9 +496,10 @@ defaults to On and is independent of provisioning.
 Use `--language NAME=on|off` to toggle all roles for a language. These switches
 change activation only; they do not install packages. A feature-only Review and
 Apply succeeds even when optional dependencies are unavailable; it schedules no
-installation, activation or Provider change. Enabling a feature only makes it
-available once Packages installs or activates its configured providers. Missing
-optional dependencies leave the configured On item unavailable until then. Install one Private package explicitly without changing
+package installation, execution-binding activation or Provider change. Enabling
+a feature only makes it available once Packages installs or activates its
+configured providers. Missing optional dependencies leave the configured On item
+unavailable until then. Install one Private package explicitly without changing
 activation through Manager Package Details or:
 
 ```bash
@@ -383,11 +518,12 @@ at `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/config.json`.
 | Shared | Reuses a compatible external tool. RenormTerm never installs, updates, relocates or removes Shared software. |
 
 Use `--dep NAME=shared|private` to change an individual tool. Unsupported or
-unknown providers are rejected during configuration validation. Only concrete
-choices that differ from the static backend default are persisted; startup and
-later installs never change a configured provider or fall back to the other one.
-For a first unattended installation, pass an explicit preset or dependency mode.
-For an established installation, pass explicit per-tool providers.
+unknown providers are rejected during configuration validation. New plans
+persist concrete choices that differ from the static backend default; existing
+explicit overrides are validated and preserved. Startup and later installs
+never change a configured provider or fall back to the other one. For a first
+unattended installation, pass an explicit preset or dependency mode. For an
+established installation, pass explicit per-tool providers.
 
 For C/C++ support, a Shared clangd 21 or newer is validated against C and C++
 compilation databases. This includes Xcode or Homebrew LLVM on macOS and
@@ -395,8 +531,8 @@ versioned system executables on Ubuntu. An explicit Private choice keeps clangd
 on the Mason backend.
 
 Legacy RenormTerm-owned Shared releases may remain under `~/.local/opt/<tool>/`
-or `~/.local/opt/renormterm/<tool>/`. RenormTerm never updates, relocates or
-removes them.
+or `~/.local/opt/renormterm/<tool>/`. RenormTerm discovers and uses them when
+configured, but never updates, relocates or removes them.
 
 The [compatibility manifest](../deps/compatibility.json) lists required
 interfaces and minimum versions. The [release manifest](../deps/tools.json)
@@ -406,32 +542,31 @@ to reuse matching private release archives with the same checksum verification.
 
 ### Disk usage
 
-Installed size depends on the selected components, providers and tools
-already available on the host. Compatible shared tools can avoid a second
-private copy. Features can share dependencies, including TermPDF, and
-several language tools share Node.js and npm. Plugins, parsers and the
-bundled Zellij popup remain private. Manager Overview reports the storage
-it measures for the runtime, caches and shared releases. Each total describes
-the current installation. Install plans report reused tools and proposed
-additions and include APT's simulation when applicable. Release, Homebrew
-and Mason additions have no size estimate in the install plan.
+Installed size depends on the selected components, providers and tools already
+available on the host. Compatible Shared tools can avoid a second Private copy.
+Features can share dependencies, including TermPDF, and several language tools
+share Node.js and npm. Neovim plugins, parsers, configured Private installations
+and the bundled Zellij popup live in the private runtime. Manager Overview
+reports storage measured for language tools, optional tools, plugins, core
+runtime, caches and shared releases when present. Install plans report reused
+tools, new Private packages and missing Shared tools; release and Mason additions
+have no size estimate in the install plan.
 
 Pandoc powers document conversion for DOCX, PPTX, ODT, EPUB, XLSX and
-Pandoc-readable text formats. The installer uses the pinned 3.14 release
-when the plan needs a release. An existing installation can be reused if it
-is at least 3.8.3 and exposes the required conversion interfaces. A fresh
-copy of the pinned Pandoc binary uses about 162 MiB on Ubuntu and 188 MiB
-on macOS.
+Pandoc-readable text formats. The installer uses the pinned 3.14 release when the
+plan needs a release. An existing installation can be reused if it is at least
+3.8.3 and exposes the required conversion interfaces. A fresh copy of the
+pinned Pandoc binary uses about 162 MiB on Ubuntu and 188 MiB on macOS.
 
 Live Typst preview uses Tinymist and TermPDF. The standalone Typst CLI is
-required for Extended Document Preview, which uses it to compile converted PDF
-documents.
+required for static Typst preview, persistent compilation and Extended Document
+Preview, which uses it to compile converted PDF documents.
 
 Neovim 0.13.0 or newer is the supported editor baseline. Private installations
 use the pinned 0.13.0 release; Shared Neovim must satisfy the same minimum and
-behavioral checks. Neovim plugins, parsers, Mason language tools and the
-bundled Zellij popup stay private. Manage project environments, repositories
-and GPU tools separately.
+behavioral checks. Neovim plugins, parsers and the bundled Zellij popup stay
+private; configured Private language tools use pinned Mason packages. Manage
+project environments, repositories and GPU tools separately.
 
 ## Ownership boundaries
 
@@ -440,13 +575,12 @@ RenormTerm owns only the paths it records. The managed application lives under
 configuration, state and cache under their XDG directories. Application links
 are owned only while they still point at the recorded target.
 
-Shared dependencies keep the ownership of their provider. APT and Homebrew
-packages stay with those package managers; RenormTerm records additions only
-for safe reporting and removal. Verified shared releases use
-`~/.local/opt/<tool>` and `~/.local/bin/<tool>`. User-owned tools and tools with
-unknown ownership are retained. Project files, repositories, Python
-environments and user configuration are never modified by application upgrades
-or local deployments.
+Shared dependencies keep the ownership of their provider. RenormTerm never
+installs, updates, relocates or removes Shared software, including system tools,
+APT/Homebrew packages, user installations and legacy RenormTerm-owned Shared
+releases. User-owned tools and tools with unknown ownership are retained.
+Project files, repositories, Python environments and user configuration are never
+modified by application upgrades or local deployments.
 
 A local deployment builds in a temporary directory and only writes managed
 application storage through the normal deploy transaction. The Git checkout and
@@ -457,9 +591,11 @@ uncommitted edits remain under the developer's control.
 Open RenormTerm Settings with `renorm settings`, **Space ,** or **Ctrl-r ,**.
 The fixed Appearance, Editor and Preview sections are also available outside a
 workspace. Stored preferences live in
-`${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/settings.json`.
+`${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/settings.json`. See the
+[user guide](user-guide.md#settings) for the settings and keys.
 
-Persisted settings and `local.lua` overrides remain distinct. The following
+Persisted settings and `local.lua` overrides remain distinct. `local.lua` lives
+beside `settings.json` in the RenormTerm configuration directory. The following
 overrides Typst Live Preview to update on save:
 
 ```lua
@@ -476,27 +612,28 @@ vim.g.renorm_tab_icons = true
 
 Temporary file tabs are enabled by default. Run `:IdeFileTabs persistent` to
 open files permanently; `:IdeFileTabs preview` restores the default and
-`:IdeFileTabs` toggles. Switching to Persistent promotes an existing
-temporary tab instead of closing it.
+`:IdeFileTabs` toggles. Switching to Persistent promotes an existing temporary
+tab instead of closing it.
 
 File-type icons come from the bundled, locked internal Neovim plugin
-`nvim-web-devicons`; they are not a Manage dependency. Glyphs are drawn by
-your terminal client's font. Without a Nerd Font, text-only indicators remain
-fully functional, including when RenormTerm runs over SSH.
+`nvim-web-devicons`; they are not a Manage dependency. Glyphs are drawn by your
+terminal client's font. Without a Nerd Font, text-only indicators remain fully
+functional, including when RenormTerm runs over SSH.
 
-If you set `XDG_CONFIG_HOME`, use its `renormterm` directory instead.
-Theme is a global persisted preference. Choose Dark or Light in Settings.
-Theme changes take effect when the workspace is reopened; detaching and
-reattaching keeps the current theme. Settings always displays the persisted
-preference, including outside a workspace. Theme controls Manager, Settings,
-prompts, Zellij pane frames and the Neovim editor, including the file tree,
-statusline, tabs and Snacks pickers. `local.lua` remains available for
-unrelated customization; it is not a theme preference.
+If you set `XDG_CONFIG_HOME`, use its `renormterm` directory instead. Theme is a
+global persisted preference. Choose Dark or Light in Settings. Theme changes
+take effect when the workspace is reopened; detaching and reattaching keeps the
+current theme. Settings always displays the persisted preference, including
+outside a workspace. Theme controls Manager, Settings, prompts, Zellij pane
+frames and the Neovim editor, including the file tree, statusline, tabs and
+Snacks pickers. `local.lua` remains available for unrelated customization; it is
+not a theme preference.
 
-The first start after upgrading migrates `menu-theme`, `tab-icons`,
-`file-tabs` and the old preview settings into `settings.json`. The original
-files are renamed with a `.migrated` suffix only after the new store has been
-written and verified.
+On first start, older standalone preference files (`menu-theme`, `tab-icons`,
+`file-tabs` and the old preview settings under the state directory) are
+migrated into `settings.json`. Original files are renamed with a `.migrated`
+suffix only after the new store has been written and verified. An old `edit`
+preview choice is treated as the automatic preview default.
 
 ## Cleanup
 
@@ -505,34 +642,37 @@ separates disposable resources, inactive Private copies and unused Private
 packages. Disposable resources such as incomplete swaps, rebuildable caches,
 rotated logs and obsolete owned application artifacts start selected. Inactive
 copies and unused packages are never selected automatically and show why they
-are inactive or unused. In-use packages, external Shared tools, active core
-targets and user data are excluded. Inactive core Private copies are eligible
-when the configured provider is Shared and a compatible Shared installation
-remains. Dry-run and execution use the same default selection.
-`renorm manage clean --select PATH` removes only reviewed items; deliberate
-package removal uses the same package transaction as Dependencies. Live Zellij
-sessions, persistent terminals, private backends and
+are inactive or unused. In-use packages, pending transactions, unverifiable
+ownership evidence, external Shared tools, active core targets and user data are
+excluded. Inactive core Private copies are eligible when the configured provider
+is Shared and a compatible Shared target remains. Dry-run and execution use the
+same default selection. `renorm manage clean --select PATH` removes only
+reviewed items; deliberate package removal uses the same package transaction as
+Packages. Live Zellij sessions, persistent terminals, private backends and
 previews block package removal. Interrupted clean transactions are recovered on
 the next run. A managed Mason package can also be removed explicitly with
 `renorm manage clean --remove-mason NAME --dry-run`; the normal command asks
-for confirmation, or use `--yes` in a reviewed script.
+for confirmation, or use `--yes` in a reviewed script. Manual or unverifiable
+Mason packages are never removed by cleanup.
 
 ## Uninstall and data retention
 
 Save work, stop projects and review `renorm manage uninstall --dry-run` from an
 external terminal. Then run `renorm manage uninstall`. Default uninstall removes
 deployment links, the managed application, the private runtime, caches and
-transient state. It keeps project and terminal records, user
+transient state. It keeps project and terminal recovery records, user
 configuration and shared dependency ownership records.
 
 Add `--remove recovery`, `--remove config` or `--remove ownership` to remove
-those categories explicitly. `--keep runtime`, `--keep cache` and
-`--keep state` retain individual categories. Scripts can use
+those categories explicitly. Other categories are `application`, `links`,
+`runtime`, `cache`, `state` and `manual-mason`. `--keep runtime`, `--keep cache`
+and `--keep state` retain individual categories. Scripts can use
 `--confirm-remove-recovery` to request removal of recovery data. Manual or
 unverifiable Mason ownership blocks runtime removal until the evidence is
-resolved. Without a deployment manifest, only explicitly requested categories
-are removed. `--keep` takes precedence over `--remove`. Using `--keep links`
-also preserves the recorded Bash hook and deployment manifest.
+resolved or `--remove manual-mason` is explicitly confirmed. Without a
+deployment manifest, only explicitly requested categories are removed. `--keep`
+takes precedence over `--remove`. Using `--keep links` also preserves the
+recorded Bash hook and deployment manifest.
 
 Verified managed application versions are removed only while their contents
 match the recorded artifact. Empty `renormterm-app` and `renormterm-app/versions`
@@ -546,9 +686,9 @@ Remove any manually added shell integration yourself, including the zsh line
 above. Uninstall removes an unchanged Bash hook recorded by the installer.
 Review shell startup files for older installs without a hook record.
 
-Uninstall never removes Shared software; remove it with its own package
-manager. Uninstall preserves the checkout, project files and shared tools with
-unknown ownership.
+Uninstall never removes Shared software; remove it with its own package manager.
+Uninstall preserves the checkout, project files and shared tools with unknown
+ownership.
 
 ## Interrupted operations and recovery
 
