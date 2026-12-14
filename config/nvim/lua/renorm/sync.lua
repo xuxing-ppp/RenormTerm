@@ -83,8 +83,17 @@ local function canonical(path)
   return vim.uv.fs_realpath(path) or path
 end
 
+-- Explicit closure owns the pane from this point on. A superseded predecessor
+-- is deliberately absent: it stays live and synchronized until its replacement
+-- is verified, because a failed replacement must be able to recover it.
+local function closing(current)
+  local sync = current and current.sync
+  return not current or current.closed or current.close_requested
+    or (sync and sync.stopping) or false
+end
+
 local function available(current)
-  return current and current.sync and not current.closed and not current.sync.failed
+  return current and current.sync and not closing(current) and not current.sync.failed
 end
 
 local function synchronization_visible(current)
@@ -131,7 +140,7 @@ local function send(current, message)
 end
 
 local function fail(current, reason)
-  if not current or current.closed then return end
+  if closing(current) then return end
   local sync = current.sync
   if not sync or sync.failed then return end
   sync.failed = true
@@ -140,6 +149,20 @@ local function fail(current, reason)
   sync.viewer_command = nil
   if reverse_pending and reverse_pending.current == current then reverse_pending = nil end
   notify("TermPDF synchronization is unavailable: " .. reason, vim.log.levels.WARN, true)
+end
+
+-- A socket EOF alone does not distinguish a viewer exit from a lost
+-- connection. The preview observer calls this only while the pane is still
+-- alive; one live sample can still race the pane removal after a viewer exit,
+-- so a persistent loss needs two consecutive confirmations.
+function M.disconnected(current)
+  local sync = current and current.sync
+  -- A superseded predecessor is replaced deliberately; hold its disconnect
+  -- report until the replacement either commits or restores the predecessor.
+  if not sync or not sync.disconnect_reason or closing(current) or current.superseded then return end
+  sync.disconnect_live = (sync.disconnect_live or 0) + 1
+  if sync.disconnect_live < 2 then return end
+  fail(current, sync.disconnect_reason)
 end
 
 local function bridge_send(current, message)
@@ -632,7 +655,7 @@ function M.start(current, client)
         finish_shutdown(sync)
         return
       end
-      if current.closed then
+      if closing(current) then
         -- The kill request may have raced ahead of task creation.
         kill_preview(current, sync)
         return
@@ -651,7 +674,7 @@ end
 
 function M.start_bridge(current, port)
   local sync = current.sync
-  if not sync or sync.job or sync.stopping or current.closed then return end
+  if not sync or sync.job or sync.stopping or closing(current) then return end
   local root = vim.env.RENORM_ROOT
   local python = vim.env.RENORM_PYTHON or "python3"
   local script = root and (root .. "/bin/renorm_tinymist_sync.py")
@@ -662,12 +685,12 @@ function M.start_bridge(current, port)
   sync.bridge_lines = { "" }
   local function handle_bridge_message(message)
     vim.schedule(function()
-      if current.closed then return end
+      if closing(current) then return end
       if message.event == "ready" then
         sync.bridge_ready = true
         sync.ready_at = vim.uv.now() + 500
         vim.defer_fn(function()
-          if not current.closed and sync.bridge_ready then flush_forward(current) end
+          if not closing(current) and sync.bridge_ready then flush_forward(current) end
         end, 500)
       elseif message.event == "jump" then
         M.on_jump(current, message.positions or {})
@@ -696,7 +719,7 @@ function M.start_bridge(current, port)
       sync.job = nil
       sync.bridge_ready = false
       sync.bridge_done = true
-      if not current.closed and not sync.stopping and not sync.failed then
+      if not closing(current) and not sync.stopping and not sync.failed then
         fail(current, "The Tinymist synchronization bridge stopped.")
       end
       finish_shutdown(sync)
@@ -714,7 +737,7 @@ end
 
 function M.viewer_ready(current)
   local sync = current and current.sync
-  if not sync or not current.control_socket or sync.pipe or current.closed then return end
+  if not sync or not current.control_socket or sync.pipe or closing(current) then return end
   local stat = vim.uv.fs_stat(current.control_socket)
   if not stat or stat.type ~= "socket" then
     sync.connect_attempts = (sync.connect_attempts or 0) + 1
@@ -729,7 +752,7 @@ function M.viewer_ready(current)
   sync.pipe = pipe
   local attempts = 0
   local function attempt()
-    if current.closed or sync.pipe ~= pipe then return end
+    if closing(current) or sync.pipe ~= pipe then return end
     pipe:connect(current.control_socket, function(err)
       if err then
         attempts = attempts + 1
@@ -742,14 +765,18 @@ function M.viewer_ready(current)
       end
       sync.connected = true
       local function attach(attempt_number)
-        if current.closed or sync.pipe ~= pipe then return end
+        if closing(current) or sync.pipe ~= pipe then return end
         local started, read_start_error = pipe:read_start(function(read_err, data)
           if read_err or not data then
             vim.schedule(function()
               if sync.pipe ~= pipe then return end
               sync.connected = false
-              fail(current, read_err and ("TermPDF control socket error: " .. tostring(read_err))
-                or "TermPDF disconnected. Reopen the preview to restore synchronization.")
+              -- The pane observation decides whether this was a viewer exit
+              -- or a real loss of synchronization.
+              if not closing(current) then
+                sync.disconnect_reason = read_err and ("TermPDF control socket error: " .. tostring(read_err))
+                  or "TermPDF disconnected. Reopen the preview to restore synchronization."
+              end
             end)
             return
           end
@@ -762,7 +789,7 @@ function M.viewer_ready(current)
             local ok, message = pcall(vim.json.decode, line)
             if ok and type(message) == "table" then
               vim.schedule(function()
-                if not current.closed then handle_term_event(current, message) end
+                if not closing(current) then handle_term_event(current, message) end
               end)
             end
           end
@@ -778,7 +805,7 @@ function M.viewer_ready(current)
         send(current, { command = "state" })
         for delay = 500, 5000, 500 do
           vim.defer_fn(function()
-            if not current.closed and sync.connected and not sync.generation then
+            if not closing(current) and sync.connected and not sync.generation then
               send(current, { command = "state" })
             end
           end, delay)
@@ -792,13 +819,13 @@ function M.viewer_ready(current)
 end
 
 function M.exported(current)
-  if not current or current.closed then return end
+  if closing(current) then return end
   flush_forward(current)
 end
 
 function M.export_failed(current, reason)
   local sync = current and current.sync
-  if not sync then return end
+  if not sync or closing(current) then return end
   local request = sync.forward
   if request and request.phase ~= "goto" then
     sync.forward = nil
@@ -813,7 +840,10 @@ end
 function M.on_jump(current, positions)
   local sync = current and current.sync
   local request = sync and sync.forward
-  if not request or request.phase ~= "mapping" then return end
+  if not request or request.phase ~= "mapping" or closing(current) then
+    if request then sync.forward = nil end
+    return
+  end
   if not synchronization_visible(current) or not ready_for_forward(current)
       or request.revision ~= current.revision or request.generation ~= sync.generation then
     sync.forward = nil
@@ -852,6 +882,7 @@ function M.jump(path)
     return notify("Open a Typst live preview before using source/PDF synchronization.",
       vim.log.levels.INFO)
   end
+  if closing(current) then return end
   local sync = current.sync
   if not sync then
     return notify(current.sync_reason or "TermPDF synchronization is unavailable.",
@@ -959,6 +990,9 @@ function M.stop(current)
   end
   sync.forward = nil
   sync.viewer_command = nil
+  sync.disconnect_reason = nil
+  sync.disconnect_live = nil
+  sync.connected = false
   clear_sync_message()
 end
 

@@ -103,7 +103,8 @@ local function exercise_requests()
   vim.fn.mkdir(vim.fs.dirname(fixture), "p")
   local path = fixture .. "-sync.typ"
   local another = fixture .. "-lifecycle.typ"
-  for _, file in ipairs({ path, another }) do
+  local recoverable = fixture .. "-recoverable.typ"
+  for _, file in ipairs({ path, another, recoverable }) do
     vim.fn.writefile({ "= Fixture", "", "Third line", "Fourth line" }, file)
   end
   local a, b = setup(path, 1), setup(another, 2)
@@ -185,7 +186,90 @@ local function exercise_requests()
   assert(#mappings == 3, "cooldown declines clicks without replay")
   b.sync.pipe.read(nil, nil)
   table.remove(schedules, #schedules)()
-  assert(b.sync.failed and not b.sync.connected)
+  -- A socket EOF is ambiguous until the pane observation confirms the viewer
+  -- is still displayed.
+  assert(not b.sync.failed and b.sync.disconnect_reason, "socket EOF failed before the pane check")
+  sync.disconnected(b)
+  assert(not b.sync.failed, "a single live sample failed during viewer teardown")
+  sync.disconnected(b)
+  assert(b.sync.failed and not b.sync.connected and sync.message():find("TermPDF disconnected"))
+
+  -- A viewer that is already closing must not report socket loss or act on
+  -- pending work.
+  local closing_eof = setup(path, 21)
+  state(closing_eof, "pdf", 400)
+  closing_eof.close_requested = true
+  closing_eof.sync.pipe.read(nil, nil)
+  table.remove(schedules, #schedules)()
+  sync.disconnected(closing_eof)
+  assert(not closing_eof.sync.failed and not closing_eof.sync.disconnect_reason,
+    "a closed preview reported a synchronization failure")
+
+  local stopping_eof = setup(path, 22)
+  state(stopping_eof, "pdf", 400)
+  stopping_eof.sync.stopping = true
+  stopping_eof.sync.pipe.read(nil, nil)
+  table.remove(schedules, #schedules)()
+  sync.disconnected(stopping_eof)
+  assert(not stopping_eof.sync.failed, "a stopping preview reported a synchronization failure")
+
+  -- A superseded predecessor stays live until its replacement is verified. If
+  -- the replacement fails, both directions must resume on the recovered preview.
+  local superseded = setup(recoverable, 25)
+  state(superseded, "pdf", 400)
+  superseded.superseded = true
+  local mapping_count = #mappings
+  click(superseded)
+  assert(#mappings == mapping_count + 1, "a recoverable predecessor stopped reverse synchronization")
+  event(superseded, { event = "highlight" })
+  source(superseded, 2)
+  local request_count = #requests
+  sync.jump(recoverable)
+  assert(#requests == request_count + 1 and superseded.sync.forward,
+    "a recoverable predecessor stopped forward synchronization")
+  superseded.sync.forward = nil
+
+  -- A socket loss on a superseded predecessor waits for the replacement
+  -- outcome: silent if it commits, reported if the predecessor is restored.
+  superseded.superseded = true
+  superseded.sync.pipe.read(nil, nil)
+  table.remove(schedules, #schedules)()
+  assert(superseded.sync.disconnect_reason, "superseded EOF was not recorded")
+  sync.disconnected(superseded)
+  sync.disconnected(superseded)
+  assert(not superseded.sync.failed, "a superseded predecessor warned before its replacement resolved")
+  superseded.superseded = nil
+  sync.disconnected(superseded)
+  sync.disconnected(superseded)
+  assert(superseded.sync.failed and sync.message():find("TermPDF disconnected"),
+    "a restored predecessor lost its genuine disconnect report")
+
+  -- Close during forward mapping: the late LSP reply is obsolete.
+  local closing_forward = setup(path, 23)
+  state(closing_forward, "pdf", 400)
+  sync.jump(path)
+  assert(closing_forward.sync.forward and closing_forward.sync.forward.phase == "mapping")
+  local late_mapping = requests[#requests]
+  closing_forward.close_requested = true
+  sync.stop(closing_forward)
+  local forward_fallback = deadlines[#deadlines]
+  late_mapping.callback("late error")
+  assert(not closing_forward.sync.failed and closing_forward.sync.forward == nil,
+    "a late mapping reply changed a closing preview")
+
+  -- Close during reverse mapping: source and timeout callbacks are obsolete.
+  local closing_reverse = setup(path, 24)
+  state(closing_reverse, "pdf", 400)
+  click(closing_reverse)
+  local reverse_deadline = deadlines[#deadlines - 1]
+  closing_reverse.close_requested = true
+  sync.stop(closing_reverse)
+  local reverse_fallback = deadlines[#deadlines]
+  reverse_deadline.callback()
+  source(closing_reverse, 3)
+  assert(not closing_reverse.sync.failed, "a reverse callback changed a closing preview")
+  forward_fallback.callback()
+  reverse_fallback.callback()
 
   local interrupted = { sync = { forward = { phase = "mapping" } } }
   sync.export_failed(interrupted, "broken")

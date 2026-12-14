@@ -127,8 +127,12 @@ package.loaded["renorm.features"] = {
   notify = function() end,
 }
 package.loaded["renorm.preview_settings"] = { get = function() return "auto" end }
+local stopped = {}
+local disconnected = {}
 package.loaded["renorm.sync"] = {
-  stop = function() end, prepare = function() end, start = function() end,
+  stop = function(current) stopped[#stopped + 1] = current end,
+  disconnected = function(current) disconnected[#disconnected + 1] = current end,
+  prepare = function() end, start = function() end,
   viewer_ready = function() end, exported = function() end, export_failed = function() end,
   shutting_down = function() return false end,
 }
@@ -419,6 +423,125 @@ assert(snapshot()[gone_path], "a verified preview was not persisted")
 alive[gone.pane] = false
 wait("external closure was not observed", function() return gone.closed end)
 assert(snapshot()[gone_path] == nil, "an externally closed preview stayed persisted")
+
+-- Closing a synchronization-capable preview stops it before the viewer exits
+-- and produces no later warning. External viewer exit before verification is
+-- closure, not a startup failure.
+local saved_notify = vim.notify
+local notices = {}
+vim.notify = function(message) notices[#notices + 1] = message; return true end
+local function reset_closure()
+  notices, stopped, disconnected = {}, {}, {}
+end
+-- Separate background restoration warnings from the closing instance under test.
+local function unexpected(path)
+  local name = vim.fn.fnamemodify(path, ":t")
+  return vim.iter(notices):filter(function(message)
+    return message:find(name, 1, true) or message:find("TermPDF", 1, true)
+  end):totable()
+end
+
+reset_closure()
+local close_idle_path = write("close-idle-sync.png")
+local close_idle = opened(close_idle_path)
+ready(close_idle)
+wait("idle synchronization preview was not verified", function() return close_idle.started end)
+assert(preview.mark_close_request(close_idle.pane))
+assert(stopped[#stopped] == close_idle, "explicit close did not stop synchronization")
+wait("explicit close did not release the idle preview", function() return close_idle.closed end)
+assert(vim.fn.isdirectory(close_idle.dir) == 0, "explicit close left preview resources")
+assert(#unexpected(close_idle_path) == 0,
+  "explicit close notified: " .. table.concat(unexpected(close_idle_path), ", "))
+
+reset_closure()
+local vanished_path = write("vanished-pending.png")
+local vanished = opened(vanished_path)
+assert(not vanished.started)
+-- A viewer that exits before readiness is indistinguishable from an external
+-- close: both remove the pane. Confirmed pane loss is therefore closure, not a
+-- startup failure. Genuine ambiguity still expires with feedback below.
+alive[vanished.pane] = false
+wait("an externally closed pending preview stayed owned", function() return vanished.closed end)
+assert(#unexpected(vanished_path) == 0,
+  "pending closure reported a startup failure: " .. table.concat(unexpected(vanished_path), ", "))
+
+reset_closure()
+local unverified_path = write("unverified-startup.png")
+local unverified = opened(unverified_path)
+local real_now = vim.uv.now
+local base_now = real_now()
+local patched = pcall(function() vim.uv.now = function() return base_now + 7000 end end)
+panes_async_fail = true
+if patched then
+  local ok, err = pcall(wait, "an unverified startup was not rejected",
+    function() return unverified.closed end)
+  vim.uv.now = real_now
+  panes_async_fail = false
+  assert(ok, err)
+else
+  panes_async_fail = false
+  wait("an unverified startup was not rejected", function() return unverified.closed end, 7000)
+end
+local unverified_notices = unexpected(unverified_path)
+assert(#unverified_notices == 1 and unverified_notices[1]:find("startup could not be verified", 1, true),
+  "an unverified startup lost its feedback: " .. table.concat(unverified_notices, ", "))
+
+reset_closure()
+local reopen_path = write("rapid-reopen.png")
+local reopen_first = opened(reopen_path)
+ready(reopen_first)
+wait("rapid reopen fixture was not verified", function() return reopen_first.started end)
+assert(preview.mark_close_request(reopen_first.pane))
+local reopen_second = preview.open(reopen_path)
+assert(type(reopen_second) == "table" and reopen_second ~= reopen_first,
+  "rapid reopen did not create a fresh preview")
+ready(reopen_second)
+wait("the reopened preview was not verified", function() return reopen_second.started end)
+assert(reopen_first.closed, "the replaced preview stayed owned")
+assert(vim.fn.isdirectory(reopen_first.dir) == 0, "rapid close left preview resources")
+assert(#unexpected(reopen_path) == 0,
+  "rapid close and reopen notified: " .. table.concat(unexpected(reopen_path), ", "))
+
+reset_closure()
+local recover_path = write("recoverable-predecessor.png")
+local recover = opened(recover_path)
+ready(recover)
+wait("recoverable predecessor was not verified", function() return recover.started end)
+local failed_path = write("failed-replacement.png")
+local failed = opened(failed_path)
+local predecessor = failed.predecessor
+assert(predecessor and predecessor.superseded, "the replacement did not suppress a predecessor")
+assert(not vim.tbl_contains(stopped, predecessor),
+  "a superseded predecessor had its synchronization stopped")
+alive[failed.pane] = false
+wait("the failed replacement stayed owned", function() return failed.closed end)
+assert(not predecessor.closed and not predecessor.superseded,
+  "a failed replacement did not restore its predecessor")
+assert(not vim.tbl_contains(stopped, predecessor),
+  "a failed replacement stopped the predecessor's synchronization")
+assert(preview.pin(predecessor.pane), "a recovered predecessor could not be pinned")
+assert(predecessor.pinned, "the recovered predecessor was not pinned")
+assert(#unexpected(failed_path) == 0,
+  "a failed replacement notified: " .. table.concat(unexpected(failed_path), ", "))
+
+reset_closure()
+local pinned_keep_path = write("pinned-keep.png")
+local pinned_keep = opened(pinned_keep_path)
+ready(pinned_keep)
+wait("pinned keep preview was not verified", function() return pinned_keep.started end)
+assert(preview.pin(pinned_keep.pane))
+local pinned_close_path = write("pinned-close.png")
+local pinned_close = opened(pinned_close_path)
+ready(pinned_close)
+wait("pinned close preview was not verified", function() return pinned_close.started end)
+assert(preview.mark_close_request(pinned_close.pane))
+wait("the unpinned sibling did not close", function() return pinned_close.closed end)
+assert(not pinned_keep.closed and pinned_keep.pinned, "closing one preview removed a pinned preview")
+assert(vim.fn.isdirectory(pinned_close.dir) == 0, "closing a sibling left preview resources")
+assert(not vim.tbl_contains(stopped, pinned_keep), "closing one preview stopped another")
+assert(#unexpected(pinned_close_path) == 0,
+  "closing a sibling preview notified: " .. table.concat(unexpected(pinned_close_path), ", "))
+vim.notify = saved_notify
 
 -- A checkpoint observation belongs to that quit attempt. An aborted quit
 -- must not omit previews opened later from the next finalization.

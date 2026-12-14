@@ -135,7 +135,7 @@ local function displayed_owner()
 end
 
 local function dispose(current)
-  instances[current.key] = nil
+  if instances[current.key] == current then instances[current.key] = nil end
   current.closed = true
   sync.stop(current)
   if current.job then
@@ -249,6 +249,9 @@ end
 -- timeout keeps ownership in `instances` so the sweep can release it later.
 local function release(current)
   if current.closed then return true end
+  -- Closure owns the instance now: pending replies and the viewer's socket
+  -- teardown must not be reported as synchronization failures.
+  sync.stop(current)
   if current.pane then
     local closed = false
     for _ = 1, 2 do
@@ -351,7 +354,11 @@ local function apply_observation(batch, list)
         elseif item.ready and live then
           finish_started(current)
         elseif not live then
-          fail_started(current, "the viewer did not start")
+          -- The viewer exited before it was committed. A pending preview owns
+          -- no persisted state, so treat confirmed pane loss as closure rather
+          -- than a startup failure. An unreadable observation is still
+          -- ambiguous and expires through the deadline below.
+          fail_started(current)
         elseif vim.uv.now() >= (current.verify_deadline or 0) then
           fail_started(current, "the viewer startup could not be verified")
         end
@@ -368,6 +375,13 @@ local function apply_observation(batch, list)
         -- Confirmed external closure releases ownership and persists the
         -- remaining previews through the existing disposal path.
         dispose(current)
+      end
+      -- A socket loss is only a synchronization failure while its viewer is
+      -- still displayed. A pane that went away is an intentional closure or a
+      -- viewer exit, which disposal already handles without a warning.
+      if live and not current.closed and not current.close_requested
+        and instances[current.key] == current and sync.disconnected then
+        sync.disconnected(current)
       end
     end
   end
@@ -1326,6 +1340,9 @@ function M.mark_close_request(pane)
   for _, current in pairs(instances) do
     if current.pane == pane and not current.closed then
       current.close_requested = true
+      -- Closure begins before the viewer exits; stop pending synchronization
+      -- instead of letting its socket teardown look like a failure.
+      sync.stop(current)
       if current.starting and not current.started then
         vim.schedule(function()
           if not current.closed and current.starting and not current.started then

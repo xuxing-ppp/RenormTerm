@@ -883,6 +883,25 @@ def preview_sync(manager, project, source, keys, wait):
         return manager.editor(
             project, "luaeval(\"require('renorm.sync').message() or ''\")") or ""
 
+    # Capture transient warnings: sync clears its message and Neovim may turn a
+    # warning into a blocking hit-enter prompt.
+    manager.editor(project, "luaeval(\"(function() _G.RENORM_WARNINGS={}; "
+                   "local echo=vim.api.nvim_echo; vim.api.nvim_echo=function(c,h,o) "
+                   "if c and c[1] and c[1][1] then table.insert(_G.RENORM_WARNINGS, tostring(c[1][1])) end; "
+                   "return echo(c,h,o) end; local notify=vim.notify; "
+                   "vim.notify=function(m,l,o) table.insert(_G.RENORM_WARNINGS, tostring(m)); "
+                   "return notify(m,l,o) end; return 1 end)()\")")
+
+    def warnings():
+        return manager.editor(
+            project, "luaeval(\"table.concat(_G.RENORM_WARNINGS or {}, '\\\\n')\")") or ""
+
+    def assert_quiet_close():
+        observed = warnings()
+        assert "TermPDF synchronization is unavailable" not in observed, observed
+        assert "Preview unavailable for" not in observed, observed
+        assert "Press ENTER" not in editor_screen(), editor_screen()
+
     def editor_screen():
         editor = next((item for item in manager.panes(project) or [] if manager.is_editor(item)), None)
         if not editor:
@@ -904,6 +923,7 @@ def preview_sync(manager, project, source, keys, wait):
         if not marker.is_file():
             action("write-chars", pane, "q")
             wait("The ordinary synchronization fixture closed", lambda: not preview_panes())
+            assert_quiet_close()
             print("Synchronization checks skipped: TermPDF has no control socket.", flush=True)
             return
 
@@ -1072,6 +1092,7 @@ def preview_sync(manager, project, source, keys, wait):
         action("write-chars", pane, "q")
         wait("The synchronization preview closed", lambda: not preview_panes())
         wait("The synchronization socket was removed", lambda: not marker.exists())
+        assert_quiet_close()
 
         chapter = Path(folder) / "chapter.typ"
         main = Path(folder) / "import-main.typ"
@@ -1108,6 +1129,7 @@ def preview_sync(manager, project, source, keys, wait):
         action("write-chars", imported_pane, "q")
         wait("The imported synchronization preview closed", lambda: not preview_panes())
         wait("The synchronization socket was removed", lambda: not imported_marker.exists())
+        assert_quiet_close()
 
         multi = [Path(folder) / name for name in ("multi-a.typ", "multi-b.typ")]
         contents = ("= Multi one\nFirst page.\n#pagebreak()\n= Multi two\nSecond page.\n"
@@ -1191,6 +1213,7 @@ def preview_sync(manager, project, source, keys, wait):
         assert "PDF source mapping timed out" not in editor_screen(), editor_screen()
         action("write-chars", timeout_pane, "q")
         wait("The timeout synchronization preview closed", lambda: not preview_panes())
+        assert_quiet_close()
 
         wait("The synchronization Tinymist client stopped", lambda:
              manager.editor(project, "luaeval(\"#vim.lsp.get_clients({name='tinymist'})\")") == "0")
