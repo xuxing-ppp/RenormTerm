@@ -43,7 +43,7 @@ Usage: install.sh [--version VERSION | --archive PATH] [--dry-run] [--upgrade]
 
 Defaults to the latest stable GitHub Release. --archive requires a matching
 .tar.gz.sha256 file. Installer options include --preset, --dependency-mode, --dep,
---feature, --language, --component, --archives, --local, --pilot and --migrate-legacy.
+--feature, --language, --component, --archives, --local and --pilot.
 HELP
             exit 0
             ;;

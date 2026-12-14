@@ -69,7 +69,7 @@ class ManagerUI:
         self.app = app
         self.catalog = renorm_config.Catalog(app.ROOT)
         self.platform = "darwin" if app.host.DARWIN else "linux"
-        config, self.config_source = renorm_config.load_or_migrate(
+        config, self.config_source = renorm_config.load_or_default(
             app, self.catalog, self.platform)
         self.base_config = config
         self.stage = json.loads(json.dumps(config))
@@ -729,7 +729,7 @@ class ManagerUI:
         return renorm_manager.snapshot_digest(self.base_snapshot)
 
     def _reload_config(self, keep_stage=False):
-        config, source = renorm_config.load_or_migrate(
+        config, source = renorm_config.load_or_default(
             self.app, self.catalog, self.platform)
         self._query_generation += 1
         self.base_config = config

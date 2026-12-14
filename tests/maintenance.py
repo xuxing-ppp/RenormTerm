@@ -1056,7 +1056,7 @@ class MaintenanceTests(unittest.TestCase):
         current_path.mkdir(parents=True)
         other_path.mkdir(parents=True)
         (self.manager.store / "index.json").write_text(json.dumps({
-            "version": 2,
+            "version": 3,
             "workspaces": {current: {"path": str(current_path)},
                            other: {"path": str(other_path)}},
             "terminals": {}}))
@@ -1717,7 +1717,7 @@ class MaintenanceTests(unittest.TestCase):
         (self.app.STATE / "nvim").mkdir()
         (self.app.STATE / "managed").mkdir()
         (self.app.STATE / "managed/index.json").write_text(json.dumps({
-            "version": 2, "workspaces": {}, "terminals": {}}))
+            "version": 3, "workspaces": {}, "terminals": {}}))
         (self.app.STATE / "dependencies.json").write_text("{}")
         config_file = renorm_config.config_path(self.app)
         self.assertTrue(config_file.is_file())
@@ -1834,7 +1834,7 @@ class MaintenanceTests(unittest.TestCase):
         self.selection({})
         self.app.STATE.joinpath("managed").mkdir()
         self.app.STATE.joinpath("managed/index.json").write_text(
-            json.dumps({"version": 2, "workspaces": {}, "terminals": {}}))
+            json.dumps({"version": 3, "workspaces": {}, "terminals": {}}))
         (self.app.STATE / "dependencies.json").write_text("{}")
         self.app.MANIFEST.write_text(json.dumps({"root": str(ROOT), "links": {}}))
         plan = maintenance.plan_uninstall(self.app, remove={"recovery", "config", "ownership"})
@@ -2648,10 +2648,21 @@ class MaintenanceTests(unittest.TestCase):
             "languages": {}, "retain": [],
             "dependencies": {"default": "auto", "overrides": {}}}))
         with self.assertRaisesRegex(RuntimeError, "(?i)cannot be upgraded directly.*uninstall"):
-            renorm_config.load_or_migrate(self.app, self.catalog, "darwin")
+            renorm_config.load_or_default(self.app, self.catalog, "darwin")
         with self.assertRaisesRegex(RuntimeError, "(?i)cannot be upgraded directly.*uninstall"):
             self.app.startup_validation("workspace")
         self.assertEqual(json.loads(path.read_text()), metadata)
+
+    def test_current_config_does_not_hide_legacy_recovery_index(self):
+        self.save_config()
+        index = self.app.STATE / "managed/index.json"
+        index.parent.mkdir(parents=True)
+        index.write_text(json.dumps({"version": 2, "workspaces": {}, "terminals": {}}))
+        before = index.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "cannot be upgraded directly.*release notes"):
+            self.app.startup_validation("workspace")
+        self.assertEqual(index.read_bytes(), before)
+        self.assertFalse((self.app.STATE / "validation").exists())
 
     def test_policy_only_change_keeps_an_existing_provider_without_reinstall(self):
         config = self.save_config("document_preview")

@@ -438,12 +438,24 @@ def save(app, config):
 
 
 def legacy_evidence(app):
-    """Return True when the installation predates configuration v2."""
+    """Return True when the installation predates the current formats."""
     path = config_path(app)
     try:
         data = _read_json(path)
     except (OSError, RuntimeError, ValueError):
         return True
+    state = getattr(app, "STATE", None)
+    if state is not None:
+        index = state / "managed" / "index.json"
+        if os.path.lexists(index):
+            import renorm_managed
+            try:
+                renorm_managed.read_project_index(index)
+            except renorm_managed.LegacyProjectIndex:
+                return True
+            except (OSError, ValueError, TypeError) as error:
+                raise RuntimeError(
+                    f"Invalid RenormTerm recovery index: {index}: {error}") from error
     if data is not None:
         if data.get("version") != CONFIG_VERSION:
             return True
@@ -457,14 +469,16 @@ def legacy_evidence(app):
         return True
     if getattr(app, "RUNTIME_DATA", None) is not None and app.RUNTIME_DATA.exists():
         return True
-    if getattr(app, "STATE", None) is not None and (app.STATE / "dependencies.json").exists():
+    if state is not None and (state / "dependencies.json").exists():
         return True
     return False
 
 
 def legacy_error():
-    return ("Public v0.1.0 installations cannot be upgraded directly. Uninstall "
-            "RenormTerm and install the current release.")
+    return ("Existing RenormTerm data uses an incompatible format and cannot be "
+            "upgraded directly. Uninstall RenormTerm, then back up and move aside "
+            "incompatible retained data or remove it before installing the current "
+            "release. See the release notes.")
 
 
 def load_or_default(app, catalog=None, platform=None):
@@ -475,11 +489,6 @@ def load_or_default(app, catalog=None, platform=None):
     if current is not None:
         return current, "existing"
     return catalog.default_config(), "default"
-
-
-def load_or_migrate(app, catalog=None, platform=None):
-    """Compatibility alias for callers; legacy migration is explicit only."""
-    return load_or_default(app, catalog, platform)
 
 
 def _set_preset(config, catalog, preset):

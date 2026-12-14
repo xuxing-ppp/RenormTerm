@@ -26,6 +26,7 @@ from renorm_display import display_width, tail_clip
 from renorm_manage import Manager
 from renorm_prompt import ESCAPE, PASTE_END, PASTE_START, Prompt
 import renorm_process as process_state
+import renorm_managed
 import renorm_github as github
 import renorm_keys
 import renorm_client
@@ -371,7 +372,7 @@ class WorkspaceRuntimeTests(unittest.TestCase):
             with self.manager.locked(write=True) as data:
                 data["terminals"].update(terminals)
         calls = []
-        with patch.object(self.manager, "migrate"), patch.object(self.manager, "discover"), \
+        with patch.object(self.manager, "discover"), \
                 patch.object(self.manager, "tmux_available", return_value=True), \
                 patch.object(self.manager, "live", return_value={}), \
                 patch.object(self.manager, "scope", return_value=set()), \
@@ -496,7 +497,7 @@ class WorkspaceRuntimeTests(unittest.TestCase):
         with self.manager.locked(write=True) as data:
             data["terminals"][identifier] = {"workspace": name, "name": "term",
                                              "default_name": "term", "name_auto": True, "created": 1}
-        with patch.object(self.manager, "migrate"), patch.object(self.manager, "discover"), \
+        with patch.object(self.manager, "discover"), \
                 patch.object(self.manager, "tmux_available", return_value=True), \
                 patch.object(self.manager, "live", return_value={identifier: (False, False, 123, "/dev/tty", False)}), \
                 patch.object(self.manager, "scope", return_value={123}), \
@@ -513,7 +514,7 @@ class WorkspaceRuntimeTests(unittest.TestCase):
         with self.manager.locked(write=True) as data:
             data["terminals"][identifier] = {"workspace": name, "name": "term",
                                              "default_name": "term", "name_auto": True, "created": 1}
-        with patch.object(self.manager, "migrate"), patch.object(self.manager, "discover"), \
+        with patch.object(self.manager, "discover"), \
                 patch.object(self.manager, "tmux_available", return_value=False), \
                 patch.object(self.manager, "zellij_sessions", return_value={}), \
                 patch.object(self.manager, "panes", return_value=[]), \
@@ -523,7 +524,7 @@ class WorkspaceRuntimeTests(unittest.TestCase):
         with self.manager.locked() as data:
             self.assertIn(identifier, data["terminals"])
 
-    def test_migration_clears_terminals_and_prunes_layout_refs(self):
+    def test_legacy_project_index_is_rejected_without_rewriting(self):
         name = self.names["attached"]
         identifier = "c" * 32
         layout = self.manager.path(name) / "layout.json"
@@ -535,14 +536,61 @@ class WorkspaceRuntimeTests(unittest.TestCase):
         self.manager.write_json(self.manager.index, {
             "version": 2, "workspaces": {name: {"path": str(self.paths["attached"])}},
             "terminals": {identifier: {"workspace": name, "name": "term", "created": 1}}})
-        self.manager.migrate()
-        with self.manager.locked() as data:
-            self.assertEqual(data["version"], 3)
-            self.assertEqual(data["terminals"], {})
-        saved = self.manager.read_json(layout)
-        self.assertEqual(saved["version"], 4)
-        self.assertNotIn(identifier, json.dumps(saved))
-        self.assertIn(str(self.base / "kept.txt"), json.dumps(saved))
+        before = (self.manager.index.read_bytes(), layout.read_bytes())
+        actions = [
+            lambda: self.manager.locked().__enter__(),
+            lambda: self.manager.terminals(name),
+            lambda: self.manager.project_for(self.paths["attached"]),
+            lambda: self.manager.workspaces(),
+        ]
+        with patch.object(self.manager, "zellij_sessions", return_value={}):
+            for action in actions:
+                with self.subTest(action=action), \
+                        self.assertRaisesRegex(RuntimeError, "cannot be upgraded directly"):
+                    action()
+        self.assertEqual((self.manager.index.read_bytes(), layout.read_bytes()), before)
+
+    def test_invalid_current_index_records_are_rejected_without_rewriting(self):
+        self.manager.write_json(self.manager.index, {
+            "version": 3, "workspaces": {"invalid": {"path": "relative"}}, "terminals": {}})
+        before = self.manager.index.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "Invalid management index"):
+            with self.manager.locked():
+                pass
+        self.assertEqual(self.manager.index.read_bytes(), before)
+
+    def test_missing_project_index_initializes_current_format(self):
+        fresh = self.base / "fresh"
+        project = fresh / "project"
+        project.mkdir(parents=True)
+        app = SimpleNamespace(ROOT=ROOT, STATE=fresh / "state", CACHE=fresh / "cache",
+                              zellij_env=lambda _: {"ZELLIJ_SOCKET_DIR": str(fresh / "runtime")},
+                              tool_command=lambda name: name, SHELL_BASELINE="RENORM_SHELL_BASELINE",
+                              shell_baseline=lambda: "{}",
+                              terminal_env=lambda: {"PATH": os.environ.get("PATH", "")})
+        manager = Manager(app)
+        manager.zellij_sessions = lambda: {}
+        name = manager.project_for(project, opening=True)
+        data = json.loads(manager.index.read_text())
+        self.assertEqual(data["version"], renorm_managed.INDEX_VERSION)
+        self.assertEqual(data["workspaces"][name]["path"], str(project.resolve()))
+        self.assertEqual(data["terminals"], {})
+        self.assertEqual(manager.terminals(name), [])
+        rows = {row["id"]: row for row in manager.workspaces()}
+        self.assertEqual(rows[name]["status"], "Closed")
+        listed = self.base / "fresh-listed"
+        listed.mkdir()
+        app2 = SimpleNamespace(ROOT=ROOT, STATE=listed / "state", CACHE=listed / "cache",
+                               zellij_env=lambda _: {"ZELLIJ_SOCKET_DIR": str(listed / "runtime")},
+                               tool_command=lambda name: name, SHELL_BASELINE="RENORM_SHELL_BASELINE",
+                               shell_baseline=lambda: "{}",
+                               terminal_env=lambda: {"PATH": os.environ.get("PATH", "")})
+        manager2 = Manager(app2)
+        manager2.zellij_sessions = lambda: {}
+        self.assertEqual(manager2.workspaces(), [])
+        listed_data = json.loads(manager2.index.read_text())
+        self.assertEqual(listed_data["version"], renorm_managed.INDEX_VERSION)
+        self.assertEqual(listed_data["workspaces"], {})
 
     def test_terminals_settle_dead_sessions_and_preserve_unavailable_records(self):
         name = self.names["attached"]
@@ -1133,13 +1181,13 @@ class ProjectTests(unittest.TestCase):
         with patch.object(self.manager, "capture", return_value="line one\nline two\n\n\n"):
             self.assertEqual(self.manager.history("a" * 32), "line one\nline two\n")
 
-    def test_resource_inspection_does_not_migrate_or_treat_stale_records_as_live(self):
+    def test_resource_inspection_does_not_rewrite_or_treat_stale_records_as_live(self):
         import renorm_maintenance as maintenance
         name = self.manager.workspace_name(self.project)
         identifier = "f" * 32
         self.manager.private(self.manager.store)
         self.manager.write_json(self.manager.index, {
-            "version": 2, "workspaces": {name: {"path": str(self.project)}},
+            "version": 3, "workspaces": {name: {"path": str(self.project)}},
             "terminals": {identifier: {"workspace": name, "name": "term", "created": 1}},
         })
         layout = self.manager.path(name) / "layout.json"
@@ -1163,21 +1211,26 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(self.manager.index.read_bytes(), index_before)
         self.assertEqual(layout.read_bytes(), layout_before)
 
-    def test_migration_requires_the_active_deployment(self):
-        name = self.manager.workspace_name(self.project)
+    def test_legacy_project_index_inspection_reports_unknown_without_rewriting(self):
+        import renorm_maintenance as maintenance
+        identifier = "e" * 32
         self.manager.private(self.manager.store)
         self.manager.write_json(self.manager.index, {
-            "version": 2, "workspaces": {name: {"path": str(self.project)}}, "terminals": {},
+            "version": 2, "workspaces": {}, "terminals": {},
         })
         before = self.manager.index.read_bytes()
-        self.manager.app.manifest = lambda: {"root": str(self.base / "other")}
-        with patch("renorm_manage.renorm_test.current", return_value=None), \
-                self.assertRaisesRegex(RuntimeError, "active RenormTerm deployment"):
-            self.manager.migrate()
+        app = SimpleNamespace(manager=lambda: self.manager, CACHE=self.base / "cache",
+                              APP="renormterm", HOME=self.base / "home",
+                              zellij_env=lambda _: {"ZELLIJ_SOCKET_DIR": str(self.base / "runtime")},
+                              host=SimpleNamespace(MANAGED=False, DARWIN=False,
+                                                   preview_ended=lambda pid: True))
+        with patch.object(self.manager, "zellij_sessions", return_value={}):
+            report = maintenance.activity(app)
+            blockers = maintenance._uninstall_blockers(app)
+        self.assertTrue(report["unknown"])
+        self.assertTrue(blockers, blockers)
+        self.assertIn("unverified process state", blockers[0])
         self.assertEqual(self.manager.index.read_bytes(), before)
-        self.manager.app.manifest = lambda: {"root": str(ROOT)}
-        self.manager.migrate()
-        self.assertEqual(json.loads(self.manager.index.read_text())["version"], 3)
 
     def activity_app(self, **host):
         values = {"MANAGED": False, "DARWIN": False,

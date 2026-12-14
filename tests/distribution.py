@@ -304,6 +304,51 @@ class DistributionTests(unittest.TestCase):
                 managed.deploy(app, self.managed_options())
             self.assertFalse(app.STATE.exists())
 
+    def test_legacy_gate_rejects_current_config_with_legacy_recovery_before_changes(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        app.CONFIG.mkdir(parents=True)
+        (app.CONFIG / "config.json").write_text(json.dumps(
+            app.renorm_config.Catalog(app.ROOT).default_config(), indent=2) + "\n")
+        recovery = app.STATE / "managed"
+        recovery.mkdir(mode=0o700, parents=True)
+        index = recovery / "index.json"
+        index.write_text('{"version":2,"workspaces":{},"terminals":{}}')
+        layout = recovery / "renormterm-example" / "layout.json"
+        layout.parent.mkdir(mode=0o700)
+        layout.write_text('{"version":3,"tabs":[],"files":[]}')
+        before = {path: path.read_bytes() for path in (app.CONFIG / "config.json", index, layout)}
+        root = Path(env["XDG_STATE_HOME"]) / "renormterm"
+        before_tree = sorted((str(path.relative_to(root)),
+                              path.read_bytes() if path.is_file() else None)
+                             for path in root.rglob("*"))
+        with patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(RuntimeError) as caught:
+                managed.deploy(app, self.managed_options())
+        message = str(caught.exception)
+        self.assertIn("incompatible format", message)
+        self.assertIn("cannot be upgraded directly", message)
+        self.assertIn("release notes", message.lower())
+        self.assertNotIn("v0.1.0", message)
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        after_tree = sorted((str(path.relative_to(root)),
+                             path.read_bytes() if path.is_file() else None)
+                            for path in root.rglob("*"))
+        self.assertEqual(after_tree, before_tree)
+        self.assertFalse(app.MANIFEST.exists())
+        self.assertFalse(app.ENTRY.exists() or app.ENTRY.is_symlink())
+        self.assertFalse(managed.store(app).exists())
+        self.assertFalse((app.STATE / managed.JOURNAL).exists())
+
+    def test_installer_help_does_not_advertise_removed_migration_option(self):
+        for installer in (ROOT / "install.sh", self.root / "install.sh"):
+            with self.subTest(installer=str(installer)):
+                result = subprocess.run(["/bin/sh", str(installer), "--help"],
+                                        capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("--migrate-legacy", result.stdout)
+                self.assertIn("--pilot", result.stdout)
+
     def test_legacy_gate_defers_to_pending_activation_recovery(self):
         env = self.isolated()
         app = self.load_app(env)
@@ -387,7 +432,7 @@ class DistributionTests(unittest.TestCase):
                 path.write_text('{"preserve": true}')
         (app.STATE / "managed").mkdir(mode=0o700)
         record = app.STATE / "managed/index.json"
-        record.write_text('{"version":2,"workspaces":{},"terminals":{}}')
+        record.write_text('{"version":3,"workspaces":{},"terminals":{}}')
         return previous, (stamp, app.CONFIG / "config.json", app.STATE / "dependencies.json", record)
 
     def test_migration_config_rolls_back_before_manifest_commit(self):

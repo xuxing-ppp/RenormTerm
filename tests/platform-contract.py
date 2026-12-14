@@ -194,9 +194,8 @@ assert termios.tcgetattr(0) == previous
             self.assertFalse((base / "state/renormterm/deployment.json").exists())
             self.assertFalse((base / "home/.local/bin/renorm").exists())
 
-    @unittest.skipUnless(host.DARWIN, "Darwin deployment guard")
-    def test_old_terminal_records_are_cleared_when_project_metadata_migrates(self):
-        with TemporaryDirectory(dir="/private/tmp", prefix="rt-contract.") as folder:
+    def test_legacy_recovery_index_is_rejected_without_rewriting(self):
+        with TemporaryDirectory(prefix="rt-contract.") as folder:
             base = Path(folder)
             tools = base / "bin"
             tools.mkdir()
@@ -206,21 +205,25 @@ assert termios.tcgetattr(0) == previous
             managed = base / "state/renormterm/managed"
             managed.mkdir(mode=0o700, parents=True)
             workspace = "renormterm-" + hashlib.sha256(os.fsencode(base)).hexdigest()[:12]
-            (managed / "index.json").write_text(json.dumps({
+            terminal = "f" * 32
+            index = managed / "index.json"
+            index.write_text(json.dumps({
                 "version": 2, "workspaces": {workspace: {"path": str(base)}},
-                "terminals": {"f" * 32: {"workspace": workspace, "name": "Unknown", "created": 0}}}))
+                "terminals": {terminal: {"workspace": workspace, "name": "Unknown", "created": 0}}}))
+            layout = managed / workspace / "layout.json"
+            layout.parent.mkdir(mode=0o700)
+            layout.write_text(json.dumps({
+                "version": 3, "tabs": [["leaf", {"id": terminal}]], "files": []}))
             (managed.parent / "deployment.json").write_text(json.dumps({"root": str(ROOT), "links": {}}))
+            before = (index.read_bytes(), layout.read_bytes())
 
-            result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", "stop", str(base)],
+            result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", "_terminal_list"],
                                     env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL,
                                     timeout=30)
             self.assertEqual(result.returncode, 1)
-            self.assertIn("zellij has no established execution target; run renorm manage install",
-                          result.stderr)
-            migrated = json.loads((managed / "index.json").read_text())
-            self.assertEqual(migrated["version"], 3)
-            self.assertEqual(migrated["terminals"], {})
-            self.assertEqual(migrated["workspaces"][workspace]["path"], str(base))
+            self.assertIn("cannot be upgraded directly", result.stderr)
+            self.assertIn("release notes", result.stderr.lower())
+            self.assertEqual((index.read_bytes(), layout.read_bytes()), before)
 
     def test_persistent_terminal_states(self):
         def fixture(probe):

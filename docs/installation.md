@@ -336,24 +336,6 @@ renorm manage doctor --recheck
 `--recheck` ignores cached behavioural probes. Probe failures are bounded and
 transient failures are not retained as stable incompatibilities.
 
-## Explicit legacy migration
-
-Ordinary install, upgrade and deployment reject a legacy v1 dependency
-configuration. Back up the configuration and state directories, review the
-migration, then opt in explicitly:
-
-```sh
-renorm manage deploy --migrate-legacy --dry-run
-renorm manage deploy --migrate-legacy
-# Published/managed installations:
-renorm manage upgrade --migrate-legacy
-```
-
-The migration writes configuration v2 only as part of the reviewed transaction.
-Direct upgrades from v0.1.0 and cross-format rollback are unsupported. Use the
-explicit deployment or upgrade migration command with the candidate artifact.
-Direct checkout deployment reconciles the runtime transactionally.
-
 ## Dependency choices
 
 ### Presets
@@ -412,10 +394,9 @@ compilation databases. This includes Xcode or Homebrew LLVM on macOS and
 versioned system executables on Ubuntu. An explicit Private choice keeps clangd
 on the Mason backend.
 
-Legacy RenormTerm-owned Shared releases may exist under `~/.local/opt/<tool>/`
-or `~/.local/opt/renormterm/<tool>/`. RenormTerm discovers and uses them but
-never updates, relocates or removes them. The one-time legacy migration
-preserves compatible Shared policies as explicit overrides.
+Legacy RenormTerm-owned Shared releases may remain under `~/.local/opt/<tool>/`
+or `~/.local/opt/renormterm/<tool>/`. RenormTerm never updates, relocates or
+removes them.
 
 The [compatibility manifest](../deps/compatibility.json) lists required
 interfaces and minimum versions. The [release manifest](../deps/tools.json)

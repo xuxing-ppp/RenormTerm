@@ -2151,10 +2151,6 @@ def install(options, refresh=(), drop=(), prune_mason=None):
                     hook = install_bash_hook(rollback)
             if hook:
                 info["bash_hook"] = hook
-        if not managed and scope is None and host.MANAGED:
-            control = manager()
-            if control.store.exists():
-                control.migrate()
         manifest_data = (json.dumps(info, indent=2) + "\n").encode()
         if token_data:
             token_data["manifest"] = hashlib.sha256(manifest_data).hexdigest()
@@ -2167,13 +2163,6 @@ def install(options, refresh=(), drop=(), prune_mason=None):
         rollback.pop_all()
     if managed:
         renorm_managed.recover(application)
-        if scope is None and host.MANAGED:
-            control = manager()
-            if control.store.exists():
-                try:
-                    control.migrate()
-                except (OSError, RuntimeError) as error:
-                    print(f"Deployment completed. Project record migration deferred: {error}", file=sys.stderr)
     elif temp is not None:
         try:
             shutil.rmtree(temp)

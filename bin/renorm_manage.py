@@ -28,7 +28,6 @@ import renorm_title
 import renorm_display as display
 import renorm_prompt
 import renorm_process as process_state
-import renorm_test
 
 
 SSH_KEYS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "SSH_AUTH_SOCK")
@@ -159,11 +158,9 @@ class Manager:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
-                if self.index.is_symlink():
-                    raise ValueError("Index is a symlink")
-                data = json.loads(self.index.read_text()) if self.index.exists() else {}
-                if self.index.exists() and data.get("version") not in (2, 3):
-                    raise ValueError("Unsupported project index version")
+                data = renorm_managed.read_project_index(self.index)
+                if data is None:
+                    data = {}
                 data.setdefault("workspaces", {})
                 data.setdefault("terminals", {})
                 for name, record in data["workspaces"].items():
@@ -173,8 +170,11 @@ class Manager:
                     if (not self.valid_identifier(identifier) or record["workspace"] not in data["workspaces"]
                             or not isinstance(record["name"], str) or not isinstance(record["created"], int)):
                         raise ValueError("Invalid terminal record")
+            except renorm_managed.LegacyProjectIndex as error:
+                import renorm_config
+                raise RuntimeError(renorm_config.legacy_error()) from error
             except (ValueError, AttributeError, KeyError, TypeError) as error:
-                raise RuntimeError(f"Invalid management index: {self.index}") from error
+                raise RuntimeError(f"Invalid management index: {self.index}: {error}") from error
             yield data
             if write:
                 self.write_index(data)
@@ -210,45 +210,12 @@ class Manager:
         self.write_file(path, json.dumps(value) + "\n")
 
     def write_index(self, data):
-        data["version"] = 3
+        data["version"] = renorm_managed.INDEX_VERSION
         self.write_json(self.index, data)
 
     @staticmethod
     def valid_identifier(identifier):
         return bool(re.fullmatch("[0-9a-f]{32}", identifier))
-
-    def migration_allowed(self):
-        """Only the active deployment may rewrite incompatible project records."""
-        if renorm_test.current():
-            return True
-        manifest = self.app.manifest() if hasattr(self.app, "manifest") else {}
-        return not manifest or manifest.get("root") == str(self.app.ROOT)
-
-    def migrate(self):
-        existed = self.index.exists()
-        with self.locked() as data:
-            if data.get("version") == 3:
-                return
-            if not self.migration_allowed():
-                raise RuntimeError("Open this project from the active RenormTerm deployment")
-            if not existed:
-                self.write_index(data)
-                return
-            if data.get("version") != 2:
-                raise RuntimeError("Unsupported project index version")
-            stopped = set(data["terminals"])
-            data["terminals"] = {}
-            for name in data["workspaces"]:
-                layout = self.path(name) / "layout.json"
-                if not layout.is_file() or layout.is_symlink():
-                    continue
-                try:
-                    previous = self.read_json(layout)
-                except (OSError, ValueError, UnicodeError):
-                    continue
-                if isinstance(previous, dict):
-                    self.write_json(layout, self.file_layout(previous, stopped))
-            self.write_index(data)
 
     @staticmethod
     def workspace_name(path):
@@ -543,16 +510,10 @@ class Manager:
         return result, unknown
 
     def terminals(self, workspace=None):
-        try:
-            data = self.read_json(self.index) or {}
-        except (OSError, ValueError, UnicodeError):
-            return []
-        if data.get("version") != 3:
-            self.migrate()
-            return self.terminals(workspace)
-        records = sorted(data.get("terminals", {}).items(), key=lambda item: item[1]["created"])
-        if workspace is not None:
-            records = [(key, row) for key, row in records if row["workspace"] == workspace]
+        with self.locked() as data:
+            records = sorted(data["terminals"].items(), key=lambda item: item[1]["created"])
+            if workspace is not None:
+                records = [(key, row) for key, row in records if row["workspace"] == workspace]
         if not records:
             return []
         if not self.tmux_available():
@@ -566,7 +527,6 @@ class Manager:
             with self.locked(write=True) as data:
                 for identifier in dead:
                     data["terminals"].pop(identifier, None)
-                self.write_index(data)
             return self.terminals(workspace)
         return [dict(record, id=identifier, available=True) for identifier, record in records]
 
@@ -579,7 +539,6 @@ class Manager:
 
     def project_for(self, directory, opening=False):
         path = self.project_path(directory, opening)
-        self.migrate()
         self.discover()
         with self.locked() as data:
             names = [name for name, record in data["workspaces"].items()
@@ -925,7 +884,6 @@ class Manager:
             return name in data["workspaces"]
 
     def workspaces(self, *, all=False):
-        self.migrate()
         self.discover()
         with self.locked(write=True) as data:
             have_terminals = bool(data["terminals"])

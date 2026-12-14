@@ -850,6 +850,8 @@ def validate_startup(app, config=None, *, command=None, recheck=False,
             raise RuntimeError(
                 "The RenormTerm configuration is missing but installation state remains. "
                 "Restore config.json before opening a workspace.")
+    if config is not None and renorm_config.legacy_evidence(app):
+        raise RuntimeError(renorm_config.legacy_error())
     if config is None:
         config = catalog.default_config()
     snapshot = renorm_config.snapshot(app)

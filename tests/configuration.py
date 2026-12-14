@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Feature catalog, configuration migration and optional dependency checks."""
+"""Feature catalog, configuration loading and optional dependency checks."""
 
 import json
 import os
@@ -457,7 +457,7 @@ class ConfigurationTests(unittest.TestCase):
         self.catalog = Catalog(ROOT)
 
     def test_fresh_configuration_is_minimal_and_is_not_written_by_planning(self):
-        config, source = renorm_config.load_or_migrate(self.app, self.catalog, "linux")
+        config, source = renorm_config.load_or_default(self.app, self.catalog, "linux")
         self.assertEqual(source, "default")
         self.assertEqual(config["version"], 2)
         self.assertEqual(config["preset"], "minimal")
@@ -474,8 +474,86 @@ class ConfigurationTests(unittest.TestCase):
             "version": 1, "preset": "minimal", "features": {},
             "languages": {}, "dependencies": {"default": "auto", "overrides": {}},
             "retain": [], "python": {"mode": "auto", "path": None}}))
+        with self.assertRaises(RuntimeError) as caught:
+            renorm_config.load_or_default(self.app, self.catalog, "linux")
+        message = str(caught.exception)
+        self.assertIn("incompatible format", message.lower())
+        self.assertIn("cannot be upgraded directly", message)
+        self.assertIn("Uninstall RenormTerm", message)
+        self.assertIn("back up and move aside", message.lower())
+        self.assertIn("or remove it", message.lower())
+        self.assertIn("release notes", message.lower())
+        self.assertNotIn("v0.1.0", message)
+        self.assertNotIn("installation.md", message)
+
+    def test_legacy_ownership_evidence_without_config_is_rejected_without_changes(self):
+        evidence = self.app.STATE / "dependencies.json"
+        evidence.parent.mkdir(parents=True)
+        evidence.write_text('{"preserve": true}')
+        before = evidence.read_bytes()
         with self.assertRaisesRegex(RuntimeError, "cannot be upgraded directly"):
-            renorm_config.load_or_migrate(self.app, self.catalog, "linux")
+            renorm_config.load_or_default(self.app, self.catalog, "linux")
+        self.assertEqual(evidence.read_bytes(), before)
+
+    def test_legacy_recovery_index_without_config_is_rejected_without_changes(self):
+        index = self.app.STATE / "managed/index.json"
+        index.parent.mkdir(parents=True)
+        index.write_text(json.dumps({"version": 2, "workspaces": {}, "terminals": {}}))
+        before = index.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "cannot be upgraded directly"):
+            renorm_config.load_or_default(self.app, self.catalog, "linux")
+        self.assertEqual(index.read_bytes(), before)
+
+    def test_valid_current_config_does_not_conceal_legacy_recovery_index(self):
+        config_path(self.app).parent.mkdir(parents=True)
+        save(self.app, self.catalog.default_config())
+        index = self.app.STATE / "managed/index.json"
+        index.parent.mkdir(parents=True)
+        index.write_text(json.dumps({"version": 2, "workspaces": {}, "terminals": {}}))
+        config_before = config_path(self.app).read_bytes()
+        index_before = index.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "cannot be upgraded directly"):
+            renorm_config.load_or_default(self.app, self.catalog, "linux")
+        self.assertEqual(config_path(self.app).read_bytes(), config_before)
+        self.assertEqual(index.read_bytes(), index_before)
+
+    def test_malformed_or_unsafe_recovery_index_is_not_classified_as_legacy(self):
+        config_path(self.app).parent.mkdir(parents=True)
+        save(self.app, self.catalog.default_config())
+        index = self.app.STATE / "managed/index.json"
+        index.parent.mkdir(parents=True)
+        cases = {
+            "malformed": b"{broken",
+            "future": json.dumps({"version": 4, "workspaces": {}, "terminals": {}}).encode(),
+        }
+        for label, content in cases.items():
+            with self.subTest(label=label):
+                index.write_bytes(content)
+                with self.assertRaises(RuntimeError) as caught:
+                    renorm_config.load_or_default(self.app, self.catalog, "linux")
+                message = str(caught.exception)
+                self.assertIn("Invalid RenormTerm recovery index", message)
+                self.assertNotIn("cannot be upgraded directly", message)
+                self.assertEqual(index.read_bytes(), content)
+        index.unlink()
+        target = self.app.STATE / "managed/current.json"
+        target.write_text(json.dumps({"version": 3, "workspaces": {}, "terminals": {}}))
+        index.symlink_to(target)
+        with self.assertRaisesRegex(RuntimeError, "Invalid RenormTerm recovery index"):
+            renorm_config.load_or_default(self.app, self.catalog, "linux")
+        self.assertTrue(index.is_symlink())
+
+    def test_current_config_and_recovery_index_load_without_changes(self):
+        config_path(self.app).parent.mkdir(parents=True)
+        save(self.app, self.catalog.default_config())
+        index = self.app.STATE / "managed/index.json"
+        index.parent.mkdir(parents=True)
+        index.write_text(json.dumps({"version": 3, "workspaces": {}, "terminals": {}}))
+        before = (config_path(self.app).read_bytes(), index.read_bytes())
+        config, source = renorm_config.load_or_default(self.app, self.catalog, "linux")
+        self.assertEqual(source, "existing")
+        self.assertEqual(config["version"], 2)
+        self.assertEqual((config_path(self.app).read_bytes(), index.read_bytes()), before)
 
     def test_policy_validation_accepts_only_shared_and_private(self):
         for policy in ("auto", "manual", "invalid"):
@@ -508,7 +586,7 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_existing_config_is_not_replaced_by_a_new_default(self):
         save(self.app, self.catalog.preset_config("full"))
-        config, source = renorm_config.load_or_migrate(self.app, self.catalog, "linux")
+        config, source = renorm_config.load_or_default(self.app, self.catalog, "linux")
         self.assertEqual(source, "existing")
         self.assertEqual(config["preset"], "full")
         options = SimpleNamespace(preset=None, feature=[], language=[], component=[],

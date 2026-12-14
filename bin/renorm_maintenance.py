@@ -77,7 +77,7 @@ class Context:
         self.catalog = self.deps.catalog
         self.platform = "darwin" if app.host.DARWIN else "linux"
         if config is None:
-            self.config, self.config_source = renorm_config.load_or_migrate(
+            self.config, self.config_source = renorm_config.load_or_default(
                 app, self.catalog, self.platform)
         else:
             self.config, self.config_source = config, "staged"
@@ -170,7 +170,7 @@ def python_status(app, config=None):
     config_path = renorm_config.config_path(app)
     if config is None:
         try:
-            config, _ = renorm_config.load_or_migrate(app)
+            config, _ = renorm_config.load_or_default(app)
         except (OSError, RuntimeError, AttributeError):
             config = None
     selection = (config or {}).get("python", {"mode": "auto", "path": None})
@@ -229,7 +229,7 @@ def python_status(app, config=None):
 def set_python(app, value, dry_run=False):
     """Validate and persist Auto or an explicit interpreter path."""
     catalog = renorm_config.Catalog(app.ROOT)
-    config, _ = renorm_config.load_or_migrate(app, catalog)
+    config, _ = renorm_config.load_or_default(app, catalog)
     recorded = None
     try:
         recorded = app.manifest().get("python")
@@ -372,7 +372,7 @@ def _inventory(context, base_config, report=None, *, names=None):
     active_config = context.config
     if base_config is None:
         try:
-            base_config, _source = renorm_config.load_or_migrate(
+            base_config, _source = renorm_config.load_or_default(
                 app, context.catalog, context.platform)
         except (OSError, RuntimeError, AttributeError):
             base_config = active_config
@@ -1739,7 +1739,7 @@ def plan_package_uninstall(app, name, config=None, installation=None):
     provider remains compatible after the removal.
     """
     context = Context(app, config)
-    base = renorm_config.load_or_migrate(app, context.catalog, context.platform)[0]
+    base = renorm_config.load_or_default(app, context.catalog, context.platform)[0]
     if config is None:
         config = base
     staged = _config_copy(config)
@@ -2842,7 +2842,7 @@ def apply_package_uninstall(app, plan):
 def plan_package_repair(app, names, config=None, *, install_missing=False, activate=False):
     """Plan an explicit package install, redeploy or readiness repair."""
     context = Context(app, config)
-    report = inventory(app, context.config, base_config=renorm_config.load_or_migrate(
+    report = inventory(app, context.config, base_config=renorm_config.load_or_default(
         app, context.catalog, context.platform)[0])
     deps = context.deps
     items, errors = [], []

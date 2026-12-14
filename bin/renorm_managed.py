@@ -20,6 +20,29 @@ JOURNAL = "application-activation.json"
 INDEX_VERSION = 3
 
 
+class LegacyProjectIndex(ValueError):
+    """The project index uses an unsupported historical format."""
+
+
+def read_project_index(path):
+    """Read and version-check the project index without modifying it."""
+    path = Path(path)
+    if path.is_symlink():
+        raise ValueError("Project index is a symlink")
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    if not isinstance(data, dict):
+        raise ValueError("Project index must be a JSON object")
+    version = data.get("version")
+    if version != INDEX_VERSION:
+        if isinstance(version, int) and not isinstance(version, bool) and 1 <= version < INDEX_VERSION:
+            raise LegacyProjectIndex(f"Unsupported historical project index version: {version}")
+        raise ValueError("Unsupported project index version")
+    return data
+
+
 def private_directory(path, *, create=False):
     if create:
         path.mkdir(mode=0o700, exist_ok=True)
