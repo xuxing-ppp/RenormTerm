@@ -936,7 +936,8 @@ class OptionalDependencyTests(unittest.TestCase):
                     manifest = json.loads(manifest_path.read_text())
                     self.assertEqual(manifest["application_owner"], "renormterm")
                     version_root = Path(manifest["root"])
-                    self.assertEqual(version_root.parent, data_home / "renormterm-app/versions")
+                    self.assertEqual(version_root.parent,
+                                     (data_home / "renormterm-app/versions").resolve())
                     self.assertEqual(version_root.name, manifest["artifact_id"])
                     entry = home / ".local/bin/renorm"
                     self.assertTrue(entry.is_symlink())
@@ -950,7 +951,10 @@ class OptionalDependencyTests(unittest.TestCase):
                     self.assertTrue({"selected", "verified", "releases"} <= set(deps_data))
                     self.assertTrue((runtime / "lazy").is_dir())
                     self.assertTrue((runtime / "site").is_dir())
-                    for name in catalog.core:
+                    unsupported = ({"gio", "systemctl", "systemd-run"}
+                                   if sys.platform == "darwin" else set())
+                    platform_core = [name for name in catalog.core if name not in unsupported]
+                    for name in platform_core:
                         command = runtime / "commands" / name
                         self.assertTrue(command.is_file() and not command.is_symlink(),
                                         f"missing applied binding: {name}")
@@ -968,7 +972,7 @@ class OptionalDependencyTests(unittest.TestCase):
                     self.assertTrue(statuses, "doctor did not publish validation evidence")
                     status = json.loads(max(statuses, key=lambda path: path.stat().st_mtime_ns).read_text())
                     self.assertEqual(status.get("status"), "ok")
-                    for name in catalog.core:
+                    for name in platform_core:
                         tool = (status.get("tools") or {}).get(name)
                         self.assertIsNotNone(tool, f"core binding missing from validation: {name}")
                         self.assertTrue(tool.get("ok"), (name, tool))

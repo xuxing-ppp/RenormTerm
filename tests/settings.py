@@ -605,6 +605,14 @@ class SettingsUITests(unittest.TestCase):
             os.write(fd, b"q")
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
+                # Drain the pending redraw so the child cannot block on a full
+                # PTY before it processes the key.
+                while select.select([fd], [], [], 0)[0]:
+                    try:
+                        if not os.read(fd, 65536):
+                            break
+                    except OSError:
+                        break
                 pid, status = os.waitpid(child, os.WNOHANG)
                 if pid:
                     break

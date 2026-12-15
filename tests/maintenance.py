@@ -34,6 +34,8 @@ import renorm_platform
 import renorm_validation
 from renorm_config import Catalog
 
+import fixture_host
+
 
 def load_app():
     loader = SourceFileLoader("renorm_maintenance_fixture", str(ROOT / "bin/renorm"))
@@ -126,6 +128,7 @@ class MaintenanceTests(unittest.TestCase):
             editor_check=lambda *args, **kwargs: None,
         )
         self.real_editor_check = self.app.editor_check
+        fixture_host.isolate(self, self.base / "home/.local/bin")
         self.patch.start()
         self.addCleanup(self.patch.stop)
         self.stdout = patch("sys.stdout", new=io.StringIO())
@@ -779,6 +782,10 @@ class MaintenanceTests(unittest.TestCase):
         self.save_config()
         shared = fake_tool(self.app.ENTRY.parent / "git", version="git version 2.53.0")
         self.selection({"git": str(shared)})
+        wrapper = self.app.RUNTIME_DATA / "commands/git"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text(renorm_deps.command_script("git", str(shared)))
+        wrapper.chmod(0o755)
         self.deps().candidate_evidence("git", shared, probe=True)
         record = maintenance.inventory(self.app)["by_name"]["git"]
         self.assertEqual(record["source"], "system")

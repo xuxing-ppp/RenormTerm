@@ -144,6 +144,20 @@ assert termios.tcgetattr(0) == previous
             self.assertEqual((target / "absolute").read_text(), "test")
             self.assertEqual((target / "relative").resolve(), (target / "tool").resolve())
 
+    def test_runtime_copy_accepts_symlinked_destination_ancestors(self):
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            real = base / "real"
+            real.mkdir()
+            linked = base / "linked"
+            linked.symlink_to(real, target_is_directory=True)
+            source = base / "deployed"
+            source.mkdir()
+            (source / "tool").write_text("installed")
+            (source / "absolute").symlink_to(source / "tool")
+            copy_runtime(source, linked / "copy")
+            self.assertEqual((linked / "copy/absolute").read_text(), "installed")
+
     def test_runtime_copy_rejects_links_escaping_the_runtime(self):
         with TemporaryDirectory() as folder:
             source = Path(folder) / "deployed"

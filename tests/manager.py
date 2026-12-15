@@ -35,6 +35,8 @@ import renorm_platform
 import renorm_settings_ui
 import renorm_validation
 
+import fixture_host
+
 
 def load_app():
     loader = SourceFileLoader("renorm_manager_fixture", str(ROOT / "bin/renorm"))
@@ -195,6 +197,7 @@ class ManagerTests(unittest.TestCase):
         )
         self.patch.start()
         self.addCleanup(self.patch.stop)
+        fixture_host.isolate(self, self.base / "home/.local/bin")
         self.app.STATE.mkdir(parents=True, exist_ok=True)
         self.catalog = renorm_config.Catalog(ROOT)
         renorm_config.save(self.app, self.catalog.default_config())

@@ -14,10 +14,9 @@ local context = assert(vim.env.RENORM_VALIDATION_CONTEXT,
   "the feature fixture requires the pre-init validation context")
 local status_path = assert(vim.env.RENORM_STATE) .. "/validation/" .. context .. ".json"
 local data_dir = assert(vim.env.RENORM_DATA)
-local approved = {}
-for _, name in ipairs({ "ruff", "taplo" }) do
-  approved[name] = data_dir .. "/mason/bin/" .. name
-end
+local bindings = assert(vim.env.RENORM_TEST_BINDINGS,
+  "the feature fixture requires the selected execution bindings")
+local approved = vim.json.decode(bindings)
 local serial = 0
 
 local function base_config()

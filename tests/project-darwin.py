@@ -8,6 +8,7 @@ import errno
 import fcntl
 import importlib.machinery
 import importlib.util
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,7 +39,30 @@ def load_app():
     return app
 
 
+def deployed_overrides():
+    """Reuse the installed Provider preferences instead of a second policy."""
+    previous = os.environ
+    root = Path(previous.get("RENORM_ORIGINAL_XDG_CONFIG_HOME")
+                or previous.get("XDG_CONFIG_HOME")
+                or Path(previous.get("HOME", Path.home())) / ".config")
+    try:
+        return ((json.loads((root / "renormterm/config.json").read_text())
+                 .get("dependencies") or {}).get("overrides") or {})
+    except (OSError, ValueError):
+        return {}
+
+
+def deployed_dependencies():
+    """Locate the installed ownership records for the copied Private runtime."""
+    previous = os.environ
+    root = Path(previous.get("RENORM_ORIGINAL_XDG_STATE_HOME")
+                or previous.get("XDG_STATE_HOME")
+                or Path(previous.get("HOME", Path.home())) / ".local/state")
+    return root / "renormterm/dependencies.json"
+
+
 def smoke(base, runtime, stack, ssh_config=None, preview_only=False, sync_only=False):
+    overrides, dependencies = deployed_overrides(), deployed_dependencies()
     env = {key: value for key, value in os.environ.items() if not key.startswith(("XDG_", "ZELLIJ", "TMUX", "RENORM_"))}
     env.update({f"XDG_{key}_HOME": str(base / key.lower()) for key in ("CONFIG", "DATA", "STATE", "CACHE")})
     env.update(XDG_RUNTIME_DIR=str(base / "run"), TMPDIR=str(base), TERM="xterm-256color",
@@ -52,15 +76,23 @@ def smoke(base, runtime, stack, ssh_config=None, preview_only=False, sync_only=F
     app = load_app()
     copy_runtime(runtime, app.RUNTIME_DATA)
     app.RUNTIME.mkdir(mode=0o700)
+    # A runtime without configuration is treated as a legacy installation, so
+    # write the authoritative default with the installed Provider preferences.
+    config = renorm_config.Catalog(app.ROOT).default_config()
+    config["dependencies"]["overrides"].update(overrides)
     if preview_only or sync_only:
-        catalog = renorm_config.Catalog(app.ROOT)
-        config = catalog.default_config()
         for feature in ("pdf_preview", "image_preview", "typst_static_preview",
                         "typst_preview", "document_preview"):
             config["features"][feature] = True
         config["languages"]["typst"]["lsp"] = False
         config["languages"]["typst"]["formatter"] = False
-        renorm_config.save(app, config)
+    renorm_config.save(app, config)
+    app.STATE.mkdir(mode=0o700, parents=True)
+    try:
+        shutil.copyfile(dependencies, app.STATE / "dependencies.json")
+        (app.STATE / "dependencies.json").chmod(0o600)
+    except OSError:
+        pass
     fixtures = [base / "project-a", base / "project-b"]
     for folder in fixtures:
         folder.mkdir()

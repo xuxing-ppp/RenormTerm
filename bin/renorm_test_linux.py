@@ -248,7 +248,7 @@ def copy_runtime(source, destination):
         copy.unlink()
         copy.write_text("{}\n")
     for relative in links:
-        if not (destination / relative).resolve(strict=True).is_relative_to(destination):
+        if not (destination / relative).resolve(strict=True).is_relative_to(resolved_destination):
             raise RuntimeError(f"Copied symlink escapes the test runtime: {relative}")
 
     # RenormTerm command wrappers use relative paths for private tools. Refuse
