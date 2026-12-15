@@ -426,10 +426,11 @@ default:
   unused Private packages. Disposable resources start selected; package copies
   never do. In-use packages, pending transactions, unverifiable ownership
   evidence and Shared installations are protected.
-- **Application** shows current and previous deployment information and
-  consolidates **Application Upgrade**, **Application Rollback** and external
-  **Uninstall** guidance. Application switching and uninstall run from an
-  external terminal outside active workspaces.
+- **Application** is a static information page showing current and previous
+  deployment information and the shared external-terminal guidance with
+  **Upgrade**, **Rollback** and **Uninstall** descriptions and dry-run/execution
+  commands. Application switching and uninstall run from an external terminal
+  outside active workspaces.
 
 Configuration changes are staged. Use the visible **Review & Apply** action or
 press `a` to inspect a structured summary of enabled/disabled features,

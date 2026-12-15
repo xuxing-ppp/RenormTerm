@@ -2051,41 +2051,44 @@ class ManagerUI:
         if previous:
             pairs.append(("Previous", previous))
         blocks = [
-            self._block("section", text="Application"),
             self._block("kv_grid", groups=[{"title": "Deployment", "pairs": pairs}]),
+            self._block("blank"),
+            self._block("section", text="Application Lifecycle"),
+            self._block("note", text="Close all RenormTerm workspaces and persistent "
+                                     "terminals first; active work blocks these operations. "
+                                     "Review and run the commands from an external terminal."),
         ]
         if owner == "renormterm":
             blocks.extend([
                 self._block("blank"),
-                self._block("section", text="Application Lifecycle"),
-                self._block("note", text="Close all RenormTerm workspaces and persistent "
-                                         "terminals, then review and run application switching "
-                                         "from an external terminal."),
-                self._block("action", label="Application Upgrade", action="application-lifecycle",
-                            sub="upgrade", detail="Review and apply from an external terminal."),
-                self._block("action", label="Application Rollback", action="application-lifecycle",
-                            sub="rollback",
-                            detail="Restore the previous compatible application from an external terminal."),
+                self._block("text", text="Upgrade", role="title"),
+                self._block("note", text="Replace the current application with a newer "
+                                         "verified artifact."),
+                self._block("text", text="  renorm manage upgrade --dry-run"),
+                self._block("text", text="  renorm manage upgrade"),
+                self._block("blank"),
+                self._block("text", text="Rollback", role="title"),
+                self._block("note", text="Restore the previous compatible managed application."),
             ])
             if not previous:
                 blocks.append(self._block(
                     "note", text="No previous managed application is recorded yet, so rollback "
                                  "is unavailable."))
-        else:
             blocks.extend([
-                self._block("blank"),
-                self._block("note", text="Application Upgrade and Application Rollback require "
-                                         "a managed RenormTerm deployment. A checkout deployment "
-                                         "updates through Git and scripts/deploy-local.sh."),
+                self._block("text", text="  renorm manage rollback --dry-run"),
+                self._block("text", text="  renorm manage rollback"),
             ])
+        else:
+            blocks.append(self._block(
+                "note", text="Application Upgrade and Application Rollback require a managed "
+                             "RenormTerm deployment. A checkout deployment updates through Git "
+                             "and scripts/deploy-local.sh."))
         blocks.extend([
             self._block("blank"),
-            self._block("section", text="External Uninstall"),
+            self._block("text", text="Uninstall", role="title"),
             self._block("note", text="Full uninstall removes the deployment links, private "
                                      "runtime, caches, editor state, recovery data, user "
                                      "configuration and ownership records."),
-            self._block("note", text="Close all RenormTerm workspaces, then review and run "
-                                     "the uninstall from an external terminal:"),
             self._block("text", text="  renorm manage uninstall --dry-run"),
             self._block("text", text="  renorm manage uninstall"),
             self._block("note", text="Remove individual packages in Packages. Clean Up keeps "
@@ -2664,12 +2667,13 @@ class ManagerUI:
             hints = ("↑↓ Move   Enter Select   Tab/Shift-Tab Section   r Run Again   "
                      "Esc Nav   q Close")
         elif self.section[1] == "application":
-            hints = ("↑↓ Move   Enter Select   Tab/Shift-Tab Section   "
-                     "Esc Nav   q Close")
+            hints = "↑↓ Scroll   Tab/Shift-Tab Section   Esc Nav   q Close"
         else:
             hints = ("↑↓ Move   Space Select   Enter Review   Tab/Shift-Tab Section   "
                      "Esc Nav   q Close")
-        if self.focus == "content" and not any(row.get("payload") for row in blocks):
+        if (self.focus == "content"
+                and self.section != ("maintenance", "application")
+                and not any(row.get("payload") for row in blocks)):
             hints = "↑↓ Scroll   " + ("Esc Back   " if self.detail is not None else "Esc Nav   ") + "q Close"
         if not self._wide(width):
             short = {
@@ -2685,8 +2689,7 @@ class ManagerUI:
             elif self.detail is not None:
                 short = "↑↓ Move  Enter  Esc  q"
             elif self.section[1] == "application":
-                short = ("↑↓ Enter  Tab  Esc  q"
-                         if any(row.get("payload") for row in blocks) else "Esc Nav  q")
+                short = "↑↓ Scroll  Tab  Esc Nav  q"
             hints = short
         if (not self._package_editing
                 and self.section != ("maintenance", "application")):
@@ -3037,18 +3040,6 @@ class ManagerUI:
                 self._run_diagnostics()
         elif action == "maintenance-action":
             self._maintenance_action(payload["sub"])
-        elif action == "application-lifecycle":
-            if payload.get("sub") == "rollback":
-                title = "Application rollback"
-                command = "renorm manage rollback --dry-run"
-            else:
-                title = "Application upgrade"
-                command = "renorm manage upgrade --dry-run"
-            self._text_view(title, [
-                ("body", "Close RenormTerm workspaces and persistent terminals, then use an external terminal."),
-                ("body", command),
-                ("body", "Remove --dry-run to apply the reviewed switch."),
-            ])
         elif action == "diagnostics-output":
             self._show_diagnostics_output()
         elif action == "diagnostics-recheck":

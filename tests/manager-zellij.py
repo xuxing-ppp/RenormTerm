@@ -577,11 +577,11 @@ class ManagerZellijTests(unittest.TestCase):
 
         self._key(pane, 9)
         self.assertTrue(self.wait_for(
-            lambda: "External Uninstall" in self._screen_text(pane), timeout=10),
+            lambda: "Application Lifecycle" in self._screen_text(pane), timeout=10),
             self._screen_text(pane))
         screen = self._screen_text(pane)
-        # Application Uninstall is deliberately external; Manager must point at
-        # the authoritative commands instead of running it inside a workspace.
+        # Application is a static information page pointing at the authoritative
+        # external-terminal commands instead of running them inside a workspace.
         self.assertIn("renorm manage uninstall --dry-run", screen)
         self.assertIn("renorm manage uninstall", screen)
         self.assertNotIn("Loading…", screen)
@@ -589,7 +589,7 @@ class ManagerZellijTests(unittest.TestCase):
 
         self._key(pane, 9)
         self.assertTrue(self.wait_for(
-            lambda: "External Uninstall" not in self._screen_text(pane), timeout=5),
+            lambda: "Application Lifecycle" not in self._screen_text(pane), timeout=5),
             self._screen_text(pane))
 
     def test_settings_pane_focus_duplicate_and_close(self):

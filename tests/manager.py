@@ -797,26 +797,55 @@ Keep manually installed Mason packages: ruff
         ui.deployment = {"owner": "renormterm", "root": "/app"}
         with patch.object(renorm_managed, "previous_label", return_value="0.1.0 (prev)"):
             blocks = ui._maintenance_application_blocks()
-        text = "\n".join(block.get("text", "") for block in blocks)
         details = next(block for block in blocks if block.get("type") == "kv_grid")
         pairs = dict(details["groups"][0]["pairs"])
         self.assertEqual(pairs["Previous"], "0.1.0 (prev)")
-        self.assertIn("renorm manage uninstall --dry-run", text)
-        self.assertIn("renorm manage uninstall", text)
-        upgrade = next(block for block in blocks
-                       if block.get("label") == "Application Upgrade")
-        rollback = next(block for block in blocks
-                        if block.get("label") == "Application Rollback")
-        self.assertNotEqual(ui._block_id(upgrade), ui._block_id(rollback))
-        self.assertEqual(upgrade["payload"]["sub"], "upgrade")
-        self.assertEqual(rollback["payload"]["sub"], "rollback")
-        with patch.object(ui, "_text_view") as view:
-            ui._run_action(upgrade["payload"])
-            ui._run_action(rollback["payload"])
-        self.assertEqual(view.call_args_list[0].args[0], "Application upgrade")
-        self.assertIn("renorm manage upgrade --dry-run", view.call_args_list[0].args[1][1][1])
-        self.assertEqual(view.call_args_list[1].args[0], "Application rollback")
-        self.assertIn("renorm manage rollback --dry-run", view.call_args_list[1].args[1][1][1])
+        sections = [block.get("text") for block in blocks
+                    if block.get("type") == "section"]
+        self.assertEqual(sections, ["Application Lifecycle"])
+        text_blocks = [block.get("text", "") for block in blocks
+                       if block.get("type") == "text"]
+        for heading in ("Upgrade", "Rollback", "Uninstall"):
+            self.assertIn(heading, text_blocks)
+        for command in (
+            "renorm manage upgrade --dry-run",
+            "renorm manage upgrade",
+            "renorm manage rollback --dry-run",
+            "renorm manage rollback",
+            "renorm manage uninstall --dry-run",
+            "renorm manage uninstall",
+        ):
+            self.assertIn("  " + command, text_blocks)
+        notes = [block.get("text", "") for block in blocks
+                 if block.get("type") == "note"]
+        self.assertEqual(sum("external terminal" in note for note in notes), 1)
+        self.assertEqual(sum("persistent terminals" in note for note in notes), 1)
+        self.assertIn("Replace the current application with a newer verified artifact.",
+                      notes)
+        self.assertIn("Restore the previous compatible managed application.", notes)
+        self.assertIn("Full uninstall removes the deployment links, private runtime, "
+                      "caches, editor state, recovery data, user configuration and "
+                      "ownership records.", notes)
+        self.assertIn("Remove individual packages in Packages. Clean Up keeps routine "
+                      "storage maintenance inside Manager.", notes)
+        self.assertFalse(any(block.get("payload") for block in blocks))
+        self.assertFalse(any(block.get("type") == "action" for block in blocks))
+
+    def test_application_page_explains_unavailable_rollback(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.section = ("maintenance", "application")
+        ui.deployment = {"owner": "renormterm", "root": "/app"}
+        with patch.object(renorm_managed, "previous_label", return_value=None):
+            blocks = ui._maintenance_application_blocks()
+        details = next(block for block in blocks if block.get("type") == "kv_grid")
+        self.assertNotIn("Previous", dict(details["groups"][0]["pairs"]))
+        text = "\n".join(block.get("text", "") for block in blocks)
+        self.assertIn("No previous managed application is recorded yet, so rollback "
+                      "is unavailable.", text)
+        self.assertIn("renorm manage rollback --dry-run", text)
+        self.assertIn("renorm manage rollback", text)
 
     def test_diagnostics_uses_authoritative_status_and_lock_guidance(self):
         from renorm_manager_ui import ManagerUI
@@ -849,29 +878,27 @@ Keep manually installed Mason packages: ruff
                                                            [row[0] for row in rows]))
         self.assertNotIn("Optional dependencies", text)
 
-    def test_application_footer_hints_match_actions_and_hidden_review_button(self):
+    def test_application_footer_hints_match_static_page_and_hidden_review_button(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
         ui.section = ("maintenance", "application")
         ui.focus = "content"
-        blocks = [
-            ui._block("action", label="Application Upgrade",
-                      action="application-lifecycle", sub="upgrade"),
-            ui._block("action", label="Application Rollback",
-                      action="application-lifecycle", sub="rollback"),
-        ]
+        ui.deployment = {"owner": "renormterm", "root": "/app"}
+        with patch.object(renorm_managed, "previous_label", return_value="0.1.0 (prev)"):
+            blocks = ui._maintenance_application_blocks()
         shown = []
         ui._put = lambda y, x, text, role="body": shown.append(text)
         ui._draw_footer(20, 120, blocks)
         wide = shown[-1]
-        self.assertIn("Enter Select", wide)
+        self.assertIn("↑↓ Scroll", wide)
         self.assertIn("Tab/Shift-Tab Section", wide)
         self.assertIn("Esc Nav", wide)
+        self.assertNotIn("Enter Select", wide)
         self.assertNotIn("a Apply", wide)
         ui._draw_footer(20, 80, blocks)
         narrow = shown[-1]
-        self.assertEqual(narrow, "↑↓ Enter  Tab  Esc  q")
+        self.assertEqual(narrow, "↑↓ Scroll  Tab  Esc Nav  q")
         self.assertNotIn("a Apply", narrow)
         ui._review_action_hit = None
         shown.clear()
@@ -2489,9 +2516,12 @@ Keep manually installed Mason packages: ruff
         ui.deployment = {"owner": "checkout", "root": "/checkout"}
         blocks = ui._maintenance_application_blocks()
         text = "\n".join(block.get("text", "") for block in blocks)
+        self.assertIn("Application Lifecycle", text)
         self.assertIn("Application Upgrade and Application Rollback require", text)
         self.assertIn("renorm manage uninstall --dry-run", text)
         self.assertIn("renorm manage uninstall", text)
+        self.assertNotIn("renorm manage upgrade", text)
+        self.assertNotIn("renorm manage rollback", text)
         self.assertIn("external terminal", text)
         self.assertIn("Packages", text)
         self.assertIn("Clean Up", text)
@@ -4181,43 +4211,11 @@ Keep manually installed Mason packages: ruff
             ui._config_review()
         self.assertEqual(notice.call_args.args[0], "Configuration applied")
 
-    def test_application_upgrade_and_rollback_mouse_actions_are_independent(self):
-        import curses
-        from renorm_manager_ui import ManagerUI
-        ui = ManagerUI(self.app)
-        ui.session = None
-        ui.section = ("maintenance", "application")
-        ui.deployment = {"owner": "renormterm", "root": "/app"}
-        with patch.object(renorm_managed, "previous_label", return_value="0.1.0 (prev)"):
-            blocks = ui._maintenance_application_blocks()
-        upgrade = next(index for index, block in enumerate(blocks)
-                       if block.get("label") == "Application Upgrade")
-        rollback = next(index for index, block in enumerate(blocks)
-                        if block.get("label") == "Application Rollback")
-        ui._screen = FakeScreen()
-        ui.styles = {name: 0 for name in (
-            "body", "title", "hint", "error", "border", "selected",
-            "selected_warning", "warning", "success", "selected_title",
-            "button", "button_warning", "button_disabled", "configured")}
-        ui.views[ui._view_key()] = {"index": 0, "offset": 0}
-        ui._draw_blocks(0, 0, 80, 20, blocks)
-        upgrade_y = next(y for y, index in ui._row_positions.items() if index == upgrade)
-        rollback_y = next(y for y, index in ui._row_positions.items() if index == rollback)
-        with patch.object(ui, "_text_view") as view:
-            ui._current_state()["index"] = upgrade
-            ui._get_mouse = lambda: (0, 40, upgrade_y, 0, curses.BUTTON1_CLICKED)
-            ui._mouse()
-            ui._current_state()["index"] = rollback
-            ui._get_mouse = lambda: (0, 40, rollback_y, 0, curses.BUTTON1_CLICKED)
-            ui._mouse()
-        self.assertEqual([call.args[0] for call in view.call_args_list],
-                         ["Application upgrade", "Application rollback"])
-
     def test_focused_action_highlights_only_the_actionable_label(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        ui.section = ("maintenance", "application")
+        ui.section = ("maintenance", "diagnostics")
         ui.focus = "content"
         ui.styles = {name: name for name in (
             "body", "title", "hint", "error", "border", "selected", "selected_title",
@@ -4227,10 +4225,11 @@ Keep manually installed Mason packages: ruff
         ui._fill = lambda *args: None
         seen = []
         ui._put_line = lambda y, x, line, role, width, active=False: seen.append((y, active))
-        blocks = [ui._block("action", label="Application Upgrade", action="application-lifecycle",
-                            sub="upgrade", detail="Review and apply from an external terminal."),
-                  ui._block("action", label="Application Rollback", action="application-lifecycle",
-                            sub="rollback", detail="Restore the previous compatible application.")]
+        blocks = [ui._block("action", label="Run Diagnostics", action="diagnostics-run",
+                            detail="Run the diagnostic checks."),
+                  ui._block("action", label="Recheck Dependencies",
+                            action="diagnostics-recheck",
+                            detail="Refresh the validation context.")]
         ui.views[ui._view_key()] = {"index": 0, "offset": 0}
         ui._draw_blocks(0, 0, 80, 20, blocks)
         self.assertEqual([active for _y, active in seen if active], [True])
