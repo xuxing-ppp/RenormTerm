@@ -194,28 +194,26 @@ renorm ~/projects/example
 
 Use an existing directory. Run `renorm` by itself to open the current folder.
 
-## Application upgrade and runtime update
-
-These are separate operations:
+## Application upgrade and rollback
 
 | Operation | Command | Changes |
 | --- | --- | --- |
 | Application Upgrade | `renorm manage upgrade` | Replaces the RenormTerm application with a newer verified artifact. Managed releases keep the active and previous versions. |
-| Runtime Update | `renorm manage update` | Refreshes installed, provisioned runtime dependencies for the current application. It does not install missing optional tools or change application code. |
+| Application Rollback | `renorm manage rollback` | Restores the previous compatible managed application and keeps the replaced version for rollback. |
 
 Application replacement requires all RenormTerm workspaces and persistent
 terminals to be closed. An idle persistent terminal blocks deployment just
 like a running one. If the private terminal backend cannot be verified, the
 operation fails safely. Unrelated tmux sessions do not block deployment.
 
-Review either operation first:
+Review an upgrade or rollback first:
 
 ```sh
 renorm --version
 renorm manage upgrade --dry-run
 renorm manage upgrade --version VERSION --dry-run
 renorm manage upgrade --archive /path/to/renormterm-VERSION.tar.gz --dry-run
-renorm manage update --dry-run
+renorm manage rollback --dry-run
 ```
 
 Remove `--dry-run` to apply. Use `--yes` for unattended runs. The commands must
@@ -226,20 +224,23 @@ changes only application files. If pins, locks or runtime inputs changed, the
 compatible Private runtime changes are staged in the same transaction. Prepare
 incompatible Shared dependency changes separately through their package
 manager before upgrading. Rollback checks the current configuration and runtime
-against the previous application.
+against the previous application. Both preserve strict configured-provider
+eligibility, Shared ownership and transactional rollback on failure.
 
 Application switching and rollback are available only between compatible
 application formats: the target artifact must support the current project
 index and dependency configuration schema. Cross-format rollback and switching
 to older artifacts are rejected.
 
-`renorm manage update` refreshes only provisioned components that are already
-installed, reuses the saved dependency strategy, and verifies the private
-runtime before swapping it in. A missing optional tool is reported and points
-back to `renorm manage install`. In a Git checkout, commit local changes first.
-Mason tools, plugin locks, parsers and private release bundles are updated when
-selected. Shared tools, APT/Homebrew packages and system tools remain with
-their own owners and package managers. Manage Git revisions separately.
+Individual installed Private packages can be refreshed through **Redeploy** in
+Package Detail or explicitly with `renorm manage install --package NAME
+--dry-run`. Package refresh uses the existing package repair planner and scoped
+runtime transaction; it preserves configured providers, ownership and execution
+bindings, does not provision missing optional tools implicitly, and never
+modifies Shared software. Application Upgrade, Rollback and
+`scripts/deploy-local.sh` deployments reconcile changed Private release pins,
+archive checksums, Mason lock inputs and plugin locks in their existing
+transaction, reusing the runtime when no reconciliation is required.
 
 To roll back a managed application:
 
@@ -388,7 +389,9 @@ The wrapper selects the operation automatically:
 Only tracked, allowlisted files are included. `git add` a new file and list it
 in `scripts/release-files.txt` before building. Editing source does not affect
 the running managed application; only an explicit deploy does. A pure
-application change reuses the private runtime. `--dry-run`, `--yes`,
+application change reuses the private runtime, while changed Private release
+pins, archive checksums, Mason lock inputs or plugin locks are reconciled in
+the same deployment transaction. `--dry-run`, `--yes`,
 `--non-interactive`, `--interactive` and installer options such as `--preset`,
 `--dependency-mode`, `--dep`, `--feature`, `--language`, `--component`,
 `--archives` and `--pilot` are forwarded. `--archive`, `--version` and

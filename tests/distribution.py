@@ -169,7 +169,7 @@ class DistributionTests(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True):
             sys.modules[loader.name] = app
             loader.exec_module(app)
-        self.addCleanup(sys.modules.pop, loader.name)
+        self.addCleanup(sys.modules.pop, loader.name, None)
         return app
 
     def test_checkout_legacy_manifest_and_external_ownership(self):
@@ -217,7 +217,6 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(app.ENTRY.resolve(), self.root / "bin/renorm")
             self.assertEqual(app.manifest()["application_owner"], "user")
             self.assertTrue(deployment.inspect(app)["registered"])
-            self.assertEqual(app.renorm_maintenance.locked_update_blockers(app), [])
             deps = SimpleNamespace(saved=lambda: {"selected": {}})
             with patch.object(
                 app, "dependency_plan",
@@ -679,12 +678,16 @@ esac
         self.assertFalse((Path(env["XDG_DATA_HOME"]) / "renormterm-app").exists())
         self.assertFalse((Path(env["HOME"]) / ".local/bin/renorm").exists())
 
-    def altered_artifact(self, label, member):
+    def altered_artifact(self, label, member, *, edit=None):
         path = self.checkout / member
         original = path.read_bytes()
         try:
-            suffix = b"\n" if member.endswith(".json") else f"\n# {label}\n".encode()
-            path.write_bytes(original + suffix)
+            if edit is not None:
+                content = edit(original)
+            else:
+                suffix = b"\n" if member.endswith(".json") else f"\n# {label}\n".encode()
+                content = original + suffix
+            path.write_bytes(content)
             archive = self.build("local", label)
         finally:
             path.write_bytes(original)
@@ -1045,6 +1048,79 @@ esac
             self.assertEqual(app.manifest()["previous_artifact_id"], initial)
             self.assertFalse(list(app.DATA.glob(".candidate-*")))
 
+    def test_application_upgrade_and_rollback_reconcile_changed_runtime_inputs(self):
+        def changed_private_pin(data):
+            document = json.loads(data)
+            for releases in document.values():
+                if not isinstance(releases, list):
+                    continue
+                for release in releases:
+                    if isinstance(release, dict) and release.get("name") == "nvim":
+                        release["sha256"] = "0" * 64
+            return (json.dumps(document, indent=2) + "\n").encode()
+
+        for label, member in (
+            ("pin-tools", "deps/tools.json"),
+            ("mason-lock", "deps/mason.txt"),
+            ("plugin-lock", "config/nvim/lazy-lock.json"),
+        ):
+            with self.subTest(member=member):
+                env = self.isolated()
+                app = self.load_app(env)
+                target = self.altered_artifact(
+                    "reconcile-" + label, member,
+                    edit=changed_private_pin if label == "pin-tools" else None)
+                if label == "pin-tools":
+                    releases = json.loads((target / "deps/tools.json").read_text())
+                    nvim = next(item for values in releases.values()
+                                if isinstance(values, list)
+                                for item in values
+                                if isinstance(item, dict) and item.get("name") == "nvim")
+                    self.assertEqual(nvim["sha256"], "0" * 64)
+                with patch.dict(os.environ, env, clear=True), patch.object(
+                    managed, "check_inactive"
+                ), patch.object(app, "runtime_repairs", return_value={}):
+                    initial = self.lifecycle_fixture(app)
+                    deps = SimpleNamespace(
+                        saved=lambda: {"selected": {}},
+                        catalog=app.renorm_config.Catalog(target),
+                        mason_receipts=lambda: {},
+                        sync_mason_records=lambda *args, **kwargs: False,
+                    )
+                    plans, prepared = [], []
+
+                    def dependency_plan(options):
+                        plans.append(options.application_upgrade)
+                        self.assertTrue(options.dry_run and options.application_upgrade)
+                        options.plan_blockers = []
+                        options.mason_selection = []
+                        return deps, {}, {}, {}
+
+                    def prepare(*args, **kwargs):
+                        self.assertTrue(kwargs["prepare"])
+                        prepared.append(kwargs["prepare"])
+                        stage = Path(mkdtemp(prefix=".candidate-", dir=app.DATA))
+                        (stage / "runtime").mkdir()
+                        (stage / "runtime/.locks").write_text(
+                            f"reconciled-{len(prepared)}")
+                        return stage
+
+                    with patch.object(app, "dependency_plan", side_effect=dependency_plan), \
+                            patch.object(app, "setup_runtime", side_effect=prepare) as runtime:
+                        with managed.using_root(app, target):
+                            managed.deploy(app, self.managed_options(upgrade=True))
+                        self.assertEqual(runtime.call_count, 1)
+                        self.assertEqual(plans, [True])
+                        self.assertEqual((app.RUNTIME_DATA / ".locks").read_text(),
+                                         "reconciled-1")
+                        with managed.using_root(app, Path(app.manifest()["root"])):
+                            managed.rollback_version(app, self.managed_options())
+                        self.assertEqual(runtime.call_count, 2)
+                        self.assertEqual(plans, [True, True])
+                        self.assertEqual(app.manifest()["artifact_id"], initial)
+                        self.assertEqual((app.RUNTIME_DATA / ".locks").read_text(),
+                                         "reconciled-2")
+
     def test_interrupted_joint_activation_recovers_using_manifest_digest(self):
         env = self.isolated()
         app = self.load_app(env)
@@ -1371,6 +1447,23 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
 
         state.write_text(json.dumps({"root": str(checkout.resolve())}))
         self.assertNotIn("--upgrade", run())
+
+        runtime_input = checkout / "config/nvim/lazy-lock.json"
+        original_lock = runtime_input.read_bytes()
+        try:
+            runtime_input.write_bytes(original_lock + b"\n")
+            state.write_text(json.dumps({"application_owner": "renormterm",
+                                         "artifact_id": "0" * 64}))
+            args = run()
+            self.assertIn("--upgrade", args)
+            self.assertIn("--archive", args)
+            with tarfile.open(env["DEPLOY_ARCHIVE"]) as tar:
+                self.assertIn("renormterm/config/nvim/lazy-lock.json", tar.getnames())
+                self.assertEqual(tar.extractfile(
+                    "renormterm/config/nvim/lazy-lock.json").read(),
+                    original_lock + b"\n")
+        finally:
+            runtime_input.write_bytes(original_lock)
 
         original = Path(env["TMPDIR"]) / "original-state/renormterm"
         original.mkdir(parents=True)

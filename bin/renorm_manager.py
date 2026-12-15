@@ -440,21 +440,6 @@ def config_plan(app, config):
 
 def build_operation_plan(app, request):
     kind = request.get("kind")
-    if kind == "update":
-        plan = json.loads(json.dumps(renorm_maintenance.plan_update(app)))
-        for blocker in renorm_maintenance.locked_update_blockers(app):
-            if blocker not in plan.setdefault("blocked", []):
-                plan["blocked"].append(blocker)
-        only = sorted(set(request.get("only") or []))
-        available = set(plan["refresh_private"])
-        unknown = set(only) - available
-        if unknown:
-            raise RuntimeError("Cannot update: " + ", ".join(sorted(unknown)))
-        if not only and not plan.get("plugins_sync"):
-            raise RuntimeError("Select at least one update")
-        plan["refresh_private"] = [name for name in plan["refresh_private"] if name in only]
-        plan["selected"] = only
-        return plan
     if kind == "package-uninstall":
         name = request.get("name")
         if not name:
@@ -482,17 +467,6 @@ def plan_digest(plan):
     return signature(plan)
 
 
-def update_options(app):
-    hook = getattr(app, "HOOK", b"")
-    path = Path(app.HOME) / ".bashrc"
-    try:
-        pilot = not path.is_file() or hook not in path.read_bytes()
-    except OSError:
-        pilot = True
-    return SimpleNamespace(update=True, local=False, dry_run=False, archives=None,
-                           pilot=pilot, prune_unused_private=False)
-
-
 def _operation_problems(plan):
     problems = []
     for key in ("errors", "conflicts", "blockers", "blocked"):
@@ -513,13 +487,6 @@ def apply_operation(app, request, plan):
     kind = request.get("kind")
     if kind == "relocation":
         raise RuntimeError("This dependency-management operation is not supported")
-    if kind == "update":
-        blockers = renorm_maintenance.locked_update_blockers(app)
-        if blockers:
-            raise RuntimeError(blockers[0])
-        renorm_maintenance.update(app, update_options(app), plan=plan,
-                                  only=request.get("only"))
-        return
     if kind == "package-uninstall":
         renorm_maintenance.print_package_uninstall(plan)
         renorm_maintenance.apply_package_uninstall(app, plan)

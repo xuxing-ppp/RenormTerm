@@ -377,7 +377,7 @@ the project layout. Outside a workspace it runs in the current terminal.
 | Overview | Installation, Python runtime, storage and attention items |
 | Features | Enable or disable features and language components independently |
 | Packages | Inspect providers, versions, compatibility and activation; manage owned Private tools |
-| Maintenance | Runtime Changes, Diagnostics, Validate All, duplicates, cleanup and uninstall |
+| Maintenance | Diagnostics, Validate All, Find Duplicates, Clean Up and Application lifecycle |
 
 **Overview** separates installation and Python Runtime summaries, storage bars
 for runtime components, caches and shared releases, and attention items. Long
@@ -402,31 +402,34 @@ binding. A compatible configured provider without a usable binding reports
 `Activation pending`; use **Review & Apply** to activate it. Switching to a new
 Shared provider requires a compatible Shared installation before review, while
 Private requires a supported Private backend. **Install Private**,
-**Uninstall Private**, **Repair**, **Remove Copy**, **Activate** and **Validate
-providers** act only on eligible Private or configured-provider installations.
-A compatible alternative provider may be offered as a switch action. Shared
-tools are managed externally; install, update or reorder them in `PATH` and
-recheck. Python Runtime has its own Auto/Explicit selection.
+**Uninstall Private**, **Repair**, **Redeploy**, **Remove Copy**, **Activate**
+and **Validate providers** act only on eligible Private or configured-provider
+installations. Redeploy refreshes a Private release through the package repair
+planner using inventory freshness evidence without modifying Shared software or
+unrelated packages. A compatible alternative provider may be offered as a
+switch action. Shared tools are managed externally; install, update or reorder
+them in `PATH` and recheck. Python Runtime has its own Auto/Explicit selection.
 
-**Maintenance** is a concise menu for environment-wide work:
+**Maintenance** has these secondary tabs, with **Diagnostics** selected by
+default:
 
-- **Runtime Changes** coordinates installed-component updates and
-  plugin/Mason lock synchronization. Application Upgrade and Application
-  Rollback are reviewed and applied from an external terminal.
-- **Diagnostics** reports runtime, ownership, validation and unfinished
-  transaction problems; **Validate All** rechecks every discovered installation
-  without changing configuration or providers. Recheck Dependencies refreshes
-  the current validation context. Unfinished package transactions remain
-  visible with journal, token and backup paths; Manager does not offer an
-  unverified automatic recovery.
+- **Diagnostics** reports runtime, ownership, validation, configured-provider
+  and unfinished transaction problems; **Validate All** rechecks every
+  discovered installation without changing configuration or providers.
+  Recheck Dependencies refreshes the current validation context. A genuine
+  runtime lock mismatch reports the existing `renorm manage install` command.
+  Unfinished package transactions remain visible with journal, token and backup
+  paths; Manager does not offer an unverified automatic recovery.
 - **Find Duplicates** shows the same package details as Packages and can
   validate every discovered copy.
 - **Clean Up** separates disposable resources, inactive Private copies and
   unused Private packages. Disposable resources start selected; package copies
   never do. In-use packages, pending transactions, unverifiable ownership
   evidence and Shared installations are protected.
-- **Uninstall** reviews deployment removal and must be run from an external
-  terminal.
+- **Application** shows current and previous deployment information and
+  consolidates **Application Upgrade**, **Application Rollback** and external
+  **Uninstall** guidance. Application switching and uninstall run from an
+  external terminal outside active workspaces.
 
 Configuration changes are staged. Use the visible **Review & Apply** action or
 press `a` to inspect a structured summary of enabled/disabled features,
@@ -491,6 +494,6 @@ refresh validation, and `renorm manage clean --dry-run` to review cleanup.
 `renorm manage deps` inspects provider sources, duplicates, unused Private
 tools and Mason ownership; add `--json` for scripts. `renorm manage python`
 shows discovered interpreters, compatibility, stability and the effective
-runtime. Application upgrades and runtime updates are separate operations. See
-the [installation guide](installation.md) for detailed commands and uninstall
-behavior.
+runtime. Application upgrades, rollback and package refresh use their existing
+reviewed lifecycle paths; see the [installation guide](installation.md) for
+detailed commands and uninstall behavior.

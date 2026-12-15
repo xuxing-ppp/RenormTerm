@@ -909,9 +909,9 @@ class ManagerUI:
             return [("all", "All"), ("core", "Core"), ("optional", "Optional"),
                     ("language-tools", "Language Tools")]
         if page == "maintenance":
-            return [("update", "Runtime Changes"), ("diagnostics", "Diagnostics"),
+            return [("diagnostics", "Diagnostics"),
                     ("duplicates", "Find Duplicates"),
-                    ("clean", "Clean Up"), ("uninstall", "Uninstall")]
+                    ("clean", "Clean Up"), ("application", "Application")]
         return []
 
     def _nav(self):
@@ -936,7 +936,7 @@ class ManagerUI:
 
     def _default_sub(self, page):
         return {"features": "language", "packages": "all",
-                "maintenance": "update"}.get(page)
+                "maintenance": "diagnostics"}.get(page)
 
     def _nav_sub(self, page):
         children = {identifier for identifier, _label in self._secondary_tabs(page)}
@@ -998,11 +998,10 @@ class ManagerUI:
                     "language-tools": "Language servers, formatters and linters."}.get(sub, "")
         if page == "maintenance":
             return {
-                "update": "Review version, archive, redeploy and synchronization changes.",
                 "diagnostics": "Check the health of your installation.",
                 "duplicates": "Review tools with multiple installations.",
                 "clean": "Reclaim unused storage.",
-                "uninstall": "Full uninstall runs from an external terminal.",
+                "application": "Upgrade, roll back or uninstall the application from an external terminal.",
             }.get(sub, "")
         return ""
 
@@ -1044,8 +1043,6 @@ class ManagerUI:
         if kind == "clean":
             return (kind, (payload.get("item") or {}).get("path")
                     or payload.get("name"))
-        if kind == "update":
-            return (kind, payload.get("name"))
         if kind == "action":
             return ("action", payload.get("action"), payload.get("sub"),
                     payload.get("name"), payload.get("id"), payload.get("role"),
@@ -1162,10 +1159,6 @@ class ManagerUI:
                 items.append(("note", f"{len(manual)} retained manual/unknown Mason package(s): "
                                       + ", ".join(manual[:3])
                                       + (" …" if len(manual) > 3 else "")))
-            updates = sorted(status.get("update", {}).get("refresh_private", []))
-            if updates:
-                items.append(("note", f"{len(updates)} runtime component(s) require review: "
-                                      + ", ".join(updates)))
             python = status.get("python", {})
             if python.get("configured_error"):
                 items.append(("warning", "Python selection fallback: " + python["configured_error"]))
@@ -1659,84 +1652,8 @@ class ManagerUI:
         return blocks
 
     def _maintenance_blocks(self):
-        sub = self.section[1] or "update"
+        sub = self.section[1] or "diagnostics"
         return getattr(self, "_maintenance_" + sub + "_blocks")()
-
-
-    def _release_version(self, name):
-        release = self._deps().releases.get(name) or {}
-        match = re.search(r"(?:/|@|v)(\d+\.\d+(?:\.\d+)?)", release.get("url", ""))
-        return match.group(1) if match else "Unknown"
-
-    def _installed_version(self, name, shared=False):
-        status = self._status() or {}
-        if shared:
-            link = self.app.ENTRY.parent / name
-            try:
-                version, error = self._deps().check(name, link)
-                return self._short_version(version) if not error else "Unknown"
-            except (OSError, RuntimeError, sp.SubprocessError):
-                return "Unknown"
-        for entry in status.get("tools", []):
-            if entry.get("name") == name:
-                return self._short_version(entry.get("version"))
-        return "Unknown"
-
-    def _refresh_reason(self, name, shared=False):
-        return renorm_maintenance.update_reason(
-            self.app, name, shared, deps=self._deps(),
-            installed=self._installed_version(name, shared))
-
-    def _maintenance_update_blocks(self):
-        plan, error = self._maintenance_plan("update", lambda: renorm_maintenance.plan_update(self.app))
-        if error:
-            return [self._status_block("Update plan unavailable: " + error, "error")]
-        names = list(plan["refresh_private"])
-        selected = getattr(self, "_update_selected", None)
-        if selected is None or not set(selected).issubset(set(names)):
-            selected = set(names)
-        self._update_selected = {name for name in selected if name in names}
-        blocks = []
-        if self.deployment["owner"] == "renormterm":
-            blocks.extend([
-                self._block("action", label="Application Upgrade", action="application-lifecycle",
-                            sub="upgrade", detail="Review and apply from an external terminal."),
-                self._block("action", label="Application Rollback", action="application-lifecycle",
-                            sub="rollback",
-                            detail="Restore the previous compatible application from an external terminal."),
-            ])
-        if plan["blocked"]:
-            for message in plan["blocked"]:
-                blocks.append(self._status_block(message, "warning"))
-            blocks.append(self._block("blank"))
-        columns = [("Component", 20, 5), ("Change", 16, 4), ("Installed", 12, 4),
-                   ("Target", 12, 4)]
-        blocks.append(self._block("action", label="Review selected changes",
-                                  action="maintenance-action", sub="update", button=True,
-                                  right=f"{len(self._update_selected)} selected"))
-        blocks.append(self._block("table_header", columns=columns))
-        versions = plan.get("versions", {}).get("private", {})
-        reasons = plan.get("reasons", {}).get("private", {})
-        for name in plan["refresh_private"]:
-            blocks.append(self._block(
-                "table_row", columns=columns,
-                cells=[self._checkbox("on" if name in self._update_selected else "off") + " " + name,
-                       renorm_maintenance.update_change_label(reasons.get(name)),
-                       versions.get(name, "Unknown"), self._release_version(name)],
-                payload={"kind": "update", "name": name}))
-        if not names:
-            blocks.append(self._block("note", text="No installed components need a refresh."))
-        for name in plan["missing_core"]:
-            blocks.append(self._status_block("Missing core tool: " + name
-                                             + " (run install to repair)", "error"))
-        if plan.get("plugins_sync"):
-            blocks.append(self._block(
-                "status", text="Plugin and Mason synchronization required.", status="warning"))
-        for issue in plan.get("provider_issues", []):
-            blocks.append(self._status_block(
-                issue["name"] + ": " + issue["reason"] + " (policy " + issue["policy"] + ")",
-                "warning"))
-        return blocks
 
     def _maintenance_diagnostics_blocks(self):
         if not hasattr(self, "_diagnostics"):
@@ -1747,22 +1664,40 @@ class ManagerUI:
                     self._block("action", label="Recheck Dependencies",
                                 action="diagnostics-recheck", button=True),
                     *self._validate_all_blocks()]
-        code, output, summary = self._diagnostics
+        code, output = self._diagnostics
         status = self._status() or {}
         python = status.get("python", {})
         effective = python.get("effective") or {}
         configuration = status.get("configuration", {})
         derived = configuration.get("source") in ("migrated", "default")
+        missing = set(status.get("missing") or ())
+        missing.update(status.get("missing_mason") or ())
+        core_missing = sorted(name for name in missing if name in self.catalog.core)
+        provider_issues = []
+        provider_records = list(status.get("tools") or ())
+        provider_records.extend((status.get("mason") or {}).get("required_detail") or ())
+        for item in provider_records:
+            if item.get("status") not in ("incompatible", "not-checked"):
+                continue
+            name = item.get("name")
+            if not name or name in core_missing:
+                continue
+            detail = f"{name}: {item.get('error') or item.get('status')}"
+            if detail not in provider_issues:
+                provider_issues.append(detail)
         checks = [
-            ("Core dependencies", "error" if summary["core"] else "ok",
-             ", ".join(summary["core"]) or "All present"),
-            ("Optional dependencies", "warning" if summary["optional"] else "ok",
-             ", ".join(summary["optional"]) or "All present"),
+            ("Core dependencies", "error" if core_missing else "ok",
+             ", ".join(core_missing) or "All present"),
             ("Python Runtime", "ok" if effective and effective.get("compatible") else "error",
              (effective.get("version") or "Unavailable") if effective else "Unavailable"),
             ("Configuration", "hint" if derived else "ok",
              "Derived / Not saved" if derived else "Saved"),
         ]
+        if provider_issues:
+            checks.append(("Package providers", "warning", "; ".join(provider_issues)))
+        if "Runtime lock: differs from application" in output:
+            checks.append(("Runtime lock", "warning",
+                           "Run renorm manage install to synchronize"))
         if code != 0:
             checks.append(("Doctor exit", "warning", f"exit {code}"))
         blocks = []
@@ -1794,8 +1729,6 @@ class ManagerUI:
                                       ("warning", "error", "hint") else "body"))
         blocks.append(self._block("blank"))
         blocks.extend(self._attention_blocks())
-        if self.validation_error:
-            items.append(("error", "Dependency validation failed: " + self.validation_error))
         evidence = renorm_maintenance.package_transaction_evidence(self.app)
         if evidence:
             blocks.append(self._block("blank"))
@@ -2101,8 +2034,50 @@ class ManagerUI:
             blocks.append(self._block("note", text="Nothing cleanable was found."))
         return blocks
 
-    def _maintenance_uninstall_blocks(self):
-        return [
+    def _maintenance_application_blocks(self):
+        deployment = self.deployment or {}
+        owner = deployment.get("owner")
+        manifest = self.app.manifest() if hasattr(self.app, "manifest") else {}
+        previous = (renorm_managed.previous_label(self.app, manifest)
+                    if owner == "renormterm" else None)
+        pairs = [
+            ("Version", self.source.get("version") or "Unknown"),
+            ("Revision", self.revision),
+            ("Ownership", str(owner or "unknown").title()),
+            ("Root", str(deployment.get("root") or "Unknown")),
+        ]
+        if previous:
+            pairs.append(("Previous", previous))
+        blocks = [
+            self._block("section", text="Application"),
+            self._block("kv_grid", groups=[{"title": "Deployment", "pairs": pairs}]),
+        ]
+        if owner == "renormterm":
+            blocks.extend([
+                self._block("blank"),
+                self._block("section", text="Application Lifecycle"),
+                self._block("note", text="Close all RenormTerm workspaces and persistent "
+                                         "terminals, then review and run application switching "
+                                         "from an external terminal."),
+                self._block("action", label="Application Upgrade", action="application-lifecycle",
+                            sub="upgrade", detail="Review and apply from an external terminal."),
+                self._block("action", label="Application Rollback", action="application-lifecycle",
+                            sub="rollback",
+                            detail="Restore the previous compatible application from an external terminal."),
+            ])
+            if not previous:
+                blocks.append(self._block(
+                    "note", text="No previous managed application is recorded yet, so rollback "
+                                 "is unavailable."))
+        else:
+            blocks.extend([
+                self._block("blank"),
+                self._block("note", text="Application Upgrade and Application Rollback require "
+                                         "a managed RenormTerm deployment. A checkout deployment "
+                                         "updates through Git and scripts/deploy-local.sh."),
+            ])
+        blocks.extend([
+            self._block("blank"),
             self._block("section", text="External Uninstall"),
             self._block("note", text="Full uninstall removes the deployment links, private "
                                      "runtime, caches, editor state, recovery data, user "
@@ -2113,7 +2088,8 @@ class ManagerUI:
             self._block("text", text="  renorm manage uninstall"),
             self._block("note", text="Remove individual packages in Packages. Clean Up keeps "
                                      "routine storage maintenance inside Manager."),
-        ]
+        ])
+        return blocks
 
     # -- drawing -----------------------------------------------------------
 
@@ -2470,7 +2446,7 @@ class ManagerUI:
         self._draw_footer(height - 1, width, blocks)
 
     def _draw_review_action(self, y, width):
-        if self._top_page() == "maintenance" and self.section[1] == "uninstall":
+        if self._top_page() == "maintenance" and self.section[1] == "application":
             return
         pending = self._pending_changes()
         derived = self.base_snapshot is None
@@ -2685,7 +2661,7 @@ class ManagerUI:
         elif self.section[1] == "diagnostics":
             hints = ("↑↓ Move   Enter Select   Tab/Shift-Tab Section   r Run Again   "
                      "Esc Nav   q Close")
-        elif self.section[1] == "uninstall":
+        elif self.section[1] == "application":
             hints = "Esc Nav   q Close"
         else:
             hints = ("↑↓ Move   Space Select   Enter Review   Tab/Shift-Tab Section   "
@@ -2705,7 +2681,7 @@ class ManagerUI:
                 short = "↑↓ Move  Enter Open  q"
             elif self.detail is not None:
                 short = "↑↓ Move  Enter  Esc  q"
-            elif self.section[1] == "uninstall":
+            elif self.section[1] == "application":
                 short = "Esc Nav  q"
             hints = short
         if not self._package_editing:
@@ -2961,7 +2937,7 @@ class ManagerUI:
         if kind == "action":
             self._run_action(payload)
             return
-        if kind in ("update", "clean"):
+        if kind == "clean":
             self._toggle_selection(payload)
             return
         if kind == "detail-action":
@@ -2987,7 +2963,7 @@ class ManagerUI:
         elif kind == "package":
             self._cycle_policy(payload["name"])
             self._rows_cache.clear()
-        elif kind in ("update", "clean"):
+        elif kind == "clean":
             self._toggle_selection(payload)
         elif kind == "action":
             return
@@ -2995,12 +2971,7 @@ class ManagerUI:
             self._activate_current()
 
     def _toggle_selection(self, payload):
-        kind = payload.get("kind")
-        if kind == "update":
-            selected = set(getattr(self, "_update_selected", set()))
-            selected.symmetric_difference_update({payload["name"]})
-            self._update_selected = selected
-        elif kind == "clean":
+        if payload.get("kind") == "clean":
             item = payload["item"]
             if item.get("blocked"):
                 self._set_notice("This item is blocked by running work", "warning")
@@ -3069,7 +3040,7 @@ class ManagerUI:
                 title = "Application upgrade"
                 command = "renorm manage upgrade --dry-run"
             self._text_view(title, [
-                ("body", "Close RenormTerm workspaces and use an external terminal."),
+                ("body", "Close RenormTerm workspaces and persistent terminals, then use an external terminal."),
                 ("body", command),
                 ("body", "Remove --dry-run to apply the reviewed switch."),
             ])
@@ -3110,8 +3081,6 @@ class ManagerUI:
             self._toggle_component(payload["id"], payload["role"])
         elif action == "toggle-language":
             self._toggle_language(payload["id"])
-        elif action == "review-update":
-            self._maintenance_action("update")
         elif action == "review-clean":
             self._maintenance_action("clean")
 
@@ -3123,8 +3092,6 @@ class ManagerUI:
         payload = rows[state["index"]].get("payload") or {}
         if payload.get("kind") in ("feature", "component", "language", "package", "python"):
             self._open_detail(payload)
-        elif payload.get("kind") == "update":
-            self._update_detail(payload["name"])
         elif payload.get("kind") == "clean":
             item = payload["item"]
             self._text_view("Clean item", [
@@ -3137,28 +3104,6 @@ class ManagerUI:
             ])
         else:
             self._activate_current()
-
-
-    def _update_detail(self, name):
-        deps = self._deps()
-        release = deps.releases.get(name) or {}
-        saved = deps.saved()
-        selected = (saved.get("selected") or {}).get(name)
-        installed_pin = (saved.get("releases") or {}).get(name)
-        shared = name not in installed_pin and name in {
-            item["name"] for item in (self._status() or {}).get("shared", [])}
-        if shared:
-            installed_pin = ((deps.records.get("files") or {}).get(name) or {}).get("sha256")
-        self._text_view("Update details", [
-            ("title", name),
-            ("body", "Installed version: " + self._installed_version(name, shared)),
-            ("body", "Target version: " + self._release_version(name)),
-            ("body", "Installed archive pin: " + (installed_pin or "Unknown")),
-            ("body", "Target archive pin: " + (release.get("sha256") or "Unknown")),
-            ("body", "Reason: " + self._refresh_reason(name, shared)),
-            ("body", "Selected path: " + (str(selected) if selected else "Unknown")),
-            ("body", "Source: " + ("Shared release" if shared else "Private release")),
-        ])
 
     def _search(self):
         rows = self._rows()
@@ -3352,8 +3297,8 @@ class ManagerUI:
             self._set_notice("Apply or discard staged changes before redeploying a package",
                              "warning")
             return
-        self._operation_review({"kind": "update", "only": [name]},
-                               "Refresh " + name)
+        self._operation_review({"kind": "repair", "names": [name]},
+                               "Redeploy " + name)
 
     def _install_package(self, name):
         if self._dirty():
@@ -3555,7 +3500,9 @@ class ManagerUI:
             reason = record.get("refresh_reason") or ""
             blocks.append(self._block("text", text="  " + label
                                       + ((" — " + reason) if reason else "")))
-            if name in self._deps().releases and not damaged and owned:
+            if (name in self._deps().releases and not damaged and owned
+                    and record.get("provider") == "private"
+                    and record.get("source") == "private"):
                 blocks.append(self._block(
                     "action", label=record.get("refresh_label") or "Redeploy",
                     button=True, action="redeploy-package", name=name))
@@ -3759,25 +3706,18 @@ class ManagerUI:
         import io
         buffer = io.StringIO()
         code = 1
-        summary = {"core": [], "optional": []}
         try:
             with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
                 code = self.app.doctor(False)
         except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
             print(f"Doctor failed: {error}", file=buffer)
             code = 1
-        try:
-            plan = renorm_maintenance.plan_update(self.app)
-            summary["core"] = plan["missing_core"]
-            summary["optional"] = plan["missing_optional"]
-        except (OSError, RuntimeError, ValueError, sp.SubprocessError):
-            pass
-        self._diagnostics = (code, buffer.getvalue(), summary)
+        self._diagnostics = (code, buffer.getvalue())
 
     def _show_diagnostics_output(self):
         if not hasattr(self, "_diagnostics"):
             self._run_diagnostics()
-        code, output, _summary = self._diagnostics
+        code, output = self._diagnostics
         self._text_view("Diagnostics output",
                         [("title", f"Doctor exit status: {code}")]
                         + [("body", line) for line in output.splitlines()])
@@ -3835,15 +3775,7 @@ class ManagerUI:
         self._rows_cache.clear()
 
     def _maintenance_action(self, action):
-        if action == "update":
-            selected = sorted(getattr(self, "_update_selected", set()))
-            plan, error = self._maintenance_plan(
-                "update", lambda: renorm_maintenance.plan_update(self.app))
-            if not selected and (error or not plan.get("plugins_sync")):
-                self._set_notice("Select at least one update", "warning")
-                return
-            self._operation_review({"kind": "update", "only": selected}, "Update components")
-        elif action == "clean":
+        if action == "clean":
             selected = sorted(getattr(self, "_clean_selected", set()))
             if not selected:
                 self._set_notice("Select at least one cleanable item", "warning")
@@ -3878,7 +3810,7 @@ class ManagerUI:
     def _review_label(self):
         if (self._pending_changes() == 0 and self.base_snapshot is not None
                 and self.detail is None
-                and self.section in (("maintenance", "update"), ("maintenance", "clean"))):
+                and self.section == ("maintenance", "clean")):
             return "Review Maintenance"
         return "Review & Apply"
 
@@ -4129,35 +4061,7 @@ class ManagerUI:
         kind = request["kind"]
         table_width = max(24, width - 8)
         lines = []
-        if kind == "update":
-            names = list(plan.get("refresh_private", []))
-            lines.append(("section", "Refresh"))
-            if names:
-                table = self._plain_table(
-                    [("Component", 18, 5), ("Installed", 11, 4), ("Target", 11, 4),
-                     ("Reason", 38, 3)],
-                    [[name, self._installed_version(name),
-                      self._release_version(name), self._refresh_reason(name)]
-                     for name in names], table_width)
-                lines.extend(("pre", line) for line in table)
-            else:
-                lines.append(("hint", "No components selected."))
-            if plan.get("plugins_sync"):
-                lines.append(("warning", "Plugin and Mason synchronization required."))
-                if plan.get("mason_selection"):
-                    lines.append(("body", "Synchronized private Mason selection: "
-                                          + ", ".join(plan["mason_selection"])))
-                if plan.get("mason_shared"):
-                    lines.append(("body", "Shared Mason providers reused: "
-                                          + ", ".join(plan["mason_shared"])))
-            for name in plan.get("missing_core", []):
-                lines.append(("error", "Core missing: " + name))
-            for issue in plan.get("provider_issues", []):
-                lines.append(("warning", f"{issue['name']}: {issue['reason']} "
-                                         f"(policy {issue['policy']})"))
-            for message in plan.get("blocked", []):
-                lines.append(("warning", "Blocked: " + message))
-        elif kind == "clean":
+        if kind == "clean":
             lines.append(("section", "Selected cleanup"))
             table = self._plain_table(
                 [("Item", 30, 5), ("Category", 15, 4), ("Size", 10, 3)],
@@ -4259,10 +4163,13 @@ class ManagerUI:
             changes = {}
             for item in plan.get("items") or []:
                 method = item["action"].rsplit("-", 1)[0]
-                label = "Install" if item["action"].endswith("-install") else "Repair"
+                suffix = item["action"].rsplit("-", 1)[-1]
+                label = {"install": "Install", "redeploy": "Redeploy",
+                         "reinstall": "Repair", "activate": "Activate"}.get(
+                             suffix, "Repair")
                 changes[item["name"]] = [label, method, item.get("reason") or ""]
             for name in plan.get("refresh_private") or []:
-                changes.setdefault(name, ["Repair", "private", ""])
+                changes.setdefault(name, ["Redeploy", "private", ""])
             for name, method in actions.items():
                 if name in changes:
                     continue

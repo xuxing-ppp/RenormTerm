@@ -23,8 +23,10 @@ sys.path.insert(0, str(ROOT / "bin"))
 
 import renorm_test
 from renorm_test import Frontend
+from renorm_test_linux import copy_runtime
 import renorm_config
 import renorm_deps
+import renorm_managed
 
 
 def runtime_source():
@@ -112,7 +114,7 @@ class ManagerZellijTests(unittest.TestCase):
         store = self.base / "state/renormterm/managed"
         store.mkdir(parents=True, mode=0o700)
         (store / "index.json").write_text(json.dumps({
-            "version": 2,
+            "version": renorm_managed.INDEX_VERSION,
             "workspaces": {self.session: {"path": str(self.project)}},
             "terminals": {},
         }))
@@ -150,6 +152,16 @@ class ManagerZellijTests(unittest.TestCase):
     def cli(self, *args):
         return subprocess.run([self.entry, *args], env=self.env, text=True,
                               capture_output=True, timeout=20)
+
+    def materialize_runtime(self):
+        """Replace the shared runtime alias with an isolated verified copy."""
+        runtime = self.base / "data/renormterm/runtime"
+        if runtime.is_symlink() or runtime.is_file():
+            runtime.unlink()
+        elif runtime.exists():
+            shutil.rmtree(runtime)
+        copy_runtime(self.source, runtime)
+        return runtime
 
     def shared_editor(self):
         """Return a distinct, compatible test-owned Shared Neovim candidate."""
@@ -264,10 +276,9 @@ class ManagerZellijTests(unittest.TestCase):
             lambda: "RenormTerm Manager" in self._screen_text(pane), timeout=10))
         self._key(pane, ord("4"))
         self.assertTrue(self.wait_for(
-            lambda: "Maintenance" in self._screen_text(pane), timeout=10))
-        for _ in range(2):
-            self._key(pane, 9)
-            time.sleep(0.2)
+            lambda: "Diagnostics" in self._screen_text(pane), timeout=10))
+        self._key(pane, 9)
+        time.sleep(0.2)
         self.assertTrue(self.wait_for_page(pane, "Find Duplicates"))
         self.assertTrue(self.wait_for_page(pane, "Validate candidates"))
         first = self._selected(self._screen_text(pane))
@@ -296,8 +307,11 @@ class ManagerZellijTests(unittest.TestCase):
             lambda: "Candidate validation finished" in self._screen_text(pane),
             timeout=10))
         self.assertIn("Compatible", self._screen_text(pane))
-        # Opening the selected candidate's details and returning preserves the rows.
+        # Select a candidate row, open its details, and verify returning preserves rows.
+        self._chars(pane, "\x1b[H")
+        time.sleep(0.2)
         selected = self._selected(self._screen_text(pane))
+        self.assertIn("nvim", selected)
         self._key(pane, 13)
         self.assertTrue(self.wait_for(
             lambda: "Installed Providers" in self._screen_text(pane), timeout=10))
@@ -337,8 +351,7 @@ class ManagerZellijTests(unittest.TestCase):
         self.assertNotIn("Validating 0/", self._screen_text(pane))
 
     def test_workspace_launches_across_private_and_shared_switches(self):
-        from renorm_test import Frontend
-        runtime = self.base / "data/renormterm/runtime"
+        runtime = self.materialize_runtime()
         shared = self.shared_editor().resolve()
         private = (runtime / "tools/nvim").resolve()
         self.assertFalse(shared.is_relative_to(private))
@@ -379,12 +392,34 @@ class ManagerZellijTests(unittest.TestCase):
                 client.cleanup()
                 stop()
 
+        def launch_blocked(label, marker):
+            client = Frontend([self.entry, str(self.project)], env, cwd=str(self.project))
+            try:
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    client.drain()
+                    if marker in client.output:
+                        return
+                    if client.exited():
+                        self.fail(f"{label}: unexpected exit: {client.output[-2000:]!r}")
+                    time.sleep(0.2)
+                self.fail(f"{label}: workspace was not blocked: {client.output[-2000:]!r}")
+            finally:
+                client.cleanup()
+                stop()
+
         target = lambda: Path(renorm_deps.command_target(runtime, "nvim")).resolve()
         policy("private")
         launch("private")
         self.assertTrue(target().is_relative_to(private))
         (self.bin / "nvim").symlink_to(shared)
         policy("shared")
+        launch_blocked("unactivated shared",
+                       b"activation is pending for the configured provider")
+        self.assertTrue(target().is_relative_to(private))
+        switch = self.cli("manage", "install", "--local", "--dep", "nvim=shared",
+                          "--pilot")
+        self.assertEqual(switch.returncode, 0, switch.stdout + switch.stderr)
         launch("shared")
         self.assertEqual(target(), shared)
         self.assertFalse(target().is_relative_to(private))
@@ -394,14 +429,18 @@ class ManagerZellijTests(unittest.TestCase):
             "#!/bin/sh\ncase \"$*\" in *--headless*) exit 1;; "
             "--version) printf 'NVIM v0.12.6\\n';; *) exit 0;; esac\n")
         (self.bin / "nvim").chmod(0o755)
-        launch("fallback")
-        self.assertTrue(target().is_relative_to(private))
+        launch_blocked("incompatible shared", b"nvim:")
         self.assertEqual(json.loads(config_path.read_text())["dependencies"]
                          ["overrides"]["nvim"], "shared")
+        self.assertEqual(Path(renorm_deps.command_target(runtime, "nvim")).resolve(),
+                         (self.bin / "nvim").resolve())
         (self.bin / "nvim").unlink()
         (self.bin / "nvim").symlink_to(shared)
         launch("restored")
         self.assertEqual(target(), shared)
+        switch = self.cli("manage", "install", "--local", "--dep", "nvim=private",
+                          "--pilot")
+        self.assertEqual(switch.returncode, 0, switch.stdout + switch.stderr)
         policy("private")
         launch("private")
         self.assertTrue(target().is_relative_to(private))
@@ -422,18 +461,9 @@ class ManagerZellijTests(unittest.TestCase):
 
     def test_unrecoverable_shared_dependency_opens_manager_before_session(self):
         from renorm_test import Frontend
-        shared = shutil.which("nvim", path=os.environ.get("PATH", ""))
-        runtime = self.base / "data/renormterm/runtime"
-        if not shared or not (runtime / "tools/nvim").is_dir():
-            self.skipTest("private and shared Neovim are required")
-        tools = runtime / "tools"
-        isolated_tools = self.base / "isolated-tools"
-        isolated_tools.mkdir()
-        for entry in tools.iterdir():
-            if entry.name != "nvim":
-                (isolated_tools / entry.name).symlink_to(entry.resolve())
-        tools.unlink()
-        tools.symlink_to(isolated_tools)
+        runtime = self.materialize_runtime()
+        if not (runtime / "tools/nvim").is_dir():
+            self.skipTest("private Neovim is required")
         (self.bin / "nvim").write_text(
             "#!/bin/sh\ncase \"$*\" in *--headless*) exit 1;; "
             "--version) printf 'NVIM v0.12.6\\n';; *) exit 0;; esac\n")
@@ -460,25 +490,15 @@ class ManagerZellijTests(unittest.TestCase):
 
     def test_optional_dependency_unavailable_degrades_without_blocking_workspace(self):
         from renorm_test import Frontend
-        runtime = self.base / "data/renormterm/runtime"
+        runtime = self.materialize_runtime()
         if not (runtime / "tools/termpdf").is_dir():
             self.skipTest("private termpdf is required")
-        tools = runtime / "tools"
-        isolated_tools = self.base / "isolated-tools-optional"
-        isolated_tools.mkdir()
-        for entry in tools.iterdir():
-            if entry.name != "termpdf":
-                (isolated_tools / entry.name).symlink_to(entry.resolve())
-        tools.unlink()
-        tools.symlink_to(isolated_tools)
+        shutil.rmtree(runtime / "tools/termpdf")
         config_path = self.base / "config/renormterm/config.json"
         config = json.loads(config_path.read_text())
-        shared_nvim = self.shared_editor()
-        (self.bin / "nvim").symlink_to(shared_nvim)
         config["features"]["pdf_preview"] = True
         config["preset"] = "custom"
         config["dependencies"]["overrides"]["termpdf"] = "private"
-        config["dependencies"]["overrides"]["nvim"] = "shared"
         config_path.write_text(json.dumps(config, indent=2) + "\n")
         env = dict(self.env, PATH=f"{self.bin}:{os.environ.get('PATH', '')}")
         client = Frontend([self.entry, str(self.project)], env, cwd=str(self.project))
@@ -534,13 +554,13 @@ class ManagerZellijTests(unittest.TestCase):
         self.assertEqual(self.cli("_zellij", "--session", self.session, "action",
                                   "show-floating-panes", "--tab-id", tab).returncode, 0)
 
-    def test_maintenance_navigation_reaches_uninstall_without_timeout(self):
+    def test_maintenance_navigation_reaches_application_without_timeout(self):
         pane = self._open_manager()
         self.assertTrue(self.wait_for(
             lambda: "RenormTerm Manager" in self._screen_text(pane), timeout=10))
         self._key(pane, ord("4"))
         self.assertTrue(self.wait_for(
-            lambda: "Maintenance" in self._screen_text(pane), timeout=10))
+            lambda: "Diagnostics" in self._screen_text(pane), timeout=10))
         for _ in range(12):
             self._key(pane, 9)
             time.sleep(0.05)
@@ -560,8 +580,8 @@ class ManagerZellijTests(unittest.TestCase):
             lambda: "External Uninstall" in self._screen_text(pane), timeout=10),
             self._screen_text(pane))
         screen = self._screen_text(pane)
-        # Uninstall is deliberately external; Manager must point at the
-        # authoritative commands instead of running it inside a workspace.
+        # Application Uninstall is deliberately external; Manager must point at
+        # the authoritative commands instead of running it inside a workspace.
         self.assertIn("renorm manage uninstall --dry-run", screen)
         self.assertIn("renorm manage uninstall", screen)
         self.assertNotIn("Loading…", screen)

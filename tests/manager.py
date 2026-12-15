@@ -29,6 +29,7 @@ import renorm_config
 import renorm_deployment
 import renorm_deps
 import renorm_maintenance
+import renorm_managed
 import renorm_manager
 import renorm_manager_ui
 import renorm_platform
@@ -307,12 +308,12 @@ class ManagerTests(unittest.TestCase):
         self.assertFalse(record.exists())
 
     def test_plan_file_is_private_and_removed_after_load(self):
-        value = {"version": 1, "kind": "update", "request": {"kind": "update", "only": ["x"]},
+        value = {"version": 1, "kind": "repair", "request": {"kind": "repair", "names": ["x"]},
                  "expect": "0" * 64}
         path = renorm_manager.write_plan(self.app, value)
         try:
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-            self.assertEqual(renorm_manager.load_plan(self.app, path)["kind"], "update")
+            self.assertEqual(renorm_manager.load_plan(self.app, path)["kind"], "repair")
             self.assertFalse(path.exists())
         finally:
             path.unlink(missing_ok=True)
@@ -668,34 +669,6 @@ class ManagerTests(unittest.TestCase):
                 renorm_manager.apply_request(
                     self.app, {"request": request, "expect": "0" * 64})
 
-    def test_dirty_git_worktree_blocks_update_review_apply(self):
-        blocker = "Commit local changes before applying a locked update."
-        plan = {"kind": "update", "refresh_private": ["nvim"],
-                "missing_core": [], "missing_optional": [], "duplicates": [],
-                "blocked": [], "running": {}, "mason_selection": [],
-                "mason_install": [], "mason_shared": [], "plugins_sync": False}
-        with patch.object(renorm_maintenance, "plan_update", return_value=plan), \
-                patch.object(renorm_maintenance, "locked_update_blockers",
-                             return_value=[blocker]):
-            reviewed = renorm_manager.build_operation_plan(
-                self.app, {"kind": "update", "only": ["nvim"]})
-        self.assertIn(blocker, reviewed["blocked"])
-        from renorm_manager_ui import ManagerUI
-        ui = ManagerUI(self.app)
-        ui.session = None
-        captured = {}
-
-        def review(_title, _lines, **kwargs):
-            captured.update(kwargs)
-            return None
-
-        with patch.object(renorm_manager, "build_operation_plan",
-                          return_value=reviewed), \
-                patch.object(ui, "_review", side_effect=review):
-            ui._operation_review({"kind": "update", "only": ["nvim"]},
-                                 "Update components")
-        self.assertFalse(captured["apply"])
-
     def test_clean_selection_rejects_blocked_and_missing_items(self):
         plan = {"items": [
             {"category": "cache", "path": "/tmp/a", "size": 1, "blocked": None},
@@ -708,15 +681,13 @@ class ManagerTests(unittest.TestCase):
         selected = renorm_maintenance.select_clean(plan, ["/tmp/a"])
         self.assertEqual([item["path"] for item in selected["items"]], ["/tmp/a"])
 
-    def test_update_digest_includes_selected_scope(self):
-        plan = {"refresh_private": ["a", "b"], "missing_core": [],
-                "missing_optional": [], "duplicates": [], "blocked": [], "running": {}}
-        with patch.object(renorm_maintenance, "plan_update", return_value=plan):
-            left = renorm_manager.build_operation_plan(
-                self.app, {"kind": "update", "only": ["a"]})
-            right = renorm_manager.build_operation_plan(
-                self.app, {"kind": "update", "only": ["b"]})
-        self.assertNotEqual(renorm_manager.plan_digest(left), renorm_manager.plan_digest(right))
+    def test_reviewed_package_repair_digest_is_revalidated(self):
+        request = {"kind": "repair", "names": ["typst"]}
+        with patch.object(renorm_manager, "build_operation_plan",
+                          return_value={"kind": "repair", "items": []}):
+            with self.assertRaises(renorm_manager.PlanChanged):
+                renorm_manager.apply_request(
+                    self.app, {"request": request, "expect": "0" * 64})
 
     def test_manager_does_not_expose_partial_uninstall(self):
         external = renorm_maintenance.plan_uninstall(self.app)
@@ -792,22 +763,20 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(ui.focus, "nav")
 
     def test_update_reasons_distinguish_pin_version_and_redeploy(self):
-        from renorm_manager_ui import ManagerUI
-        ui = ManagerUI(self.app)
-        ui.session = None
         deps = SimpleNamespace(
             releases={"tool": {"sha256": "new-pin", "url": "https://example/v1.2.3/tool"}},
             records={}, saved=lambda: {"releases": {"tool": "new-pin"}})
-        ui._deps = lambda: deps
-        ui._status = lambda: {"tools": [{"name": "tool", "version": "1.2.3"}]}
-        self.assertEqual(ui._refresh_reason("tool"), "Redeploy (same pin)")
+        self.assertEqual(renorm_maintenance.update_reason(
+            self.app, "tool", deps=deps, installed="1.2.3"), "Redeploy (same pin)")
         deps.saved = lambda: {"releases": {"tool": "old-pin"}}
-        self.assertEqual(ui._refresh_reason("tool"), "Archive pin changed")
+        self.assertEqual(renorm_maintenance.update_reason(
+            self.app, "tool", deps=deps, installed="1.2.3"), "Archive pin changed")
         deps.saved = lambda: {"releases": {}}
-        self.assertEqual(ui._refresh_reason("tool"), "Missing pin: redeploy")
+        self.assertEqual(renorm_maintenance.update_reason(
+            self.app, "tool", deps=deps, installed="1.2.3"), "Missing pin: redeploy")
         deps.saved = lambda: {"releases": {"tool": "new-pin"}}
-        ui._status = lambda: {"tools": [{"name": "tool", "version": "1.0.0"}]}
-        self.assertEqual(ui._refresh_reason("tool"), "Version change")
+        self.assertEqual(renorm_maintenance.update_reason(
+            self.app, "tool", deps=deps, installed="1.0.0"), "Version change")
 
     def test_change_labels_use_review_reason_categories(self):
         cases = {
@@ -820,19 +789,20 @@ Keep manually installed Mason packages: ruff
         for reason, label in cases.items():
             self.assertEqual(renorm_maintenance.update_change_label(reason), label)
 
-    def test_application_upgrade_and_rollback_have_distinct_actions(self):
+    def test_application_page_consolidates_upgrade_rollback_and_uninstall(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        ui.section = ("maintenance", "update")
-        ui.deployment = {"owner": "renormterm"}
-        ui._update_selected = set()
-        ui.plan_cache["update"] = ({
-            "refresh_private": [], "missing_core": [], "missing_optional": [],
-            "blocked": [], "plugins_sync": False, "mason_selection": [],
-            "versions": {}, "reasons": {},
-        }, None)
-        blocks = ui._maintenance_update_blocks()
+        ui.section = ("maintenance", "application")
+        ui.deployment = {"owner": "renormterm", "root": "/app"}
+        with patch.object(renorm_managed, "previous_label", return_value="0.1.0 (prev)"):
+            blocks = ui._maintenance_application_blocks()
+        text = "\n".join(block.get("text", "") for block in blocks)
+        details = next(block for block in blocks if block.get("type") == "kv_grid")
+        pairs = dict(details["groups"][0]["pairs"])
+        self.assertEqual(pairs["Previous"], "0.1.0 (prev)")
+        self.assertIn("renorm manage uninstall --dry-run", text)
+        self.assertIn("renorm manage uninstall", text)
         upgrade = next(block for block in blocks
                        if block.get("label") == "Application Upgrade")
         rollback = next(block for block in blocks
@@ -848,29 +818,43 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(view.call_args_list[1].args[0], "Application rollback")
         self.assertIn("renorm manage rollback --dry-run", view.call_args_list[1].args[1][1][1])
 
-    def test_update_page_lists_missing_core_but_not_optional_tools(self):
+    def test_diagnostics_uses_authoritative_status_and_lock_guidance(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        ui._update_selected = set()
-        plan = {
-            "refresh_private": [], "missing_core": ["git"],
-            "missing_optional": ["pandoc"], "mason_install": ["tex-fmt"],
-            "mason_selection": [], "blocked": [], "plugins_sync": True,
+        ui._status = lambda: {
+            "configuration": {"source": "saved"},
+            "python": {"effective": {"compatible": True, "version": "3.12.16"}},
+            "missing": ["git", "pandoc"],
+            "missing_mason": [],
+            "tools": [{"name": "clangd", "status": "incompatible",
+                       "error": "no compatible clangd"}],
+            "mason": {"required_detail": []},
         }
-        ui.plan_cache["update"] = (plan, None)
-        blocks = ui._maintenance_update_blocks()
-        text = "\n".join(block.get("text", "") for block in blocks)
-        self.assertIn("Missing core tool: git", text)
-        self.assertNotIn("pandoc", text)
-        self.assertNotIn("tex-fmt", text)
-        self.assertNotIn("Missing provisioned tools", text)
-        review = "\n".join(line for _role, line in
-                           ui._operation_lines({"kind": "update"}, plan, 100))
-        self.assertIn("Core missing: git", review)
-        self.assertNotIn("pandoc", review)
-        self.assertNotIn("tex-fmt", review)
-        self.assertNotIn("Optional missing", review)
+        ui._diagnostics = (0, "Runtime lock: differs from application\n")
+        blocks = ui._maintenance_diagnostics_blocks()
+        text = " ".join(block.get("text", "") for block in blocks)
+        rows = [block["cells"] for block in blocks if block.get("type") == "table_row"]
+        core = next(row for row in rows if row[0] == "Core dependencies")
+        self.assertEqual(core[1], "× Failed")
+        self.assertEqual(core[2], "git")
+        self.assertNotIn("pandoc", " ".join(row[2] for row in rows))
+        providers = next(row for row in rows if row[0] == "Package providers")
+        self.assertIn("clangd", providers[2])
+        lock = next(row for row in rows if row[0] == "Runtime lock")
+        self.assertIn("renorm manage install", lock[2])
+        self.assertNotIn("Optional dependencies", " ".join(text for text in
+                                                           [row[0] for row in rows]))
+        self.assertNotIn("Optional dependencies", text)
+
+    def test_run_diagnostics_does_not_call_removed_plan_update(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        with patch.object(self.app, "doctor", return_value=0):
+            ui._run_diagnostics()
+        self.assertEqual(ui._diagnostics, (0, ""))
+        self.assertFalse(hasattr(renorm_maintenance, "plan_update"))
 
     def test_private_policy_for_an_absent_package_does_not_install_it(self):
         config = self.catalog.default_config()
@@ -2138,7 +2122,7 @@ Keep manually installed Mason packages: ruff
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        ui.section = ("maintenance", "update")
+        ui.section = ("maintenance", "diagnostics")
         candidates = self._duplicate_candidates(["nvim"])
         ui._inventory = lambda: {"duplicates": [
             {"name": "nvim", "candidates": [{
@@ -2212,7 +2196,7 @@ Keep manually installed Mason packages: ruff
             self.assertIs(ui._query, query)
             ui._refresh()
             self.assertIs(ui._query, query)
-            ui.section = ("maintenance", "update")
+            ui.section = ("maintenance", "diagnostics")
             self.assertIs(ui._query, query)
             with self.assertRaises(QueryPending):
                 ui._read_query("other", lambda: 1)
@@ -2381,7 +2365,6 @@ Keep manually installed Mason packages: ruff
             ui._status = lambda: {
                 "duplicates": [{"name": "typst", "candidates": candidates}],
                 "missing": [], "unused_private": [], "mason": {"manual": []},
-                "update": {},
             }
             return [text for _role, text in ui._attention_items()
                     if text.startswith("Duplicate installations")]
@@ -2464,12 +2447,14 @@ Keep manually installed Mason packages: ruff
             error = renorm_validation.execution_target_error(deps, "rg", candidate)
         self.assertEqual(error, "execution target changed")
 
-    def test_uninstall_page_delegates_to_external_terminal(self):
+    def test_application_page_preserves_external_uninstall_guidance(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        blocks = ui._maintenance_uninstall_blocks()
+        ui.deployment = {"owner": "checkout", "root": "/checkout"}
+        blocks = ui._maintenance_application_blocks()
         text = "\n".join(block.get("text", "") for block in blocks)
+        self.assertIn("Application Upgrade and Application Rollback require", text)
         self.assertIn("renorm manage uninstall --dry-run", text)
         self.assertIn("renorm manage uninstall", text)
         self.assertIn("external terminal", text)
@@ -2521,7 +2506,7 @@ Keep manually installed Mason packages: ruff
         ui.nav_index = next(index for index, item in enumerate(ui._nav())
                             if item["label"] == "Maintenance")
         ui._activate_current()
-        self.assertEqual(ui.section, ("maintenance", "update"))
+        self.assertEqual(ui.section, ("maintenance", "diagnostics"))
         self.assertEqual(ui.focus, "content")
 
     def test_tool_policy_marker_is_rendered_next_to_policy(self):
@@ -2814,25 +2799,24 @@ Keep manually installed Mason packages: ruff
         ui.session = None
         ui._screen = SimpleNamespace(getmaxyx=lambda: (35, 120))
         ui._put = lambda *args, **kwargs: None
-        ui.section = ("maintenance", "update")
+        ui.section = ("maintenance", "diagnostics")
         ui.focus = "content"
         ui._draw_secondary_tabs(4, 23, 95, "maintenance")
         hits = ui._tab_hits[4]
         self.assertEqual([sub for _start, _end, sub in hits],
-                         ["update", "diagnostics", "duplicates",
-                          "clean", "uninstall"])
+                         ["diagnostics", "duplicates", "clean", "application"])
         for start, end, sub in hits:
-            ui.section = ("maintenance", "update")
+            ui.section = ("maintenance", "diagnostics")
             with patch.object(curses, "getmouse",
                               return_value=(0, (start + end - 1) // 2, 4, 0,
                                             curses.BUTTON1_CLICKED)):
                 ui._mouse()
             self.assertEqual(ui.section, ("maintenance", sub))
         ui._screen = SimpleNamespace(getmaxyx=lambda: (30, 100))
-        ui.section = ("maintenance", "uninstall")
+        ui.section = ("maintenance", "application")
         ui._draw_secondary_tabs(4, 23, 75, "maintenance")
         hits = ui._tab_hits[4]
-        self.assertEqual(hits[-1][2], "uninstall")
+        self.assertEqual(hits[-1][2], "application")
         self.assertTrue(hits[0][1] <= hits[1][0])
         for start, end, sub in hits:
             self.assertLessEqual(start, end)
@@ -3015,13 +2999,13 @@ Keep manually installed Mason packages: ruff
         ui.session = None
         ui._screen = SimpleNamespace(getmaxyx=lambda: (35, 120))
         ui._open_page("maintenance")
-        self.assertEqual(ui.section, ("maintenance", "update"))
+        self.assertEqual(ui.section, ("maintenance", "diagnostics"))
         ui._open_page("features")
         self.assertEqual(ui.section, ("features", "language"))
         ui._switch_tab(1)
         self.assertEqual(ui.section, ("features", "preview"))
         ui._open_page("maintenance")
-        self.assertEqual(ui.section, ("maintenance", "update"))
+        self.assertEqual(ui.section, ("maintenance", "diagnostics"))
         ui._open_page("features")
         self.assertEqual(ui.section, ("features", "preview"))
         ui.section = ("features", "language")
@@ -3104,7 +3088,7 @@ Keep manually installed Mason packages: ruff
             "configuration": {"source": "migrated"},
             "python": {"effective": {"compatible": True, "version": "3.12.16"}},
         }
-        ui._diagnostics = (0, "", {"core": [], "optional": []})
+        ui._diagnostics = (0, "")
         blocks = ui._maintenance_diagnostics_blocks()
         config_row = next(block for block in blocks
                           if block.get("type") == "table_row"
@@ -3113,10 +3097,13 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(config_row["role"], "hint")
         self.assertNotIn("derived", " ".join(
             block.get("text", "") for block in blocks).lower())
-        ui._diagnostics = (1, "missing optional tool", {"core": [], "optional": ["pandoc"]})
+        ui._diagnostics = (1, "missing optional tool")
         text = " ".join(block.get("text", "") for block in ui._maintenance_diagnostics_blocks())
         self.assertIn("Diagnostics reported problems", text)
         self.assertNotIn("No critical errors", text)
+        rows = [block["cells"][0] for block in ui._maintenance_diagnostics_blocks()
+                if block.get("type") == "table_row"]
+        self.assertNotIn("Optional dependencies", rows)
 
     def test_stable_selection_survives_expand_and_undo(self):
         from renorm_manager_ui import ManagerUI
@@ -3338,7 +3325,7 @@ Keep manually installed Mason packages: ruff
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        ui.section = ("maintenance", "update")
+        ui.section = ("maintenance", "clean")
         ui.detail = None
         ui.base_config["dependencies"]["overrides"]["pandoc"] = "private"
         ui.stage = json.loads(json.dumps(ui.base_config))
@@ -4164,15 +4151,10 @@ Keep manually installed Mason packages: ruff
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        ui.section = ("maintenance", "update")
-        ui.deployment = {"owner": "renormterm"}
-        ui._update_selected = set()
-        ui.plan_cache["update"] = ({
-            "refresh_private": [], "missing_core": [], "missing_optional": [],
-            "blocked": [], "plugins_sync": False, "mason_selection": [],
-            "versions": {}, "reasons": {},
-        }, None)
-        blocks = ui._maintenance_update_blocks()
+        ui.section = ("maintenance", "application")
+        ui.deployment = {"owner": "renormterm", "root": "/app"}
+        with patch.object(renorm_managed, "previous_label", return_value="0.1.0 (prev)"):
+            blocks = ui._maintenance_application_blocks()
         upgrade = next(index for index, block in enumerate(blocks)
                        if block.get("label") == "Application Upgrade")
         rollback = next(index for index, block in enumerate(blocks)
@@ -4200,7 +4182,7 @@ Keep manually installed Mason packages: ruff
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        ui.section = ("maintenance", "update")
+        ui.section = ("maintenance", "application")
         ui.focus = "content"
         ui.styles = {name: name for name in (
             "body", "title", "hint", "error", "border", "selected", "selected_title",
@@ -4249,7 +4231,7 @@ Keep manually installed Mason packages: ruff
         self.assertIn("selected_success", seen)
         self.assertIn("selected_hint", seen)
 
-        ui.section = ("maintenance", "update")
+        ui.section = ("maintenance", "diagnostics")
         ui.focus = "content"
         ui._screen = FakeScreen()
         ui._put = lambda *args, **kwargs: None
@@ -4306,6 +4288,41 @@ Keep manually installed Mason packages: ruff
             {"kind": "repair", "names": ["nvim"], "activate": True},
             "Activate nvim")
 
+    def test_redeploy_package_routes_through_the_package_repair_operation(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        with patch.object(ui, "_operation_review") as review:
+            ui._redeploy_package("typst")
+        review.assert_called_once_with(
+            {"kind": "repair", "names": ["typst"]}, "Redeploy typst")
+
+    def test_package_detail_hides_redeploy_for_shared_configured_package(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        private = {"source": "private", "backend": "Official Release",
+                   "ownership": "renormterm", "version": "0.15.1",
+                   "path": str(self.base / "private/typst"),
+                   "installation": str(self.base / "private/typst"),
+                   "ready": False, "active": False, "unverified": False}
+        record = self.package_record(
+            name="typst", label="Typst", installed=True, compatible=True,
+            evidence=True, source="private", backend="Official Release",
+            ownership="renormterm", path=private["path"], version="0.15.1",
+            status="compatible", status_label="Compatible", needs_update=True,
+            refresh_label="Redeploy", refresh_reason="Missing pin: redeploy",
+            provider="shared", candidates=[private], active_candidate=private,
+            policy={"configured": "shared", "provider": "shared",
+                    "status": "compatible", "explicit": True,
+                    "exception": None, "capabilities": {"shared": True},
+                    "installable": False, "options": ["shared"]})
+        ui._inventory = lambda: {"by_name": {"typst": record}, "packages": [record]}
+        ui.detail = {"kind": "package", "name": "typst"}
+        labels = [block.get("label") for block in ui._detail_blocks()
+                  if block.get("type") == "action"]
+        self.assertNotIn("Redeploy", labels)
+
     def test_remove_package_reviews_the_selected_installation(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
@@ -4344,24 +4361,24 @@ Keep manually installed Mason packages: ruff
             return 0, "ok"
 
         with patch.object(renorm_manager, "build_operation_plan",
-                          return_value={"kind": "update"}), \
+                          return_value={"kind": "repair"}), \
                 patch.object(ui, "_review", return_value=False), \
                 patch.object(ui, "_run_plan", side_effect=commit), \
                 patch.object(ui, "_refresh"), \
                 patch.object(ui, "_set_notice"):
-            ui._operation_review({"kind": "update"}, "Update")
+            ui._operation_review({"kind": "repair", "names": ["typst"]}, "Repair")
         self.assertTrue(ui.base_config["features"]["git"])
         self.assertTrue(ui.stage["features"]["git"])
         self.assertFalse(ui._dirty())
 
         ui.stage["features"]["git"] = False
         with patch.object(renorm_manager, "build_operation_plan",
-                          return_value={"kind": "update"}), \
+                          return_value={"kind": "repair"}), \
                 patch.object(ui, "_review", return_value=False), \
                 patch.object(ui, "_run_plan", return_value=(0, "ok")), \
                 patch.object(ui, "_refresh"), \
                 patch.object(ui, "_set_notice"):
-            ui._operation_review({"kind": "update"}, "Update")
+            ui._operation_review({"kind": "repair", "names": ["typst"]}, "Repair")
         self.assertFalse(ui.stage["features"]["git"])
         self.assertTrue(ui._dirty())
 

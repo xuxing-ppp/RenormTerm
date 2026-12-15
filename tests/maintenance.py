@@ -266,7 +266,6 @@ class MaintenanceTests(unittest.TestCase):
             ]}],
             "unused_private": [],
             "mason": {"managed_unused": [], "manual": []},
-            "update": {"refresh_private": []},
         }
         with patch.object(self.app.renorm_validation, "validate_startup",
                           side_effect=RuntimeError(error)), \
@@ -316,8 +315,7 @@ class MaintenanceTests(unittest.TestCase):
         wrapper.chmod(0o755)
         seen = []
         report = {"duplicates": [], "unused_private": [],
-                  "mason": {"managed_unused": [], "manual": []},
-                  "update": {"refresh_private": []}}
+                  "mason": {"managed_unused": [], "manual": []}}
 
         def probe(_deps, name, path, *, recheck=False):
             seen.append((name, Path(path)))
@@ -356,7 +354,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn("selected executable or command wrapper is unavailable",
                          sys.stdout.getvalue())
 
-    def test_private_clangd_selection_is_consistent_across_inventory_and_update(self):
+    def test_private_clangd_selection_is_consistent_across_inventory_and_status(self):
         runtime = self.runtime()
         config = self.save_config()
         config["languages"]["c"] = {"lsp": True, "formatter": False}
@@ -376,10 +374,8 @@ class MaintenanceTests(unittest.TestCase):
         record = maintenance.inventory(self.app)["by_name"]["clangd"]
         self.assertTrue(record["installed"])
         self.assertEqual(record["source"], "private")
-
-        plan = maintenance.plan_update(self.app)
-        self.assertNotIn("clangd", plan["missing_core"])
-        self.assertNotIn("clangd", plan["missing_optional"])
+        self.assertEqual(record["provider"], "private")
+        self.assertEqual(record["provider_status"], "compatible")
 
         inserted, mason = maintenance.Context(self.app).installed()
         self.assertIn("clangd", inserted)
@@ -392,7 +388,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(detail["source"], "private")
         self.assertNotIn("clangd", report["missing_mason"])
 
-    def test_selected_external_clangd_is_consistent_across_inventory_and_update(self):
+    def test_selected_external_clangd_is_consistent_across_inventory_and_status(self):
         runtime = self.runtime()
         config = self.save_config()
         config["languages"]["c"] = {"lsp": True, "formatter": False}
@@ -421,9 +417,8 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(record["binding"]["provider"], "shared")
         with patch.object(renorm_deps.Dependencies, "external_mason_probe",
                           return_value=("clangd version 22.2.0", True)):
-            plan = maintenance.plan_update(self.app)
             inserted, mason = maintenance.Context(self.app).installed()
-        self.assertNotIn("clangd", plan["missing_optional"])
+        self.assertEqual(record["provider"], "shared")
         self.assertIn("clangd", inserted)
         self.assertEqual(Path(mason["clangd"]["private"] or ""), Path(""))
 
@@ -441,8 +436,7 @@ class MaintenanceTests(unittest.TestCase):
         config = self.save_config("pdf_preview")
         renorm_config.save(self.app, config)
         report = {"duplicates": [], "unused_private": [],
-                  "mason": {"managed_unused": [], "manual": []},
-                  "update": {"refresh_private": []}}
+                  "mason": {"managed_unused": [], "manual": []}}
         with self.required_context(), \
                 patch.object(self.app.renorm_validation, "validate_startup",
                              return_value={"status": "ok", "core_errors": [],
@@ -465,8 +459,7 @@ class MaintenanceTests(unittest.TestCase):
         config = self.save_config()
         renorm_config.save(self.app, config)
         report = {"duplicates": [], "unused_private": [],
-                  "mason": {"managed_unused": [], "manual": []},
-                  "update": {"refresh_private": []}}
+                  "mason": {"managed_unused": [], "manual": []}}
         with self.required_context(), \
                 patch.object(self.app.renorm_validation, "validate_startup",
                              return_value={"status": "ok", "core_errors": [],
@@ -1853,18 +1846,6 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse((self.app.STATE / "dependencies.json").exists())
         self.assertFalse(renorm_config.config_path(self.app).exists())
 
-    def test_update_plan_skips_missing_optional_but_fails_for_missing_core(self):
-        self.save_config("document_preview")
-        self.selection({})
-        with patch.object(maintenance.Context, "installed",
-                          lambda context, **options: (context.required - {"typst"}, {})):
-            plan = maintenance.plan_update(self.app)
-        self.assertNotIn("typst", plan["missing_core"])
-        with patch.object(maintenance.Context, "installed",
-                          lambda context, **options: (context.required - {"nvim"}, {})):
-            plan = maintenance.plan_update(self.app)
-        self.assertIn("nvim", plan["missing_core"])
-
     def test_application_upgrade_uses_configured_shared_preference(self):
         config = self.catalog.default_config()
         config["dependencies"]["overrides"]["nvim"] = "shared"
@@ -2931,7 +2912,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(captured["policies"], {"pandoc": "private", "nvim": "private"})
         self.assertEqual(policy["overrides"], {})
 
-    def test_update_does_not_switch_a_missing_private_tool_to_shared(self):
+    def test_refresh_does_not_switch_a_missing_private_tool_to_shared(self):
         config = self.save_config("document_preview")
         self.selection({"typst": "tools/typst/typst"})
         fake_tool(self.app.ENTRY.parent / "typst", "typst", "0.15.1")
@@ -3016,7 +2997,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn("ruff", actions)
         self.assertEqual(actions["ruff"][0], "mason")
 
-    def test_update_plan_reports_mason_provider_and_plugin_sync_scope(self):
+    def test_mason_provider_reports_shared_and_private_provisioning(self):
         config = self.catalog.default_config()
         config["preset"] = "custom"
         for identifier in config["features"]:
@@ -3028,58 +3009,15 @@ class MaintenanceTests(unittest.TestCase):
         config["dependencies"]["overrides"]["pyright"] = "shared"
         renorm_config.save(self.app, config)
         fake_tool(self.app.ENTRY.parent / "pyright-langserver", "pyright", "1.1.414")
-        runtime = self.runtime()
-        plan = maintenance.plan_update(self.app)
-        self.assertEqual(plan["mason_shared"], ["pyright"])
-        self.assertEqual(plan["mason_selection"], [])
-        self.assertEqual(plan["mason_install"], [])
-        self.assertTrue(plan["plugins_sync"])
-        (runtime / ".locks").write_text(self.app.lock_hash([]))
-        self.assertFalse(maintenance.plan_update(self.app)["plugins_sync"])
 
         config["dependencies"]["overrides"]["pyright"] = "private"
         renorm_config.save(self.app, config)
-        plan = maintenance.plan_update(self.app)
-        self.assertEqual(plan["mason_selection"], [])
-        self.assertEqual(plan["mason_install"], ["pyright"])
-        self.assertEqual(plan["mason_shared"], [])
-
         provider = self.deps().mason_provider("pyright", "private")
         self.assertIsNone(provider["provider"])
         self.assertTrue(provider["install"])
         shared = self.deps().mason_provider("pyright", "shared")
         self.assertEqual(shared["provider"], "shared")
         self.assertFalse(shared["install"])
-
-        self.packaged_mason("pyright", "pyright-langserver", "1.1.414", "pyright")
-        (runtime / "mason-selected.txt").write_text("pyright\n")
-        self.selection({"pyright": "mason/bin/pyright-langserver"})
-        (runtime / ".locks").write_text(self.app.lock_hash([]))
-        plan = maintenance.plan_update(self.app)
-        self.assertEqual(plan["mason_selection"], ["pyright"])
-        self.assertEqual(plan["mason_install"], [])
-        self.assertTrue(plan["plugins_sync"])
-
-    def test_update_dry_run_prints_plan_and_blockers(self):
-        options = SimpleNamespace(dry_run=True, update=True, local=False, archives=None,
-                                  pilot=True)
-        plan = {
-            "refresh_private": ["typst"], "reasons": {},
-            "missing_core": ["git"], "missing_optional": ["pandoc"],
-            "mason_selection": [], "mason_install": ["tex-fmt"],
-            "mason_shared": [], "provider_issues": [],
-            "plugins_sync": True,
-            "blocked": ["Commit local changes before applying a locked update."],
-        }
-        with patch.object(maintenance, "plan_update", return_value=plan):
-            code = maintenance.update(self.app, options)
-        self.assertEqual(code, 1)
-        output = sys.stdout.getvalue()
-        self.assertIn("Refresh typst:", output)
-        self.assertIn("Missing core tool: git", output)
-        self.assertNotIn("pandoc", output)
-        self.assertNotIn("tex-fmt", output)
-        self.assertIn("Blocked: Commit local changes", output)
 
     def test_lua_cache_filename_matches_neovim_uri_encoding(self):
         self.assertEqual(
@@ -3162,7 +3100,7 @@ class MaintenanceTests(unittest.TestCase):
                 self.assertEqual(package.exists(), package_exists)
                 self.assertEqual(checked[-1] == runtime, package_exists)
 
-    def test_update_does_not_restore_missing_optional_mason_tool(self):
+    def test_refresh_does_not_restore_missing_optional_mason_tool(self):
         deps, package, runtime = self.mason_runtime_case("missing")
         checked = []
         with patch.object(self.app, "editor_check",
@@ -3523,28 +3461,6 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(after.returncode, 0, after.stderr)
 
 
-
-    def test_update_applies_only_computed_refreshes(self):
-        self.save_config()
-        options = SimpleNamespace(dry_run=False, update=True, local=False, archives=None,
-                                  pilot=True, mode=None, dep=[], preset=None, feature=[],
-                                  language=[], component=[], prune_unused_private=False)
-        with patch.object(maintenance, "plan_update", return_value={
-                "missing_core": [], "blocked": [], "refresh_private": ["typst"],
-                "missing_optional": ["pandoc"], "duplicates": []}), \
-                patch.object(self.app, "install") as install:
-            maintenance.update(self.app, options)
-        install.assert_called_once_with(options, refresh=["typst"])
-
-    def test_update_only_filters_the_reviewed_refresh_scope(self):
-        options = SimpleNamespace(dry_run=False, update=True, local=False, archives=None,
-                                  pilot=True)
-        with patch.object(maintenance, "plan_update", return_value={
-                "missing_core": [], "blocked": [], "refresh_private": ["typst", "pandoc"],
-                "missing_optional": [], "duplicates": []}), \
-                patch.object(self.app, "install") as install:
-            maintenance.update(self.app, options, only=["pandoc"])
-        install.assert_called_once_with(options, refresh=["pandoc"])
 
     # -- Phase 4.5.3 package lifecycle ------------------------------------
 
@@ -4566,6 +4482,104 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(any("Shared" in error for error in shared["errors"]))
         self.assertFalse(private["errors"])
         self.assertEqual(private["items"][0]["action"], "mason-install")
+
+    def test_package_repair_rejects_shared_configured_private_copies(self):
+        config = self.save_config("document_preview")
+        config["dependencies"]["overrides"].update({"typst": "shared", "ruff": "shared"})
+        renorm_config.save(self.app, config)
+        runtime = self.runtime()
+        private = fake_tool(runtime / "tools/typst/typst")
+        shared = fake_tool(self.app.ENTRY.parent / "typst")
+        package = self.owned_mason("ruff", "0.17.6")
+        before_shared = shared.read_bytes()
+        deps = self.deps()
+        self.selection({
+            "typst": str(shared),
+            "ruff": str(shared.parent / "ruff"),
+        }, releases={"typst": deps.releases["typst"]["sha256"]},
+            verified={"typst": renorm_deps.signature(private)})
+        plan = maintenance.plan_package_repair(self.app, ["typst", "ruff"])
+        self.assertEqual(plan["items"], [])
+        self.assertEqual(plan["refresh_private"], [])
+        errors = " ".join(plan["errors"])
+        self.assertIn("typst: configured for Shared use", errors)
+        self.assertIn("ruff: configured for Shared use", errors)
+        self.assertTrue(private.is_file())
+        self.assertEqual(shared.read_bytes(), before_shared)
+        self.assertTrue(package.is_dir())
+
+    def test_package_repair_refreshes_only_requested_release_scope(self):
+        self.save_config("document_preview")
+        runtime = self.runtime()
+        fake_tool(runtime / "tools/typst/typst")
+        fake_tool(runtime / "tools/pandoc/pandoc", "pandoc", "pandoc 3.14")
+        self.selection({"typst": "tools/typst/typst",
+                        "pandoc": "tools/pandoc/pandoc"}, releases={})
+        with patch.object(maintenance, "_capture_install", return_value="plan"):
+            plan = maintenance.plan_package_repair(self.app, ["typst"])
+        self.assertFalse(plan["errors"], plan["errors"])
+        self.assertEqual(plan["refresh_private"], ["typst"])
+        self.assertEqual([item["name"] for item in plan["items"]], ["typst"])
+        self.assertEqual(plan["items"][0]["action"], "private-redeploy")
+        self.assertNotIn("pandoc", plan["refresh_private"])
+        saved = self.deps().saved()
+        self.assertEqual(saved["selected"]["pandoc"], "tools/pandoc/pandoc")
+
+    def test_package_repair_blocks_running_work_for_release_refresh(self):
+        self.save_config("document_preview")
+        runtime = self.runtime()
+        fake_tool(runtime / "tools/typst/typst")
+        self.selection({"typst": "tools/typst/typst"}, releases={})
+        activity = {"sessions": ["renormterm-live"], "terminals": [],
+                    "previews": [], "workspaces": [], "operations": [],
+                    "unknown": False}
+        with patch.object(maintenance, "_capture_install", return_value="plan"), \
+                patch.object(maintenance, "activity", return_value=activity):
+            plan = maintenance.plan_package_repair(self.app, ["typst"])
+        self.assertFalse(plan["errors"], plan["errors"])
+        self.assertEqual(plan["refresh_private"], ["typst"])
+        self.assertTrue(any("Close running RenormTerm work before replacing packages" in
+                            blocker for blocker in plan["blockers"]))
+        with patch.object(self.app, "install") as install:
+            with self.assertRaisesRegex(RuntimeError, "Close running RenormTerm work"):
+                maintenance.apply_package_repair(self.app, plan)
+        install.assert_not_called()
+
+    def test_application_upgrade_refreshes_changed_private_release_pin(self):
+        config = self.save_config("document_preview")
+        runtime = self.runtime()
+        path = fake_tool(runtime / "tools/typst/typst")
+        deps = self.deps()
+        self.selection({"typst": "tools/typst/typst"},
+                       releases={"typst": "0" * 64},
+                       verified={"typst": renorm_deps.signature(path)})
+        self.assertIn("typst", deps.release_refresh_names(
+            (self.deps().saved().get("selected") or {})))
+        options = self.dependency_options(config)
+        options.application_upgrade = True
+        with patch.object(renorm_config, "load", return_value=None), \
+                redirect_stdout(io.StringIO()):
+            _deps, _selected, actions, _policy = self.app.dependency_plan(options)
+        self.assertEqual(actions["typst"], ("private", None))
+
+    def test_application_upgrade_refreshes_changed_private_release_content(self):
+        config = self.save_config("document_preview")
+        runtime = self.runtime()
+        path = fake_tool(runtime / "tools/typst/typst")
+        deps = self.deps()
+        pin = deps.releases["typst"]["sha256"]
+        self.selection({"typst": "tools/typst/typst"},
+                       releases={"typst": pin},
+                       verified={"typst": renorm_deps.signature(path)})
+        path.write_text(path.read_text() + "\n# changed\n")
+        self.assertIn("typst", deps.release_refresh_names(
+            (self.deps().saved().get("selected") or {})))
+        options = self.dependency_options(config)
+        options.application_upgrade = True
+        with patch.object(renorm_config, "load", return_value=None), \
+                redirect_stdout(io.StringIO()):
+            _deps, _selected, actions, _policy = self.app.dependency_plan(options)
+        self.assertEqual(actions["typst"], ("private", None))
 
 
 if __name__ == "__main__":

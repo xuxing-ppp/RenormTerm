@@ -361,7 +361,7 @@ def inventory(app, config=None, base_config=None, context=None, *, observe=False
         return _inventory(Context(app, config, deps=deps), base_config)
 
 
-def _inventory(context, base_config, report=None, *, names=None):
+def _inventory(context, base_config, *, names=None):
     """Return one logical record per package from a single evidence pass.
 
     The configured provider decision comes from the resolver. Inventory adds
@@ -392,11 +392,8 @@ def _inventory(context, base_config, report=None, *, names=None):
     unknown_mason = set(deps.mason_unknown())
     choices = dict(deps.saved().get("selected") or {})
     mason_selected = set(deps.mason_selection() or ())
-    if report is None:
-        refresh_names = {name for name in deps.release_refresh_names(choices)
-                         if name in context.required_names}
-    else:
-        refresh_names = set((report.get("update") or {}).get("refresh_private", []))
+    refresh_names = {name for name in deps.release_refresh_names(choices)
+                     if name in context.required_names}
     commands = runtime / "commands"
 
     def shared_bundle(name):
@@ -769,7 +766,7 @@ def _status_with_duplicates(context, *, include_python=True):
         except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
             report["validation_error"] = str(error)
     report["validation"] = validation
-    duplicates = _inventory(context, context.config, report)["duplicates"]
+    duplicates = _inventory(context, context.config)["duplicates"]
     report["duplicates"] = duplicates
     names = {item["name"] for item in duplicates}
     for item in report["tools"]:
@@ -934,10 +931,6 @@ def _status(context, *, include_python=True):
     }
     if include_python:
         report["python"] = python_status(app, context.config)
-    report["update"] = {
-        "refresh_private": sorted(name for name in context.deps.release_refresh_names(context.choices)
-                                  if name in context.required_names),
-    }
     return _json(report)
 
 
@@ -1288,51 +1281,43 @@ def _release_version(deps, name):
     return match.group(1) if match else "Unknown"
 
 
-def _installed_version(deps, app, name, shared=False):
+def _installed_version(deps, app, name):
     try:
-        if shared:
-            path = app.ENTRY.parent / name
-        else:
-            selected = (deps.saved().get("selected") or {}).get(name)
-            if not selected:
-                return "Unknown"
-            path = Path(selected)
-            if not path.is_absolute():
-                path = app.RUNTIME_DATA / path
+        selected = (deps.saved().get("selected") or {}).get(name)
+        if not selected:
+            return "Unknown"
+        path = Path(selected)
+        if not path.is_absolute():
+            path = app.RUNTIME_DATA / path
         version, error = deps.check(name, path)
         return _version_number(version) if not error else "Unknown"
     except (OSError, RuntimeError, sp.SubprocessError):
         return "Unknown"
 
 
-def update_reason(app, name, shared=False, deps=None, installed=None):
-    """Explain why one installed private or owned shared release needs a refresh."""
+def update_reason(app, name, deps=None, installed=None):
+    """Explain why one installed private release needs a refresh."""
     deps = deps or renorm_deps.Dependencies(app)
     release = deps.releases.get(name) or {}
     target_pin = release.get("sha256")
     saved = deps.saved()
-    if shared:
-        bundle = (deps.records.get("files") or {}).get(name) or {}
-        old_pin = bundle.get("sha256")
-    else:
-        old_pin = (saved.get("releases") or {}).get(name)
+    old_pin = (saved.get("releases") or {}).get(name)
     if installed is None:
-        installed = _installed_version(deps, app, name, shared)
+        installed = _installed_version(deps, app, name)
     else:
         installed = _version_number(installed)
     target = _release_version(deps, name)
-    if not shared:
-        selected = (saved.get("selected") or {}).get(name)
-        verified = (saved.get("verified") or {}).get(name)
-        if selected and verified:
-            path = Path(selected)
-            if not path.is_absolute():
-                path = app.RUNTIME_DATA / path
-            try:
-                if path.is_file() and not renorm_deps.signature_matches(path, verified):
-                    return "Content changed: redeploy"
-            except OSError:
-                pass
+    selected = (saved.get("selected") or {}).get(name)
+    verified = (saved.get("verified") or {}).get(name)
+    if selected and verified:
+        path = Path(selected)
+        if not path.is_absolute():
+            path = app.RUNTIME_DATA / path
+        try:
+            if path.is_file() and not renorm_deps.signature_matches(path, verified):
+                return "Content changed: redeploy"
+        except OSError:
+            pass
     if not old_pin:
         return "Missing pin: redeploy"
     if old_pin != target_pin:
@@ -1355,155 +1340,7 @@ def update_change_label(reason):
     }.get(reason, "Review")
 
 
-def print_update_plan(app, plan):
-    """Print the reviewed update plan used by the CLI and Manager."""
-    deps = renorm_deps.Dependencies(app)
-    private = list(plan.get("refresh_private", []))
-    if private:
-        print("Update plan:")
-        for name in private:
-            reason = update_reason(app, name, deps=deps)
-            print(f"Refresh {name}: {update_change_label(reason)} "
-                  f"({_installed_version(deps, app, name)} -> {_release_version(deps, name)})")
-    else:
-        print("No installed components need a refresh.")
-    if plan.get("plugins_sync"):
-        print("Plugin/Mason synchronization: required")
-        if plan.get("mason_selection"):
-            print("Private Mason selection: " + ", ".join(plan["mason_selection"]))
-        if plan.get("mason_shared"):
-            print("Shared Mason providers: " + ", ".join(plan["mason_shared"]))
-    for issue in plan.get("provider_issues", []):
-        print(f"Provider {issue['name']}: {issue['reason']} (policy {issue['policy']})")
-    for name in plan.get("missing_core", []):
-        print("Missing core tool: " + name + " (run install to repair)")
-    for message in plan.get("blocked", []):
-        print("Blocked: " + message)
-
-
-def locked_update_blockers(app):
-    """Return reasons a locked runtime update cannot proceed."""
-    try:
-        current = app.manifest() if hasattr(app, "manifest") else {}
-        deployment = renorm_deployment.inspect(app, current)
-        renorm_deployment.check_install(app, current, deployment)
-        if deployment["kind"] == "artifact":
-            return []
-        renorm_deployment.revision_info(app, deployment, strict=True, display=False)
-        status = renorm_deployment.git(app.ROOT, "status", "--porcelain")
-    except (OSError, RuntimeError, sp.SubprocessError) as error:
-        return [str(error)]
-    return ["Commit local changes before applying a locked update."] if status.strip() else []
-
-
-def plan_update(app, only=None):
-    deps = renorm_deps.Dependencies(app)
-    with deps.observation():
-        return _plan_update(Context(app, deps=deps), only)
-
-
-def _plan_update(context, only):
-    app = context.app
-    installed, _ = context.installed(probe=True)
-    missing_core = sorted(name for name in context.required_names - installed
-                          if name in context.catalog.core)
-    missing_core += sorted(name for name in context.required_mason - installed
-                           if name in context.catalog.core)
-    for package, library in context.deps.libraries.items():
-        try:
-            ctypes.CDLL(library)
-        except OSError:
-            missing_core.append(package)
-    missing_core = sorted(set(missing_core))
-    missing_optional = sorted((context.required_names | context.required_mason) - installed
-                              - set(missing_core))
-    refresh_private = sorted(context.deps.release_refresh_names(context.choices))
-    installed_mason = ((set(context.choices) | set(context.deps.mason_selection() or ()))
-                       & set(context.deps.mason))
-    providers = {name: context.deps.mason_provider(
-        name, context.deps.configured_policy(context.config, name))
-        for name in installed_mason}
-    selection = context.deps.mason_selection()
-    if selection is None:
-        selection = sorted(name for name, provider in providers.items()
-                           if provider["provider"] == "private")
-    shared_providers = {
-        name: context.deps.mason_provider(
-            name, context.deps.configured_policy(context.config, name))
-        for name in context.required_mason - installed_mason
-    }
-    combined = {**providers, **shared_providers}
-    mason_install = sorted(name for name, provider in combined.items()
-                           if provider["install"])
-    mason_shared = sorted(name for name, provider in combined.items()
-                          if provider["provider"] == "shared")
-    provider_issues = [{"name": name, "policy": provider["policy"],
-                        "reason": provider["reason"]}
-                       for name, provider in sorted(combined.items())
-                       if provider["provider"] is None]
-    stamp = app.RUNTIME_DATA / ".locks"
-    try:
-        expected_lock = app.lock_hash(selection)
-        plugins_sync = not stamp.is_file() or stamp.read_text() != expected_lock
-    except (OSError, AttributeError):
-        plugins_sync = True
-    running = activity(app)
-    blocked = list(locked_update_blockers(app))
-    if only is not None:
-        chosen = set(only)
-        unknown = chosen - set(refresh_private)
-        if unknown:
-            raise RuntimeError("Cannot update: " + ", ".join(sorted(unknown)))
-        refresh_private = [name for name in refresh_private if name in chosen]
-    versions = {"private": {
-        name: _installed_version(context.deps, app, name) for name in refresh_private}}
-    reasons = {"private": {
-        name: update_reason(app, name, deps=context.deps,
-                            installed=versions["private"][name])
-        for name in refresh_private}}
-    return _json({
-        "kind": "update",
-        "refresh_private": refresh_private,
-        "reasons": reasons,
-        "versions": versions,
-        "missing_core": missing_core,
-        "missing_optional": missing_optional,
-        "mason_selection": selection,
-        "mason_install": mason_install,
-        "mason_shared": mason_shared,
-        "provider_issues": provider_issues,
-        "plugins_sync": plugins_sync,
-        "blocked": blocked,
-        "running": running,
-        "selected": sorted(only) if only is not None else [],
-    })
-
-
-def update(app, options, plan=None, only=None):
-    """Selective update: refresh installed, enabled components only."""
-    plan = plan or plan_update(app, only=only)
-    if getattr(options, "dry_run", False):
-        print_update_plan(app, plan)
-        return 1 if plan["blocked"] or plan["missing_core"] else 0
-    if plan["blocked"]:
-        raise RuntimeError(plan["blocked"][0])
-    if plan["missing_core"]:
-        raise RuntimeError("Core dependencies are missing: " + ", ".join(plan["missing_core"])
-                           + ". Run renorm manage install to repair the runtime")
-    local = bool(getattr(options, "local", False))
-    private = plan["refresh_private"]
-    if only is not None:
-        chosen = set(only)
-        unknown = chosen - set(private)
-        if unknown:
-            raise RuntimeError("Cannot update: " + ", ".join(sorted(unknown)))
-        private = [name for name in private if name in chosen]
-    return app.install(options, refresh=[] if local else private)
-
-
 def install(app, options):
-    if getattr(options, "update", False):
-        return update(app, options)
     if getattr(options, "prune_unused_private", False) and not getattr(options, "dry_run", False):
         running = activity(app)
         if _active(running):
@@ -2893,8 +2730,11 @@ def plan_package_repair(app, names, config=None, *, install_missing=False, activ
             if record.get("ownership") not in (None, "renormterm"):
                 errors.append(f"{name}: a manual Mason package cannot be changed automatically")
                 continue
-            if (install_missing and not installed
-                    and not context.policy(name)["installable"]):
+            if context.policy(name)["configured"] != "private":
+                errors.append(f"{name}: configured for Shared use; manage Shared software "
+                              "outside RenormTerm")
+                continue
+            if install_missing and not installed and not context.policy(name)["installable"]:
                 errors.append(f"{name}: configured for Shared use; install Shared software "
                               "outside RenormTerm")
                 continue
@@ -2910,12 +2750,12 @@ def plan_package_repair(app, names, config=None, *, install_missing=False, activ
                                      "not installed")})
         elif name in deps.releases:
             policy = context.policy(name)["configured"]
+            if policy != "private":
+                errors.append(f"{name}: configured for Shared use; manage Shared software "
+                              "outside RenormTerm")
+                continue
             needs_update = bool(record.get("needs_update") or name in refreshable)
             if install_missing and not installed:
-                if policy != "private":
-                    errors.append(f"{name}: configured for Shared use; install Shared software "
-                                  "outside RenormTerm")
-                    continue
                 items.append({"name": name, "action": "private-install",
                               "reason": "not installed"})
                 continue

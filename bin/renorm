@@ -2326,8 +2326,11 @@ def _doctor(context, full, validation=None):
         if report["mason"]["manual"]:
             print("Manual Mason packages retained: " + ", ".join(
                 item["name"] for item in report["mason"]["manual"]))
-        if report["update"]["refresh_private"]:
-            print("Private releases needing refresh: " + ", ".join(report["update"]["refresh_private"]))
+    refresh_private = sorted(
+        name for name in context.deps.release_refresh_names(context.choices)
+        if name in context.required_names)
+    if refresh_private:
+        print("Private releases needing refresh: " + ", ".join(refresh_private))
     if full:
         editor_check(RUNTIME_DATA)
     tools = set(deps.catalog.tool_names())
@@ -2411,7 +2414,6 @@ Installation:
   deploy           Activate an unpacked release in managed storage
   upgrade          Upgrade the managed application
   rollback         Restore the previous application deployment
-  update           Update runtime dependencies
   uninstall        Uninstall RenormTerm
 
 Dependencies:
@@ -2428,11 +2430,11 @@ Advanced diagnostics:
 
 Run renorm manage <command> --help for details."""
 
-MANAGE_COMMANDS = ("install", "deploy", "upgrade", "rollback", "update", "uninstall", "deps", "python", "doctor",
+MANAGE_COMMANDS = ("install", "deploy", "upgrade", "rollback", "uninstall", "deps", "python", "doctor",
                    "clean", "graphics-check", "test-reap")
 # Transitional forwarding only: keep for one release cycle so the previous
-# installer/update entry points can reach the new namespace. Remove once
-# upgrades from deployments before this change are no longer supported.
+# installer entry points can reach the new namespace. Remove once upgrades
+# from deployments before this change are no longer supported.
 LEGACY_MANAGE = set(MANAGE_COMMANDS) - {"deploy", "upgrade", "rollback"}
 
 
@@ -2576,11 +2578,10 @@ def main():
         env = os.environ.copy()
         env["RENORM_BOOTSTRAP_PYTHON"] = sys.executable
         execute("/bin/sh", ROOT / "install.sh", "--upgrade", *args, env=env)
-    if action in ("install", "deploy", "update", "clean", "uninstall"):
+    if action in ("install", "deploy", "clean", "uninstall"):
         descriptions = {
             "deploy": "Deploy a verified unpacked application into managed storage.",
             "install": "Install or configure RenormTerm for this application.",
-            "update": "Update installed, enabled RenormTerm components.",
             "clean": "Remove disposable RenormTerm resources.",
             "uninstall": "Remove RenormTerm deployment components.",
         }
@@ -2604,9 +2605,6 @@ def main():
                                 help="remove only the reviewed clean-plan paths")
             parser.add_argument("--yes", action="store_true",
                                 help="confirm explicit Mason removal from a script")
-        if action == "update":
-            parser.add_argument("--only", action="append", default=[], metavar="NAME",
-                                help="refresh only the named reviewed components")
         if action == "uninstall":
             parser.add_argument("--remove", action="append", default=[],
                                 choices=sorted(renorm_maintenance.CATEGORIES), metavar="CATEGORY")
@@ -2617,7 +2615,7 @@ def main():
         if action == "deploy":
             parser.add_argument("--upgrade", action="store_true", help="switch an existing managed application")
             parser.add_argument("--yes", action="store_true", help="approve deployment without prompting")
-        if action in ("install", "deploy", "update"):
+        if action in ("install", "deploy"):
             parser.add_argument("--preset", choices=("minimal", "recommended", "full"),
                                 help="initial package-provisioning preset (default: minimal)")
             parser.add_argument("--feature", action="append", default=[], type=state_toggle,
@@ -2649,22 +2647,15 @@ def main():
             settings.repair = sorted(set(settings.package))
             if settings.repair:
                 settings.preserve_policy = True
-        settings.update = action == "update"
-        if settings.update and (settings.dep or settings.preset
-                                or settings.feature or settings.language or settings.component
-                                or settings.dependency_mode):
-            parser.error("Use renorm manage install to change features or dependency policies")
+        settings.update = False
         if action == "clean" and settings.remove_mason and settings.select:
             parser.error("Use either --remove-mason or --select for a single clean operation")
         app_module = sys.modules[__name__]
         if action == "deploy":
             return renorm_managed.deploy(app_module, settings)
-        if action in ("install", "update") and renorm_config.legacy_evidence(app_module):
+        if action == "install" and renorm_config.legacy_evidence(app_module):
             raise RuntimeError(renorm_config.legacy_error())
-        if settings.dry_run and action in ("install", "update"):
-            if action == "update":
-                return renorm_maintenance.update(app_module, settings,
-                                                 only=settings.only or None)
+        if settings.dry_run and action == "install":
             renorm_maintenance.install(app_module, settings)
             return 0
         if settings.dry_run:
@@ -2680,12 +2671,8 @@ def main():
                           remove=settings.remove, keep=settings.keep)
             return 0
         with renorm_maintenance.locked(app_module):
-            if action in ("install", "update"):
-                if action == "update":
-                    settings.pilot = not (HOME / ".bashrc").is_file() or HOOK not in (HOME / ".bashrc").read_bytes()
-                    renorm_maintenance.update(app_module, settings, only=settings.only or None)
-                else:
-                    renorm_maintenance.install(app_module, settings)
+            if action == "install":
+                renorm_maintenance.install(app_module, settings)
             elif action == "clean":
                 if settings.remove_mason:
                     result = renorm_maintenance.clean_mason(app_module, settings.remove_mason, False,
