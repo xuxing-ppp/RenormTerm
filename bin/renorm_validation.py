@@ -80,8 +80,14 @@ def _file_identity(path):
         target = path.stat()
     except OSError:
         return None
-    return {"size": target.st_size, "mtime_ns": target.st_mtime_ns,
-            "mode": target.st_mode}
+    value = {"size": target.st_size, "mtime_ns": target.st_mtime_ns,
+             "mode": target.st_mode}
+    if path.is_symlink():
+        try:
+            value["link"] = os.readlink(path)
+        except OSError:
+            value["link"] = None
+    return value
 
 
 def _library_state(deps):
@@ -239,15 +245,11 @@ def _private_integrity_check(deps, name, path):
     prove integrity is absent or unverifiable; a confirmed content change is
     reported with ``unavailable`` false.
     """
-    if name not in deps.releases or not deps.managed_resolved(path):
+    if name not in deps.releases or not deps.private_release_candidate(name, path):
         return "", False
-    expected = deps.app.RUNTIME_DATA / "tools" / name / deps.release_entry(name)
-    try:
-        if Path(path).resolve() != expected.resolve():
-            return ("private release installation target changed; run renorm manage install",
-                    True)
-    except OSError:
-        return "private release installation target is unverifiable", True
+    error = deps.private_release_target_error(name, path)
+    if error:
+        return f"{error}; run renorm manage install", "unverifiable" in error
     saved = deps.saved()
     if not isinstance(saved, dict):
         return "private release integrity evidence is unavailable; run renorm manage install", True
@@ -427,9 +429,7 @@ def _mason_private_candidate(deps, path):
 
 def _candidate_kind(deps, name, path):
     if name in deps.mason:
-        return ("mason-private" if (_mason_private_candidate(deps, path)
-                                    or deps.managed_resolved(path))
-                else "mason-shared")
+        return "mason-private" if _mason_private_candidate(deps, path) else "mason-shared"
     return "compatibility"
 
 
@@ -445,9 +445,8 @@ def cached_candidate(deps, name, path):
     kind = _candidate_kind(deps, name, path)
     if not path.is_file() or not os.access(path, os.X_OK):
         return _missing(path, kind)
-    if name in deps.mason and (_mason_private_candidate(deps, path)
-                               or deps.managed_resolved(path)):
-        error = deps.mason_target_error(name, path) or _mason_receipt_error(deps, name)
+    if name in deps.mason and _mason_private_candidate(deps, path):
+        error = _mason_probe_target_error(deps, name, path) or _mason_receipt_error(deps, name)
         if error:
             return {"ok": False, "version": "unavailable", "target": str(path),
                     "error": error, "cached": False, "kind": kind,
@@ -475,15 +474,14 @@ def probe_candidate(deps, name, path, *, recheck=False):
     kind = _candidate_kind(deps, name, path)
     if not path.is_file() or not os.access(path, os.X_OK):
         return _missing(path, kind)
-    if name in deps.mason and (_mason_private_candidate(deps, path)
-                               or deps.managed_resolved(path)):
-        error = deps.mason_target_error(name, path) or _mason_receipt_error(deps, name)
+    if name in deps.mason and _mason_private_candidate(deps, path):
+        error = _mason_probe_target_error(deps, name, path) or _mason_receipt_error(deps, name)
         if error:
             return {"ok": False, "version": "unavailable", "target": str(path),
                     "error": error, "cached": False, "kind": kind,
                     "invalid_private": True, "unverified": False}
     if name in deps.mason:
-        if _mason_private_candidate(deps, path) or deps.managed_resolved(path):
+        if _mason_private_candidate(deps, path):
             def run():
                 version, ready = deps._mason_probe(name, path)
                 return version, "" if ready else "Mason executable is not ready"
@@ -500,6 +498,13 @@ def probe_candidate(deps, name, path, *, recheck=False):
         run = _behavioral_probe(deps, name, path)
     return {**_run_probe(deps, name, path, kind, run, recheck=recheck), "kind": kind,
             "unverified": False}
+
+
+def _mason_probe_target_error(deps, name, path):
+    checker = getattr(deps, "mason_probe_target_error", None)
+    if checker is not None:
+        return checker(name, path)
+    return deps.mason_target_error(name, path)
 
 
 def _mason_receipt_error(deps, name):
@@ -920,8 +925,79 @@ def unavailable_lines(catalog, config, status):
     return lines
 
 
+def _tool_startup_concern(catalog, status, name, seen):
+    results = status.get("tools") or {}
+    result = results.get(name)
+    if not result or result.get("ok"):
+        return False
+    if result.get("invalid_private"):
+        return True
+    if result.get("binding_ok") is False or result.get("binding_error"):
+        return True
+    decision = result.get("status")
+    if decision == "activation":
+        return True
+    if decision == "incompatible":
+        info = (getattr(catalog, "mason", {}) or {}).get(name)
+        if info and result.get("target") and result.get("binding_ok") is not False:
+            runtime = info.get("runtime") or ()
+            if runtime:
+                if name in seen:
+                    return False
+                missing = [tool for tool in runtime
+                           if not (results.get(tool) or {}).get("ok")]
+                if missing:
+                    return any(_tool_startup_concern(
+                        catalog, status, tool, seen | {name}) for tool in missing)
+        return True
+    # Uninstalled and ordinary incomplete/not-checked optional dependencies are
+    # normal at startup. Invalid Private and binding states were handled above.
+    return False
+
+
+def _startup_item_reportable(catalog, config, status, item, seen=None):
+    seen = set(seen or ())
+    if item in seen:
+        return False
+    seen.add(item)
+    if item.startswith("feature."):
+        identifier = item.split(".", 1)[1]
+        feature = catalog.features.get(identifier)
+        if not feature or (config.get("features") or {}).get(identifier, True) is not True:
+            return False
+        if any(_tool_startup_concern(catalog, status, tool, set())
+               for tool in feature.get("tools", [])):
+            return True
+        return any(_startup_item_reportable(
+            catalog, config, status, "feature." + required, seen)
+            for required in feature.get("requires", []))
+    language, _, role = item.partition(".")
+    info = catalog.languages.get(language) or {}
+    values = (config.get("languages") or {}).get(language) or {}
+    if not info or values.get(role, True) is not True:
+        return False
+    tools = (info.get("components") or {}).get(role, [])
+    if any(_tool_startup_concern(catalog, status, tool, set()) for tool in tools):
+        return True
+    return any(_startup_item_reportable(
+        catalog, config, status, f"{language}.{required}", seen)
+        for required in catalog.component_requires(language, role))
+
+
+def startup_unavailable_lines(catalog, config, status):
+    """Return only actionable unavailable items for automatic startup output."""
+    filtered = {
+        **status,
+        "unavailable": [
+            item for item in status.get("unavailable") or []
+            if _startup_item_reportable(catalog, config, status, item)
+        ],
+    }
+    return unavailable_lines(catalog, config, filtered)
+
+
 def unavailable_summary(catalog, config, status):
-    lines = unavailable_lines(catalog, config, status)
+    lines = startup_unavailable_lines(catalog, config, status)
     if not lines:
         return ""
     return ("Unavailable now: " + "; ".join(lines)

@@ -318,15 +318,21 @@ local function wrapper_target(path)
   return nil
 end
 
+local function wrapper_name(name)
+  local info = ((catalog() or {}).mason or {})[name]
+  return (info and info.executable) or name
+end
+
 local function binding_stamp(name, approved, seen)
   local root = vim.env.RENORM_DATA
   if type(root) ~= "string" or root == "" then return name end
   seen = seen or {}
   if seen[name] then return name end
   seen[name] = true
-  local path = root .. "/commands/" .. name
+  local wrapper = wrapper_name(name)
+  local path = root .. "/commands/" .. wrapper
   local stat = vim.uv.fs_stat(path)
-  local parts = { name, approved[name] or "",
+  local parts = { wrapper, approved[name] or "",
     stat and tostring(stat.mtime.sec) or "missing",
     stat and tostring(stat.mtime.nsec) or "",
     stat and tostring(stat.size) or "" }
@@ -348,7 +354,7 @@ function M.executable(name)
       or type(root) ~= "string" or root == "" then
     return nil
   end
-  local path = root .. "/commands/" .. name
+  local path = root .. "/commands/" .. wrapper_name(name)
   local stat = vim.uv.fs_stat(path)
   local key = binding_stamp(name, data.approved)
   if executable_cache[key] ~= nil then

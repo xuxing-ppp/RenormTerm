@@ -77,15 +77,47 @@ function M.export_dir()
   return preview_dir() .. "/exports"
 end
 
-local function live_output(current)
-  local relative = vim.fs.relpath(current.root, current.path)
+local function live_output(root, path)
+  local relative = type(root) == "string" and root ~= ""
+    and vim.fs.relpath(root, path) or nil
   if not relative or relative == "" then
-    relative = vim.fn.fnamemodify(current.path, ":t")
+    relative = vim.fn.fnamemodify(path, ":t")
   end
   local directory = vim.fs.dirname(relative)
   local name = vim.fn.fnamemodify(relative, ":t"):gsub("%.typ$", "")
   local prefix = directory ~= "." and directory ~= "" and ("/" .. directory) or ""
   return M.export_dir() .. prefix .. "/" .. name .. ".pdf"
+end
+
+local function live_conflict(current, output)
+  for _, other in pairs(instances) do
+    if other ~= current and not other.closed and other.backend == "watch"
+        and other.output == output and other.realpath ~= current.realpath then
+      return other
+    end
+  end
+end
+
+local function select_live_output(current, client)
+  local root = client and client.root_dir
+  if type(root) ~= "string" or root == "" then root = current.root end
+  local output = live_output(root, current.path)
+  local other = live_conflict(current, output)
+  if other then return nil, nil, other end
+  if current.output and current.output ~= output and not exports[current.output] then
+    vim.fn.delete(current.output)
+  end
+  current.output = output
+  current.live_client_id = client and client.id or nil
+  vim.fn.mkdir(vim.fs.dirname(output), "p", 448)
+  return output, client and client.id
+end
+
+local function exporting(current)
+  for _, claim in pairs(exports) do
+    if claim.current == current then return true end
+  end
+  return false
 end
 
 local function cleanup_source(current)
@@ -147,11 +179,7 @@ local function dispose(current)
   if current.group then vim.api.nvim_del_augroup_by_id(current.group) end
   if current.backend == "watch" and current.output then vim.fn.delete(current.output) end
   vim.fn.delete(current.dir, "rf")
-  local exporting = false
-  for _, current_export in pairs(exports) do
-    if current_export == current then exporting = true; break end
-  end
-  if not exporting then cleanup_source(current) end
+  if not exporting(current) then cleanup_source(current) end
   if not displayed_owner() then stop_sweep() end
   request_save()
   maybe_release_preview_service()
@@ -909,7 +937,7 @@ local function schedule(current, delay)
 end
 
 refresh = function(current)
-  if current.closed then return end
+  if current.closed or current.close_requested then return end
   if current.compile_failed and current.failed_revision == current.revision then return end
   local source = current.source
   local client = vim.lsp.get_clients({ bufnr = source, name = "tinymist" })[1]
@@ -919,15 +947,30 @@ refresh = function(current)
     end
     return
   end
+  local output, client_id, conflict = select_live_output(current, client)
+  if conflict then
+    local message = "shares a PDF export path with "
+      .. vim.fn.fnamemodify(conflict.path, ":t") .. "."
+    if current.pane then
+      warn_line("Live preview refresh failed for "
+        .. vim.fn.fnamemodify(current.path, ":t") .. ": " .. message)
+    else
+      notify("Live preview unavailable: "
+        .. vim.fn.fnamemodify(current.path, ":t") .. " " .. message,
+        vim.log.levels.WARN)
+      dispose(current)
+    end
+    return
+  end
   current.live_attached = true
   attach_open_imports(current)
   sync.start(current, client)
-  local output = current.output
   if exports[output] then
     current.pending = true
     return
   end
-  exports[output] = current
+  local claim = { current = current, output = output, client_id = client_id }
+  exports[output] = claim
   current.pending = false
   local exported_revision = current.revision or 0
   vim.fn.delete(output)
@@ -936,12 +979,14 @@ refresh = function(current)
     if finished then return end
     finished = true
     if export_timer then export_timer:stop(); export_timer:close(); export_timer = nil end
-    exports[output] = nil
+    if exports[output] == claim then exports[output] = nil end
     local reason
     if type(error_message) == "string" then reason = error_message
     elseif type(error_message) == "table" then reason = error_message.message or vim.inspect(error_message) end
     if reason == "" then reason = nil end
-    if not current.closed then
+    local active = not current.closed and not current.close_requested
+      and current.output == output and current.live_client_id == client_id
+    if active then
       if not error_message and vim.fn.filereadable(output) == 1 and vim.uv.fs_rename(output, current.pdf) then
         current.failed = false
         current.refresh_failed = false
@@ -976,11 +1021,11 @@ refresh = function(current)
       end
     end
     vim.fn.delete(output)
-    if current.closed then cleanup_source(current) end
+    if current.closed and not exporting(current) then cleanup_source(current) end
     for _, instance in pairs(instances) do
       if instance.output == output and instance.pending then schedule(instance, 0) end
     end
-    if not current.closed and not current.pane then retry_live_start(current) end
+    if active and not current.closed and not current.pane then retry_live_start(current) end
     maybe_release_preview_service()
   end
   export_timer = vim.uv.new_timer()
@@ -1116,18 +1161,6 @@ function M.open(path, mode, record)
     starting = record == nil, started = false, close_requested = false }
   current.realpath = canonical(current.path)
   current.realroot = canonical(current.root)
-  if backend == "watch" then
-    current.output = live_output(current)
-    for _, other in pairs(instances) do
-      if (not other.closed and other.backend == "watch" and other.output == current.output
-          and other.realpath ~= current.realpath) then
-        notify("Live preview unavailable: " .. vim.fn.fnamemodify(path, ":t")
-          .. " shares a PDF export path with " .. vim.fn.fnamemodify(other.path, ":t") .. ".",
-          vim.log.levels.WARN)
-        return
-      end
-    end
-  end
   instances[key] = current
   vim.fn.mkdir(current.dir, "p", 448)
   if current.state then
@@ -1165,7 +1198,6 @@ function M.open(path, mode, record)
   current.exported_revision = nil
   current.compile_failed = false
   current.failed_revision = nil
-  vim.fn.mkdir(vim.fs.dirname(current.output), "p", 448)
   sync.prepare(current)
   if current.control_socket then
     vim.fn.writefile({ current.control_socket }, current.dir .. "/control-socket")
@@ -1187,6 +1219,17 @@ function M.open(path, mode, record)
   if not acquired then
     live_failure(current, acquire_error or "Tinymist did not start.")
     return current
+  end
+  local attached = vim.lsp.get_clients({ bufnr = current.source, name = "tinymist" })[1]
+  if attached then
+    local _, _, conflict = select_live_output(current, attached)
+    if conflict then
+      notify("Live preview unavailable: " .. vim.fn.fnamemodify(path, ":t")
+        .. " shares a PDF export path with " .. vim.fn.fnamemodify(conflict.path, ":t") .. ".",
+        vim.log.levels.WARN)
+      dispose(current)
+      return nil
+    end
   end
   local events = { "BufReadPost", "BufWritePost" }
   if not preferences.typst_save_only() then vim.list_extend(events, { "TextChanged", "TextChangedI" }) end

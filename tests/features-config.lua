@@ -10,15 +10,23 @@ vim.fn.mkdir(directory, "p", 493)
 
 local catalog_path = (vim.env.RENORM_ROOT or "") .. "/deps/catalog.json"
 local catalog = vim.json.decode(table.concat(vim.fn.readfile(catalog_path), "\n"))
+local context = assert(vim.env.RENORM_VALIDATION_CONTEXT,
+  "the feature fixture requires the pre-init validation context")
+local status_path = assert(vim.env.RENORM_STATE) .. "/validation/" .. context .. ".json"
+local data_dir = assert(vim.env.RENORM_DATA)
+local approved = {}
+for _, name in ipairs({ "ruff", "taplo" }) do
+  approved[name] = data_dir .. "/mason/bin/" .. name
+end
 local serial = 0
 
 local function base_config()
   local config = {
-    version = 1,
+    version = 2,
     preset = "custom",
     features = {},
     languages = {},
-    dependencies = { default = "auto", overrides = {} },
+    dependencies = { overrides = {} },
     python = { mode = "auto", path = nil },
   }
   for _, feature in ipairs(catalog.features or {}) do
@@ -33,10 +41,42 @@ local function base_config()
   return config
 end
 
+local function write_validation(config)
+  local features_activation, components_activation = {}, {}
+  for _, feature in ipairs(catalog.features or {}) do
+    features_activation[feature.id] = (config.features or {})[feature.id] ~= false
+  end
+  for _, language in ipairs(catalog.languages or {}) do
+    components_activation[language.id] = {}
+    local configured = (config.languages or {})[language.id] or {}
+    for role in pairs(language.components or {}) do
+      components_activation[language.id][role] = configured[role] ~= false
+    end
+  end
+  vim.fn.writefile({ vim.json.encode({
+    version = 3,
+    config = vim.fn.sha256(table.concat(vim.fn.readfile(config_path), "\n")),
+    context = context,
+    environment = {},
+    targets = {},
+    approved = approved,
+    reasons = {},
+    platform = vim.uv.os_uname().sysname == "Darwin" and "darwin" or "linux",
+    features = features_activation,
+    components = components_activation,
+    activation = {
+      features = features_activation,
+      components = components_activation,
+      overrides = (config.dependencies or {}).overrides or {},
+    },
+  }) }, status_path)
+end
+
 local function write(config)
   serial = serial + 1
   if config then config.note = string.rep("x", serial) end
   vim.fn.writefile({ config and vim.json.encode(config) or "{ invalid" }, config_path)
+  if config then write_validation(config) end
   vim.uv.sleep(20) -- keep the mtime/size cache key distinct
 end
 
@@ -57,6 +97,10 @@ assert(features.enabled("pdf_preview") == true, "missing config keeps legacy ena
 assert(features.language("python", "lsp") == true, "missing config keeps legacy language behaviour")
 assert(features.component("python", "formatter") == true, "missing config keeps legacy component behaviour")
 assert(features.lsp_servers() == nil, "missing config keeps the legacy default server set")
+assert(features.executable("ruff") == data_dir .. "/commands/ruff",
+  "checked Ruff binding was not ready before plugins loaded")
+assert(features.executable("taplo") == data_dir .. "/commands/taplo",
+  "checked Taplo binding was not ready before plugins loaded")
 
 local disabled = base_config()
 write(disabled)
@@ -270,5 +314,8 @@ remove(config_path)
 remove(python_file)
 remove(markdown_file)
 remove(typst_file)
+if vim.env.RENORM_FEATURES_DATA then
+  vim.fn.delete(vim.env.RENORM_FEATURES_DATA, "rf")
+end
 print("features config checks passed")
 vim.cmd("qa!")

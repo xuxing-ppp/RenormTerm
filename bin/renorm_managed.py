@@ -425,6 +425,18 @@ def workspace_start(app):
         fcntl.flock(fd, fcntl.LOCK_SH)
         if pending(app):
             raise RuntimeError("Recover the interrupted application activation before opening a workspace")
+        import renorm_maintenance as maintenance
+        evidence = maintenance.package_transaction_evidence(app)
+        if evidence and evidence.get("journal"):
+            state = evidence.get("state") or "unreadable"
+            message = (
+                f"An interrupted package transaction ({state}) must be recovered before "
+                "opening a workspace. Rerun the interrupted maintenance operation from an "
+                "external terminal (for example `renorm manage install`) or use Manager; "
+                "do not delete the journal, install token, or backups.")
+            if evidence.get("error"):
+                message += " " + evidence["error"]
+            raise RuntimeError(message)
         current = app.manifest()
         if current.get("artifact_id") and not deployment.registered(app, current):
             raise RuntimeError("Open this workspace from the active RenormTerm deployment")

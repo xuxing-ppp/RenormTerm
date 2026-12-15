@@ -430,17 +430,120 @@ class Dependencies:
                 seen.add(resolved)
                 yield path
 
-    def mason_target_error(self, name, path):
+    def _private_runtime_path(self, runtime=None):
+        return Path(self.app.RUNTIME_DATA if runtime is None else runtime)
+
+    def _private_runtime_raw(self, runtime=None):
+        return Path(os.path.abspath(self._private_runtime_path(runtime)))
+
+    def _private_runtime_anchor(self, runtime=None):
+        raw = self._private_runtime_raw(runtime)
+        try:
+            if raw.is_symlink():
+                return None, "Private runtime root is a symlink"
+            return raw.resolve(), ""
+        except (OSError, RuntimeError) as error:
+            return None, f"Private runtime root is unverifiable: {error}"
+
+    def private_release_root(self, name, runtime=None):
+        if name not in self.releases:
+            return None
+        return self._private_runtime_path(runtime) / "tools" / name
+
+    def private_release_candidate(self, name, path, *, runtime=None):
+        root = self.private_release_root(name, runtime)
+        if root is None:
+            return False
+        try:
+            return Path(os.path.abspath(path)).is_relative_to(
+                Path(os.path.abspath(root)))
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    def private_release_target_error(self, name, path, *, runtime=None):
+        """Require a Private release executable to belong to its installation."""
+        if name not in self.releases:
+            return ""
+        if not self.private_release_candidate(name, path, runtime=runtime):
+            return "Private release target is outside its installation"
+        anchor, error = self._private_runtime_anchor(runtime)
+        if error:
+            return error
+        try:
+            target = Path(path).resolve()
+            expected = anchor / "tools" / name
+            if not target.is_relative_to(expected):
+                return "Private release target is outside its installation"
+        except (OSError, RuntimeError):
+            return "Private release target is unverifiable"
+        return ""
+
+    def _private_mason_runtime(self, path, runtime=None):
+        if runtime is not None:
+            return Path(runtime)
+        raw_runtime = self._private_runtime_raw()
+        try:
+            if Path(os.path.abspath(path)).is_relative_to(raw_runtime / "mason"):
+                return raw_runtime
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def mason_target_error(self, name, path, *, runtime=None):
         """Require a Private Mason executable to belong to its package."""
         if name not in self.mason:
             return ""
+        root = self._private_mason_runtime(path, runtime)
+        if root is None:
+            return ""
+        anchor, error = self._private_runtime_anchor(root)
+        if error:
+            return error
+        raw_root = Path(os.path.abspath(root))
+        raw_path = Path(os.path.abspath(path))
+        try:
+            allowed = (raw_path.is_relative_to(raw_root / "mason/bin")
+                       or raw_path.is_relative_to(raw_root / "mason/packages" / name))
+        except (OSError, ValueError):
+            return "Mason package target is unverifiable"
+        if not allowed:
+            return "Mason package target is outside its installation"
         try:
             target = Path(path).resolve()
-            package = (self.app.RUNTIME_DATA / "mason/packages" / name).resolve()
+            package = anchor / "mason/packages" / name
             if not target.is_relative_to(package):
                 return "Mason package target is outside its installation"
         except (OSError, RuntimeError):
             return "Mason package target is unverifiable"
+        return ""
+
+    def _mason_companion(self, name, path):
+        info = self.mason.get(name, {})
+        executable = info.get("version_executable")
+        if not executable:
+            return None, ""
+        companion = Path(path).parent / executable
+        if not os.path.lexists(companion):
+            return None, ""
+        if not companion.is_file() or not os.access(companion, os.X_OK):
+            return companion, "Mason version companion is unavailable or not executable"
+        return companion, ""
+
+    def mason_probe_target_error(self, name, path, *, runtime=None):
+        """Require the primary and selected companion to belong to the package."""
+        if name not in self.mason:
+            return ""
+        root = self._private_mason_runtime(path, runtime)
+        if root is None:
+            return ""
+        error = self.mason_target_error(name, path, runtime=root)
+        if error:
+            return error
+        companion, error = self._mason_companion(name, path)
+        if error:
+            return error
+        if companion is not None:
+            return self.mason_target_error(name, companion, runtime=root)
         return ""
 
     def candidate_evidence(self, name, path, *, recheck=False, probe=True):
@@ -505,19 +608,22 @@ class Dependencies:
         if paths:
             path = Path(paths[0])
             result = self.candidate_evidence(name, path, recheck=recheck, probe=probe)
+            if (result is not None and result.get("missing")
+                    and name in self.mason and Path(paths[0]).is_dir()):
+                result = dict(result, error="declared Mason executable is missing")
+            if result is not None and provider == "private":
+                if name in self.mason:
+                    error = self.mason_probe_target_error(name, paths[0])
+                elif name in self.releases:
+                    error = self.private_release_target_error(name, paths[0])
+                else:
+                    error = ""
+                if error:
+                    result = dict(result, ok=False, error=error,
+                                  invalid_private=True, unverified=False)
             candidates.append({"source": provider, "path": path, **result})
             if result.get("ok") and not result.get("unverified"):
                 target = path
-
-        if (result is not None and result.get("missing")
-                and name in self.mason and Path(paths[0]).is_dir()):
-            result = dict(result, error="declared Mason executable is missing")
-        if (result is not None and not result.get("missing")
-                and provider == "private" and name in self.mason):
-            error = self.mason_target_error(name, paths[0])
-            if error:
-                result = dict(result, ok=False, error=error,
-                              invalid_private=True, unverified=False)
         if target is not None:
             status = "compatible"
         elif result is None:
@@ -781,9 +887,7 @@ class Dependencies:
     def origin(self, name, path):
         resolved = path.resolve()
         if path.is_relative_to(self.app.RUNTIME_DATA):
-            if resolved.is_relative_to(self.app.RUNTIME_DATA.resolve()):
-                return "private"
-            return self.origin(name, resolved)
+            return "private"
         bundle = self.records["files"].get(name, {}).get("files", {})
         if str(path) in bundle:
             try:
@@ -872,18 +976,20 @@ class Dependencies:
         except (FileNotFoundError, OSError, ValueError):
             return None
 
-    def _mason_binary(self, name, path):
-        info = self.mason.get(name, {})
-        executable = info.get("version_executable")
-        if executable:
-            binary = Path(path).parent / executable
-            if binary.is_file() and os.access(binary, os.X_OK):
-                return binary
+    def _mason_binary(self, name, path, *, runtime=None):
+        companion, _error = self._mason_companion(name, path)
+        if companion is not None and companion.is_file() and os.access(companion, os.X_OK):
+            return companion
         return Path(path)
 
-    def _mason_probe(self, name, path, env=None):
+    def _mason_probe(self, name, path, env=None, *, runtime=None):
         """Return a version and whether the executable starts successfully."""
-        binary = self._mason_binary(name, path)
+        root = self._private_mason_runtime(path, runtime)
+        if root is not None:
+            error = self.mason_probe_target_error(name, path, runtime=root)
+            if error:
+                return "unavailable", False
+        binary = self._mason_binary(name, path, runtime=root)
         env = self.env if env is None else env
         return self._observe_probe("mason start", (name, os.fspath(path)), binary,
                                    env, self._probe_mason_binary, binary, env)
@@ -1453,9 +1559,14 @@ def mason_wrapper_aliases(deps, choices, root, clangd_command=None):
         absolute = target.is_absolute()
         base = target if absolute else Path(root) / target
         sibling = base.parent / version_tool
-        if sibling.is_file():
-            aliases[version_tool] = (str(sibling) if absolute
-                                    else str(target.parent / version_tool))
+        if not sibling.is_file():
+            continue
+        private = (not absolute or target.is_relative_to(Path(root))
+                   or target.resolve().is_relative_to(Path(root).resolve()))
+        if private and deps.mason_target_error(name, sibling, runtime=root):
+            continue
+        aliases[version_tool] = (str(sibling) if absolute
+                                else str(target.parent / version_tool))
     return aliases
 
 

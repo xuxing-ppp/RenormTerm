@@ -1251,7 +1251,7 @@ def _dependency_plan(deps, options, refresh):
                                (set(actions) | {tool for tool in required_names
                                 if tool in selected and deps.encode(selected[tool]) != previous.get(tool)}))
             ready = bool(private and (runtime_changes or
-                         deps._mason_probe(name, Path(private), env=editor_env())[1]))
+                         deps._mason_probe(name, Path(private), env=editor_env(), runtime=RUNTIME_DATA)[1]))
             if not ready:
                 if mason_receipts is None:
                     mason_receipts = deps.mason_receipts()
@@ -1743,7 +1743,7 @@ def setup_runtime(deps, selected, actions, local, archives=None, rollback=None,
             for name in sorted(scope & set(mason_selection)):
                 executable = stage / "mason/bin" / deps.mason[name]["executable"]
                 if (not mason_executable_ready(executable)
-                        or not deps._mason_probe(name, executable, env=stage_env)[1]):
+                        or not deps._mason_probe(name, executable, env=stage_env, runtime=stage)[1]):
                     raise RuntimeError(f"Mason executable is not ready after Apply: {name}")
         # Mason installation may create the version companion after the first
         # selection write. Rewrite derived aliases and validate every staged

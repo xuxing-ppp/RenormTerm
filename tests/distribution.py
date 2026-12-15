@@ -735,10 +735,12 @@ esac
             (package / "mason-receipt.json").write_text(json.dumps({
                 "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
             for name in ("pyright", "pyright-langserver"):
-                path = runtime / "mason/bin" / name
-                path.parent.mkdir(parents=True, exist_ok=True)
+                path = package / name
                 path.write_text("#!/bin/sh\nprintf '%s\\n' 'pyright 1.1.414'\n")
                 path.chmod(0o755)
+                link = runtime / "mason/bin" / name
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(f"../packages/pyright/{name}")
             deps = app.renorm_deps.Dependencies(app)
             deps.sync_mason_records(["pyright"], before={},
                                     packages=deps.mason_receipts())
@@ -774,10 +776,12 @@ esac
         (package / "mason-receipt.json").write_text(json.dumps({
             "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
         for name in ("pyright", "pyright-langserver"):
-            path = runtime / "mason/bin" / name
-            path.parent.mkdir(parents=True, exist_ok=True)
+            path = package / name
             path.write_text("#!/bin/sh\nprintf '%s\\n' 'pyright 1.1.414'\n")
             path.chmod(0o755)
+            link = runtime / "mason/bin" / name
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(f"../packages/pyright/{name}")
         deps = app.renorm_deps.Dependencies(app)
         deps.sync_mason_records(["pyright"], before={},
                                 packages=deps.mason_receipts())
@@ -1189,7 +1193,7 @@ esac
             _mason_probe=lambda *args: ("valid", True),
             configured_policy=lambda config, name: "private",
             managed_resolved=lambda path: Path(path).is_relative_to(app.RUNTIME_DATA),
-            mason_target_error=lambda name, path: "",
+            mason_target_error=lambda name, path, runtime=None: "",
             resolve=lambda name, config: {
                 "target": (tool if name == "core" else compiler
                            if name == "compiler" else None),

@@ -29,6 +29,7 @@ from importlib.util import module_from_spec, spec_from_loader
 import renorm_config
 import renorm_deps
 import renorm_maintenance as maintenance
+import renorm_managed
 import renorm_platform
 import renorm_validation
 from renorm_config import Catalog
@@ -2036,8 +2037,14 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_private_mason_companion_wrapper_survives_staging(self):
         runtime = self.runtime()
-        fake_tool(runtime / "mason/bin/pyright-langserver", "pyright", "pyright 1.1.414")
-        fake_tool(runtime / "mason/bin/pyright", "pyright", "pyright 1.1.414")
+        package = runtime / "mason/packages/pyright"
+        fake_tool(package / "pyright-langserver", "pyright", "pyright 1.1.414")
+        fake_tool(package / "pyright", "pyright", "pyright 1.1.414")
+        (runtime / "mason/bin").mkdir(parents=True)
+        (runtime / "mason/bin/pyright-langserver").symlink_to(
+            "../packages/pyright/pyright-langserver")
+        (runtime / "mason/bin/pyright").symlink_to(
+            "../packages/pyright/pyright")
         (runtime / "mason-selected.txt").write_text("pyright\n")
         self.selection({"pyright": "mason/bin/pyright-langserver"},
                        releases={}, verified={})
@@ -4418,6 +4425,100 @@ class MaintenanceTests(unittest.TestCase):
             maintenance._recover_package_transaction(self.app)
         self.assertTrue(maintenance._package_journal(self.app).is_file())
         self.assertTrue(root.is_dir())
+
+    def test_workspace_start_blocks_and_recovers_package_staging(self):
+        _config, package, plan, base, target = self.package_uninstall_fixture()
+        backup_token = {"version": 1, "state": "installing", "base": base,
+                        "target": target, "txid": "0" * 32, "manifest": None}
+        for state in ("staging", "staged"):
+            with self.subTest(state=state):
+                data = self.stage_taplo_removal(plan, base, target)
+                if state == "staging":
+                    # Simulate termination mid-staging: one entry is still in place.
+                    last = data["entries"][-1]
+                    original, backup = Path(last["path"]), Path(last["backup"])
+                    backup.rename(original)
+                data["state"] = state
+                maintenance._write_package_journal(self.app, data)
+                journal = maintenance._package_journal(self.app)
+                with patch.object(maintenance, "_recover_package_transaction",
+                                  side_effect=AssertionError("recovery during startup")):
+                    with self.assertRaisesRegex(
+                            RuntimeError, "interrupted package transaction.*must be recovered"):
+                        with renorm_managed.workspace_start(self.app):
+                            self.fail("workspace admitted during unresolved package transaction")
+                self.assertTrue(journal.is_file())
+                # The shared startup lock was released; exclusive recovery can proceed.
+                with maintenance.locked(self.app):
+                    pass
+                self.assertFalse(journal.exists())
+                self.assertTrue(package.is_dir())
+                with renorm_managed.workspace_start(self.app):
+                    pass
+
+    def test_workspace_start_blocks_install_tokens_and_ambiguity(self):
+        _config, package, plan, base, target = self.package_uninstall_fixture()
+        data = self.stage_taplo_removal(plan, base, target)
+        data["state"] = "installing"
+        maintenance._write_package_journal(self.app, data)
+        # Missing install token is unresolved evidence until recovery runs.
+        with self.assertRaisesRegex(RuntimeError, "interrupted package transaction"):
+            with renorm_managed.workspace_start(self.app):
+                self.fail("workspace admitted without package recovery")
+        maintenance._recover_package_transaction(self.app)
+        self.assertTrue(package.is_dir())
+        self.assertFalse(maintenance._package_journal(self.app).exists())
+
+        data = self.stage_taplo_removal(plan, base, target)
+        renorm_config.save(self.app, plan["config"])
+        data["state"] = "installing"
+        maintenance._write_package_journal(self.app, data)
+        token = {"version": 1, "state": "installing", "base": base,
+                 "target": target, "txid": data["txid"], "manifest": None}
+        maintenance._write_package_token(self.app, token)
+        journal = maintenance._package_journal(self.app)
+        with self.assertRaisesRegex(RuntimeError, "interrupted package transaction"):
+            with renorm_managed.workspace_start(self.app):
+                self.fail("workspace admitted with unresolved install token")
+        with self.assertRaisesRegex(RuntimeError, "Cannot prove"):
+            maintenance._recover_package_transaction(self.app)
+        self.assertTrue(journal.is_file())
+        self.assertTrue(maintenance._package_token(self.app).is_file())
+        with self.assertRaisesRegex(RuntimeError, "interrupted package transaction"):
+            with renorm_managed.workspace_start(self.app):
+                self.fail("workspace admitted after ambiguous recovery")
+        token["state"] = "committed"
+        maintenance._write_package_token(self.app, token)
+        maintenance._recover_package_transaction(self.app)
+        self.assertFalse(journal.exists())
+        with renorm_managed.workspace_start(self.app):
+            pass
+
+    def test_workspace_start_blocks_corrupt_journal_and_allows_stale_token(self):
+        journal = maintenance._package_journal(self.app)
+        journal.write_text("{not valid json")
+        with self.assertRaisesRegex(
+                RuntimeError, "interrupted package transaction.*unreadable"):
+            with renorm_managed.workspace_start(self.app):
+                self.fail("workspace admitted with corrupt package journal")
+        self.assertEqual(journal.read_text(), "{not valid json")
+        journal.unlink()
+        # A token without a journal is stale evidence and does not block startup.
+        maintenance._write_package_token(self.app, {
+            "version": 1, "state": "installing", "base": None, "target": None,
+            "txid": None, "manifest": None})
+        with renorm_managed.workspace_start(self.app):
+            pass
+        self.assertTrue(maintenance._package_token(self.app).is_file())
+        self.assertIsNone(maintenance.package_transaction_evidence(self.app).get("journal"))
+
+    def test_workspace_start_preserves_application_activation_protection(self):
+        activation = self.app.STATE / renorm_managed.JOURNAL
+        activation.write_text("{}")
+        with self.assertRaisesRegex(RuntimeError, "application activation"):
+            with renorm_managed.workspace_start(self.app):
+                self.fail("workspace admitted during application activation")
+        self.assertTrue(activation.is_file())
 
     def test_package_repair_plan_distinguishes_redeploy_and_mason_repair(self):
         self.save_config()

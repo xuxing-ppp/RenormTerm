@@ -108,12 +108,19 @@ load_editor()
 assert(#enabled == 0, "unavailable LSP was enabled: " .. vim.inspect(enabled))
 
 local approved = {}
-for _, name in ipairs({ "pyright", "node", "npm" }) do
+for _, name in ipairs({ "node", "npm" }) do
   approved[name] = wrapper(name, vim.env.RENORM_DATA .. "/tools/" .. name .. "/" .. name)
 end
+approved.pyright = wrapper("pyright-langserver",
+  vim.env.RENORM_DATA .. "/mason/bin/pyright-langserver")
+wrapper("pyright", vim.env.RENORM_DATA .. "/mason/bin/pyright")
 status(approved)
+vim.lsp.config("pyright", { cmd = { "pyright-langserver", "--stdio", "--verbose" } })
 load_editor()
 assert(vim.tbl_contains(enabled, "pyright"), "checked LSP was not enabled")
+local lsp_cmd = vim.lsp.config["pyright"].cmd
+assert(lsp_cmd[1] == commands .. "/pyright-langserver" and lsp_cmd[2] == "--stdio"
+  and lsp_cmd[3] == "--verbose", "checked LSP command lost its arguments")
 
 local lint = {
   linters_by_ft = {},

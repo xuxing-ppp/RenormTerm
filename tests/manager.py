@@ -973,6 +973,29 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(item["source"], "private")
         self.assertEqual(item["version"], "typst 0.16.0 --root")
 
+    def test_workspace_start_blocks_interrupted_package_before_zellij(self):
+        from renorm_manage import Manager
+        manager = Manager(self.app)
+        journal = self.app.STATE / renorm_maintenance.PACKAGE_JOURNAL
+        journal.write_text("{not valid json")
+        with patch.object(self.app, "zellij",
+                          side_effect=AssertionError("Zellij reached before recovery")), \
+                patch("renorm_manage.sp.run",
+                      side_effect=AssertionError("workspace process started before recovery")), \
+                patch.object(manager, "panes",
+                             side_effect=AssertionError("pane query reached before recovery")), \
+                patch("renorm_manage.dependency_preflight",
+                      side_effect=AssertionError("preflight reached before recovery")):
+            with self.assertRaisesRegex(
+                    RuntimeError, "interrupted package transaction.*unreadable"):
+                manager.ensure_ui("renormterm-abcdef012345")
+        self.assertEqual(journal.read_text(), "{not valid json")
+        with patch.object(renorm_maintenance, "_recover_package_transaction",
+                          side_effect=AssertionError("recovery inside workspace lock")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted package transaction"):
+                with __import__("renorm_managed").workspace_start(self.app):
+                    self.fail("workspace admitted with corrupt journal")
+
     def test_workspace_preflight_releases_lock_before_recovery(self):
         from contextlib import contextmanager
         from renorm_manage import Manager

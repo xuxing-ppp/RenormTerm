@@ -36,14 +36,26 @@ assert(closing_mapping.sync.forward and closing_mapping.sync.forward.phase == "m
   "a stale mapping event cleared a closing request")
 
 local original = vim.lsp.get_client_by_id
+local socket_dir = assert(vim.uv.fs_mkdtemp((vim.env.TMPDIR or "/tmp"):gsub("/$", "")
+  .. "/renorm-sync-XXXXXX"))
+local features = require("renorm.features")
+local previous = {
+  schedule = vim.schedule, defer = vim.defer_fn, echo = vim.api.nvim_echo,
+  new_pipe = vim.uv.new_pipe, stat = vim.uv.fs_stat, send = vim.fn.chansend,
+  executable = features.executable, system = vim.system,
+  sockets = vim.env.RENORM_SOCKETS, jobstop = vim.fn.jobstop,
+  get_client = original,
+}
+local function restore_mocks()
+  vim.schedule, vim.defer_fn, vim.api.nvim_echo = previous.schedule, previous.defer, previous.echo
+  vim.uv.new_pipe, vim.uv.fs_stat, vim.fn.chansend = previous.new_pipe, previous.stat, previous.send
+  features.executable, vim.system, vim.env.RENORM_SOCKETS =
+    previous.executable, previous.system, previous.sockets
+  vim.fn.jobstop = previous.jobstop
+  vim.lsp.get_client_by_id = previous.get_client
+end
 local function exercise_requests()
   local schedules, deadlines, requests, writes, mappings = {}, {}, {}, {}, {}
-  local previous = {
-    schedule = vim.schedule, defer = vim.defer_fn, echo = vim.api.nvim_echo,
-    new_pipe = vim.uv.new_pipe, stat = vim.uv.fs_stat, send = vim.fn.chansend,
-    exepath = vim.fn.exepath, system = vim.system, sockets = vim.env.RENORM_SOCKETS,
-    jobstop = vim.fn.jobstop,
-  }
   vim.schedule = function(callback) schedules[#schedules + 1] = callback end
   vim.defer_fn = function(callback, ms)
     deadlines[#deadlines + 1] = { callback = callback, ms = ms }
@@ -59,8 +71,10 @@ local function exercise_requests()
       return true
     end }
   end
-  vim.env.RENORM_SOCKETS = vim.uv.cwd()
-  vim.fn.exepath = function(name) return name end
+  vim.env.RENORM_SOCKETS = socket_dir
+  features.executable = function(name)
+    if name == "termpdf" then return "/fixture/termpdf" end
+  end
   vim.system = function()
     return { wait = function() return { code = 0, stdout = "--control-socket" } end }
   end
@@ -312,13 +326,12 @@ local function exercise_requests()
     "forward cooldown declines the jump without sending or saving it")
   assert(sync.message() == warning, "forward cooldown leaves the timeout warning alone")
 
-  vim.schedule, vim.defer_fn, vim.api.nvim_echo = previous.schedule, previous.defer, previous.echo
-  vim.uv.new_pipe, vim.uv.fs_stat, vim.fn.chansend = previous.new_pipe, previous.stat, previous.send
-  vim.fn.exepath, vim.system, vim.env.RENORM_SOCKETS = previous.exepath, previous.system, previous.sockets
-  vim.lsp.get_client_by_id = original
 end
 
-exercise_requests()
+local exercise_ok, exercise_error = xpcall(exercise_requests, debug.traceback)
+restore_mocks()
+vim.fn.delete(socket_dir, "rf")
+assert(exercise_ok, exercise_error)
 
 -- Visibility gates both directions without changing any service state.
 local preview = require("renorm.preview")

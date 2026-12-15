@@ -120,6 +120,9 @@ rm -f -- "$temp/state/layout.json"
 RENORM_TEST_PREVIEW_LUA="$repo/tests/preview-unit.lua" \
     nvim --headless -i NONE -n -u NONE -c "set rtp+=$repo/config/nvim" \
     -c 'lua local ok, err = xpcall(dofile, debug.traceback, vim.env.RENORM_TEST_PREVIEW_LUA); if not ok then io.stderr:write(err, "\n"); vim.cmd.cquit() end; vim.cmd("qa!")'
+RENORM_TEST_LIVE_PATHS_LUA="$repo/tests/preview-live-paths.lua" \
+    nvim --headless -i NONE -n -u NONE -c "set rtp+=$repo/config/nvim" \
+    -c 'lua local filename = vim.env.RENORM_TEST_LIVE_PATHS_LUA; local ok, err = xpcall(function() dofile(filename) end, debug.traceback); if not ok then io.stderr:write(err, "\n"); vim.cmd.cquit() end; vim.cmd("qa!")'
 RENORM_ROOT="$repo" \
     nvim --headless -i NONE -n -u NONE \
     -c "lua local ok, err = xpcall(dofile, debug.traceback, '$repo/tests/workspace-preview-focus.lua'); if not ok then io.stderr:write(err, \"\\n\"); vim.cmd.cquit() end; vim.cmd('qa!')"
@@ -416,6 +419,8 @@ for key in Q o; do
 done
 python3 -B "$repo/tests/browser-ui.py"
 RENORM_ROOT="$repo" RENORM_TEST_FEATURES_LUA="$repo/tests/features-config.lua" \
-    nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
+    nvim --headless -i NONE -n \
+    --cmd "lua dofile('$repo/tests/features-config-preload.lua')" \
+    -u "$repo/config/nvim/init.lua" \
     -c 'lua local ok, err = xpcall(dofile, debug.traceback, vim.env.RENORM_TEST_FEATURES_LUA); if not ok then io.stderr:write(err, "\n"); vim.cmd.cquit() end'
 test ! -e "$temp/project/.nvimlog"

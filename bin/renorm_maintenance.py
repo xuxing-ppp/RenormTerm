@@ -598,8 +598,9 @@ def _inventory(context, base_config, report=None, *, names=None):
                 primary=name not in deps.mason)
             if applied:
                 binding_path = Path(applied)
-                binding_provider = ("private" if deps.managed_resolved(binding_path)
-                                    else "shared")
+                binding_provider = ("private" if (
+                    binding_path.is_relative_to(app.RUNTIME_DATA)
+                    or deps.managed_resolved(binding_path)) else "shared")
         elif selected_candidate is not None:
             binding_error = "configured provider is not installed"
         record["binding"] = {
@@ -1522,6 +1523,9 @@ def prune_plan(deps, required, required_mason, config=None, selected=None):
             return False
         value = Path(path)
         if not value.is_absolute():
+            return True
+        owner = getattr(deps, "app", None)
+        if owner is not None and Path(value).is_relative_to(owner.RUNTIME_DATA):
             return True
         if hasattr(deps, "managed_resolved"):
             return deps.managed_resolved(value)

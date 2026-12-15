@@ -184,7 +184,8 @@ assert termios.tcgetattr(0) == previous
                        **{f"XDG_{key}_HOME": str(base / key.lower())
                           for key in ("CONFIG", "DATA", "STATE", "CACHE")})
             result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", "manage", "install",
-                                     "--dry-run", "--preset", "full", "--dep", "gh=shared"],
+                                     "--dry-run", "--preset", "full", "--dep", "gh=shared",
+                                     "--dep", "zellij=private"],
                                     env=env, text=True, capture_output=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(f"gh: {gh} -> {gh.resolve()} | gh version 2.105.0 | existing shared | compatible",
@@ -192,7 +193,7 @@ assert termios.tcgetattr(0) == previous
             self.assertIn("Plan zellij: private release", result.stdout)
             self.assertFalse((base / "data/renormterm").exists())
             self.assertFalse((base / "state/renormterm/deployment.json").exists())
-            self.assertFalse((base / "home/.local/bin/renorm").exists())
+            self.assertFalse((base / ".local/bin/renorm").exists())
 
     def test_legacy_recovery_index_is_rejected_without_rewriting(self):
         with TemporaryDirectory(prefix="rt-contract.") as folder:

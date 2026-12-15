@@ -189,6 +189,12 @@ end
 
 function BUI_install_linux_trash()
   if uv.os_uname().sysname ~= "Linux" then return true end
+  local features = require("renorm.features")
+  local saved_executable = features.executable
+  features.executable = function(name)
+    if name == "gio" then return "gio" end
+    return saved_executable(name)
+  end
   local system = vim.system
   local sequence = 0
   vim.system = function(command, ...)

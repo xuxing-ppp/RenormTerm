@@ -53,6 +53,12 @@ end
 
 local function trash_roundtrip(picker, path)
   select_path(picker, path)
+  local features = require("renorm.features")
+  local saved_executable = features.executable
+  features.executable = function(name)
+    if name == "gio" then return "gio" end
+    return saved_executable(name)
+  end
   -- GIO rejects trashing files on some temporary mounts. Use the same Trash
   -- structure under this run's XDG directory to test the real undo path.
   local system = vim.system
@@ -73,6 +79,7 @@ local function trash_roundtrip(picker, path)
   vim.system = system
   picker:action("renorm_undo_delete")
   wait("item restored from Trash", function() return uv.fs_lstat(path) ~= nil end)
+  features.executable = saved_executable
   select_path(picker, path)
 end
 
@@ -2245,9 +2252,21 @@ local function test()
 
   local edits = 0
   local function edit() edits = edits + 1 end
-  local exepath, notify = vim.fn.exepath, vim.notify
+  local features = require("renorm.features")
+  local saved_executable = features.executable
+  local fake
+  local unavailable = {}
+  features.executable = function(name)
+    if name == "pandoc" or name == "typst" or name == "tinymist" then
+      if unavailable[name] or not fake then return nil end
+      local path = fake .. "/" .. name
+      if uv.fs_stat(path) and vim.fn.executable(path) == 1 then return path end
+      return nil
+    end
+    return saved_executable(name)
+  end
+  local notify = vim.notify
   local notices = {}
-  vim.fn.exepath = function() return "" end
   vim.notify = function(message) notices[#notices + 1] = message end
   files.open_file(office, edit)
   preview.open(sheet)
@@ -2309,9 +2328,9 @@ local function test()
   end))
   preview.open = policy_open
   vim.cmd.edit(vim.fn.fnameescape(path))
-  vim.fn.exepath, vim.notify = exepath, notify
+  vim.notify = notify
 
-  local fake = root .. "/fake-bin"
+  fake = root .. "/fake-bin"
   vim.fn.mkdir(fake, "p")
   local function script(name, lines)
     local path = fake .. "/" .. name
@@ -2347,8 +2366,6 @@ local function test()
     "printf '%%PDF-1.4\\n' > \"$last\"",
   })
   script("tinymist", { "#!/bin/sh", "exit 0" })
-  local paths = vim.env.PATH
-  vim.env.PATH = fake .. ":" .. paths
 
   local office_text = table.concat(vim.fn.readfile(office), "\n")
   local docx_pdf = preview.open(office)
@@ -2412,12 +2429,9 @@ local function test()
   end)
   assert(created == pandoc_created, "Pandoc refresh opened another pane")
   local pandoc_notices = {}
-  local saved_notify, saved_exepath = vim.notify, vim.fn.exepath
+  local saved_notify = vim.notify
   vim.notify = function(message) pandoc_notices[#pandoc_notices + 1] = message end
-  vim.fn.exepath = function(name)
-    if name == "pandoc" then return "" end
-    return saved_exepath(name)
-  end
+  unavailable.pandoc = true
   local valid_converted = assert(uv.fs_stat(converted))
   write_source(html, { "<p>broken</p>" })
   wait("Pandoc refresh failure kept the previous conversion", function()
@@ -2427,7 +2441,8 @@ local function test()
   end)
   assert(html_markdown.pane and not html_markdown.closed)
   assert(vim.deep_equal(uv.fs_stat(converted).mtime, valid_converted.mtime))
-  vim.notify, vim.fn.exepath = saved_notify, saved_exepath
+  unavailable.pandoc = nil
+  vim.notify = saved_notify
   write_source(html, { "<p>recovered</p>" })
   wait("Pandoc Markdown recovered", function()
     local stat = uv.fs_stat(converted)
@@ -2487,12 +2502,9 @@ local function test()
   end)
   assert(created == refresh_created, "static refresh opened another pane")
   local failure_notices = {}
-  local saved_notify, saved_exepath = vim.notify, vim.fn.exepath
+  local saved_notify = vim.notify
   vim.notify = function(message) failure_notices[#failure_notices + 1] = message end
-  vim.fn.exepath = function(name)
-    if name == "typst" then return "" end
-    return saved_exepath(name)
-  end
+  unavailable.typst = true
   local valid = assert(uv.fs_stat(refresh_pdf))
   save_refresh({ "= Broken refresh" })
   wait("Static refresh failure kept the previous PDF", function()
@@ -2502,7 +2514,8 @@ local function test()
   end)
   assert(refresh_preview.pane and not refresh_preview.closed)
   assert(vim.deep_equal(uv.fs_stat(refresh_pdf).mtime, valid.mtime))
-  vim.notify, vim.fn.exepath = saved_notify, saved_exepath
+  unavailable.typst = nil
+  vim.notify = saved_notify
   save_refresh({ "= Refresh recovered" })
   wait("Static refresh recovered", function()
     local stat = uv.fs_stat(refresh_pdf)
@@ -2594,18 +2607,14 @@ local function test()
   end
 
   -- A missing Tinymist is reported before a live preview instance is created.
-  local native_exepath = vim.fn.exepath
-  vim.fn.exepath = function(name)
-    if name == "tinymist" then return "" end
-    return native_exepath(name)
-  end
+  unavailable.tinymist = true
   notices = {}
   vim.notify = function(message) notices[#notices + 1] = message end
   assert(preview.open(typst_doc, "live") == nil)
   assert(vim.iter(notices):any(function(message)
     return message:find("Live preview unavailable: Tinymist is not installed.", 1, true)
   end))
-  vim.fn.exepath = native_exepath
+  unavailable.tinymist = nil
   vim.notify = notify
 
   local snapshot = preview.snapshot()
@@ -2757,6 +2766,7 @@ local function test()
   end
   for _, path in ipairs({ fake .. "/pandoc", fake .. "/typst" }) do vim.fn.delete(path) end
   vim.fn.delete(fake, "rf")
+  features.executable = saved_executable
 
   picker:focus("list")
   for _, key in ipairs({ "i", "R", "v", "V", "<C-v>" }) do

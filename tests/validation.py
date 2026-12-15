@@ -7,6 +7,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
+import shutil
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -60,6 +61,15 @@ class ValidationTests(unittest.TestCase):
             "#!/bin/sh\n"
             f"case \"$1\" in --version) echo '{version} {self.interfaces}';; "
             f"*) echo '--bash {self.interfaces}';; esac\n")
+        path.chmod(0o755)
+        return path
+
+    def marked_tool(self, path, marker, version="fixture 1.0"):
+        path = self.tool(path, version)
+        body = path.read_text()
+        path.write_text(body.replace(
+            "#!/bin/sh\n",
+            f"#!/bin/sh\nprintf 'executed\\n' >> '{marker}'\n", 1))
         path.chmod(0o755)
         return path
 
@@ -559,6 +569,491 @@ class ValidationTests(unittest.TestCase):
             error = renorm_validation._private_integrity(deps, "termpdf", entry)
         self.assertIn("content changed", error)
 
+    def test_private_release_escapes_are_rejected_before_execution(self):
+        self.config["features"]["pdf_preview"] = True
+        deps = renorm_deps.Dependencies(self.app)
+        for shape in ("directory", "entry", "cross-package"):
+            with self.subTest(shape=shape):
+                shutil.rmtree(self.runtime / "tools", ignore_errors=True)
+                marker = self.base / f"marker-{shape}"
+                outside = self.base / f"outside-{shape}"
+                outside.mkdir()
+                target = self.marked_tool(outside / "termpdf", marker, "termpdf 1.0")
+                tools = self.runtime / "tools"
+                if shape == "directory":
+                    tools.mkdir(parents=True)
+                    (tools / "termpdf").symlink_to(outside, target_is_directory=True)
+                elif shape == "entry":
+                    (tools / "termpdf").mkdir(parents=True)
+                    (tools / "termpdf" / "termpdf").symlink_to(target)
+                else:
+                    (tools / "termpdf").mkdir(parents=True)
+                    (tools / "typst").mkdir(parents=True)
+                    other = self.marked_tool(tools / "typst" / "typst", marker,
+                                             "typst 0.15.1")
+                    (tools / "termpdf" / "termpdf").symlink_to(other)
+                decision = deps.resolve("termpdf", self.config, policy="private",
+                                        probe=True, recheck=True)
+                self.assertIsNone(decision["target"])
+                self.assertEqual(decision["status"], "incompatible")
+                self.assertTrue(decision["result"].get("invalid_private"), decision)
+                status = self.validate({"termpdf"})
+                tool = status["tools"]["termpdf"]
+                self.assertFalse(tool["ok"], tool)
+                self.assertTrue(tool.get("invalid_private"), tool)
+                self.assertNotIn("termpdf", status["approved"])
+                self.assertFalse(status["features"]["pdf_preview"])
+                self.assertFalse(marker.exists(), "rejected Private release executed")
+
+    def test_valid_internal_private_release_symlink_is_allowed(self):
+        self.config["features"]["pdf_preview"] = True
+        marker = self.base / "marker-internal"
+        tools = self.runtime / "tools" / "termpdf"
+        real = self.marked_tool(tools / "termpdf-real", marker, "termpdf 1.0")
+        entry = tools / "termpdf"
+        entry.symlink_to(real.name)
+        self.save_evidence("termpdf", entry)
+        status = self.validate({"termpdf"})
+        self.assertTrue(status["tools"]["termpdf"]["ok"], status["tools"]["termpdf"])
+        self.assertEqual(status["approved"].get("termpdf"), str(entry))
+        self.assertTrue(status["features"]["pdf_preview"])
+        self.assertTrue(marker.exists())
+
+    def test_private_mason_companion_escapes_are_rejected_before_execution(self):
+        self.config["languages"]["python"]["lsp"] = True
+        self.config["preset"] = "custom"
+        deps = renorm_deps.Dependencies(self.app)
+        for shape in ("outside", "cross-package", "parent"):
+            with self.subTest(shape=shape):
+                shutil.rmtree(self.runtime / "mason", ignore_errors=True)
+                marker = self.base / f"mason-marker-{shape}"
+                outside_marker = self.base / f"mason-outside-{shape}"
+                package = self.runtime / "mason/packages/pyright"
+                package.mkdir(parents=True)
+                (package / "mason-receipt.json").write_text(json.dumps({
+                    "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
+                primary = self.marked_tool(package / "pyright-langserver", marker,
+                                           "pyright 1.1.414")
+                version = self.marked_tool(package / "pyright", marker,
+                                           "pyright 1.1.414")
+                (self.runtime / "mason/bin").mkdir(parents=True)
+                (self.runtime / "mason/bin/pyright-langserver").symlink_to(
+                    "../packages/pyright/pyright-langserver")
+                if shape == "outside":
+                    outside = self.marked_tool(
+                        self.base / f"outside-mason-{shape}/pyright",
+                        outside_marker, "pyright 1.1.414")
+                    (self.runtime / "mason/bin/pyright").symlink_to(outside)
+                elif shape == "cross-package":
+                    other = self.runtime / "mason/packages/other"
+                    other.mkdir(parents=True)
+                    escaped = self.marked_tool(other / "pyright", outside_marker,
+                                               "pyright 1.1.414")
+                    (self.runtime / "mason/bin/pyright").symlink_to(escaped)
+                else:
+                    # Redirect the package parent after creating the real layout.
+                    moved = self.base / "redirected-mason"
+                    (self.runtime / "mason").rename(moved)
+                    (self.runtime / "mason").symlink_to(moved, target_is_directory=True)
+                    primary = moved / "packages/pyright/pyright-langserver"
+                    version = moved / "packages/pyright/pyright"
+                deps = renorm_deps.Dependencies(self.app)
+                decision = deps.resolve("pyright", self.config, policy="private",
+                                        probe=True, recheck=True)
+                self.assertIsNone(decision["target"])
+                self.assertEqual(decision["status"], "incompatible")
+                self.assertTrue(decision["result"].get("invalid_private"), decision)
+                self.assertFalse(marker.exists(), "private primary started")
+                self.assertFalse(outside_marker.exists(), "unsafe companion started")
+                if shape != "parent":
+                    _, ready = deps._mason_probe(
+                        "pyright", self.runtime / "mason/bin/pyright-langserver")
+                    self.assertFalse(ready)
+                    self.assertFalse(marker.exists())
+                    self.assertFalse(outside_marker.exists())
+
+    def test_private_mason_missing_companion_and_valid_internal_layout(self):
+        self.config["languages"]["python"]["lsp"] = True
+        self.config["preset"] = "custom"
+        marker = self.base / "mason-valid"
+        package = self.runtime / "mason/packages/pyright"
+        package.mkdir(parents=True)
+        (package / "mason-receipt.json").write_text(json.dumps({
+            "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
+        primary = self.marked_tool(package / "pyright-langserver", marker,
+                                   "pyright 1.1.414")
+        (self.runtime / "mason/bin").mkdir(parents=True)
+        (self.runtime / "mason/bin/pyright-langserver").symlink_to(
+            "../packages/pyright/pyright-langserver")
+        self.app.STATE.mkdir(parents=True, exist_ok=True)
+        (self.runtime / "mason-selected.txt").write_text("pyright\n")
+        deps = renorm_deps.Dependencies(self.app)
+        deps.sync_mason_records(["pyright"], before={})
+        self.select_mason("pyright", self.runtime / "mason/bin/pyright-langserver")
+        self.select_shared("node", self.tool(self.public / "node", "v22.0.0"))
+        self.select_shared("npm", self.tool(self.public / "npm", "10.0.0"))
+        with patch.dict(os.environ, {"PATH": str(self.public)}):
+            status = self.validate({"pyright"})
+        self.assertTrue(status["tools"]["pyright"]["ok"], status["tools"]["pyright"])
+        self.assertTrue(marker.exists())
+        # Retargeting the primary after cached validation is rejected without running it.
+        marker.unlink()
+        outside = self.marked_tool(self.base / "outside-retarget/pyright-langserver",
+                                   marker, "pyright 1.1.414")
+        (self.runtime / "mason/bin/pyright-langserver").unlink()
+        (self.runtime / "mason/bin/pyright-langserver").symlink_to(outside)
+        self.configured_retarget_check(deps, marker)
+
+    def configured_retarget_check(self, deps, marker):
+        cached = renorm_validation.cached_candidate(
+            deps, "pyright", self.runtime / "mason/bin/pyright-langserver")
+        self.assertFalse(cached["ok"])
+        self.assertTrue(cached.get("invalid_private"), cached)
+        self.assertFalse(marker.exists())
+
+    def test_private_mason_staged_runtime_uses_staged_root(self):
+        real_parent = self.base / "real-stage-parent"
+        stage = real_parent / "staged-runtime"
+        package = stage / "mason/packages/pyright"
+        package.mkdir(parents=True)
+        link_parent = self.base / "stage-link"
+        link_parent.symlink_to(real_parent, target_is_directory=True)
+        explicit_stage = link_parent / "staged-runtime"
+        marker = self.base / "stage-marker"
+        outside_marker = self.base / "stage-outside-marker"
+        self.marked_tool(package / "pyright-langserver", marker, "pyright 1.1.414")
+        self.marked_tool(package / "pyright", marker, "pyright 1.1.414")
+        (stage / "mason/bin").mkdir(parents=True)
+        (stage / "mason/bin/pyright-langserver").symlink_to(
+            "../packages/pyright/pyright-langserver")
+        (stage / "mason/bin/pyright").symlink_to("../packages/pyright/pyright")
+        deps = renorm_deps.Dependencies(self.app)
+        version, ready = deps._mason_probe(
+            "pyright", explicit_stage / "mason/bin/pyright-langserver",
+            runtime=explicit_stage)
+        self.assertTrue(ready, version)
+        self.assertTrue(marker.exists())
+        aliases = renorm_deps.mason_wrapper_aliases(
+            deps, {"pyright": "mason/bin/pyright-langserver"}, explicit_stage)
+        self.assertEqual(aliases.get("pyright"), "mason/bin/pyright")
+        self.assertEqual(aliases.get("pyright-langserver"),
+                         "mason/bin/pyright-langserver")
+        marker.unlink()
+        escaped = self.marked_tool(self.base / "stage-outside/pyright",
+                                   outside_marker, "pyright 1.1.414")
+        (stage / "mason/bin/pyright").unlink()
+        (stage / "mason/bin/pyright").symlink_to(escaped)
+        version, ready = deps._mason_probe(
+            "pyright", explicit_stage / "mason/bin/pyright-langserver",
+            runtime=explicit_stage)
+        self.assertFalse(ready)
+        self.assertFalse(marker.exists())
+        self.assertFalse(outside_marker.exists())
+        aliases = renorm_deps.mason_wrapper_aliases(
+            deps, {"pyright": "mason/bin/pyright-langserver"}, explicit_stage)
+        self.assertNotIn("pyright", aliases)
+
+    def test_symlinked_private_runtime_root_is_rejected_before_execution(self):
+        real_runtime = self.base / "real-runtime"
+        real_runtime.mkdir()
+        self.runtime.rmdir()
+        self.runtime.symlink_to(real_runtime, target_is_directory=True)
+        release_marker = self.base / "runtime-symlink-release-marker"
+        release = self.marked_tool(
+            real_runtime / "tools/termpdf/termpdf", release_marker, "termpdf 1.0")
+        mason_marker = self.base / "runtime-symlink-mason-marker"
+        package = real_runtime / "mason/packages/pyright"
+        package.mkdir(parents=True)
+        (package / "mason-receipt.json").write_text(json.dumps({
+            "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
+        self.marked_tool(package / "pyright-langserver", mason_marker,
+                         "pyright 1.1.414")
+        self.marked_tool(package / "pyright", mason_marker, "pyright 1.1.414")
+        (real_runtime / "mason/bin").mkdir(parents=True)
+        (real_runtime / "mason/bin/pyright-langserver").symlink_to(
+            "../packages/pyright/pyright-langserver")
+        (real_runtime / "mason/bin/pyright").symlink_to(
+            "../packages/pyright/pyright")
+        deps = renorm_deps.Dependencies(self.app)
+        for name, marker in (("termpdf", release_marker), ("pyright", mason_marker)):
+            with self.subTest(name=name):
+                decision = deps.resolve(name, self.config, policy="private",
+                                        probe=True, recheck=True)
+                self.assertIsNone(decision["target"])
+                self.assertEqual(decision["status"], "incompatible")
+                self.assertTrue(decision["result"].get("invalid_private"), decision)
+                self.assertIn("symlink", decision["result"]["error"])
+                self.assertFalse(marker.exists(), "symlinked runtime target executed")
+                cached = renorm_validation.cached_candidate(
+                    deps, name, self.runtime / ("tools/termpdf/termpdf"
+                        if name == "termpdf" else "mason/bin/pyright-langserver"))
+                self.assertFalse(cached["ok"])
+                self.assertTrue(cached.get("invalid_private"), cached)
+                self.assertFalse(marker.exists())
+
+    def test_cached_mason_companion_retargeting_is_rejected_before_execution(self):
+        self.config["languages"]["python"]["lsp"] = True
+        self.config["preset"] = "custom"
+        marker = self.base / "companion-cache-marker"
+        outside_marker = self.base / "companion-outside-marker"
+        package = self.runtime / "mason/packages/pyright"
+        package.mkdir(parents=True)
+        (package / "mason-receipt.json").write_text(json.dumps({
+            "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
+        primary = self.marked_tool(package / "pyright-langserver", marker,
+                                   "pyright 1.1.414")
+        companion = self.marked_tool(package / "pyright", marker,
+                                     "pyright 1.1.414")
+        (self.runtime / "mason/bin").mkdir(parents=True)
+        (self.runtime / "mason/bin/pyright-langserver").symlink_to(primary)
+        (self.runtime / "mason/bin/pyright").symlink_to(companion)
+        self.app.STATE.mkdir(parents=True, exist_ok=True)
+        deps = renorm_deps.Dependencies(self.app)
+        deps.sync_mason_records(["pyright"], before={})
+        path = self.runtime / "mason/bin/pyright-langserver"
+        first = renorm_validation.probe_candidate(deps, "pyright", path, recheck=True)
+        self.assertTrue(first["ok"], first)
+        self.assertTrue(marker.exists())
+        marker.unlink()
+        escaped = self.marked_tool(
+            self.base / "outside-companion/pyright", outside_marker,
+            "pyright 1.1.414")
+        (self.runtime / "mason/bin/pyright").unlink()
+        (self.runtime / "mason/bin/pyright").symlink_to(escaped)
+        cached = renorm_validation.cached_candidate(deps, "pyright", path)
+        self.assertFalse(cached["ok"])
+        self.assertTrue(cached.get("invalid_private"), cached)
+        self.assertIn("outside", cached["error"].lower())
+        self.assertFalse(marker.exists())
+        self.assertFalse(outside_marker.exists())
+        active = renorm_validation.probe_candidate(deps, "pyright", path, recheck=True)
+        self.assertFalse(active["ok"])
+        self.assertTrue(active.get("invalid_private"), active)
+        self.assertFalse(marker.exists())
+        self.assertFalse(outside_marker.exists())
+
+    def test_symlinked_xdg_ancestor_preserves_private_installations(self):
+        real_data = self.base / "real-data"
+        runtime = real_data / "renormterm/runtime"
+        runtime.mkdir(parents=True)
+        xdg_data = self.base / "xdg-data"
+        xdg_data.symlink_to(real_data, target_is_directory=True)
+        runtime_path = xdg_data / "renormterm/runtime"
+        release_marker = self.base / "xdg-release-marker"
+        target = self.marked_tool(runtime_path / "tools/termpdf/termpdf",
+                                  release_marker, "termpdf 1.0")
+        app = SimpleNamespace(**vars(self.app))
+        app.RUNTIME_DATA = runtime_path
+        self.config["features"]["pdf_preview"] = True
+        deps = renorm_deps.Dependencies(app)
+        entry = runtime_path / "tools/termpdf/termpdf"
+        (runtime_path / "dependencies.json").write_text(json.dumps({
+            "schema": 3, "selected": {"termpdf": "tools/termpdf/termpdf"},
+            "verified": {"termpdf": renorm_deps.signature(entry)},
+            "releases": {"termpdf": deps.releases["termpdf"]["sha256"]},
+        }))
+        deps.ensure_command("termpdf", entry)
+        status = renorm_validation.validate_startup(
+            app, self.config, platform="linux", names={"termpdf"})
+        self.assertTrue(status["tools"]["termpdf"]["ok"], status["tools"]["termpdf"])
+        self.assertEqual(status["approved"].get("termpdf"), str(entry))
+        self.assertTrue(release_marker.exists())
+
+        mason_marker = self.base / "xdg-mason-marker"
+        package = runtime_path / "mason/packages/pyright"
+        package.mkdir(parents=True)
+        (package / "mason-receipt.json").write_text(json.dumps({
+            "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
+        self.marked_tool(package / "pyright-langserver", mason_marker,
+                         "pyright 1.1.414")
+        self.marked_tool(package / "pyright", mason_marker, "pyright 1.1.414")
+        (runtime_path / "mason/bin").mkdir(parents=True)
+        (runtime_path / "mason/bin/pyright-langserver").symlink_to(
+            "../packages/pyright/pyright-langserver")
+        (runtime_path / "mason/bin/pyright").symlink_to(
+            "../packages/pyright/pyright")
+        version, ready = deps._mason_probe(
+            "pyright", runtime_path / "mason/bin/pyright-langserver",
+            runtime=runtime_path)
+        self.assertTrue(ready, version)
+        self.assertTrue(mason_marker.exists())
+
+    def test_resolver_boundary_failure_clears_target_and_status(self):
+        real_runtime = self.base / "resolver-real-runtime"
+        real_runtime.mkdir()
+        self.runtime.rmdir()
+        self.runtime.symlink_to(real_runtime, target_is_directory=True)
+        self.marked_tool(real_runtime / "tools/termpdf/termpdf",
+                         self.base / "resolver-release-marker", "termpdf 1.0")
+        package = real_runtime / "mason/packages/pyright"
+        package.mkdir(parents=True)
+        (package / "mason-receipt.json").write_text(json.dumps({
+            "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
+        self.marked_tool(package / "pyright-langserver",
+                         self.base / "resolver-mason-marker", "pyright 1.1.414")
+        self.marked_tool(package / "pyright",
+                         self.base / "resolver-mason-marker", "pyright 1.1.414")
+        (real_runtime / "mason/bin").mkdir(parents=True)
+        (real_runtime / "mason/bin/pyright-langserver").symlink_to(
+            "../packages/pyright/pyright-langserver")
+        (real_runtime / "mason/bin/pyright").symlink_to(
+            "../packages/pyright/pyright")
+        deps = renorm_deps.Dependencies(self.app)
+        with patch.object(deps, "candidate_evidence", autospec=True,
+                          return_value={"ok": True, "version": "1.0",
+                                        "error": "", "cached": False,
+                                        "unverified": False}):
+            for name in ("termpdf", "pyright"):
+                with self.subTest(name=name):
+                    decision = deps.resolve(name, self.config, policy="private")
+                    self.assertIsNone(decision["target"])
+                    self.assertEqual(decision["status"], "incompatible")
+                    self.assertTrue(decision["result"].get("invalid_private"))
+                    self.assertFalse(decision["candidates"][-1]["ok"])
+
+    def test_external_mason_layout_keeps_shared_compatibility(self):
+        external = self.base / "external/mason/bin"
+        real_tools = self.base / "external/portable-pyright"
+        primary_marker = self.base / "external-primary-marker"
+        companion_marker = self.base / "external-companion-marker"
+        primary = self.marked_tool(real_tools / "pyright-langserver",
+                                   primary_marker, "pyright 1.1.414")
+        companion = self.marked_tool(real_tools / "pyright",
+                                     companion_marker, "pyright 1.1.414")
+        external.mkdir(parents=True)
+        (external / "pyright-langserver").symlink_to(primary)
+        (external / "pyright").symlink_to(companion)
+        self.config["languages"]["python"]["lsp"] = True
+        self.config["preset"] = "custom"
+        self.config["dependencies"]["overrides"]["pyright"] = "shared"
+        with patch.object(renorm_deps.Dependencies, "public_path",
+                          return_value=[external]):
+            deps = renorm_deps.Dependencies(self.app)
+            decision = deps.resolve("pyright", self.config, policy="shared",
+                                    probe=True, recheck=True)
+        self.assertEqual(decision["status"], "compatible", decision)
+        self.assertEqual(decision["target"], external / "pyright-langserver")
+        self.assertEqual(decision["provider"], "shared")
+        self.assertTrue(companion_marker.exists())
+        self.assertFalse(primary_marker.exists())
+
+    def test_private_escape_does_not_fall_back_to_compatible_shared(self):
+        self.config["features"]["pdf_preview"] = True
+        self.marked_tool(self.public / "termpdf",
+                         self.base / "shared-marker", "termpdf 1.0")
+        private_marker = self.base / "private-marker"
+        self.config["dependencies"]["overrides"]["termpdf"] = "private"
+        outside = self.base / "outside-private"
+        outside.mkdir()
+        self.marked_tool(outside / "termpdf", private_marker, "termpdf 1.0")
+        tools = self.runtime / "tools"
+        tools.mkdir(parents=True)
+        (tools / "termpdf").symlink_to(outside, target_is_directory=True)
+        with patch.object(renorm_deps.Dependencies, "public_path",
+                          return_value=[self.public]):
+            status = self.evaluate({"termpdf"})
+        self.assertFalse(status["tools"]["termpdf"]["ok"])
+        self.assertEqual(status["tools"]["termpdf"]["provider"], "private")
+        self.assertNotIn("termpdf", status["approved"])
+        self.assertFalse(status["features"]["pdf_preview"])
+        self.assertFalse(private_marker.exists(), "configured Private escape executed")
+
+    def evaluate(self, names):
+        return renorm_validation.evaluate(
+            self.app, self.config, platform="linux", names=names)
+
+    def test_startup_summary_filters_ordinary_optional_absence(self):
+        config = self.catalog.default_config()
+        status = {
+            "tools": {
+                "termpdf": {"ok": False, "status": "uninstalled",
+                            "error": "Private termpdf is not installed"},
+                "typst": {"ok": False, "status": "not-checked",
+                          "unverified": True,
+                          "error": "compatibility has not been checked"},
+                "pyright": {"ok": False, "status": "incompatible",
+                            "target": str(self.runtime / "mason/bin/pyright-langserver"),
+                            "binding_ok": True,
+                            "error": "Mason runtime prerequisite is unavailable: node, npm"},
+                "node": {"ok": False, "status": "uninstalled",
+                         "error": "Shared node is not installed"},
+                "npm": {"ok": False, "status": "not-checked",
+                        "unverified": True, "error": "not checked"},
+            },
+            "features": {"pdf_preview": False, "typst_static_preview": False,
+                         "python": {}},
+            "unavailable": [
+                "feature.pdf_preview", "feature.typst_static_preview",
+                "python.lsp",
+            ],
+        }
+        # Full diagnostic helpers remain complete for Manager and Doctor.
+        self.assertEqual(len(renorm_validation.unavailable_lines(
+            self.catalog, config, status)), 3)
+        self.assertEqual(renorm_validation.unavailable_summary(
+            self.catalog, config, status), "")
+        # Explicitly Off features and components are not startup warnings either.
+        config["features"]["pdf_preview"] = False
+        config["languages"]["python"]["lsp"] = False
+        self.assertEqual(renorm_validation.unavailable_summary(
+            self.catalog, config, status), "")
+
+    def test_startup_summary_reports_concerns_and_derived_prerequisites(self):
+        config = self.catalog.default_config()
+
+        def summary(tools, unavailable):
+            return renorm_validation.unavailable_summary(self.catalog, config, {
+                "tools": tools, "features": {}, "unavailable": unavailable})
+
+        incompatible = summary({
+            "termpdf": {"ok": False, "status": "incompatible",
+                        "target": None, "provider": "private",
+                        "error": "private release content changed"},
+        }, ["feature.pdf_preview"])
+        self.assertIn("PDF Preview", incompatible)
+        self.assertIn("private release content changed", incompatible)
+
+        invalid_private = summary({
+            "termpdf": {"ok": False, "status": "not-checked", "unverified": True,
+                        "invalid_private": True, "provider": "private",
+                        "error": "private release content evidence is unavailable"},
+        }, ["feature.pdf_preview"])
+        self.assertIn("PDF Preview", invalid_private)
+        self.assertIn("content evidence", invalid_private)
+
+        noisy = summary({
+            "pyright": {"ok": False, "status": "incompatible",
+                        "target": str(self.runtime / "mason/bin/pyright-langserver"),
+                        "binding_ok": True,
+                        "error": "Mason runtime prerequisite is unavailable: node, npm"},
+            "node": {"ok": False, "status": "uninstalled",
+                     "error": "Shared node is not installed"},
+            "npm": {"ok": False, "status": "not-checked", "unverified": True,
+                    "error": "compatibility has not been checked"},
+        }, ["python.lsp"])
+        self.assertEqual(noisy, "")
+
+        prerequisite_incompatible = summary({
+            "pyright": {"ok": False, "status": "incompatible",
+                        "target": str(self.runtime / "mason/bin/pyright-langserver"),
+                        "binding_ok": True,
+                        "error": "Mason runtime prerequisite is unavailable: node, npm"},
+            "node": {"ok": False, "status": "incompatible",
+                     "target": None, "error": "node installation is incompatible"},
+            "npm": {"ok": True},
+        }, ["python.lsp"])
+        self.assertIn("Python LSP", prerequisite_incompatible)
+
+        activation = summary({
+            "termpdf": {"ok": True},
+            "tinymist": {"ok": False, "status": "activation",
+                         "binding_ok": False, "binding_error": "activation is pending",
+                         "error": "activation is pending",
+                         "target": str(self.runtime / "mason/bin/tinymist")},
+        }, ["feature.typst_preview"])
+        self.assertIn("Typst Live Preview", activation)
+        self.assertIn("activation is pending", activation)
+
     def test_command_specific_runtime_core_excludes_installer_tools(self):
         editor = renorm_validation.command_tools(
             self.catalog, self.config, "linux", "editor")
@@ -823,6 +1318,117 @@ class ValidationTests(unittest.TestCase):
             env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+
+    def test_python_generated_mason_wrappers_work_in_lua_consumers(self):
+        import hashlib
+        import shlex
+        import subprocess
+        nvim = shutil.which("nvim")
+        if nvim is None:
+            self.skipTest("Neovim is required for the wrapper integration test")
+        self.config["preset"] = "custom"
+        self.config["languages"]["python"]["lsp"] = True
+        self.config["languages"]["json"] = {"lsp": True, "formatter": True}
+        config_text = json.dumps(self.config, indent=2) + "\n"
+        self.write_config_file(config_text)
+
+        choices = {}
+        deps = renorm_deps.Dependencies(self.app)
+        for name, executable, version, pin in (
+            ("pyright", "pyright-langserver", "pyright", "1.1.414"),
+            ("json-lsp", "vscode-json-language-server", None, "4.10.0"),
+            ("ruff", "ruff", None, "0.17.6"),
+        ):
+            package = self.runtime / "mason/packages" / name
+            package.mkdir(parents=True)
+            (package / "mason-receipt.json").write_text(json.dumps({
+                "source": {"id": f"pkg:github/example/{name}@{pin}"}}))
+            primary = self.tool(package / executable, f"{name} 1.0")
+            if version:
+                self.tool(package / version, f"{name} 1.0")
+            (self.runtime / "mason/bin").mkdir(parents=True, exist_ok=True)
+            link = self.runtime / "mason/bin" / executable
+            if link.is_symlink() or link.exists():
+                link.unlink()
+            link.symlink_to(f"../packages/{name}/{executable}")
+            choices[name] = f"mason/bin/{executable}"
+            if version:
+                version_link = self.runtime / "mason/bin" / version
+                if version_link.is_symlink() or version_link.exists():
+                    version_link.unlink()
+                version_link.symlink_to(f"../packages/{name}/{version}")
+        self.app.STATE.mkdir(parents=True, exist_ok=True)
+        deps.sync_mason_records(["pyright", "json-lsp", "ruff"], before={})
+        (self.runtime / "mason-selected.txt").write_text(
+            "pyright\njson-lsp\nruff\n")
+        for name, version in (("node", "v22.0.0"), ("npm", "10.0.0")):
+            tool = self.tool(self.public / name, version)
+            choices[name] = str(tool)
+        aliases = renorm_deps.mason_wrapper_aliases(deps, choices, self.runtime)
+        renorm_deps.write_selection(self.runtime, choices, {
+            "schema": 3, "selected": choices, "verified": {}, "releases": {},
+        }, aliases=aliases)
+        # Confirm the Python generator wrote the realistic primary/version split.
+        self.assertEqual(
+            renorm_deps.command_target(self.runtime, "pyright-langserver"),
+            self.runtime / "mason/bin/pyright-langserver")
+        self.assertEqual(
+            renorm_deps.command_target(self.runtime, "pyright"),
+            self.runtime / "mason/bin/pyright")
+
+        with patch.dict(os.environ, {"PATH": str(self.public)}):
+            status = renorm_validation.evaluate(
+                self.app, self.config, platform="linux",
+                names={"pyright", "json-lsp", "ruff", "node", "npm"})
+        self.assertTrue(status["tools"]["pyright"]["ok"], status["tools"]["pyright"])
+        self.assertEqual(status["approved"]["pyright"],
+                         str(self.runtime / "mason/bin/pyright-langserver"))
+        data = config_text.rstrip("\n").encode()
+        status = dict(status, config=hashlib.sha256(data).hexdigest())
+        state = self.base / "wrapper-state"
+        state.mkdir()
+        renorm_validation.write_status(SimpleNamespace(STATE=state), status)
+        script = self.base / "wrapper-consumer.lua"
+        script.write_text(f"""local root = {json.dumps(str(ROOT))}
+local data = {json.dumps(str(self.runtime))}
+package.path = root .. "/config/nvim/lua/?.lua;" ..
+  root .. "/config/nvim/lua/?/init.lua;" .. package.path
+local features = require("renorm.features")
+local function expect(path, wrapper)
+  assert(features.executable(path) == data .. "/commands/" .. wrapper,
+    path .. " wrapper mismatch: " .. tostring(features.executable(path)))
+end
+expect("pyright", "pyright-langserver")
+expect("json-lsp", "vscode-json-language-server")
+expect("ruff", "ruff")
+assert(features.lsp_command("pyright") == data .. "/commands/pyright-langserver")
+assert(features.lsp_command("jsonls") == data .. "/commands/vscode-json-language-server")
+-- Rewriting the checked wrapper in place must invalidate the cache immediately.
+local wrapper = data .. "/commands/pyright-langserver"
+local original = vim.fn.readfile(wrapper)
+vim.fn.writefile({{ "#!/bin/sh", 'target="/missing/pyright-langserver"',
+  'exec "$target" "$@"' }}, wrapper)
+vim.fn.setfperm(wrapper, "rwxr-xr-x")
+assert(features.lsp_command("pyright") == nil, "incorrect wrapper was accepted")
+vim.fn.writefile(original, wrapper)
+vim.fn.setfperm(wrapper, "rwxr-xr-x")
+assert(features.lsp_command("pyright") == wrapper, "restored wrapper was not accepted")
+print("python-generated wrappers: ok")
+""")
+        env = dict(os.environ, RENORM_ROOT=str(ROOT), RENORM_STATE=str(state),
+                   RENORM_DATA=str(self.runtime), RENORM_VALIDATION_CONTEXT=status["context"],
+                   XDG_CONFIG_HOME=str(self.config_dir.parent),
+                   XDG_STATE_HOME=str(state), XDG_RUNTIME_DIR=str(self.base / "run"),
+                   NVIM_APPNAME="renormterm/nvim")
+        result = subprocess.run(
+            [nvim, "--headless", "-i", "NONE", "-n", "-u", "NONE", "-l", str(script)],
+            env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("python-generated wrappers: ok", result.stdout)
+
+    def write_config_file(self, text):
+        path = self.config_dir / "config.json"
+        path.write_text(text)
 
 if __name__ == "__main__":
     unittest.main()

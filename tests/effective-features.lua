@@ -140,23 +140,72 @@ assert(features.executable("typst") == wrapper, "checked wrapper was not used")
 vim.fn.delete(wrapper)
 assert(features.executable("typst") == nil, "removed wrapper still produced an executable")
 
--- Mason launches require every checked runtime prerequisite wrapper.
-local approved = { typst = target }
-for _, name in ipairs({ "node", "npm", "pyright" }) do
-  local prerequisite = vim.env.RENORM_DATA .. "/tools/" .. name .. "/" .. name
-  vim.fn.mkdir(vim.fn.fnamemodify(prerequisite, ":h"), "p", 448)
-  vim.fn.writefile({ "fixture" }, prerequisite)
+-- Mason launches use the Catalog executable alias and checked runtime wrappers.
+local function fixture_file(path)
+  vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p", 448)
+  if vim.fn.filereadable(path) == 0 then
+    vim.fn.writefile({ "fixture" }, path)
+    vim.fn.setfperm(path, "rwxr-xr-x")
+  end
+  return path
+end
+local function wrapper_for(name, target)
   local path = commands .. "/" .. name
-  vim.fn.writefile({ "#!/bin/sh", "target=" .. prerequisite,
+  vim.fn.writefile({ "#!/bin/sh", "target=" .. target,
     'exec "$target" "$@"' }, path)
   vim.fn.setfperm(path, "rwxr-xr-x")
+  return path
+end
+local approved = {}
+for _, name in ipairs({ "node", "npm" }) do
+  local prerequisite = fixture_file(
+    vim.env.RENORM_DATA .. "/tools/" .. name .. "/" .. name)
+  wrapper_for(name, prerequisite)
   approved[name] = prerequisite
 end
+local pyright_primary = fixture_file(
+  vim.env.RENORM_DATA .. "/mason/bin/pyright-langserver")
+local pyright_version = fixture_file(
+  vim.env.RENORM_DATA .. "/mason/bin/pyright")
+local pyright_wrapper = wrapper_for("pyright-langserver", pyright_primary)
+wrapper_for("pyright", pyright_version)
+approved.pyright = pyright_primary
 status({ pdf_preview = true, typst_preview = true },
   { python = { lsp = true } }, { approved = approved })
 reload()
-assert(features.lsp_command("pyright") == commands .. "/pyright",
-  "checked Mason wrapper was not used")
+assert(features.lsp_command("pyright") == pyright_wrapper,
+  "checked Mason executable wrapper was not used")
+assert(features.executable("pyright") == pyright_wrapper,
+  "logical tool did not resolve its Catalog executable wrapper")
+-- The logical wrapper may target the version CLI; the primary wrapper owns approval.
+wrapper_for("pyright-langserver", pyright_version)
+assert(features.lsp_command("pyright") == nil,
+  "incorrect primary wrapper was accepted")
+-- Restoring the wrapper invalidates the cached rejection through its stamp.
+wrapper_for("pyright-langserver", pyright_primary)
+assert(features.lsp_command("pyright") == pyright_wrapper,
+  "restored primary wrapper was not accepted after cache invalidation")
+-- Deleting a runtime prerequisite must invalidate the same cached binding.
 vim.fn.delete(commands .. "/node")
 assert(features.lsp_command("pyright") == nil,
   "missing runtime prerequisite still launched the language server")
+wrapper_for("node", approved.node)
+assert(features.lsp_command("pyright") == pyright_wrapper,
+  "restored runtime prerequisite did not recover the wrapper")
+
+-- A logical tool whose Catalog executable differs uses the same mapping.
+local json_primary = fixture_file(
+  vim.env.RENORM_DATA .. "/mason/bin/vscode-json-language-server")
+local json_wrapper = wrapper_for("vscode-json-language-server", json_primary)
+wrapper_for("json-lsp", json_primary)
+approved["json-lsp"] = json_primary
+status({ pdf_preview = true, typst_preview = true },
+  { python = { lsp = true } }, { approved = approved })
+reload()
+assert(features.lsp_command("jsonls") == json_wrapper,
+  "json-lsp did not use its Catalog executable wrapper")
+assert(features.executable("json-lsp") == json_wrapper,
+  "json-lsp logical lookup ignored its Catalog executable")
+wrapper_for("vscode-json-language-server", "/missing/vscode-json-language-server")
+assert(features.lsp_command("jsonls") == nil,
+  "incorrect json-lsp executable wrapper was accepted")

@@ -751,5 +751,239 @@ class OptionalDependencyTests(unittest.TestCase):
         self.assertEqual(presence["version"], "0.17.6")
 
 
+    def test_documented_no_backup_removal_clears_only_legacy_records(self):
+        removal = """(
+  set -eu
+  config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/renormterm"
+  state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/renormterm"
+  rm -f -- "$config_dir/config.json" "$state_dir/dependencies.json"
+  rm -rf -- "$state_dir/managed"
+)"""
+        catalog = Catalog(ROOT)
+        platform = "darwin" if sys.platform == "darwin" else "linux"
+        temp_root = "/var/tmp" if Path("/var/tmp").is_dir() else None
+        asset_runtime = None
+        asset_selected = {}
+        asset_nvim = None
+        candidates = []
+        if os.environ.get("RENORM_DATA"):
+            candidates.append(Path(os.environ["RENORM_DATA"]))
+        if os.environ.get("XDG_DATA_HOME"):
+            candidates.append(Path(os.environ["XDG_DATA_HOME"]) / "renormterm/runtime")
+        candidates.append(Path.home() / ".local/share/renormterm/runtime")
+        for candidate in dict.fromkeys(candidates):
+            try:
+                saved = json.loads((candidate / "dependencies.json").read_text())
+                selected = saved.get("selected") or {}
+                value = selected.get("nvim")
+                if not isinstance(value, str):
+                    continue
+                nvim = Path(value)
+                if not nvim.is_absolute():
+                    nvim = candidate / nvim
+                if (not (candidate / "lazy").is_dir()
+                        or not (candidate / "site").is_dir()
+                        or not nvim.is_file() or not os.access(nvim, os.X_OK)):
+                    continue
+            except (OSError, ValueError):
+                continue
+            asset_runtime, asset_selected, asset_nvim = candidate, selected, nvim
+            break
+        if asset_runtime is None:
+            self.skipTest("verified runtime assets with a selected Neovim are unavailable")
+        with TemporaryDirectory(prefix="rt-minimal-artifact-", dir=temp_root) as artifacts:
+            artifact_dir = Path(artifacts)
+            built = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "scripts/package_release.py"),
+                 "build", "--local", "--output-dir", str(artifact_dir)],
+                cwd=ROOT, text=True, capture_output=True, timeout=60)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            archive = Path(built.stdout.strip())
+            verified = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "scripts/package_release.py"),
+                 "verify", str(archive)],
+                cwd=ROOT, text=True, capture_output=True, timeout=60)
+            self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+            for custom in (False, True):
+                base = None
+                with self.subTest(custom_xdg=custom), TemporaryDirectory(
+                        prefix="rt-minimal-install-", dir=temp_root) as folder:
+                    base = Path(folder)
+                    home = base / "home"
+                    home.mkdir()
+                    (base / "run").mkdir(mode=0o700)
+                    (base / "tmp").mkdir(mode=0o700)
+                    tools = base / "bin"
+                    tools.mkdir(mode=0o700)
+                    # Hydrate the disposable runtime with the verified plugin and
+                    # parser cache so the minimal install runs without downloads.
+                    nvim_wrapper = tools / "nvim"
+                    nvim_wrapper.write_text(
+                        "#!" + sys.executable + "\n"
+                        "import os, shutil, sys\n"
+                        "from pathlib import Path\n"
+                        "runtime = os.environ.get('RENORM_DATA')\n"
+                        "if runtime:\n"
+                        "    target = Path(runtime)\n"
+                        "    for name, source in (('lazy', Path(" + repr(str(asset_runtime / "lazy")) + ")),\n"
+                        "                          ('site', Path(" + repr(str(asset_runtime / "site")) + "))):\n"
+                        "        destination = target / name\n"
+                        "        if not destination.exists():\n"
+                        "            shutil.copytree(source, destination, symlinks=True)\n"
+                        "os.execv(" + repr(str(asset_nvim)) + ", ["
+                        + repr(str(asset_nvim)) + ", *sys.argv[1:]])\n")
+                    nvim_wrapper.chmod(0o755)
+                    for name in catalog.preset_tools("minimal", platform):
+                        if name == "nvim":
+                            continue
+                        value = asset_selected.get(name)
+                        if not isinstance(value, str):
+                            continue
+                        source = Path(value)
+                        if not source.is_absolute():
+                            source = asset_runtime / source
+                        if source.is_file() and os.access(source, os.X_OK):
+                            (tools / name).symlink_to(source)
+                    env = {key: value for key, value in os.environ.items()
+                           if not key.startswith("RENORM_")
+                           and key not in ("XDG_CONFIG_HOME", "XDG_STATE_HOME",
+                                           "XDG_DATA_HOME", "XDG_CACHE_HOME")}
+                    env["HOME"] = str(home)
+                    env["RENORM_PYTHON"] = sys.executable
+                    env["XDG_RUNTIME_DIR"] = str(base / "run")
+                    env["TMPDIR"] = str(base / "tmp")
+                    env["PATH"] = os.pathsep.join((str(tools), os.environ.get("PATH", os.defpath)))
+                    if custom:
+                        config_home = base / "xdg-config"
+                        state_home = base / "xdg-state"
+                        data_home = base / "xdg-data"
+                        cache_home = base / "xdg-cache"
+                        env.update({
+                            "XDG_CONFIG_HOME": str(config_home),
+                            "XDG_STATE_HOME": str(state_home),
+                            "XDG_DATA_HOME": str(data_home),
+                            "XDG_CACHE_HOME": str(cache_home),
+                        })
+                    else:
+                        config_home = home / ".config"
+                        state_home = home / ".local/state"
+                        data_home = home / ".local/share"
+                        cache_home = home / ".cache"
+                    config_dir = config_home / "renormterm"
+                    state_dir = state_home / "renormterm"
+                    config_dir.mkdir(parents=True)
+                    state_dir.mkdir(parents=True)
+                    legacy_config = {
+                        "version": 1, "preset": "minimal", "features": {},
+                        "languages": {},
+                        "dependencies": {"default": "auto", "overrides": {}},
+                        "retain": [], "python": {"mode": "auto", "path": None},
+                    }
+                    (config_dir / "config.json").write_text(json.dumps(legacy_config))
+                    (state_dir / "dependencies.json").write_text('{"preserve": true}')
+                    (state_dir / "managed").mkdir()
+                    (state_dir / "managed/index.json").write_text(json.dumps({
+                        "version": 2, "workspaces": {}, "terminals": {}}))
+                    local_lua = config_dir / "local.lua"
+                    local_lua.write_text("-- user customization\n")
+                    settings = config_dir / "settings.json"
+                    settings.write_text('{"version": 1}\n')
+                    keep = state_dir / "keep.txt"
+                    keep.write_text("unrelated\n")
+                    app = SimpleNamespace(
+                        CONFIG=config_dir, STATE=state_dir,
+                        MANIFEST=state_dir / "deployment.json",
+                        RUNTIME_DATA=data_home / "renormterm/runtime")
+                    with self.assertRaisesRegex(RuntimeError, "cannot be upgraded directly"):
+                        renorm_config.load_or_default(app, catalog, "linux")
+
+                    subprocess.run(["/bin/sh", "-c", removal], env=env, check=True,
+                                   timeout=30)
+
+                    self.assertFalse((config_dir / "config.json").exists())
+                    self.assertFalse((state_dir / "dependencies.json").exists())
+                    self.assertFalse((state_dir / "managed").exists())
+                    self.assertTrue(local_lua.is_file())
+                    self.assertEqual(local_lua.read_text(), "-- user customization\n")
+                    self.assertTrue(settings.is_file())
+                    self.assertTrue(settings.read_text() == '{"version": 1}\n')
+                    self.assertTrue(keep.is_file())
+                    self.assertEqual(keep.read_text(), "unrelated\n")
+                    self.assertFalse(renorm_config.legacy_evidence(app))
+                    loaded, source = renorm_config.load_or_default(app, catalog, "linux")
+                    self.assertEqual(source, "default")
+                    self.assertEqual(loaded["version"], renorm_config.CONFIG_VERSION)
+                    self.assertEqual(loaded["preset"], "minimal")
+                    self.assertNotIn("retain", loaded)
+                    self.assertFalse((config_dir / "config.json").exists(),
+                                     "legacy configuration was implicitly migrated")
+
+                    install = subprocess.run(
+                        ["/bin/sh", str(ROOT / "install.sh"), "--archive", str(archive),
+                         "--yes", "--preset", "minimal", "--dependency-mode", "auto",
+                         "--pilot", "--local"],
+                        env=env, cwd=home, text=True, capture_output=True, timeout=120)
+                    self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
+                    config_file = config_dir / "config.json"
+                    self.assertTrue(config_file.is_file())
+                    installed = json.loads(config_file.read_text())
+                    self.assertEqual(installed["version"], renorm_config.CONFIG_VERSION)
+                    self.assertEqual(installed["preset"], "minimal")
+                    self.assertEqual(set(installed["dependencies"]), {"overrides"})
+                    self.assertNotIn("retain", installed)
+                    manifest_path = state_dir / "deployment.json"
+                    self.assertTrue(manifest_path.is_file())
+                    manifest = json.loads(manifest_path.read_text())
+                    self.assertEqual(manifest["application_owner"], "renormterm")
+                    version_root = Path(manifest["root"])
+                    self.assertEqual(version_root.parent, data_home / "renormterm-app/versions")
+                    self.assertEqual(version_root.name, manifest["artifact_id"])
+                    entry = home / ".local/bin/renorm"
+                    self.assertTrue(entry.is_symlink())
+                    self.assertEqual(entry.readlink(), version_root / "bin/renorm")
+                    self.assertTrue((config_dir / "nvim").is_symlink())
+                    self.assertEqual((config_dir / "nvim").readlink(), version_root / "config/nvim")
+                    runtime = data_home / "renormterm/runtime"
+                    self.assertTrue(runtime.is_dir() and not runtime.is_symlink())
+                    deps_data = json.loads((runtime / "dependencies.json").read_text())
+                    self.assertEqual(deps_data.get("schema"), 3)
+                    self.assertTrue({"selected", "verified", "releases"} <= set(deps_data))
+                    self.assertTrue((runtime / "lazy").is_dir())
+                    self.assertTrue((runtime / "site").is_dir())
+                    for name in catalog.core:
+                        command = runtime / "commands" / name
+                        self.assertTrue(command.is_file() and not command.is_symlink(),
+                                        f"missing applied binding: {name}")
+
+                    doctor = subprocess.run(
+                        [str(entry), "manage", "doctor", "--recheck"],
+                        env=env, cwd=home, text=True, capture_output=True, timeout=120)
+                    self.assertNotIn("Traceback", doctor.stderr)
+                    self.assertNotIn("Dependency validation error:", doctor.stdout)
+                    self.assertIn("Deployment: registered", doctor.stdout)
+                    self.assertIn("Dependency validation: ok", doctor.stdout)
+                    self.assertIn("Runtime lock: matches application", doctor.stdout)
+                    statuses = [path for path in (state_dir / "validation").glob("*.json")
+                                if path.is_file()]
+                    self.assertTrue(statuses, "doctor did not publish validation evidence")
+                    status = json.loads(max(statuses, key=lambda path: path.stat().st_mtime_ns).read_text())
+                    self.assertEqual(status.get("status"), "ok")
+                    for name in catalog.core:
+                        tool = (status.get("tools") or {}).get(name)
+                        self.assertIsNotNone(tool, f"core binding missing from validation: {name}")
+                        self.assertTrue(tool.get("ok"), (name, tool))
+                        self.assertTrue(tool.get("binding_ok"), (name, tool))
+                    self.assertTrue(local_lua.is_file())
+                    self.assertEqual(local_lua.read_text(), "-- user customization\n")
+                    self.assertTrue(settings.is_file())
+                    self.assertTrue(keep.is_file())
+                    self.assertEqual(keep.read_text(), "unrelated\n")
+                    self.assertEqual(list((base / "tmp").glob("renorm-install.*")), [])
+                    self.assertEqual(list((base / "tmp").glob("renorm-local.*")), [])
+                    self.assertEqual(list((data_home / "renormterm").glob(".candidate-*")), [])
+                self.assertFalse(base.exists(), "disposable environment was not fully cleaned")
+        self.assertFalse(Path(artifacts).exists(), "artifact workspace was not fully cleaned")
+
+
 if __name__ == "__main__":
     unittest.main()
