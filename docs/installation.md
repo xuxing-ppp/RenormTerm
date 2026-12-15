@@ -228,9 +228,17 @@ against the previous application. Both preserve strict configured-provider
 eligibility, Shared ownership and transactional rollback on failure.
 
 Application switching and rollback are available only between compatible
-application formats: the target artifact must support the current project
-index and dependency configuration schema. Cross-format rollback and switching
-to older artifacts are rejected.
+application formats: the target artifact's project index, dependency
+configuration and runtime dependency metadata schema versions must match the
+current application exactly. Missing, older or newer format versions are
+rejected before target application code, workspace activity checks or runtime
+planning run. Cross-format migration is unsupported.
+
+The active application performs managed upgrades and rollbacks with the same
+maintenance lock, recovery, activity, Runtime reconciliation and atomic switch
+lifecycle. The installer only downloads, verifies and unpacks the target
+artifact before handing it to the active application; the target artifact's
+code does not take over the running deployment.
 
 Installed Private packages whose release pin or content changed can be refreshed
 through **Redeploy** in Package Detail. Redeploy uses the existing package

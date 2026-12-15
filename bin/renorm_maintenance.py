@@ -46,7 +46,7 @@ PACKAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._+-]*$")
 
 
 @contextmanager
-def locked(app, *, deploying=False):
+def locked(app, *, deploying=False, expected_root=None):
     """Serialize every operation that can change a deployment."""
     if app.STATE.is_symlink():
         raise RuntimeError(f"Unexpected symlink: {app.STATE}")
@@ -54,6 +54,14 @@ def locked(app, *, deploying=False):
     fd = os.open(app.STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        if expected_root is not None:
+            current = app.manifest() if hasattr(app, "manifest") else {}
+            deployment = renorm_deployment.inspect(app, current)
+            if (Path(expected_root) != Path(app.ROOT)
+                    or deployment["owner"] != "renormterm"
+                    or not deployment["registered"]):
+                raise RuntimeError(
+                    "The active RenormTerm installation changed; rerun the operation")
         if hasattr(app, "MANIFEST"):
             renorm_managed.recover(app)
         if hasattr(app, "manifest") and not deploying:

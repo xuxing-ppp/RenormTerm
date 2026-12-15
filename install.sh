@@ -9,6 +9,7 @@ version=
 archive=
 interaction=auto
 dry=no
+upgrade=no
 remaining=$#
 while [ "$remaining" -gt 0 ]; do
     option=$1
@@ -31,6 +32,9 @@ while [ "$remaining" -gt 0 ]; do
         --interactive)
             [ "$interaction" = auto ] || fail "conflicting interaction options"
             interaction=interactive
+            ;;
+        --upgrade)
+            upgrade=yes
             ;;
         --dry-run)
             dry=yes
@@ -115,11 +119,15 @@ import io
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
+import stat
 import sys
 import tarfile
 
 archive, temp = map(Path, sys.argv[1:3])
 version = sys.argv[3]
+upgrade = sys.argv[4] == "yes"
+forwarded = sys.argv[5:]
 try:
     data = archive.read_bytes()
     checksum = Path(str(archive) + ".sha256").read_text()
@@ -163,8 +171,117 @@ try:
             with path.open("xb") as output:
                 output.write(content)
             path.chmod(mode)
+
+    # Existing managed deployments are switched by the currently active
+    # application, never by the unpacked target artifact. Verify the recorded
+    # active installation in the same isolated state locations as renorm.
+    def xdg(name, default):
+        value = Path(os.environ.get("RENORM_ORIGINAL_" + name,
+                                    os.environ.get(name)) or default)
+        return value if value.is_absolute() else Path(default)
+
+    home = Path(os.environ.get("HOME") or Path.home())
+    if sys.platform == "darwin" and os.environ.get("RENORM_OUTER_HOME"):
+        home = Path(os.environ["RENORM_OUTER_HOME"])
+    state_dir = xdg("XDG_STATE_HOME", home / ".local/state") / "renormterm"
+    data_dir = xdg("XDG_DATA_HOME", home / ".local/share") / "renormterm"
+    manifest = state_dir / "deployment.json"
+
+    def declared_formats(app_root):
+        specs = (
+            ("bin/renorm_managed.py", "INDEX_VERSION", "Project Index"),
+            ("bin/renorm_config.py", "CONFIG_VERSION", "Configuration"),
+            ("bin/renorm_deps.py", "DEPENDENCY_SCHEMA_VERSION", "Dependency metadata schema"),
+        )
+        found = {}
+        for relative, name, label in specs:
+            path = Path(app_root) / relative
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                    raise OSError("not a regular file")
+                text = path.read_text()
+            except (OSError, UnicodeError):
+                return None, label
+            values = re.findall(rf"^{re.escape(name)} = ([0-9]+)$", text, re.M)
+            if len(values) != 1:
+                return None, label
+            found[label] = int(values[0])
+        return found, None
+
+    record = None
+    if manifest.exists() or manifest.is_symlink():
+        info = manifest.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o022):
+            raise ValueError("Invalid deployment record")
+        try:
+            parsed = json.loads(manifest.read_text())
+        except ValueError as error:
+            raise ValueError("Invalid deployment record") from error
+        if not isinstance(parsed, dict):
+            raise ValueError("Invalid deployment record")
+        record = parsed
+    managed = record is not None and record.get("application_owner") == "renormterm"
+    if managed:
+        active_id = record.get("artifact_id")
+        if not isinstance(active_id, str) or not re.fullmatch(r"[0-9a-f]{64}", active_id):
+            raise ValueError("Invalid managed deployment record")
+        if not upgrade and active_id != identity:
+            raise ValueError(
+                "A different managed RenormTerm application is active; use --upgrade to switch")
+        store = data_dir.parent.resolve() / (data_dir.name + "-app")
+        active_root = store / "versions" / active_id
+        if record.get("root") != str(active_root):
+            raise ValueError("Managed deployment record does not match its owned application")
+        for check_path in (store, active_root.parent, active_root):
+            info = check_path.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077):
+                raise ValueError("Unsafe managed application directory")
+        marker = active_root / "application-owner.json"
+        info = marker.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError("Invalid managed application ownership")
+        if json.loads(marker.read_text()) != {"owner": "renormterm", "artifact_id": active_id}:
+            raise ValueError("Managed application ownership does not match the deployment")
+        launcher = active_root / "bin/renorm"
+        info = launcher.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or not os.access(launcher, os.X_OK)):
+            raise ValueError("Managed application launcher is unavailable")
+        launch_args = ["_apply-upgrade", str(root), *forwarded]
+    elif upgrade:
+        raise ValueError("No managed RenormTerm deployment is available to upgrade")
+    else:
+        if record is not None:
+            checkout_root = record.get("root")
+            checkout = (
+                record.get("application_owner") in (None, "checkout")
+                and not record.get("artifact_id")
+                and isinstance(checkout_root, str)
+                and Path(checkout_root).is_absolute()
+                and os.path.lexists(Path(checkout_root) / ".git")
+            )
+            if not checkout:
+                raise ValueError(
+                    "Existing deployment is not a managed RenormTerm deployment or compatible Git checkout")
+            existing_formats, bad = declared_formats(checkout_root)
+            if existing_formats is None:
+                raise ValueError(
+                    f"Cannot verify existing checkout deployment: missing or invalid {bad} format declaration")
+            target_formats, bad = declared_formats(root)
+            if target_formats is None:
+                raise ValueError(
+                    f"Incompatible target application: missing or invalid {bad} format declaration")
+            for label, existing in existing_formats.items():
+                if target_formats[label] != existing:
+                    raise ValueError(
+                        f"Cannot migrate checkout deployment with incompatible {label} format: "
+                        f"checkout declares {existing}, target artifact declares {target_formats[label]}")
+        launcher = root / "bin/renorm"
+        launch_args = ["manage", "deploy", *forwarded]
 except (AttributeError, KeyError, OSError, TypeError, ValueError, tarfile.TarError) as error:
     raise SystemExit("renorm install: " + str(error))
-os.execv(sys.executable, [sys.executable, "-EB", str(root / "bin/renorm"),
-                         "manage", "deploy", *sys.argv[4:]])
-' "$archive" "$temp" "$expected_version" "$@" <&3
+os.execv(sys.executable, [sys.executable, "-EB", str(launcher), *launch_args])
+' "$archive" "$temp" "$expected_version" "$upgrade" "$@" <&3

@@ -74,11 +74,38 @@ Editing the checkout does not change the managed application. Only a deploy
 does. New distributed files must be tracked and listed in
 [`scripts/release-files.txt`](../scripts/release-files.txt); untracked files are
 not included. Documentation, drafts and presentation assets are repository-only
-and are not packaged in release archives. Use `renorm manage rollback` to return
+and are not packaged in release archives. A managed Application Upgrade is
+performed by the active application's compatibility and transaction lifecycle
+using the target artifact's dependency inputs, rather than by the target
+artifact's code. Use `renorm manage rollback` to return
 to the previous managed application once a later deployment has replaced the
 active one; the first deployment has no previous managed application to roll
 back to. Checkout migration applies only to compatible current-format data; it
 does not migrate v0.1.0 legacy formats.
+
+### One-time transition for existing development deployments
+
+Development deployments created before active-application upgrade delegation
+have no internal delegation entry yet. Transition them once with a local-only
+artifact built from the current checkout:
+
+```bash
+python3 -B scripts/build_transition_artifact.py --output-dir /var/tmp/renorm-transition
+python3 -B scripts/package_release.py verify /var/tmp/renorm-transition/renormterm-local-*.tar.gz
+```
+
+The builder copies release files into an isolated temporary Git repository,
+adds only the temporary target-entry bootstrap shim, and produces a
+deterministic artifact with `provenance=local`, `version=development` and
+`dirty=false`. Production code has no target-entry managed upgrade path; only
+this temporary transition artifact embeds the bootstrap shim. The script and
+shim are not in the release allowlist and the artifact must never be published
+as an official Release. From the existing active deployment, run
+`renorm manage upgrade --archive <archive> --dry-run` then `--yes`; the
+transition artifact performs the first compatible switch. Afterward, run
+normal `renorm manage upgrade` or `scripts/deploy-local.sh` to deploy the final
+production artifact and remove the transition tooling once all development
+deployments have moved.
 
 ## Release validation
 

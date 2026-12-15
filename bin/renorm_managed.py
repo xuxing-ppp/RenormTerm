@@ -445,24 +445,61 @@ def workspace_start(app):
         os.close(fd)
 
 
-def artifact_index_version(root):
-    """Return the project-index version supported by the target artifact."""
+def _artifact_constant(root, relative, name):
     try:
-        text = (Path(root) / "bin/renorm_managed.py").read_text()
-    except OSError:
-        return 1
-    match = re.search(r"^INDEX_VERSION = (\d+)$", text, re.M)
-    return int(match.group(1)) if match else 1
+        data, _mode = deployment.read_regular(Path(root), relative)
+        text = data.decode("utf-8")
+    except (OSError, RuntimeError, UnicodeError):
+        return None
+    values = re.findall(rf"^{re.escape(name)} = ([0-9]+)$", text, re.M)
+    return int(values[0]) if len(values) == 1 else None
+
+
+def artifact_index_version(root):
+    """Return the project-index version declared by the target artifact."""
+    value = _artifact_constant(root, "bin/renorm_managed.py", "INDEX_VERSION")
+    return value if value is not None else 1
 
 
 def artifact_config_version(root):
-    """Return the dependency-configuration version supported by an artifact."""
-    try:
-        text = (Path(root) / "bin/renorm_config.py").read_text()
-    except OSError:
-        return 1
-    match = re.search(r"^CONFIG_VERSION = (\d+)$", text, re.M)
-    return int(match.group(1)) if match else 1
+    """Return the dependency-configuration version declared by an artifact."""
+    value = _artifact_constant(root, "bin/renorm_config.py", "CONFIG_VERSION")
+    return value if value is not None else 1
+
+
+def artifact_dependency_schema_version(root):
+    """Return the runtime dependency metadata schema declared by an artifact."""
+    value = _artifact_constant(root, "bin/renorm_deps.py", "DEPENDENCY_SCHEMA_VERSION")
+    return value if value is not None else 1
+
+
+def check_artifact_compatibility(root):
+    """Require the target artifact to support the current persisted formats."""
+    import renorm_config
+    import renorm_deps
+
+    specs = (
+        ("project index", "Project Index", "bin/renorm_managed.py",
+         "INDEX_VERSION", INDEX_VERSION),
+        ("dependency configuration", "Configuration", "bin/renorm_config.py",
+         "CONFIG_VERSION", renorm_config.CONFIG_VERSION),
+        ("runtime dependency metadata schema", "Dependency metadata schema",
+         "bin/renorm_deps.py", "DEPENDENCY_SCHEMA_VERSION",
+         renorm_deps.DEPENDENCY_SCHEMA_VERSION),
+    )
+    for label, display, relative, name, required in specs:
+        value = _artifact_constant(root, relative, name)
+        if value is None:
+            raise RuntimeError(
+                f"Cannot switch to an application that does not support the current {label} format: "
+                f"the target artifact has no reliable {display} {name} declaration "
+                f"(current {label} format is {required})")
+        if value != required:
+            raise RuntimeError(
+                f"Cannot switch to an application that does not support the current {label} format: "
+                f"the target artifact declares {display} {name} = {value}, "
+                f"but the current {label} format is {required}; "
+                "cross-format application switching is unsupported")
 
 
 def _legacy_gate(app, options=None, *, prepare=False):
@@ -481,6 +518,62 @@ def check_inactive(app, maintenance):
         raise RuntimeError("Cannot verify workspace activity") from error
     if blockers:
         raise RuntimeError("Cannot switch the application while tasks are active or unverified: " + "; ".join(blockers))
+
+
+def _active_installation(app):
+    current = app.manifest()
+    active, _ = active_version(app, current)
+    if active != app.ROOT:
+        raise RuntimeError("Run upgrade from the active RenormTerm installation")
+    return current
+
+
+def upgrade_artifact(app, source, options):
+    # Imports stay local because the ordinary Installer also uses activation.
+    import renorm_maintenance as maintenance
+
+    source = Path(source).resolve()
+    _active_installation(app)
+    _legacy_gate(app, options, prepare=options.dry_run)
+    with using_root(app, source):
+        metadata = deployment.inspect(app, {})["artifact"]
+    if not metadata or os.path.lexists(source / deployment.OWNER):
+        raise RuntimeError("Managed deployment requires an unpacked distribution artifact")
+    if options.dry_run:
+        if pending(app):
+            raise RuntimeError("An application activation needs recovery before a new plan")
+        return upgrade_locked(app, source, metadata, options, maintenance)
+    if not options.yes and not sys.stdin.isatty():
+        raise RuntimeError("Pass --yes for non-interactive installation")
+    with maintenance.locked(app, expected_root=app.ROOT):
+        _active_installation(app)
+        return upgrade_locked(app, source, metadata, options, maintenance)
+
+
+def upgrade_locked(app, source, metadata, options, maintenance):
+    if any(path.is_symlink()
+           for path in (app.CONFIG, app.DATA, app.STATE, app.CACHE, app.RUNTIME_DATA)):
+        raise RuntimeError("An XDG RenormTerm directory is itself a symlink")
+    _legacy_gate(app, options, prepare=True)
+    manifest_bytes(app)
+    current = app.manifest()
+    destination = version_path(app, metadata["artifact_id"])
+    targets = app.paths(destination)
+    old_root = current.get("root")
+    repeat = old_root == str(destination) and current.get("artifact_id") == metadata["artifact_id"]
+    active_version(app, current)
+    if not repeat:
+        if (options.preset or options.dep or options.feature
+                or options.language or options.component or options.local):
+            raise RuntimeError("Application upgrades preserve existing configuration and dependency policy")
+        return change_version(app, current, source, metadata, options, maintenance)
+    stage(app, source, metadata, dry_run=True)
+    if not owned(app, destination, metadata["artifact_id"]):
+        raise RuntimeError("Managed application ownership is unverified")
+    if any(link_value(path) != str(target) for path, target in targets.items()):
+        raise RuntimeError("Registered application links are incomplete")
+    print(f"Already deployed: {destination}")
+    return 0
 
 
 def deploy(app, options):
@@ -513,14 +606,6 @@ def deploy_locked(app, source, metadata, options, maintenance):
     targets = app.paths(destination)
     old_root = current.get("root")
     repeat = old_root == str(destination) and current.get("artifact_id") == metadata["artifact_id"]
-    upgrading = getattr(options, "upgrade", False)
-    if upgrading:
-        active_version(app, current)
-        if not repeat:
-            if (options.preset or options.dep or options.feature
-                    or options.language or options.component or options.local):
-                raise RuntimeError("Application upgrades preserve existing configuration and dependency policy")
-            return change_version(app, current, source, metadata, options, maintenance)
     if current and not repeat:
         if (current.get("artifact_id") or current.get("application_owner") not in (None, "checkout")
                 or not isinstance(old_root, str) or not Path(old_root).is_absolute()
@@ -810,11 +895,9 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
     active, old = active_version(app, current)
     if old["artifact_id"] == metadata["artifact_id"]:
         raise RuntimeError("The requested application version is already active")
-    if artifact_index_version(source) < INDEX_VERSION:
-        raise RuntimeError("Cannot switch to an application that does not support the current project index")
-    if artifact_config_version(source) < renorm_config.CONFIG_VERSION:
-        raise RuntimeError("Cannot switch to an application that does not support the current "
-                           "dependency configuration format; cross-format rollback is unsupported")
+    if isinstance(metadata.get("files"), dict):
+        verify_version_contents(source, metadata)
+    check_artifact_compatibility(source)
     check_inactive(app, maintenance)
     destination = stage(app, source, metadata, dry_run=True)
     deployment.verify_tree(active, old)
@@ -830,9 +913,6 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
     verb = "Roll back" if rollback_version else "Upgrade"
     print(f'{verb} application: {old["version"]} ({old["artifact_id"][:12]})'
           f' -> {metadata["version"]} ({metadata["artifact_id"][:12]})')
-    if rollback_version:
-        print("Rollback warning: the target artifact restores its historical dependency "
-              "behavior, including automatic provider fallback.", file=sys.stderr)
     runtime_plan = None
     with using_root(app, source):
         stamp = app.RUNTIME_DATA / ".locks"
@@ -923,5 +1003,5 @@ def rollback_version(app, options):
         if pending(app):
             raise RuntimeError("Recover the interrupted application activation first")
         return run()
-    with maintenance.locked(app):
+    with maintenance.locked(app, expected_root=app.ROOT):
         return run()

@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import array
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -15,6 +16,8 @@ import pty
 import select
 import shutil
 import signal
+import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -162,8 +165,9 @@ class DistributionTests(unittest.TestCase):
         self.assertIn("Deployment: unregistered", doctor.stdout)
         self.assertNotIn("Traceback", doctor.stderr)
 
-    def load_app(self, env):
-        loader = importlib.machinery.SourceFileLoader("distribution_fixture", str(self.root / "bin/renorm"))
+    def load_app(self, env, root=None, name="distribution_fixture"):
+        path = str((Path(root) if root is not None else self.root) / "bin/renorm")
+        loader = importlib.machinery.SourceFileLoader(name, path)
         spec = importlib.util.spec_from_loader(loader.name, loader)
         app = importlib.util.module_from_spec(spec)
         with patch.dict(os.environ, env, clear=True):
@@ -171,6 +175,107 @@ class DistributionTests(unittest.TestCase):
             loader.exec_module(app)
         self.addCleanup(sys.modules.pop, loader.name, None)
         return app
+
+    def build_edited_artifact(self, label, edits):
+        originals = {}
+        try:
+            for name, content in edits.items():
+                path = self.checkout / name
+                originals[name] = (path.read_bytes(), path.stat().st_mode)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content if isinstance(content, bytes) else content.encode())
+                path.chmod(0o755 if name == "bin/renorm" else 0o644)
+            return self.build("local", label)
+        finally:
+            for name, (data, mode) in originals.items():
+                path = self.checkout / name
+                path.write_bytes(data)
+                path.chmod(mode)
+
+    def minimal_runtime_edits(self, extra=None):
+        catalog = json.loads((self.checkout / "deps/catalog.json").read_text())
+        catalog["core"] = []
+        catalog["install"] = []
+        edits = {
+            "deps/catalog.json": json.dumps(catalog, indent=2) + "\n",
+            "deps/apt.txt": "",
+        }
+        if extra:
+            edits.update(extra)
+        return edits
+
+    def replace_declaration(self, relative, name, value):
+        import re
+        text = (self.checkout / relative).read_text()
+        replacement = f"{name} = {value}" if value is not None else ""
+        updated, count = re.subn(rf"^{name} = [0-9]+$", replacement, text,
+                                 count=1, flags=re.M)
+        self.assertEqual(count, 1)
+        return updated
+
+    def extract_artifact(self, archive, prefix="extracted-"):
+        target = Path(mkdtemp(prefix=prefix, dir=self.base))
+        with tarfile.open(archive) as tar:
+            tar.extractall(target, filter="data")
+        return target / "renormterm"
+
+    def artifact_metadata(self, archive):
+        with tarfile.open(archive) as tar:
+            return deployment.artifact_metadata(
+                json.load(tar.extractfile("renormterm/artifact.json")))
+
+    def install_minimal_deployment(self, env, archive):
+        active_root = self.extract_artifact(archive, "active-")
+        app = self.load_app(env, root=active_root, name="deployed_active_fixture")
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(app, "dependency_plan", return_value=(None, {}, {}, {})), \
+                patch.object(app, "setup_runtime", return_value=None):
+            managed.deploy(app, self.managed_options())
+            config = app.renorm_config.Catalog(app.ROOT).default_config()
+            config["features"] = {name: False for name in config["features"]}
+            config["languages"] = {name: {role: False for role in roles}
+                                   for name, roles in config["languages"].items()}
+            config["preset"] = "custom"
+            app.renorm_config.save(app, config)
+            app.RUNTIME_DATA.mkdir(parents=True, exist_ok=True)
+            (app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
+                "schema": 3, "selected": {}, "verified": {}, "releases": {}},
+                indent=2) + "\n")
+            (app.RUNTIME_DATA / ".locks").write_text(app.lock_hash())
+            (app.RUNTIME_DATA / ".locks").chmod(0o600)
+        return app
+
+    def persistent_snapshot(self, env):
+        snapshot = {}
+        for key in ("XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                    "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"):
+            base = Path(env[key])
+            if not base.exists() and not base.is_symlink():
+                continue
+            for path in sorted(base.rglob("*")):
+                rel = (key, str(path.relative_to(base)))
+                info = path.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    value = ("link", os.readlink(path))
+                elif stat.S_ISDIR(info.st_mode):
+                    value = ("dir", stat.S_IMODE(info.st_mode))
+                elif stat.S_ISREG(info.st_mode):
+                    value = ("file", stat.S_IMODE(info.st_mode), path.read_bytes())
+                elif stat.S_ISSOCK(info.st_mode):
+                    value = ("socket",)
+                else:
+                    value = ("other", stat.S_IFMT(info.st_mode))
+                snapshot[rel] = value
+        return snapshot
+
+    def run_active_cli(self, env, *args, timeout=90):
+        entry = Path(env["HOME"]) / ".local/bin/renorm"
+        return subprocess.run([sys.executable, "-B", str(entry), *args], env=env,
+                              cwd=env["HOME"], capture_output=True, text=True,
+                              timeout=timeout)
+
+    def manifest_record(self, env):
+        return json.loads((Path(env["XDG_STATE_HOME"]) / "renormterm/deployment.json").read_text())
 
     def test_checkout_legacy_manifest_and_external_ownership(self):
         current = {"root": str(self.checkout.resolve()), "revision": self.revision, "links": {}}
@@ -275,6 +380,19 @@ class DistributionTests(unittest.TestCase):
             plan.assert_called_once()
             runtime.assert_called_once()
 
+    def format_fixture(self, *, index=3, config=2, schema=3):
+        root = Path(mkdtemp(prefix="formats-", dir=self.base))
+        (root / "bin").mkdir(parents=True)
+        declarations = {
+            "renorm_managed.py": ("INDEX_VERSION", index),
+            "renorm_config.py": ("CONFIG_VERSION", config),
+            "renorm_deps.py": ("DEPENDENCY_SCHEMA_VERSION", schema),
+        }
+        for filename, (name, value) in declarations.items():
+            content = f"# target\n{name} = {value}\n" if value is not None else "# target\n"
+            (root / "bin" / filename).write_text(content)
+        return root
+
     def test_artifact_index_version_reads_the_target_declaration(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -289,6 +407,11 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(managed.artifact_config_version(root), 2)
             config.write_text("no declaration\n")
             self.assertEqual(managed.artifact_config_version(root), 1)
+            deps = root / "bin/renorm_deps.py"
+            deps.write_text("DEPENDENCY_SCHEMA_VERSION = 3\n")
+            self.assertEqual(managed.artifact_dependency_schema_version(root), 3)
+            deps.write_text("no declaration\n")
+            self.assertEqual(managed.artifact_dependency_schema_version(root), 1)
 
     def test_legacy_gate_rejects_before_state_creation(self):
         env = self.isolated()
@@ -367,12 +490,14 @@ class DistributionTests(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True):
             self.lifecycle_fixture(app)
             current = app.manifest()
-            with patch.object(managed, "artifact_index_version", return_value=2), \
-                    patch.object(managed, "check_inactive") as inactive:
+            target = self.format_fixture(index=2)
+            with patch.object(managed, "check_inactive") as inactive, \
+                    patch.object(managed, "stage") as staging:
                 with self.assertRaisesRegex(RuntimeError, "current project index"):
-                    managed.change_version(app, current, self.checkout, {"artifact_id": "a" * 64},
+                    managed.change_version(app, current, target, {"artifact_id": "a" * 64},
                                            SimpleNamespace(dry_run=False), app.renorm_maintenance)
             inactive.assert_not_called()
+            staging.assert_not_called()
 
     def test_change_version_rejects_unsupported_config_format_before_activity(self):
         env = self.isolated()
@@ -380,13 +505,43 @@ class DistributionTests(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True):
             self.lifecycle_fixture(app)
             current = app.manifest()
-            with patch.object(managed, "artifact_index_version", return_value=3), \
-                    patch.object(managed, "artifact_config_version", return_value=1), \
-                    patch.object(managed, "check_inactive") as inactive:
+            target = self.format_fixture(config=1)
+            with patch.object(managed, "check_inactive") as inactive, \
+                    patch.object(managed, "stage") as staging:
                 with self.assertRaisesRegex(RuntimeError, "dependency configuration format"):
-                    managed.change_version(app, current, self.checkout, {"artifact_id": "a" * 64},
+                    managed.change_version(app, current, target, {"artifact_id": "a" * 64},
                                            SimpleNamespace(dry_run=False), app.renorm_maintenance)
             inactive.assert_not_called()
+            staging.assert_not_called()
+
+    def test_change_version_requires_exact_persisted_format_versions(self):
+        cases = (
+            ("project index", "index", 2),
+            ("project index", "index", 4),
+            ("project index", "index", None),
+            ("dependency configuration", "config", 1),
+            ("dependency configuration", "config", 3),
+            ("dependency configuration", "config", None),
+            ("runtime dependency metadata schema", "schema", 2),
+            ("runtime dependency metadata schema", "schema", 4),
+            ("runtime dependency metadata schema", "schema", None),
+        )
+        for label, field, value in cases:
+            with self.subTest(label=label, field=field, value=value):
+                env = self.isolated()
+                app = self.load_app(env)
+                with patch.dict(os.environ, env, clear=True):
+                    self.lifecycle_fixture(app)
+                    current = app.manifest()
+                    target = self.format_fixture(**{field: value})
+                    with patch.object(managed, "check_inactive") as inactive, \
+                            patch.object(managed, "stage") as staging:
+                        with self.assertRaisesRegex(RuntimeError, label):
+                            managed.change_version(
+                                app, current, target, {"artifact_id": "a" * 64},
+                                SimpleNamespace(dry_run=False), app.renorm_maintenance)
+                    inactive.assert_not_called()
+                    staging.assert_not_called()
 
     def test_managed_refuses_unowned_links_and_version_directories(self):
         env = self.isolated()
@@ -939,15 +1094,17 @@ esac
             config = app.renorm_config.snapshot(app)
             runtime = app.RUNTIME_DATA.stat().st_ino
             with patch.object(app, "setup_runtime", side_effect=AssertionError("application-only switch copied runtime")):
-                with managed.using_root(app, upgrades[0]):
+                active_root = Path(app.manifest()["root"])
+                with managed.using_root(app, active_root):
                     activity.side_effect = RuntimeError("active or detached workspace")
                     with self.assertRaisesRegex(RuntimeError, "detached"):
-                        managed.deploy(app, self.managed_options(upgrade=True))
+                        managed.upgrade_artifact(app, upgrades[0], self.managed_options())
                     self.assertEqual(app.manifest()["artifact_id"], initial)
                     activity.side_effect = None
-                    managed.deploy(app, self.managed_options(upgrade=True, dry_run=True))
+                    managed.upgrade_artifact(app, upgrades[0],
+                                             self.managed_options(dry_run=True))
                     self.assertEqual(app.manifest()["artifact_id"], initial)
-                    managed.deploy(app, self.managed_options(upgrade=True))
+                    managed.upgrade_artifact(app, upgrades[0], self.managed_options())
                 second = app.manifest()["artifact_id"]
                 self.assertEqual(app.manifest()["previous_artifact_id"], initial)
                 with managed.using_root(app, Path(app.manifest()["root"])), patch.object(
@@ -960,8 +1117,8 @@ esac
                 self.assertEqual(app.manifest()["artifact_id"], initial)
                 self.assertEqual(app.manifest()["previous_artifact_id"], second)
                 for target in upgrades[1:]:
-                    with managed.using_root(app, target):
-                        managed.deploy(app, self.managed_options(upgrade=True))
+                    with managed.using_root(app, Path(app.manifest()["root"])):
+                        managed.upgrade_artifact(app, target, self.managed_options())
             current = app.manifest()
             self.assertEqual(app.RUNTIME_DATA.stat().st_ino, runtime)
             self.assertEqual(app.renorm_config.snapshot(app), config)
@@ -1031,18 +1188,18 @@ esac
                     raise OSError("manifest fault after runtime activation")
                 replace(path, data, mode)
 
-            with managed.using_root(app, target), patch.object(
+            with managed.using_root(app, Path(app.manifest()["root"])), patch.object(
                 app, "dependency_plan", side_effect=dependency_plan
             ), patch.object(
                 app, "setup_runtime", side_effect=prepare
             ) as runtime:
                 with patch.object(app, "replace_file", side_effect=interrupted):
                     with self.assertRaisesRegex(OSError, "manifest fault"):
-                        managed.deploy(app, self.managed_options(upgrade=True))
+                        managed.upgrade_artifact(app, target, self.managed_options())
                 self.assertEqual(app.MANIFEST.read_bytes(), before)
                 self.assertEqual((app.RUNTIME_DATA / ".locks").read_text(), old_lock)
                 self.assertFalse(managed.pending(app))
-                managed.deploy(app, self.managed_options(upgrade=True))
+                managed.upgrade_artifact(app, target, self.managed_options())
                 self.assertEqual(runtime.call_count, 2)
             self.assertNotEqual((app.RUNTIME_DATA / ".locks").read_text(), old_lock)
             self.assertEqual(app.manifest()["previous_artifact_id"], initial)
@@ -1088,16 +1245,25 @@ esac
                         sync_mason_records=lambda *args, **kwargs: False,
                     )
                     plans, prepared = [], []
+                    initial_root = managed.version_path(app, initial)
+                    target_meta = deployment.artifact_metadata(
+                        deployment.read_json(target, deployment.ARTIFACT))
 
                     def dependency_plan(options):
+                        expected_root = target if not plans else initial_root
                         plans.append(options.application_upgrade)
                         self.assertTrue(options.dry_run and options.application_upgrade)
+                        self.assertEqual(Path(app.ROOT).resolve(), expected_root.resolve())
                         options.plan_blockers = []
                         options.mason_selection = []
                         return deps, {}, {}, {}
 
                     def prepare(*args, **kwargs):
                         self.assertTrue(kwargs["prepare"])
+                        self.assertIn(Path(app.ROOT).resolve(), {
+                            managed.version_path(app, target_meta["artifact_id"]).resolve(),
+                            initial_root.resolve(),
+                        })
                         prepared.append(kwargs["prepare"])
                         stage = Path(mkdtemp(prefix=".candidate-", dir=app.DATA))
                         (stage / "runtime").mkdir()
@@ -1107,8 +1273,8 @@ esac
 
                     with patch.object(app, "dependency_plan", side_effect=dependency_plan), \
                             patch.object(app, "setup_runtime", side_effect=prepare) as runtime:
-                        with managed.using_root(app, target):
-                            managed.deploy(app, self.managed_options(upgrade=True))
+                        with managed.using_root(app, Path(app.manifest()["root"])):
+                            managed.upgrade_artifact(app, target, self.managed_options())
                         self.assertEqual(runtime.call_count, 1)
                         self.assertEqual(plans, [True])
                         self.assertEqual((app.RUNTIME_DATA / ".locks").read_text(),
@@ -1371,6 +1537,342 @@ esac
                 app.renorm_maintenance.apply_uninstall(app, plan)
             self.assertFalse(store.exists())
             self.assertTrue(self.checkout.is_dir())
+
+    def test_upgrade_cli_delegates_to_active_application_and_rolls_back(self):
+        env = self.isolated()
+        active_archive = self.build_edited_artifact(
+            "minimal-active", self.minimal_runtime_edits())
+        candidate_archive = self.build_edited_artifact(
+            "minimal-candidate",
+            self.minimal_runtime_edits({
+                "config/tmux.conf": (self.checkout / "config/tmux.conf").read_bytes()
+                                    + b"\n# compatible candidate\n",
+            }))
+        active_meta = self.artifact_metadata(active_archive)
+        candidate_meta = self.artifact_metadata(candidate_archive)
+        self.assertNotEqual(active_meta["artifact_id"], candidate_meta["artifact_id"])
+        self.install_minimal_deployment(env, active_archive)
+        self.assertEqual(self.manifest_record(env)["artifact_id"], active_meta["artifact_id"])
+        before = self.persistent_snapshot(env)
+
+        dry = self.run_active_cli(env, "manage", "upgrade", "--archive",
+                                  str(candidate_archive), "--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+        self.assertIn("Upgrade application:", dry.stdout)
+        self.assertIn("Reuse the current private runtime.", dry.stdout)
+        self.assertEqual(self.persistent_snapshot(env), before)
+        self.assertEqual(list(Path(env["TMPDIR"]).glob("renorm-install.*")), [])
+
+        upgraded = self.run_active_cli(env, "manage", "upgrade", "--archive",
+                                       str(candidate_archive), "--yes")
+        self.assertEqual(upgraded.returncode, 0, upgraded.stdout + upgraded.stderr)
+        record = self.manifest_record(env)
+        self.assertEqual(record["artifact_id"], candidate_meta["artifact_id"])
+        self.assertEqual(record["previous_artifact_id"], active_meta["artifact_id"])
+        entry = Path(env["HOME"]) / ".local/bin/renorm"
+        self.assertEqual(entry.resolve(),
+                         managed.version_path(
+                             SimpleNamespace(DATA=Path(env["XDG_DATA_HOME"]) / "renormterm"),
+                             candidate_meta["artifact_id"]).joinpath("bin/renorm").resolve())
+        after_upgrade = self.persistent_snapshot(env)
+
+        dry_rollback = self.run_active_cli(env, "manage", "rollback", "--dry-run")
+        self.assertEqual(dry_rollback.returncode, 0,
+                         dry_rollback.stdout + dry_rollback.stderr)
+        self.assertIn("Roll back application:", dry_rollback.stdout)
+        self.assertNotIn("automatic provider fallback", dry_rollback.stdout + dry_rollback.stderr)
+        self.assertEqual(self.persistent_snapshot(env), after_upgrade)
+
+        rolled = self.run_active_cli(env, "manage", "rollback", "--yes")
+        self.assertEqual(rolled.returncode, 0, rolled.stdout + rolled.stderr)
+        record = self.manifest_record(env)
+        self.assertEqual(record["artifact_id"], active_meta["artifact_id"])
+        self.assertEqual(record["previous_artifact_id"], candidate_meta["artifact_id"])
+        self.assertNotIn("automatic provider fallback", rolled.stdout + rolled.stderr)
+        self.assertEqual(entry.resolve(), Path(record["root"]) / "bin/renorm")
+        self.assertEqual(list(Path(env["TMPDIR"]).glob("renorm-install.*")), [])
+
+    def test_incompatible_target_never_executes_entry_and_preserves_state(self):
+        env = self.isolated()
+        active_archive = self.build_edited_artifact(
+            "minimal-active", self.minimal_runtime_edits())
+        self.install_minimal_deployment(env, active_archive)
+        sentinel = Path(env["HOME"]) / "incompatible-entry-ran"
+        sentinel_code = (
+            f"#!/usr/bin/env python3\nfrom pathlib import Path\n"
+            f"Path({str(sentinel)!r}).touch()\n"
+        )
+        target_archive = self.build_edited_artifact(
+            "incompatible-index",
+            self.minimal_runtime_edits({
+                "bin/renorm": sentinel_code,
+                "bin/renorm_managed.py": self.replace_declaration(
+                    "bin/renorm_managed.py", "INDEX_VERSION", 2),
+            }))
+        before = self.persistent_snapshot(env)
+        for flags in (("--dry-run",), ("--yes",)):
+            with self.subTest(flags=flags):
+                result = self.run_active_cli(
+                    env, "manage", "upgrade", "--archive", str(target_archive), *flags)
+                self.assertNotEqual(result.returncode, 0)
+                text = result.stdout + result.stderr
+                self.assertIn("project index", text)
+                self.assertNotIn("Cannot verify workspace activity", text)
+                self.assertFalse(sentinel.exists())
+                self.assertEqual(self.persistent_snapshot(env), before)
+                self.assertEqual(list(Path(env["TMPDIR"]).glob("renorm-install.*")), [])
+
+    def test_activity_blocks_delegated_upgrade_when_live_or_unverifiable(self):
+        env = self.isolated()
+        active_archive = self.build_edited_artifact(
+            "minimal-active", self.minimal_runtime_edits())
+        candidate_archive = self.build_edited_artifact(
+            "minimal-candidate",
+            self.minimal_runtime_edits({
+                "config/tmux.conf": (self.checkout / "config/tmux.conf").read_bytes()
+                                    + b"\n# compatible candidate\n",
+            }))
+        self.install_minimal_deployment(env, active_archive)
+        runtime_root = Path(env["XDG_RUNTIME_DIR"]) / "renormterm"
+        runtime_root.mkdir(mode=0o700)
+        version_root = runtime_root / "contract_version_1"
+        version_root.mkdir(mode=0o700)
+        socket_path = version_root / "renormterm-active"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(socket_path))
+        listener.listen(4)
+        self.addCleanup(listener.close)
+        before = self.persistent_snapshot(env)
+        active = self.run_active_cli(
+            env, "manage", "upgrade", "--archive", str(candidate_archive), "--dry-run")
+        self.assertNotEqual(active.returncode, 0)
+        self.assertIn("sessions: renormterm-active", active.stdout + active.stderr)
+        self.assertEqual(self.persistent_snapshot(env), before)
+
+        listener.close()
+        socket_path.unlink()
+        version_root.rmdir()
+        version_root.symlink_to(Path(env["XDG_RUNTIME_DIR"]) / "missing-version")
+        before = self.persistent_snapshot(env)
+        unknown = self.run_active_cli(
+            env, "manage", "upgrade", "--archive", str(candidate_archive), "--dry-run")
+        self.assertNotEqual(unknown.returncode, 0)
+        self.assertIn("unverified process state", unknown.stdout + unknown.stderr)
+        self.assertEqual(self.persistent_snapshot(env), before)
+
+    def test_deploy_local_managed_upgrade_uses_active_compatibility_boundary(self):
+        env = self.isolated()
+        active_archive = self.build_edited_artifact(
+            "minimal-active", self.minimal_runtime_edits())
+        self.install_minimal_deployment(env, active_archive)
+        checkout = self.local_deploy_checkout()
+        import re
+        target = checkout / "bin/renorm_managed.py"
+        original = target.read_text()
+        updated, count = re.subn(r"^INDEX_VERSION = 3$", "INDEX_VERSION = 2",
+                                 original, count=1, flags=re.M)
+        self.assertEqual(count, 1)
+        target.write_text(updated)
+        sentinel = Path(env["HOME"]) / "deploy-local-target-ran"
+        (checkout / "bin/renorm").write_text(
+            f"#!/usr/bin/env python3\nfrom pathlib import Path\n"
+            f"Path({str(sentinel)!r}).touch()\n")
+        (checkout / "bin/renorm").chmod(0o755)
+        before = self.persistent_snapshot(env)
+        for flags in (("--dry-run", "--pilot"), ("--yes", "--pilot")):
+            with self.subTest(flags=flags):
+                result = subprocess.run(
+                    ["/bin/sh", str(checkout / "scripts/deploy-local.sh"), *flags],
+                    env=env, cwd=checkout, capture_output=True, text=True, timeout=120)
+                self.assertNotEqual(result.returncode, 0)
+                text = result.stdout + result.stderr
+                self.assertIn("project index", text)
+                self.assertNotIn("Cannot verify workspace activity", text)
+                self.assertFalse(sentinel.exists())
+                self.assertEqual(self.persistent_snapshot(env), before)
+                self.assertEqual(list(Path(env["TMPDIR"]).glob("renorm-local.*")), [])
+                self.assertEqual(list(Path(env["TMPDIR"]).glob("renorm-install.*")), [])
+
+    def test_delegated_upgrade_rejects_stale_active_before_recovery(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True):
+            self.lifecycle_fixture(app)
+            stale = managed.version_path(app, "0" * 64)
+            with managed.using_root(app, stale), \
+                    patch.object(managed, "recover", side_effect=AssertionError("recovery")), \
+                    patch.object(managed, "stage", side_effect=AssertionError("staging")), \
+                    patch.object(managed, "check_inactive", side_effect=AssertionError("activity")):
+                with self.assertRaisesRegex(RuntimeError, "active|deployment record"):
+                    managed.upgrade_artifact(app, self.checkout, self.managed_options())
+
+    def test_legacy_target_deploy_upgrade_entry_is_rejected(self):
+        env = self.isolated()
+        active_archive = self.build_edited_artifact(
+            "minimal-active", self.minimal_runtime_edits())
+        candidate_archive = self.build_edited_artifact(
+            "minimal-candidate",
+            self.minimal_runtime_edits({
+                "config/tmux.conf": (self.checkout / "config/tmux.conf").read_bytes()
+                                    + b"\n# compatible candidate\n",
+            }))
+        self.install_minimal_deployment(env, active_archive)
+        target_root = self.extract_artifact(candidate_archive, "legacy-target-")
+        before = self.persistent_snapshot(env)
+        result = subprocess.run(
+            [sys.executable, "-B", str(target_root / "bin/renorm"),
+             "manage", "deploy", "--upgrade", "--yes"],
+            env=env, cwd=env["HOME"], capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--upgrade", result.stderr)
+        self.assertEqual(self.persistent_snapshot(env), before)
+
+    def test_checkout_migration_checks_target_formats_before_bootstrap(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True):
+            self.checkout_fixture(app)
+        sentinel = Path(env["HOME"]) / "checkout-target-ran"
+        sentinel_code = (
+            f"#!/usr/bin/env python3\nfrom pathlib import Path\n"
+            f"Path({str(sentinel)!r}).touch()\n"
+        )
+        incompatible = self.build_edited_artifact(
+            "checkout-incompatible",
+            {
+                "bin/renorm": sentinel_code,
+                "bin/renorm_managed.py": self.replace_declaration(
+                    "bin/renorm_managed.py", "INDEX_VERSION", 2),
+            })
+        before = self.persistent_snapshot(env)
+        result = subprocess.run(
+            ["/bin/sh", str(self.root / "install.sh"), "--archive", str(incompatible),
+             "--dry-run"],
+            env=env, cwd=env["HOME"], capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Project Index", result.stderr)
+        self.assertFalse(sentinel.exists())
+        self.assertEqual(self.persistent_snapshot(env), before)
+        self.assertEqual(list(Path(env["TMPDIR"]).glob("renorm-install.*")), [])
+
+        compatible = self.build_edited_artifact(
+            "checkout-compatible",
+            {"config/tmux.conf": (self.checkout / "config/tmux.conf").read_bytes()
+                                 + b"\n# checkout compatible target\n"})
+        before = self.persistent_snapshot(env)
+        result = subprocess.run(
+            ["/bin/sh", str(self.root / "install.sh"), "--archive", str(compatible),
+             "--dry-run"],
+            env=env, cwd=env["HOME"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("renormterm-app/versions/", result.stdout)
+        self.assertEqual(self.persistent_snapshot(env), before)
+        self.assertEqual(list(Path(env["TMPDIR"]).glob("renorm-install.*")), [])
+
+    def test_upgrade_verifies_source_matches_verified_artifact(self):
+        env = self.isolated()
+        active_archive = self.build_edited_artifact(
+            "minimal-active", self.minimal_runtime_edits())
+        candidate_archive = self.build_edited_artifact(
+            "minimal-candidate",
+            self.minimal_runtime_edits({
+                "config/tmux.conf": (self.checkout / "config/tmux.conf").read_bytes()
+                                    + b"\n# compatible candidate\n",
+            }))
+        app = self.install_minimal_deployment(env, active_archive)
+        target_root = self.extract_artifact(candidate_archive, "source-target-")
+        target_meta = self.artifact_metadata(candidate_archive)
+        with patch.dict(os.environ, env, clear=True):
+            managed.stage(app, target_root, target_meta, dry_run=False)
+        active_root = Path(app.manifest()["root"])
+        before = self.persistent_snapshot(env)
+        with patch.dict(os.environ, env, clear=True), \
+                managed.using_root(app, active_root):
+            self.assertEqual(managed.upgrade_artifact(
+                app, target_root, self.managed_options(dry_run=True)), 0)
+            self.assertEqual(self.persistent_snapshot(env), before)
+            catalog = target_root / "deps/catalog.json"
+            catalog.write_text('{"tampered": true}\n')
+            with patch.object(managed, "check_inactive",
+                              side_effect=AssertionError("activity")), \
+                    patch.object(managed, "migrate_config",
+                                 side_effect=AssertionError("config")), \
+                    patch.object(app, "dependency_plan",
+                                 side_effect=AssertionError("runtime")):
+                with self.assertRaisesRegex(RuntimeError, "verification"):
+                    managed.upgrade_artifact(app, target_root,
+                                             self.managed_options(dry_run=True))
+            self.assertEqual(self.persistent_snapshot(env), before)
+
+    def test_expected_root_allows_pending_activation_recovery(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(managed, "check_inactive"):
+            self.lifecycle_fixture(app)
+            current = app.manifest()
+            target = self.altered_artifact("pending-recovery", "config/tmux.conf")
+            metadata = deployment.artifact_metadata(
+                deployment.read_json(target, deployment.ARTIFACT))
+            root = managed.stage(app, target, metadata, dry_run=False)
+            targets = app.paths(root)
+            info = dict(current, root=str(root), artifact_id=metadata["artifact_id"],
+                        previous_artifact_id=current["artifact_id"],
+                        links={str(path): str(dest) for path, dest in targets.items()})
+            record = deployment.canonical(info)
+            replace = app.replace_file
+
+            def interrupt(path, data, mode):
+                if path == app.MANIFEST:
+                    raise OSError("manifest write interrupted")
+                replace(path, data, mode)
+
+            with patch.object(app, "replace_file", side_effect=interrupt):
+                with self.assertRaisesRegex(OSError, "manifest write interrupted"):
+                    managed.activate(app, current, targets, record,
+                                     app.RollbackStack(), managed=True)
+            self.assertTrue(managed.pending(app))
+            active_root = Path(current["root"])
+            with managed.using_root(app, active_root):
+                with app.renorm_maintenance.locked(app, expected_root=active_root):
+                    pass
+            self.assertFalse(managed.pending(app))
+            self.assertEqual(app.manifest(), current)
+            self.assertEqual({path: str(path.readlink()) for path in targets},
+                             {path: str(dest) for path, dest in
+                              app.paths(active_root).items()})
+
+    def test_transition_artifact_build_is_deterministic_and_local_only(self):
+        first = Path(mkdtemp(prefix="transition-a-", dir=self.base))
+        second = Path(mkdtemp(prefix="transition-b-", dir=self.base))
+        script = ROOT / "scripts/build_transition_artifact.py"
+        outputs = []
+        for folder in (first, second):
+            result = subprocess.run(
+                [sys.executable, "-B", str(script), "--output-dir", str(folder)],
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            archives = list(folder.glob("renormterm-local-*.tar.gz"))
+            self.assertEqual(len(archives), 1)
+            outputs.append(archives[0])
+        self.assertEqual(outputs[0].name, outputs[1].name)
+        archive = outputs[0]
+        sidecar = Path(str(archive) + ".sha256")
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.assertEqual(sidecar.read_text(), f"{digest}  {archive.name}\n")
+        with tarfile.open(archive) as tar:
+            meta = json.load(tar.extractfile("renormterm/artifact.json"))
+            self.assertIn(b"def transition_deploy",
+                          tar.extractfile("renormterm/bin/renorm_managed.py").read())
+            self.assertNotIn("renormterm/scripts/build_transition_artifact.py", tar.getnames())
+        self.assertEqual(meta["provenance"], "local")
+        self.assertEqual(meta["version"], "development")
+        self.assertFalse(meta["dirty"])
+        verified = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/package_release.py"), "verify",
+             str(archive)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertEqual(verified.stdout.strip(), meta["artifact_id"])
 
     def local_deploy_checkout(self):
         target = Path(mkdtemp(prefix="deploy-", dir=self.base)) / "src"

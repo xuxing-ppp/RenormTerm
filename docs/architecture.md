@@ -354,9 +354,15 @@ terminal blocks just like a busy one. If the private backend or terminal
 state cannot be verified, the operation fails safely. Unrelated user tmux
 sessions are ignored. No deployment path reclaims, freezes, restarts or
 migrates terminal processes. Application switching also requires the target
-artifact to support the current project index version and dependency
-configuration schema; older artifacts that predate these schemas are rejected,
-and cross-format rollback is unsupported.
+artifact's project index, dependency configuration and runtime dependency
+metadata schema versions to match the current application exactly; missing,
+older or newer formats are rejected before target code executes, and
+cross-format migration is unsupported.
+
+The active application owns the managed Application Upgrade and Rollback
+lifecycle. The installer verifies and unpacks the target artifact and hands it
+to the current active installation; the target artifact does not run its own
+maintenance or activation transaction before the switch.
 
 Replacing the application version requires closing workspaces and persistent
 terminal tabs first. Stop and Forget are the explicit ways to terminate
