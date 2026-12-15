@@ -215,6 +215,50 @@ def worker():
     return path
 
 
+def copy_runtime(source, destination):
+    supplied = Path(source).absolute()
+    source = Path(source).resolve(strict=True)
+    destination = Path(destination)
+    resolved_destination = destination.resolve()
+    if resolved_destination.is_relative_to(source) or resolved_destination.is_relative_to(supplied):
+        raise RuntimeError("Test runtime destination must be outside the installed runtime")
+
+    links = {}
+    dangling = set()
+    for path in source.rglob("*"):
+        if path.is_symlink():
+            try:
+                target = path.resolve(strict=True)
+            except FileNotFoundError:
+                dangling.add(path.relative_to(source))
+                continue
+            if not target.is_relative_to(source):
+                raise RuntimeError(f"Runtime symlink escapes the installed runtime: {path} -> {target}")
+            links[path.relative_to(source)] = target.relative_to(source)
+    shutil.copytree(source, destination, symlinks=True)
+    copied_links = {path.relative_to(destination) for path in destination.rglob("*") if path.is_symlink()}
+    if copied_links != links.keys() | dangling:
+        raise RuntimeError("Runtime symlinks changed during copy; retry when deployment is idle")
+    for relative, target in links.items():
+        copy = destination / relative
+        copy.unlink()
+        copy.symlink_to(os.path.relpath(destination / target, copy.parent))
+    for relative in dangling:
+        copy = destination / relative
+        copy.unlink()
+        copy.write_text("{}\n")
+    for relative in links:
+        if not (destination / relative).resolve(strict=True).is_relative_to(destination):
+            raise RuntimeError(f"Copied symlink escapes the test runtime: {relative}")
+
+    # RenormTerm command wrappers use relative paths for private tools. Refuse
+    # an older or custom wrapper that would still execute from the deployment.
+    source_paths = {os.fsencode(source), os.fsencode(supplied)}
+    for script in (destination / "commands").glob("*"):
+        if script.is_file() and any(prefix + b"/" in script.read_bytes() for prefix in source_paths):
+            raise RuntimeError(f"Command wrapper refers to the installed runtime: {script.name}")
+
+
 def environment(path, runtime):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("RENORM_", "ZELLIJ", "TMUX", "NVIM"))}
@@ -227,5 +271,5 @@ def environment(path, runtime):
     env["RENORM_ORIGINAL_XDG_RUNTIME_DIR"] = str(path / "run")
     data = path / "data/renormterm"
     data.mkdir()
-    (data / "runtime").symlink_to(runtime, target_is_directory=True)
+    copy_runtime(runtime, data / "runtime")
     return env

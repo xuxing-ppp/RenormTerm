@@ -237,17 +237,9 @@ def isolated_environment(base, runtime):
     try:
         if not previous.get("DBUS_SESSION_BUS_ADDRESS"):
             os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={session_runtime}/bus"
-        # Share installed read-only runtimes, but keep the writable metadata in
-        # this run so startup reconciliation cannot modify the deployment.
-        isolated_runtime = base / "runtime"
-        isolated_runtime.mkdir(mode=0o700)
-        for entry in runtime.iterdir():
-            if entry.name not in ("commands", "dependencies.json"):
-                (isolated_runtime / entry.name).symlink_to(entry)
-        shutil.copytree(runtime / "commands", isolated_runtime / "commands")
-        (isolated_runtime / "dependencies.json").write_text(
-            (runtime / "dependencies.json").read_text())
-        isolated = renorm_test.environment(base, isolated_runtime)
+        # Give the test its own runtime copy so startup reconciliation cannot
+        # modify the deployment, while keeping copied metadata and bindings valid.
+        isolated = renorm_test.environment(base, runtime)
         # The current package contract treats a runtime without configuration
         # as a legacy v0.1.0 installation. Write the authoritative default.
         config = base / "config/renormterm"
