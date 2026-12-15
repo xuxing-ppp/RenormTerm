@@ -43,8 +43,8 @@
     },
     {
       "name": "tree-sitter",
-      "url": "https://github.com/tree-sitter/tree-sitter/releases/download/v0.26.11/tree-sitter-linux-x64.gz",
-      "sha256": "8dac3c89bb632eece700ea7a261ad963b251f2228c4aef3b58458ebea8dbe4eb",
+      "url": "https://github.com/tree-sitter/tree-sitter/releases/download/v0.27.3/tree-sitter-linux-x64.gz",
+      "sha256": "7e2749220beb2aa6cfdde777b71539bd6dfbbcaf6ad5ecf5c2fe19eeeabb2c6e",
       "gzip": true
     },
     {
@@ -58,8 +58,8 @@
     },
     {
       "name": "lazygit",
-      "url": "https://github.com/jesseduffield/lazygit/releases/download/v0.66.3/lazygit_0.66.3_linux_x86_64.tar.gz",
-      "sha256": "0a23f429a95f0d09db298b3c291536d818de066aa5a85c255806f0490ff6656b",
+      "url": "https://github.com/jesseduffield/lazygit/releases/download/v0.68.0/lazygit_0.68.0_linux_x86_64.tar.gz",
+      "sha256": "a6d8b2b1e193f5a51cd69d7f33009d38842e57740a38099deb0a2865cd7c58a4",
       "members": [
         "lazygit",
         "LICENSE"
@@ -67,11 +67,11 @@
     },
     {
       "name": "gh",
-      "url": "https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_linux_amd64.tar.gz",
-      "sha256": "a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033",
+      "url": "https://github.com/cli/cli/releases/download/v2.107.0/gh_2.107.0_linux_amd64.tar.gz",
+      "sha256": "3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270",
       "members": [
-        "gh_2.106.0_linux_amd64/bin/gh",
-        "gh_2.106.0_linux_amd64/LICENSE"
+        "gh_2.107.0_linux_amd64/bin/gh",
+        "gh_2.107.0_linux_amd64/LICENSE"
       ]
     },
     {
@@ -141,8 +141,8 @@
     },
     {
       "name": "tree-sitter",
-      "url": "https://github.com/tree-sitter/tree-sitter/releases/download/v0.26.11/tree-sitter-macos-arm64.gz",
-      "sha256": "0bb646b2a29007233bd44855f00d0b8e238084d5b442f097d841b476318c2c90",
+      "url": "https://github.com/tree-sitter/tree-sitter/releases/download/v0.27.3/tree-sitter-macos-arm64.gz",
+      "sha256": "81bf1414c73c7256cf30bf4c82a9f962b1aee49fa610ff540c5459d02fffba28",
       "gzip": true
     },
     {
@@ -156,8 +156,8 @@
     },
     {
       "name": "lazygit",
-      "url": "https://github.com/jesseduffield/lazygit/releases/download/v0.66.3/lazygit_0.66.3_darwin_arm64.tar.gz",
-      "sha256": "6873e6b7a538b521c4d7ff3f76ec49e6dcafa41e6053a6aae33c12f62663e163",
+      "url": "https://github.com/jesseduffield/lazygit/releases/download/v0.68.0/lazygit_0.68.0_darwin_arm64.tar.gz",
+      "sha256": "fe9fec74347dd42eb82d89c85ad0cfc8182b127d64ab1abc10168ae5c810862e",
       "members": [
         "lazygit",
         "LICENSE"
@@ -165,12 +165,12 @@
     },
     {
       "name": "gh",
-      "url": "https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_macOS_arm64.zip",
-      "sha256": "22b2b723dfbc69b6022b1b08604ff51c0db5aa8b6774b4ced1a47b8413a995d6",
+      "url": "https://github.com/cli/cli/releases/download/v2.107.0/gh_2.107.0_macOS_arm64.zip",
+      "sha256": "91e143fc21df77ec3130b7e68711f71075dd6aae330296f25fc8819a2f574fbe",
       "zip": true,
       "members": [
-        "gh_2.106.0_macOS_arm64/bin/gh",
-        "gh_2.106.0_macOS_arm64/LICENSE"
+        "gh_2.107.0_macOS_arm64/bin/gh",
+        "gh_2.107.0_macOS_arm64/LICENSE"
       ]
     },
     {

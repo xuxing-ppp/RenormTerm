@@ -35,10 +35,10 @@ components under their own terms.
 | PDFium, from TermPDF | chromium/7789 | BSD-style with additional terms for included components. [Exact binary notices](deps/termpdf-PDFIUM-NOTICES.txt) · [Source release](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium/7789) |
 | Typst | 0.15.1 | Apache-2.0 with additional notices. [Source release](https://github.com/typst/typst/tree/v0.15.1) |
 | Pandoc | 3.14 | GPL-2.0-or-later with upstream exceptions. [Exact binary notices](deps/pandoc-NOTICES.txt) · [Source release](https://github.com/jgm/pandoc/tree/3.14) |
-| Tree-sitter CLI | 0.26.11 | MIT. [License](https://github.com/tree-sitter/tree-sitter/blob/v0.26.11/LICENSE) |
-| Neovim | 0.12.6 | Apache-2.0 and Vim-licensed portions. [License](https://github.com/neovim/neovim/blob/v0.12.6/LICENSE.txt) |
-| lazygit | 0.66.3 | MIT. [Source release](https://github.com/jesseduffield/lazygit/tree/v0.66.3) |
-| GitHub CLI | 2.106.0 | MIT. [Release](https://github.com/cli/cli/releases/tag/v2.106.0) |
+| Tree-sitter CLI | 0.27.3 | MIT. [License](https://github.com/tree-sitter/tree-sitter/blob/v0.27.3/LICENSE) |
+| Neovim | 0.13.0 | Apache-2.0 and Vim-licensed portions. [License](https://github.com/neovim/neovim/blob/v0.13.0/LICENSE.txt) |
+| lazygit | 0.68.0 | MIT. [Source release](https://github.com/jesseduffield/lazygit/tree/v0.68.0) |
+| GitHub CLI | 2.107.0 | MIT. [Release](https://github.com/cli/cli/releases/tag/v2.107.0) |
 | ripgrep | 16.0.0 | Unlicense OR MIT. [License statement](https://github.com/BurntSushi/ripgrep/blob/16.0.0/COPYING) |
 | fd | 10.5.2 | MIT OR Apache-2.0. [Source release](https://github.com/sharkdp/fd/tree/v10.5.2) |
 
@@ -84,16 +84,16 @@ installation receipts. The terms describe the named upstream tool.
 | bash-language-server | 5.8.1 | MIT. [npm package metadata](https://registry.npmjs.org/bash-language-server/5.8.1) |
 | clangd | 23.1.0 | Apache-2.0 with LLVM exceptions, with additional terms in `LICENSE.TXT`. [Release](https://github.com/clangd/clangd/releases/tag/23.1.0) |
 | json-lsp | 4.10.0 | MIT. [vscode-langservers-extracted npm package metadata](https://registry.npmjs.org/vscode-langservers-extracted/4.10.0) |
-| lua-language-server | 3.19.2 | MIT. [License](https://github.com/LuaLS/lua-language-server/blob/3.19.2/LICENSE) |
+| lua-language-server | 3.19.4 | MIT. [License](https://github.com/LuaLS/lua-language-server/blob/3.19.4/LICENSE) |
 | markdownlint-cli2 | 0.24.2 | MIT. [npm package metadata](https://registry.npmjs.org/markdownlint-cli2/0.24.2) |
 | marksman | 2026-02-08 | MIT. [License](https://github.com/artempyanykh/marksman/blob/2026-02-08/LICENSE) |
 | pyright | 1.1.414 | MIT. [npm package metadata](https://registry.npmjs.org/pyright/1.1.414) |
-| ruff | 0.17.6 | MIT. [Source release](https://github.com/astral-sh/ruff/tree/0.17.6) |
-| shfmt | 3.14.1 | BSD-3-Clause. [License](https://github.com/mvdan/sh/blob/v3.14.1/LICENSE) |
-| stylua | 2.6.0 | MPL-2.0. [License](https://github.com/JohnnyMorganz/StyLua/blob/v2.6.0/LICENSE.md) |
+| ruff | 0.17.7 | MIT. [Source release](https://github.com/astral-sh/ruff/tree/0.17.7) |
+| shfmt | 3.15.0 | BSD-3-Clause. [License](https://github.com/mvdan/sh/blob/v3.15.0/LICENSE) |
+| stylua | 2.7.0 | MPL-2.0. [License](https://github.com/JohnnyMorganz/StyLua/blob/v2.7.0/LICENSE.md) |
 | taplo | 0.10.0 | MIT. [License](https://github.com/tamasfe/taplo/blob/0.10.0/LICENSE) |
-| tinymist | 0.15.12 | Apache-2.0. [License](https://github.com/Myriad-Dreamin/tinymist/blob/v0.15.12/LICENSE) |
-| tex-fmt | 0.5.7 | MIT. [Release](https://github.com/WGUNDERWOOD/tex-fmt/releases/tag/v0.5.7) |
+| tinymist | 0.15.14 | Apache-2.0. [License](https://github.com/Myriad-Dreamin/tinymist/blob/v0.15.14/LICENSE) |
+| tex-fmt | 0.5.8 | MIT. [Release](https://github.com/WGUNDERWOOD/tex-fmt/releases/tag/v0.5.8) |
 | texlab | 5.26.0 | GPL v3. [License](https://github.com/latex-lsp/texlab/blob/v5.26.0/LICENSE) · [Cargo manifest](https://raw.githubusercontent.com/latex-lsp/texlab/v5.26.0/Cargo.toml) |
 
 ## System packages

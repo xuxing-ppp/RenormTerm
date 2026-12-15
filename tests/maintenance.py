@@ -182,7 +182,7 @@ class MaintenanceTests(unittest.TestCase):
                                feature=[], language=[], component=[], archives=None,
                                prune_unused_private=False)
 
-    def receipt(self, name, version="0.17.6"):
+    def receipt(self, name, version="0.17.7"):
         package = self.app.RUNTIME_DATA / "mason/packages" / name
         package.mkdir(parents=True)
         receipt = package / "mason-receipt.json"
@@ -193,7 +193,7 @@ class MaintenanceTests(unittest.TestCase):
         package = runtime / "mason/packages/lua-language-server"
         libexec = package / "libexec/bin/lua-language-server"
         libexec.parent.mkdir(parents=True)
-        libexec.write_text("#!/bin/sh\nprintf '%s\\n' '3.19.2'\n")
+        libexec.write_text("#!/bin/sh\nprintf '%s\\n' '3.19.4'\n")
         libexec.chmod(0o755)
         launcher = package / "lua-language-server"
         root = runtime if launcher_root is None else launcher_root
@@ -205,7 +205,7 @@ class MaintenanceTests(unittest.TestCase):
         return package, launcher
 
     def owned_lua(self, runtime, launcher_root=None):
-        self.receipt("lua-language-server", "3.19.2")
+        self.receipt("lua-language-server", "3.19.4")
         package, launcher = self.lua_package(runtime, launcher_root)
         link = runtime / "mason/bin/lua-language-server"
         link.parent.mkdir(parents=True, exist_ok=True)
@@ -929,7 +929,7 @@ class MaintenanceTests(unittest.TestCase):
         ruff = runtime / "mason/packages/ruff"
         ruff.mkdir(parents=True)
         (ruff / "mason-receipt.json").write_text(json.dumps({
-            "source": {"id": "pkg:github/example/ruff@0.17.6"}}))
+            "source": {"id": "pkg:github/example/ruff@0.17.7"}}))
         mystery = runtime / "mason/packages/mystery"
         mystery.mkdir(parents=True)
         executable = mystery / "mystery"
@@ -1090,13 +1090,13 @@ class MaintenanceTests(unittest.TestCase):
     def test_installation_toolchain_is_not_reported_unused(self):
         config = self.save_config()
         binary = fake_tool(self.app.RUNTIME_DATA / "tools/tree-sitter/tree-sitter",
-                           "tree-sitter", "tree-sitter 0.26.11")
+                           "tree-sitter", "tree-sitter 0.27.3")
         deps = self.deps()
         self.selection({"tree-sitter": "tools/tree-sitter/tree-sitter"},
                        releases={"tree-sitter": deps.releases["tree-sitter"]["sha256"]},
                        verified={"tree-sitter": renorm_deps.signature(binary)})
         with patch.object(renorm_deps.Dependencies, "check",
-                          return_value=("tree-sitter 0.26.11", "")), \
+                          return_value=("tree-sitter 0.27.3", "")), \
                 patch.object(renorm_deps.Dependencies, "verify"):
             self.deps().candidate_evidence("tree-sitter", binary, probe=True)
             report = maintenance.inventory(self.app)
@@ -1150,8 +1150,8 @@ class MaintenanceTests(unittest.TestCase):
             deps, required_private, set(), config)
         self.assertNotIn("typst", private)
 
-        self.owned_mason("ruff", version="0.17.6")
-        fake_tool(self.app.ENTRY.parent / "ruff", "ruff", "ruff 0.17.6")
+        self.owned_mason("ruff", version="0.17.7")
+        fake_tool(self.app.ENTRY.parent / "ruff", "ruff", "ruff 0.17.7")
         deps = self.deps()
         config["dependencies"]["overrides"]["ruff"] = "shared"
         _private, managed, _manual = maintenance.prune_plan(
@@ -1497,7 +1497,7 @@ class MaintenanceTests(unittest.TestCase):
         config["languages"]["python"]["lsp"] = True
         renorm_config.save(self.app, config)
         self.selection({})
-        self.receipt("ruff", "0.17.6")
+        self.receipt("ruff", "0.17.7")
         plan = maintenance.plan_mason_removal(self.app, ["ruff"])
         self.assertEqual(plan["errors"], [])
         self.receipt("marksman", "2026-02-08")
@@ -1997,7 +1997,7 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_invalid_private_mason_receipt_is_not_selected_before_commit(self):
         runtime = self.runtime()
-        package = self.packaged_mason("ruff", "ruff", "0.17.6")
+        package = self.packaged_mason("ruff", "ruff", "0.17.7")
         receipt = package / "mason-receipt.json"
         receipt.write_text(json.dumps({
             "source": {"id": "pkg:github/example/ruff@0.1.0"}}))
@@ -2011,7 +2011,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn("receipt version", decision["error"])
 
         receipt.write_text(json.dumps({"source": {
-            "id": "pkg:github/example/ruff@0.17.6"}}))
+            "id": "pkg:github/example/ruff@0.17.7"}}))
         decision = self.deps().resolve("ruff", policy="private")
         self.assertIsNone(decision["target"])
         self.assertIn("ownership record", decision["error"])
@@ -2067,7 +2067,7 @@ class MaintenanceTests(unittest.TestCase):
         renorm_platform.repair_lua_launcher(runtime)
         self.assertEqual(launcher.stat().st_mode & 0o777, 0o755)
         self.assertEqual(subprocess.check_output(
-            [launcher, "--version"], text=True).strip(), "3.19.2")
+            [launcher, "--version"], text=True).strip(), "3.19.4")
 
     def test_sync_editor_check_repairs_linux_lua_launcher(self):
         runtime = self.runtime()
@@ -2162,7 +2162,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn(".candidate-", launcher.read_text())
         self.assertEqual(launcher.stat().st_mode & 0o777, 0o755)
         self.assertEqual(subprocess.check_output(
-            [launcher, "--version"], text=True).strip(), "3.19.2")
+            [launcher, "--version"], text=True).strip(), "3.19.4")
 
     def test_prepared_upgrade_repairs_lua_launcher_before_promotion(self):
         runtime = self.runtime()
@@ -2207,11 +2207,11 @@ class MaintenanceTests(unittest.TestCase):
             package = stage / "mason/packages/ruff"
             package.mkdir(parents=True)
             (package / "mason-receipt.json").write_text(json.dumps({
-                "source": {"id": "pkg:github/example/ruff@0.17.6"}}))
+                "source": {"id": "pkg:github/example/ruff@0.17.7"}}))
             for name in ("ruff", "ruff-version"):
                 path = stage / "mason/bin" / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                fake_tool(path, "ruff", "ruff 0.17.6")
+                fake_tool(path, "ruff", "ruff 0.17.7")
 
         with patch.object(self.app, "editor_check", side_effect=install):
             self.app.setup_runtime(
@@ -2226,7 +2226,7 @@ class MaintenanceTests(unittest.TestCase):
     def test_mason_shared_switch_prunes_the_private_package(self):
         runtime = self.runtime()
         package, _receipt = self.receipt("ruff")
-        shared = fake_tool(self.base / "shared/ruff", "ruff", "ruff 0.17.6")
+        shared = fake_tool(self.base / "shared/ruff", "ruff", "ruff 0.17.7")
         deps = self.deps()
         deps.sync_mason_records(["ruff"], before={})
         policy = {"default": "private", "overrides": {"ruff": "shared"}}
@@ -3418,7 +3418,7 @@ class MaintenanceTests(unittest.TestCase):
             private_tools=lambda with_size=False: {"pandoc": {"directory": "/runtime/tools/pandoc",
                                                              "path": "/runtime/tools/pandoc/pandoc"}},
             mason_receipts=lambda with_size=False: {
-                "ruff": {"name": "ruff", "source": "ruff", "version": "0.17.6"},
+                "ruff": {"name": "ruff", "source": "ruff", "version": "0.17.7"},
                 "marksman": {"name": "marksman", "source": "marksman", "version": "1"}},
             mason_owned=lambda name, packages=None: name == "ruff",
             mason_unknown=lambda: [],
@@ -3561,7 +3561,7 @@ class MaintenanceTests(unittest.TestCase):
         package = runtime / "mason/packages/ruff"
         package.mkdir(parents=True)
         (package / "mason-receipt.json").write_text(json.dumps({
-            "source": {"id": "pkg:github/example/ruff@0.17.6"}}))
+            "source": {"id": "pkg:github/example/ruff@0.17.7"}}))
         self.deps().sync_mason_records(["ruff"], before={})
         helper = package / "helper.sh"
         helper.write_text("#!/bin/sh\nexit 0\n")
@@ -3573,7 +3573,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn("helper.sh", str(record["path"]))
 
         declared = package / "ruff"
-        declared.write_text("#!/bin/sh\nprintf 'ruff 0.17.6\\n'\n")
+        declared.write_text("#!/bin/sh\nprintf 'ruff 0.17.7\\n'\n")
         declared.chmod(0o755)
         self.deps().candidate_evidence("ruff", declared, probe=True)
         record = maintenance.inventory(self.app)["by_name"]["ruff"]
@@ -4458,7 +4458,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse(plan["errors"])
         self.assertEqual(plan["items"][0]["action"], "private-redeploy")
         self.assertEqual(plan["refresh_private"], ["typst"])
-        package = self.owned_mason("ruff", "0.17.6")
+        package = self.owned_mason("ruff", "0.17.7")
         (package / "ruff").unlink()
         with patch.object(renorm_config.Catalog, "__init__", core_release):
             plan = maintenance.plan_package_repair(self.app, ["ruff"])
@@ -4490,7 +4490,7 @@ class MaintenanceTests(unittest.TestCase):
         runtime = self.runtime()
         private = fake_tool(runtime / "tools/typst/typst")
         shared = fake_tool(self.app.ENTRY.parent / "typst")
-        package = self.owned_mason("ruff", "0.17.6")
+        package = self.owned_mason("ruff", "0.17.7")
         before_shared = shared.read_bytes()
         deps = self.deps()
         self.selection({

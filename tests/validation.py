@@ -429,7 +429,7 @@ class ValidationTests(unittest.TestCase):
         import subprocess
         self.config["features"]["typst_preview"] = True
         self.private("termpdf")
-        self.mason("tinymist", "v0.15.12")
+        self.mason("tinymist", "v0.15.14")
         with patch.dict(os.environ, {"PATH": str(self.public)}):
             status = self.validate({"tinymist", "termpdf"})
         self.assertTrue(status["tools"]["tinymist"]["ok"], status["tools"]["tinymist"])
@@ -1127,7 +1127,7 @@ class ValidationTests(unittest.TestCase):
     def test_mason_probe_cache_avoids_repeated_startup_probes(self):
         self.config["features"]["typst_preview"] = True
         self.private("termpdf")
-        self.mason("tinymist", "v0.15.12")
+        self.mason("tinymist", "v0.15.14")
         calls = []
 
         def probe(deps, name, path, env=None):
@@ -1337,7 +1337,7 @@ class ValidationTests(unittest.TestCase):
         for name, executable, version, pin in (
             ("pyright", "pyright-langserver", "pyright", "1.1.414"),
             ("json-lsp", "vscode-json-language-server", None, "4.10.0"),
-            ("ruff", "ruff", None, "0.17.6"),
+            ("ruff", "ruff", None, "0.17.7"),
         ):
             package = self.runtime / "mason/packages" / name
             package.mkdir(parents=True)
