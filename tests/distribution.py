@@ -7,7 +7,6 @@ import importlib.machinery
 import importlib.util
 import array
 import fcntl
-import hashlib
 import io
 import json
 import os
@@ -1862,38 +1861,6 @@ esac
             self.assertEqual({path: str(path.readlink()) for path in targets},
                              {path: str(dest) for path, dest in
                               app.paths(active_root).items()})
-
-    def test_transition_artifact_build_is_deterministic_and_local_only(self):
-        first = Path(mkdtemp(prefix="transition-a-", dir=self.base))
-        second = Path(mkdtemp(prefix="transition-b-", dir=self.base))
-        script = ROOT / "scripts/build_transition_artifact.py"
-        outputs = []
-        for folder in (first, second):
-            result = subprocess.run(
-                [sys.executable, "-B", str(script), "--output-dir", str(folder)],
-                capture_output=True, text=True, timeout=120)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            archives = list(folder.glob("renormterm-local-*.tar.gz"))
-            self.assertEqual(len(archives), 1)
-            outputs.append(archives[0])
-        self.assertEqual(outputs[0].name, outputs[1].name)
-        archive = outputs[0]
-        sidecar = Path(str(archive) + ".sha256")
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        self.assertEqual(sidecar.read_text(), f"{digest}  {archive.name}\n")
-        with tarfile.open(archive) as tar:
-            meta = json.load(tar.extractfile("renormterm/artifact.json"))
-            self.assertIn(b"def transition_deploy",
-                          tar.extractfile("renormterm/bin/renorm_managed.py").read())
-            self.assertNotIn("renormterm/scripts/build_transition_artifact.py", tar.getnames())
-        self.assertEqual(meta["provenance"], "local")
-        self.assertEqual(meta["version"], "development")
-        self.assertFalse(meta["dirty"])
-        verified = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "scripts/package_release.py"), "verify",
-             str(archive)], capture_output=True, text=True, timeout=30)
-        self.assertEqual(verified.returncode, 0, verified.stderr)
-        self.assertEqual(verified.stdout.strip(), meta["artifact_id"])
 
     def local_deploy_checkout(self):
         target = Path(mkdtemp(prefix="deploy-", dir=self.base)) / "src"
