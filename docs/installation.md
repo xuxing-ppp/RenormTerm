@@ -232,15 +232,21 @@ application formats: the target artifact must support the current project
 index and dependency configuration schema. Cross-format rollback and switching
 to older artifacts are rejected.
 
-Individual installed Private packages can be refreshed through **Redeploy** in
-Package Detail or explicitly with `renorm manage install --package NAME
---dry-run`. Package refresh uses the existing package repair planner and scoped
-runtime transaction; it preserves configured providers, ownership and execution
-bindings, does not provision missing optional tools implicitly, and never
-modifies Shared software. Application Upgrade, Rollback and
-`scripts/deploy-local.sh` deployments reconcile changed Private release pins,
-archive checksums, Mason lock inputs and plugin locks in their existing
-transaction, reusing the runtime when no reconciliation is required.
+Installed Private packages whose release pin or content changed can be refreshed
+through **Redeploy** in Package Detail. Redeploy uses the existing package
+repair planner and scoped runtime transaction; it preserves configured
+providers, ownership and execution bindings, does not provision missing
+optional tools implicitly, and never modifies Shared software. Application
+Upgrade, Rollback and `scripts/deploy-local.sh` deployments reconcile changed
+Private release pins, archive checksums, Mason lock inputs and plugin locks in
+their existing transaction, reusing the runtime when no reconciliation is
+required.
+
+`renorm manage install --package NAME` is the ordinary scoped
+installation/repair path. It installs a missing eligible package or repairs an
+unavailable or incompatible installation, but it does not necessarily refresh a
+still-compatible Private release solely because its archive pin changed; use
+Package Detail Redeploy for that refresh case.
 
 To roll back a managed application:
 
@@ -509,6 +515,10 @@ activation through Manager Package Details or:
 ./bin/renorm manage install --package termpdf --dry-run
 ./bin/renorm manage install --package termpdf
 ```
+
+This ordinary scoped install/repair path does not replace Package Detail
+**Redeploy** for refreshing a still-compatible Private release after an archive
+pin change.
 
 Shared software remains the user's responsibility. The user configuration lives
 at `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/config.json`.

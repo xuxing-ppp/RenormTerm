@@ -1672,7 +1672,9 @@ class ManagerUI:
         derived = configuration.get("source") in ("migrated", "default")
         missing = set(status.get("missing") or ())
         missing.update(status.get("missing_mason") or ())
-        core_missing = sorted(name for name in missing if name in self.catalog.core)
+        libraries = self._deps().libraries
+        core_missing = sorted(name for name in missing
+                              if name in self.catalog.core or name in libraries)
         provider_issues = []
         provider_records = list(status.get("tools") or ())
         provider_records.extend((status.get("mason") or {}).get("required_detail") or ())
@@ -2662,7 +2664,8 @@ class ManagerUI:
             hints = ("↑↓ Move   Enter Select   Tab/Shift-Tab Section   r Run Again   "
                      "Esc Nav   q Close")
         elif self.section[1] == "application":
-            hints = "Esc Nav   q Close"
+            hints = ("↑↓ Move   Enter Select   Tab/Shift-Tab Section   "
+                     "Esc Nav   q Close")
         else:
             hints = ("↑↓ Move   Space Select   Enter Review   Tab/Shift-Tab Section   "
                      "Esc Nav   q Close")
@@ -2682,9 +2685,11 @@ class ManagerUI:
             elif self.detail is not None:
                 short = "↑↓ Move  Enter  Esc  q"
             elif self.section[1] == "application":
-                short = "Esc Nav  q"
+                short = ("↑↓ Enter  Tab  Esc  q"
+                         if any(row.get("payload") for row in blocks) else "Esc Nav  q")
             hints = short
-        if not self._package_editing:
+        if (not self._package_editing
+                and self.section != ("maintenance", "application")):
             label = self._review_label()
             if width < 100:
                 label = "Review" if label == "Review Maintenance" else "Apply"

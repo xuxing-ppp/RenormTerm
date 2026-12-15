@@ -822,10 +822,11 @@ Keep manually installed Mason packages: ruff
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
+        library = next(iter(ui._deps().libraries))
         ui._status = lambda: {
             "configuration": {"source": "saved"},
             "python": {"effective": {"compatible": True, "version": "3.12.16"}},
-            "missing": ["git", "pandoc"],
+            "missing": ["git", "pandoc", library],
             "missing_mason": [],
             "tools": [{"name": "clangd", "status": "incompatible",
                        "error": "no compatible clangd"}],
@@ -837,7 +838,8 @@ Keep manually installed Mason packages: ruff
         rows = [block["cells"] for block in blocks if block.get("type") == "table_row"]
         core = next(row for row in rows if row[0] == "Core dependencies")
         self.assertEqual(core[1], "× Failed")
-        self.assertEqual(core[2], "git")
+        self.assertIn("git", core[2])
+        self.assertIn(library, core[2])
         self.assertNotIn("pandoc", " ".join(row[2] for row in rows))
         providers = next(row for row in rows if row[0] == "Package providers")
         self.assertIn("clangd", providers[2])
@@ -846,6 +848,39 @@ Keep manually installed Mason packages: ruff
         self.assertNotIn("Optional dependencies", " ".join(text for text in
                                                            [row[0] for row in rows]))
         self.assertNotIn("Optional dependencies", text)
+
+    def test_application_footer_hints_match_actions_and_hidden_review_button(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui.section = ("maintenance", "application")
+        ui.focus = "content"
+        blocks = [
+            ui._block("action", label="Application Upgrade",
+                      action="application-lifecycle", sub="upgrade"),
+            ui._block("action", label="Application Rollback",
+                      action="application-lifecycle", sub="rollback"),
+        ]
+        shown = []
+        ui._put = lambda y, x, text, role="body": shown.append(text)
+        ui._draw_footer(20, 120, blocks)
+        wide = shown[-1]
+        self.assertIn("Enter Select", wide)
+        self.assertIn("Tab/Shift-Tab Section", wide)
+        self.assertIn("Esc Nav", wide)
+        self.assertNotIn("a Apply", wide)
+        ui._draw_footer(20, 80, blocks)
+        narrow = shown[-1]
+        self.assertEqual(narrow, "↑↓ Enter  Tab  Esc  q")
+        self.assertNotIn("a Apply", narrow)
+        ui._review_action_hit = None
+        shown.clear()
+        ui._draw_review_action(2, 120)
+        self.assertIsNone(ui._review_action_hit)
+        self.assertEqual(shown, [])
+        ui.section = ("maintenance", "diagnostics")
+        ui._draw_footer(20, 120, blocks)
+        self.assertIn("a Review & Apply", shown[-1])
 
     def test_run_diagnostics_does_not_call_removed_plan_update(self):
         from renorm_manager_ui import ManagerUI
