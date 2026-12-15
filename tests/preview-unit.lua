@@ -43,39 +43,29 @@ vim.env.RENORM_CACHE = cache
 vim.env.RENORM_WORKSPACE = "test"
 vim.env.RENORM_ENTRY = "/bin/true"
 
--- wait_pane_closed must distinguish confirmed absence, a live pane at timeout
--- and an unreadable pane list.
-local source = debug.getinfo(1, "S").source:gsub("^@", "")
-local workspace_path = vim.fs.dirname(vim.fs.dirname(source))
-  .. "/config/nvim/lua/renorm/workspace.lua"
-local workspace_module = assert(loadfile(workspace_path))()
-local original_panes = workspace_module.panes
-local pane_answers
-workspace_module.panes = function() return table.remove(pane_answers, 1) end
-pane_answers = { {} }
-assert(workspace_module.wait_pane_closed("terminal_1", 1) == true, "absence was not confirmed")
-pane_answers = { { { id = 1 } } }
-assert(workspace_module.wait_pane_closed("terminal_1", 1) == false, "live pane was reported closed")
-pane_answers = { nil }
-assert(workspace_module.wait_pane_closed("terminal_1", 1) == nil,
-  "failed pane query was reported closed")
-workspace_module.panes = original_panes
-
 local alive = {}
+local exited_panes = {}
 local next_pane = 0
 local promoted = {}
 local focus_result = true
 local focus_calls = 0
 local focus_panes = {}
-local wait_closed_override
 local panes_async_fail = false
+local close_requests = {}
+local deferred_close = {}
+local move_requests = {}
+local move_result = true
+local opened_opts = {}
 local workspace = {}
 function workspace.available() return true end
 function workspace.action() return { code = 0, stdout = "", stderr = "" } end
 function workspace.panes()
   local list = {}
   for id, value in pairs(alive) do
-    if value then list[#list + 1] = { pane_id = id, is_plugin = false, exited = false } end
+    if value then
+      list[#list + 1] = { pane_id = id, is_plugin = false,
+        exited = exited_panes[id] == true }
+    end
   end
   return list
 end
@@ -86,7 +76,8 @@ function workspace.panes_async(callback)
     for id, value in pairs(alive) do
       if value then
         list[#list + 1] = { pane_id = id, id = tonumber(id:match("%d+")), is_plugin = false,
-          exited = false, is_suppressed = false, is_floating = false, is_fullscreen = false }
+          exited = exited_panes[id] == true, is_suppressed = false,
+          is_floating = false, is_fullscreen = false }
       end
     end
     callback(list)
@@ -95,24 +86,30 @@ end
 function workspace.pane(id)
   local value = alive[id]
   if value == false then return false end
-  if value then return { pane_id = id } end
+  if value and not exited_panes[id] then return { pane_id = id } end
 end
 function workspace.open(_name, _args, opts)
   next_pane = next_pane + 1
   local id = "terminal_" .. next_pane
   alive[id] = true
-  return id, nil, opts.direction or "right"
+  exited_panes[id] = false
+  opened_opts[#opened_opts + 1] = opts
+  local placed = opts.direction or "right"
+  return id, nil, placed
 end
 function workspace.focus(pane)
   focus_calls = focus_calls + 1
   focus_panes[#focus_panes + 1] = pane
   return focus_result
 end
-function workspace.close_pane(id) alive[id] = false end
-function workspace.close_pane_forced(id) alive[id] = false end
-function workspace.wait_pane_closed(id)
-  if wait_closed_override then return wait_closed_override.value end
-  return alive[id] == false
+function workspace.close_pane_async(id)
+  close_requests[#close_requests + 1] = id
+  if alive[id] and not deferred_close[id] then alive[id] = false end
+end
+function workspace.move_pane(id, direction)
+  move_requests[#move_requests + 1] = { id = id, direction = direction }
+  if move_result == false then return { code = 1, stdout = "", stderr = "move failed" } end
+  return { code = 0, stdout = "", stderr = "" }
 end
 
 package.loaded["renorm.workspace"] = workspace
@@ -181,7 +178,7 @@ local function live_list()
   for id, value in pairs(alive) do
     if value then
       list[#list + 1] = { pane_id = id, id = tonumber(id:match("%d+")), is_plugin = false,
-        exited = false }
+        exited = exited_panes[id] == true }
     end
   end
   return list
@@ -203,7 +200,8 @@ assert(#promoted == 0, "restoration promoted a source tab")
 local pending_path = write("pending.png")
 local pending = opened(pending_path)
 assert(pending.starting and not pending.started)
-assert(pending.predecessor == restored, "pending preview did not suppress the previous one")
+assert(pending.predecessor == restored, "pending preview did not select the previous one")
+assert(restored.superseded, "pending replacement did not mark its predecessor")
 assert(preview.pin(pending.pane) == false, "an unverified pending preview was pinned")
 assert(not pending.pinned)
 local pending_snapshot = snapshot()
@@ -216,6 +214,7 @@ ready(pending)
 alive[pending.pane] = false
 wait("dead pending preview was not rejected", function() return pending.closed end)
 assert(not restored.closed and restored.started, "a dead ready pane disposed its predecessor")
+assert(not restored.superseded, "a failed pending preview left its predecessor superseded")
 assert(#promoted == 0, "a failed startup promoted its source tab")
 
 -- A committed pinned preview is never reused as a replacement target.
@@ -232,24 +231,32 @@ assert(not restored.closed and restored.pinned)
 assert(preview.pin(restored.pane) == true)
 assert(not restored.pinned and pinned_new.pinned, "Pin exchange selected the wrong preview")
 
--- Rapid requests keep one pending replacement, restore the predecessor it
--- suppressed, and then release it only after the final viewer is verified.
+-- Rapid requests replace the pending candidate and preserve the predecessor
+-- until the final viewer is verified.
 local rapid_one_path = write("rapid-one.png")
 local rapid_one = opened(rapid_one_path)
 assert(rapid_one.predecessor == restored)
-assert(restored.superseded, "pending replacement did not suppress its predecessor")
+assert(restored.superseded, "pending replacement did not mark its predecessor")
 assert(preview.pin(rapid_one.pane) == false, "an unverified pending replacement was pinned")
 assert(preview.pin(pinned_new.pane) == false, "Unpin was allowed during a pending replacement")
 assert(pinned_new.pinned, "a rejected Unpin changed the pinned preview")
 local rapid_two_path = write("rapid-two.png")
 local rapid_two = opened(rapid_two_path)
-assert(rapid_one.closed, "the older pending replacement survived")
+assert(rapid_two.predecessor == restored)
+wait("the older pending replacement did not close", function() return rapid_one.closed end)
 assert(not restored.closed, "cancelling disposed the previous preview")
-assert(rapid_two.predecessor == restored, "a suppressed predecessor was not selected again")
-assert(restored.superseded, "the latest replacement did not suppress its predecessor")
+assert(restored.superseded, "the latest replacement did not mark its predecessor")
+assert(not vim.tbl_contains(close_requests, restored.pane),
+  "cancelling the pending replacement closed the predecessor")
 ready(rapid_two)
 wait("latest replacement was not verified", function() return rapid_two.started end)
-assert(restored.closed, "a verified replacement did not release its predecessor")
+assert(move_requests[#move_requests].id == rapid_two.pane
+  and move_requests[#move_requests].direction == "left",
+  "verified replacement did not move into the predecessor cell")
+assert(vim.tbl_contains(close_requests, restored.pane),
+  "verified replacement did not close its predecessor")
+wait("verified replacement did not release its predecessor", function() return restored.closed end)
+assert(vim.fn.isdirectory(restored.dir) == 0, "retired predecessor left preview resources")
 
 -- An unreadable pane observation at the deadline is ambiguous, not verified
 -- success, and the previous preview stays available.
@@ -263,26 +270,30 @@ local real_now = vim.uv.now
 local base = real_now()
 local patched = pcall(function() vim.uv.now = function() return base + 7000 end end)
 if not patched then
-  wait("ambiguous startup was not rejected", function() return ambiguous.closed end, 7000)
+  wait("ambiguous startup was not rejected", function() return ambiguous.close_requested end, 7000)
 else
   local ok, err = pcall(wait, "ambiguous startup was not rejected",
-    function() return ambiguous.closed end)
+    function() return ambiguous.close_requested end)
   vim.uv.now = real_now
   assert(ok, err)
 end
-panes_async_fail = false
+assert(not ambiguous.started, "an ambiguous startup was committed")
 assert(not rapid_two.closed, "an ambiguous startup disposed the previous preview")
+assert(not rapid_two.superseded, "an ambiguous startup left its predecessor superseded")
+panes_async_fail = false
+wait("ambiguous candidate was not disposed after observation recovered",
+  function() return ambiguous.closed end)
 assert(#promoted == 0, "an ambiguous startup promoted its source tab")
 
--- An explicit close outranks committing the pending preview; it must not
--- resurrect the stale predecessor it was replacing.
+-- An explicit close outranks committing the pending preview; closing the
+-- temporary preview slot closes the pending candidate and its predecessor.
 local closing_path = write("closing.png")
 local closing = opened(closing_path)
 assert(closing.predecessor == rapid_two)
 ready(closing)
 assert(preview.mark_close_request(closing.pane))
 wait("explicit close did not end the pending preview", function() return closing.closed end)
-assert(rapid_two.closed, "explicit close left the suppressed predecessor behind")
+wait("explicit close left the predecessor behind", function() return rapid_two.closed end)
 local closed_snapshot = snapshot()
 assert(not closed_snapshot[closing_path] and not closed_snapshot[rapid_two_path],
   "a closed replacement was persisted")
@@ -304,8 +315,8 @@ preview.open(focus_path)
 assert(#promoted == 1 and promoted[1] == focus_path, "confirmed focus did not promote the source tab")
 assert(preview.pin(focus.pane), "committed preview could not be pinned")
 
--- A failed or timed-out close query must not dispose a predecessor that may
--- still exist. The sweep releases it only after the pane is confirmed gone.
+-- A close command that succeeds while the pane is still present must keep
+-- ownership until the observer confirms actual disappearance.
 local query_old_path = write("query-old.png")
 local query_old = opened(query_old_path)
 ready(query_old)
@@ -313,31 +324,41 @@ wait("query predecessor was not verified", function() return query_old.started e
 local query_new_path = write("query-new.png")
 local query_new = opened(query_new_path)
 assert(query_new.predecessor == query_old)
-wait_closed_override = { value = nil }
+deferred_close[query_old.pane] = true
 ready(query_new)
-wait("replacement with an unreadable close query was not verified",
+wait("replacement with a delayed pane removal was not verified",
   function() return query_new.started end)
-assert(not query_old.closed and query_old.superseded,
-  "an unconfirmed close disposed the predecessor")
+assert(vim.tbl_contains(close_requests, query_old.pane),
+  "predecessor close was not requested after verification")
+assert(not query_old.closed and query_old.close_requested,
+  "command success disposed a pane that was still present")
+assert(vim.fn.isdirectory(query_old.dir) == 1,
+  "predecessor resources were deleted before pane disappearance")
 alive[query_old.pane] = false
-wait_closed_override = nil
 wait("delayed predecessor cleanup did not run", function() return query_old.closed end)
+assert(vim.fn.isdirectory(query_old.dir) == 0, "retired predecessor resources survived disappearance")
 
-local timeout_old_path = write("timeout-old.png")
-local timeout_old = opened(timeout_old_path)
-ready(timeout_old)
-wait("timeout predecessor was not verified", function() return timeout_old.started end)
-local timeout_new_path = write("timeout-new.png")
-local timeout_new = opened(timeout_new_path)
-assert(timeout_new.predecessor == timeout_old)
-wait_closed_override = { value = false }
-ready(timeout_new)
-wait("replacement with a close timeout was not verified", function() return timeout_new.started end)
-assert(not timeout_old.closed and timeout_old.superseded,
-  "a close timeout disposed the predecessor")
-alive[timeout_old.pane] = false
-wait_closed_override = nil
-wait("timed-out predecessor cleanup did not run", function() return timeout_old.closed end)
+-- A failed native move leaves the predecessor in place and cleans up only the
+-- new preview.
+local move_old_path = write("move-old.png")
+local move_old = opened(move_old_path)
+ready(move_old)
+wait("move predecessor was not verified", function() return move_old.started end)
+local move_new_path = write("move-new.png")
+local move_new = opened(move_new_path)
+assert(move_new.predecessor == move_old)
+ready(move_new)
+move_result = false
+wait("move failure did not clean up the new preview", function() return move_new.closed end)
+assert(not move_old.closed and move_old.started and not move_old.superseded,
+  "a failed move retired or superseded the predecessor")
+assert(not vim.tbl_contains(close_requests, move_old.pane),
+  "a failed move closed the predecessor")
+assert(move_requests[#move_requests].id == move_new.pane,
+  "move failure did not attempt to place the new preview")
+assert(snapshot()[move_old_path] and not snapshot()[move_new_path],
+  "a failed move corrupted persistence")
+move_result = true
 
 -- A user preview opened while saved previews are still queued takes the single
 -- unpinned slot; the queued restoration is kept pinned.
@@ -380,10 +401,10 @@ wait("stale-reply sample was not dispatched", function() return #dispatched > 0 
 local stale_reply = table.remove(dispatched, 1)
 assert(preview.mark_close_request(stale_pane))
 stale_reply(live_list())
-wait("a stale reply survived its close request", function() return stale.closed end)
 assert(not stale.started, "a stale reply committed a closed candidate")
 assert(snapshot()[stale_path] == nil, "a stale reply persisted a closed preview")
 workspace.panes_async = real_async
+wait("a stale reply survived its close request", function() return stale.closed end)
 
 -- A ready marker that appears only after a sample was requested cannot verify
 -- that sample.
@@ -474,14 +495,16 @@ local patched = pcall(function() vim.uv.now = function() return base_now + 7000 
 panes_async_fail = true
 if patched then
   local ok, err = pcall(wait, "an unverified startup was not rejected",
-    function() return unverified.closed end)
+    function() return unverified.close_requested end)
   vim.uv.now = real_now
-  panes_async_fail = false
   assert(ok, err)
 else
-  panes_async_fail = false
-  wait("an unverified startup was not rejected", function() return unverified.closed end, 7000)
+  wait("an unverified startup was not rejected", function() return unverified.close_requested end, 7000)
 end
+assert(not unverified.started, "an unverified startup was committed")
+panes_async_fail = false
+wait("unverified startup candidate was not disposed",
+  function() return unverified.closed end)
 local unverified_notices = unexpected(unverified_path)
 assert(#unverified_notices == 1 and unverified_notices[1]:find("startup could not be verified", 1, true),
   "an unverified startup lost its feedback: " .. table.concat(unverified_notices, ", "))
@@ -497,10 +520,42 @@ assert(type(reopen_second) == "table" and reopen_second ~= reopen_first,
   "rapid reopen did not create a fresh preview")
 ready(reopen_second)
 wait("the reopened preview was not verified", function() return reopen_second.started end)
-assert(reopen_first.closed, "the replaced preview stayed owned")
+wait("the replaced preview stayed owned", function() return reopen_first.closed end)
 assert(vim.fn.isdirectory(reopen_first.dir) == 0, "rapid close left preview resources")
 assert(#unexpected(reopen_path) == 0,
   "rapid close and reopen notified: " .. table.concat(unexpected(reopen_path), ", "))
+
+reset_closure()
+local cancel_old_path = write("cancel-old.png")
+local cancel_old = opened(cancel_old_path)
+ready(cancel_old)
+wait("cancellation predecessor was not verified", function() return cancel_old.started end)
+local cancel_new_path = write("cancel-new.png")
+local cancel_new = opened(cancel_new_path)
+assert(cancel_new.predecessor == cancel_old and cancel_old.superseded)
+preview.cancel_pending_for_path(cancel_new_path)
+wait("cancelled pending replacement did not close", function() return cancel_new.closed end)
+assert(not cancel_old.closed and cancel_old.started and not cancel_old.superseded,
+  "cancelling a pending replacement damaged its predecessor")
+assert(vim.tbl_contains(close_requests, cancel_new.pane)
+  and not vim.tbl_contains(close_requests, cancel_old.pane),
+  "cancellation closed the wrong pane")
+assert(#unexpected(cancel_old_path) == 0 and #unexpected(cancel_new_path) == 0,
+  "cancelling a pending replacement notified")
+
+reset_closure()
+local exited_path = write("natural-exit.png")
+local exited = opened(exited_path)
+ready(exited)
+wait("natural-exit preview was not verified", function() return exited.started end)
+local close_before = #close_requests
+exited_panes[exited.pane] = true
+wait("exited ordinary pane was not closed", function() return exited.closed end)
+assert(#close_requests > close_before and close_requests[#close_requests] == exited.pane,
+  "natural viewer exit did not request an ordinary close")
+assert(vim.fn.isdirectory(exited.dir) == 0, "natural exit left preview resources")
+assert(#unexpected(exited_path) == 0,
+  "natural viewer exit notified: " .. table.concat(unexpected(exited_path), ", "))
 
 reset_closure()
 local recover_path = write("recoverable-predecessor.png")
@@ -510,7 +565,7 @@ wait("recoverable predecessor was not verified", function() return recover.start
 local failed_path = write("failed-replacement.png")
 local failed = opened(failed_path)
 local predecessor = failed.predecessor
-assert(predecessor and predecessor.superseded, "the replacement did not suppress a predecessor")
+assert(predecessor and predecessor.superseded, "the replacement did not mark a predecessor")
 assert(not vim.tbl_contains(stopped, predecessor),
   "a superseded predecessor had its synchronization stopped")
 alive[failed.pane] = false

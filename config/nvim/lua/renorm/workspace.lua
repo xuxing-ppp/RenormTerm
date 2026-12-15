@@ -11,9 +11,16 @@ local function command(args)
   return vim.list_extend(command, args)
 end
 
-function M.action(args)
+function M.action(args, env)
   local argv = command(vim.list_extend({ "action" }, args))
-  if argv then return vim.system(argv, { text = true }):wait(3000) end
+  if not argv then return end
+  local options = { text = true }
+  if env then
+    local values = vim.fn.environ()
+    for key, value in pairs(env) do values[key] = value end
+    options.env = values
+  end
+  return vim.system(argv, options):wait(3000)
 end
 
 local pane_args = { "list-panes", "--json" }
@@ -50,35 +57,19 @@ function M.panes_async(callback, timeout)
   return job
 end
 
-function M.close_pane(id)
-  if not M.available() then return end
-  return M.action({ "close-pane", "--pane-id", id })
+-- Ordinary panes are removed by a normal close. Keep the command asynchronous;
+-- callers retain ownership until an observer confirms the pane is absent.
+function M.close_pane_async(id)
+  if not M.available() or not id then return end
+  local argv = command({ "action", "close-pane", "--pane-id", id })
+  if not argv then return end
+  local ok, job = pcall(vim.system, argv, { text = true, timeout = 3000 }, function() end)
+  if ok then return job end
 end
 
-function M.wait_pane_closed(id, timeout)
-  -- true: confirmed absent. false: last successful query still found it.
-  -- nil: the pane list could not be read, so absence is unconfirmed.
-  local result = nil
-  local deadline = vim.uv.now() + (timeout or 3000)
-  repeat
-    local list = M.panes()
-    if list then
-      local found
-      for _, pane in ipairs(list) do
-        if ("terminal_" .. tostring(pane.id)) == id then found = pane; break end
-      end
-      if not found then return true end
-      -- An exited pane cannot still own the viewer's resources even while
-      -- Zellij briefly holds its frame.
-      if found.exited then return true end
-      result = false
-    else
-      result = nil
-    end
-    if vim.uv.now() >= deadline then break end
-    vim.wait(50)
-  until vim.uv.now() >= deadline
-  return result
+function M.move_pane(id, direction)
+  if not M.available() or not id then return end
+  return M.action({ "move-pane", "--pane-id", id, direction })
 end
 
 function M.pane(id)
@@ -128,18 +119,6 @@ local function send(name, client, pane)
     "--", pane:match("^terminal_(%d+)$") })
   if argv then return vim.system(argv, { text = true }):wait(1000) end
 end
-
--- A suppressed or held pane is not reliably removed by close-pane alone.
--- Route the same request through the popup plugin, which owns pane cleanup.
-function M.close_pane_forced(id)
-  if not M.available() then return end
-  local result = M.close_pane(id)
-  for _, entry in ipairs(clients()) do
-    send("renorm-close-pane", entry.id, id)
-  end
-  return result
-end
-
 
 function M.focus(id, from)
   local target = M.pane(id)
@@ -209,7 +188,7 @@ end
 function M.open(name, args, opts)
   -- One fresh pane list decides the editor tab, the first duplicate check and
   -- automatic placement for this allocation.
-  local panes = M.panes()
+  local panes = opts.panes or M.panes()
   local no_focus = opts.background or #clients() > 1
   local suffix = args[#args] and (" " .. args[#args]) or nil
   local function existing(list)
@@ -222,23 +201,18 @@ function M.open(name, args, opts)
       end
     end
   end
+  local near_env
   local function split(direction, list)
     -- A repeated or acknowledgement-delayed new-pane must reuse the pane it
     -- already created instead of allocating a second owner of the same
     -- preview resource directory.
     local found = existing(list)
     if found then return found end
-    local command
-    if opts.replace then
-      command = { "new-pane", "--name", name, "--cwd", opts.cwd,
-        "--in-place", "--pane-id", opts.replace }
-    else
-      command = { "new-pane", "--name", name, "--cwd", opts.cwd,
-        "--direction", direction, "--near-current-pane" }
-    end
+    local command = { "new-pane", "--name", name, "--cwd", opts.cwd,
+      "--direction", direction, "--near-current-pane" }
     if no_focus then command[#command + 1] = "--no-focus" end
     vim.list_extend(command, { "--", vim.env.RENORM_ENTRY })
-    local result = M.action(vim.list_extend(command, args))
+    local result = M.action(vim.list_extend(command, args), near_env)
     if result and result.code == 0 then
       local id = result.stdout:match("terminal_%d+")
       if id then return id end
@@ -261,6 +235,24 @@ function M.open(name, args, opts)
       break
     end
   end
+  local near
+  if opts.near then
+    if not panes then return nil, "Could not list workspace panes" end
+    for _, pane in ipairs(panes) do
+      if (pane.pane_id or ("terminal_" .. tostring(pane.id))) == opts.near then
+        near = pane
+        break
+      end
+    end
+    if not near then return nil, "Could not locate the preview being replaced." end
+    if near.is_plugin or near.exited or near.is_floating or near.is_suppressed
+      or (tab ~= nil and near.tab_id ~= nil and near.tab_id ~= tab) then
+      return nil, "Could not use the preview being replaced."
+    end
+    -- Zellij places --near-current-pane relative to the command's origin pane
+    -- from ZELLIJ_PANE_ID, not merely the focused client pane.
+    near_env = { ZELLIJ_PANE_ID = opts.near:match("^terminal_(%d+)$") or tostring(near.id) }
+  end
   local function floating_visible()
     if tab == nil then return false end
     local result = M.action({ "are-floating-panes-visible", "--tab-id", tostring(tab) })
@@ -272,7 +264,7 @@ function M.open(name, args, opts)
   end
   local direction = opts.direction or automatic_direction(tab, panes)
   local id = split(direction, panes)
-  if not id and not opts.replace and direction ~= "down" then
+  if not id and not opts.near and direction ~= "down" then
     -- An unacknowledged split may already own the preview resource directory;
     -- reconcile it before starting a second allocation.
     id = existing()

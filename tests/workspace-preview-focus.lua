@@ -185,4 +185,65 @@ assert(workspace.open("Preview", { "_view", "pdf", "/tmp/late.pdf" },
 assert(count("new-pane") == 1,
   "an ambiguous allocation started a second pane: " .. vim.inspect(commands))
 
+-- Predecessor-relative ordinary allocation focuses the intended pane before
+-- splitting and never uses --in-place.
+late_pane = nil
+late_from = nil
+panes = {
+  { id = 1, is_plugin = false, exited = false, is_floating = false,
+    is_focused = true, tab_id = 0, pane_x = 0, pane_y = 0,
+    pane_columns = 120, pane_rows = 28, terminal_command = root .. "/bin/renorm _edit" },
+  { id = 8, is_plugin = false, exited = false, is_floating = false,
+    is_focused = false, tab_id = 0, pane_x = 120, pane_y = 0,
+    pane_columns = 40, pane_rows = 28, title = "Preview · old",
+    terminal_command = root .. "/bin/renorm _view pdf /tmp/old" },
+}
+commands = {}
+list_calls = 0
+workspace.action = function(args)
+  commands[#commands + 1] = vim.deepcopy(args)
+  if args[1] == "list-clients" then return { code = 0, stdout = "" } end
+  if args[1] == "new-pane" then return { code = 0, stdout = "terminal_5" } end
+  return { code = 0, stdout = "" }
+end
+local near_id, near_err, near_placed = workspace.open(
+  "Preview", { "_view", "pdf", "/tmp/new" }, { cwd = "/tmp", direction = "right", near = "terminal_8" })
+assert(near_id == "terminal_5", tostring(near_id) .. " " .. tostring(near_err))
+assert(near_placed == "right")
+local near_split
+for _, entry in ipairs(commands) do
+  if entry[1] == "focus-pane-id" then
+    assert(false, "predecessor focus was still issued: " .. vim.inspect(entry))
+  elseif entry[1] == "new-pane" then
+    near_split = entry
+    assert(not vim.tbl_contains(entry, "--in-place"), "near split used --in-place")
+  end
+end
+assert(near_split, "near allocation did not issue new-pane: " .. vim.inspect(commands))
+
+-- A predecessor that is not present in the tab is rejected before allocation.
+commands = {}
+local missing_id, missing_err = workspace.open(
+  "Preview", { "_view", "pdf", "/tmp/new" }, { cwd = "/tmp", direction = "right", near = "terminal_99" })
+assert(missing_id == nil and missing_err == "Could not locate the preview being replaced.")
+assert(not vim.tbl_contains(vim.tbl_map(function(entry) return entry[1] end, commands),
+  "new-pane"), "missing predecessor still allocated a pane: " .. vim.inspect(commands))
+
+-- A failed predecessor-relative split does not fall back to another split.
+commands = {}
+workspace.action = function(args)
+  commands[#commands + 1] = vim.deepcopy(args)
+  if args[1] == "list-clients" then return { code = 0, stdout = "" } end
+  if args[1] == "new-pane" then
+    return { code = 2, stdout = "", stderr = "No room for a new pane\n" }
+  end
+  return { code = 0, stdout = "" }
+end
+local failed_id, failed_err = workspace.open(
+  "Preview", { "_view", "pdf", "/tmp/failed" }, { cwd = "/tmp", direction = "right", near = "terminal_8" })
+assert(failed_id == nil and failed_err, "failed near split still allocated a pane")
+local near_splits = vim.tbl_filter(function(entry) return entry[1] == "new-pane" end, commands)
+assert(#near_splits == 1, "failed near split retried another direction: " .. vim.inspect(commands))
+assert(direction(near_splits[1]) == "right", "failed near split did not keep requested direction")
+
 print("preview placement regression passed")

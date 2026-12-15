@@ -654,41 +654,74 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         replaced = wait("Unpinned image preview opened", preview_focused)
         in_place_geometry = {key: replaced[key] for key in ("pane_x", "pane_y", "pane_columns", "pane_rows")}
         replaced_resource = preview_resource(replaced)
+
+        def preview_started(pane):
+            expression = (
+                "(function() local path=require('renorm.preview').source_for_pane("
+                + json.dumps(f"terminal_{pane['id']}") + "); "
+                "if not path then return 0 end; "
+                "for _,item in ipairs(require('renorm.preview').snapshot()) do "
+                "if item.path==path then return 1 end end; return 0 end)()"
+            )
+            return lua(expression) == "1"
+
+        wait("Unpinned image predecessor ready for replacement",
+             lambda: (replaced_resource / "ready").exists() and preview_started(replaced))
+
+        def replacement_committed(old, geometry):
+            new = preview_focused()
+            if not new or new["id"] == old["id"]:
+                return None
+            if any(item["id"] == old["id"] for item in manager.panes(project) or []):
+                return None
+            if {key: new[key] for key in geometry} != geometry:
+                return None
+            return new
+
+        # A viewer that exits before readiness must preserve the predecessor.
+        broken = Path(folder) / "broken.png"
+        broken.write_bytes(b"not an image")
+        open_file(broken)
+        wait("Failed replacement preserved its predecessor", lambda:
+             [pane["id"] for pane in preview_records()] == [replaced["id"]]
+             and replaced_resource.exists()
+             and preview_focused()["id"] == replaced["id"])
+        assert not replaced.get("is_suppressed") and not replaced["exited"]
+
         open_file(pdf)
-        in_place = wait("Unpinned preview replaced in place",
-                        lambda: (p := preview_focused()) and p["id"] != replaced["id"] and p)
-        assert {key: in_place[key] for key in in_place_geometry} == in_place_geometry, (
-            in_place_geometry, in_place)
-        wait("Suppressed predecessor owned resources were released",
+        in_place = wait("Unpinned preview replaced in the predecessor region",
+                        lambda: replacement_committed(replaced, in_place_geometry))
+        wait("Predecessor owned resources were released",
              lambda: not replaced_resource.exists())
-        wait("Suppressed predecessor is not a live viewer", lambda: all(
-            item["id"] != replaced["id"] or item["exited"] or item.get("is_suppressed")
-            for item in manager.panes(project) or [] if manager.is_preview(item)))
         wait("Replacement viewer is ready", lambda: "NORMAL" in manager.zellij(
             "--session", project, "action", "dump-screen",
             "--pane-id", f"terminal_{in_place['id']}").stdout)
         keys(b"q")
         wait("In-place preview closed", lambda: not preview_records())
 
-        # Closing the replacement must not restore its suppressed predecessor.
+        # Closing the replacement must not restore its predecessor.
         for first, second in ((pdf, markdown), (markdown, pdf)):
             open_file(first)
             original_pane = wait("Replacement regression first preview opened",
                                  lambda: preview_focused())
+            original_geometry = {key: original_pane[key]
+                                 for key in ("pane_x", "pane_y", "pane_columns", "pane_rows")}
             original_resource = preview_resource(original_pane)
+            wait("Replacement regression first preview ready",
+                 lambda: (original_resource / "ready").exists() and preview_started(original_pane))
             open_file(second)
-            replacement_pane = wait("Replacement regression second preview opened",
-                                    lambda: (p := preview_focused()) and p["id"] != original_pane["id"] and p)
+            replacement_pane = wait(
+                "Replacement regression second preview took the predecessor region",
+                lambda: replacement_committed(original_pane, original_geometry))
             wait("Replaced predecessor owned resources were released",
                  lambda: not original_resource.exists())
-            wait("Replaced predecessor is not a live viewer", lambda: all(
-                item["id"] != original_pane["id"] or item["exited"] or item.get("is_suppressed")
-                for item in manager.panes(project) or [] if manager.is_preview(item)))
             time.sleep(0.8)
             close_viewer(replacement_pane)
             wait("Closing the replacement leaves no preview record", lambda: not preview_records())
             time.sleep(0.4)
             assert not preview_records(), "a closed replacement resurrected its predecessor"
+            assert all(item["id"] != original_pane["id"] for item in manager.panes(project) or []), \
+                "a closed replacement resurrected its predecessor pane"
 
         # Repeated alternating replacements keep one owner and one directory.
         def titled(name):
@@ -696,24 +729,94 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
                          if not pane["exited"] and name in pane["title"]
                          and client_focused(pane)), None)
         for cycle in range(2):
-            open_file(pdf)
-            wait(f"Alternating PDF opens ({cycle})", lambda: titled("document.pdf"))
-            open_file(markdown)
-            wait(f"Alternating Markdown replaces PDF ({cycle})", lambda: titled("reading.md"))
-            open_file(pdf)
-            wait(f"Alternating PDF replaces Markdown ({cycle})", lambda: titled("document.pdf"))
-        dirs = [pane["terminal_command"].rsplit(" ", 1)[-1] for pane in all_preview_panes()]
+            for path, title in ((pdf, "document.pdf"), (markdown, "reading.md"),
+                                (pdf, "document.pdf")):
+                open_file(path)
+                rpc_started = time.monotonic()
+                assert manager.editor(project, "1") == "1"
+                rpc_elapsed = time.monotonic() - rpc_started
+                assert rpc_elapsed < 1.0, (cycle, title, rpc_elapsed)
+                current_pane = wait(f"Alternating {title} replaces its predecessor ({cycle})",
+                                    lambda title=title: titled(title))
+                wait(f"Alternating {title} ready ({cycle})", lambda:
+                     (Path(preview_resource(current_pane)) / "ready").exists()
+                     and preview_started(current_pane))
+        wait("Alternating replacements settled to one preview",
+             lambda: len(preview_records()) == 1)
+        dirs = [pane["terminal_command"].rsplit(" ", 1)[-1] for pane in preview_records()]
         assert len(dirs) == len(set(dirs)), dirs
         records = preview_records()
         live = [pane for pane in records if not pane["exited"] and not pane.get("is_suppressed")]
         stale = [pane for pane in records if pane["exited"] or pane.get("is_suppressed")]
         assert len(live) == 1, records
-        assert len(stale) <= 1, records
+        assert not stale, records
         close_viewer(titled("document.pdf"))
         wait("Alternating replacement closed", lambda: not preview_records())
 
-        # Rapid Markdown opens cancel older pending requests without creating a
-        # second pane for one resource directory.
+        # Replacement preserves multiple pinned previews and their geometry.
+        open_file(image)
+        pinned_image = wait("Pinned image for replacement regression", preview_focused)
+        pin(pinned_image)
+        open_file(pdf)
+        pinned_pdf = wait("Pinned PDF for replacement regression",
+                          lambda: (p := preview_focused()) and p["id"] != pinned_image["id"] and p)
+        pin(pinned_pdf)
+        markdown.write_text("# Replacement\n\nOriginal\n")
+        open_file(markdown)
+        old_unpinned = wait("Unpinned preview beside pinned previews",
+                            lambda: (p := preview_focused()) and p["id"] not in
+                            (pinned_image["id"], pinned_pdf["id"]) and p)
+        wait("Unpinned predecessor ready beside pinned previews",
+             lambda: (Path(preview_resource(old_unpinned)) / "ready").exists()
+             and preview_started(old_unpinned))
+        pinned_ids = (pinned_image["id"], pinned_pdf["id"])
+        pinned_before = {
+            pane["id"]: pane for pane in manager.panes(project) or []
+            if pane["id"] in pinned_ids
+        }
+        assert set(pinned_before) == set(pinned_ids)
+        pinned_geometry = {pane_id: geometry(pane) for pane_id, pane in pinned_before.items()}
+        replacement = Path(folder) / "replacement.md"
+        replacement.write_text("# Replacement\n\nUpdated\n")
+        open_file(replacement)
+        replacement_pane = wait("Replacement beside pinned previews committed",
+                                lambda: (p := preview_focused()) and p["id"] not in
+                                (pinned_image["id"], pinned_pdf["id"], old_unpinned["id"]) and p)
+        wait("Replacement predecessor disappeared beside pinned previews",
+             lambda: all(item["id"] != old_unpinned["id"]
+                         for item in manager.panes(project) or []))
+        wait("Replacement beside pinned previews ready",
+             lambda: preview_started(replacement_pane))
+        current_panes = {pane["id"]: pane for pane in manager.panes(project) or []}
+        for pane_id in pinned_ids:
+            current = current_panes.get(pane_id)
+            assert current and not current["exited"] and not current.get("is_suppressed")
+            assert current["title"].endswith(" ⚑"), current
+            before_geometry = pinned_geometry[pane_id]
+            after_geometry = geometry(current)
+            assert after_geometry[2] >= max(1, before_geometry[2] // 2), (
+                before_geometry, after_geometry)
+            assert after_geometry[3] >= max(1, before_geometry[3] // 2), (
+                before_geometry, after_geometry)
+            assert lua(
+                f"(function() return require('renorm.workspace').focus('terminal_{pane_id}') and 1 or 0 end)()"
+            ) == "1"
+            wait("Pinned preview remains usable", lambda current=current: client_focused(current))
+            assert lua(
+                f"(function() return require('renorm.workspace').focus('terminal_{replacement_pane['id']}') and 1 or 0 end)()"
+            ) == "1"
+            wait("Replacement refocused after pinned check",
+                 lambda: client_focused(replacement_pane))
+        close_viewer(replacement_pane)
+        wait("Replacement beside pinned previews closed",
+             lambda: [pane["id"] for pane in preview_records()] ==
+             [pinned_image["id"], pinned_pdf["id"]])
+        for pinned in (pinned_image, pinned_pdf):
+            close_viewer(pinned)
+        wait("Pinned replacement fixtures closed", lambda: not preview_records())
+
+        # Rapid Markdown opens cancel older pending replacements without creating
+        # a second pane for one resource directory.
         rapid = []
         for index in range(4):
             path = Path(folder) / f"rapid-markdown-{index}.md"
@@ -722,8 +825,8 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         for path in rapid:
             open_file(path)
         final = wait("Final rapid Markdown preview is visible", preview_focused)
-        time.sleep(0.5)
-        commands = [pane["terminal_command"] for pane in all_preview_panes()]
+        wait("Rapid pending replacements settled", lambda: len(preview_records()) == 1)
+        commands = [pane["terminal_command"] for pane in preview_records()]
         assert len(commands) == len(set(commands)), commands
         close_viewer(final)
         wait("Rapid Markdown preview closed", lambda: not preview_records())

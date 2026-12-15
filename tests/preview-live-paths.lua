@@ -65,9 +65,8 @@ function workspace.focus(pane)
   focused[#focused + 1] = pane
   return true
 end
-function workspace.close_pane(id) alive[id] = false end
-function workspace.close_pane_forced(id) alive[id] = false end
-function workspace.wait_pane_closed(id) return alive[id] == false end
+function workspace.close_pane_async(id) alive[id] = false end
+function workspace.move_pane() return { code = 0, stdout = "", stderr = "" } end
 
 local lsp_enabled = false
 local features = {
@@ -113,7 +112,10 @@ local next_id = 0
 local function add_client(root_dir, buffer)
   next_id = next_id + 1
   local client = { id = next_id, name = "tinymist", root_dir = root_dir,
-    buffer = buffer, requests = {}, callbacks = {} }
+    buffer = buffer, flags = { allow_incremental_sync = true },
+    server_capabilities = {}, attached_buffers = {}, requests = {}, callbacks = {} }
+  function client:supports_method() return false end
+  function client:notify() end
   function client:request(_, params, callback)
     self.requests[#self.requests + 1] = params
     self.callbacks[#self.callbacks + 1] = callback

@@ -1974,7 +1974,8 @@ local function test()
   local workspace = require("renorm.workspace")
   local action = workspace.action
   local panes_async = workspace.panes_async
-  local panes, created, focused = {}, 0, nil
+  local close_pane_async = workspace.close_pane_async
+  local panes, created, focused, moves = {}, 0, nil, {}
   workspace.panes_async = function(callback)
     vim.schedule(function() callback(vim.deepcopy(vim.tbl_values(panes))) end)
   end
@@ -1985,11 +1986,11 @@ local function test()
     elseif args[1] == "list-clients" then
       result.stdout = "CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n"
     elseif args[1] == "new-pane" then
+      assert(not vim.tbl_contains(args, "--in-place"), "preview used --in-place")
       created = created + 1
       local id = "terminal_" .. created
-      local replace, title
+      local title
       for index, value in ipairs(args) do
-        if value == "--in-place" then replace = args[index + 2] end
         if value == "--name" then title = args[index + 1] end
       end
       local resource = args[#args]
@@ -1998,29 +1999,19 @@ local function test()
       end
       panes[id] = { pane_id = id, id = created, title = title, is_plugin = false,
         exited = false, is_suppressed = false }
-      if replace and panes[replace] then
-        panes[replace].is_suppressed = true
-        panes[id].predecessor = replace
-      end
       result.stdout = id
     elseif args[1] == "focus-pane-id" then
       focused = args[2]
-      if panes[focused] and panes[focused].is_suppressed then
-        panes[focused].is_suppressed = false
-        for _, pane in pairs(panes) do
-          if pane.predecessor == focused then pane.is_suppressed = true end
-        end
-      end
       assert(panes[focused])
-    elseif args[1] == "close-pane" then
-      local id = args[3]
-      local pane = panes[id]
-      if pane then
-        panes[id] = nil
-        if pane.predecessor and panes[pane.predecessor] then
-          panes[pane.predecessor].is_suppressed = false
-        end
+    elseif args[1] == "move-pane" then
+      local id
+      for index, value in ipairs(args) do
+        if value == "--pane-id" then id = args[index + 1] end
       end
+      moves[#moves + 1] = { id = id, direction = args[#args] }
+      assert(panes[id])
+    elseif args[1] == "close-pane" then
+      panes[args[3]] = nil
     elseif args[1] == "rename-pane" then
       local id = args[3]
       assert(panes[id])
@@ -2031,6 +2022,9 @@ local function test()
       error("Unexpected workspace action: " .. vim.inspect(args))
     end
     return result
+  end
+  workspace.close_pane_async = function(id)
+    return workspace.action({ "close-pane", "--pane-id", id })
   end
   select_path(picker, pdf)
   for _ = 1, 2 do picker:action(picker.opts.win.list.keys["<2-LeftMouse>"]) end
@@ -2051,8 +2045,8 @@ local function test()
   vim.fn.writefile({ "fixture" }, image)
   preview.open(image)
   settle()
-  assert(created == 2 and panes.terminal_2 and not panes.terminal_2.is_suppressed
-    and panes.terminal_1 == nil)
+  assert(created == 2 and panes.terminal_2 and panes.terminal_1 == nil)
+  assert(#moves == 1 and moves[1].id == "terminal_2", "replacement did not move into place")
   preview.open(image)
   assert(created == 2 and focused == "terminal_2")
   -- A viewer's q/Esc exits its pane. Reopening must recreate it even
@@ -2069,8 +2063,7 @@ local function test()
   local active_buffer = api.nvim_get_current_buf()
   preview.open(markdown)
   settle()
-  assert(created == 4 and panes.terminal_3 and not panes.terminal_3.is_suppressed
-    and panes.terminal_4 and not panes.terminal_4.is_suppressed)
+  assert(created == 4 and panes.terminal_3 and panes.terminal_4)
   assert(panes.terminal_3.title:find("⚑", 1, true))
   preview.open(markdown, "markdown")
   assert(created == 4 and api.nvim_get_current_buf() == active_buffer and focused == "terminal_4")
@@ -2082,8 +2075,7 @@ local function test()
   assert(not panes.terminal_4.title:find("⚑", 1, true))
   preview.open(pdf, "pdf")
   settle()
-  assert(created == 5 and panes.terminal_4 == nil and panes.terminal_5
-    and panes.terminal_3 and not panes.terminal_3.is_suppressed)
+  assert(created == 5 and panes.terminal_4 == nil and panes.terminal_5 and panes.terminal_3)
   pin("terminal_5")
   assert(panes.terminal_5.title:find("⚑", 1, true))
   pin("terminal_3")
@@ -2786,6 +2778,7 @@ local function test()
   wait_for("conversion child reaped after exit", function() return not alive(pid) end)
   workspace.action = action
   workspace.panes_async = panes_async
+  workspace.close_pane_async = close_pane_async
   vim.fn.delete(image)
 
   picker:close()

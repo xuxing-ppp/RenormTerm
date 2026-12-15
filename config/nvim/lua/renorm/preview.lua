@@ -27,6 +27,7 @@ local live_export_timeout = 30000
 local owned_clients = {}
 local lifecycle = vim.api.nvim_create_augroup("RenormPreviewLifecycle", { clear = true })
 local stop_sweep
+local ensure_sweep
 
 local function request_save()
   local terminals = package.loaded["renorm.terminals"]
@@ -267,88 +268,77 @@ local function committed_unpinned(exclude)
   return selected
 end
 
-local function close_pane(id)
-  if not id then return true end
-  workspace.close_pane_forced(id)
-  return workspace.wait_pane_closed(id)
-end
-
--- Dispose only after Zellij confirms the pane is gone. A failed query or a
--- timeout keeps ownership in `instances` so the sweep can release it later.
-local function release(current)
-  if current.closed then return true end
+local function close_pane_now(current)
+  if current.closed then return end
   -- Closure owns the instance now: pending replies and the viewer's socket
   -- teardown must not be reported as synchronization failures.
+  current.close_requested = true
+  current.starting = false
   sync.stop(current)
-  if current.pane then
-    local closed = false
-    for _ = 1, 2 do
-      current.close_attempts = (current.close_attempts or 0) + 1
-      closed = close_pane(current.pane)
-      if closed == true then break end
-    end
-    if closed ~= true then
-      current.starting = false
-      current.close_requested = true
-      return false
-    end
+  if not current.pane then
+    dispose(current)
+    return
   end
-  dispose(current)
-  return true
+  current.close_attempts = (current.close_attempts or 0) + 1
+  workspace.close_pane_async(current.pane)
+  if ensure_sweep then ensure_sweep() end
 end
 
-local function close_predecessor(current)
+local function clear_predecessor(current)
   local old = current.predecessor
   current.predecessor = nil
-  if not old then return end
-  -- A pinned preview is never a replacement target, but a stale callback must
-  -- not dispose one that was pinned after it was suppressed.
-  if old.pinned then old.superseded = nil; return end
-  if release(old) then old.superseded = nil end
+  if old and not old.closed then old.superseded = nil end
+  return old
+end
+
+-- Cancelling an unfinished replacement closes only the candidate pane. The
+-- committed predecessor stays visible and usable.
+local function cancel_pending(current)
+  if current.closed then return end
+  clear_predecessor(current)
+  close_pane_now(current)
+end
+
+-- An explicit close of an unfinished replacement closes the whole temporary
+-- preview slot, including its predecessor, matching the established action.
+local function close_slot(current)
+  if current.closed then return end
+  local old = clear_predecessor(current)
+  close_pane_now(current)
+  if old and not old.closed and not old.pinned then close_pane_now(old) end
+end
+
+local function fail_started(current, reason)
+  if current.closed then return end
+  clear_predecessor(current)
+  close_pane_now(current)
+  if reason then notify("Preview unavailable for " .. vim.fn.fnamemodify(current.path, ":t")
+    .. ": " .. reason, vim.log.levels.WARN) end
 end
 
 local function finish_started(current)
   if current.closed or current.started then return end
+  local old = current.predecessor
+  if old and not old.closed and not old.pinned and current.pane then
+    local moved = workspace.move_pane(current.pane,
+      current.direction == "down" and "up" or "left")
+    if not moved or moved.code ~= 0 then
+      fail_started(current, "the preview could not be placed")
+      return
+    end
+  end
   current.started = true
   current.starting = false
-  close_predecessor(current)
+  current.predecessor = nil
+  if old and not old.closed then
+    old.superseded = nil
+    if not old.pinned then close_pane_now(old) end
+  end
   if not current.restored then
     require("renorm.file_tabs").promote_path(current.path)
   end
   request_save()
   maybe_release_preview_service()
-end
-
-local function close_slot(current)
-  if current.closed then return end
-  local old = current.predecessor
-  current.predecessor = nil
-  release(current)
-  if old and not old.closed then
-    if old.pinned then
-      old.superseded = nil
-    elseif release(old) then
-      old.superseded = nil
-    end
-  end
-end
-
-local function cancel_pending(current)
-  if current.closed then return end
-  local old = current.predecessor
-  current.predecessor = nil
-  if old then old.superseded = nil end
-  release(current)
-end
-
-local function fail_started(current, reason)
-  if current.closed then return end
-  local old = current.predecessor
-  current.predecessor = nil
-  if old then old.superseded = nil end
-  release(current)
-  if reason then notify("Preview unavailable for " .. vim.fn.fnamemodify(current.path, ":t")
-    .. ": " .. reason, vim.log.levels.WARN) end
 end
 
 local observer = { timer = nil, generation = 0, pending = nil, job = nil }
@@ -363,7 +353,7 @@ end
 local function apply_observation(batch, list)
   local found = {}
   for _, entry in ipairs(list) do
-    if not entry.is_plugin and not entry.exited then
+    if not entry.is_plugin then
       found[entry.pane_id or ("terminal_" .. tostring(entry.id))] = entry
     end
   end
@@ -373,36 +363,39 @@ local function apply_observation(batch, list)
   for _, item in ipairs(batch) do
     local current, pane = item.current, item.pane
     if not current.closed and instances[current.key] == current and current.pane == pane then
-      states[pane] = visibility(found[pane])
-      local live = found[pane]
-      if not current.started then
-        -- An explicit close outranks committing the pending preview.
-        if current.close_requested then
-          close_slot(current)
-        elseif item.ready and live then
-          finish_started(current)
-        elseif not live then
-          -- The viewer exited before it was committed. A pending preview owns
-          -- no persisted state, so treat confirmed pane loss as closure rather
-          -- than a startup failure. An unreadable observation is still
-          -- ambiguous and expires through the deadline below.
-          fail_started(current)
-        elseif vim.uv.now() >= (current.verify_deadline or 0) then
-          fail_started(current, "the viewer startup could not be verified")
-        end
-      elseif current.close_requested then
-        if not live then
+      local present = found[pane]
+      local live = present and not present.exited
+      states[pane] = visibility(present)
+      if current.close_requested then
+        if not present then
           dispose(current)
         elseif (current.close_attempts or 0) < 3 then
           -- A delayed close is retried here; ownership remains until Zellij
           -- confirms the pane is gone.
           current.close_attempts = (current.close_attempts or 0) + 1
-          workspace.close_pane_forced(pane)
+          workspace.close_pane_async(pane)
         end
-      elseif not live then
+      elseif not current.started then
+        if item.ready and live then
+          finish_started(current)
+        elseif not present then
+          -- The viewer exited before it was committed. Preserve the old
+          -- preview and release this candidate once its pane is confirmed gone.
+          clear_predecessor(current)
+          dispose(current)
+        elseif present.exited then
+          fail_started(current)
+        elseif vim.uv.now() >= (current.verify_deadline or 0) then
+          fail_started(current, "the viewer startup could not be verified")
+        end
+      elseif not present then
         -- Confirmed external closure releases ownership and persists the
         -- remaining previews through the existing disposal path.
         dispose(current)
+      elseif present.exited then
+        -- A natural viewer exit can leave an exited ordinary pane behind.
+        -- Request its ordinary close and keep ownership until it is absent.
+        close_pane_now(current)
       end
       -- A socket loss is only a synchronization failure while its viewer is
       -- still displayed. A pane that went away is an intentional closure or a
@@ -480,7 +473,7 @@ stop_sweep = function()
   end
 end
 
-local function ensure_sweep()
+ensure_sweep = function()
   if not observer.timer then observer.timer = vim.uv.new_timer() end
   -- A new owner is sampled promptly; later samples keep the 750 ms cadence.
   if observer.pending then arm_sweep()
@@ -608,20 +601,34 @@ local function display(current, path)
   local title = preview_title(current)
   local old = not current.restored and committed_unpinned(current) or nil
   if old and old.pinned then old = nil end
+  local observed
+  if old then
+    observed = workspace.panes()
+    if not observed then
+      dispose(current)
+      notify("Could not list workspace panes", vim.log.levels.WARN)
+      return
+    end
+    local present
+    for _, pane in ipairs(observed) do
+      if (pane.pane_id or ("terminal_" .. tostring(pane.id))) == old.pane then
+        present = true
+        break
+      end
+    end
+    if not present then
+      dispose(old)
+      old = nil
+    end
+  end
   -- Saved and predecessor directions take precedence. Otherwise the workspace
   -- derives automatic placement from its own pane observation.
   local direction = current.direction or (old and old.direction)
-  local pane, err, placed = workspace.open(title, { "_view", current.backend, path, current.dir }, {
-    cwd = current.root, direction = direction, background = current.restored,
-    replace = old and old.pane,
-  })
-  if not pane and old then
-    -- In-place replacement is unavailable or failed: keep the old preview
-    -- visible and use the normal automatic placement as the safe fallback.
-    pane, err, placed = workspace.open(title, { "_view", current.backend, path, current.dir }, {
+  local pane, err, placed = workspace.open(
+    title, { "_view", current.backend, path, current.dir }, {
       cwd = current.root, direction = direction, background = current.restored,
+      near = old and old.pane, panes = observed,
     })
-  end
   if not pane then
     dispose(current)
     notify(err, vim.log.levels.WARN)
@@ -1110,11 +1117,17 @@ function M.open(path, mode, record)
   local current = instances[key]
   if current then
     if record or not current.pane then return end
-    if current.superseded or current.close_requested then
-      -- A predecessor awaiting pane closure must never be focused or reused.
-      if release(current) then return M.open(path, mode, record) end
-      return
+    if current.close_requested then
+      -- Keep the closing pane owned until absence, but release the path slot
+      -- so explicit close followed by reopen can start a fresh preview.
+      local closing_key = key .. "\0closing\0" .. tostring(current.order)
+      if instances[key] == current then instances[key] = nil end
+      current.key = closing_key
+      instances[closing_key] = current
+      current = nil
     end
+  end
+  if current then
     local focused, err = workspace.focus(current.pane)
     if focused == true then
       if current.started then require("renorm.file_tabs").promote_path(current.path) end
@@ -1390,6 +1403,8 @@ function M.mark_close_request(pane)
             close_slot(current)
           end
         end)
+      elseif ensure_sweep then
+        ensure_sweep()
       end
       return true
     end
