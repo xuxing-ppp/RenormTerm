@@ -135,10 +135,15 @@ class DistributionTests(unittest.TestCase):
         temp = TemporaryDirectory(prefix="env-", dir=self.base)
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve()
+        runtime_root = root / "r"
+        if sys.platform == "darwin":
+            runtime = TemporaryDirectory(prefix="rr-", dir="/private/tmp")
+            self.addCleanup(runtime.cleanup)
+            runtime_root = Path(runtime.name).resolve() / "r"
         values = {"HOME": root / "h", "TMPDIR": root / "t",
                   "XDG_CONFIG_HOME": root / "conf", "XDG_DATA_HOME": root / "d",
                   "XDG_STATE_HOME": root / "s", "XDG_CACHE_HOME": root / "c",
-                  "XDG_RUNTIME_DIR": root / "r"}
+                  "XDG_RUNTIME_DIR": runtime_root}
         for path in values.values():
             path.mkdir(mode=0o700)
         return dict({key: str(path) for key, path in values.items()},
@@ -224,6 +229,16 @@ class DistributionTests(unittest.TestCase):
             return deployment.artifact_metadata(
                 json.load(tar.extractfile("renormterm/artifact.json")))
 
+    @staticmethod
+    def write_native_fixture(runtime, app_root):
+        native = runtime / "native"
+        native.mkdir(mode=0o700, parents=True, exist_ok=True)
+        helper = native / "renorm-macos"
+        helper.write_text("#!/bin/sh\nexit 0\n")
+        helper.chmod(0o755)
+        (native / ".source").write_text(
+            deployment.sha256((Path(app_root) / "bin/renorm_macos.swift").read_bytes()))
+
     def install_minimal_deployment(self, env, archive):
         active_root = self.extract_artifact(archive, "active-")
         app = self.load_app(env, root=active_root, name="deployed_active_fixture")
@@ -243,6 +258,8 @@ class DistributionTests(unittest.TestCase):
                 indent=2) + "\n")
             (app.RUNTIME_DATA / ".locks").write_text(app.lock_hash())
             (app.RUNTIME_DATA / ".locks").chmod(0o600)
+            if app.host.DARWIN:
+                self.write_native_fixture(app.RUNTIME_DATA, app.ROOT)
         return app
 
     def persistent_snapshot(self, env):
@@ -573,6 +590,8 @@ class DistributionTests(unittest.TestCase):
         app.RUNTIME_DATA.mkdir(parents=True)
         stamp = app.RUNTIME_DATA / ".locks"
         stamp.write_text(app.lock_hash())
+        if app.host.DARWIN:
+            self.write_native_fixture(app.RUNTIME_DATA, app.ROOT)
         app.MANIFEST.write_text(json.dumps({
             "root": str(self.checkout.resolve()), "revision": self.revision,
             "python": sys.executable, "links": {str(p): str(t) for p, t in previous.items()},
@@ -1632,8 +1651,10 @@ esac
                 "config/tmux.conf": (self.checkout / "config/tmux.conf").read_bytes()
                                     + b"\n# compatible candidate\n",
             }))
-        self.install_minimal_deployment(env, active_archive)
-        runtime_root = Path(env["XDG_RUNTIME_DIR"]) / "renormterm"
+        app = self.install_minimal_deployment(env, active_archive)
+        runtime_root = Path(app.zellij_env(False)["ZELLIJ_SOCKET_DIR"])
+        self.assertEqual(runtime_root, Path(env["XDG_RUNTIME_DIR"]) / "renormterm")
+        self.assertFalse(runtime_root.is_relative_to(app.host.runtime_base()))
         runtime_root.mkdir(mode=0o700)
         version_root = runtime_root / "contract_version_1"
         version_root.mkdir(mode=0o700)
