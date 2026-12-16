@@ -5,6 +5,12 @@
 <p align="center">A minimal, unified terminal workspace for scientific computing and development.</p>
 <p align="center"><em>Integrate out redundancy. Retain the essential degrees of freedom.</em></p>
 <p align="center">
+  <a href="https://github.com/xuxing-ppp/RenormTerm/releases"><img src="https://img.shields.io/github/v/release/xuxing-ppp/RenormTerm?style=flat&amp;color=087e8b&amp;label=release" alt="Latest GitHub release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-475569?style=flat" alt="MIT License"></a>
+  <a href="docs/installation.md#ubuntu"><img src="https://img.shields.io/badge/Ubuntu-x86--64-475569?style=flat" alt="Ubuntu x86-64"></a>
+  <a href="docs/installation.md#macos"><img src="https://img.shields.io/badge/macOS-Apple_Silicon-475569?style=flat" alt="macOS Apple Silicon"></a>
+</p>
+<p align="center">
   <a href="https://github.com/xuxing-ppp/RenormTerm/releases">Releases</a> ·
   <a href="docs/installation.md">Installation</a> ·
   <a href="docs/user-guide.md">User guide</a> ·
@@ -123,6 +129,14 @@ The Typst workflow edits the highlighted temperature in `report.typ` and shows
 the result card updating in the integrated live preview. It then uses
 **Jump to PDF** (`Ctrl-r p j`) to demonstrate source-to-preview synchronization
 by moving the preview to the report's Results section.
+
+With a compatible TermPDF build, live Typst preview supports bidirectional
+synchronization:
+
+- **Source → PDF:** Click source text or use `Ctrl-r p j`.
+- **PDF → Source:** Click rendered PDF text or press `s` in the viewer.
+
+Both directions preserve keyboard focus in the originating pane.
 
 Markdown preview is part of the core workspace. Other viewers and document
 conversion require the corresponding optional packages. See
