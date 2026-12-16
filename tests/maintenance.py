@@ -2816,7 +2816,7 @@ class MaintenanceTests(unittest.TestCase):
 
     def dependency_plan_with(self, config, *, mode=None, dep=(), shared=(), base=None,
                             names=("nvim", "pandoc"), base_names=("nvim",), provided=True,
-                            dry_run=True):
+                            dry_run=True, local=False):
         capabilities = {"nvim": {"private", "shared"}, "pandoc": {"shared"},
                         "zellij": {"private", "shared"}}
 
@@ -2845,6 +2845,7 @@ class MaintenanceTests(unittest.TestCase):
                     if policies.get(name) == "shared" and name in shared}
 
         options = self.dependency_options(config, mode, dep, dry_run=dry_run)
+        options.local = local
         options.preset = "minimal"
         options.repair = sorted(set(names))
         if not provided:
@@ -2859,6 +2860,47 @@ class MaintenanceTests(unittest.TestCase):
                 redirect_stdout(io.StringIO()) as output:
             result = self.app.dependency_plan(options)
         return result, captured, output.getvalue()
+
+    def test_dependency_install_hints_require_valid_homebrew_formula(self):
+        release = {"url": "https://example.invalid/tool.tar.gz"}
+        cases = (
+            ("formula", {"tmux": "tmux"}, "tmux", None, None,
+             "Homebrew: brew install tmux"),
+            ("formula selected instead of package", {"npm": "node"}, "npm", "npm", None,
+             "Homebrew: brew install node"),
+            ("padded formula", {"tmux": " tmux "}, "tmux", None, None,
+             "Homebrew: brew install tmux"),
+            ("missing formula uses verified release", {}, "termpdf", None, release,
+             f"verified release: {release['url']}"),
+            ("invalid formula uses verified release", {"termpdf": None}, "termpdf", None, release,
+             f"verified release: {release['url']}"),
+            ("blank formula uses Ubuntu package", {"rg": "   "}, "rg", "ripgrep", None,
+             "Ubuntu package: sudo apt-get install ripgrep"),
+            ("non-string formula uses generic hint", {"tool": 1}, "tool", None, None,
+             "install tool outside RenormTerm or disable the component that requires it"),
+            ("no formula or package uses generic hint", {}, "tool", "", None,
+             "install tool outside RenormTerm or disable the component that requires it"),
+        )
+        for label, brew, name, package, release_info, expected in cases:
+            with self.subTest(label):
+                actual = self.app.dependency_install_hint(
+                    SimpleNamespace(brew=brew), name, package, release_info)
+                self.assertEqual(actual, expected)
+                self.assertNotIn("None", actual)
+
+    def test_macos_missing_tool_plan_uses_homebrew_formula_not_none(self):
+        config = self.catalog.default_config()
+        with patch.object(self.app.host, "DARWIN", True), \
+                patch.object(self.app.host, "LINUX", False), \
+                patch.object(renorm_deps.host, "DARWIN", True), \
+                patch.object(renorm_deps.host, "LINUX", False):
+            (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
+                config, mode="private", names=("zellij",), base_names=(), local=True)
+        self.assertEqual(selected, {})
+        self.assertEqual(actions["zellij"][0], "manual")
+        self.assertEqual(policy["overrides"], {})
+        self.assertIn("Homebrew: brew install zellij", output)
+        self.assertNotIn("brew install None", output)
 
     def test_auto_mode_reuses_shared_then_falls_back_to_private(self):
         config = self.catalog.default_config()

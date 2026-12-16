@@ -891,6 +891,17 @@ def interactive_dependency_choices(deps, names):
     return overrides
 
 
+def dependency_install_hint(deps, name, package, release):
+    formula = (deps.brew or {}).get(name)
+    if isinstance(formula, str) and formula.strip():
+        return f"Homebrew: brew install {formula.strip()}"
+    if isinstance(package, str) and package.strip():
+        return f"Ubuntu package: sudo apt-get install {package.strip()}"
+    if release:
+        return f"verified release: {release['url']}"
+    return f"install {name} outside RenormTerm or disable the component that requires it"
+
+
 def _dependency_plan(deps, options, refresh):
     config = getattr(options, "config_data", None)
     if config is None:
@@ -1215,10 +1226,7 @@ def _dependency_plan(deps, options, refresh):
                     source = str(archive)
             print(f"Plan {name}: private release {source} -> {destination}")
         else:
-            hint = (f"Homebrew: brew install {package}" if name in deps.brew else
-                    f"Ubuntu package: sudo apt-get install {package}" if package else
-                    f"verified release: {release['url']}" if release else
-                    f"install {name} outside RenormTerm or disable the component that requires it")
+            hint = dependency_install_hint(deps, name, package, release)
             print(f"Plan {name}: install a compatible version yourself; RenormTerm does not "
                   f"install Shared software"
                   + (f" ({hint})" if hint else ""))
@@ -1234,10 +1242,7 @@ def _dependency_plan(deps, options, refresh):
                 else:
                     print("Not installed: " + message)
             else:
-                hint = (f"Homebrew: brew install {package}" if name in deps.brew else
-                        f"Ubuntu package: sudo apt-get install {package}" if package else
-                        f"verified release: {release['url']}" if release else
-                        f"install {name} outside RenormTerm or disable the component that requires it")
+                hint = dependency_install_hint(deps, name, package, release)
                 used_by = ", ".join(catalog.tool_usage(
                     config, "darwin" if host.DARWIN else "linux").get(name, []) or [])
                 blockers.append(f"{name}: install a compatible version yourself"
