@@ -1622,6 +1622,15 @@ def command_matches(runtime, name, target):
     return any(text == command_script(name, value) for value in values)
 
 
+def wrapper_entries(choices, aliases=None):
+    """Return the final command wrappers written for a runtime selection."""
+    entries = {name: target for name, target in choices.items() if target is not None}
+    for alias, target in (aliases or {}).items():
+        if alias and target:
+            entries[alias] = target
+    return entries
+
+
 def write_selection(stage, choices, policy, metadata=None, aliases=None, *, affected=None):
     commands = stage / "commands"
     if commands.is_symlink():
@@ -1634,10 +1643,7 @@ def write_selection(stage, choices, policy, metadata=None, aliases=None, *, affe
             shutil.rmtree(commands)
         commands.mkdir()
         affected = None
-    entries = {name: target for name, target in choices.items() if target is not None}
-    for alias, target in (aliases or {}).items():
-        if alias and target:
-            entries[alias] = target
+    entries = wrapper_entries(choices, aliases)
     for name, target in entries.items():
         if affected is not None and name not in affected:
             continue

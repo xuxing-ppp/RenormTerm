@@ -828,10 +828,14 @@ def runtime_compatible(app, config, selection):
     """Probe only the required, recorded tools on the reuse path."""
     import renorm_deps
 
-    if not isinstance(selection, dict) or not isinstance(selection.get("selected"), dict):
+    if (not isinstance(selection, dict)
+            or selection.get("schema") != renorm_deps.DEPENDENCY_SCHEMA_VERSION
+            or not isinstance(selection.get("selected"), dict)
+            or any(not isinstance(value, str) for value in selection["selected"].values())):
         return False
     deps = renorm_deps.Dependencies(app)
     required = deps.catalog.runtime_tools(config, "darwin" if app.host.DARWIN else "linux")
+    core = set(deps.catalog.core)
     choices = selection["selected"]
     try:
         with deps.observation():
@@ -851,19 +855,23 @@ def runtime_compatible(app, config, selection):
                     return False
 
             for name in sorted(required & set(deps.names)):
-                value = choices.get(name)
-                if not isinstance(value, str):
-                    return False
+                if name not in choices:
+                    if name in core:
+                        return False
+                    continue
+                value = choices[name]
                 path = Path(value) if Path(value).is_absolute() else app.RUNTIME_DATA / value
                 if not resolved_target(name, path) or deps.check(name, path)[1]:
                     return False
                 if not renorm_deps.command_matches(app.RUNTIME_DATA, name, value):
                     return False
             for name in sorted(required & deps.mason.keys()):
+                if name not in choices:
+                    if name in core:
+                        return False
+                    continue
                 executable = deps.mason[name]["executable"]
-                value = choices.get(name)
-                if not isinstance(value, str):
-                    return False
+                value = choices[name]
                 path = Path(value) if Path(value).is_absolute() else app.RUNTIME_DATA / value
                 if not resolved_target(name, path):
                     return False

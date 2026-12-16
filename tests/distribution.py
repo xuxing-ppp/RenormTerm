@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Release reproducibility and isolated application registration."""
 
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 import gzip
 import importlib.machinery
 import importlib.util
@@ -880,6 +880,67 @@ esac
         app.renorm_config.save(app, app.renorm_config.Catalog(app.ROOT).default_config())
         return app.manifest()["artifact_id"]
 
+    def test_application_only_upgrades_reuse_runtime_with_missing_optional_tools(self):
+        env = self.isolated()
+        base = self.build_edited_artifact(
+            "reuse-base",
+            self.minimal_runtime_edits({"config/tmux.conf": b"# base\n"}))
+        app = self.install_minimal_deployment(env, base)
+        config = app.renorm_config.Catalog(app.ROOT).default_config()
+        for name in config["features"]:
+            config["features"][name] = False
+        for language in config["languages"].values():
+            for role in language:
+                language[role] = False
+        config["languages"]["latex"] = {"lsp": True, "formatter": True, "linter": True}
+        config["preset"] = "custom"
+        app.renorm_config.save(app, config)
+
+        def target(label):
+            archive = self.build_edited_artifact(
+                label, self.minimal_runtime_edits({
+                    "config/tmux.conf": f"# {label}\n".encode()}))
+            root = self.extract_artifact(archive, label)
+            metadata = deployment.artifact_metadata(
+                deployment.read_json(root, deployment.ARTIFACT))
+            return root, metadata
+
+        first, first_meta = target("reuse-first")
+        second, second_meta = target("reuse-second")
+        runtime = app.RUNTIME_DATA
+        inode = runtime.stat().st_ino
+        before = {
+            str(path.relative_to(runtime)): (
+                os.readlink(path) if path.is_symlink()
+                else path.read_bytes() if path.is_file() else None)
+            for path in sorted(runtime.rglob("*"))
+        }
+        options = SimpleNamespace(dry_run=False, yes=True, archives=None)
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(managed, "check_inactive"), \
+                patch.object(app, "dependency_plan",
+                             side_effect=AssertionError("reused runtime was replanned")), \
+                patch.object(app, "setup_runtime",
+                             side_effect=AssertionError("reused runtime was staged")):
+            for index, (root, metadata) in enumerate(((first, first_meta),
+                                                      (second, second_meta)), 1):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    managed.change_version(app, app.manifest(), root, metadata,
+                                           options, app.renorm_maintenance)
+                self.assertIn("Reuse the current private runtime.", output.getvalue())
+                self.assertNotIn("Dependency plan:", output.getvalue())
+                self.assertEqual(app.manifest()["artifact_id"], metadata["artifact_id"])
+                self.assertEqual(runtime.stat().st_ino, inode)
+                self.assertFalse(list(app.DATA.glob(".candidate-*")))
+                after = {
+                    str(path.relative_to(runtime)): (
+                        os.readlink(path) if path.is_symlink()
+                        else path.read_bytes() if path.is_file() else None)
+                    for path in sorted(runtime.rglob("*"))
+                }
+                self.assertEqual(after, before, f"runtime changed on upgrade {index}")
+
     def test_application_upgrade_recovers_missing_private_mason_targets(self):
         env = self.isolated()
         app = self.load_app(env)
@@ -1439,15 +1500,19 @@ esac
         compiler.touch(mode=0o700)
         compiler_version = app.RUNTIME_DATA / "mason/bin/compiler-version"
         compiler_version.touch(mode=0o700)
-        selection = {"selected": {"core": "core-tool", "compiler": "mason/bin/compiler",
-                                  "disabled": "missing"}}
+        selection = {"schema": 3, "selected": {
+            "core": "core-tool", "compiler": "mason/bin/compiler",
+            "disabled": "missing"}}
         deps = SimpleNamespace(
             app=SimpleNamespace(RUNTIME_DATA=app.RUNTIME_DATA, ROOT=ROOT,
                                 STATE=app.STATE, CACHE=app.CACHE),
-            catalog=SimpleNamespace(runtime_tools=lambda *args: {"core", "compiler"}),
-            names=["core", "disabled"],
+            catalog=SimpleNamespace(
+                core=["core"], runtime_tools=lambda *args: {
+                    "core", "compiler", "optional-tool", "optional-mason"}),
+            names=["core", "optional-tool", "disabled"],
             mason={"compiler": {"executable": "compiler",
-                                "version_executable": "compiler-version"}},
+                                "version_executable": "compiler-version"},
+                   "optional-mason": {"executable": "optional-mason"}},
             releases={}, libraries={}, observation=nullcontext,
             mason_selection=lambda: ["compiler"],
             _mason_probe=lambda *args: ("valid", True),
@@ -1466,7 +1531,14 @@ esac
             deps.check = lambda *args: ("invalid", "requires a newer version")
             self.assertFalse(managed.runtime_compatible(app, {}, selection))
             deps.check = lambda name, path: ("compatible", "") if path == tool else self.fail(name)
-            self.assertFalse(managed.runtime_compatible(app, {}, {"selected": {}}))
+            self.assertFalse(managed.runtime_compatible(
+                app, {}, {"schema": 3, "selected": {}}))
+            self.assertFalse(managed.runtime_compatible(
+                app, {}, {"selected": selection["selected"]}))
+            self.assertFalse(managed.runtime_compatible(
+                app, {}, {"schema": 2, "selected": selection["selected"]}))
+            self.assertFalse(managed.runtime_compatible(
+                app, {}, {"schema": 3, "selected": {"core": None}}))
             self.assertFalse(managed.runtime_compatible(app, {}, selection))
             wrapper = app.RUNTIME_DATA / "commands/core"
             wrapper.parent.mkdir()
@@ -1477,6 +1549,13 @@ esac
                 path.write_text(renorm_deps.command_script(alias, f"mason/bin/{alias}"))
                 path.chmod(0o700)
             self.assertTrue(managed.runtime_compatible(app, {}, selection))
+            # Core must remain recorded even when optional tools are absent.
+            self.assertFalse(managed.runtime_compatible(
+                app, {}, {"schema": 3, "selected": {"compiler": "mason/bin/compiler"}}))
+            # A recorded non-core dependency remains strictly validated.
+            broken = {"schema": 3, "selected": dict(
+                selection["selected"], compiler="mason/bin/missing")}
+            self.assertFalse(managed.runtime_compatible(app, {}, broken))
             # A broken required companion wrapper prevents reuse.
             companion = app.RUNTIME_DATA / "commands/compiler-version"
             companion.write_text(renorm_deps.command_script(
@@ -1495,6 +1574,9 @@ esac
                 "effective": "private" if name == "core" else None,
                 "error": "" if name == "core" else "ownership record is missing"}
             self.assertFalse(managed.runtime_compatible(app, {}, selection))
+            # Legal uninstalled optional non-core tools do not block reuse.
+            self.assertTrue(managed.runtime_compatible(app, {}, {
+                "schema": 3, "selected": {"core": "core-tool"}}))
 
     def test_uninstall_quarantine_rollback_failure_preserves_evidence_and_can_retry(self):
         env = self.isolated()

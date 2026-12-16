@@ -1608,20 +1608,20 @@ def setup_runtime(deps, selected, actions, local, archives=None, rollback=None,
                 if name in saved_releases}
     wrapper_aliases = renorm_deps.mason_wrapper_aliases(
         deps, choices, RUNTIME_DATA, clangd_command)
-    unchanged = (saved.get("selected") == choices
-                 and saved.get("verified") == verified and saved.get("releases") == releases
-                 and all(renorm_deps.command_matches(RUNTIME_DATA, alias, target)
-                         for alias, target in wrapper_aliases.items())
-                 and all(renorm_deps.command_matches(RUNTIME_DATA, name, target)
-                         for name, target in choices.items()
-                         if scope is None or name in scope))
+    unchanged_candidates = (saved.get("selected") == choices
+                            and saved.get("verified") == verified
+                            and saved.get("releases") == releases)
+    command_entries = renorm_deps.wrapper_entries(choices, wrapper_aliases)
+    if scope is None:
+        checked_commands = set(command_entries)
+    else:
+        checked_commands = (set(wrapper_aliases) | (set(choices) & set(scope))) & set(command_entries)
+    commands_match = all(renorm_deps.command_matches(RUNTIME_DATA, name, command_entries[name])
+                         for name in checked_commands)
     if clangd_command and (not scoped or "clangd" in scope):
-        unchanged = unchanged and renorm_deps.command_matches(RUNTIME_DATA, "clangd", clangd_command)
-    if prepare:
-        unchanged = unchanged and all(
-            renorm_deps.command_matches(RUNTIME_DATA, name, target)
-            for name, target in choices.items() if not scoped or name in scope
-        )
+        commands_match = commands_match and renorm_deps.command_matches(
+            RUNTIME_DATA, "clangd", clangd_command)
+    unchanged = unchanged_candidates and commands_match
     selection_unchanged = (sorted(prior_mason) == sorted(mason_selection) if scoped
                            else stamp.is_file() and stamp.read_text() == digest)
     if (selection_unchanged and not private and not drop and not prune_mason and not mason_work

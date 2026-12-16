@@ -2047,6 +2047,42 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn("pyright", data["verified"])
         self.assertNotIn("pyright", data["releases"])
 
+    def test_private_mason_version_alias_matches_make_runtime_noop(self):
+        runtime = self.runtime()
+        package = runtime / "mason/packages/pyright"
+        fake_tool(package / "pyright-langserver", "pyright", "pyright 1.1.414")
+        fake_tool(package / "pyright", "pyright", "pyright 1.1.414")
+        (package / "mason-receipt.json").write_text(json.dumps({
+            "source": {"id": "pkg:github/example/pyright@1.1.414"}}))
+        bin_dir = runtime / "mason/bin"
+        bin_dir.mkdir(parents=True)
+        for name in ("pyright", "pyright-langserver"):
+            (bin_dir / name).symlink_to(f"../packages/pyright/{name}")
+        deps = self.deps()
+        deps.sync_mason_records(["pyright"], before={}, packages=deps.mason_receipts())
+        selected = {"pyright": "mason/bin/pyright-langserver"}
+        renorm_deps.write_selection(
+            runtime, selected,
+            {"schema": 3, "selected": selected, "verified": {}, "releases": {}},
+            aliases=renorm_deps.mason_wrapper_aliases(deps, selected, runtime))
+        (runtime / "mason-selected.txt").write_text("pyright\n")
+        (runtime / ".locks").write_text(self.app.lock_hash(["pyright"]))
+        inode = runtime.stat().st_ino
+        checked = []
+        with patch.object(self.app, "editor_check",
+                          lambda path, **kwargs: checked.append(path)):
+            result = self.app.setup_runtime(
+                deps, {"pyright": runtime / "mason/bin/pyright-langserver"},
+                {}, False, mason_selection=["pyright"], prepare=True)
+        self.assertIsNone(result)
+        self.assertFalse(list(self.app.DATA.glob(".candidate-*")))
+        self.assertEqual(runtime.stat().st_ino, inode)
+        self.assertEqual(checked, [runtime])
+        self.assertTrue(renorm_deps.command_matches(
+            runtime, "pyright", "mason/bin/pyright"))
+        self.assertTrue(renorm_deps.command_matches(
+            runtime, "pyright-langserver", "mason/bin/pyright-langserver"))
+
     def test_lua_launcher_relocates_after_staging_promotion(self):
         candidate = self.base / ".candidate-test"
         staging = candidate / "runtime"
@@ -2091,6 +2127,9 @@ class MaintenanceTests(unittest.TestCase):
                   / "mason/packages/lua-language-server")
         if not (source / "libexec/bin/lua-language-server").is_file():
             self.skipTest("the pinned LuaLS package is not installed")
+        expected = next(line.rsplit("@", 1)[1]
+                        for line in (ROOT / "deps/mason.txt").read_text().splitlines()
+                        if line.startswith("lua-language-server@"))
         candidate = self.base / ".candidate-pinned"
         runtime = candidate / "runtime"
         package = runtime / "mason/packages/lua-language-server"
@@ -2105,7 +2144,7 @@ class MaintenanceTests(unittest.TestCase):
         launcher = runtime / "mason/packages/lua-language-server/lua-language-server"
         renorm_platform.repair_lua_launcher(runtime)
         self.assertEqual(subprocess.check_output(
-            [launcher, "--version"], text=True).strip(), "3.19.2")
+            [launcher, "--version"], text=True).strip(), expected)
 
     def test_existing_pinned_lua_package_is_repaired_without_reinstall(self):
         source = (Path(os.environ.get("RENORM_DATA")
@@ -2113,6 +2152,9 @@ class MaintenanceTests(unittest.TestCase):
                   / "mason/packages/lua-language-server")
         if not (source / "libexec/bin/lua-language-server").is_file():
             self.skipTest("the pinned LuaLS package is not installed")
+        expected = next(line.rsplit("@", 1)[1]
+                        for line in (ROOT / "deps/mason.txt").read_text().splitlines()
+                        if line.startswith("lua-language-server@"))
         runtime = self.runtime()
         package = runtime / "mason/packages/lua-language-server"
         shutil.copytree(source, package)
@@ -2144,7 +2186,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(receipt.read_bytes(), before)
         self.assertNotIn(".candidate-", launcher.read_text())
         self.assertEqual(subprocess.check_output(
-            [launcher, "--version"], text=True).strip(), "3.19.2")
+            [launcher, "--version"], text=True).strip(), expected)
 
     def test_existing_lua_launcher_is_repaired_without_reinstalling_package(self):
         runtime = self.runtime()
