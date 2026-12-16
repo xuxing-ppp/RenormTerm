@@ -23,19 +23,22 @@ function M.action(args, env)
   return vim.system(argv, options):wait(3000)
 end
 
+-- Zellij exposes the active swap layout name in TabInfo. Read all tabs so the
+-- query does not depend on a client's current-tab context.
 local function layout_direction()
-  if not M.available() then return "columns" end
-  local argv = command({ "pipe", "--name", "renorm-layout-direction", "--", "query" })
-  if not argv then return "columns" end
-  local ok, result = pcall(function()
-    return vim.system(argv, { text = true }):wait(1000)
-  end)
-  if ok and result and result.code == 0 then
-    local value = result.stdout or ""
-    if value:find("rows", 1, true) then return "rows" end
-    if value:find("columns", 1, true) then return "columns" end
+  local result = M.action({ "list-tabs", "--layout", "--json" })
+  if result and result.code == 0 then
+    local ok, tabs = pcall(vim.json.decode, result.stdout or "")
+    if ok and type(tabs) == "table" then
+      local selected
+      for _, tab in ipairs(tabs) do
+        if type(tab) == "table" and tab.active then selected = tab; break end
+      end
+      selected = selected or tabs[1]
+      local name = selected and selected.active_swap_layout_name
+      if name == "columns" or name == "rows" then return name end
+    end
   end
-  return "columns"
 end
 
 M.layout_direction = layout_direction

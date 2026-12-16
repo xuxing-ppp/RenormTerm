@@ -1972,7 +1972,7 @@ local function test()
   preview.open = preview_open
 
   local workspace = require("renorm.workspace")
-  workspace.layout_direction = function() return "columns" end
+  workspace.layout_direction = function() return nil end
   local action = workspace.action
   local panes_async = workspace.panes_async
   local close_pane_async = workspace.close_pane_async

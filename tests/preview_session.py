@@ -162,10 +162,6 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         wait("The preview command is registered", lambda: manager.editor(project, "exists(':IdePreview')") == "2")
         open_file(image)
         original = wait("Image preview opened", preview_focused)
-        direction = manager.zellij("--session", project, "pipe",
-                                   "--name", "renorm-layout-direction", "--", "query")
-        assert direction.returncode == 0 and direction.stdout.strip() == "columns", (
-            direction.returncode, direction.stdout, direction.stderr)
         pin(original)
         assert not original["is_fullscreen"]
         focus_flag = "luaeval('vim.g.renorm_editor_focused and 1 or 0')"

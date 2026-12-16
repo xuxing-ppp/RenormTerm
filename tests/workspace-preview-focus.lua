@@ -17,6 +17,7 @@ local panes = {
 }
 local commands = {}
 local action_envs = {}
+local tab_info_output = ""
 local visible = true
 local late_pane
 local late_from
@@ -35,6 +36,9 @@ workspace.action = function(args, env)
   commands[#commands + 1] = vim.deepcopy(args)
   action_envs[#action_envs + 1] = env and vim.deepcopy(env) or nil
   if args[1] == "list-clients" then return { code = 0, stdout = "" } end
+  if args[1] == "list-tabs" then
+    return { code = 0, stdout = tab_info_output, stderr = "" }
+  end
   if args[1] == "are-floating-panes-visible" then
     return visible and { code = 0, stdout = "true\n" } or { code = 2, stdout = "" }
   end
@@ -61,6 +65,22 @@ local function direction(command)
     if value == "--direction" then return command[index + 1] end
   end
 end
+
+-- Native direction comes only from Zellij's TabInfo; other swap layout names
+-- and unreadable replies are unavailable.
+tab_info_output = vim.json.encode({ { active = true, active_swap_layout_name = "columns" } })
+assert(workspace.layout_direction() == "columns")
+tab_info_output = vim.json.encode({
+  { active = false, active_swap_layout_name = "rows" },
+  { active = true, active_swap_layout_name = "rows" },
+})
+assert(workspace.layout_direction() == "rows")
+tab_info_output = vim.json.encode({ { active = true, active_swap_layout_name = "BASE" } })
+assert(workspace.layout_direction() == nil)
+tab_info_output = vim.json.encode({ { active = true, active_swap_layout_name = vim.NIL } })
+assert(workspace.layout_direction() == nil)
+tab_info_output = "{broken"
+assert(workspace.layout_direction() == nil)
 
 -- A focused floating pane must not make preview splitting fail. Floating
 -- panes are hidden for each split and restored afterwards.

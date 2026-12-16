@@ -151,9 +151,11 @@ directly.
 One workspace keeps at most one unpinned preview instance. The first preview
 splits the editor pane locally. When no unpinned preview exists, a new preview
 splits the most recently pinned valid preview in place, keeping both panes; the
-preferred split axis follows the current global layout direction and falls back
-to the other axis when the native split lacks room. Replacing an existing
-unpinned preview keeps Zellij's in-place predecessor lifecycle: the old pane
+preferred split axis follows a valid native Zellij Columns/Rows layout when
+multiple content panes exist, otherwise it adapts to the target pane's width
+and height, and falls back to the other axis when the native split lacks room.
+Replacing an existing unpinned preview keeps Zellij's in-place predecessor
+lifecycle: the old pane
 stays until the new viewer is verified, then is moved/retired asynchronously;
 a failed startup restores the old pane. Replacement chooses its local split
 axis from the predecessor's available space and also allows a safe fallback.
@@ -176,11 +178,11 @@ suppressed and exits back to the same hidden geometry and editor visibility.
 visible content pane is a no-op. The project bar renders both states when
 space allows, while internal split zoom is rendered in the Neovim tab bar from
 the live zoom state. Hide/Show Editor, editor restoration and `c`/`r` apply one
-of the two generic native swap layouts (`columns`/`rows`); the single global
-direction is owned by the popup coordinator, and auto layout is disabled. The
-bundled popup grants `ReadCliPipes` and answers `renorm-layout-direction` CLI
-pipe queries from that coordinator, so Neovim does not keep a second direction
-state.
+of the two generic native swap layouts (`columns`/`rows`), and auto layout is
+disabled. Native Zellij `TabInfo.active_swap_layout_name` is the only direction
+source when it names Columns/Rows; otherwise the target pane's dimensions choose
+the direction adaptively. The popup and Neovim keep no separate direction state,
+and `c`/`r` apply the native swap layout directly.
 
 Ordinary single-file opens use one buffer-local temporary marker per Neovim
 workspace. A new eligible file replaces the marked buffer in every split,

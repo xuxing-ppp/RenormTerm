@@ -18,18 +18,12 @@ struct Popup {
     panes: PaneManifest,
     modal: Option<Modal>,
     generation: usize,
-    layout_direction: LayoutDirection,
-    last_direction_pipe: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LayoutDirection {
     Columns,
     Rows,
-}
-
-impl Default for LayoutDirection {
-    fn default() -> Self { Self::Columns }
 }
 
 impl LayoutDirection {
@@ -43,6 +37,14 @@ impl LayoutDirection {
             "rows" => Some(Self::Rows),
             _ => None,
         }
+    }
+}
+
+fn adaptive_layout_direction(columns: usize, rows: usize) -> LayoutDirection {
+    if columns > 0 && rows > columns {
+        LayoutDirection::Rows
+    } else {
+        LayoutDirection::Columns
     }
 }
 
@@ -120,8 +122,25 @@ fn is_tiled_placement_pane(pane: &PaneInfo) -> bool {
 }
 
 impl Popup {
-    fn apply_layout(&self) {
-        apply_tiled_swap_layout(self.layout_direction.name());
+    fn current_tab_info(&self) -> Option<TabInfo> {
+        let cached = self.tab.clone();
+        cached.as_ref()
+            .and_then(|tab| get_tab_info(tab.tab_id))
+            .or(cached)
+    }
+
+    fn layout_direction(&self, target: &PaneInfo) -> LayoutDirection {
+        if let Some(tab) = self.current_tab_info() {
+            if let Some(direction) = tab.active_swap_layout_name.as_deref()
+                .and_then(LayoutDirection::from_name)
+            {
+                return direction;
+            }
+            if target.pane_columns == 0 || target.pane_rows == 0 {
+                return adaptive_layout_direction(tab.viewport_columns, tab.viewport_rows);
+            }
+        }
+        adaptive_layout_direction(target.pane_columns, target.pane_rows)
     }
 
     fn notify_pane_zoom(&self) {
@@ -129,9 +148,9 @@ impl Popup {
             .timeout(Duration::from_secs(5)));
     }
 
-    fn restore_editor(&self, editor: &PaneInfo, focus: bool) {
+    fn restore_editor(&self, editor: &PaneInfo, focus: bool, direction: LayoutDirection) {
         show_pane_with_id(PaneId::Terminal(editor.id), false, focus);
-        self.apply_layout();
+        apply_tiled_swap_layout(direction.name());
     }
 
     fn toggle_editor(&mut self, origin: u32) {
@@ -143,14 +162,15 @@ impl Popup {
             self.notify_pane_zoom();
             return;
         }
+        let direction = self.layout_direction(editor);
         let id = PaneId::Terminal(editor.id);
         if editor.is_suppressed {
-            self.restore_editor(editor, true);
+            self.restore_editor(editor, true, direction);
         } else if panes.iter().any(|pane| is_preview(pane) && !pane.exited
             && !pane.is_suppressed && pane.is_selectable && !pane.is_floating)
         {
             hide_pane_with_id(id);
-            self.apply_layout();
+            apply_tiled_swap_layout(direction.name());
         }
     }
 
@@ -177,7 +197,8 @@ impl Popup {
             if let Some(editor) = panes.iter().find(|pane| is_editor(pane) && pane.is_suppressed) {
                 if !panes.iter().any(|pane| is_preview(pane) && !pane.exited && !pane.is_suppressed) {
                     // A held pane keeps the tab alive until the editor is tiled again.
-                    self.restore_editor(editor, false);
+                    let direction = self.layout_direction(editor);
+                    self.restore_editor(editor, false, direction);
                     continue;
                 }
             }
@@ -381,24 +402,12 @@ impl ZellijPlugin for Popup {
             PermissionType::ChangeApplicationState, PermissionType::InterceptInput,
             PermissionType::RunCommands, PermissionType::OpenTerminalsOrPlugins,
             PermissionType::ReadApplicationState, PermissionType::WriteToStdin,
-            PermissionType::ReadPaneContents, PermissionType::ReadCliPipes,
+            PermissionType::ReadPaneContents,
             PermissionType::MessageAndLaunchOtherPlugins,
         ]);
     }
 
     fn pipe(&mut self, message: PipeMessage) -> bool {
-        if let PipeSource::Cli(pipe_id) = &message.source {
-            if self.project_path.is_none() && self.config.contains_key("entry")
-                && message.name == "renorm-layout-direction"
-            {
-                if self.last_direction_pipe.as_deref() != Some(pipe_id.as_str()) {
-                    self.last_direction_pipe = Some(pipe_id.clone());
-                    cli_pipe_output(pipe_id, self.layout_direction.name());
-                }
-                set_cli_pipe_exit_code(pipe_id, 0);
-                return false;
-            }
-        }
         if matches!(&message.source, PipeSource::Cli(_)) && self.config.contains_key("entry")
             && message.args.get("client") == Some(&get_plugin_ids().client_id.to_string())
         {
@@ -415,7 +424,8 @@ impl ZellijPlugin for Popup {
                             .find(|pane| is_editor(pane) && pane.id == id && pane.is_suppressed)
                             .cloned();
                         if let Some(editor) = suppressed_editor {
-                            self.restore_editor(&editor, true);
+                            let direction = self.layout_direction(&editor);
+                            self.restore_editor(&editor, true, direction);
                         } else {
                             focus_terminal_pane(id, false, false);
                         }
@@ -511,8 +521,7 @@ impl ZellijPlugin for Popup {
                     && command.args.len() == 2 && command.args[0] == "renorm-layout"
                 {
                     if let Some(direction) = LayoutDirection::from_name(&command.args[1]) {
-                        self.layout_direction = direction;
-                        self.apply_layout();
+                        apply_tiled_swap_layout(direction.name());
                     }
                 } else {
                     self.open(command);
@@ -645,6 +654,16 @@ mod tests {
         let text = project_bar_text("/long/project/path", "", Some(pane_layout_indicator(30)), 30);
         assert!(text.contains("Pane Layout · q/Esc"), "{text:?}");
         assert!(text.width() <= 30);
+    }
+
+    #[test]
+    fn adaptive_layout_direction_follows_pane_aspect() {
+        assert_eq!(adaptive_layout_direction(120, 30), LayoutDirection::Columns);
+        assert_eq!(adaptive_layout_direction(30, 50), LayoutDirection::Rows);
+        assert_eq!(adaptive_layout_direction(40, 40), LayoutDirection::Columns);
+        assert_eq!(LayoutDirection::from_name("columns"), Some(LayoutDirection::Columns));
+        assert_eq!(LayoutDirection::from_name("rows"), Some(LayoutDirection::Rows));
+        assert_eq!(LayoutDirection::from_name("BASE"), None);
     }
 
     #[test]

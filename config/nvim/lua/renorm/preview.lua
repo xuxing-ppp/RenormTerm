@@ -282,15 +282,14 @@ local function valid_pinned_preview(current)
     and (current.started or current.restored)
 end
 
-local function has_pinned_preview()
-  for _, current in pairs(instances) do
-    if valid_pinned_preview(current) then return true end
-  end
-  return false
-end
-
 local function pane_key(pane)
   return pane.pane_id or ("terminal_" .. tostring(pane.id))
+end
+
+local function observed_pane(observed, id)
+  for _, pane in ipairs(observed or {}) do
+    if not pane.is_plugin and pane_key(pane) == id then return pane end
+  end
 end
 
 -- Use the most recent Pin while the session is live; restored records retain
@@ -319,9 +318,34 @@ local function pinned_target(observed)
   return selected
 end
 
-local function preferred_split_direction()
-  local layout = workspace.layout_direction and workspace.layout_direction() or "columns"
-  return layout == "rows" and "down" or "right"
+local function content_pane_count(observed, editor)
+  local tab = editor and editor.tab_id
+  local count = 0
+  for _, pane in ipairs(observed or {}) do
+    if not pane.is_plugin and not pane.is_floating and not pane.is_suppressed and not pane.exited
+      and (tab == nil or pane.tab_id == nil or pane.tab_id == tab) then
+      count = count + 1
+    end
+  end
+  return count
+end
+
+local function adaptive_split_direction(pane)
+  local columns = pane and pane.pane_columns
+  local rows = pane and pane.pane_rows
+  if type(columns) == "number" and type(rows) == "number"
+    and columns > 0 and rows > columns then
+    return "down"
+  end
+  return "right"
+end
+
+local function native_split_direction(observed, editor)
+  if content_pane_count(observed, editor) <= 1 then return nil end
+  local layout = workspace.layout_direction and workspace.layout_direction() or nil
+  if layout == "columns" then return "right" end
+  if layout == "rows" then return "down" end
+  return nil
 end
 
 -- Zellij needs at least two minimum terminal cells on the split axis (10).
@@ -667,47 +691,29 @@ local function display(current, path)
   if current.closed or current.pane then return end
   local title = preview_title(current)
   local old = not current.restored and committed_unpinned(current) or nil
-  if old and old.pinned then old = nil end
-  local observed
-  if old then
-    observed = workspace.panes()
-    if not observed then
-      dispose(current)
-      notify("Could not list workspace panes", vim.log.levels.WARN)
-      return
-    end
-    local present
-    for _, pane in ipairs(observed) do
-      if not pane.is_plugin and pane_key(pane) == old.pane then
-        present = pane
-        break
-      end
-    end
-    if not present then
-      dispose(old)
-      old = nil
-    end
+  local observed = workspace.panes()
+  if not observed then
+    dispose(current)
+    notify("Could not list workspace panes", vim.log.levels.WARN)
+    return
   end
+  if old and not observed_pane(observed, old.pane) then
+    dispose(old)
+    old = nil
+  end
+  local editor_id = vim.env.ZELLIJ_PANE_ID and ("terminal_" .. vim.env.ZELLIJ_PANE_ID) or nil
+  local editor = editor_id and observed_pane(observed, editor_id) or nil
+  local native = native_split_direction(observed, editor)
   local direction, near
   if old then
-    local old_pane
-    for _, pane in ipairs(observed) do
-      if not pane.is_plugin and pane_key(pane) == old.pane then old_pane = pane; break end
-    end
-    direction = local_split_direction(old_pane, current.direction or old.direction)
+    local old_pane = observed_pane(observed, old.pane)
+    direction = local_split_direction(old_pane, native or adaptive_split_direction(old_pane))
     near = old.pane
   else
-    if not observed and has_pinned_preview() then
-      observed = workspace.panes()
-      if not observed then
-        dispose(current)
-        notify("Could not list workspace panes", vim.log.levels.WARN)
-        return
-      end
-    end
-    local target = observed and pinned_target(observed) or nil
-    near = target and target.pane or (vim.env.ZELLIJ_PANE_ID and ("terminal_" .. vim.env.ZELLIJ_PANE_ID) or nil)
-    direction = current.direction or preferred_split_direction()
+    local target = pinned_target(observed)
+    local target_pane = target and observed_pane(observed, target.pane) or editor
+    near = target and target.pane or editor_id
+    direction = native or adaptive_split_direction(target_pane)
   end
   local pane, err, placed = workspace.open(
     title, { "_view", current.backend, path, current.dir }, {

@@ -57,13 +57,20 @@ local move_requests = {}
 local move_result = true
 local opened_opts = {}
 local workspace = {}
-local layout_direction = "columns"
+local layout_direction
 local pane_geometry = {}
+local editor_pane_geometry
 function workspace.available() return true end
 function workspace.layout_direction() return layout_direction end
 function workspace.action() return { code = 0, stdout = "", stderr = "" } end
 function workspace.panes()
   local list = {}
+  if editor_pane_geometry then
+    list[#list + 1] = { pane_id = "terminal_0", id = 0,
+      is_plugin = false, exited = false, is_suppressed = false,
+      is_floating = false, tab_id = 0,
+      pane_columns = editor_pane_geometry.columns, pane_rows = editor_pane_geometry.rows }
+  end
   for id, value in pairs(alive) do
     if value then
       local geometry = pane_geometry[id] or {}
@@ -190,6 +197,33 @@ local function live_list()
   return list
 end
 
+-- A single content pane is stateless: ignore any native swap name and choose
+-- from the target pane's aspect ratio.
+vim.env.ZELLIJ_PANE_ID = "0"
+layout_direction = "columns"
+editor_pane_geometry = { columns = 40, rows = 60 }
+local tall_path = write("tall-editor.png")
+local tall = opened(tall_path)
+local tall_options = opened_opts[#opened_opts]
+assert(tall_options.near == "terminal_0" and tall_options.direction == "down",
+  "tall single pane did not adapt downward: " .. vim.inspect(tall_options))
+preview.cancel_pending_for_path(tall_path)
+alive[tall.pane] = false
+wait("tall adaptive preview was not disposed", function() return tall.closed end)
+layout_direction = nil
+editor_pane_geometry = { columns = 120, rows = 30 }
+local wide_path = write("wide-editor.png")
+local wide = opened(wide_path)
+local wide_options = opened_opts[#opened_opts]
+assert(wide_options.near == "terminal_0" and wide_options.direction == "right",
+  "wide single pane did not adapt rightward: " .. vim.inspect(wide_options))
+preview.cancel_pending_for_path(wide_path)
+alive[wide.pane] = false
+wait("wide adaptive preview was not disposed", function() return wide.closed end)
+vim.env.ZELLIJ_PANE_ID = nil
+editor_pane_geometry = nil
+layout_direction = "columns"
+
 -- Restoration still has to prove the viewer is alive and must never promote a
 -- source tab.
 local restored_path = write("restored.png")
@@ -239,7 +273,7 @@ assert(not vim.tbl_contains(close_requests, restored.pane),
   "opening beside a pinned preview closed it")
 
 -- Pin/Unpin exchanges the flag between committed previews, and the newest
--- Pin becomes the split target. Saved directions override the global default.
+-- Pin becomes the split target; a valid native direction is followed there.
 assert(preview.pin(restored.pane) == true)
 assert(not restored.pinned and pinned_new.pinned, "Pin exchange selected the wrong preview")
 assert(pinned_new.pin_order and restored.pin_order

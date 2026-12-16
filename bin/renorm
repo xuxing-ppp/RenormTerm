@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import stat
 import subprocess as sp
@@ -371,19 +370,15 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
         grant = ("ChangeApplicationState; InterceptInput; RunCommands; OpenTerminalsOrPlugins; "
                  "ReadApplicationState; WriteToStdin; ReadPaneContents;")
         quoted_plugin = json.dumps(str(plugin), ensure_ascii=False)
-        new_grant = f"{quoted_plugin} {{ {grant} MessageAndLaunchOtherPlugins; ReadCliPipes; }}\n"
+        previous_grant = f"{quoted_plugin} {{ {grant} }}\n"
+        new_grant = f"{quoted_plugin} {{ {grant} MessageAndLaunchOtherPlugins; }}\n"
         info = private_permission_file(permissions)
         if info is None:
             Manager.write_file(permissions, new_grant)
         else:
             grants = permissions.read_text()
-            block = re.compile(rf"(?m)^{re.escape(quoted_plugin)}\s*\{{[^}}]*\}}")
-            match = block.search(grants)
-            if match:
-                if not all(permission in match.group(0)
-                           for permission in ("MessageAndLaunchOtherPlugins", "ReadCliPipes")):
-                    updated = grants[:match.start()] + new_grant.strip() + grants[match.end():]
-                    Manager.write_file(permissions, updated.rstrip("\n") + "\n")
+            if grants == previous_grant:
+                Manager.write_file(permissions, new_grant)
             elif (quoted_plugin not in grants
                   and renorm_deployment.inspect(sys.modules[__name__], {})["owner"] == "renormterm"):
                 # A migrated installation keeps the existing private permission

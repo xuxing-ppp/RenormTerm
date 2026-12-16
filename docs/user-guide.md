@@ -247,8 +247,11 @@ confirmation. Preferences are global and written atomically.
 The workspace keeps one reusable unpinned preview. The first preview splits
 the editor pane locally. Later previews split the most recently pinned valid
 preview when no unpinned preview exists, keeping both panes; if that axis lacks
-room, the other axis is tried safely. No global layout is applied when previews
-open or close. A new unpinned preview replaces the old unpinned one in place
+room, the other axis is tried safely. The preferred axis follows the native
+Zellij Columns/Rows layout when available with multiple content panes; with a
+single content pane or no native direction, it adapts to the target pane's
+width and height. No global layout is applied when previews open or close. A
+new unpinned preview replaces the old unpinned one in place
 through Zellij's native replacement, preserving its region; the old pane stays
 until the new viewer is verified, and a failed start restores it. Pinned
 previews are never replaced and can be present any number of times. Pin state
