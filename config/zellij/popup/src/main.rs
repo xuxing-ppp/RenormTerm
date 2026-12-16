@@ -149,8 +149,20 @@ impl Popup {
     }
 
     fn restore_editor(&self, editor: &PaneInfo, focus: bool, direction: LayoutDirection) {
-        show_pane_with_id(PaneId::Terminal(editor.id), false, focus);
+        let id = PaneId::Terminal(editor.id);
+        let moves = self.panes.panes.values()
+            .find(|panes| panes.iter().any(|pane| !pane.is_plugin && pane.id == editor.id))
+            .map(|panes| panes.iter().filter(|pane| is_tiled_placement_pane(pane)).count())
+            .unwrap_or(0);
+        show_pane_with_id(id, false, focus);
         apply_tiled_swap_layout(direction.name());
+        let move_direction = match direction {
+            LayoutDirection::Columns => Direction::Left,
+            LayoutDirection::Rows => Direction::Up,
+        };
+        for _ in 0..moves {
+            move_pane_with_pane_id_in_direction(id, move_direction);
+        }
     }
 
     fn toggle_editor(&mut self, origin: u32) {
