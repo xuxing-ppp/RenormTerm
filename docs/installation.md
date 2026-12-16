@@ -101,7 +101,7 @@ curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.
 | Project files and Git repositories | Remain in place. |
 | Shared software | Remains installed and externally managed. |
 | `local.lua`, an old `menu-theme` file and unrelated user files | Remain in place; review customization compatibility. Settings can migrate a remaining `menu-theme` value on first start; old preview settings under the state directory are removed by the v0.1.0 uninstaller and others must be configured again. |
-| Shell startup files | The recorded Bash hook is removed by the uninstaller; a manually added zsh line or other customizations remain. Reapply the platform shell setup as needed. |
+| Shell startup files | Installer-owned shell hooks are removed when unchanged; manually added integration and other customizations remain. Reapply shell integration as needed. |
 | Old dependency configuration and ownership records | Kept only in the optional backup; not imported. Configure features, providers and Python selection again as needed. |
 | Project recovery records | Kept only in the optional backup; not imported. Reopen projects and recreate saved layouts and persistent terminal registrations as needed. |
 | Private runtime and application | Removed by the old uninstaller and installed again as required by the new configuration. |
@@ -114,9 +114,8 @@ and `XDG_CACHE_HOME` settings). The uninstaller and installer handle custom
 XDG data/cache paths themselves. Do not delete entire XDG configuration, state
 or data directories.
 
-After installing, complete the platform-specific shell setup above, run
-`renorm --version` and `renorm manage doctor`, and open a project to verify the
-new installation.
+After installing, open a new shell, run `renorm --version` and
+`renorm manage doctor`, and open a project to verify the new installation.
 
 ## Release installation
 
@@ -185,8 +184,7 @@ can set Private or Shared for an individual tool. See
 The installer prints the tools it found, their compatibility and the proposed
 changes. Add `--dry-run` to review without applying. An unattended install that
 adds dependencies must pass an explicit preset, provider or selection override.
-After installing on Ubuntu, open a new Bash shell. On macOS, complete the
-[zsh setup](#macos) before launching.
+After installing, open a new shell so the shell integration is loaded.
 
 ```sh
 renorm ~/projects/example
@@ -194,84 +192,85 @@ renorm ~/projects/example
 
 Use an existing directory. Run `renorm` by itself to open the current folder.
 
-## Application upgrade and rollback
+## Application upgrade
 
-| Operation | Command | Changes |
-| --- | --- | --- |
-| Application Upgrade | `renorm manage upgrade` | Replaces the RenormTerm application with a newer verified artifact. Managed releases keep the active and previous versions. |
-| Application Rollback | `renorm manage rollback` | Restores the previous compatible managed application and keeps the replaced version for rollback. |
+Manage the installed application from the active installation:
+
+```sh
+renorm manage upgrade
+renorm manage upgrade --version VERSION
+renorm manage upgrade --archive /path/to/renormterm-VERSION.tar.gz
+```
+
+`renorm manage upgrade` switches to the latest stable GitHub Release.
+`--version VERSION` switches to the specified official release, including an
+older compatible release (downgrade). `--archive PATH` switches using a local
+installation archive. All three entry points use the same managed Application
+switching transaction.
 
 Application replacement requires all RenormTerm workspaces and persistent
 terminals to be closed. An idle persistent terminal blocks deployment just
 like a running one. If the private terminal backend cannot be verified, the
 operation fails safely. Unrelated tmux sessions do not block deployment.
-
-Review an upgrade or rollback first:
+Review a switch first:
 
 ```sh
 renorm --version
 renorm manage upgrade --dry-run
 renorm manage upgrade --version VERSION --dry-run
 renorm manage upgrade --archive /path/to/renormterm-VERSION.tar.gz --dry-run
-renorm manage rollback --dry-run
 ```
 
 Remove `--dry-run` to apply. Use `--yes` for unattended runs. The commands must
 run from the active installation and outside RenormTerm workspaces.
 
+If the target Artifact ID is identical to the active one, the command is a
+no-op for both normal execution and `--dry-run`: it prints a concise already
+active message and exits with status 0 without redeploying, reconciling the
+runtime or changing configuration. Switching is never decided by version number
+alone, because separate development builds can share a version number.
+
 An Application Upgrade reuses the current private runtime when the release
 changes only application files. If pins, locks or runtime inputs changed, the
 compatible Private runtime changes are staged in the same transaction. Prepare
 incompatible Shared dependency changes separately through their package
-manager before upgrading. Rollback checks the current configuration and runtime
-against the previous application. Both preserve strict configured-provider
-eligibility, Shared ownership and transactional rollback on failure.
+manager before upgrading. Application switching preserves strict
+configured-provider eligibility, Shared ownership and transactional rollback on
+failure.
 
-Application switching and rollback are available only between compatible
-application formats: the target artifact's project index, dependency
-configuration and runtime dependency metadata schema versions must match the
-current application exactly. Missing, older or newer format versions are
-rejected before target application code, workspace activity checks or runtime
-planning run. Cross-format migration is unsupported.
+Application switching is available only between compatible application
+formats: the target artifact's project index, dependency configuration and
+runtime dependency metadata schema versions must match the current application
+exactly. Missing, older or newer format versions are rejected before target
+application code, workspace activity checks or runtime planning run. Released
+v0.1.0 data and cross-format migration are unsupported and rejected.
 
-The active application performs managed upgrades and rollbacks with the same
-maintenance lock, recovery, activity, Runtime reconciliation and atomic switch
-lifecycle. The installer only downloads, verifies and unpacks the target
-artifact before handing it to the active application; the target artifact's
-code does not take over the running deployment.
+The active application performs managed upgrades with the same maintenance
+lock, recovery, activity, Runtime reconciliation and atomic switch lifecycle.
+The installer only downloads, verifies and unpacks the target artifact before
+handing it to the active application; the target artifact's code does not take
+over the running deployment.
+
+After a successful switch, unused old managed versions are removed safely when
+their ownership and contents still verify. Incomplete transactions preserve
+every version needed for recovery; interrupted activation recovery uses the
+manifest and journal before any cleanup. A failed switch automatically rolls
+back to the previous application and runtime inside the same transaction.
 
 Installed Private packages whose release pin or content changed can be refreshed
 through **Redeploy** in Package Detail. Redeploy uses the existing package
 repair planner and scoped runtime transaction; it preserves configured
 providers, ownership and execution bindings, does not provision missing
 optional tools implicitly, and never modifies Shared software. Application
-Upgrade, Rollback and `scripts/deploy-local.sh` deployments reconcile changed
-Private release pins, archive checksums, Mason lock inputs and plugin locks in
-their existing transaction, reusing the runtime when no reconciliation is
-required.
+Upgrades and `scripts/deploy-local.sh` deployments reconcile changed Private
+release pins, archive checksums, Mason lock inputs and plugin locks in their
+existing transaction, reusing the runtime when no reconciliation is required.
 
 `renorm manage install --package NAME` is the ordinary scoped
 installation/repair path. It installs a missing eligible package or repairs an
 unavailable or incompatible installation, but it does not necessarily refresh a
 still-compatible Private release solely because its archive pin changed; use
 Package Detail Redeploy for that refresh case.
-
-To roll back a managed application:
-
-```sh
-renorm manage rollback --dry-run
-renorm manage rollback
-```
-
-Rollback switches to the previous successful managed application and keeps the
-version it replaced, so the operation is reversible. It is available only after
-a later managed application has replaced the active one. A first managed
-installation or checkout migration records no previous application, so rollback
-becomes available after the next Application Upgrade or local deployment. It
-does not select an older release by tag. To install a specific older compatible
-release instead, use `renorm manage upgrade --version VERSION`. A checkout
-deployment rolls back with Git: check out the intended revision and rerun its
-installer.
 
 ## Lossless checkout migration
 
@@ -326,19 +325,24 @@ disconnected jobs to keep running. Check these conditions with
 ./bin/renorm manage install
 ```
 
-The installer adds a Bash startup hook. Open a new Bash shell, or load the hook
-in the current shell with:
+The installer integrates RenormTerm with existing `~/.bashrc` and `~/.zshrc`
+files. If both exist, both shells are integrated. If the default shell has no
+startup file yet, the installer creates the needed file. Bash login startup
+files are handled using Bash's startup-file order, and Zsh uses `ZDOTDIR` when
+set. Open a new shell, or load the integration in the current shell with:
 
 ```bash
 source "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.bash"
+source "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.zsh"
 ```
 
-Reloading removes the old `y` function if it came from RenormTerm. Use
-`./bin/renorm manage install --pilot` to leave Bash startup unchanged.
-RenormTerm shells still provide `rp` and `rb`. The integration reloads
-idempotently. It keeps an existing conflicting `renorm` alias or function, and
-an existing `rp` or `rb` alias, function or external command, instead of
-overwriting it; it warns when a shortcut was not installed.
+Use the line for your shell. Reloading removes the old `y` function if it came
+from RenormTerm. Use `./bin/renorm manage install --pilot` to skip all
+external shell startup changes. RenormTerm shells still provide `rp` and `rb`.
+The integration reloads idempotently and avoids duplicate loading. It keeps an
+existing conflicting `renorm` alias or function, and an existing `rp` or `rb`
+alias, function or external command, instead of overwriting it; it warns when a
+shortcut was not installed.
 
 ### macOS
 
@@ -368,9 +372,10 @@ Zellij, or provision a pinned Private Zellij. Homebrew installations of tools
 such as Zellij, tmux and `utf8proc` remain user-managed Shared packages; install
 them with Homebrew and recheck. RenormTerm does not install or update them.
 
-Installation uses your existing zsh configuration. Add the following line to
-`~/.zshrc` and open a new shell to enable `renorm`, `rp` and `rb`. To enable
-them immediately, run the line in the current zsh session.
+Installation uses your existing zsh configuration and `ZDOTDIR` when set. The
+installer adds the Zsh hook to `.zshrc` and creates it when the default shell is
+Zsh and the file is missing. Open a new shell to enable `renorm`, `rp` and
+`rb`. To enable them immediately, run this line in the current zsh session:
 
 ```zsh
 [[ -r "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.zsh" ]] && source "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.zsh"
@@ -411,11 +416,11 @@ the same deployment transaction. `--dry-run`, `--yes`,
 `--archives` and `--pilot` are forwarded. `--archive`, `--version` and
 `--upgrade` are selected by the wrapper and cannot be passed through.
 
-After a later local deployment has replaced an active managed application, use
-`renorm manage rollback` to return to it. The first local deployment, like a
-first checkout migration, has no previous managed application and therefore
-nothing to roll back. The checkout is never overwritten, and cleanup or rollback
-still use the existing managed transactions.
+Each successful deployment removes the replaced unused managed version when it
+can be verified. The checkout is never overwritten; deploy from the desired
+checkout revision again or use `renorm manage upgrade --archive` to switch to a
+verified local artifact. Incomplete deployments retain all versions needed by
+automatic transaction rollback and recovery.
 
 ## Install strategies
 
@@ -678,46 +683,53 @@ Mason packages are never removed by cleanup.
 
 ## Uninstall and data retention
 
-Save work, stop projects and review `renorm manage uninstall --dry-run` from an
-external terminal. Then run `renorm manage uninstall`. Default uninstall removes
-deployment links, the managed application, the private runtime, caches and
-transient state. It keeps project and terminal recovery records, user
-configuration and shared dependency ownership records.
+Save work, stop projects and review the plan first:
 
-Add `--remove recovery`, `--remove config` or `--remove ownership` to remove
-those categories explicitly. Other categories are `application`, `links`,
-`runtime`, `cache`, `state` and `manual-mason`. `--keep runtime`, `--keep cache`
-and `--keep state` retain individual categories. Scripts can use
-`--confirm-remove-recovery` to request removal of recovery data. Manual or
-unverifiable Mason ownership blocks runtime removal until the evidence is
-resolved or `--remove manual-mason` is explicitly confirmed. Without a
-deployment manifest, only explicitly requested categories are removed. `--keep`
-takes precedence over `--remove`. Using `--keep links` also preserves the
-recorded Bash hook and deployment manifest.
+```sh
+renorm manage uninstall --dry-run
+renorm manage uninstall
+renorm manage uninstall --keep-config
+```
+
+Both forms support `--dry-run` and `--yes`, and actual removal asks for
+confirmation unless `--yes` is supplied. Run uninstall from an external
+terminal.
+
+Default uninstall removes the RenormTerm-managed Application, Private Runtime,
+Cache, State, Configuration, Recovery records, Dependency Metadata, deployment
+links and installer-owned shell hooks. `--keep-config` preserves genuine user
+configuration and custom content, including `config.json`, `settings.json` and
+`local.lua`, while still removing generated files such as deployment links and
+lock files, managed runtime data, state, recovery records and installer-owned
+shell hooks.
 
 Verified managed application versions are removed only while their contents
-match the recorded artifact. Empty `renormterm-app` and `renormterm-app/versions`
-directories are pruned after removal. Unknown files, changed versions and
-unowned directories are retained. If the deployment link is already gone after
-an interrupted uninstall, run `manage clean` from a trusted checkout or another
-RenormTerm copy with the same HOME and XDG paths, or invoke the still-present
-managed `bin/renorm manage uninstall` to retry the final removal.
+match the recorded artifact. Empty `renormterm-app` and
+`renormterm-app/versions` directories are pruned after removal. Unknown files,
+changed versions and unowned directories are retained. Manual or unverified
+Mason packages under the private runtime block uninstall until you remove them
+outside RenormTerm. If the deployment link is already gone after an interrupted
+uninstall, run `manage clean` from a trusted checkout or another RenormTerm
+copy with the same HOME and XDG paths, or invoke the still-present managed
+`bin/renorm manage uninstall` to retry the final removal.
 
-Remove any manually added shell integration yourself, including the zsh line
-above. Uninstall removes an unchanged Bash hook recorded by the installer.
-Review shell startup files for older installs without a hook record.
-
-Uninstall never removes Shared software; remove it with its own package manager.
-Uninstall preserves the checkout, project files and shared tools with unknown
-ownership.
+Uninstall never removes Shared software, user project files, Git repositories
+or external files with unknown ownership; remove Shared software with its own
+package manager. Uninstall removes unchanged installer-written hooks recorded in
+the deployment manifest, including legacy Bash hook records, even with
+`--keep-config`. User-modified hooks, manually added hooks and user-authored
+startup-file content are preserved. A startup file created by the installer is
+deleted only when removing the hook leaves no user content. Review older
+startup files for manually added integration.
 
 ## Interrupted operations and recovery
 
 An application or local deployment records its activation evidence before
-changing links. If a deploy, upgrade or rollback is interrupted, rerun the same
-command with the same artifact. Recovery uses the deployment manifest to decide
-whether to complete the switch or restore the previous application and runtime.
-Do not delete links or application directories by hand.
+changing links. If a deploy or upgrade is interrupted, rerun the same command
+with the same artifact. Recovery uses the deployment manifest to decide whether
+to complete the switch or restore the previous application and runtime. Do not
+delete links or application directories by hand; old versions required by an
+unfinished transaction are retained until recovery finishes.
 
 An interrupted uninstall keeps a Clean journal. Rerun uninstall or
 `renorm manage clean` from a trusted copy with the same HOME and XDG paths.

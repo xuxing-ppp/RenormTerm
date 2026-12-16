@@ -67,17 +67,20 @@ These records answer different questions and are deliberately separate:
   RenormTerm installed. They are evidence for safe removal, not a selection.
 - **Deployment manifest** (`deployment.json` under the XDG state directory)
   records the installed RenormTerm root, revision, linked entry points,
-  Python runtime and shell hook. A link is owned only while it still points
-  at the recorded target.
+  Python runtime and shell hook ownership. A link is owned only while it still
+  points at the recorded target. Shell hook records cover Bash and Zsh startup
+  files and remain compatible with legacy Bash-only hook records.
 - **Managed application store** (`renormterm-app/versions/<artifact-id>`
   under the XDG data directory) holds immutable verified application trees.
   The deployment manifest selects the active version. Application upgrades
-  retain the current and previous versions for rollback, reconcile changed
-  Private pins, Mason lock inputs and plugin locks in the existing activation
-  transaction, and `scripts/deploy-local.sh` writes a local build only through
-  an explicit deployment. Package install, repair, Redeploy and activation use
-  the package repair planner and scoped runtime transaction; runtime
-  reconciliation belongs to the application lifecycle.
+  reconcile changed Private pins, Mason lock inputs and plugin locks in the
+  existing activation transaction, and `scripts/deploy-local.sh` writes a local
+  build only through an explicit deployment. After a successful switch, unused
+  old versions are cleaned up when ownership and contents still verify;
+  incomplete transactions retain the versions needed for automatic rollback
+  and recovery. Package install, repair, Redeploy and activation use the
+  package repair planner and scoped runtime transaction; runtime reconciliation
+  belongs to the application lifecycle.
 
 ### Review, apply, transactions and recovery
 
@@ -332,6 +335,17 @@ user configuration first, then RenormTerm's shell integration and the selected
 Python environment. `.bashrc` and `.zshrc` apply; startup is interactive
 non-login, so `.bash_profile` and `.zprofile` do not.
 
+External interactive shells are integrated by one unified hook mechanism for
+Bash and Zsh. Existing `.bashrc` and `.zshrc` files are integrated
+independently, both when both exist, and the default shell's missing startup
+file is created on demand. Bash login startup follows Bash's startup-file
+order; Zsh resolves `.zshrc` through `ZDOTDIR` when set. Hooks use a guard to
+avoid duplicate loading, preserve user content and manually added hooks, and
+are recorded in the deployment manifest. Legacy Bash hook ownership records
+remain readable. Uninstall removes unchanged installer-owned hooks even with
+`--keep-config`, and removes an installer-created startup file only when it
+contains no user content. `--pilot` skips all external shell startup changes.
+
 ## Project status and resources
 
 | Project status | Meaning |
@@ -366,7 +380,7 @@ cancels.
 
 ## Deployment resource checks
 
-Deploy, Upgrade, Rollback and uninstall reuse one resource-existence check.
+Deploy, Upgrade and uninstall reuse one resource-existence check.
 Application replacement is allowed only when no RenormTerm workspace is
 active and no owned persistent terminal session exists. An idle persistent
 terminal blocks just like a busy one. If the private backend or terminal
@@ -378,10 +392,13 @@ metadata schema versions to match the current application exactly; missing,
 older or newer formats are rejected before target code executes, and
 cross-format migration is unsupported.
 
-The active application owns the managed Application Upgrade and Rollback
-lifecycle. The installer verifies and unpacks the target artifact and hands it
-to the current active installation; the target artifact does not run its own
-maintenance or activation transaction before the switch.
+The active application owns the managed Application Upgrade lifecycle. The
+installer verifies and unpacks the target artifact and hands it to the current
+active installation; the target artifact does not run its own maintenance or
+activation transaction before the switch. Switching to the same Artifact ID is
+a no-op. Successful switching removes unused verified old versions; failed or
+interrupted activation automatically rolls back through the transaction journal
+and manifest commit point.
 
 Replacing the application version requires closing workspaces and persistent
 terminal tabs first. Stop and Forget are the explicit ways to terminate

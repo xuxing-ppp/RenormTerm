@@ -391,7 +391,7 @@ the project layout. Outside a workspace it runs in the current terminal.
 | Overview | Installation, Python runtime, storage and attention items |
 | Features | Enable or disable features and language components independently |
 | Packages | Inspect providers, versions, compatibility and activation; manage owned Private tools |
-| Maintenance | Diagnostics, Validate All, Find Duplicates, Clean Up and Application lifecycle |
+| Maintenance | Diagnostics, Validate All, Find Duplicates, Clean Up and Installation |
 
 **Overview** separates installation and Python Runtime summaries, storage bars
 for runtime components, caches and shared releases, and attention items. Long
@@ -440,11 +440,13 @@ default:
   unused Private packages. Disposable resources start selected; package copies
   never do. In-use packages, pending transactions, unverifiable ownership
   evidence and Shared installations are protected.
-- **Application** is a static information page showing current and previous
-  deployment information and the shared external-terminal guidance with
-  **Upgrade**, **Rollback** and **Uninstall** descriptions and dry-run/execution
-  commands. Application switching and uninstall run from an external terminal
-  outside active workspaces.
+- **Installation** is a static information page showing deployment information
+  and the shared external-terminal guidance with **Upgrade** and **Uninstall**
+  descriptions and commands. Upgrade covers the default latest stable release,
+  `--version VERSION` for compatible upgrades and downgrades, `--archive PATH`
+  for local archives, and `--dry-run`. Uninstall covers the default full removal
+  and `--keep-config`. Application switching and uninstall run from an external
+  terminal after closing active workspaces and persistent terminals.
 
 Configuration changes are staged. Use the visible **Review & Apply** action or
 press `a` to inspect a structured summary of enabled/disabled features,
@@ -509,6 +511,6 @@ refresh validation, and `renorm manage clean --dry-run` to review cleanup.
 `renorm manage deps` inspects provider sources, duplicates, unused Private
 tools and Mason ownership; add `--json` for scripts. `renorm manage python`
 shows discovered interpreters, compatibility, stability and the effective
-runtime. Application upgrades, rollback and package refresh use their existing
-reviewed lifecycle paths; see the [installation guide](installation.md) for
-detailed commands and uninstall behavior.
+runtime. Application upgrades and package refresh use their existing reviewed
+lifecycle paths; see the [installation guide](installation.md) for detailed
+commands and uninstall behavior.

@@ -34,7 +34,7 @@ import renorm_test
 import renorm_validation
 import renorm_platform as host
 from renorm_python import select_python
-from renorm_manage import Manager, dependency_preflight, menu_theme
+from renorm_manage import Manager, default_shell, dependency_preflight, menu_theme
 from renorm_macos import DarwinManager
 from renorm_platform import needs_lua_launcher_repair, repair_lua_launcher
 
@@ -73,12 +73,37 @@ def manager():
     return (DarwinManager if host.DARWIN else Manager)(sys.modules[__name__])
 
 
-HOOK = (
+LEGACY_BASH_HOOK = (
     b'# RenormTerm\n'
     b'if [ -r "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.bash" ]; then\n'
     b'    . "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.bash"\n'
     b'fi\n'
 )
+BASH_HOOK = (
+    b'# RenormTerm\n'
+    b'if [ -n "${BASH_VERSION:-}" ] && [ -z "${__RENORM_SHELL_HOOK_LOADED:-}" ]; then\n'
+    b'    if [ -r "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.bash" ]; then\n'
+    b'        __RENORM_SHELL_HOOK_LOADED=1\n'
+    b'        . "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.bash"\n'
+    b'    fi\n'
+    b'fi\n'
+)
+ZSH_HOOK = (
+    b'# RenormTerm\n'
+    b'if [[ -n ${ZSH_VERSION:-} && -z ${__RENORM_SHELL_HOOK_LOADED:-} ]]; then\n'
+    b'    if [[ -r "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.zsh" ]]; then\n'
+    b'        typeset -g __RENORM_SHELL_HOOK_LOADED=1\n'
+    b'        source "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.zsh"\n'
+    b'    fi\n'
+    b'fi\n'
+)
+HOOK = BASH_HOOK
+SHELL_HOOK_MARKER = b'# RenormTerm\n'
+SHELL_HOOK_BLOCKS = {"bash": (BASH_HOOK, LEGACY_BASH_HOOK), "zsh": (ZSH_HOOK,)}
+SHELL_HOOK_NAMES = {
+    "bash": (".bashrc", ".bash_profile", ".bash_login", ".profile"),
+    "zsh": (".zshrc",),
+}
 
 
 def xdg(name, default):
@@ -1835,49 +1860,219 @@ def install_token_write(path, data):
     replace_file(path, (json.dumps(data, indent=2) + "\n").encode(), 0o600)
 
 
-def bash_hook_plan():
-    path = (HOME / ".bashrc").resolve()
-    existed = path.exists()
-    data = path.read_bytes() if existed else b""
-    if HOOK in data:
-        return None
-    mode = path.stat().st_mode & 0o777 if existed else 0o600
-    separator = b"\n" if data and not data.endswith(b"\n") else b""
-    record = {"path": str(path), "separator": bool(separator), "created": not existed}
-    return path, data, data + separator + HOOK, mode, record
+def shell_hook_records(current):
+    """Normalize unified hook ownership, including legacy Bash hook records."""
+    records, seen = [], set()
+    raw = (current or {}).get("shell_hooks")
+    if isinstance(raw, list):
+        for item in raw:
+            if (not isinstance(item, dict) or not isinstance(item.get("path"), str)
+                    or not os.path.isabs(item["path"])
+                    or item.get("shell") not in SHELL_HOOK_NAMES):
+                continue
+            path = item["path"]
+            if path in seen:
+                continue
+            seen.add(path)
+            records.append({
+                "path": path, "shell": item["shell"],
+                "separator": bool(item.get("separator")),
+                "created": bool(item.get("created")),
+            })
+    legacy = (current or {}).get("bash_hook")
+    if (isinstance(legacy, dict) and isinstance(legacy.get("path"), str)
+            and os.path.isabs(legacy["path"]) and legacy["path"] not in seen):
+        records.append({
+            "path": legacy["path"], "shell": "bash",
+            "separator": bool(legacy.get("separator")),
+            "created": bool(legacy.get("created")),
+        })
+    return sorted(records, key=lambda item: (item["path"], item["shell"]))
 
 
-def install_bash_hook(rollback):
-    plan = bash_hook_plan()
-    if plan is None:
-        return None
-    path, data, updated, mode, record = plan
-    replace_file(path, updated, mode)
-    if record["created"]:
-        rollback.callback(path.unlink)
-    else:
-        rollback.callback(replace_file, path, data, mode)
-    return record
+def _valid_shell_hook_path(path, shell, home):
+    path = Path(path)
+    if not path.is_absolute():
+        return False
+    home = Path(home)
+    if shell == "bash":
+        expected = {(home / name).resolve() for name in SHELL_HOOK_NAMES["bash"]}
+        return path in expected
+    if shell == "zsh":
+        zdotdir = os.environ.get("ZDOTDIR")
+        base = Path(zdotdir) if zdotdir and Path(zdotdir).is_absolute() else home
+        expected = {(base / ".zshrc").resolve(), (home / ".zshrc").resolve()}
+        return path in expected or path.name == ".zshrc"
+    return False
 
 
-def remove_bash_hook(record, dry_run):
-    path = (HOME / ".bashrc").resolve()
-    if not record or record.get("path") != str(path) or not path.is_file():
-        return
-    data = path.read_bytes()
-    start = data.find(HOOK)
-    if start < 0 or data.count(HOOK) != 1 or (start and data[start - 1:start] != b"\n"):
-        return
-    end = start + len(HOOK)
-    if record.get("separator") and end == len(data) and start and not data[:start - 1].endswith(b"\n"):
-        start -= 1
-    print(f"Remove RenormTerm Bash hook from {path}")
-    if not dry_run:
-        remaining = data[:start] + data[end:]
-        if not remaining and record.get("created"):
-            path.unlink()
+def _shell_hook_key(path, home=None):
+    names = {
+        ".bashrc": "shell_bashrc", ".bash_profile": "shell_bash_profile",
+        ".bash_login": "shell_bash_login", ".profile": "shell_profile",
+        ".zshrc": "shell_zshrc",
+    }
+    key = names.get(Path(path).name)
+    if key or home is None:
+        return key
+    for name, candidate in names.items():
+        if (Path(home) / name).resolve() == Path(path).resolve():
+            return candidate
+    return None
+
+
+def _shell_hook_targets(home):
+    home = Path(home)
+    default = Path(default_shell()).name
+    bash_raw = home / ".bashrc"
+    zdotdir = os.environ.get("ZDOTDIR")
+    zsh_home = Path(zdotdir) if zdotdir and Path(zdotdir).is_absolute() else home
+    zsh_raw = zsh_home / ".zshrc"
+    bash_active = bash_raw.exists() or default == "bash"
+    zsh_active = zsh_raw.exists() or default == "zsh"
+    targets = []
+    if bash_active:
+        targets.append(("bash", bash_raw.resolve(), _shell_hook_key(bash_raw), True))
+        login = None
+        for name in (".bash_profile", ".bash_login", ".profile"):
+            raw = home / name
+            if raw.exists():
+                login = (raw.resolve(), _shell_hook_key(raw))
+                break
+        if login is None:
+            login = ((home / ".profile").resolve(), "shell_profile")
+        if login is not None:
+            targets.append(("bash", login[0], login[1], True))
+    if zsh_active:
+        targets.append(("zsh", zsh_raw.resolve(), _shell_hook_key(zsh_raw), True))
+    return targets
+
+
+def _inspect_shell_hook(data, shell):
+    blocks = SHELL_HOOK_BLOCKS[shell]
+    for block in blocks:
+        if data.count(block) > 1:
+            return "conflict", None
+    if data.count(SHELL_HOOK_MARKER) > 1:
+        return "conflict", None
+    matches = [block for block in blocks if data.count(block) == 1]
+    if matches:
+        return ("exact", matches[0]) if data.count(SHELL_HOOK_MARKER) == 1 else ("conflict", None)
+    if SHELL_HOOK_MARKER in data:
+        return "modified", None
+    return "absent", None
+
+
+def shell_hook_plan(app=None, current=None):
+    """Return file changes and the unified ownership records for all target hooks."""
+    home = Path(getattr(app, "HOME", HOME))
+    existing = shell_hook_records(current or {})
+    owned = {(item["shell"], item["path"]): item for item in existing}
+    targets = _shell_hook_targets(home)
+    seen = {(shell, str(path)) for shell, path, _key, _active in targets}
+    for item in existing:
+        path = Path(item["path"])
+        if not _valid_shell_hook_path(path, item["shell"], home):
+            continue
+        key = (item["shell"], str(path))
+        if key not in seen:
+            targets.append((item["shell"], path, _shell_hook_key(path, home), False))
+            seen.add(key)
+    plans, records = [], []
+    for shell, path, key, active in targets:
+        if key is None:
+            continue
+        existed = path.exists()
+        if existed:
+            if not path.is_file() or path.is_symlink():
+                raise RuntimeError(f"Unsafe shell startup file: {path}")
+            data = path.read_bytes()
+            mode = path.stat().st_mode & 0o777
         else:
-            replace_file(path, remaining, path.stat().st_mode & 0o777)
+            data, mode = b"", 0o600
+        state, block = _inspect_shell_hook(data, shell)
+        record = owned.get((shell, str(path)))
+        desired = SHELL_HOOK_BLOCKS[shell][0]
+        if state == "exact":
+            if record is None:
+                # A hook not recorded as installer-owned is protected as user content.
+                continue
+            after = data
+            if block != desired:
+                after = data.replace(block, desired, 1)
+            records.append({
+                "path": str(path), "shell": shell,
+                "separator": record["separator"], "created": record["created"],
+            })
+            if after != data:
+                plans.append({
+                    "path": path, "key": key, "shell": shell,
+                    "before": data, "after": after, "mode": mode,
+                })
+            continue
+        if state in ("conflict", "modified"):
+            continue
+        if not active:
+            continue
+        separator = bool(data and not data.endswith(b"\n"))
+        after = data + (b"\n" if separator else b"") + desired
+        new_record = {
+            "path": str(path), "shell": shell,
+            "separator": separator, "created": not existed,
+        }
+        records.append(new_record)
+        plans.append({
+            "path": path, "key": key, "shell": shell,
+            "before": data if existed else None, "after": after,
+            "mode": mode, "record": new_record,
+        })
+    records.sort(key=lambda item: (item["path"], item["shell"]))
+    return plans, records
+
+
+def install_shell_hooks(rollback, current=None):
+    plans, records = shell_hook_plan(sys.modules[__name__], current)
+    for entry in plans:
+        path, before, after, mode = entry["path"], entry["before"], entry["after"], entry["mode"]
+        replace_file(path, after, mode)
+        if before is None:
+            rollback.callback(path.unlink)
+        else:
+            rollback.callback(replace_file, path, before, mode)
+    return records
+
+
+def remove_shell_hooks(records, dry_run=False):
+    home = Path(HOME)
+    for record in records or ():
+        if not isinstance(record, dict):
+            continue
+        shell = record.get("shell") or "bash"
+        if shell not in SHELL_HOOK_BLOCKS or not isinstance(record.get("path"), str):
+            continue
+        path = Path(record["path"])
+        if not path.is_absolute() or not _valid_shell_hook_path(path, shell, home):
+            continue
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        state, block = _inspect_shell_hook(data, shell)
+        if state != "exact" or block is None:
+            continue
+        start = data.find(block)
+        if start < 0 or (start and data[start - 1:start] != b"\n"):
+            continue
+        end = start + len(block)
+        if (record.get("separator") and end == len(data) and start
+                and not data[:start - 1].endswith(b"\n")):
+            start -= 1
+        print(f"Remove RenormTerm {shell.title()} hook from {path}")
+        if not dry_run:
+            remaining = data[:start] + data[end:]
+            if not remaining and record.get("created"):
+                path.unlink()
+            else:
+                replace_file(path, remaining, path.stat().st_mode & 0o777)
 
 
 def replace_deployment_link(path, target):
@@ -2026,13 +2221,8 @@ def install(options, refresh=(), drop=(), prune_mason=None):
     if managed:
         # A runtime-only reinstallation can otherwise leave identical manifest bytes.
         info["activation"] = uuid.uuid4().hex
-    previous = current.get("previous_artifact_id")
-    if deployment["owner"] == "renormterm" and renorm_deployment.digest(previous):
-        info["previous_artifact_id"] = previous
     info["python"] = (getattr(options, "python_record", None)
                       or (current.get("python") if review else None) or sys.executable)
-    if getattr(options, "config_only", False) and current.get("bash_hook"):
-        info["bash_hook"] = current["bash_hook"]
     deps, selected, actions, policy = plan
     scope = getattr(options, "scope", None)
     changed_bindings = binding_changes(deps, selected)
@@ -2137,20 +2327,19 @@ def install(options, refresh=(), drop=(), prune_mason=None):
 
             deps.sync_mason_records(names, before=before_packages, removed=removed)
             rollback.callback(restore_mason, previous_mason)
-        if host.LINUX and not getattr(options, "config_only", False):
-            hook = current.get("bash_hook")
-            if scope is None and not options.pilot and not hook:
-                if managed:
-                    planned = bash_hook_plan()
-                    if planned:
-                        path, before, content, mode, hook = planned
-                        files["bash_hook"] = renorm_managed.activation_file(
-                            application, "bash_hook", content, mode,
-                            expected_path=path, expected_data=None if hook["created"] else before)
-                else:
-                    hook = install_bash_hook(rollback)
-            if hook:
-                info["bash_hook"] = hook
+        hook_records = shell_hook_records(current)
+        if (not getattr(options, "config_only", False)
+                and scope is None and not options.pilot):
+            if managed:
+                planned, hook_records = shell_hook_plan(application, current)
+                for entry in planned:
+                    files[entry["key"]] = renorm_managed.activation_file(
+                        application, entry["key"], entry["after"], entry["mode"],
+                        expected_path=entry["path"], expected_data=entry["before"])
+            else:
+                hook_records = install_shell_hooks(rollback, current)
+        if hook_records:
+            info["shell_hooks"] = hook_records
         manifest_data = (json.dumps(info, indent=2) + "\n").encode()
         if token_data:
             token_data["manifest"] = hashlib.sha256(manifest_data).hexdigest()
@@ -2352,11 +2541,9 @@ def clean(dry_run, select=()):
     return renorm_maintenance.clean(app, dry_run, select)
 
 
-def uninstall(dry_run, confirm_remove_recovery=False, remove=(), keep=()):
-    remove = set(remove or ())
-    if confirm_remove_recovery:
-        remove.add("recovery")
-    return renorm_maintenance.uninstall(sys.modules[__name__], dry_run, remove=remove, keep=keep)
+def uninstall(dry_run, keep_config=False, yes=False):
+    return renorm_maintenance.uninstall(
+        sys.modules[__name__], dry_run, keep_config=keep_config, yes=yes)
 
 def dependency_override(value):
     name, separator, mode = value.partition("=")
@@ -2413,7 +2600,6 @@ Installation:
   install          Install or configure RenormTerm
   deploy           Activate an unpacked release in managed storage
   upgrade          Upgrade the managed application
-  rollback         Restore the previous application deployment
   uninstall        Uninstall RenormTerm
 
 Dependencies:
@@ -2430,12 +2616,12 @@ Advanced diagnostics:
 
 Run renorm manage <command> --help for details."""
 
-MANAGE_COMMANDS = ("install", "deploy", "upgrade", "rollback", "uninstall", "deps", "python", "doctor",
+MANAGE_COMMANDS = ("install", "deploy", "upgrade", "uninstall", "deps", "python", "doctor",
                    "clean", "graphics-check", "test-reap")
 # Transitional forwarding only: keep for one release cycle so the previous
 # installer entry points can reach the new namespace. Remove once upgrades
 # from deployments before this change are no longer supported.
-LEGACY_MANAGE = set(MANAGE_COMMANDS) - {"deploy", "upgrade", "rollback"}
+LEGACY_MANAGE = set(MANAGE_COMMANDS) - {"deploy", "upgrade"}
 
 
 def main():
@@ -2564,21 +2750,20 @@ def main():
         except renorm_manager.PlanChanged as error:
             print(str(error), file=sys.stderr)
             return renorm_manager.PLAN_CHANGED
-    if action in ("upgrade", "rollback"):
-        parser = argparse.ArgumentParser(prog=f"renorm manage {action}")
+    if action == "upgrade":
+        parser = argparse.ArgumentParser(
+            prog="renorm manage upgrade",
+            description="Switch the managed application to another compatible artifact.")
         parser.add_argument("--dry-run", action="store_true")
         parser.add_argument("--yes", action="store_true")
         parser.add_argument("--archives", type=Path, metavar="DIR",
                             help="use checksum-verified private dependency archives from DIR")
-        if action == "upgrade":
-            source = parser.add_mutually_exclusive_group()
-            source.add_argument("--archive", type=Path, help="use a local verified application archive")
-            source.add_argument("--version", help="download a specific release (default: latest stable)")
-            parser.add_argument("--interactive", action="store_true")
+        source = parser.add_mutually_exclusive_group()
+        source.add_argument("--archive", type=Path, help="use a local verified application archive")
+        source.add_argument("--version", help="download a specific release (default: latest stable)")
+        parser.add_argument("--interactive", action="store_true")
         options = parser.parse_args(args)
         app = sys.modules[__name__]
-        if action == "rollback":
-            return renorm_managed.rollback_version(app, options)
         active, _ = renorm_managed.active_version(app, manifest())
         if active != ROOT:
             raise RuntimeError("Run upgrade from the active RenormTerm installation")
@@ -2590,14 +2775,14 @@ def main():
             "deploy": "Deploy a verified unpacked application into managed storage.",
             "install": "Install or configure RenormTerm for this application.",
             "clean": "Remove disposable RenormTerm resources.",
-            "uninstall": "Remove RenormTerm deployment components.",
+            "uninstall": "Remove the RenormTerm installation and its managed data.",
         }
         epilogs = {
             "uninstall": (
-                "Categories: " + ", ".join(sorted(renorm_maintenance.CATEGORIES)) + ".\n"
-                "By default links, runtime, cache and state are removed. Recovery data, user\n"
-                "configuration and ownership records are kept unless explicitly selected.\n"
-                "Save work and stop projects before uninstalling."),
+                "By default removes the application, private runtime, cache, state,\n"
+                "recovery data, configuration, deployment links and installer-managed\n"
+                "shell hooks. --keep-config preserves user configuration. Save work\n"
+                "and stop projects before uninstalling."),
         }
         parser = argparse.ArgumentParser(prog=f"renorm manage {action}",
                                          description=descriptions[action],
@@ -2613,12 +2798,10 @@ def main():
             parser.add_argument("--yes", action="store_true",
                                 help="confirm explicit Mason removal from a script")
         if action == "uninstall":
-            parser.add_argument("--remove", action="append", default=[],
-                                choices=sorted(renorm_maintenance.CATEGORIES), metavar="CATEGORY")
-            parser.add_argument("--keep", action="append", default=[],
-                                choices=sorted(renorm_maintenance.CATEGORIES), metavar="CATEGORY")
-            parser.add_argument("--confirm-remove-recovery", action="store_true",
-                                help="approve removing saved RenormTerm recovery data")
+            parser.add_argument("--keep-config", action="store_true",
+                                help="preserve user configuration files")
+            parser.add_argument("--yes", action="store_true",
+                                help="confirm uninstall without prompting")
         if action == "deploy":
             parser.add_argument("--yes", action="store_true", help="approve deployment without prompting")
         if action in ("install", "deploy"):
@@ -2641,7 +2824,7 @@ def main():
             parser.add_argument("--local", action="store_true", help="Use already prepared dependencies")
             parser.add_argument("--archives", type=Path, metavar="DIR", help="Use matching, checksum-verified private release archives from DIR")
             parser.add_argument("--pilot", action="store_true",
-                                help="Leave Bash startup unchanged and provide rp/rb in RenormTerm shells")
+                                help="Leave external shell startup files unchanged and provide rp/rb in RenormTerm shells")
             if action == "install":
                 parser.add_argument("--package", action="append", default=[],
                                     metavar="NAME",
@@ -2675,8 +2858,7 @@ def main():
                 else:
                     clean(True, settings.select)
             else:
-                uninstall(True, settings.confirm_remove_recovery,
-                          remove=settings.remove, keep=settings.keep)
+                uninstall(True, settings.keep_config)
             return 0
         with renorm_maintenance.locked(app_module):
             if action == "install":
@@ -2690,8 +2872,7 @@ def main():
                 else:
                     clean(settings.dry_run, settings.select)
             else:
-                uninstall(False, settings.confirm_remove_recovery,
-                          remove=settings.remove, keep=settings.keep)
+                uninstall(False, settings.keep_config, settings.yes)
         return 0
     if host.DARWIN and action.startswith("_graphics"):
         raise RuntimeError("The standalone graphics check is unavailable on macOS. Open a preview inside the workspace.")

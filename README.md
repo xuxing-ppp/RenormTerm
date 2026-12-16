@@ -58,8 +58,9 @@ installation. Use `--preset recommended` for PDF and image previews, Lazygit
 and persistent terminals, or `--preset full` for the complete catalog. Presets
 provision packages; they do not turn features on or off.
 
-Open a new Bash shell on Ubuntu. On macOS, complete the
-[zsh setup](docs/installation.md#macos).
+The installer integrates with existing Bash and Zsh startup files (and creates
+the default shell's startup file when needed). Open a new shell after
+installing; use `--pilot` to skip external shell startup changes.
 
 ## Quick start
 
@@ -124,7 +125,7 @@ Open Manager with `renorm manage` or the workspace shortcut `m`. Its Overview,
 Features, Packages and Maintenance pages show installation status, configure
 optional components, manage tools and provide diagnostics, including
 **Validate All**. Maintenance tabs are Diagnostics (default), Find Duplicates,
-Clean Up and Application lifecycle guidance.
+Clean Up and Installation guidance.
 
 Each managed package has exactly one configured provider:
 

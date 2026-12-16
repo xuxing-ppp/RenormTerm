@@ -554,7 +554,7 @@ class ManagerZellijTests(unittest.TestCase):
         self.assertEqual(self.cli("_zellij", "--session", self.session, "action",
                                   "show-floating-panes", "--tab-id", tab).returncode, 0)
 
-    def test_maintenance_navigation_reaches_application_without_timeout(self):
+    def test_maintenance_navigation_reaches_installation_without_timeout(self):
         pane = self._open_manager()
         self.assertTrue(self.wait_for(
             lambda: "RenormTerm Manager" in self._screen_text(pane), timeout=10))
@@ -580,10 +580,10 @@ class ManagerZellijTests(unittest.TestCase):
             lambda: "Application Lifecycle" in self._screen_text(pane), timeout=10),
             self._screen_text(pane))
         screen = self._screen_text(pane)
-        # Application is a static information page pointing at the authoritative
+        # Installation is a static information page pointing at the authoritative
         # external-terminal commands instead of running them inside a workspace.
-        self.assertIn("renorm manage uninstall --dry-run", screen)
-        self.assertIn("renorm manage uninstall", screen)
+        self.assertIn("renorm manage upgrade --version VERSION", screen)
+        self.assertIn("renorm manage uninstall --keep-config", screen)
         self.assertNotIn("Loading…", screen)
         self.assertNotIn("timed out", screen)
 

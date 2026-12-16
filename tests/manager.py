@@ -789,63 +789,66 @@ Keep manually installed Mason packages: ruff
         for reason, label in cases.items():
             self.assertEqual(renorm_maintenance.update_change_label(reason), label)
 
-    def test_application_page_consolidates_upgrade_rollback_and_uninstall(self):
+    def test_installation_page_consolidates_upgrade_and_uninstall(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
         ui.section = ("maintenance", "application")
         ui.deployment = {"owner": "renormterm", "root": "/app"}
-        with patch.object(renorm_managed, "previous_label", return_value="0.1.0 (prev)"):
-            blocks = ui._maintenance_application_blocks()
+        blocks = ui._maintenance_application_blocks()
         details = next(block for block in blocks if block.get("type") == "kv_grid")
         pairs = dict(details["groups"][0]["pairs"])
-        self.assertEqual(pairs["Previous"], "0.1.0 (prev)")
+        self.assertEqual(set(pairs), {"Version", "Revision", "Ownership", "Root"})
+        self.assertNotIn("Previous", pairs)
         sections = [block.get("text") for block in blocks
                     if block.get("type") == "section"]
         self.assertEqual(sections, ["Application Lifecycle"])
         text_blocks = [block.get("text", "") for block in blocks
                        if block.get("type") == "text"]
-        for heading in ("Upgrade", "Rollback", "Uninstall"):
-            self.assertIn(heading, text_blocks)
+        titles = [block.get("text") for block in blocks
+                  if block.get("type") == "text" and block.get("role") == "title"]
+        self.assertEqual(titles, ["Upgrade", "Uninstall"])
         for command in (
-            "renorm manage upgrade --dry-run",
             "renorm manage upgrade",
-            "renorm manage rollback --dry-run",
-            "renorm manage rollback",
-            "renorm manage uninstall --dry-run",
+            "renorm manage upgrade --version VERSION",
+            "renorm manage upgrade --archive PATH",
             "renorm manage uninstall",
+            "renorm manage uninstall --keep-config",
         ):
             self.assertIn("  " + command, text_blocks)
+        all_text = "\n".join(block.get("text", "") for block in blocks)
+        self.assertNotIn("rollback", all_text.lower())
+        self.assertNotIn("roll back", all_text.lower())
         notes = [block.get("text", "") for block in blocks
                  if block.get("type") == "note"]
         self.assertEqual(sum("external terminal" in note for note in notes), 1)
         self.assertEqual(sum("persistent terminals" in note for note in notes), 1)
-        self.assertIn("Replace the current application with a newer verified artifact.",
-                      notes)
-        self.assertIn("Restore the previous compatible managed application.", notes)
-        self.assertIn("Full uninstall removes the deployment links, private runtime, "
-                      "caches, editor state, recovery data, user configuration and "
-                      "ownership records.", notes)
-        self.assertIn("Remove individual packages in Packages. Clean Up keeps routine "
-                      "storage maintenance inside Manager.", notes)
+        self.assertTrue(any("upgrades and downgrades" in note and "--dry-run" in note
+                            for note in notes))
+        self.assertTrue(any("Default uninstall" in note
+                            and "--keep-config preserves user configuration" in note
+                            for note in notes))
         self.assertFalse(any(block.get("payload") for block in blocks))
         self.assertFalse(any(block.get("type") == "action" for block in blocks))
 
-    def test_application_page_explains_unavailable_rollback(self):
+    def test_installation_tab_label_and_description(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
+        tabs = ui._secondary_tabs("maintenance")
+        self.assertEqual(tabs[-1], ("application", "Installation"))
+        self.assertEqual([label for _sub, label in tabs],
+                         ["Diagnostics", "Find Duplicates", "Clean Up", "Installation"])
         ui.section = ("maintenance", "application")
-        ui.deployment = {"owner": "renormterm", "root": "/app"}
-        with patch.object(renorm_managed, "previous_label", return_value=None):
-            blocks = ui._maintenance_application_blocks()
-        details = next(block for block in blocks if block.get("type") == "kv_grid")
-        self.assertNotIn("Previous", dict(details["groups"][0]["pairs"]))
-        text = "\n".join(block.get("text", "") for block in blocks)
-        self.assertIn("No previous managed application is recorded yet, so rollback "
-                      "is unavailable.", text)
-        self.assertIn("renorm manage rollback --dry-run", text)
-        self.assertIn("renorm manage rollback", text)
+        self.assertIn("installation", ui._section_description().lower())
+        self.assertNotIn("rollback", ui._section_description().lower())
+
+        ui.section = ("overview", None)
+        ui._status = lambda: {"python": {}, "missing": [], "validation": {"status": "ok"}}
+        with patch.object(ui, "_storage_blocks", return_value=[]), \
+                patch.object(ui, "_attention_blocks", return_value=[]):
+            overview = ui._overview_blocks()
+        self.assertFalse(any("Previous" in str(block) for block in overview))
 
     def test_diagnostics_uses_authoritative_status_and_lock_guidance(self):
         from renorm_manager_ui import ManagerUI
@@ -885,8 +888,7 @@ Keep manually installed Mason packages: ruff
         ui.section = ("maintenance", "application")
         ui.focus = "content"
         ui.deployment = {"owner": "renormterm", "root": "/app"}
-        with patch.object(renorm_managed, "previous_label", return_value="0.1.0 (prev)"):
-            blocks = ui._maintenance_application_blocks()
+        blocks = ui._maintenance_application_blocks()
         shown = []
         ui._put = lambda y, x, text, role="body": shown.append(text)
         ui._draw_footer(20, 120, blocks)
@@ -2517,11 +2519,11 @@ Keep manually installed Mason packages: ruff
         blocks = ui._maintenance_application_blocks()
         text = "\n".join(block.get("text", "") for block in blocks)
         self.assertIn("Application Lifecycle", text)
-        self.assertIn("Application Upgrade and Application Rollback require", text)
-        self.assertIn("renorm manage uninstall --dry-run", text)
+        self.assertIn("Application Upgrade requires a managed RenormTerm deployment", text)
         self.assertIn("renorm manage uninstall", text)
+        self.assertIn("renorm manage uninstall --keep-config", text)
         self.assertNotIn("renorm manage upgrade", text)
-        self.assertNotIn("renorm manage rollback", text)
+        self.assertNotIn("rollback", text.lower())
         self.assertIn("external terminal", text)
         self.assertIn("Packages", text)
         self.assertIn("Clean Up", text)

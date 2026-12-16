@@ -77,11 +77,12 @@ not included. Documentation, drafts and presentation assets are repository-only
 and are not packaged in release archives. A managed Application Upgrade is
 performed by the active application's compatibility and transaction lifecycle
 using the target artifact's dependency inputs, rather than by the target
-artifact's code. Use `renorm manage rollback` to return
-to the previous managed application once a later deployment has replaced the
-active one; the first deployment has no previous managed application to roll
-back to. Checkout migration applies only to compatible current-format data; it
-does not migrate v0.1.0 legacy formats.
+artifact's code. Each successful switch removes the replaced unused managed
+version when it can be verified; incomplete transactions retain the versions
+needed for automatic rollback and recovery. To switch back, deploy the desired
+checkout revision again or use `renorm manage upgrade --archive`. Checkout
+migration applies only to compatible current-format data; it does not migrate
+v0.1.0 legacy formats.
 
 ## Release validation
 

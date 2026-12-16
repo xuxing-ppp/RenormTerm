@@ -1650,17 +1650,19 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_clean_recovery_accepts_deployment_targets_and_unlinks_leaf_symlinks(self):
         self.save_config()
-        config = self.app.CONFIG / "local" / "notes.txt"
-        config.parent.mkdir()
-        config.write_text("config")
+        config = self.app.CONFIG / "settings.json"
+        config.write_text("{}")
         data, cache, state = self.app.DATA, self.app.CACHE, self.app.STATE
         socket = Path(self.app.zellij_env(False)["ZELLIJ_SOCKET_DIR"])
         for directory in (data, cache, state / "nvim", state / "managed", socket):
             directory.mkdir(parents=True)
         (state / "dependencies.json").write_text("{}")
-        items = maintenance._category_paths(
-            self.app, {"runtime", "cache", "state", "recovery", "ownership", "config"})
-        originals = [Path(item["path"]) for item in items]
+        originals = [data, cache, socket]
+        originals.extend(Path(item["path"])
+                         for item in maintenance._uninstall_state_items(self.app))
+        originals.extend(Path(item["path"])
+                         for item in maintenance._uninstall_config_items(
+                             self.app, [], keep_config=False))
         self.assertTrue({config, data, cache, state / "nvim", state / "managed",
                          state / "dependencies.json", socket} <= set(originals))
         outside = self.base / "external"
@@ -1709,142 +1711,145 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse(second.exists())
         self.assertFalse(journal.exists())
 
-    def test_default_uninstall_keeps_recovery_configuration_and_ownership(self):
+    def test_default_uninstall_removes_managed_data_and_preserves_external(self):
         self.save_config()
         self.selection({"nvim": "/usr/bin/nvim"})
         runtime = self.app.RUNTIME_DATA
         (runtime / "marker").write_text("runtime")
         (self.app.CACHE / "preview").mkdir(parents=True)
+        (self.app.CACHE / "preview/file").write_text("cache")
         (self.app.STATE / "nvim").mkdir()
+        (self.app.STATE / "nvim/log").write_text("log")
         (self.app.STATE / "managed").mkdir()
         (self.app.STATE / "managed/index.json").write_text(json.dumps({
             "version": 3, "workspaces": {}, "terminals": {}}))
         (self.app.STATE / "dependencies.json").write_text("{}")
         config_file = renorm_config.config_path(self.app)
-        self.assertTrue(config_file.is_file())
+        settings = self.app.CONFIG / "settings.json"
+        local = self.app.CONFIG / "local.lua"
+        settings.write_text('{"version": 1}\n')
+        local.write_text("-- user customization\n")
         link = self.app.CONFIG / "nvim"
         target = self.base / "checkout/nvim"
         target.mkdir(parents=True)
         link.symlink_to(target)
         self.app.paths = lambda: {self.app.ENTRY: self.base / "checkout/bin/renorm",
                                   link: target}
+        self.app.ENTRY.parent.mkdir(parents=True, exist_ok=True)
+        self.app.ENTRY.symlink_to(self.base / "checkout/bin/renorm")
         bashrc = self.app.HOME / ".bashrc"
-        bashrc.parent.mkdir(parents=True)
-        bashrc.write_bytes(b"export KEEP_ME=1\n" + self.app.HOOK)
-        self.app.MANIFEST.write_text(json.dumps({"root": str(ROOT), "links": {
-            str(self.app.ENTRY): str(self.base / "checkout/bin/renorm"),
-            str(link): str(target)}, "bash_hook": {"path": str(bashrc.resolve())}}))
+        bashrc.parent.mkdir(parents=True, exist_ok=True)
+        bashrc.write_bytes(b"export KEEP_ME=1\n" + self.app.LEGACY_BASH_HOOK)
+        self.app.MANIFEST.write_text(json.dumps({
+            "root": str(ROOT),
+            "links": {str(self.app.ENTRY): str(self.base / "checkout/bin/renorm"),
+                      str(link): str(target)},
+            "bash_hook": {"path": str(bashrc.resolve())},
+        }))
+        project = self.base / "project/file.txt"
+        project.parent.mkdir(parents=True)
+        project.write_text("project")
+        shared = self.base / "shared/tool"
+        shared.parent.mkdir(parents=True)
+        shared.write_text("shared")
+        unknown = self.app.CONFIG / "custom.txt"
+        unknown.write_text("custom")
 
         plan = maintenance.uninstall(self.app, True)
-        self.assertIn("recovery", plan["retained"])
-        self.assertIn("config", plan["retained"])
-        self.assertIn("ownership", plan["retained"])
+        self.assertIn("config", {item["category"] for item in plan["items"]})
         maintenance.apply_uninstall(self.app, plan)
         self.assertFalse(runtime.exists())
         self.assertFalse(self.app.CACHE.exists())
-        self.assertFalse((self.app.STATE / "nvim").exists())
-        self.assertTrue((self.app.STATE / "managed/index.json").is_file())
-        self.assertTrue((self.app.STATE / "dependencies.json").is_file())
-        self.assertTrue(config_file.is_file())
+        self.assertFalse((self.app.STATE / "managed").exists())
+        self.assertFalse((self.app.STATE / "dependencies.json").exists())
+        self.assertFalse(config_file.exists())
+        self.assertFalse(settings.exists())
+        self.assertFalse(local.exists())
         self.assertFalse(self.app.MANIFEST.exists())
         self.assertFalse(link.is_symlink())
+        self.assertFalse(self.app.ENTRY.is_symlink())
         self.assertEqual(bashrc.read_bytes(), b"export KEEP_ME=1\n")
+        self.assertEqual(project.read_text(), "project")
+        self.assertEqual(shared.read_text(), "shared")
+        self.assertEqual(unknown.read_text(), "custom")
 
+    def test_keep_config_uninstall_preserves_user_configuration(self):
+        self.save_config()
+        self.selection({})
+        runtime = self.app.RUNTIME_DATA
+        (runtime / "marker").write_text("runtime")
+        settings = self.app.CONFIG / "settings.json"
+        local = self.app.CONFIG / "local.lua"
+        lock = self.app.CONFIG / "settings.lock"
+        legacy = self.app.CONFIG / "menu-theme"
+        settings.write_text('{"version": 1, "menu_theme": "light"}\n')
+        local.write_text("-- user customization\n")
+        lock.write_text("")
+        legacy.write_text("light\n")
+        link = self.app.CONFIG / "nvim"
+        target = self.base / "checkout/nvim"
+        target.mkdir(parents=True)
+        link.symlink_to(target)
+        self.app.paths = lambda: {link: target}
+        self.app.MANIFEST.write_text(json.dumps({
+            "root": str(ROOT), "links": {str(link): str(target)}}))
+        plan = maintenance.plan_uninstall(self.app, keep_config=True)
+        self.assertTrue(plan["keep_config"])
+        maintenance.apply_uninstall(self.app, plan)
+        self.assertEqual(settings.read_text(), '{"version": 1, "menu_theme": "light"}\n')
+        self.assertEqual(local.read_text(), "-- user customization\n")
+        self.assertEqual(legacy.read_text(), "light\n")
+        self.assertTrue(renorm_config.config_path(self.app).is_file())
+        self.assertFalse(lock.exists())
+        self.assertFalse(link.is_symlink())
+        self.assertFalse(runtime.exists())
+        self.assertFalse(self.app.MANIFEST.exists())
+        self.assertFalse(self.app.STATE.exists())
 
-    def test_uninstall_requires_explicit_manual_mason_confirmation(self):
+    def test_uninstall_blocks_manual_mason_until_removed_elsewhere(self):
         self.save_config()
         self.selection({})
         self.receipt("marksman", "2026-02-08")
         self.app.MANIFEST.write_text(json.dumps({"root": str(ROOT), "links": {}}))
         plan = maintenance.plan_uninstall(self.app)
-        self.assertTrue(any("manual Mason" in message or "Manual Mason" in message
+        self.assertTrue(any("Manual Mason" in message or "Manual or unverified Mason" in message
                             for message in plan["blockers"]))
-        with self.assertRaisesRegex(RuntimeError, "Manual Mason"):
+        with self.assertRaisesRegex(RuntimeError, "Mason"):
             maintenance.apply_uninstall(self.app, plan)
-        plan = maintenance.plan_uninstall(self.app, remove={"manual-mason"})
-        self.assertFalse(any("Manual Mason" in message for message in plan["blockers"]))
-        maintenance.apply_uninstall(self.app, plan)
+        self.assertTrue(self.app.RUNTIME_DATA.is_dir())
+        package = self.app.RUNTIME_DATA / "mason/packages/marksman"
+        shutil.rmtree(package)
+        retry = maintenance.plan_uninstall(self.app)
+        self.assertFalse(retry["blockers"])
+        maintenance.apply_uninstall(self.app, retry)
         self.assertFalse(self.app.RUNTIME_DATA.exists())
 
-    def test_unregistered_runtime_removal_requires_manual_mason_authorization(self):
-        manual, _receipt = self.receipt("ruff")
-        unknown = manual.with_name("unknown")
-        unknown.mkdir()
-        default = maintenance.plan_uninstall(self.app)
-        self.assertEqual(default["items"], [])
-        self.assertFalse(default["blockers"])
-
-        for remove, keep in (({"runtime"}, set()),
-                             ({"runtime", "manual-mason"}, {"manual-mason"})):
-            with self.subTest(remove=remove, keep=keep):
-                plan = maintenance.plan_uninstall(self.app, remove=remove, keep=keep)
-                self.assertFalse(plan["registered"])
-                self.assertEqual(plan["manual_mason"], ["ruff", "unknown"])
-                with self.assertRaisesRegex(RuntimeError, "Manual Mason.*ruff, unknown"):
-                    maintenance.apply_uninstall(self.app, plan)
-                self.assertTrue(manual.is_dir())
-                self.assertTrue(unknown.is_dir())
-
-        plan = maintenance.plan_uninstall(self.app, remove={"runtime", "manual-mason"})
-        self.assertFalse(plan["blockers"])
+    def test_unregistered_uninstall_removes_managed_leftovers(self):
+        self.save_config()
+        self.app.RUNTIME_DATA.mkdir(parents=True)
+        (self.app.RUNTIME_DATA / "marker").write_text("runtime")
+        self.app.CACHE.mkdir(parents=True)
+        (self.app.CACHE / "marker").write_text("cache")
+        plan = maintenance.plan_uninstall(self.app)
+        self.assertFalse(plan["registered"])
+        self.assertTrue(any(item["category"] == "runtime" for item in plan["items"]))
         maintenance.apply_uninstall(self.app, plan)
+        self.assertFalse(self.app.CACHE.exists())
         self.assertFalse(self.app.RUNTIME_DATA.exists())
-
-
-    def test_uninstall_keep_links_preserves_bash_hook_and_manifest(self):
-        manual, _receipt = self.receipt("ruff")
-        self.app.CACHE.mkdir(parents=True)
-        link = self.app.ENTRY
-        target = ROOT / "bin/renorm"
-        link.parent.mkdir(parents=True)
-        link.symlink_to(target)
-        self.app.paths = lambda: {link: target}
-        bashrc = self.app.HOME / ".bashrc"
-        bashrc.write_bytes(self.app.HOOK)
-        manifest = json.dumps({"root": str(ROOT), "links": {str(link): str(target)},
-                               "bash_hook": {"path": str(bashrc.resolve()), "created": True}})
-        self.app.MANIFEST.write_text(manifest)
-
-        plan = maintenance.plan_uninstall(self.app, keep={"links", "runtime"})
-        self.assertEqual([item["category"] for item in plan["items"]], ["cache"])
-        self.assertFalse(plan["manual_mason"])
-        self.assertFalse(plan["blockers"])
-        maintenance.apply_uninstall(self.app, plan)
-        self.assertFalse(self.app.CACHE.exists())
-        self.assertTrue(manual.is_dir())
-        self.assertEqual(link.readlink(), target)
-        self.assertEqual(bashrc.read_bytes(), self.app.HOOK)
-        self.assertEqual(self.app.MANIFEST.read_text(), manifest)
-
-    def test_unregistered_uninstall_keeps_explicitly_excluded_categories(self):
-        manual, _receipt = self.receipt("ruff")
-        self.save_config()
-        self.app.CACHE.mkdir(parents=True)
-        plan = maintenance.plan_uninstall(self.app, remove={"runtime", "config", "cache"},
-                                          keep={"runtime", "config"})
-        self.assertEqual(plan["remove"], ["cache"])
-        self.assertFalse(plan["manual_mason"])
-        self.assertFalse(plan["blockers"])
-        maintenance.apply_uninstall(self.app, plan)
-        self.assertFalse(self.app.CACHE.exists())
-        self.assertTrue(manual.is_dir())
-        self.assertTrue(renorm_config.config_path(self.app).is_file())
-
-    def test_explicit_uninstall_categories_remove_recovery_and_configuration(self):
-        self.save_config()
-        self.selection({})
-        self.app.STATE.joinpath("managed").mkdir()
-        self.app.STATE.joinpath("managed/index.json").write_text(
-            json.dumps({"version": 3, "workspaces": {}, "terminals": {}}))
-        (self.app.STATE / "dependencies.json").write_text("{}")
-        self.app.MANIFEST.write_text(json.dumps({"root": str(ROOT), "links": {}}))
-        plan = maintenance.plan_uninstall(self.app, remove={"recovery", "config", "ownership"})
-        self.assertTrue({"recovery", "config", "ownership"} <= set(plan["remove"]))
-        self.assertFalse({"recovery", "config", "ownership"} & set(plan["retained"]))
-        maintenance.apply_uninstall(self.app, plan)
-        self.assertFalse((self.app.STATE / "managed").exists())
-        self.assertFalse((self.app.STATE / "dependencies.json").exists())
         self.assertFalse(renorm_config.config_path(self.app).exists())
+
+    def test_uninstall_requires_confirmation_without_yes(self):
+        self.save_config()
+        self.app.MANIFEST.write_text(json.dumps({"root": str(ROOT), "links": {}}))
+        with patch.object(os, "isatty", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "Use --yes"):
+                maintenance.uninstall(self.app, False, yes=False)
+        with patch("builtins.input", return_value="n"):
+            with patch.object(os, "isatty", return_value=True):
+                with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                    maintenance.uninstall(self.app, False, yes=False)
+        result = maintenance.uninstall(self.app, False, yes=True)
+        self.assertEqual(result["kind"], "uninstall")
 
     def test_application_upgrade_uses_configured_shared_preference(self):
         config = self.catalog.default_config()
@@ -2344,8 +2349,9 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(renorm_config.load(
             self.app, self.catalog)["features"]["document_preview"])
         self.assertEqual(wrapper.read_text(), original)
-        self.assertEqual(json.loads(self.app.MANIFEST.read_text())["bash_hook"],
-                         hook_metadata)
+        self.assertEqual(json.loads(self.app.MANIFEST.read_text())["shell_hooks"], [
+            {"path": str(hook), "shell": "bash", "separator": False, "created": True}])
+        self.assertNotIn("bash_hook", json.loads(self.app.MANIFEST.read_text()))
         self.assertEqual(hook.read_text(), "# existing hook\n")
 
     def test_configuration_install_prunes_without_dropping_shared_selection(self):

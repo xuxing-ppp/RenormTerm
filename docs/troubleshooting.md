@@ -117,12 +117,12 @@ checkout migration and an Application Upgrade take different paths, which the
 wrapper detects from the recorded deployment. If migration reports an active
 workspace, close workspaces and persistent tasks before retrying.
 
-## An upgrade, rollback or uninstall was interrupted
+## An upgrade or uninstall was interrupted
 
 Rerun the same reviewed operation with the same artifact. Recovery uses the
 activation evidence and deployment manifest to finish the switch or restore the
-previous application and runtime. Do not delete links, version directories or
-the Clean journal by hand. If the deployment entry point is gone after an
+previous application and runtime automatically. Do not delete links, version
+directories or the Clean journal by hand. If the deployment entry point is gone after an
 uninstall, run `renorm manage clean` from a trusted checkout or another copy
 with the same HOME and XDG paths. See
 [interrupted operations](installation.md#interrupted-operations-and-recovery).
@@ -145,9 +145,9 @@ it manually; RenormTerm deliberately keeps unknown content.
 
 RenormTerm rejects existing data in an older format instead of modifying or
 converting it. Save work, stop all workspaces and persistent terminals, and
-follow [Upgrading from v0.1.0](installation.md#upgrading-from-v010). The default
-v0.1.0 uninstall retains some incompatible records, so move them aside or
-remove them as described there before installing the current release. Do not
+follow [Upgrading from v0.1.0](installation.md#upgrading-from-v010). Follow the
+[upgrade from v0.1.0](installation.md#upgrading-from-v010) steps to move or
+remove incompatible records before installing the current release. Do not
 delete entire XDG configuration, state or data directories.
 
 ## CUDA completion and GPU tests

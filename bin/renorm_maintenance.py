@@ -34,9 +34,6 @@ import renorm_python
 import renorm_validation
 
 
-DEFAULT_REMOVE = {"links", "runtime", "cache", "state"}
-CATEGORIES = {"links", "application", "runtime", "cache", "state", "recovery", "config", "ownership",
-              "manual-mason"}
 PACKAGE_JOURNAL = "package-transaction.json"
 PACKAGE_TOKEN = "package-install.json"
 PACKAGE_JOURNAL_VERSION = 1
@@ -3211,8 +3208,7 @@ def _clean_recovery_allows_directory(app, path):
             or parent in (runtime / "lazy", runtime / "tools",
                           runtime / "mason/packages", runtime / "mason/staging")
             or (parent == cache and path.name in ("nvim", "npm", "zellij-home", "zellij-runtime"))
-            or (parent == state and path.name in
-                ("nvim", "zellij", "lazygit", "termpdf", "multiplexer", "managed"))):
+            or (parent == state and path.name not in (app.MANIFEST.name, "clean-journal.json"))):
         return True
     if parent.name == "preview" and path.name.isdecimal():
         workspace = parent.parent
@@ -3624,41 +3620,12 @@ def _uninstall_blockers(app):
     running = activity(app)
     return [_activity_message(running)] if _active(running) else []
 
-def _category_paths(app, selected):
-    items = []
-    if "runtime" in selected and app.DATA.is_dir() and not app.DATA.is_symlink():
-        items.append(_clean_item("runtime", app.DATA, "Private runtime and editor data"))
-    if "cache" in selected and app.CACHE.is_dir() and not app.CACHE.is_symlink():
-        items.append(_clean_item("cache", app.CACHE, "Caches and compiled Lua"))
-    sockets = Path(app.zellij_env(False)["ZELLIJ_SOCKET_DIR"])
-    if "cache" in selected and sockets.is_dir() and not sockets.is_symlink():
-        items.append(_clean_item("cache", sockets, "Zellij runtime sockets"))
-    if "state" in selected:
-        for name in ("nvim", "zellij", "lazygit", "termpdf", "multiplexer"):
-            path = app.STATE / name
-            if path.is_dir() and not path.is_symlink():
-                items.append(_clean_item("state", path, "Transient editor state"))
-    if "recovery" in selected:
-        store = app.manager().store
-        if store.is_dir() and not store.is_symlink():
-            count = 0
-            try:
-                with app.manager().locked() as state:
-                    count = len(state["workspaces"]) + len(state["terminals"])
-            except (OSError, RuntimeError):
-                pass
-            items.append(_clean_item("recovery", store,
-                                     f"Project and terminal records ({count} records)"))
-    if "ownership" in selected:
-        receipt = app.STATE / "dependencies.json"
-        if receipt.is_file() and not receipt.is_symlink():
-            items.append(_clean_item("ownership", receipt, "Shared dependency ownership records"))
-    if "config" in selected and app.CONFIG.is_dir() and not app.CONFIG.is_symlink():
-        for path in sorted(app.CONFIG.rglob("*")):
-            if path.is_symlink() or not path.is_file():
-                continue
-            items.append(_clean_item("config", path, "User configuration"))
-    return items
+
+USER_CONFIG_NAMES = {
+    "config.json", "settings.json", "local.lua",
+    "menu-theme", "tab-icons", "file-tabs",
+}
+GENERATED_CONFIG_NAMES = {"settings.lock"}
 
 
 def _unowned_uninstall_mason(deps):
@@ -3683,12 +3650,39 @@ def _prune_application_store(app):
         print(f"Remove {path}")
 
 
-def plan_uninstall(app, remove=(), keep=()):
-    remove = set(remove or ())
-    keep = set(keep or ())
-    unknown = (remove | keep) - CATEGORIES
-    if unknown:
-        raise RuntimeError("Unknown uninstall categories: " + ", ".join(sorted(unknown)))
+def _uninstall_config_items(app, owned_links, keep_config):
+    if not app.CONFIG.is_dir() or app.CONFIG.is_symlink():
+        return []
+    linked = {Path(path) for path in owned_links}
+    items = []
+    for path in sorted(app.CONFIG.iterdir()):
+        if path in linked:
+            continue
+        if path.name in GENERATED_CONFIG_NAMES:
+            items.append(_clean_item("config", path, "Generated configuration lock"))
+        elif not keep_config and path.name in USER_CONFIG_NAMES:
+            items.append(_clean_item("config", path, "User configuration"))
+    return items
+
+
+def _uninstall_state_items(app):
+    if not app.STATE.is_dir() or app.STATE.is_symlink():
+        return []
+    journal = _clean_journal(app)
+    items = []
+    for path in sorted(app.STATE.iterdir()):
+        if path in (journal, app.MANIFEST):
+            continue
+        if path.name == "managed":
+            items.append(_clean_item("recovery", path, "Project and terminal recovery records"))
+        elif path.name == "dependencies.json":
+            items.append(_clean_item("ownership", path, "Dependency ownership records"))
+        else:
+            items.append(_clean_item("state", path, "RenormTerm state"))
+    return items
+
+
+def plan_uninstall(app, keep_config=False):
     deps = renorm_deps.Dependencies(app)
     current = app.manifest() if hasattr(app, "manifest") else {}
     deployment = renorm_deployment.inspect(app, current)
@@ -3696,23 +3690,31 @@ def plan_uninstall(app, remove=(), keep=()):
         raise RuntimeError("Deployment points to a different application or artifact")
     if deployment["owner"] == "external":
         raise RuntimeError("The application is externally managed")
-    retry_application = (not current and deployment["owner"] == "renormterm"
-                         and not any(os.path.lexists(path) for path in app.paths()))
-    default = DEFAULT_REMOVE | ({"application"} if deployment["owner"] == "renormterm" else set())
-    selected = ((default | remove) if current else (remove - {"links"})) - keep
-    if retry_application and "application" not in keep:
-        selected.add("application")
-    if deployment["owner"] != "renormterm" or ("links" not in selected and not retry_application):
-        selected.discard("application")
-    items = _category_paths(app, selected) if selected else []
-    if "application" in selected:
+    if renorm_managed.pending(app):
+        raise RuntimeError("Recover the interrupted application activation before uninstalling")
+    owned_links = [path for path in app.paths()
+                   if app.owned_link(path, current.get("links", {}))]
+    items = []
+    try:
         items.extend(_clean_item("application", root, "Owned application artifact")
-                     for root in renorm_managed.cleanup_candidates(app, include_retained=True))
-    if "links" in selected:
-        links = [path for path in app.paths() if app.owned_link(path, current.get("links", {}))]
-        items.extend(_clean_item("links", path, "Deployment link") for path in links)
+                     for root in renorm_managed.cleanup_candidates(
+                         app, include_active=True))
+    except (OSError, RuntimeError) as error:
+        raise RuntimeError(f"Application cleanup is unavailable: {error}") from error
+    if app.DATA.is_dir() and not app.DATA.is_symlink():
+        items.append(_clean_item("runtime", app.DATA, "Private runtime and editor data"))
+    if app.CACHE.is_dir() and not app.CACHE.is_symlink():
+        items.append(_clean_item("cache", app.CACHE, "Caches and compiled Lua"))
+    sockets = Path(app.zellij_env(False)["ZELLIJ_SOCKET_DIR"])
+    if (sockets.is_dir() and not sockets.is_symlink()
+            and sockets != app.CACHE and sockets != app.DATA):
+        items.append(_clean_item("cache", sockets, "Zellij runtime sockets"))
+    items.extend(_uninstall_state_items(app))
+    items.extend(_clean_item("links", path, "Deployment link") for path in owned_links)
+    items.extend(_uninstall_config_items(app, owned_links, keep_config))
     if deployment["artifact"] and any(
-        item["category"] not in ("links", "application") and app.ROOT.is_relative_to(Path(item["path"]).resolve())
+        item["category"] not in ("links", "application")
+        and app.ROOT.is_relative_to(Path(item["path"]).resolve())
         for item in items
     ):
         raise RuntimeError("Uninstall paths overlap the application directory")
@@ -3720,15 +3722,16 @@ def plan_uninstall(app, remove=(), keep=()):
     private = sorted(deps.private_tools()) if removing_runtime else []
     manual_mason = _unowned_uninstall_mason(deps) if removing_runtime else []
     blockers = _uninstall_blockers(app) if current or items else []
-    if manual_mason and "manual-mason" not in selected:
-        blockers.append("Manual Mason packages would be removed with the runtime: "
-                        + ", ".join(manual_mason) + ". Use --remove manual-mason to confirm")
+    if manual_mason:
+        blockers.append(
+            "Manual or unverified Mason packages would be removed with the runtime: "
+            + ", ".join(manual_mason) + ". Remove them outside RenormTerm first")
+    hooks = app.shell_hook_records(current) if hasattr(app, "shell_hook_records") else []
     return _json({
-        "kind": "uninstall", "registered": bool(current), "items": items,
-        "retained": sorted(CATEGORIES - selected), "remove": sorted(selected),
-        "blockers": blockers,
-        "private": private, "manual_mason": manual_mason,
-        "bash_hook": current.get("bash_hook"),
+        "kind": "uninstall", "registered": bool(current),
+        "keep_config": bool(keep_config), "items": items,
+        "blockers": blockers, "private": private,
+        "manual_mason": manual_mason, "shell_hooks": hooks,
     })
 
 
@@ -3737,94 +3740,74 @@ def print_uninstall(plan, dry_run=True):
         print("No RenormTerm deployment is registered.")
     for item in plan["items"]:
         print(f"Remove {item['category']:8} {item['path']} ({item['size']} bytes)")
-    print("Retained categories: " + ", ".join(plan["retained"]))
+    if plan.get("keep_config"):
+        print("Keep user configuration (--keep-config).")
+    for hook in plan.get("shell_hooks") or ():
+        print(f"Remove recorded {hook.get('shell', 'bash').title()} hook: {hook.get('path')}")
     if plan.get("private"):
         print("Private releases removed with the runtime: "
               + ", ".join(plan["private"]))
     if plan.get("manual_mason"):
-        print("Manual Mason packages: " + ", ".join(plan["manual_mason"])
-              + " (retained unless --remove manual-mason is confirmed)")
+        print("Manual or unverified Mason packages block runtime removal: "
+              + ", ".join(plan["manual_mason"])
+              + " (remove them outside RenormTerm first)")
     if plan.get("blockers"):
         print("Uninstall blocked: " + "; ".join(plan["blockers"]))
 
 
 def apply_uninstall(app, plan, dry_run=False):
     deps = renorm_deps.Dependencies(app)
-    control = app.manager()
     if plan["blockers"]:
         raise RuntimeError("; ".join(plan["blockers"]))
+    if renorm_managed.pending(app):
+        raise RuntimeError("Recover the interrupted application activation before uninstalling")
     removing_runtime = any(item["category"] == "runtime" for item in plan["items"])
 
     def verify():
         messages = _uninstall_blockers(app)
         if removing_runtime:
             manual_mason = _unowned_uninstall_mason(deps)
-            if manual_mason and "manual-mason" not in plan["remove"]:
-                messages.append("Manual Mason packages changed after review: "
-                                + ", ".join(manual_mason) + ". Use --remove manual-mason to confirm")
+            if manual_mason:
+                messages.append("Manual or unverified Mason packages changed after review: "
+                                + ", ".join(manual_mason))
         if messages:
             raise RuntimeError("; ".join(messages))
 
-    if not dry_run:
-        if plan["registered"] or plan["items"]:
-            verify()
-        _recover_clean(app)
-    if not plan["registered"]:
-        if dry_run or not plan["items"]:
-            return plan
-        verify()
-        paths = [Path(item["path"]) for item in plan["items"] if item["category"] != "application"]
-        applications = [Path(item["path"]) for item in plan["items"] if item["category"] == "application"]
-        if applications:
-            deployment = renorm_deployment.inspect(app)
-            if (app.manifest() or deployment["owner"] != "renormterm"
-                    or any(os.path.lexists(path) for path in app.paths())
-                    or not set(applications) <= set(renorm_managed.cleanup_candidates(app, include_retained=True))):
-                raise RuntimeError("Managed application ownership changed after reviewing uninstall")
-            renorm_managed.check_inactive(app, sys.modules[__name__])
-        if paths:
-            _quarantine(app, paths)
-        if applications:
-            _quarantine(app, applications)
-            _prune_application_store(app)
-        for path in (app.CONFIG, app.STATE):
-            with suppress(OSError):
-                path.rmdir()
-        return plan
-    if dry_run:
-        _category_paths(app, set(plan["remove"]))
-        return plan
-    verify()
-    recorded = app.manifest() if hasattr(app, "manifest") else {}
-    applications = [Path(item["path"]) for item in plan["items"] if item["category"] == "application"]
+    applications = [Path(item["path"]) for item in plan["items"]
+                    if item["category"] == "application"]
     if applications:
-        deployment = renorm_deployment.inspect(app, recorded)
-        if (not deployment["registered"] or deployment["owner"] != "renormterm"
-                or not set(applications) <= set(renorm_managed.cleanup_candidates(app, include_retained=True))):
+        available = set(renorm_managed.cleanup_candidates(app, include_active=True))
+        if not set(applications) <= available:
             raise RuntimeError("Managed application ownership changed after reviewing uninstall")
         renorm_managed.check_inactive(app, sys.modules[__name__])
-    if "links" in plan["remove"]:
-        for item in plan["items"]:
-            if item["category"] != "links":
-                continue
-            path = Path(item["path"])
-            if app.owned_link(path, recorded.get("links", {})):
-                print(f"Remove {path}")
-                path.unlink()
+    if dry_run:
+        return plan
+    if plan.get("registered") or plan.get("items"):
+        verify()
+    _recover_clean(app)
+
+    recorded = app.manifest() if hasattr(app, "manifest") else {}
+    for item in plan["items"]:
+        if item["category"] != "links":
+            continue
+        path = Path(item["path"])
+        if app.owned_link(path, recorded.get("links", {})):
+            print(f"Remove {path}")
+            path.unlink()
     paths = [Path(item["path"]) for item in plan["items"]
              if item["category"] not in ("links", "config", "application")]
     if paths:
         _quarantine(app, paths)
-    if "config" in plan["remove"]:
-        paths = [Path(item["path"]) for item in plan["items"] if item["category"] == "config"]
-        if paths:
-            _quarantine(app, paths)
-    if "links" in plan["remove"]:
-        app.remove_bash_hook(plan.get("bash_hook"), False)
-        manifest = app.MANIFEST
-        if manifest.exists() or manifest.is_symlink():
-            print(f"Remove {manifest}")
-            manifest.unlink()
+    config_paths = [Path(item["path"]) for item in plan["items"]
+                    if item["category"] == "config"]
+    if config_paths:
+        _quarantine(app, config_paths)
+    if hasattr(app, "remove_shell_hooks"):
+        app.remove_shell_hooks(plan.get("shell_hooks"), False)
+    manifest = app.MANIFEST
+    if manifest.exists() or manifest.is_symlink():
+        print(f"Remove {manifest}")
+        manifest.unlink()
     if applications:
         verified = [root for root in applications if renorm_managed.deletable_version(app, root)]
         if verified:
@@ -3838,12 +3821,18 @@ def apply_uninstall(app, plan, dry_run=False):
     return plan
 
 
-def uninstall(app, dry_run, remove=(), keep=(), remove_recovery=False):
-    remove = set(remove or ())
-    if remove_recovery:
-        remove.add("recovery")
-    plan = plan_uninstall(app, remove, keep)
+def uninstall(app, dry_run, keep_config=False, yes=False):
+    if not dry_run:
+        _recover_clean(app)
+    plan = plan_uninstall(app, keep_config)
     print_uninstall(plan, dry_run)
     if dry_run:
         return plan
+    if plan["blockers"]:
+        raise RuntimeError("; ".join(plan["blockers"]))
+    if not yes:
+        if not os.isatty(0):
+            raise RuntimeError("Use --yes to confirm uninstall from a script")
+        if input("Uninstall RenormTerm? [y/N] ").strip().lower() not in ("y", "yes"):
+            raise RuntimeError("Uninstall cancelled")
     return apply_uninstall(app, plan, False)

@@ -23,7 +23,6 @@ import renorm_config
 import renorm_deployment
 import renorm_deps
 import renorm_maintenance
-import renorm_managed
 import renorm_manager
 import renorm_validation
 from renorm_display import clip, display_width, graphemes, wrap
@@ -911,7 +910,7 @@ class ManagerUI:
         if page == "maintenance":
             return [("diagnostics", "Diagnostics"),
                     ("duplicates", "Find Duplicates"),
-                    ("clean", "Clean Up"), ("application", "Application")]
+                    ("clean", "Clean Up"), ("application", "Installation")]
         return []
 
     def _nav(self):
@@ -1001,7 +1000,7 @@ class ManagerUI:
                 "diagnostics": "Check the health of your installation.",
                 "duplicates": "Review tools with multiple installations.",
                 "clean": "Reclaim unused storage.",
-                "application": "Upgrade, roll back or uninstall the application from an external terminal.",
+                "application": "Inspect the installation and review upgrade or uninstall commands.",
             }.get(sub, "")
         return ""
 
@@ -1241,10 +1240,6 @@ class ManagerUI:
         blocks.append(self._block("blank"))
         blocks.extend(self._attention_blocks())
         blocks.append(self._block("blank"))
-        if self.deployment["owner"] == "renormterm":
-            previous = renorm_managed.previous_label(self.app, self.app.manifest())
-            if previous:
-                blocks.append(self._block("note", text="Previous application " + previous))
         blocks.append(self._block("action", label="View installation details",
                                   detail="Full paths, revision and configuration source.",
                                   action="overview-details"))
@@ -2039,17 +2034,12 @@ class ManagerUI:
     def _maintenance_application_blocks(self):
         deployment = self.deployment or {}
         owner = deployment.get("owner")
-        manifest = self.app.manifest() if hasattr(self.app, "manifest") else {}
-        previous = (renorm_managed.previous_label(self.app, manifest)
-                    if owner == "renormterm" else None)
         pairs = [
             ("Version", self.source.get("version") or "Unknown"),
             ("Revision", self.revision),
             ("Ownership", str(owner or "unknown").title()),
             ("Root", str(deployment.get("root") or "Unknown")),
         ]
-        if previous:
-            pairs.append(("Previous", previous))
         blocks = [
             self._block("kv_grid", groups=[{"title": "Deployment", "pairs": pairs}]),
             self._block("blank"),
@@ -2057,42 +2047,34 @@ class ManagerUI:
             self._block("note", text="Close all RenormTerm workspaces and persistent "
                                      "terminals first; active work blocks these operations. "
                                      "Review and run the commands from an external terminal."),
+            self._block("blank"),
+            self._block("text", text="Upgrade", role="title"),
         ]
         if owner == "renormterm":
             blocks.extend([
-                self._block("blank"),
-                self._block("text", text="Upgrade", role="title"),
-                self._block("note", text="Replace the current application with a newer "
-                                         "verified artifact."),
-                self._block("text", text="  renorm manage upgrade --dry-run"),
+                self._block("note", text="Switch between compatible managed versions, "
+                                         "including upgrades and downgrades. Supports --dry-run."),
                 self._block("text", text="  renorm manage upgrade"),
-                self._block("blank"),
-                self._block("text", text="Rollback", role="title"),
-                self._block("note", text="Restore the previous compatible managed application."),
-            ])
-            if not previous:
-                blocks.append(self._block(
-                    "note", text="No previous managed application is recorded yet, so rollback "
-                                 "is unavailable."))
-            blocks.extend([
-                self._block("text", text="  renorm manage rollback --dry-run"),
-                self._block("text", text="  renorm manage rollback"),
+                self._block("text", text="  renorm manage upgrade --version VERSION"),
+                self._block("text", text="  renorm manage upgrade --archive PATH"),
             ])
         else:
             blocks.append(self._block(
-                "note", text="Application Upgrade and Application Rollback require a managed "
-                             "RenormTerm deployment. A checkout deployment updates through Git "
-                             "and scripts/deploy-local.sh."))
+                "note", text="Application Upgrade requires a managed RenormTerm deployment. "
+                             "A checkout deployment updates through Git and "
+                             "scripts/deploy-local.sh."))
         blocks.extend([
             self._block("blank"),
             self._block("text", text="Uninstall", role="title"),
-            self._block("note", text="Full uninstall removes the deployment links, private "
-                                     "runtime, caches, editor state, recovery data, user "
-                                     "configuration and ownership records."),
-            self._block("text", text="  renorm manage uninstall --dry-run"),
+            self._block("note", text="Default uninstall removes the application, private "
+                                     "runtime, cache, state, recovery data, configuration, "
+                                     "deployment links and shell hooks. --keep-config preserves "
+                                     "user configuration."),
             self._block("text", text="  renorm manage uninstall"),
-            self._block("note", text="Remove individual packages in Packages. Clean Up keeps "
-                                     "routine storage maintenance inside Manager."),
+            self._block("text", text="  renorm manage uninstall --keep-config"),
+            self._block("note", text="Both commands support --dry-run. Remove individual "
+                                     "packages in Packages; Clean Up keeps routine storage "
+                                     "maintenance inside Manager."),
         ])
         return blocks
 

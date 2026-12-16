@@ -136,10 +136,19 @@ def directory_identity(path):
 
 
 def activation_paths(app):
+    home = Path(app.HOME)
+    zdotdir = os.environ.get("ZDOTDIR")
+    zsh_home = Path(zdotdir) if zdotdir and Path(zdotdir).is_absolute() else home
     return {
         "config": app.CONFIG / "config.json",
         "dependencies": app.STATE / "dependencies.json",
-        "bash_hook": (app.HOME / ".bashrc").resolve(),
+        # Legacy journal name retained for recovery of an in-flight activation.
+        "bash_hook": (home / ".bashrc").resolve(),
+        "shell_bashrc": (home / ".bashrc").resolve(),
+        "shell_bash_profile": (home / ".bash_profile").resolve(),
+        "shell_bash_login": (home / ".bash_login").resolve(),
+        "shell_profile": (home / ".profile").resolve(),
+        "shell_zshrc": (zsh_home / ".zshrc").resolve(),
     }
 
 
@@ -543,8 +552,6 @@ def upgrade_artifact(app, source, options):
         if pending(app):
             raise RuntimeError("An application activation needs recovery before a new plan")
         return upgrade_locked(app, source, metadata, options, maintenance)
-    if not options.yes and not sys.stdin.isatty():
-        raise RuntimeError("Pass --yes for non-interactive installation")
     with maintenance.locked(app, expected_root=app.ROOT):
         _active_installation(app)
         return upgrade_locked(app, source, metadata, options, maintenance)
@@ -557,22 +564,21 @@ def upgrade_locked(app, source, metadata, options, maintenance):
     _legacy_gate(app, options, prepare=True)
     manifest_bytes(app)
     current = app.manifest()
+    active_version(app, current)
     destination = version_path(app, metadata["artifact_id"])
     targets = app.paths(destination)
-    old_root = current.get("root")
-    repeat = old_root == str(destination) and current.get("artifact_id") == metadata["artifact_id"]
-    active_version(app, current)
-    if not repeat:
+    if current.get("artifact_id") != metadata["artifact_id"]:
         if (options.preset or options.dep or options.feature
                 or options.language or options.component or options.local):
             raise RuntimeError("Application upgrades preserve existing configuration and dependency policy")
         return change_version(app, current, source, metadata, options, maintenance)
+    deployment.verify_tree(source, metadata)
     stage(app, source, metadata, dry_run=True)
     if not owned(app, destination, metadata["artifact_id"]):
         raise RuntimeError("Managed application ownership is unverified")
     if any(link_value(path) != str(target) for path, target in targets.items()):
         raise RuntimeError("Registered application links are incomplete")
-    print(f"Already deployed: {destination}")
+    print(f"Already active: {destination}")
     return 0
 
 
@@ -677,6 +683,7 @@ def deploy_locked(app, source, metadata, options, maintenance):
                         artifact_id=metadata["artifact_id"], application_owner="renormterm",
                         index_version=INDEX_VERSION,
                         links={str(path): str(target) for path, target in targets.items()})
+            info.pop("previous_artifact_id", None)
             files = {}
             with app.RollbackStack() as rollback:
                 activate(app, current, targets, (json.dumps(info, indent=2) + "\n").encode(),
@@ -720,17 +727,6 @@ def active_version(app, current):
     return root, metadata
 
 
-def previous_label(app, current):
-    identity = current.get("previous_artifact_id")
-    if current.get("application_owner") != "renormterm" or not identity:
-        return None
-    try:
-        _, metadata = recorded_version(app, identity)
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return f'{metadata["version"]} ({identity[:12]})'
-
-
 def verify_version_contents(root, metadata):
     allowed = set(metadata["files"]) | {deployment.ARTIFACT, deployment.OWNER}
     directories = {str(parent) for name in allowed for parent in Path(name).parents if parent != Path(".")}
@@ -754,7 +750,7 @@ def deletable_version(app, root):
     return True
 
 
-def cleanup_candidates(app, *, include_retained=False):
+def cleanup_candidates(app, *, include_active=False):
     if pending(app):
         return []
     current = app.manifest()
@@ -763,10 +759,7 @@ def cleanup_candidates(app, *, include_retained=False):
         return []
     private_directory(store(app))
     private_directory(versions)
-    keep = set() if include_retained else {
-        current.get("artifact_id"), current.get("previous_artifact_id"),
-        app.ROOT.name if app.ROOT.parent == versions else None,
-    }
+    keep = set() if include_active else {current.get("artifact_id")}
     return [root for root in sorted(versions.iterdir())
             if root.name not in keep and deletable_version(app, root)]
 
@@ -892,7 +885,7 @@ def runtime_compatible(app, config, selection):
     return True
 
 
-def change_version(app, current, source, metadata, options, maintenance, *, rollback_version=False):
+def change_version(app, current, source, metadata, options, maintenance):
     import renorm_config
 
     _legacy_gate(app, options, prepare=True)
@@ -918,8 +911,7 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
     if current.get("links") != expected or any(link_value(Path(path)) != target
                                                for path, target in expected.items()):
         raise RuntimeError("Active application links changed; repair them before switching")
-    verb = "Roll back" if rollback_version else "Upgrade"
-    print(f'{verb} application: {old["version"]} ({old["artifact_id"][:12]})'
+    print(f'Upgrade application: {old["version"]} ({old["artifact_id"][:12]})'
           f' -> {metadata["version"]} ({metadata["artifact_id"][:12]})')
     runtime_plan = None
     with using_root(app, source):
@@ -953,7 +945,7 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
     if not options.yes:
         if not sys.stdin.isatty():
             raise RuntimeError("Pass --yes for non-interactive application switching")
-        if input(f"{verb} the application and apply the reviewed runtime changes? [y/N] ").strip().lower() not in ("y", "yes"):
+        if input("Upgrade the application and apply the reviewed runtime changes? [y/N] ").strip().lower() not in ("y", "yes"):
             raise RuntimeError("Application switch cancelled")
     temp = None
     try:
@@ -969,9 +961,10 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
                     runtime = runtime_evidence(app, temp, staged_receipts(app, deps, temp, mason, before))
         check_inactive(app, maintenance)
         info = dict(current, root=str(destination), revision=metadata["revision"],
-                    artifact_id=metadata["artifact_id"], previous_artifact_id=old["artifact_id"],
+                    artifact_id=metadata["artifact_id"],
                     index_version=INDEX_VERSION,
                     links={str(path): str(target) for path, target in targets.items()})
+        info.pop("previous_artifact_id", None)
         with renorm_config.locked(app):
             if renorm_config.snapshot(app) != snapshot:
                 raise RuntimeError("Configuration changed during staging; review the application switch again")
@@ -991,25 +984,3 @@ def change_version(app, current, source, metadata, options, maintenance, *, roll
     except (OSError, ValueError, RuntimeError) as error:
         print(f"Application switched. Cleanup can be retried: {error}", file=sys.stderr)
     return 0
-
-
-def rollback_version(app, options):
-    import renorm_maintenance as maintenance
-
-    def run():
-        current = app.manifest()
-        active, _ = active_version(app, current)
-        if active != app.ROOT:
-            raise RuntimeError("Run rollback from the active RenormTerm installation")
-        identity = current.get("previous_artifact_id")
-        if not identity:
-            raise RuntimeError("There is no previous successful application deployment")
-        root, metadata = recorded_version(app, identity)
-        return change_version(app, current, root, metadata, options, maintenance, rollback_version=True)
-
-    if options.dry_run:
-        if pending(app):
-            raise RuntimeError("Recover the interrupted application activation first")
-        return run()
-    with maintenance.locked(app, expected_root=app.ROOT):
-        return run()

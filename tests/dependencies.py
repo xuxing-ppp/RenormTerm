@@ -428,24 +428,186 @@ class DependencyTests(unittest.TestCase):
         self.assertFalse(entry.is_symlink())
         self.assertEqual(list(self.home.glob(".candidate-*")), [])
 
-    def test_bash_hook_only_removes_recorded_installer_block(self):
-        shell = self.home / ".bashrc"
-        initial = b"# user configuration"
-        shell.write_bytes(initial)
-        with patch.object(app, "HOME", self.home), redirect_stdout(io.StringIO()):
-            with ExitStack() as rollback:
-                record = app.install_bash_hook(rollback)
-                rollback.pop_all()
-            installed = shell.read_bytes()
-            app.remove_bash_hook(record, True)
-            self.assertEqual(shell.read_bytes(), installed)
-            app.remove_bash_hook(record, False)
-            self.assertEqual(shell.read_bytes(), initial)
-            shell.write_bytes(app.HOOK)
-            with ExitStack() as rollback:
-                self.assertIsNone(app.install_bash_hook(rollback))
-            app.remove_bash_hook(None, False)
-            self.assertEqual(shell.read_bytes(), app.HOOK)
+    def shell_home(self, name, shell="bash", zdotdir=None):
+        home = self.home / name
+        home.mkdir(parents=True, exist_ok=True)
+        values = {"SHELL": shell, "ZDOTDIR": zdotdir or ""}
+        return home, patch.object(app, "HOME", home), patch.dict(os.environ, values, clear=False)
+
+    def install_hooks(self, current=None):
+        with ExitStack() as rollback:
+            records = app.install_shell_hooks(rollback, current or {})
+            rollback.pop_all()
+        return records
+
+    def test_shell_hooks_integrate_bash_zsh_both_and_missing_default_files(self):
+        # Existing Bash rc: integrate rc and the login startup file in Bash order.
+        home, home_patch, env_patch = self.shell_home("bash-only", "bash")
+        with home_patch, env_patch:
+            bashrc = home / ".bashrc"
+            initial = b"# user bashrc"
+            bashrc.write_bytes(initial)
+            records = self.install_hooks()
+            self.assertEqual(bashrc.read_bytes(), initial + b"\n" + app.BASH_HOOK)
+            profile = home / ".profile"
+            self.assertEqual(profile.read_bytes(), app.BASH_HOOK)
+            self.assertEqual([item["path"] for item in records],
+                             [str(bashrc.resolve()), str(profile.resolve())])
+            self.assertTrue(all(item["shell"] == "bash" for item in records))
+            by_path = {item["path"]: item for item in records}
+            self.assertFalse(by_path[str(bashrc.resolve())]["created"])
+            self.assertTrue(by_path[str(profile.resolve())]["created"])
+            # Reinstalling with the recorded ownership is idempotent.
+            before = (bashrc.read_bytes(), profile.read_bytes())
+            again = self.install_hooks({"shell_hooks": records})
+            self.assertEqual((bashrc.read_bytes(), profile.read_bytes()), before)
+            self.assertEqual(again, records)
+
+        # Existing Zsh rc only.
+        home, home_patch, env_patch = self.shell_home("zsh-only", "zsh")
+        with home_patch, env_patch:
+            zshrc = home / ".zshrc"
+            zshrc.write_bytes(b"# user zshrc\n")
+            records = self.install_hooks()
+            self.assertEqual(zshrc.read_bytes(),
+                             b"# user zshrc\n" + app.ZSH_HOOK)
+            self.assertEqual([item["shell"] for item in records], ["zsh"])
+            self.assertFalse((home / ".bashrc").exists())
+
+        # Both rc files exist: integrate both shells.
+        home, home_patch, env_patch = self.shell_home("both", "bash")
+        with home_patch, env_patch:
+            (home / ".bashrc").write_text("# bash\n")
+            (home / ".zshrc").write_text("# zsh\n")
+            records = self.install_hooks()
+            self.assertEqual({item["shell"] for item in records}, {"bash", "zsh"})
+            self.assertIn(app.BASH_HOOK, (home / ".bashrc").read_bytes())
+            self.assertIn(app.ZSH_HOOK, (home / ".zshrc").read_bytes())
+
+        # Missing startup file for the default shell is created on demand.
+        home, home_patch, env_patch = self.shell_home("bash-default", "bash")
+        with home_patch, env_patch:
+            records = self.install_hooks()
+            self.assertTrue((home / ".bashrc").is_file())
+            self.assertTrue((home / ".profile").is_file())
+            self.assertEqual({item["path"] for item in records},
+                             {str((home / ".bashrc").resolve()),
+                              str((home / ".profile").resolve())})
+            self.assertTrue(all(item["created"] for item in records))
+            self.assertFalse((home / ".zshrc").exists())
+
+        # Zsh respects ZDOTDIR when creating or integrating .zshrc.
+        zdot = self.home / "zdot"
+        zdot.mkdir()
+        home, home_patch, env_patch = self.shell_home("zsh-zdot", "zsh", str(zdot))
+        with home_patch, env_patch:
+            records = self.install_hooks()
+            self.assertTrue((zdot / ".zshrc").read_bytes().endswith(app.ZSH_HOOK))
+            self.assertFalse((home / ".zshrc").exists())
+            self.assertEqual([item["path"] for item in records],
+                             [str((zdot / ".zshrc").resolve())])
+            with patch("sys.stdout", new=io.StringIO()):
+                app.remove_shell_hooks(records, False)
+            self.assertFalse((zdot / ".zshrc").exists())
+
+        # Existing Bash login file is preferred in Bash's startup order.
+        home, home_patch, env_patch = self.shell_home("bash-login-order", "bash")
+        with home_patch, env_patch:
+            (home / ".bash_profile").write_text("# profile\n")
+            (home / ".profile").write_text("# posix profile\n")
+            records = self.install_hooks()
+            self.assertIn(app.BASH_HOOK, (home / ".bash_profile").read_bytes())
+            self.assertNotIn(app.BASH_HOOK, (home / ".profile").read_bytes())
+
+    def test_shell_hook_loading_is_guarded_and_login_rule_avoids_duplicates(self):
+        home, home_patch, env_patch = self.shell_home("login-load", "bash")
+        with home_patch, env_patch:
+            config = self.home / "xdg"
+            init = config / "renormterm/shell/init.bash"
+            init.parent.mkdir(parents=True)
+            marker = self.home / "loaded"
+            init.write_text(f'printf "%s\\n" loaded >> "{marker}"\n')
+            profile = home / ".profile"
+            profile.write_text(
+                'if [ -n "$BASH_VERSION" ] && [ -f "$HOME/.bashrc" ]; then\n'
+                '    . "$HOME/.bashrc"\n'
+                'fi\n')
+            (home / ".bashrc").write_text("# user rc\n")
+            self.install_hooks()
+            result = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-c", '. "$HOME/.profile"'],
+                env=dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(config)),
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(marker.read_text(), "loaded\n")
+
+    def test_shell_hook_removal_preserves_user_modified_and_manual_hooks(self):
+        home, home_patch, env_patch = self.shell_home("modified", "bash")
+        with home_patch, env_patch:
+            bashrc = home / ".bashrc"
+            bashrc.write_bytes(b"before\n")
+            records = self.install_hooks()
+            profile = home / ".profile"
+            # User modifies the installer hook: leave the file untouched.
+            modified = bashrc.read_bytes().replace(b"__RENORM_SHELL_HOOK_LOADED",
+                                                   b"__USER_EDITED")
+            bashrc.write_bytes(modified)
+            with patch("sys.stdout", new=io.StringIO()):
+                app.remove_shell_hooks(records, False)
+            self.assertEqual(bashrc.read_bytes(), modified)
+            self.assertFalse(profile.exists())
+            # A modified marker also prevents duplicate insertion on reinstall.
+            self.assertIn(b"# RenormTerm\n", bashrc.read_bytes())
+            before = bashrc.read_bytes()
+            self.install_hooks({"shell_hooks": [item for item in records
+                                                if item["path"] == str(bashrc.resolve())]})
+            self.assertEqual(bashrc.read_bytes(), before)
+
+        # Manually added hooks without ownership are protected and not claimed.
+        home, home_patch, env_patch = self.shell_home("manual", "zsh")
+        with home_patch, env_patch:
+            zshrc = home / ".zshrc"
+            zshrc.write_bytes(b"user\n" + app.ZSH_HOOK)
+            records = self.install_hooks()
+            self.assertEqual(records, [])
+            self.assertEqual(zshrc.read_bytes(), b"user\n" + app.ZSH_HOOK)
+            app.remove_shell_hooks([], False)
+            self.assertEqual(zshrc.read_bytes(), b"user\n" + app.ZSH_HOOK)
+
+    def test_shell_hook_removal_handles_legacy_records_and_created_files(self):
+        home, home_patch, env_patch = self.shell_home("legacy", "bash")
+        with home_patch, env_patch:
+            bashrc = home / ".bashrc"
+            bashrc.write_bytes(b"export USER=1\n" + app.LEGACY_BASH_HOOK + b"# tail\n")
+            current = {"bash_hook": {
+                "path": str(bashrc.resolve()), "separator": False, "created": False}}
+            records = app.shell_hook_records(current)
+            self.assertEqual(records[0]["shell"], "bash")
+            with patch("sys.stdout", new=io.StringIO()):
+                app.remove_shell_hooks(records, True)
+            self.assertIn(app.LEGACY_BASH_HOOK, bashrc.read_bytes())
+            with patch("sys.stdout", new=io.StringIO()):
+                app.remove_shell_hooks(records, False)
+            self.assertEqual(bashrc.read_bytes(), b"export USER=1\n# tail\n")
+
+        # Installer-created startup files are removed only when no user content remains.
+        home, home_patch, env_patch = self.shell_home("created", "bash")
+        with home_patch, env_patch:
+            records = self.install_hooks()
+            bashrc = home / ".bashrc"
+            profile = home / ".profile"
+            with patch("sys.stdout", new=io.StringIO()):
+                app.remove_shell_hooks(records, False)
+            self.assertFalse(bashrc.exists())
+            self.assertFalse(profile.exists())
+            records = self.install_hooks()
+            with profile.open("ab") as stream:
+                stream.write(b"export USER_CONTENT=1\n")
+            with patch("sys.stdout", new=io.StringIO()):
+                app.remove_shell_hooks(records, False)
+            self.assertFalse(bashrc.exists())
+            self.assertTrue(profile.is_file())
+            self.assertEqual(profile.read_bytes(), b"export USER_CONTENT=1\n")
 
     def test_apt_probe_missing_is_unavailable(self):
         with patch("renorm_deps.probe", side_effect=FileNotFoundError):
