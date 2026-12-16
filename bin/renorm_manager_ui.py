@@ -61,6 +61,7 @@ class QueryTimedOut(RuntimeError):
 
 class ManagerUI:
     QUERY_TIMEOUT = 10.0
+    VALIDATE_RUNTIME = "Validate configured dependencies and execution bindings."
     VALIDATE_ALL = ("Validate all discovered installations, including inactive "
                     "and optional packages.")
 
@@ -1658,8 +1659,9 @@ class ManagerUI:
                     self._block("blank"),
                     self._block("action", label="Run Diagnostics",
                                 action="diagnostics-run", button=True),
-                    self._block("action", label="Recheck Dependencies",
+                    self._block("action", label="Validate Runtime",
                                 action="diagnostics-recheck", button=True),
+                    self._block("note", text=self.VALIDATE_RUNTIME),
                     *self._validate_all_blocks()]
         code, output = self._diagnostics
         status = self._status() or {}
@@ -1752,8 +1754,9 @@ class ManagerUI:
                                   action="diagnostics-output", button=True))
         blocks.append(self._block("action", label="Run Again",
                                   action="diagnostics-run", button=True))
-        blocks.append(self._block("action", label="Recheck Dependencies",
+        blocks.append(self._block("action", label="Validate Runtime",
                                   action="diagnostics-recheck", button=True))
+        blocks.append(self._block("note", text=self.VALIDATE_RUNTIME))
         blocks.extend(self._validate_all_blocks())
         return blocks
 
@@ -1780,7 +1783,7 @@ class ManagerUI:
                 self._block("note", text=self.VALIDATE_ALL),
             ]
         return [
-            self._block("action", label="Validate All",
+            self._block("action", label="Validate All Installations",
                         action="maintenance-action", sub="validate-all", button=True),
             self._block("note", text=self.VALIDATE_ALL),
         ]

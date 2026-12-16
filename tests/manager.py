@@ -1757,10 +1757,14 @@ Keep manually installed Mason packages: ruff
 
         with patch.object(renorm_validation, "probe_candidate", side_effect=probe):
             blocks = ui._maintenance_diagnostics_blocks()
-            self.assertIn(ManagerUI.VALIDATE_ALL,
-                          " ".join(block.get("text", "") for block in blocks))
+            labels = [block.get("label") for block in blocks]
+            texts = " ".join(block.get("text", "") for block in blocks)
+            self.assertIn("Validate Runtime", labels)
+            self.assertIn("Validate All Installations", labels)
+            self.assertIn(ManagerUI.VALIDATE_RUNTIME, texts)
+            self.assertIn(ManagerUI.VALIDATE_ALL, texts)
             action = next(block for block in blocks
-                          if block.get("label") == "Validate All")
+                          if block.get("label") == "Validate All Installations")
             ui._run_action(action["payload"])
             self.assertTrue(ui._duplicate_pending)
             self.assertEqual(ui._duplicate_kind, "all")
@@ -1827,7 +1831,7 @@ Keep manually installed Mason packages: ruff
             labels = [block.get("label") for block in blocks]
             self.assertIn("Another candidate validation is running…", text)
             self.assertIn("Cancel validation", labels)
-            self.assertFalse("Validate All" in labels)
+            self.assertFalse("Validate All Installations" in labels)
             ui._run_action({"action": "maintenance-action", "sub": "validate-all"})
             self.assertEqual(ui._duplicate_request, request)
             self.assertIn("already running", ui.notice)
@@ -4276,9 +4280,9 @@ Keep manually installed Mason packages: ruff
         ui._put_line = lambda y, x, line, role, width, active=False: seen.append((y, active))
         blocks = [ui._block("action", label="Run Diagnostics", action="diagnostics-run",
                             detail="Run the diagnostic checks."),
-                  ui._block("action", label="Recheck Dependencies",
+                  ui._block("action", label="Validate Runtime",
                             action="diagnostics-recheck",
-                            detail="Refresh the validation context.")]
+                            detail="Validate configured dependencies.")]
         ui.views[ui._view_key()] = {"index": 0, "offset": 0}
         ui._draw_blocks(0, 0, 80, 20, blocks)
         self.assertEqual([active for _y, active in seen if active], [True])

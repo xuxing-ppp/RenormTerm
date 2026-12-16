@@ -392,7 +392,7 @@ the project layout. Outside a workspace it runs in the current terminal.
 | Overview | Installation, Python runtime, storage and attention items |
 | Features | Enable or disable features and language components independently |
 | Packages | Inspect providers, versions, compatibility and activation; manage owned Private tools |
-| Maintenance | Diagnostics, Validate All, Find Duplicates, Clean Up and Installation |
+| Maintenance | Diagnostics, Validate All Installations, Find Duplicates, Clean Up and Installation |
 
 **Overview** separates installation and Python Runtime summaries, storage bars
 for runtime components, caches and shared releases, and attention items. Long
@@ -429,9 +429,10 @@ them in `PATH` and recheck. Python Runtime has its own Auto/Explicit selection.
 default:
 
 - **Diagnostics** reports runtime, ownership, validation, configured-provider
-  and unfinished transaction problems; **Validate All** rechecks every
-  discovered installation without changing configuration or providers.
-  Recheck Dependencies refreshes the current validation context. A genuine
+  and unfinished transaction problems; **Validate All Installations** rechecks
+  every discovered installation, including inactive and optional packages,
+  without changing configuration or providers. **Validate Runtime** refreshes
+  validation of configured dependencies and execution bindings. A genuine
   runtime lock mismatch reports the existing `renorm manage install` command.
   Unfinished package transactions remain visible with journal, token and backup
   paths; Manager does not offer an unverified automatic recovery.

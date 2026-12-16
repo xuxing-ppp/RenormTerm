@@ -124,8 +124,8 @@ preview settings and controls.
 Open Manager with `renorm manage` or the workspace shortcut `m`. Its Overview,
 Features, Packages and Maintenance pages show installation status, configure
 optional components, manage tools and provide diagnostics, including
-**Validate All**. Maintenance tabs are Diagnostics (default), Find Duplicates,
-Clean Up and Installation guidance.
+**Validate Runtime** and **Validate All Installations**. Maintenance tabs are
+Diagnostics (default), Find Duplicates, Clean Up and Installation guidance.
 
 Each managed package has exactly one configured provider:
 

@@ -540,8 +540,10 @@ renorm manage doctor --recheck
 
 `--recheck` ignores cached behavioural probes. Probe failures are bounded and
 transient failures are not retained as stable incompatibilities. Manager
-Diagnostics also offers **Validate All**, which rechecks every discovered
-installation without changing configuration or providers.
+Diagnostics also offers **Validate Runtime** for configured dependencies and
+execution bindings, and **Validate All Installations** for every discovered
+installation, including inactive and optional packages, without changing
+configuration or providers.
 
 ## Dependency choices
 
