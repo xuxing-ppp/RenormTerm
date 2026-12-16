@@ -107,12 +107,14 @@ its journal, token and backup identity prove that restoration is safe.
 Ambiguous evidence is retained and reported in Diagnostics rather than
 guessed at.
 
-`renorm manage clean` and Manager Clean Up remove only unused
-RenormTerm-owned private tools and managed Mason packages after activity and
-transaction checks. Required dependencies, active consumers, unverifiable
-ownership evidence and external Shared installations are protected.
-`renorm manage clean --remove-mason NAME` explicitly requests removal of one
-managed package.
+`renorm manage clean` and Manager Clean Up separate disposable resources,
+inactive RenormTerm-owned Private copies and unused Private packages after
+activity and transaction checks. Disposable resources start selected; package
+copies never do. Required dependencies, active consumers, pending transactions,
+unverifiable ownership evidence and external Shared installations are
+protected. `renorm manage clean --remove-mason NAME` explicitly requests
+removal of one RenormTerm-owned Mason package; manual or unverified Mason
+packages are never removed by cleanup.
 
 ## Settings
 

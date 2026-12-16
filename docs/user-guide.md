@@ -392,7 +392,7 @@ the project layout. Outside a workspace it runs in the current terminal.
 | Overview | Installation, Python runtime, storage and attention items |
 | Features | Enable or disable features and language components independently |
 | Packages | Inspect providers, versions, compatibility and activation; manage owned Private tools |
-| Maintenance | Diagnostics, Validate All Installations, Find Duplicates, Clean Up and Installation |
+| Maintenance | Diagnostics (including Validate All Installations), Find Duplicates, Clean Up and Installation |
 
 **Overview** separates installation and Python Runtime summaries, storage bars
 for runtime components, caches and shared releases, and attention items. Long

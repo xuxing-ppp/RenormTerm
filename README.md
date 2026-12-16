@@ -11,7 +11,7 @@
   <a href="LICENSE">MIT License</a>
 </p>
 
-![RenormTerm workspace with a file tree, editor tabs, terminal output and PDF preview](assets/workspace.png)
+![RenormTerm workspace with a compact file tree, Ising analysis source, terminal results and a rendered Typst report with equations and plots](assets/workspace.png)
 
 RenormTerm brings Neovim, Zellij and optional development tools together in a
 project-oriented terminal environment. Edit source code, run computations, read
@@ -100,6 +100,13 @@ reopened. **Detach** keeps the workspace running; closing the last client
 explicitly saves its layout and ends temporary terminals while preserving
 running persistent terminals.
 
+![Persistent terminal continuing an Ising annealing monitor after detach and reconnect](assets/persistent-terminal.gif)
+
+This persistent terminal workflow runs an Ising annealing monitor, detaches
+with `Ctrl-r w d`, and checks the project with `renorm ls` while the computation
+continues in the background. Reopening the project reconnects to the same
+terminal, now further along in the same run.
+
 See the [user guide](docs/user-guide.md) for project navigation, file
 operations, tabs, terminal lifecycle and SSH behavior.
 
@@ -110,6 +117,13 @@ reusable unpinned preview is replaced by the next preview; pin a preview to keep
 it open. Optional Typst live preview supports source/PDF navigation when the
 installed viewer supports it.
 
+![Typst live preview updating results after a source edit and moving to Results with Jump to PDF](assets/typst-preview.gif)
+
+The Typst workflow edits the highlighted temperature in `report.typ` and shows
+the result card updating in the integrated live preview. It then uses
+**Jump to PDF** (`Ctrl-r p j`) to demonstrate source-to-preview synchronization
+by moving the preview to the report's Results section.
+
 Markdown preview is part of the core workspace. Other viewers and document
 conversion require the corresponding optional packages. See
 [Document previews](docs/user-guide.md#document-previews) for supported formats,
@@ -118,8 +132,12 @@ preview settings and controls.
 ## Manager and Settings
 
 <p align="center">
-  <img src="assets/manager.png" width="800" alt="RenormTerm Manager package inventory">
+  <img src="assets/manager.png" width="800" alt="RenormTerm Manager Packages inventory after validating all installations">
 </p>
+
+After **Validate All Installations**, Packages reports the refreshed
+compatibility, configured Provider and version evidence for Shared tools,
+Private packages and Python Runtime.
 
 Open Manager with `renorm manage` or the workspace shortcut `m`. Its Overview,
 Features, Packages and Maintenance pages show installation status, configure
