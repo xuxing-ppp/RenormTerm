@@ -4,13 +4,9 @@ local notify_options = vim.fn.has("nvim-0.12") == 1 and { _truncate = true } or 
 local registered = {}
 local shutdown_pending = {}
 local shutdown_fallback_ms = 2000
-local reverse_pending
+local reverse_point
 local mouse_timer
-local forward_timeout = 1200
-local reverse_timeout = 2000
 local viewer_timeout = 1200
-local forward_recovery_ms = 500
-local reverse_recovery_ms = 500
 local visual = {
   feedback_ms = 1000,
   indicator_opacity = 0.45,
@@ -147,7 +143,7 @@ local function fail(current, reason)
   sync.reason = reason
   sync.forward = nil
   sync.viewer_command = nil
-  if reverse_pending and reverse_pending.current == current then reverse_pending = nil end
+  if reverse_point and reverse_point.current == current then reverse_point = nil end
   notify("TermPDF synchronization is unavailable: " .. reason, vim.log.levels.WARN, true)
 end
 
@@ -232,7 +228,7 @@ local function refresh_current(current)
   if preview and preview.refresh_live then preview.refresh_live(current) end
 end
 
-local function ready_for_forward(current)
+local function document_ready(current)
   return available(current)
     and current.sync.connected
     and current.exported_revision == current.revision
@@ -255,18 +251,30 @@ local function send_viewer_command(current, message)
   end, viewer_timeout)
 end
 
-local function send_goto(current, request, with_visual)
+-- Tinymist events have no request IDs. Keep the latest context for successive
+-- results, but serialize TermPDF commands until the viewer acknowledges them.
+local function send_goto(current)
   local sync = current.sync
+  local request = sync.forward
+  local target = request and request.target
+  if not target or sync.viewer_command then return end
+  if not document_ready(current) or not synchronization_visible(current)
+      or request.revision ~= current.revision or request.generation ~= sync.generation then
+    sync.forward = nil
+    return
+  end
   local message = {
     command = "goto",
-    page_index = request.page - 1,
-    x = request.x,
-    y = request.y,
+    page_index = target.page_index,
+    x = target.x,
+    y = target.y,
     expected_generation = request.generation,
     anchor = 0.40,
     dead_zone = 0.05,
   }
-  if with_visual and sync.visual_supported then
+  request.sent = message
+  request.target = nil
+  if sync.visual_supported then
     visual_fields(message, forward_color)
   end
   send_viewer_command(current, message)
@@ -289,15 +297,14 @@ end
 local function flush_forward(current)
   local sync = current and current.sync
   local request = sync and sync.forward
-  if not request or request.phase ~= "waiting" or sync.viewer_command then return end
+  if not request or request.generation then return end
   if request.revision ~= current.revision or not synchronization_visible(current) then
     sync.forward = nil
     return
   end
-  if not ready_for_forward(current) or (sync.ready_at and vim.uv.now() < sync.ready_at) then return end
+  if not document_ready(current) or (sync.ready_at and vim.uv.now() < sync.ready_at) then return end
   local client = vim.lsp.get_client_by_id(sync.client_id)
   if not client or not sync.task_id or not sync.bridge_ready then return end
-  request.phase = "mapping"
   request.generation = sync.generation
   local ok, requested = pcall(function()
     return client:request("workspace/executeCommand", {
@@ -312,51 +319,45 @@ local function flush_forward(current)
         },
       },
     }, function(err)
-      if err and sync.forward == request and request.phase == "mapping" then
+      if err and sync.forward == request and not request.sent then
         fail(current, "Tinymist could not map the source position.")
       end
     end, current.source)
   end)
   if not ok or not requested then
     fail(current, "Tinymist could not map the source position.")
-    return
   end
-  vim.defer_fn(function()
-    if sync.forward ~= request or request.phase ~= "mapping" then return end
-    sync.forward = nil
-    -- Tinymist does not identify mapping events. This cooldown is best effort.
-    sync.forward_retry_at = vim.uv.now() + forward_recovery_ms
-    notify("PDF source mapping timed out. Try again.", vim.log.levels.WARN)
-  end, forward_timeout)
+end
+
+local function cancel_mouse()
+  if mouse_timer then
+    mouse_timer:stop()
+    mouse_timer:close()
+    mouse_timer = nil
+  end
 end
 
 local function start_reverse(current, point)
   local sync = current.sync
-  if reverse_pending or sync.forward or sync.viewer_command or not sync.bridge_ready then return end
-  if sync.reverse_retry_at and vim.uv.now() < sync.reverse_retry_at then return end
-  reverse_pending = point
+  if not sync.bridge_ready then return end
+  cancel_mouse()
+  sync.forward = nil
+  reverse_point = point
   if not bridge_send(current, { command = "src", page = point.page, x = point.source_x, y = point.source_y }) then
-    reverse_pending = nil
+    reverse_point = nil
     fail(current, "The Tinymist synchronization bridge is unavailable.")
     return
   end
-  vim.defer_fn(function()
-    if reverse_pending ~= point then return end
-    reverse_pending = nil
-    sync.reverse_retry_at = vim.uv.now() + reverse_recovery_ms
-    notify("PDF link mapping timed out. Click again to retry.", vim.log.levels.WARN)
-  end, reverse_timeout)
   clear_sync_message()
   send_highlight(current, point)
 end
 
 local function finish_reverse(point, path, line, character)
-  if reverse_pending ~= point then return end
-  reverse_pending = nil
+  if reverse_point ~= point then return end
   local current = point.current
-  if not available(current) or not synchronization_visible(current) then return end
-  if point.generation ~= current.sync.generation or point.revision ~= current.revision
-      or current.revision ~= current.exported_revision then return end
+  if not synchronization_visible(current) or not document_ready(current) then return end
+  if point.generation ~= current.sync.generation
+      or point.revision ~= current.revision then return end
   local target = vim.fn.fnamemodify(path, ":p")
   if vim.fn.filereadable(target) ~= 1 then return end
   if not vim.fs.relpath(current.realroot, canonical(target)) then return end
@@ -414,7 +415,6 @@ local function finish_reverse(point, path, line, character)
       source_buffer = nil
     end
   end, 1000)
-  current.sync.reverse_retry_at = nil
   clear_sync_message()
 end
 
@@ -429,7 +429,7 @@ local function handle_source(params, ctx)
   if line == nil and type(start) == "table" then
     line, character = start[1], start[2]
   end
-  local point = reverse_pending
+  local point = reverse_point
   if not point then return end
   if ctx and ctx.client_id and point.current.sync
       and point.current.sync.client_id ~= ctx.client_id then return end
@@ -444,11 +444,10 @@ local function handle_term_event(current, message)
     if message.event == "reload" then
       sync.generation = nil
       sync.pages = {}
-      if reverse_pending and reverse_pending.current == current then
-        reverse_pending = nil
-        sync.reverse_retry_at = vim.uv.now() + reverse_recovery_ms
-        notify("The PDF changed before navigation completed. Try again.", vim.log.levels.INFO)
+      if reverse_point and reverse_point.current == current then
+        reverse_point = nil
       end
+      if sync.forward and sync.forward.generation then sync.forward = nil end
       if not send(current, { command = "state" }) then
         fail(current, "The TermPDF control socket is unavailable.")
       end
@@ -460,10 +459,9 @@ local function handle_term_event(current, message)
       flush_forward(current)
     end
   elseif message.event == "click" or message.event == "cursor" then
-    if current.compile_failed or current.revision ~= current.exported_revision
-        or not synchronization_visible(current) then return end
+    if not document_ready(current) or not synchronization_visible(current) then return end
     local generation = message.generation or sync.generation
-    if not generation or generation ~= sync.generation or generation ~= current.pdf_digest then return end
+    if generation ~= sync.generation then return end
     local page_no, x, y = to_source(sync, message.page_index, message.x, message.y,
       message.page_width, message.page_height)
     if not page_no then return end
@@ -488,12 +486,7 @@ local function handle_term_event(current, message)
       if message.event == "error" and tostring(message.message):find("highlight", 1, true) then
         sync.highlight_supported = false
       end
-      return
-    end
-
-    local request = sync.forward
-    sync.forward = nil
-    if message.event == "goto" then
+    elseif message.event == "goto" then
       clear_sync_message()
     elseif message.event == "stale" then
       notify("The PDF changed before navigation completed. Try again.", vim.log.levels.INFO)
@@ -503,15 +496,15 @@ local function handle_term_event(current, message)
           (reason:find("indicator", 1, true) or reason:find("feedback", 1, true)
             or reason:find("unknown", 1, true)) then
         sync.visual_supported = false
-        if request and request.generation == sync.generation and request.revision == current.revision
-            and ready_for_forward(current) and synchronization_visible(current) then
-          sync.forward = request
-          send_goto(current, request, false)
+        local request = sync.forward
+        if request and request.sent == command and not request.target then
+          request.target = command
         end
       else
         notify("TermPDF navigation was rejected: " .. reason, vim.log.levels.WARN)
       end
     end
+    send_goto(current)
   end
 end
 
@@ -520,7 +513,7 @@ function M.setup()
   vim.lsp.handlers["window/showDocument"] = function(err, params, ctx)
     local client = ctx and ctx.client_id and vim.lsp.get_client_by_id(ctx.client_id)
     if not err and client and client.name == "tinymist" then
-      local point = reverse_pending
+      local point = reverse_point
       if point then
         if point.current.sync and point.current.sync.client_id ~= ctx.client_id then
           return { success = true }
@@ -827,11 +820,9 @@ function M.export_failed(current, reason)
   local sync = current and current.sync
   if not sync or closing(current) then return end
   local request = sync.forward
-  if request and request.phase ~= "goto" then
-    sync.forward = nil
-    if request.phase == "mapping" then
-      sync.forward_retry_at = vim.uv.now() + forward_recovery_ms
-    end
+  sync.forward = nil
+  if reverse_point and reverse_point.current == current then reverse_point = nil end
+  if request and not request.generation then
     notify("PDF synchronization is waiting for a valid document" ..
       (reason and (": " .. reason) or "."), vim.log.levels.INFO)
   end
@@ -840,23 +831,13 @@ end
 function M.on_jump(current, positions)
   local sync = current and current.sync
   local request = sync and sync.forward
-  if not request or request.phase ~= "mapping" or closing(current) then return end
-  if not synchronization_visible(current) or not ready_for_forward(current)
-      or request.revision ~= current.revision or request.generation ~= sync.generation then
-    sync.forward = nil
-    return
-  end
+  if not request or not request.generation or closing(current) then return end
   local position = choose_position(positions, sync.visible_page or 0)
   local x, y
   if position then x, y = to_pdf(sync, position.page, position.x, position.y) end
-  if not x then
-    sync.forward = nil
-    notify("No PDF position was found for the source cursor.", vim.log.levels.INFO)
-    return
-  end
-  request.phase = "goto"
-  request.page, request.x, request.y = position.page, x, y
-  send_goto(current, request, true)
+  if not x then return end
+  request.target = { page_index = position.page - 1, x = x, y = y }
+  send_goto(current)
 end
 
 local function find_preview(path)
@@ -890,10 +871,7 @@ function M.jump(path)
       vim.log.levels.INFO)
   end
   if not synchronization_visible(current) then return end
-  local now = vim.uv.now()
-  if reverse_pending or sync.viewer_command or (sync.forward and sync.forward.phase ~= "waiting")
-      or (sync.forward_retry_at and now < sync.forward_retry_at)
-      or (sync.reverse_retry_at and now < sync.reverse_retry_at) then return end
+  reverse_point = nil
   clear_sync_message()
   if current.compile_failed then
     return notify("PDF synchronization is waiting for a valid document.", vim.log.levels.INFO)
@@ -921,10 +899,9 @@ function M.jump(path)
     line = line - 1,
     character = character,
     revision = current.revision,
-    phase = "waiting",
   }
   sync.forward = request
-  if not ready_for_forward(current) then
+  if not document_ready(current) then
     refresh_current(current)
     return
   end
@@ -932,10 +909,8 @@ function M.jump(path)
 end
 
 function M.mouse()
-  if mouse_timer then
-    mouse_timer:stop()
-    mouse_timer:close()
-  end
+  cancel_mouse()
+  reverse_point = nil
   local timer = vim.uv.new_timer()
   mouse_timer = timer
   local window = vim.api.nvim_get_current_win()
@@ -955,7 +930,7 @@ end
 function M.stop(current)
   if not current then return end
   registered[current.key] = nil
-  if reverse_pending and reverse_pending.current == current then reverse_pending = nil end
+  if reverse_point and reverse_point.current == current then reverse_point = nil end
   local sync = current.sync
   if not sync or sync.stopping then return end
   sync.stopping = true

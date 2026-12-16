@@ -20,20 +20,9 @@ lines, pending = sync.feed_lines(pending, { '{"a":1}', '{"b":2}', "" })
 assert(#lines == 2 and lines[1] == '{"a":1}' and lines[2] == '{"b":2}',
   "complete bridge lines are split")
 
--- A stale mapping event only owns the mapping phase. Requests that are still
--- waiting for an export or already navigating to a position must survive it.
-local waiting = { sync = { forward = { phase = "waiting" } } }
+local waiting = { sync = { forward = {} } }
 sync.on_jump(waiting, {})
-assert(waiting.sync.forward and waiting.sync.forward.phase == "waiting",
-  "a stale mapping event cleared a waiting request")
-local navigating = { sync = { forward = { phase = "goto" } } }
-sync.on_jump(navigating, {})
-assert(navigating.sync.forward and navigating.sync.forward.phase == "goto",
-  "a stale mapping event cleared a goto request")
-local closing_mapping = { close_requested = true, sync = { forward = { phase = "mapping" } } }
-sync.on_jump(closing_mapping, {})
-assert(closing_mapping.sync.forward and closing_mapping.sync.forward.phase == "mapping",
-  "a stale mapping event cleared a closing request")
+assert(waiting.sync.forward, "a stale mapping event cleared a waiting request")
 
 local original = vim.lsp.get_client_by_id
 local socket_dir = assert(vim.uv.fs_mkdtemp((vim.env.TMPDIR or "/tmp"):gsub("/$", "")
@@ -128,8 +117,7 @@ local function exercise_requests()
   local position = { { page = 1, x = 30, y = 40 } }
   -- Reverse navigation requires readable files, and the test suite runs from
   -- an isolated project rather than the checkout.
-  local fixture = vim.fn.tempname()
-  vim.fn.mkdir(vim.fs.dirname(fixture), "p")
+  local fixture = assert(vim.uv.fs_realpath(socket_dir)) .. "/fixture"
   local path = fixture .. "-sync.typ"
   local another = fixture .. "-lifecycle.typ"
   local recoverable = fixture .. "-recoverable.typ"
@@ -142,61 +130,83 @@ local function exercise_requests()
   state(b, "pdf", 400)
   click(a)
   assert(#mappings == 1 and writes[#writes].command == "highlight" and writes[#writes].indicator_color)
-  local reverse_timeout, highlight_timeout = deadlines[#deadlines - 1], deadlines[#deadlines]
+  local highlight_timeout = deadlines[#deadlines]
+  local timers_before_click = #deadlines
   local sent = #writes
   click(a)
-  click(b)
-  sync.jump(path)
-  assert(#mappings == 1 and #writes == sent and #requests == 0, "busy input has no side effects")
-  -- Capture a scheduled LSP reply for the first point, then complete that point.
+  assert(#mappings == 2 and #writes == sent, "a blank click blocked mapping during highlight")
+  assert(#deadlines == timers_before_click, "a reverse mapping armed a timeout")
   vim.lsp.handlers["window/showDocument"](nil,
-    { uri = vim.uri_from_fname(path), selection = { start = { line = 6, character = 0 } } },
+    { uri = vim.uri_from_fname(path), selection = { start = { line = 3, character = 0 } } },
     { client_id = 1 })
-  source(a, 1)
-  event(a, { event = "highlight" })
-  assert(#mappings == 1, "busy clicks are never replayed")
   click(b)
-  assert(#mappings == 2, "another preview can map after completion")
+  source(b, 1)
   table.remove(schedules, #schedules)()
-  reverse_timeout.callback()
-  highlight_timeout.callback()
-  assert(not a.sync.failed and not b.sync.failed)
+  assert(vim.api.nvim_win_get_cursor(0)[1] == 2, "a superseded callback moved the cursor")
+  source(a, 3)
+  assert(vim.api.nvim_win_get_cursor(0)[1] == 2, "wrong client moved the cursor")
   source(b, 2)
-  assert(vim.api.nvim_win_get_cursor(0)[1] == 3, "old callback did not consume the new point")
+  assert(vim.api.nvim_win_get_cursor(0)[1] == 3, "a previous result consumed the latest context")
   event(b, { event = "stale" })
 
   sync.jump(path)
-  local old_mapping = deadlines[#deadlines]
+  sync.on_jump(a, {})
+  assert(not sync.message())
   sync.jump(path)
-  click(a)
-  assert(#requests == 1 and #mappings == 2)
+  assert(#requests == 2 and #mappings == 3)
+  requests[1].callback("late error")
+  sent = #writes
   sync.on_jump(a, position)
+  assert(#writes == sent, "overlapped TermPDF commands")
+  event(a, { event = "highlight" })
+  highlight_timeout.callback()
   assert(writes[#writes].command == "goto" and writes[#writes].indicator_color)
   local old_goto = deadlines[#deadlines]
   event(a, { event = "error", message = "unknown indicator" })
   assert(writes[#writes].command == "goto" and not writes[#writes].indicator_color)
   old_goto.callback()
-  old_mapping.callback()
-  requests[1].callback("late error")
-  assert(not a.sync.failed and a.sync.forward.phase == "goto")
+  assert(not a.sync.failed)
+  sync.jump(path)
+  sync.on_jump(a, position)
+  sync.on_jump(a, { { page = 1, x = 42, y = 50 } })
+  event(a, { event = "goto" })
+  assert(writes[#writes].x == 42, "viewer acknowledgement lost the latest destination")
   event(a, { event = "error", message = "navigation unavailable" })
-  assert(not a.sync.forward and sync.message():find("rejected"))
+  assert(sync.message():find("rejected"))
+
+  sync.jump(path)
+  click(a)
+  assert(#mappings == 4 and #requests == 4 and not a.sync.forward)
+  event(a, { event = "highlight" })
+  sync.jump(path)
+  source(a, 3)
+  assert(vim.api.nvim_win_get_cursor(0)[1] == 3, "reverse reply overrode forward input")
+  a.revision = 2
+  sent = #writes
+  sync.on_jump(a, position)
+  assert(#writes == sent, "outdated forward mapping moved the viewer")
+  a.exported_revision = 2
+  click(a)
+  event(a, { event = "highlight" })
+  a.revision, a.exported_revision = 3, 3
+  source(a, 3)
+  assert(vim.api.nvim_win_get_cursor(0)[1] == 3, "outdated reverse mapping moved the cursor")
 
   a.pdf_digest = "new"
   event(a, { event = "reload", generation = "new" })
   sync.jump(path)
   local waiting = a.sync.forward
   sync.jump(path)
-  assert(a.sync.forward ~= waiting and a.sync.forward.phase == "waiting" and #requests == 1)
+  assert(a.sync.forward ~= waiting and not a.sync.forward.generation and #requests == 5)
   click(a)
-  assert(#mappings == 2)
+  assert(#mappings == 5)
   state(a, "new", 500)
-  assert(#requests == 2)
+  assert(#requests == 6)
   sync.on_jump(a, position)
   assert(writes[#writes].y == 460 and writes[#writes].expected_generation == "new")
   event(a, { event = "goto" })
   sync.jump(path)
-  assert(#requests == 3)
+  assert(#requests == 7)
   sync.on_jump(a, position)
   local missing_goto = deadlines[#deadlines]
   assert(missing_goto.ms == 1200)
@@ -206,13 +216,9 @@ local function exercise_requests()
   assert(a.sync.failed)
 
   click(b)
-  local missing_source = deadlines[#deadlines - 1]
-  assert(missing_source.ms == 2000)
   event(b, { event = "highlight" })
-  missing_source.callback()
-  assert(not b.sync.failed and b.sync.reverse_retry_at and sync.message():find("timed out"))
   click(b)
-  assert(#mappings == 3, "cooldown declines clicks without replay")
+  assert(#mappings == 7 and not sync.message())
   b.sync.pipe.read(nil, nil)
   table.remove(schedules, #schedules)()
   -- A socket EOF is ambiguous until the pane observation confirms the viewer
@@ -277,32 +283,34 @@ local function exercise_requests()
   local closing_forward = setup(path, 23)
   state(closing_forward, "pdf", 400)
   sync.jump(path)
-  assert(closing_forward.sync.forward and closing_forward.sync.forward.phase == "mapping")
+  assert(closing_forward.sync.forward and closing_forward.sync.forward.generation == "pdf")
   local late_mapping = requests[#requests]
+  local before_close = #writes
   closing_forward.close_requested = true
   sync.stop(closing_forward)
   local forward_fallback = deadlines[#deadlines]
+  sync.on_jump(closing_forward, position)
+  assert(#writes == before_close, "closing preview sent a late goto")
   late_mapping.callback("late error")
   assert(not closing_forward.sync.failed and closing_forward.sync.forward == nil,
     "a late mapping reply changed a closing preview")
 
-  -- Close during reverse mapping: source and timeout callbacks are obsolete.
+  -- Close during reverse mapping: source callbacks are obsolete.
   local closing_reverse = setup(path, 24)
   state(closing_reverse, "pdf", 400)
   click(closing_reverse)
-  local reverse_deadline = deadlines[#deadlines - 1]
   closing_reverse.close_requested = true
   sync.stop(closing_reverse)
   local reverse_fallback = deadlines[#deadlines]
-  reverse_deadline.callback()
+  local before_source = vim.api.nvim_win_get_cursor(0)[1]
   source(closing_reverse, 3)
-  assert(not closing_reverse.sync.failed, "a reverse callback changed a closing preview")
+  assert(vim.api.nvim_win_get_cursor(0)[1] == before_source and not closing_reverse.sync.failed, "a reverse callback changed a closing preview")
   forward_fallback.callback()
   reverse_fallback.callback()
 
-  local interrupted = { sync = { forward = { phase = "mapping" } } }
+  local interrupted = { sync = { forward = { generation = "pdf" } } }
   sync.export_failed(interrupted, "broken")
-  assert(not interrupted.sync.forward and interrupted.sync.forward_retry_at)
+  assert(not interrupted.sync.forward)
 
   -- Close the failed preview, then establish independent state for a reopened one.
   a.closed = true
@@ -314,18 +322,23 @@ local function exercise_requests()
   local reopened = setup(path, 3)
   state(reopened, "pdf", 400)
   sync.jump(path)
-  assert(reopened.sync.forward.phase == "mapping")
+  assert(reopened.sync.forward.generation == "pdf")
   missing_goto.callback()
   assert(not reopened.sync.failed)
-  deadlines[#deadlines].callback()
-  local warning = sync.message()
-  assert(warning and warning:find("PDF source mapping timed out", 1, true))
-  local requested, sent = #requests, #writes
+  click(reopened)
   sync.jump(path)
-  assert(#requests == requested and #writes == sent and not reopened.sync.forward,
-    "forward cooldown declines the jump without sending or saving it")
-  assert(sync.message() == warning, "forward cooldown leaves the timeout warning alone")
-
+  sync.on_jump(reopened, position)
+  local before_ack = #writes
+  reopened.pdf_digest = "changed"
+  event(reopened, { event = "highlight" })
+  assert(#writes == before_ack and not reopened.sync.forward, "a stale destination survived a PDF change")
+  state(reopened, "changed", 400)
+  sync.jump(path)
+  local requested, timers = #requests, #deadlines
+  sync.jump(path)
+  assert(#requests == requested + 1 and #deadlines == timers and not sync.message())
+  requests[#requests].callback("transport failed")
+  assert(reopened.sync.failed and sync.message():find("Tinymist"))
 end
 
 local exercise_ok, exercise_error = xpcall(exercise_requests, debug.traceback)

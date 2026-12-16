@@ -36,10 +36,10 @@ reports the first error.
 
 If `p j` or PDF-to-source navigation says synchronization is unavailable,
 check that the selected TermPDF build advertises `--control-socket`. An older
-or Shared viewer still provides ordinary PDF viewing. A mapping timeout briefly
-pauses synchronization for that preview so a late response is not applied to a
-newer request; try again after a moment, or close and reopen the live preview
-if it persists.
+or Shared viewer still provides ordinary PDF viewing. Blank areas and source
+definitions may have no matching position. Try clicking visible text or
+its source immediately. If a delayed jump moves you elsewhere, repeat the
+desired jump.
 
 ## Clipboard read or `"+p` is unavailable
 

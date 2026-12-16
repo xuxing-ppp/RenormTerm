@@ -263,10 +263,13 @@ revision and PDF digest to match the TermPDF generation before navigation.
 Reverse requests require the same generation, update the source buffer, cursor
 and visible position, and send only a non-navigating `highlight` at the
 original PDF point. Both directions preserve the initiating pane's keyboard
-focus. The orange click indicator is sent immediately, independently of source
-mapping. Requests are serialized. A timeout briefly pauses further requests for
-that preview instead of allowing an untagged late Tinymist response to satisfy
-a newer request; a short retry window then restores navigation. The existing
+focus. Reverse mapping proceeds even if the viewer is still acknowledging a
+previous command. In that case the optional click indicator is skipped.
+New input replaces the current mapping context without waiting for a result.
+TermPDF receives one navigation command at a time. While it is busy, only
+the latest mapped destination for the current forward input is retained.
+Tinymist does not identify requests in mapping events, so a delayed response
+can still move the cursor or viewport after a newer click. The existing
 preview pane sweep supplies the visible/fullscreen state: synchronization is
 ignored while the PDF is fullscreen or the editor is hidden, and resumes in the
 normal split layout without restarting services. Closing the preview asks

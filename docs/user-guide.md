@@ -289,9 +289,10 @@ directions keep keyboard focus in the pane where the request started; reverse
 navigation does not move the PDF viewport, zoom or native cursor. Synchronization
 pauses while the PDF is fullscreen or the editor is hidden and resumes in the
 normal split layout. Without control-socket support, ordinary PDF viewing
-remains available and synchronization reports that it is unavailable. A mapping
-timeout briefly pauses further requests for that preview before retrying; see
-[Troubleshooting](troubleshooting.md#a-document-preview-fails).
+remains available and synchronization reports that it is unavailable.
+
+If a position has no mapping, click another position immediately. Rapid
+clicks can produce a late jump. See [Troubleshooting](troubleshooting.md#a-document-preview-fails).
 
 Use `c c`, `:IdeCompile [file]` or the tree context menu to compile a Typst
 document with the Typst CLI. Enable the **Compiler** component under Typst in

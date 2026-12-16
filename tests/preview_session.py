@@ -1050,7 +1050,7 @@ def preview_sync(manager, project, source, keys, wait):
           end
           return count
         end)()"""
-        return int(manager.editor(project, "luaeval(" + json.dumps(bridge) + ")") or 0)
+        return int(manager.editor(project, "luaeval(" + json.dumps(bridge) + ")") or -1)
 
     def tinymist_clients():
         return int(manager.editor(
@@ -1193,7 +1193,33 @@ def preview_sync(manager, project, source, keys, wait):
             assert pane_focused(pane), (index, "inverse navigation did not preserve PDF focus")
             time.sleep(0.2)
 
-        # Rapid clicks must converge on the latest position without wedging.
+        # Observe the actual points sent by a blank mouse click and a native
+        # text cursor event. The fixture has only two lines at the page top.
+        observe = """(function()
+          _G.sync_points = {}
+          local send = vim.fn.chansend
+          vim.fn.chansend = function(id, data)
+            if type(data) == "string" and data:find('"src"', 1, true) then
+              table.insert(_G.sync_points, vim.json.decode(data))
+              if #_G.sync_points == 2 then vim.fn.chansend = send end
+            end
+            return send(id, data)
+          end
+          return 1
+        end)()"""
+        manager.editor(project, "luaeval(" + json.dumps(observe) + ")")
+        action("write-chars", pane, "gg")
+        time.sleep(0.2)
+        x = pane["pane_x"] + pane["pane_columns"] // 2
+        y = pane["pane_y"] + pane["pane_rows"] // 2
+        keys(f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}mggs".encode())
+        wait("Text immediately after a blank click reaches the source", lambda:
+             1 <= int(manager.editor(project, "line('.')") or 0) <= 2, timeout=2)
+        points = json.loads(manager.editor(project, 'luaeval("vim.json.encode(_G.sync_points)")'))
+        assert len(points) == 2 and points[0]["y"] > points[1]["y"] + 50, points
+        print("Blank and text points:", points, flush=True)
+
+        # Rapid input must leave the preview responsive.
         action("write-chars", pane, "gg")
         time.sleep(0.2)
         for _ in range(3):
@@ -1395,42 +1421,54 @@ def preview_sync(manager, project, source, keys, wait):
                                   if item.get("title", "").startswith("Preview · timeout.typ")
                                   and "preview.pdf" in (item.get("terminal_command") or "")), None))
         manager.editor(project, f"execute('edit {timeout_source}')")
-        manager.editor(project, "luaeval(\"(function() vim.api.nvim_win_set_cursor(require('renorm.terminals').editor_window(), {3, 0}); return 1 end)()\")")
-        manager.editor(project, "luaeval(" + json.dumps("require('renorm.sync').jump(_A)")
-                       + "," + json.dumps(str(timeout_source)) + ")")
-        wait("The synchronization timeout is reported", lambda:
-             "PDF source mapping timed out" in sync_message())
-        wait("The timeout warning is visible", lambda:
-             "PDF source mapping timed out" in editor_screen())
-        # The short cooldown's silent decline is checked with controlled timers
-        # in sync-unit.lua. Exercise a fresh jump through the editor after expiry.
-        wait("The timeout message expires", lambda: sync_message() == "")
+        wait("The mapping bridge started", lambda: bridge_count() == 1)
         focus_editor()
-        keys(b"6G pj")
-        wait("The retry reaches the editor", lambda: manager.editor(project, "line('.')") == "6")
-        def recovered_page():
-            value = mark(timeout_pane, "timeout-recovered")
-            return value if value["page_index"] == 1 else None
-        recovered = wait("Synchronization recovered after a timeout", recovered_page)
-        assert recovered["page_index"] == 1, recovered
+        # Warm up the actual preview, then issue consecutive jumps in one
+        # editor turn so startup coalescing cannot mask a blocked second jump.
+        def jumps(lines):
+            script = """(function()
+              local win = require('renorm.terminals').editor_window()
+              for _, line in ipairs(_A) do
+                vim.api.nvim_win_set_cursor(win, {line, 0})
+                require('renorm.sync').jump(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(win)))
+              end
+              return 1
+            end)()"""
+            assert manager.editor(project, "luaeval(" + json.dumps(script) + ", " + json.dumps(lines) + ")") == "1"
+
+        def on_page(index):
+            return mark(timeout_pane, f"mapping-{time.monotonic_ns()}")["page_index"] == index
+
+        jumps([6])
+        wait("Forward mapping is ready", lambda: on_page(1))
+        jumps([3, 2])
+        wait("Valid input immediately after a definition reaches page one", lambda: on_page(0))
+        jumps([6, 2, 6])
+        wait("Rapid forward jumps reach page two", lambda: on_page(1))
+        assert "mapping timed out" not in warnings(), warnings()
         assert sync_message() == "", sync_message()
-        assert "PDF source mapping timed out" not in editor_screen(), editor_screen()
-        action("write-chars", timeout_pane, "q")
-        wait("The timeout synchronization preview closed", lambda: not preview_panes())
         assert_quiet_close()
+
+        # Close only this fixture's bridge input while its preview is live.
+        disconnect = """(function()
+          for _, channel in ipairs(vim.api.nvim_list_chans()) do
+            for _, argument in ipairs(channel.argv or {}) do
+              if argument:find("renorm_tinymist_sync.py", 1, true) then
+                return vim.fn.chanclose(channel.id, "stdin")
+              end
+            end
+          end
+        end)()"""
+        manager.editor(project, "luaeval(" + json.dumps(disconnect) + ")")
+        wait("A lost bridge is reported", lambda: "synchronization bridge stopped" in warnings())
+        if "Press ENTER" in editor_screen():
+            keys(b"\r")
+        action("write-chars", timeout_pane, "q")
+        wait("The disconnected preview closed", lambda: not preview_panes())
 
         wait("The synchronization Tinymist client stopped", lambda:
              manager.editor(project, "luaeval(\"#vim.lsp.get_clients({name='tinymist'})\")") == "0")
-        bridge = """(function()
-          for _, channel in ipairs(vim.api.nvim_list_chans()) do
-            for _, argument in ipairs(channel.argv or {}) do
-              if argument:find("renorm_tinymist_sync.py", 1, true) then return 1 end
-            end
-          end
-          return 0
-        end)()"""
-        wait("The synchronization bridge stopped", lambda:
-             manager.editor(project, "luaeval(" + json.dumps(bridge) + ")") == "0")
+        wait("The synchronization bridge stopped", lambda: bridge_count() == 0)
         print("Typst source/PDF synchronization checks passed.", flush=True)
 
 
