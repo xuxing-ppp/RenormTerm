@@ -150,6 +150,19 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
                 - min(pane.get("pane_columns", 0) for pane in panes) <= 1
                 and len({pane.get("pane_x") for pane in panes}) == len(panes))
 
+    def even_rows():
+        panes = sorted(tiled_panes(), key=lambda pane: pane.get("pane_y", 0))
+        if not panes:
+            return False
+        return (len({pane.get("pane_x") for pane in panes}) == 1
+                and len({pane.get("pane_columns") for pane in panes}) == 1
+                and max(pane.get("pane_rows", 0) for pane in panes)
+                - min(pane.get("pane_rows", 0) for pane in panes) <= 1
+                and len({pane.get("pane_y") for pane in panes}) == len(panes))
+
+    def even_layout():
+        return even_columns() or even_rows()
+
     with TemporaryDirectory(prefix="preview-", dir=source) as folder:
         image = Path(folder) / "image.png"
         image.write_bytes(PIXEL_PNG)
@@ -337,7 +350,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         keys(b"\x12ln")
         wait("Restore the same editor in the tiled layout", lambda: editor_focused()
              and not editor_pane().get("is_floating") and editor_pane().get("id") == editor
-             and even_columns())
+             and even_layout())
         keys(b"\x12ln")
         wait("Editor hidden again", lambda: editor_pane().get("is_suppressed"))
         keys(b"\x1b")
@@ -967,7 +980,7 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
              and all(not item.get("is_fullscreen") for item in preview_panes()))
         keys(b"\x12ln")
         wait("Hidden-editor restore applies the global even layout", lambda:
-             editor_focused() and even_columns()
+             editor_focused() and even_layout()
              and editor_pane().get("id") == editor_id)
 
         # A visible floating pane (the Manager uses one) must not become part of
@@ -981,8 +994,8 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         keys(b"\x12ln")
         wait("Editor hides with a floating Manager pane", lambda: editor_pane().get("is_suppressed"))
         keys(b"\x12ln")
-        wait("Editor restores in even columns with a floating Manager pane", lambda:
-             editor_focused() and even_columns() and editor_pane().get("id") == editor_id)
+        wait("Editor restores in an even layout with a floating Manager pane", lambda:
+             editor_focused() and even_layout() and editor_pane().get("id") == editor_id)
         manager.zellij("--session", project, "action", "close-pane", "--pane-id", floating)
         close_viewer(next(pane for pane in all_preview_panes()
                           if not pane["exited"]))

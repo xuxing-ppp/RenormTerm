@@ -201,22 +201,22 @@ end
 -- from the target pane's aspect ratio.
 vim.env.ZELLIJ_PANE_ID = "0"
 layout_direction = "columns"
-editor_pane_geometry = { columns = 40, rows = 60 }
+editor_pane_geometry = { columns = 50, rows = 30 }
 local tall_path = write("tall-editor.png")
 local tall = opened(tall_path)
 local tall_options = opened_opts[#opened_opts]
 assert(tall_options.near == "terminal_0" and tall_options.direction == "down",
-  "tall single pane did not adapt downward: " .. vim.inspect(tall_options))
+  "aspect-tall single pane did not adapt downward: " .. vim.inspect(tall_options))
 preview.cancel_pending_for_path(tall_path)
 alive[tall.pane] = false
 wait("tall adaptive preview was not disposed", function() return tall.closed end)
 layout_direction = nil
-editor_pane_geometry = { columns = 120, rows = 30 }
+editor_pane_geometry = { columns = 60, rows = 30 }
 local wide_path = write("wide-editor.png")
 local wide = opened(wide_path)
 local wide_options = opened_opts[#opened_opts]
 assert(wide_options.near == "terminal_0" and wide_options.direction == "right",
-  "wide single pane did not adapt rightward: " .. vim.inspect(wide_options))
+  "aspect-wide single pane did not adapt rightward: " .. vim.inspect(wide_options))
 preview.cancel_pending_for_path(wide_path)
 alive[wide.pane] = false
 wait("wide adaptive preview was not disposed", function() return wide.closed end)

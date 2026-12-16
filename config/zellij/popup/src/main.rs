@@ -41,7 +41,7 @@ impl LayoutDirection {
 }
 
 fn adaptive_layout_direction(columns: usize, rows: usize) -> LayoutDirection {
-    if columns > 0 && rows > columns {
+    if rows.saturating_mul(2) > columns {
         LayoutDirection::Rows
     } else {
         LayoutDirection::Columns
@@ -672,7 +672,9 @@ mod tests {
     fn adaptive_layout_direction_follows_pane_aspect() {
         assert_eq!(adaptive_layout_direction(120, 30), LayoutDirection::Columns);
         assert_eq!(adaptive_layout_direction(30, 50), LayoutDirection::Rows);
-        assert_eq!(adaptive_layout_direction(40, 40), LayoutDirection::Columns);
+        assert_eq!(adaptive_layout_direction(50, 30), LayoutDirection::Rows);
+        assert_eq!(adaptive_layout_direction(60, 30), LayoutDirection::Columns);
+        assert_eq!(adaptive_layout_direction(40, 40), LayoutDirection::Rows);
         assert_eq!(LayoutDirection::from_name("columns"), Some(LayoutDirection::Columns));
         assert_eq!(LayoutDirection::from_name("rows"), Some(LayoutDirection::Rows));
         assert_eq!(LayoutDirection::from_name("BASE"), None);

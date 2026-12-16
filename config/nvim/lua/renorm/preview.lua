@@ -334,7 +334,7 @@ local function adaptive_split_direction(pane)
   local columns = pane and pane.pane_columns
   local rows = pane and pane.pane_rows
   if type(columns) == "number" and type(rows) == "number"
-    and columns > 0 and rows > columns then
+    and rows * 2 > columns then
     return "down"
   end
   return "right"
