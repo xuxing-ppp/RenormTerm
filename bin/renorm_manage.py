@@ -1424,11 +1424,11 @@ class Manager:
                    and not row.get("is_plugin") and not row.get("exited")
                    and not row.get("is_suppressed") and not row.get("is_floating")]
             if any(row.get("is_fullscreen") for row in tab):
-                notify("Exit Pane Zoom before resizing panes.")
+                notify("Exit Pane Zoom before changing the pane layout.")
                 self.send_client(token, "pcancel")
                 return
             if len(tab) < 2:
-                notify("Open another tiled pane before resizing.")
+                notify("Open another tiled pane before changing the pane layout.")
                 self.send_client(token, "pcancel")
                 return
             self.send_client(token, "presize")

@@ -9,6 +9,7 @@ local instances = {}
 local exports = {}
 local pane_states = {}
 local sequence = 0
+local pin_sequence = 0
 local queued = {}
 local finalized
 local mark_command = "renorm-session"
@@ -266,6 +267,72 @@ local function committed_unpinned(exclude)
     end
   end
   return selected
+end
+
+local function assign_pin_order(current)
+  pin_sequence = math.max(pin_sequence, sequence) + 1
+  current.pin_order = pin_sequence
+end
+
+-- Restored pinned previews already own their pane while their viewer is still
+-- starting; they are valid split targets for the following restored record.
+local function valid_pinned_preview(current)
+  return not current.closed and not current.starting and not current.close_requested
+    and not current.superseded and current.pinned and current.pane
+    and (current.started or current.restored)
+end
+
+local function has_pinned_preview()
+  for _, current in pairs(instances) do
+    if valid_pinned_preview(current) then return true end
+  end
+  return false
+end
+
+local function pane_key(pane)
+  return pane.pane_id or ("terminal_" .. tostring(pane.id))
+end
+
+-- Use the most recent Pin while the session is live; restored records retain
+-- their existing creation/restore order until pinned again.
+local function pinned_target(observed)
+  local present = {}
+  for _, entry in ipairs(observed) do
+    if not entry.is_plugin then present[pane_key(entry)] = entry end
+  end
+  local editor_id = vim.env.ZELLIJ_PANE_ID and ("terminal_" .. vim.env.ZELLIJ_PANE_ID) or nil
+  local editor = editor_id and present[editor_id] or nil
+  local tab = editor and editor.tab_id or nil
+  local selected, rank, order
+  for _, current in pairs(instances) do
+    if valid_pinned_preview(current) then
+      local pane = present[current.pane]
+      if pane and not pane.exited and not pane.is_plugin and not pane.is_floating
+        and not pane.is_suppressed and (tab == nil or pane.tab_id == tab) then
+        local current_rank = current.pin_order or current.order
+        if not selected or current_rank > rank or (current_rank == rank and current.order > order) then
+          selected, rank, order = current, current_rank, current.order
+        end
+      end
+    end
+  end
+  return selected
+end
+
+local function preferred_split_direction()
+  local layout = workspace.layout_direction and workspace.layout_direction() or "columns"
+  return layout == "rows" and "down" or "right"
+end
+
+-- Zellij needs at least two minimum terminal cells on the split axis (10).
+local MIN_SPLIT_SIZE = 10
+local function local_split_direction(pane, preferred)
+  preferred = preferred == "down" and "down" or "right"
+  local size = pane and (preferred == "down" and pane.pane_rows or pane.pane_columns)
+  if type(size) == "number" and size < MIN_SPLIT_SIZE then
+    return preferred == "down" and "right" or "down"
+  end
+  return preferred
 end
 
 local function close_pane_now(current)
@@ -611,8 +678,8 @@ local function display(current, path)
     end
     local present
     for _, pane in ipairs(observed) do
-      if (pane.pane_id or ("terminal_" .. tostring(pane.id))) == old.pane then
-        present = true
+      if not pane.is_plugin and pane_key(pane) == old.pane then
+        present = pane
         break
       end
     end
@@ -621,13 +688,31 @@ local function display(current, path)
       old = nil
     end
   end
-  -- Saved and predecessor directions take precedence. Otherwise the workspace
-  -- derives automatic placement from its own pane observation.
-  local direction = current.direction or (old and old.direction)
+  local direction, near
+  if old then
+    local old_pane
+    for _, pane in ipairs(observed) do
+      if not pane.is_plugin and pane_key(pane) == old.pane then old_pane = pane; break end
+    end
+    direction = local_split_direction(old_pane, current.direction or old.direction)
+    near = old.pane
+  else
+    if not observed and has_pinned_preview() then
+      observed = workspace.panes()
+      if not observed then
+        dispose(current)
+        notify("Could not list workspace panes", vim.log.levels.WARN)
+        return
+      end
+    end
+    local target = observed and pinned_target(observed) or nil
+    near = target and target.pane or (vim.env.ZELLIJ_PANE_ID and ("terminal_" .. vim.env.ZELLIJ_PANE_ID) or nil)
+    direction = current.direction or preferred_split_direction()
+  end
   local pane, err, placed = workspace.open(
     title, { "_view", current.backend, path, current.dir }, {
       cwd = current.root, direction = direction, background = current.restored,
-      near = old and old.pane, panes = observed,
+      near = near, panes = observed,
     })
   if not pane then
     dispose(current)
@@ -1318,10 +1403,11 @@ function M.pin(pane)
         break
       end
     end
-    if other then other.pinned = true; rename_preview(other) end
+    if other then other.pinned = true; assign_pin_order(other); rename_preview(other) end
     current.pinned = false
   else
     current.pinned = true
+    assign_pin_order(current)
   end
   rename_preview(current)
   request_save()

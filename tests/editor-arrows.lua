@@ -82,6 +82,50 @@ for _, mode in ipairs({ "x", "o", "t" }) do
   end
 end
 
+-- Native whichwrap lets arrow keys cross line edges without mapping them or
+-- changing h/l.
+local flags = vim.split(vim.o.whichwrap, ",", { plain = true })
+for _, flag in ipairs({ "<", ">", "[", "]" }) do
+  check(vim.tbl_contains(flags, flag), "whichwrap is missing " .. flag)
+end
+check(not vim.tbl_contains(flags, "h") and not vim.tbl_contains(flags, "l"),
+  "whichwrap must not change h/l")
+for _, key in ipairs({ "<Left>", "<Right>" }) do
+  for _, mode in ipairs({ "n", "x", "i" }) do
+    check(vim.fn.maparg(key, mode) == "", key .. " conflicts with a mapping in " .. mode .. " mode")
+  end
+end
+
+reset({ "abc", "def" }, { 1, 2 })
+feed("<Right>")
+check(cursor()[1] == 2 and cursor()[2] == 0, "Normal Right did not cross to the next line")
+feed("<Left>")
+check(cursor()[1] == 1 and cursor()[2] == 2, "Normal Left did not cross to the previous line")
+reset({ "abc", "def" }, { 1, 0 })
+feed("h")
+check(cursor()[1] == 1 and cursor()[2] == 0, "h changed its line behavior")
+reset({ "abc", "def" }, { 1, 2 })
+feed("l")
+check(cursor()[1] == 1 and cursor()[2] == 2, "l changed its line behavior")
+
+reset({ "abc", "def" }, { 1, 2 })
+feed("v$<Right><Esc>")
+check(cursor()[1] == 2 and vim.fn.getpos("'<")[2] == 1 and vim.fn.getpos("'>")[2] == 2,
+  "Visual Right did not cross to the next line")
+reset({ "abc", "def" }, { 2, 0 })
+feed("v<Left><Esc>")
+check(cursor()[1] == 1 and vim.fn.getpos("'<")[2] == 1 and vim.fn.getpos("'>")[2] == 2,
+  "Visual Left did not cross to the previous line")
+
+reset({ "abc", "def" }, { 1, 2 })
+feed("a<Right>X<Esc>")
+check(vim.fn.getline(1) == "abc" and vim.fn.getline(2) == "Xdef",
+  "Insert Right did not insert on the next line")
+reset({ "abc", "def" }, { 2, 0 })
+feed("i<Left>X<Esc>")
+check(vim.fn.getline(1) == "abcX" and vim.fn.getline(2) == "def",
+  "Insert Left did not insert on the previous line")
+
 -- Unwrapped document boundaries.
 reset({ "one", "two", "three" }, { 1, 2 })
 feed("<Up>")

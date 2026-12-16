@@ -1,4 +1,5 @@
--- Preview placement and floating-pane handling against a stubbed Zellij.
+-- Preview placement, local split fallback and floating-pane handling against a
+-- stubbed Zellij.
 local root = assert(vim.env.RENORM_ROOT)
 package.path = root .. "/config/nvim/lua/?.lua;" .. root .. "/config/nvim/lua/?/init.lua;" .. package.path
 local workspace = require("renorm.workspace")
@@ -9,12 +10,13 @@ vim.env.ZELLIJ_PANE_ID = "1"
 
 local panes = {
   { id = 1, is_plugin = false, exited = false, is_floating = false,
-    is_focused = false, tab_id = 0, pane_x = 0, pane_y = 0,
-    pane_columns = 120, pane_rows = 28, terminal_command = root .. "/bin/renorm _edit" },
+    tab_id = 0, pane_x = 0, pane_y = 0, pane_columns = 120, pane_rows = 28,
+    terminal_command = root .. "/bin/renorm _edit" },
   { id = 2, is_plugin = false, exited = false, is_floating = true,
     is_focused = true, is_suppressed = false, tab_id = 0, title = "RenormTerm Manager" },
 }
 local commands = {}
+local action_envs = {}
 local visible = true
 local late_pane
 local late_from
@@ -29,8 +31,9 @@ end
 
 workspace.panes = pane_list
 
-workspace.action = function(args)
+workspace.action = function(args, env)
   commands[#commands + 1] = vim.deepcopy(args)
+  action_envs[#action_envs + 1] = env and vim.deepcopy(env) or nil
   if args[1] == "list-clients" then return { code = 0, stdout = "" } end
   if args[1] == "are-floating-panes-visible" then
     return visible and { code = 0, stdout = "true\n" } or { code = 2, stdout = "" }
@@ -43,16 +46,14 @@ end
 
 local function count(name)
   local total = 0
-  for _, command in ipairs(commands) do
-    if command[1] == name then total = total + 1 end
+  for _, entry in ipairs(commands) do
+    if entry[1] == name then total = total + 1 end
   end
   return total
 end
 
-local function new_pane()
-  for _, command in ipairs(commands) do
-    if command[1] == "new-pane" then return command end
-  end
+local function new_panes()
+  return vim.tbl_filter(function(entry) return entry[1] == "new-pane" end, commands)
 end
 
 local function direction(command)
@@ -61,19 +62,19 @@ local function direction(command)
   end
 end
 
--- A focused floating pane must not make preview splitting fail, and the
--- split must use the automatic side-by-side placement on a wide editor tab.
-local id, err = workspace.open("Preview", { "_view", "pdf", "/tmp/preview.pdf" },
-  { cwd = "/tmp" })
+-- A focused floating pane must not make preview splitting fail. Floating
+-- panes are hidden for each split and restored afterwards.
+local id, err, placed = workspace.open("Preview", { "_view", "pdf", "/tmp/preview.pdf" },
+  { cwd = "/tmp", direction = "right" })
 assert(id == "terminal_5", tostring(id) .. " " .. tostring(err))
-local first = assert(new_pane(), "new-pane was not issued")
-assert(direction(first) == "right", "wide tab did not place the preview right: " .. direction(first))
+assert(placed == "right")
+local first = assert(new_panes()[1], "new-pane was not issued")
+assert(direction(first) == "right", "requested direction was not used: " .. direction(first))
 local order = {}
 for _, command in ipairs(commands) do order[#order + 1] = command[1] end
-assert(vim.tbl_contains(order, "hide-floating-panes"),
-  "floating panes were not hidden before splitting: " .. vim.inspect(order))
-assert(vim.tbl_contains(order, "show-floating-panes"),
-  "floating panes were not restored after splitting: " .. vim.inspect(order))
+assert(vim.tbl_contains(order, "hide-floating-panes")
+  and vim.tbl_contains(order, "show-floating-panes"),
+  "floating panes were not hidden and restored: " .. vim.inspect(commands))
 local hide_index, new_index, show_index
 for index, name in ipairs(order) do
   if name == "hide-floating-panes" then hide_index = index end
@@ -82,76 +83,27 @@ for index, name in ipairs(order) do
 end
 assert(hide_index < new_index and new_index < show_index,
   "floating visibility was not scoped around new-pane: " .. vim.inspect(order))
-assert(not vim.tbl_contains(first, "--no-focus"),
-  "normal focus behavior changed: " .. vim.inspect(first))
--- One fresh pane list drives the editor tab, duplicate check and direction.
-assert(list_calls == 1,
-  "automatic placement read the pane list more than once: " .. vim.inspect(commands))
--- Layout bars belong to the tab extent exactly as before.
-assert(vim.tbl_contains(first, "--direction"), vim.inspect(first))
+assert(not vim.tbl_contains(first, "--in-place"), "near split used --in-place")
+assert(not vim.tbl_contains(first, "--no-focus"), "normal focus behavior changed")
+assert(list_calls == 1, "allocation read the pane list more than once: " .. tostring(list_calls))
 
--- No visible floating pane: no hide/show actions. A narrow tab places the
--- preview below, independently of Neovim's own width.
+-- No visible floating pane: no hide/show actions; an explicit direction is
+-- used without deriving placement from editor width.
 visible = false
 panes[2].is_suppressed = true
-panes[1].pane_columns = 100
-commands = {}
+commands, action_envs = {}, {}
 local columns = vim.o.columns
 vim.o.columns = 200
-local narrow, narrow_err = workspace.open("Preview", { "_view", "pdf", "/tmp/narrow.pdf" },
-  { cwd = "/tmp" })
+local narrow, narrow_err, narrow_placed = workspace.open(
+  "Preview", { "_view", "pdf", "/tmp/narrow.pdf" }, { cwd = "/tmp", direction = "down" })
 vim.o.columns = columns
 assert(narrow == "terminal_5", tostring(narrow) .. " " .. tostring(narrow_err))
-assert(direction(assert(new_pane())) == "down",
-  "narrow tab did not place the preview down: " .. vim.inspect(new_pane()))
+assert(narrow_placed == "down")
+assert(direction(assert(new_panes()[1])) == "down")
 for _, command in ipairs(commands) do
   assert(command[1] ~= "hide-floating-panes" and command[1] ~= "show-floating-panes",
     "unexpected floating visibility action: " .. vim.inspect(command))
 end
-
--- Saved and predecessor directions take precedence over current geometry.
-commands = {}
-assert(workspace.open("Preview", { "_view", "pdf", "/tmp/saved.pdf" },
-  { cwd = "/tmp", direction = "right" }) == "terminal_5")
-assert(direction(assert(new_pane())) == "right",
-  "a saved direction did not survive a narrow tab: " .. vim.inspect(new_pane()))
-
-panes[1].pane_columns = 120
-commands = {}
-assert(workspace.open("Preview", { "_view", "pdf", "/tmp/predecessor.pdf" },
-  { cwd = "/tmp", direction = "down" }) == "terminal_5")
-assert(direction(assert(new_pane())) == "down",
-  "a predecessor direction did not survive a wide tab: " .. vim.inspect(new_pane()))
-
--- A tiled layout bar participates in the width, a floating pane and another
--- tab do not.
-panes[1].pane_columns = 90
-vim.list_extend(panes, {
-  { id = 3, is_plugin = true, exited = false, is_floating = false,
-    tab_id = 0, pane_x = 90, pane_y = 0, pane_columns = 20, pane_rows = 1 },
-  { id = 4, is_plugin = false, exited = false, is_floating = true,
-    is_suppressed = false, tab_id = 0, pane_x = 0, pane_y = 0,
-    pane_columns = 300, pane_rows = 28 },
-  { id = 5, is_plugin = false, exited = false, is_floating = false,
-    is_suppressed = false, tab_id = 1, pane_x = 0, pane_y = 0,
-    pane_columns = 300, pane_rows = 28 },
-})
-commands = {}
-assert(workspace.open("Preview", { "_view", "pdf", "/tmp/layout.pdf" },
-  { cwd = "/tmp" }) == "terminal_5")
-assert(direction(assert(new_pane())) == "right",
-  "the tab extent did not include its layout bar: " .. vim.inspect(new_pane()))
-table.remove(panes, 3)
-
--- Neovim's own width cannot decide placement in either direction.
-panes[1].pane_columns = 100
-commands = {}
-vim.o.columns = 300
-assert(workspace.open("Preview", { "_view", "pdf", "/tmp/wide-option.pdf" },
-  { cwd = "/tmp" }) == "terminal_5")
-vim.o.columns = columns
-assert(direction(assert(new_pane())) == "down",
-  "Neovim's width overrode narrow tab geometry: " .. vim.inspect(new_pane()))
 
 -- An existing pane for the same resource directory prevents allocation.
 local duplicate_pane = { id = 6, is_plugin = false, exited = false, is_floating = false,
@@ -160,79 +112,115 @@ local duplicate_pane = { id = 6, is_plugin = false, exited = false, is_floating 
   terminal_command = root .. "/bin/renorm _view pdf /tmp/duplicate.pdf" }
 panes[#panes + 1] = duplicate_pane
 commands = {}
-assert(workspace.open("Preview", { "_view", "pdf", "/tmp/duplicate.pdf" },
-  { cwd = "/tmp" }) == "terminal_6")
-assert(not new_pane(), "a duplicate preview pane was allocated")
+local duplicate_id = workspace.open("Preview", { "_view", "pdf", "/tmp/duplicate.pdf" },
+  { cwd = "/tmp", direction = "right" })
+assert(duplicate_id == "terminal_6")
+assert(#new_panes() == 0, "a duplicate preview pane was allocated")
+table.remove(panes)
 
--- A stale allocation that owns the resource directory is reconciled before
--- the right-to-down fallback creates a second pane.
-duplicate_pane.terminal_command = root .. "/bin/renorm _edit"
-late_pane = { id = 7, is_plugin = false, exited = false, is_floating = false,
+-- A delayed acknowledgement from the first allocation is reused before any
+-- fallback attempt can allocate a second pane.
+local late = { id = 7, is_plugin = false, exited = false, is_floating = false,
   is_suppressed = false, tab_id = 0, pane_x = 120, pane_y = 0,
   pane_columns = 40, pane_rows = 28,
   terminal_command = root .. "/bin/renorm _view pdf /tmp/late.pdf" }
-late_from = 22
-commands = {}
+late_pane, late_from = late, 3
+commands, action_envs = {}, {}
 list_calls = 0
-workspace.action = function(args)
+workspace.action = function(args, env)
   commands[#commands + 1] = vim.deepcopy(args)
+  action_envs[#action_envs + 1] = env and vim.deepcopy(env) or nil
   if args[1] == "list-clients" then return { code = 0, stdout = "" } end
   if args[1] == "new-pane" then return { code = 1, stdout = "" } end
   return { code = 0, stdout = "" }
 end
-assert(workspace.open("Preview", { "_view", "pdf", "/tmp/late.pdf" },
-  { cwd = "/tmp" }) == "terminal_7")
+local delayed_id, delayed_err, delayed_placed = workspace.open(
+  "Preview", { "_view", "pdf", "/tmp/late.pdf" }, { cwd = "/tmp", direction = "right" })
+assert(delayed_id == "terminal_7", tostring(delayed_id) .. " " .. tostring(delayed_err))
+assert(delayed_placed == "right", "delayed allocation lost its actual direction: " .. tostring(delayed_placed))
 assert(count("new-pane") == 1,
   "an ambiguous allocation started a second pane: " .. vim.inspect(commands))
+late_pane, late_from = nil, nil
 
--- Predecessor-relative ordinary allocation focuses the intended pane before
--- splitting and never uses --in-place.
-late_pane = nil
-late_from = nil
-panes = {
-  { id = 1, is_plugin = false, exited = false, is_floating = false,
-    is_focused = true, tab_id = 0, pane_x = 0, pane_y = 0,
-    pane_columns = 120, pane_rows = 28, terminal_command = root .. "/bin/renorm _edit" },
-  { id = 8, is_plugin = false, exited = false, is_floating = false,
-    is_focused = false, tab_id = 0, pane_x = 120, pane_y = 0,
-    pane_columns = 40, pane_rows = 28, title = "Preview · old",
-    terminal_command = root .. "/bin/renorm _view pdf /tmp/old" },
-}
-commands = {}
+-- A late acknowledgement observed before the fallback check must still prevent
+-- the alternate-axis retry from allocating a duplicate.
+late_pane = { id = 7, is_plugin = false, exited = false, is_floating = false,
+  is_suppressed = false, tab_id = 0, pane_x = 120, pane_y = 0,
+  pane_columns = 40, pane_rows = 28,
+  terminal_command = root .. "/bin/renorm _view pdf /tmp/late-before-fallback.pdf" }
+late_from = 22
+commands, action_envs = {}, {}
 list_calls = 0
-workspace.action = function(args)
+workspace.action = function(args, env)
   commands[#commands + 1] = vim.deepcopy(args)
+  action_envs[#action_envs + 1] = env and vim.deepcopy(env) or nil
   if args[1] == "list-clients" then return { code = 0, stdout = "" } end
+  if args[1] == "new-pane" then return { code = 1, stdout = "" } end
+  return { code = 0, stdout = "" }
+end
+local retry_id, retry_err, retry_placed = workspace.open(
+  "Preview", { "_view", "pdf", "/tmp/late-before-fallback.pdf" },
+  { cwd = "/tmp", direction = "right" })
+assert(retry_id == "terminal_7", tostring(retry_id) .. " " .. tostring(retry_err))
+assert(retry_placed == "right",
+  "fallback acknowledgement lost its actual direction: " .. tostring(retry_placed))
+assert(count("new-pane") == 1,
+  "pre-fallback acknowledgement started an alternate split: " .. vim.inspect(commands))
+late_pane, late_from = nil, nil
+
+-- A failed preferred axis retries the other axis once and returns the actual
+-- placed direction. The near target stays fixed through both attempts.
+commands, action_envs = {}, {}
+workspace.action = function(args, env)
+  commands[#commands + 1] = vim.deepcopy(args)
+  action_envs[#action_envs + 1] = env and vim.deepcopy(env) or nil
+  if args[1] == "list-clients" then return { code = 0, stdout = "" } end
+  if args[1] == "new-pane" and direction(args) == "right" then
+    return { code = 2, stdout = "", stderr = "No room for a new pane\n" }
+  end
   if args[1] == "new-pane" then return { code = 0, stdout = "terminal_5" } end
   return { code = 0, stdout = "" }
 end
-local near_id, near_err, near_placed = workspace.open(
-  "Preview", { "_view", "pdf", "/tmp/new" }, { cwd = "/tmp", direction = "right", near = "terminal_8" })
-assert(near_id == "terminal_5", tostring(near_id) .. " " .. tostring(near_err))
-assert(near_placed == "right")
-local near_split
-for _, entry in ipairs(commands) do
-  if entry[1] == "focus-pane-id" then
-    assert(false, "predecessor focus was still issued: " .. vim.inspect(entry))
-  elseif entry[1] == "new-pane" then
-    near_split = entry
-    assert(not vim.tbl_contains(entry, "--in-place"), "near split used --in-place")
-  end
-end
-assert(near_split, "near allocation did not issue new-pane: " .. vim.inspect(commands))
+local fallback_id, fallback_err, fallback_placed = workspace.open(
+  "Preview", { "_view", "pdf", "/tmp/fallback.pdf" },
+  { cwd = "/tmp", direction = "right", near = "terminal_1" })
+assert(fallback_id == "terminal_5", tostring(fallback_id) .. " " .. tostring(fallback_err))
+assert(fallback_placed == "down",
+  "fallback did not return the actual placed direction: " .. tostring(fallback_placed))
+local tries = new_panes()
+assert(#tries == 2, "fallback did not make exactly two attempts: " .. vim.inspect(commands))
+assert(direction(tries[1]) == "right" and direction(tries[2]) == "down",
+  "fallback order was wrong: " .. vim.inspect(tries))
+local near_envs = vim.tbl_filter(function(env) return env and env.ZELLIJ_PANE_ID end, action_envs)
+assert(#near_envs == 2 and near_envs[1].ZELLIJ_PANE_ID == "1" and near_envs[2].ZELLIJ_PANE_ID == "1",
+  "fallback changed the near target: " .. vim.inspect(near_envs))
+assert(not vim.tbl_contains(tries[2], "--in-place"), "fallback used --in-place")
 
--- A predecessor that is not present in the tab is rejected before allocation.
-commands = {}
-local missing_id, missing_err = workspace.open(
-  "Preview", { "_view", "pdf", "/tmp/new" }, { cwd = "/tmp", direction = "right", near = "terminal_99" })
-assert(missing_id == nil and missing_err == "Could not locate the preview being replaced.")
-assert(not vim.tbl_contains(vim.tbl_map(function(entry) return entry[1] end, commands),
-  "new-pane"), "missing predecessor still allocated a pane: " .. vim.inspect(commands))
-
--- A failed predecessor-relative split does not fall back to another split.
-commands = {}
-workspace.action = function(args)
+-- The reverse fallback (rows preferred, right succeeds) also works.
+commands, action_envs = {}, {}
+workspace.action = function(args, env)
   commands[#commands + 1] = vim.deepcopy(args)
+  action_envs[#action_envs + 1] = env and vim.deepcopy(env) or nil
+  if args[1] == "list-clients" then return { code = 0, stdout = "" } end
+  if args[1] == "new-pane" and direction(args) == "down" then
+    return { code = 2, stdout = "", stderr = "No room for a new pane\n" }
+  end
+  if args[1] == "new-pane" then return { code = 0, stdout = "terminal_5" } end
+  return { code = 0, stdout = "" }
+end
+local reverse_id, _, reverse_placed = workspace.open(
+  "Preview", { "_view", "pdf", "/tmp/reverse.pdf" }, { cwd = "/tmp", direction = "down" })
+assert(reverse_id == "terminal_5" and reverse_placed == "right",
+  "reverse fallback did not return right: " .. tostring(reverse_placed))
+local reverse_tries = new_panes()
+assert(#reverse_tries == 2 and direction(reverse_tries[1]) == "down"
+  and direction(reverse_tries[2]) == "right", vim.inspect(reverse_tries))
+
+-- Both axes failing returns the original error without creating another pane.
+commands, action_envs = {}, {}
+workspace.action = function(args, env)
+  commands[#commands + 1] = vim.deepcopy(args)
+  action_envs[#action_envs + 1] = env and vim.deepcopy(env) or nil
   if args[1] == "list-clients" then return { code = 0, stdout = "" } end
   if args[1] == "new-pane" then
     return { code = 2, stdout = "", stderr = "No room for a new pane\n" }
@@ -240,10 +228,57 @@ workspace.action = function(args)
   return { code = 0, stdout = "" }
 end
 local failed_id, failed_err = workspace.open(
-  "Preview", { "_view", "pdf", "/tmp/failed" }, { cwd = "/tmp", direction = "right", near = "terminal_8" })
+  "Preview", { "_view", "pdf", "/tmp/failed.pdf" },
+  { cwd = "/tmp", direction = "right", near = "terminal_1" })
 assert(failed_id == nil and failed_err, "failed near split still allocated a pane")
-local near_splits = vim.tbl_filter(function(entry) return entry[1] == "new-pane" end, commands)
-assert(#near_splits == 1, "failed near split retried another direction: " .. vim.inspect(commands))
-assert(direction(near_splits[1]) == "right", "failed near split did not keep requested direction")
+local failed_tries = new_panes()
+assert(#failed_tries == 2 and direction(failed_tries[1]) == "right"
+  and direction(failed_tries[2]) == "down", "failed below fallback direction: " .. vim.inspect(failed_tries))
+assert(count("focus-pane-id") == 0,
+  "near allocation focused a pane instead of splitting the near target")
+
+-- Missing and unusable near targets are rejected before allocation.
+commands = {}
+workspace.action = function(args)
+  commands[#commands + 1] = vim.deepcopy(args)
+  if args[1] == "list-clients" then return { code = 0, stdout = "" } end
+  return { code = 0, stdout = "" }
+end
+local near_panes = {
+  { id = 1, is_plugin = false, exited = false, is_floating = false, tab_id = 0,
+    pane_columns = 120, pane_rows = 28, terminal_command = root .. "/bin/renorm _edit" },
+  { id = 8, is_plugin = false, exited = false, is_floating = false, tab_id = 0,
+    pane_columns = 40, pane_rows = 28, title = "Preview · old",
+    terminal_command = root .. "/bin/renorm _view pdf /tmp/old" },
+}
+workspace.panes = function() return vim.deepcopy(near_panes) end
+local missing_id, missing_err = workspace.open(
+  "Preview", { "_view", "pdf", "/tmp/new" }, { cwd = "/tmp", direction = "right", near = "terminal_99" })
+assert(missing_id == nil and missing_err == "Could not locate the pane to split.",
+  tostring(missing_err))
+assert(count("new-pane") == 0, "missing near target still allocated a pane")
+near_panes[2].is_suppressed = true
+local unusable_id, unusable_err = workspace.open(
+  "Preview", { "_view", "pdf", "/tmp/new" }, { cwd = "/tmp", direction = "right", near = "terminal_8" })
+assert(unusable_id == nil and unusable_err == "Could not use the pane to split.",
+  tostring(unusable_err))
+assert(count("new-pane") == 0, "unusable near target still allocated a pane")
+
+-- Saved and supplied directions are respected instead of editor width.
+near_panes[2].is_suppressed = false
+commands = {}
+workspace.action = function(args)
+  commands[#commands + 1] = vim.deepcopy(args)
+  if args[1] == "list-clients" then return { code = 0, stdout = "" } end
+  if args[1] == "new-pane" then return { code = 0, stdout = "terminal_5" } end
+  return { code = 0, stdout = "" }
+end
+workspace.panes = function() return vim.deepcopy(near_panes) end
+local saved, saved_err, saved_placed = workspace.open(
+  "Preview", { "_view", "pdf", "/tmp/saved.pdf" },
+  { cwd = "/tmp", direction = "down", near = "terminal_8" })
+assert(saved == "terminal_5" and saved_placed == "down",
+  tostring(saved) .. " " .. tostring(saved_placed) .. " " .. tostring(saved_err))
+assert(direction(assert(new_panes()[1])) == "down")
 
 print("preview placement regression passed")

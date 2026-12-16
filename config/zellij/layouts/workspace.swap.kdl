@@ -1,0 +1,21 @@
+swap_tiled_layout name="columns" {
+    tab {
+        pane size=1 borderless=true {
+            plugin location="renorm-project-bar"
+        }
+        pane split_direction="vertical" {
+            children
+        }
+    }
+}
+
+swap_tiled_layout name="rows" {
+    tab {
+        pane size=1 borderless=true {
+            plugin location="renorm-project-bar"
+        }
+        pane split_direction="horizontal" {
+            children
+        }
+    }
+}

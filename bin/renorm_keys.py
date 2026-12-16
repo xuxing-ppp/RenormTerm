@@ -21,6 +21,7 @@ RESIZE_KEYS = {
     "H": ("Decrease", "Left"), "J": ("Decrease", "Down"),
     "K": ("Decrease", "Up"), "L": ("Decrease", "Right"),
 }
+MOVE_KEYS = {"w": "Up", "a": "Left", "s": "Down", "d": "Right"}
 
 
 def registry(root):
@@ -105,6 +106,10 @@ def bindings(data, entry, session="", token=None, f8=False, quit_graphics=False)
         key: f'Resize "{amount} {direction}";'
         for key, (amount, direction) in RESIZE_KEYS.items()
     }
+    for key, direction in MOVE_KEYS.items():
+        modes["Resize"][key] = f'MovePane "{direction}";'
+    modes["Resize"]["c"] = run("/bin/true", "renorm-layout", "columns")
+    modes["Resize"]["r"] = run("/bin/true", "renorm-layout", "rows")
     modes["Resize"]["Esc"] = reset
     modes["Resize"]["q"] = reset
     no_op = run("/bin/true")

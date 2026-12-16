@@ -57,14 +57,20 @@ local move_requests = {}
 local move_result = true
 local opened_opts = {}
 local workspace = {}
+local layout_direction = "columns"
+local pane_geometry = {}
 function workspace.available() return true end
+function workspace.layout_direction() return layout_direction end
 function workspace.action() return { code = 0, stdout = "", stderr = "" } end
 function workspace.panes()
   local list = {}
   for id, value in pairs(alive) do
     if value then
-      list[#list + 1] = { pane_id = id, is_plugin = false,
-        exited = exited_panes[id] == true }
+      local geometry = pane_geometry[id] or {}
+      list[#list + 1] = { pane_id = id, id = tonumber(id:match("%d+")),
+        is_plugin = false, exited = exited_panes[id] == true,
+        is_suppressed = false, is_floating = false, tab_id = 0,
+        pane_columns = geometry.columns, pane_rows = geometry.rows }
     end
   end
   return list
@@ -223,13 +229,38 @@ assert(restored.pinned)
 local pinned_path = write("pinned-new.png")
 local pinned_new = opened(pinned_path)
 assert(pinned_new.predecessor == nil, "a pinned preview was used as a replacement target")
+local pinned_options = opened_opts[#opened_opts]
+assert(pinned_options.near == restored.pane and pinned_options.direction == "right",
+  "ordinary preview did not split the pinned preview: " .. vim.inspect(pinned_options))
 ready(pinned_new)
 wait("pinned preview was not verified", function() return pinned_new.started end)
 assert(not restored.closed and restored.pinned)
+assert(not vim.tbl_contains(close_requests, restored.pane),
+  "opening beside a pinned preview closed it")
 
--- Pin/Unpin exchanges the flag between committed previews.
+-- Pin/Unpin exchanges the flag between committed previews, and the newest
+-- Pin becomes the split target. Saved directions override the global default.
 assert(preview.pin(restored.pane) == true)
 assert(not restored.pinned and pinned_new.pinned, "Pin exchange selected the wrong preview")
+assert(pinned_new.pin_order and restored.pin_order
+  and pinned_new.pin_order > restored.pin_order,
+  "Pin transfer did not update the in-memory pin order")
+assert(preview.pin(restored.pane) == true)
+layout_direction = "rows"
+local latest_path = write("pinned-latest.png")
+local latest = opened(latest_path)
+local latest_options = opened_opts[#opened_opts]
+assert(latest.predecessor == nil, "a preview beside pinned targets replaced one")
+assert(latest_options.near == restored.pane and latest_options.direction == "down",
+  "the newest Pin/global direction was not used: " .. vim.inspect(latest_options))
+ready(latest)
+wait("latest pinned neighbor was not verified", function() return latest.started end)
+assert(not restored.closed and not pinned_new.closed)
+layout_direction = "columns"
+assert(preview.mark_close_request(latest.pane))
+wait("latest pinned neighbor did not close", function() return latest.closed end)
+assert(preview.pin(restored.pane) == true)
+assert(not restored.pinned, "restored preview did not unpin for replacement checks")
 
 -- Rapid requests replace the pending candidate and preserve the predecessor
 -- until the final viewer is verified.
@@ -344,9 +375,14 @@ local move_old_path = write("move-old.png")
 local move_old = opened(move_old_path)
 ready(move_old)
 wait("move predecessor was not verified", function() return move_old.started end)
+pane_geometry[move_old.pane] = { columns = 8, rows = 20 }
 local move_new_path = write("move-new.png")
 local move_new = opened(move_new_path)
 assert(move_new.predecessor == move_old)
+assert(opened_opts[#opened_opts].direction == "down",
+  "narrow predecessor did not flip the replacement split axis")
+assert(opened_opts[#opened_opts].near == move_old.pane,
+  "replacement changed its near target")
 ready(move_new)
 move_result = false
 wait("move failure did not clean up the new preview", function() return move_new.closed end)
@@ -354,11 +390,23 @@ assert(not move_old.closed and move_old.started and not move_old.superseded,
   "a failed move retired or superseded the predecessor")
 assert(not vim.tbl_contains(close_requests, move_old.pane),
   "a failed move closed the predecessor")
-assert(move_requests[#move_requests].id == move_new.pane,
-  "move failure did not attempt to place the new preview")
+assert(move_requests[#move_requests].id == move_new.pane
+  and move_requests[#move_requests].direction == "up",
+  "move failure did not attempt to place the new preview in the placed axis")
 assert(snapshot()[move_old_path] and not snapshot()[move_new_path],
   "a failed move corrupted persistence")
 move_result = true
+pane_geometry[move_old.pane] = nil
+
+-- If both split axes fail to allocate, the old unpinned preview is untouched.
+local saved_open = workspace.open
+workspace.open = function() return nil, "Could not open another preview pane.", "right" end
+local failed_alloc_path = write("failed-allocation.png")
+local failed_alloc = opened(failed_alloc_path)
+assert(failed_alloc.closed, "a failed allocation stayed owned")
+assert(not move_old.closed and move_old.started and not move_old.superseded,
+  "a failed allocation retired its predecessor")
+workspace.open = saved_open
 
 -- A user preview opened while saved previews are still queued takes the single
 -- unpinned slot; the queued restoration is kept pinned.

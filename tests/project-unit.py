@@ -68,7 +68,7 @@ class ShortcutTests(unittest.TestCase):
         self.assertIn("s  Save Current File", hints["RenameTab"])
         self.assertIn("l/Right  Focus Right", hints["EnterSearch"])
         self.assertIn("s  Resize Split", hints["EnterSearch"])
-        self.assertIn("S  Resize Pane", hints["EnterSearch"])
+        self.assertIn("S  Pane Layout", hints["EnterSearch"])
         self.assertIn('bind "S" { Run "renorm" "_manage" "resize-pane-enter"',
                       keys)
         self.assertNotIn("shortcut:resize_pane", keys)
@@ -90,8 +90,14 @@ class ShortcutTests(unittest.TestCase):
         for binding in ('bind "h" { Resize "Increase Left"; }',
                         'bind "H" { Resize "Decrease Left"; }',
                         'bind "l" { Resize "Increase Right"; }',
-                        'bind "L" { Resize "Decrease Right"; }'):
-            self.assertIn(binding, keys)
+                        'bind "L" { Resize "Decrease Right"; }',
+                        'bind "w" { MovePane "Up"; }',
+                        'bind "a" { MovePane "Left"; }',
+                        'bind "s" { MovePane "Down"; }',
+                        'bind "d" { MovePane "Right"; }',
+                        'bind "c" { Run "/bin/true" "renorm-layout" "columns" { background true; }; }',
+                        'bind "r" { Run "/bin/true" "renorm-layout" "rows" { background true; }; }'):
+            self.assertIn(binding, resize)
         self.assertRegex(keys, r'bind [^\n]*"Esc"[^\n]*\{ SwitchToMode "Normal"; \}')
         self.assertEqual(set(hints), set(renorm_keys.MODES.values()))
         self.assertNotIn("Prompt", hints)

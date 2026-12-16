@@ -148,22 +148,39 @@ XDG configuration directory. The Python settings module is the only writer and
 writes atomically under an independent bounded lock; Neovim reads the same file
 directly.
 
-One workspace keeps at most one unpinned preview instance. Opening a
-different preview replaces that pane in place through Zellij's in-place
-pane replacement, keeping its geometry; the old pane is suppressed until the
-new viewer is verified, then closed. A failed startup restores the old pane.
+One workspace keeps at most one unpinned preview instance. The first preview
+splits the editor pane locally. When no unpinned preview exists, a new preview
+splits the most recently pinned valid preview in place, keeping both panes; the
+preferred split axis follows the current global layout direction and falls back
+to the other axis when the native split lacks room. Replacing an existing
+unpinned preview keeps Zellij's in-place predecessor lifecycle: the old pane
+stays until the new viewer is verified, then is moved/retired asynchronously;
+a failed startup restores the old pane. Replacement chooses its local split
+axis from the predecessor's available space and also allows a safe fallback.
+Previews never trigger a global swap-layout apply on open, close, replacement,
+failure cleanup or Pin/Unpin; ordinary close uses native space reclamation.
 Pinned previews are never replaced and can be present any number of times.
-Pin state belongs to the instance and is saved with the preview record;
-legacy records restore the first preview unpinned and the rest pinned.
-Different viewer backends for one source remain distinct instances. A preview
-started for a temporary file tab promotes that tab after viewer startup.
+Pin state belongs to the instance and is saved with the preview record; a
+session-only pin order records the latest Pin without adding persistent
+metadata, and restored pinned previews use the existing restore order until
+pinned again. Legacy records restore the first preview unpinned and the rest
+pinned. Different viewer backends for one source remain distinct instances. A
+preview started for a temporary file tab promotes that tab after viewer
+startup.
 
-Editor hide/show and outer pane zoom are exclusive display modes derived from
-the current Zellij pane state. Showing the editor restores its prior tiled
-placement and resets fullscreen first; entering pane zoom while the editor is
-suppressed restores it before zooming. The project bar renders the active outer
-mode, while internal split zoom is rendered in the Neovim tab bar from the live
-zoom state.
+Editor Hidden is the underlying layout state and outer pane zoom (native
+fullscreen) is a temporary top display state derived from the current Zellij
+pane state. Both can be active together: zoom works while the editor is
+suppressed and exits back to the same hidden geometry and editor visibility.
+`l n` is refused with a notice while zoom is active; entering zoom with one
+visible content pane is a no-op. The project bar renders both states when
+space allows, while internal split zoom is rendered in the Neovim tab bar from
+the live zoom state. Hide/Show Editor, editor restoration and `c`/`r` apply one
+of the two generic native swap layouts (`columns`/`rows`); the single global
+direction is owned by the popup coordinator, and auto layout is disabled. The
+bundled popup grants `ReadCliPipes` and answers `renorm-layout-direction` CLI
+pipe queries from that coordinator, so Neovim does not keep a second direction
+state.
 
 Ordinary single-file opens use one buffer-local temporary marker per Neovim
 workspace. A new eligible file replaces the marked buffer in every split,

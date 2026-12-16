@@ -79,21 +79,27 @@ tab menu to show a file in both splits.
 - `l s` enters Split Resize for the focused editor split or file tree. Use
   `h`/`j`/`k`/`l` to resize and `H`/`J`/`K`/`L` to resize in the opposite
   direction. `q` or Esc exits.
-- `l S` enters Pane Resize for the focused outer Zellij pane using the same
-  movement keys. `q` or Esc exits.
+- `l S` enters **Pane Layout** for the focused outer Zellij pane. Use
+  `h`/`j`/`k`/`l` and `H`/`J`/`K`/`L` to resize, `w`/`a`/`s`/`d` to move the
+  focused pane, and `c`/`r` to restore an even linear **Columns** or **Rows**
+  layout. `q` or Esc exits.
 - `l z` toggles **Split Zoom** for the focused editor split; the tab bar shows
   `Split Zoom · lz`.
-- `l Z` toggles **Pane Zoom** for the focused outer pane; the project bar shows
-  `Pane Zoom · lZ`.
+- `l Z` toggles **Pane Zoom** for the focused outer pane; with a single visible
+  content pane it is a no-op. The project bar shows `Pane Zoom · lZ`.
 - `l n` toggles **Hide/Show Editor** when previews are open; the project bar
-  shows `Editor Hidden · ln`.
+  shows `Editor Hidden · ln`. While Pane Zoom is active, `l n` is refused with
+  `Pane Zoom is active. Exit with l Z first.` and does not change the zoom,
+  editor visibility or layout.
 - `l c` closes a split and moves its tabs; `l o` merges tabs into the focused
   split.
 
-Pane Zoom and Hide/Show Editor are mutually exclusive; toggling either mode off
-returns to the normal layout. Internal Split Zoom remains independent. Closing
-the last preview restores the editor automatically, including open files,
-unsaved edits and terminals.
+Editor Hidden is the underlying layout state and Pane Zoom is a temporary top
+display state: zoom works in both normal and hidden-editor layouts, exits back
+to the previous geometry and editor visibility, and the project bar shows both
+states when space allows. Internal Split Zoom remains independent. Closing the
+last preview restores the editor automatically, including open files, unsaved
+edits and terminals.
 
 Use `b s` to save the current file, `b a` to save all modified files including
 hidden buffers, and `b c` to close the focused item. An unnamed file prompts for
@@ -238,22 +244,27 @@ confirmation. Preferences are global and written atomically.
 
 ### Preview lifecycle
 
-The workspace keeps one reusable unpinned preview. New preview panes open to
-the right when space permits and below in narrow layouts. Opening a different
-viewer replaces the unpinned pane in place only after the requested viewer
-starts successfully; a failed start keeps the previous preview. Pinning with
-`p P` or `:IdePreviewPin` protects a preview from replacement, marks its title
-with `⚑`, and allows any number of pinned previews. Unpinning one while another
-unpinned preview exists pins the other. Reopening the same viewer focuses its
-existing pane and preserves its reading position. Different viewer modes of one
-document are separate preview instances. Converted files and extracted media
-stay in the preview's private cache directory and are removed with its pane. A
-successfully started preview of a temporary file tab keeps that file tab.
+The workspace keeps one reusable unpinned preview. The first preview splits
+the editor pane locally. Later previews split the most recently pinned valid
+preview when no unpinned preview exists, keeping both panes; if that axis lacks
+room, the other axis is tried safely. No global layout is applied when previews
+open or close. A new unpinned preview replaces the old unpinned one in place
+through Zellij's native replacement, preserving its region; the old pane stays
+until the new viewer is verified, and a failed start restores it. Pinned
+previews are never replaced and can be present any number of times. Pin state
+belongs to the instance and is saved with the preview record; legacy records
+restore the first preview unpinned and the rest pinned. Reopening the same
+viewer focuses its existing pane. Different viewer backends for one source
+remain distinct instances. Converted files and extracted media stay in the
+preview's private cache directory and are removed with its pane. A successfully
+started preview of a temporary file tab keeps that file tab.
 
-Use `q` or `b c` to close a preview. Closing an unverified or starting preview
-cancels it. `l n` hides or shows the editor while previews are open; `Ctrl-r l
-n` in a preview restores the editor. Closing the last preview restores the
-editor automatically, including unsaved buffers and terminals.
+Use `q` or `b c` to close a preview; Zellij reclaims its space natively.
+Closing an unverified or starting preview cancels it. `l n` hides or shows the
+editor while previews are open; `Ctrl-r l n` in a preview restores the editor.
+Closing the last preview restores the editor automatically. `c`/`r` in Pane
+Layout restores an even global Columns/Rows layout; Hide/Show Editor also
+re-evens the layout.
 
 Detach leaves preview processes and in-flight conversions running. Closing the
 workspace releases preview processes, conversions and temporary files, and

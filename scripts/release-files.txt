@@ -72,6 +72,7 @@ config/tmux.conf
 config/zellij/config.kdl
 config/zellij/layouts/graphics.kdl
 config/zellij/layouts/workspace.kdl
+config/zellij/layouts/workspace.swap.kdl
 config/zellij/popup/Cargo.lock
 config/zellij/popup/Cargo.toml
 config/zellij/popup/RUST-COPYRIGHT-library.html

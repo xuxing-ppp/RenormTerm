@@ -4,6 +4,7 @@ simplified_ui true
 // so a single pane keeps its frame too.
 pane_frames true
 pane_frame_style "full"
+auto_layout false
 ui {
     pane_frames { border_style "heavy"; }
 }

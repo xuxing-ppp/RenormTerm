@@ -18,6 +18,32 @@ struct Popup {
     panes: PaneManifest,
     modal: Option<Modal>,
     generation: usize,
+    layout_direction: LayoutDirection,
+    last_direction_pipe: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutDirection {
+    Columns,
+    Rows,
+}
+
+impl Default for LayoutDirection {
+    fn default() -> Self { Self::Columns }
+}
+
+impl LayoutDirection {
+    fn name(self) -> &'static str {
+        match self { Self::Columns => "columns", Self::Rows => "rows" }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "columns" => Some(Self::Columns),
+            "rows" => Some(Self::Rows),
+            _ => None,
+        }
+    }
 }
 
 struct Modal {
@@ -94,21 +120,18 @@ fn is_tiled_placement_pane(pane: &PaneInfo) -> bool {
 }
 
 impl Popup {
-    // Showing a suppressed pane splits the focused/available pane. Normalize a
-    // restored editor to the top-left tiled position with bounded native moves.
+    fn apply_layout(&self) {
+        apply_tiled_swap_layout(self.layout_direction.name());
+    }
+
+    fn notify_pane_zoom(&self) {
+        prompt(PromptRequest::notify("Pane Zoom is active. Exit with l Z first.")
+            .timeout(Duration::from_secs(5)));
+    }
+
     fn restore_editor(&self, editor: &PaneInfo, focus: bool) {
-        let id = PaneId::Terminal(editor.id);
-        show_pane_with_id(id, false, focus);
-        let moves = self.panes.panes.values()
-            .find(|panes| panes.iter().any(|pane| !pane.is_plugin && pane.id == editor.id))
-            .map(|panes| panes.iter().filter(|pane| is_tiled_placement_pane(pane)).count() + 1)
-            .unwrap_or(1);
-        for _ in 0..moves {
-            move_pane_with_pane_id_in_direction(id, Direction::Up);
-        }
-        for _ in 0..moves {
-            move_pane_with_pane_id_in_direction(id, Direction::Left);
-        }
+        show_pane_with_id(PaneId::Terminal(editor.id), false, focus);
+        self.apply_layout();
     }
 
     fn toggle_editor(&mut self, origin: u32) {
@@ -116,18 +139,18 @@ impl Popup {
             panes.iter().any(|pane| !pane.is_plugin && pane.id == origin)
         }) else { return };
         let Some(editor) = panes.iter().find(|pane| is_editor(pane)) else { return };
+        if panes.iter().any(|pane| !pane.is_plugin && pane.is_fullscreen) {
+            self.notify_pane_zoom();
+            return;
+        }
         let id = PaneId::Terminal(editor.id);
         if editor.is_suppressed {
             self.restore_editor(editor, true);
         } else if panes.iter().any(|pane| is_preview(pane) && !pane.exited
             && !pane.is_suppressed && pane.is_selectable && !pane.is_floating)
         {
-            let fullscreen = editor.is_fullscreen
-                || panes.iter().any(|pane| is_preview(pane) && pane.is_fullscreen);
-            if fullscreen {
-                toggle_focus_fullscreen();
-            }
             hide_pane_with_id(id);
+            self.apply_layout();
         }
     }
 
@@ -139,10 +162,11 @@ impl Popup {
         let Some(panes) = self.panes.panes.values().find(|panes| {
             panes.iter().any(|pane| !pane.is_plugin && pane.id == focused)
         }) else { return };
-        if let Some(editor) = panes.iter().find(|pane| is_editor(pane) && pane.is_suppressed) {
-            self.restore_editor(editor, false);
-            focus_terminal_pane(focused, false, false);
+        if panes.iter().any(|pane| !pane.is_plugin && pane.is_fullscreen) {
+            toggle_focus_fullscreen();
+            return;
         }
+        if panes.iter().filter(|pane| is_tiled_placement_pane(pane)).count() <= 1 { return; }
         toggle_focus_fullscreen();
     }
 
@@ -287,11 +311,23 @@ impl Popup {
     }
 }
 
-fn resize_indicator(cols: usize) -> &'static str {
-    if cols >= 44 {
-        "Pane Resize · hjkl/HJKL · q/Esc"
+fn pane_layout_indicator(cols: usize) -> &'static str {
+    if cols >= 56 {
+        "Pane Layout · hjkl/HJKL · wasd · c/r · q/Esc"
+    } else if cols >= 40 {
+        "Pane Layout · hjkl/HJKL · q/Esc"
     } else {
-        "Pane Resize · q/Esc"
+        "Pane Layout · q/Esc"
+    }
+}
+
+fn hidden_zoom_indicator(cols: usize) -> &'static str {
+    if cols >= 48 {
+        "Editor Hidden · Pane Zoom · lZ/ln"
+    } else if cols >= 40 {
+        "Editor Hidden · Pane Zoom"
+    } else {
+        "Hidden · Zoom"
     }
 }
 
@@ -300,14 +336,19 @@ fn layout_indicator(popup: &Popup, cols: usize) -> Option<&'static str> {
     let tab = popup.project_bars.iter()
         .find_map(|(tab, bar)| (*bar == plugin).then_some(*tab))?;
     let panes = popup.panes.panes.get(&tab)?.iter();
-    if panes.clone().any(|pane| is_editor(pane) && pane.is_suppressed) {
+    let hidden = panes.clone().any(|pane| is_editor(pane) && pane.is_suppressed);
+    let fullscreen = panes.clone().any(|pane| !pane.is_plugin && pane.is_fullscreen);
+    if hidden && fullscreen {
+        return Some(hidden_zoom_indicator(cols));
+    }
+    if hidden {
         return Some("Editor Hidden · ln");
     }
-    if panes.clone().any(|pane| !pane.is_plugin && pane.is_fullscreen) {
+    if fullscreen {
         return Some("Pane Zoom · lZ");
     }
     if popup.hint_mode == "resize" {
-        return Some(resize_indicator(cols));
+        return Some(pane_layout_indicator(cols));
     }
     None
 }
@@ -340,12 +381,24 @@ impl ZellijPlugin for Popup {
             PermissionType::ChangeApplicationState, PermissionType::InterceptInput,
             PermissionType::RunCommands, PermissionType::OpenTerminalsOrPlugins,
             PermissionType::ReadApplicationState, PermissionType::WriteToStdin,
-            PermissionType::ReadPaneContents,
+            PermissionType::ReadPaneContents, PermissionType::ReadCliPipes,
             PermissionType::MessageAndLaunchOtherPlugins,
         ]);
     }
 
     fn pipe(&mut self, message: PipeMessage) -> bool {
+        if let PipeSource::Cli(pipe_id) = &message.source {
+            if self.project_path.is_none() && self.config.contains_key("entry")
+                && message.name == "renorm-layout-direction"
+            {
+                if self.last_direction_pipe.as_deref() != Some(pipe_id.as_str()) {
+                    self.last_direction_pipe = Some(pipe_id.clone());
+                    cli_pipe_output(pipe_id, self.layout_direction.name());
+                }
+                set_cli_pipe_exit_code(pipe_id, 0);
+                return false;
+            }
+        }
         if matches!(&message.source, PipeSource::Cli(_)) && self.config.contains_key("entry")
             && message.args.get("client") == Some(&get_plugin_ids().client_id.to_string())
         {
@@ -453,6 +506,13 @@ impl ZellijPlugin for Popup {
                         self.zoom_pane(pane);
                     } else if let Some(pane) = origin {
                         self.zoom_pane(pane);
+                    }
+                } else if command.command.as_os_str() == "/bin/true"
+                    && command.args.len() == 2 && command.args[0] == "renorm-layout"
+                {
+                    if let Some(direction) = LayoutDirection::from_name(&command.args[1]) {
+                        self.layout_direction = direction;
+                        self.apply_layout();
                     }
                 } else {
                     self.open(command);
@@ -566,7 +626,7 @@ mod tests {
             assert_fits(&text, cols);
             let text = project_bar_text("/a/very/long/project/path", "NORMAL", Some("Pane Zoom · lZ"), cols);
             assert_fits(&text, cols);
-            let text = project_bar_text("/a/very/long/project/path", "", Some(resize_indicator(cols)), cols);
+            let text = project_bar_text("/a/very/long/project/path", "", Some(pane_layout_indicator(cols)), cols);
             assert_fits(&text, cols);
         }
     }
@@ -579,11 +639,23 @@ mod tests {
         let text = project_bar_text("/long/project/path", "NORMAL", Some("Pane Zoom · lZ"), 12);
         assert!(text.contains("NORMAL"), "{text:?}");
         assert!(text.width() <= 12);
-        let text = project_bar_text("/long/project/path", "", Some(resize_indicator(44)), 44);
-        assert!(text.contains("Pane Resize · hjkl/HJKL · q/Esc"), "{text:?}");
-        assert!(text.width() <= 44);
-        let text = project_bar_text("/long/project/path", "", Some(resize_indicator(30)), 30);
-        assert!(text.contains("Pane Resize · q/Esc"), "{text:?}");
+        let text = project_bar_text("/long/project/path", "", Some(pane_layout_indicator(56)), 56);
+        assert!(text.contains("Pane Layout · hjkl/HJKL · wasd · c/r · q/Esc"), "{text:?}");
+        assert!(text.width() <= 56);
+        let text = project_bar_text("/long/project/path", "", Some(pane_layout_indicator(30)), 30);
+        assert!(text.contains("Pane Layout · q/Esc"), "{text:?}");
         assert!(text.width() <= 30);
+    }
+
+    #[test]
+    fn hidden_and_zoom_show_together_when_space_allows() {
+        let text = project_bar_text("/long/project/path", "NORMAL", Some(hidden_zoom_indicator(48)), 48);
+        assert!(text.contains("Editor Hidden · Pane Zoom"), "{text:?}");
+        let text = project_bar_text("/long/project/path", "NORMAL", Some(hidden_zoom_indicator(40)), 40);
+        assert!(text.contains("Editor Hidden · Pane Zoom"), "{text:?}");
+        assert!(text.width() <= 40);
+        let text = project_bar_text("/long/project/path", "NORMAL", Some(hidden_zoom_indicator(24)), 24);
+        assert!(text.contains("Hidden · Zoom"), "{text:?}");
+        assert!(text.width() <= 24);
     }
 }

@@ -23,6 +23,23 @@ function M.action(args, env)
   return vim.system(argv, options):wait(3000)
 end
 
+local function layout_direction()
+  if not M.available() then return "columns" end
+  local argv = command({ "pipe", "--name", "renorm-layout-direction", "--", "query" })
+  if not argv then return "columns" end
+  local ok, result = pcall(function()
+    return vim.system(argv, { text = true }):wait(1000)
+  end)
+  if ok and result and result.code == 0 then
+    local value = result.stdout or ""
+    if value:find("rows", 1, true) then return "rows" end
+    if value:find("columns", 1, true) then return "columns" end
+  end
+  return "columns"
+end
+
+M.layout_direction = layout_direction
+
 local pane_args = { "list-panes", "--json" }
 
 local function panes_command()
@@ -165,29 +182,8 @@ function M.toggle_editor()
   end
 end
 
--- Automatic placement fits the preview beside the visible tiled extent of the
--- editor tab. The attached UI width only covers an unknown tab geometry.
-local function automatic_direction(tab, panes)
-  local width
-  if tab ~= nil then
-    for _, pane in ipairs(panes or {}) do
-      if pane.tab_id == tab and not pane.is_suppressed and not pane.is_floating
-        and not pane.exited
-        and type(pane.pane_x) == "number" and type(pane.pane_columns) == "number" then
-        width = math.max(width or 0, pane.pane_x + pane.pane_columns)
-      end
-    end
-  end
-  if not width then
-    local ui = vim.api.nvim_list_uis()[1]
-    width = ui and ui.width
-  end
-  return width and width >= 105 and "right" or "down"
-end
-
 function M.open(name, args, opts)
-  -- One fresh pane list decides the editor tab, the first duplicate check and
-  -- automatic placement for this allocation.
+  -- One fresh pane list decides the editor tab and the first duplicate check.
   local panes = opts.panes or M.panes()
   local no_focus = opts.background or #clients() > 1
   local suffix = args[#args] and (" " .. args[#args]) or nil
@@ -207,7 +203,7 @@ function M.open(name, args, opts)
     -- already created instead of allocating a second owner of the same
     -- preview resource directory.
     local found = existing(list)
-    if found then return found end
+    if found then return found, direction end
     local command = { "new-pane", "--name", name, "--cwd", opts.cwd,
       "--direction", direction, "--near-current-pane" }
     if no_focus then command[#command + 1] = "--no-focus" end
@@ -215,13 +211,13 @@ function M.open(name, args, opts)
     local result = M.action(vim.list_extend(command, args), near_env)
     if result and result.code == 0 then
       local id = result.stdout:match("terminal_%d+")
-      if id then return id end
+      if id then return id, direction end
     end
     -- Zellij can create the pane before its acknowledgement arrives. Poll
     -- for the uniquely owned command instead of creating a duplicate.
     for _ = 1, 20 do
       found = existing()
-      if found then return found end
+      if found then return found, direction end
       vim.wait(50)
     end
   end
@@ -230,7 +226,8 @@ function M.open(name, args, opts)
   local tab
   local editor = editor_pane()
   for _, pane in ipairs(panes or {}) do
-    if (pane.pane_id or ("terminal_" .. tostring(pane.id))) == editor then
+    if not pane.is_plugin
+      and (pane.pane_id or ("terminal_" .. tostring(pane.id))) == editor then
       tab = pane.tab_id
       break
     end
@@ -239,15 +236,16 @@ function M.open(name, args, opts)
   if opts.near then
     if not panes then return nil, "Could not list workspace panes" end
     for _, pane in ipairs(panes) do
-      if (pane.pane_id or ("terminal_" .. tostring(pane.id))) == opts.near then
+      if not pane.is_plugin
+        and (pane.pane_id or ("terminal_" .. tostring(pane.id))) == opts.near then
         near = pane
         break
       end
     end
-    if not near then return nil, "Could not locate the preview being replaced." end
+    if not near then return nil, "Could not locate the pane to split." end
     if near.is_plugin or near.exited or near.is_floating or near.is_suppressed
       or (tab ~= nil and near.tab_id ~= nil and near.tab_id ~= tab) then
-      return nil, "Could not use the preview being replaced."
+      return nil, "Could not use the pane to split."
     end
     -- Zellij places --near-current-pane relative to the command's origin pane
     -- from ZELLIJ_PANE_ID, not merely the focused client pane.
@@ -262,21 +260,24 @@ function M.open(name, args, opts)
   if tab ~= nil and floating_visible() then
     hidden = M.action({ "hide-floating-panes", "--tab-id", tostring(tab) }) ~= nil
   end
-  local direction = opts.direction or automatic_direction(tab, panes)
-  local id = split(direction, panes)
-  if not id and not opts.near and direction ~= "down" then
+  local direction = opts.direction == "down" and "down" or "right"
+  local placed = direction
+  local id, used = split(direction, panes)
+  if used then placed = used end
+  if not id then
     -- An unacknowledged split may already own the preview resource directory;
     -- reconcile it before starting a second allocation.
     id = existing()
     if not id then
-      direction = "down"
-      id = split(direction, {})
+      local alternate = direction == "down" and "right" or "down"
+      id, used = split(alternate, {})
+      if used then placed = used end
     end
   end
   if hidden then
     M.action({ "show-floating-panes", "--tab-id", tostring(tab) })
   end
-  return id, "Could not open another preview pane.", direction
+  return id, "Could not open another preview pane.", placed
 end
 
 return M

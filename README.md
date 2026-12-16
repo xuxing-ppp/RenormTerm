@@ -193,7 +193,7 @@ reference.
 | `l c` | Close Split and Move Its Tabs | Focused split |
 | `l o` | Keep Only This Split and Merge Tabs | Focused split |
 | `l s` | Resize Split | Focused split |
-| `l S` | Resize Pane | Focused pane |
+| `l S` | Pane Layout | Focused pane |
 | `b b` | Switch Tab | Editor workspace |
 | `b h` / `b Left` | Previous Tab | Editor workspace |
 | `b l` / `b Right` | Next Tab | Editor workspace |
