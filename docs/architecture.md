@@ -156,7 +156,9 @@ splits the editor pane locally. When no unpinned preview exists, a new preview
 splits the most recently pinned valid preview in place, keeping both panes; the
 preferred split axis follows a valid native Zellij Columns/Rows layout when
 multiple content panes exist, otherwise it adapts to the target pane's width
-and height, and falls back to the other axis when the native split lacks room.
+and height using the terminal's character-cell pixel aspect when available
+(with a 2:1 fallback), and falls back to the other axis when the native split
+lacks room.
 Replacing an existing unpinned preview keeps Zellij's in-place predecessor
 lifecycle: the old pane
 stays until the new viewer is verified, then is moved/retired asynchronously;

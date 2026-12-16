@@ -330,11 +330,45 @@ local function content_pane_count(observed, editor)
   return count
 end
 
+local has_ffi, ffi = pcall(require, "ffi")
+local winsize_request = vim.uv.os_uname().sysname == "Darwin" and 0x40087468 or 0x5413
+if has_ffi and not pcall(ffi.typeof, "struct renorm_winsize") then
+  pcall(ffi.cdef, [[
+    struct renorm_winsize {
+      unsigned short ws_row;
+      unsigned short ws_col;
+      unsigned short ws_xpixel;
+      unsigned short ws_ypixel;
+    };
+    int ioctl(int fd, unsigned long request, ...);
+  ]])
+end
+
+local function cell_pixel_size()
+  if not has_ffi or #vim.api.nvim_list_uis() == 0 then return end
+  local winsize = ffi.new("struct renorm_winsize[1]")
+  for _, fd in ipairs({ 0, 1, 2 }) do
+    local ok, result = pcall(function() return ffi.C.ioctl(fd, winsize_request, winsize) end)
+    if ok and result == 0 then
+      local columns, rows = tonumber(winsize[0].ws_col), tonumber(winsize[0].ws_row)
+      local width, height = tonumber(winsize[0].ws_xpixel), tonumber(winsize[0].ws_ypixel)
+      if columns and rows and width and height
+        and columns > 0 and rows > 0 and width > 0 and height > 0 then
+        return height / rows, width / columns
+      end
+    end
+  end
+end
+
 local function adaptive_split_direction(pane)
   local columns = pane and pane.pane_columns
   local rows = pane and pane.pane_rows
-  if type(columns) == "number" and type(rows) == "number"
-    and rows * 2 > columns then
+  if type(columns) ~= "number" or type(rows) ~= "number" then return "right" end
+  local cell_height, cell_width = cell_pixel_size()
+  if not cell_height or not cell_width then
+    cell_height, cell_width = 2, 1
+  end
+  if rows * cell_height > columns * cell_width then
     return "down"
   end
   return "right"
