@@ -64,8 +64,9 @@ blocks the application switch.
 The wrapper selects first installation, checkout migration, Application
 Upgrade or an unchanged repeat deployment automatically. It adds `--upgrade`
 only for a different managed artifact. A build that changes only application
-files reuses the private runtime; changed runtime inputs use the normal staged
-runtime transition. `--interactive`, `--non-interactive` and installer options
+files reuses the private runtime; changed runtime inputs, including added or
+removed dependency declarations, use the normal staged runtime transition with
+Application Upgrade dependency reconciliation. `--interactive`, `--non-interactive` and installer options
 such as `--preset`, `--dependency-mode`, `--dep`, `--feature`, `--language`,
 `--component` and `--archives` are forwarded. Do not pass `--archive`, `--version` or `--upgrade`;
 the wrapper selects those.

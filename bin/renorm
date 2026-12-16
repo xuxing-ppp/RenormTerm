@@ -923,9 +923,9 @@ def _dependency_plan(deps, options, refresh):
     saved_mason = set(selection or ()) - excluded_names
     installation = getattr(options, "installation_to_remove", None)
     preserved = installation.get("preserve_provider") if installation else None
-    base_config = None
+    base_config = getattr(options, "application_base_config", None)
     base_app = getattr(deps, "app", None)
-    if base_app is not None:
+    if base_config is None and base_app is not None:
         try:
             base_config = renorm_config.load(base_app, deps.catalog)
         except RuntimeError:
@@ -940,7 +940,8 @@ def _dependency_plan(deps, options, refresh):
                      getattr(options, "runtime_only", False),
                      getattr(options, "installation_to_remove", None),
                      getattr(options, "prune_unused_private", False),
-                     getattr(options, "archives", None)))
+                     getattr(options, "archives", None),
+                     getattr(options, "application_upgrade", False)))
     )
     if config_only:
         options.config_only = True
@@ -972,9 +973,11 @@ def _dependency_plan(deps, options, refresh):
         required = set(catalog.core)
     old_overrides = ((base_config or {}).get("dependencies") or {}).get("overrides", {})
     new_overrides = (config.get("dependencies") or {}).get("overrides", {})
+    removed_dependencies = set(getattr(options, "removed_dependencies", ()) or ())
     changed_policy = {
         name for name in old_overrides.keys() | new_overrides.keys()
-        if (old_overrides.get(name) or deps.default_policy(name))
+        if name not in removed_dependencies
+        and (old_overrides.get(name) or deps.default_policy(name))
         != (new_overrides.get(name) or deps.default_policy(name))
     }
     runtime_prerequisites = set()
@@ -987,8 +990,11 @@ def _dependency_plan(deps, options, refresh):
             runtime_prerequisites.add(name)
             if name in deps.mason:
                 pending.append(name)
-    required = (required | repair_names | changed_policy | runtime_prerequisites) - excluded_names
+    required = ((required | repair_names | changed_policy | runtime_prerequisites)
+                - excluded_names) - removed_dependencies
     required_names = {name for name in required if name in deps.names}
+    if getattr(options, "application_upgrade", False):
+        required_names |= {name for name in required if name not in deps.mason}
     mason_names = sorted({name for name in required if name in deps.mason})
 
     scope = None
@@ -1116,7 +1122,7 @@ def _dependency_plan(deps, options, refresh):
     else:
         selection = deps.mason_selection() if hasattr(deps, "mason_selection") else None
         installed_mason = set(selection or ())
-    installed_mason -= excluded_names
+    installed_mason -= excluded_names | removed_dependencies
     if scope is not None:
         installed_mason -= scope
         options.mason_selection = sorted(set(options.mason_selection) | installed_mason)
@@ -1125,6 +1131,7 @@ def _dependency_plan(deps, options, refresh):
         options.mason_selection = sorted(installed_mason | set(options.mason_selection))
     else:
         options.mason_selection = sorted(set(options.mason_selection) | installed_mason)
+    options.mason_selection = sorted(set(options.mason_selection) - removed_dependencies)
     previous = dict(saved_selected)
     scan_policies = {name: tool_policy(name) for name in required_names}
     scan_options = {"libraries": deps.libraries.keys() & scope} if scope is not None else {}
@@ -1185,7 +1192,8 @@ def _dependency_plan(deps, options, refresh):
 
     if application_upgrade:
         for name, value in saved_selected.items():
-            if name in selected or not isinstance(value, str):
+            if (name in selected or name in removed_dependencies
+                    or not isinstance(value, str)):
                 continue
             path = Path(value)
             if not path.is_absolute():
@@ -1198,7 +1206,7 @@ def _dependency_plan(deps, options, refresh):
     core_missing = []
     for name in sorted(required_names - selected.keys()
                        | {n for n, path in selected.items() if path is None}):
-        if application_upgrade and name not in previous:
+        if application_upgrade and name not in previous and name not in catalog.core:
             print(f"Not installed: {name}. The application transition preserves the "
                   "configured provider for later activation.")
             continue
@@ -1237,7 +1245,11 @@ def _dependency_plan(deps, options, refresh):
             elif policy_name == "shared":
                 message = (f"{name}: install a compatible Shared installation yourself; "
                            "RenormTerm does not install or replace Shared software")
-                if scope is None and not application_upgrade:
+                if application_upgrade and name in catalog.core:
+                    detail = deps.resolve(name, policy="shared", probe=True).get("error") or message
+                    hint = dependency_install_hint(deps, name, package, release)
+                    blockers.append(detail + (f" ({hint})" if hint else ""))
+                elif scope is None and not application_upgrade:
                     blockers.append(message)
                 else:
                     print("Not installed: " + message)
@@ -1251,10 +1263,7 @@ def _dependency_plan(deps, options, refresh):
     options.plan_blockers = blockers
 
     if application_upgrade:
-        refresh = set(refresh) | set(deps.release_refresh_names(previous))
-        for name in actions:
-            if actions[name][0] not in ("private", "manual"):
-                blockers.append(f"{name}: prepare the compatible Shared dependency before switching the application")
+        refresh = (set(refresh) | set(deps.release_refresh_names(previous))) - removed_dependencies
     for name in sorted(set(refresh)):
         if name not in deps.releases or (name not in required_names and name not in previous):
             raise RuntimeError(f"Cannot refresh unknown or disabled dependency: {name}")
@@ -1304,6 +1313,11 @@ def _dependency_plan(deps, options, refresh):
             actions[name] = ("mason", None)
             print(f"Plan {name}: private Mason package")
             continue
+        if application_upgrade and name in catalog.core:
+            hint = dependency_install_hint(
+                deps, name, deps.packages.get(name), deps.releases.get(name))
+            blockers.append((provider.get("reason") or f"{name}: no compatible provider is available")
+                            + (f" ({hint})" if hint else ""))
         if (scope is None and (name == "clangd" and
                 (provider_policy == "shared" or stable and saved.get("selected", {}).get(name)))):
             blockers.append(f"{name}: {provider['reason'] or 'no compatible provider is available'}")
@@ -1373,6 +1387,23 @@ def _dependency_plan(deps, options, refresh):
     if scope is None or prune_requested:
         unused_private, unused_mason, manual_mason = renorm_maintenance.prune_plan(
             deps, usage, usage & set(deps.mason), config, selected=selected)
+        unused_private = [name for name in unused_private
+                          if name not in removed_dependencies]
+        unused_mason = [name for name in unused_mason
+                        if name not in removed_dependencies]
+    removed_private = set(getattr(options, "removed_private_dependencies", ()) or ())
+    removed_mason = set(getattr(options, "removed_mason_dependencies", ()) or ())
+    if removed_dependencies:
+        if removed_private:
+            print("Remove obsolete Private dependencies: " + ", ".join(sorted(removed_private)))
+        if removed_mason:
+            print("Remove obsolete Private Mason dependencies: " + ", ".join(sorted(removed_mason)))
+        retained = sorted(removed_dependencies - removed_private - removed_mason)
+        if retained:
+            print("Clean obsolete dependency references and records: " + ", ".join(retained))
+        removed_overrides = sorted(set(getattr(options, "removed_overrides", ()) or ()))
+        if removed_overrides:
+            print("Remove obsolete provider overrides: " + ", ".join(removed_overrides))
     if getattr(options, "prune_unused_private", False) and not (options.update or options.local):
         options.prune_private = unused_private
         options.prune_mason = unused_mason
@@ -1583,16 +1614,18 @@ def binding_changes(deps, selected, previous=None):
 def setup_runtime(deps, selected, actions, local, archives=None, rollback=None,
                   mason_selection=None, mason_update_only=False, drop=(), refresh=(),
                   prune_mason=(), scope=None, prior_mason=None, mason_repairs=(),
-                  removed_mason=(), prepare=False):
+                  removed_mason=(), prepare=False, retired=()):
     drop = set(drop)
     prune_mason = set(prune_mason)
+    retired = set(retired)
     selection_file = RUNTIME_DATA / "mason-selected.txt"
     if mason_selection is None and selection_file.is_file() and not selection_file.is_symlink():
         mason_selection = [line for line in selection_file.read_text().splitlines() if line]
     if mason_selection is None:
         mason_selection = [line.split("@", 1)[0]
                            for line in (ROOT / "deps/mason.txt").read_text().splitlines() if line]
-    mason_selection = [name for name in mason_selection if name not in prune_mason]
+    mason_selection = [name for name in mason_selection
+                       if name not in prune_mason and name not in retired]
     stamp = RUNTIME_DATA / ".locks"
     digest = lock_hash(mason_selection)
     scoped = scope is not None
@@ -1608,7 +1641,8 @@ def setup_runtime(deps, selected, actions, local, archives=None, rollback=None,
         sync = not local and (not stamp.is_file() or stamp.read_text() != digest
                               or (not mason_update_only and not ready))
         stamp_current = True
-    choices = {name: deps.encode(path) for name, path in selected.items() if path is not None}
+    choices = {name: deps.encode(path) for name, path in selected.items()
+               if path is not None and name not in retired}
     clangd_command = choices.get("clangd")
     if not clangd_command and "clangd" in mason_selection:
         # Keep the private selection if its executable disappears from Mason's bin.
@@ -1622,7 +1656,7 @@ def setup_runtime(deps, selected, actions, local, archives=None, rollback=None,
                               if method == "mason"}
     retained_private = {
         name for name in deps.releases
-        if name not in drop
+        if name not in drop and name not in retired
         and (RUNTIME_DATA / "tools" / name).is_dir()
         and not (RUNTIME_DATA / "tools" / name).is_symlink()
     }

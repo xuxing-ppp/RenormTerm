@@ -228,6 +228,26 @@ class DistributionTests(unittest.TestCase):
             edits.update(extra)
         return edits
 
+    def minimal_dependency_edits(self, *, core=(), features=(), releases=(),
+                                 mason=None, apt=()):
+        catalog = json.loads((self.checkout / "deps/catalog.json").read_text())
+        catalog["core"] = list(core)
+        catalog["install"] = []
+        for feature in features:
+            catalog["features"].append(feature)
+        for name, info in (mason or {}).items():
+            catalog.setdefault("mason", {})[name] = info
+        tools = json.loads((self.checkout / "deps/tools.json").read_text())
+        for release in releases:
+            for entries in tools.values():
+                if isinstance(entries, list):
+                    entries.append(dict(release))
+        return {
+            "deps/catalog.json": json.dumps(catalog, indent=2) + "\n",
+            "deps/tools.json": json.dumps(tools, indent=2) + "\n",
+            "deps/apt.txt": "".join(f"{name} {name}\n" for name in apt),
+        }
+
     def replace_declaration(self, relative, name, value):
         import re
         text = (self.checkout / relative).read_text()
@@ -1383,6 +1403,404 @@ esac
                         self.assertEqual(app.manifest()["artifact_id"],
                                          deployment.artifact_metadata(
                                              deployment.read_json(target, deployment.ARTIFACT))["artifact_id"])
+
+    def upgrade_fake_app(self, env, archive):
+        app = self.install_minimal_deployment(env, archive)
+        patches = [
+            patch.dict(os.environ, env, clear=True),
+            patch.object(managed, "check_inactive"),
+            patch.object(app, "editor_check", lambda *args, **kwargs: None),
+            patch.object(app, "install_lazy", lambda *args, **kwargs: None),
+        ]
+        from contextlib import ExitStack
+        stack = ExitStack()
+        for item in patches:
+            stack.enter_context(item)
+        self.addCleanup(stack.close)
+        return app
+
+    def upgrade_target(self, app, archive, **options):
+        root = self.extract_artifact(archive, "target-")
+        with managed.using_root(app, Path(app.manifest()["root"])):
+            return managed.upgrade_artifact(
+                app, root, self.managed_options(**options))
+
+    def write_private_tool(self, app, name, pin):
+        import renorm_deps
+        path = app.RUNTIME_DATA / "tools" / name / name
+        path.parent.mkdir(parents=True)
+        path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{name} 1.0'\n")
+        path.chmod(0o755)
+        wrapper = app.RUNTIME_DATA / "commands" / name
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text(renorm_deps.command_script(
+            name, str(path.relative_to(app.RUNTIME_DATA))))
+        wrapper.chmod(0o755)
+        selection = app.Manager.read_json(app.RUNTIME_DATA / "dependencies.json")
+        selection["selected"][name] = str(path.relative_to(app.RUNTIME_DATA))
+        selection["releases"][name] = pin
+        selection["verified"][name] = renorm_deps.signature(path)
+        (app.RUNTIME_DATA / "dependencies.json").write_text(
+            json.dumps(selection, indent=2) + "\n")
+        return path
+
+    def test_application_upgrade_installs_added_core_private_and_reuses_shared(self):
+        env = self.isolated()
+        old_archive = self.build_edited_artifact(
+            "deps-old-core", self.minimal_dependency_edits())
+        app = self.upgrade_fake_app(env, old_archive)
+        release = {"name": "legacy-core", "url": "https://example.invalid/legacy-core.tar.gz",
+                   "sha256": "a" * 64, "members": ["legacy-core"]}
+        new_archive = self.build_edited_artifact(
+            "deps-new-core",
+            self.minimal_dependency_edits(
+                core=["legacy-core", "legacy-shared"], releases=[release],
+                apt=["legacy-core", "legacy-shared"]))
+        shared_bin = self.base / "shared-bin"
+        shared_bin.mkdir()
+        shared = shared_bin / "legacy-shared"
+        shared.write_text("#!/bin/sh\nprintf '%s\\n' 'legacy-shared 1.0'\n")
+        shared.chmod(0o755)
+        def unpack(deps, name, target, archive=None):
+            target.mkdir(parents=True)
+            path = target / name
+            path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{name} 1.0'\n")
+            path.chmod(0o755)
+            return path
+        with patch.dict(os.environ, {"PATH": f"{shared_bin}:{env['PATH']}"}), \
+                patch.object(app.renorm_deps.Dependencies, "unpack", unpack):
+            self.upgrade_target(app, new_archive)
+        selection = json.loads((app.RUNTIME_DATA / "dependencies.json").read_text())
+        self.assertEqual(selection["selected"]["legacy-core"], "tools/legacy-core/legacy-core")
+        self.assertEqual(selection["selected"]["legacy-shared"], str(shared))
+        self.assertEqual(selection["releases"]["legacy-core"], "a" * 64)
+        self.assertTrue(app.renorm_deps.command_matches(
+            app.RUNTIME_DATA, "legacy-core", "tools/legacy-core/legacy-core"))
+        self.assertTrue(app.renorm_deps.command_matches(
+            app.RUNTIME_DATA, "legacy-shared", str(shared)))
+
+    def test_application_upgrade_blocks_missing_or_incompatible_new_core_shared(self):
+        env = self.isolated()
+        old_archive = self.build_edited_artifact(
+            "deps-old-shared", self.minimal_dependency_edits())
+        app = self.upgrade_fake_app(env, old_archive)
+        new_archive = self.build_edited_artifact(
+            "deps-new-shared",
+            self.minimal_dependency_edits(core=["legacy-shared"],
+                                          apt=["legacy-shared"]))
+        snapshot = self.persistent_snapshot(env)
+        with self.assertRaisesRegex(RuntimeError, "legacy-shared"):
+            self.upgrade_target(app, new_archive, dry_run=True)
+        self.assertEqual(self.persistent_snapshot(env), snapshot)
+        bad = self.base / "bad-shared"
+        bad.mkdir()
+        path = bad / "legacy-shared"
+        path.write_text("#!/bin/sh\nexit 1\n")
+        path.chmod(0o755)
+        with patch.dict(os.environ, {"PATH": f"{bad}:{env['PATH']}"}):
+            with self.assertRaisesRegex(RuntimeError, "legacy-shared"):
+                self.upgrade_target(app, new_archive)
+        self.assertEqual(self.persistent_snapshot(env), snapshot)
+
+    def test_application_upgrade_does_not_install_added_optional_dependencies(self):
+        env = self.isolated()
+        old_archive = self.build_edited_artifact(
+            "deps-old-opt", self.minimal_dependency_edits())
+        app = self.upgrade_fake_app(env, old_archive)
+        release = {"name": "legacy-opt", "url": "https://example.invalid/legacy-opt.tar.gz",
+                   "sha256": "b" * 64, "members": ["legacy-opt"]}
+        new_archive = self.build_edited_artifact(
+            "deps-new-opt",
+            self.minimal_dependency_edits(
+                features=[{"id": "legacy_optional", "name": "Legacy Optional",
+                           "tools": ["legacy-opt", "legacy-opt-mason", "legacy-opt-shared"],
+                           "platforms": ["linux", "darwin"]}],
+                releases=[release],
+                mason={"legacy-opt-mason": {"label": "Legacy Mason",
+                                            "executable": "legacy-opt-mason"}},
+                apt=["legacy-opt", "legacy-opt-shared"]))
+        with patch.object(app.renorm_deps.Dependencies, "unpack",
+                          side_effect=AssertionError("optional dependency was installed")):
+            self.upgrade_target(app, new_archive)
+        selection = json.loads((app.RUNTIME_DATA / "dependencies.json").read_text())
+        for name in ("legacy-opt", "legacy-opt-mason", "legacy-opt-shared"):
+            self.assertNotIn(name, selection["selected"])
+        self.assertFalse((app.RUNTIME_DATA / "tools/legacy-opt").exists())
+        self.assertFalse((app.RUNTIME_DATA / "mason/packages/legacy-opt-mason").exists())
+
+    def test_application_upgrade_removes_deleted_private_release_config_and_records(self):
+        import renorm_deps
+        env = self.isolated()
+        release = {"name": "legacy-priv", "url": "https://example.invalid/legacy-priv.tar.gz",
+                   "sha256": "c" * 64, "members": ["legacy-priv"]}
+        old_archive = self.build_edited_artifact(
+            "deps-old-private",
+            self.minimal_dependency_edits(
+                features=[{"id": "legacy_private", "name": "Legacy Private",
+                           "tools": ["legacy-priv"], "platforms": ["linux", "darwin"]}],
+                releases=[release], apt=["legacy-priv"]))
+        app = self.upgrade_fake_app(env, old_archive)
+        config = app.renorm_config.load(app, app.renorm_config.Catalog(app.ROOT))
+        config["features"]["legacy_private"] = True
+        config["dependencies"]["overrides"]["legacy-priv"] = "shared"
+        app.renorm_config.save(app, config)
+        path = self.write_private_tool(app, "legacy-priv", "c" * 64)
+        records = {"apt": {}, "files": {
+            "legacy-priv": {"directory": str(path.parent), "sha256": "c" * 64,
+                            "files": {}}},
+            "private_files": {"legacy-priv": {"archive_sha256": "c" * 64}},
+            "mason": {}, "transactions": []}
+        (app.STATE / "dependencies.json").write_text(json.dumps(records, indent=2) + "\n")
+        new_archive = self.build_edited_artifact(
+            "deps-new-private", self.minimal_dependency_edits())
+        snapshot = self.persistent_snapshot(env)
+        self.upgrade_target(app, new_archive, dry_run=True)
+        self.assertEqual(self.persistent_snapshot(env), snapshot)
+        self.upgrade_target(app, new_archive)
+        self.assertFalse((app.RUNTIME_DATA / "tools/legacy-priv").exists())
+        self.assertFalse((app.RUNTIME_DATA / "commands/legacy-priv").exists())
+        selection = json.loads((app.RUNTIME_DATA / "dependencies.json").read_text())
+        for section in ("selected", "verified", "releases"):
+            self.assertNotIn("legacy-priv", selection.get(section, {}))
+        state = json.loads((app.STATE / "dependencies.json").read_text())
+        self.assertNotIn("legacy-priv", state.get("files", {}))
+        self.assertNotIn("legacy-priv", state.get("private_files", {}))
+        saved = json.loads((app.CONFIG / "config.json").read_text())
+        self.assertNotIn("legacy-priv", saved["dependencies"]["overrides"])
+        self.assertNotIn("legacy_private", saved["features"])
+
+    def test_application_upgrade_preserves_modified_or_unverified_private_release(self):
+        env = self.isolated()
+        releases = [
+            {"name": "modified-priv", "url": "https://example.invalid/modified-priv.tar.gz",
+             "sha256": "3" * 64, "members": ["modified-priv"]},
+            {"name": "unverified-priv", "url": "https://example.invalid/unverified-priv.tar.gz",
+             "sha256": "4" * 64, "members": ["unverified-priv"]},
+        ]
+        old_archive = self.build_edited_artifact(
+            "deps-old-ownership",
+            self.minimal_dependency_edits(
+                features=[{"id": "legacy_private", "name": "Legacy Private",
+                           "tools": ["modified-priv", "unverified-priv"],
+                           "platforms": ["linux", "darwin"]}],
+                releases=releases, apt=["modified-priv", "unverified-priv"]))
+        app = self.upgrade_fake_app(env, old_archive)
+        modified = self.write_private_tool(app, "modified-priv", "3" * 64)
+        modified.write_text(modified.read_text() + "\n# replaced by user\n")
+        unverified = self.write_private_tool(app, "unverified-priv", "4" * 64)
+        selection_path = app.RUNTIME_DATA / "dependencies.json"
+        selection = json.loads(selection_path.read_text())
+        del selection["verified"]["unverified-priv"]
+        selection_path.write_text(json.dumps(selection, indent=2) + "\n")
+        new_archive = self.build_edited_artifact(
+            "deps-new-ownership", self.minimal_dependency_edits())
+        self.upgrade_target(app, new_archive)
+        self.assertTrue(modified.is_file())
+        self.assertIn("replaced by user", modified.read_text())
+        self.assertTrue(unverified.is_file())
+        selection = json.loads(selection_path.read_text())
+        for name in ("modified-priv", "unverified-priv"):
+            self.assertNotIn(name, selection["selected"])
+            self.assertNotIn(name, selection["releases"])
+
+    def test_application_upgrade_removes_owned_mason_and_preserves_manual_package(self):
+        env = self.isolated()
+        old_archive = self.build_edited_artifact(
+            "deps-old-mason",
+            self.minimal_dependency_edits(
+                mason={
+                    "legacy-owned": {"label": "Legacy Owned", "executable": "legacy-owned"},
+                    "legacy-manual": {"label": "Legacy Manual", "executable": "legacy-manual"},
+                }))
+        app = self.upgrade_fake_app(env, old_archive)
+        deps = app.renorm_deps.Dependencies(app)
+        packages = {}
+        for name in ("legacy-owned", "legacy-manual"):
+            package = app.RUNTIME_DATA / "mason/packages" / name
+            package.mkdir(parents=True)
+            executable = package / name
+            executable.write_text(f"#!/bin/sh\nprintf '%s\\n' '{name} 1.0'\n")
+            executable.chmod(0o755)
+            (package / "mason-receipt.json").write_text(json.dumps({
+                "source": {"id": f"pkg:github/example/{name}@1.0"}}))
+            link = app.RUNTIME_DATA / "mason/bin" / name
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(f"../packages/{name}/{name}")
+            packages[name] = package
+        deps = app.renorm_deps.Dependencies(app)
+        meta = deps.mason_receipts()["legacy-owned"]
+        deps.records["mason"] = {"legacy-owned": {key: meta[key] for key in
+                                                 ("source", "version", "receipt_sha256")}}
+        deps.store()
+        (app.RUNTIME_DATA / "mason-selected.txt").write_text("legacy-owned\nlegacy-manual\n")
+        new_archive = self.build_edited_artifact(
+            "deps-new-mason", self.minimal_dependency_edits())
+        self.upgrade_target(app, new_archive)
+        self.assertFalse(packages["legacy-owned"].exists())
+        self.assertFalse((app.RUNTIME_DATA / "mason/bin/legacy-owned").is_symlink())
+        self.assertTrue(packages["legacy-manual"].is_dir())
+        self.assertTrue((app.RUNTIME_DATA / "mason/bin/legacy-manual").is_symlink())
+        state = json.loads((app.STATE / "dependencies.json").read_text())
+        self.assertNotIn("legacy-owned", state.get("mason", {}))
+        self.assertNotIn("legacy-owned",
+                         (app.RUNTIME_DATA / "mason-selected.txt").read_text())
+
+    def test_application_upgrade_removes_deleted_shared_references_only(self):
+        env = self.isolated()
+        old_archive = self.build_edited_artifact(
+            "deps-old-shared-del",
+            self.minimal_dependency_edits(
+                features=[{"id": "legacy_shared", "name": "Legacy Shared",
+                           "tools": ["legacy-shared"], "platforms": ["linux", "darwin"]}],
+                apt=["legacy-shared"]))
+        app = self.upgrade_fake_app(env, old_archive)
+        config = app.renorm_config.load(app, app.renorm_config.Catalog(app.ROOT))
+        config["dependencies"]["overrides"]["legacy-shared"] = "shared"
+        app.renorm_config.save(app, config)
+        external_dir = self.base / "external-shared"
+        external_dir.mkdir()
+        external = external_dir / "legacy-shared"
+        external.write_text("#!/bin/sh\nprintf '%s\\n' 'legacy-shared 1.0'\n")
+        external.chmod(0o755)
+        selection = app.Manager.read_json(app.RUNTIME_DATA / "dependencies.json")
+        selection["selected"]["legacy-shared"] = str(external)
+        (app.RUNTIME_DATA / "dependencies.json").write_text(
+            json.dumps(selection, indent=2) + "\n")
+        wrapper = app.RUNTIME_DATA / "commands/legacy-shared"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text("#!/bin/sh\n")
+        wrapper.chmod(0o755)
+        new_archive = self.build_edited_artifact(
+            "deps-new-shared-del", self.minimal_dependency_edits())
+        self.upgrade_target(app, new_archive)
+        self.assertTrue(external.is_file())
+        self.assertFalse(wrapper.exists())
+        selection = json.loads((app.RUNTIME_DATA / "dependencies.json").read_text())
+        self.assertNotIn("legacy-shared", selection["selected"])
+        saved = json.loads((app.CONFIG / "config.json").read_text())
+        self.assertNotIn("legacy-shared", saved["dependencies"]["overrides"])
+
+    def test_application_upgrade_replaces_core_dependency_and_rolls_back_install_failure(self):
+        env = self.isolated()
+        old_release = {"name": "legacy-old", "url": "https://example.invalid/legacy-old.tar.gz",
+                       "sha256": "e" * 64, "members": ["legacy-old"]}
+        old_archive = self.build_edited_artifact(
+            "deps-old-replace",
+            self.minimal_dependency_edits(
+                core=["legacy-old"], releases=[old_release], apt=["legacy-old"]))
+        app = self.upgrade_fake_app(env, old_archive)
+        config = app.renorm_config.load(app, app.renorm_config.Catalog(app.ROOT))
+        config["dependencies"]["overrides"]["legacy-old"] = "private"
+        app.renorm_config.save(app, config)
+        old_path = self.write_private_tool(app, "legacy-old", "e" * 64)
+        new_release = {"name": "legacy-new", "url": "https://example.invalid/legacy-new.tar.gz",
+                       "sha256": "f" * 64, "members": ["legacy-new"]}
+        new_archive = self.build_edited_artifact(
+            "deps-new-replace",
+            self.minimal_dependency_edits(
+                core=["legacy-new"], releases=[new_release], apt=["legacy-new"]))
+        manifest = app.MANIFEST.read_bytes()
+        config_before = (app.CONFIG / "config.json").read_bytes()
+        selection_before = (app.RUNTIME_DATA / "dependencies.json").read_bytes()
+        with patch.object(app.renorm_deps.Dependencies, "unpack",
+                          side_effect=OSError("install failed")):
+            with self.assertRaisesRegex(OSError, "install failed"):
+                self.upgrade_target(app, new_archive)
+        self.assertEqual(app.MANIFEST.read_bytes(), manifest)
+        self.assertEqual((app.CONFIG / "config.json").read_bytes(), config_before)
+        self.assertEqual((app.RUNTIME_DATA / "dependencies.json").read_bytes(),
+                         selection_before)
+        self.assertTrue(old_path.is_file())
+        self.assertFalse(list(app.DATA.glob(".candidate-*")))
+        self.assertFalse(managed.pending(app))
+        def unpack(deps, name, target, archive=None):
+            target.mkdir(parents=True)
+            path = target / name
+            path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{name} 2.0'\n")
+            path.chmod(0o755)
+            return path
+        with patch.object(app.renorm_deps.Dependencies, "unpack", unpack):
+            self.upgrade_target(app, new_archive)
+        self.assertFalse((app.RUNTIME_DATA / "tools/legacy-old").exists())
+        self.assertTrue((app.RUNTIME_DATA / "tools/legacy-new/legacy-new").is_file())
+        selection = json.loads((app.RUNTIME_DATA / "dependencies.json").read_text())
+        self.assertNotIn("legacy-old", selection["selected"])
+        self.assertEqual(selection["selected"]["legacy-new"], "tools/legacy-new/legacy-new")
+        self.assertEqual(selection["releases"]["legacy-new"], "f" * 64)
+        saved = json.loads((app.CONFIG / "config.json").read_text())
+        self.assertEqual(saved["dependencies"]["overrides"], {})
+
+    def test_application_upgrade_refreshes_private_pin_and_preserves_provider_config(self):
+        env = self.isolated()
+        old_release = {"name": "pin-tool", "url": "https://example.invalid/pin-tool-1.tar.gz",
+                       "sha256": "1" * 64, "members": ["pin-tool"]}
+        old_archive = self.build_edited_artifact(
+            "deps-old-pin",
+            self.minimal_dependency_edits(
+                core=["pin-tool"], releases=[old_release], apt=["pin-tool"]))
+        app = self.upgrade_fake_app(env, old_archive)
+        config = app.renorm_config.load(app, app.renorm_config.Catalog(app.ROOT))
+        config["dependencies"]["overrides"]["pandoc"] = "shared"
+        app.renorm_config.save(app, config)
+        path = self.write_private_tool(app, "pin-tool", "1" * 64)
+        new_release = {"name": "pin-tool", "url": "https://example.invalid/pin-tool-2.tar.gz",
+                       "sha256": "2" * 64, "members": ["pin-tool"]}
+        new_archive = self.build_edited_artifact(
+            "deps-new-pin",
+            self.minimal_dependency_edits(
+                core=["pin-tool"], releases=[new_release], apt=["pin-tool"]))
+        def unpack(deps, name, target, archive=None):
+            target.mkdir(parents=True)
+            path = target / name
+            path.write_text("#!/bin/sh\nprintf '%s\\n' 'pin-tool 2.0'\n")
+            path.chmod(0o755)
+            return path
+        with patch.object(app.renorm_deps.Dependencies, "unpack", unpack):
+            self.upgrade_target(app, new_archive)
+        selection = json.loads((app.RUNTIME_DATA / "dependencies.json").read_text())
+        self.assertEqual(selection["selected"]["pin-tool"], "tools/pin-tool/pin-tool")
+        self.assertEqual(selection["releases"]["pin-tool"], "2" * 64)
+        self.assertIn("2.0", (app.RUNTIME_DATA / "tools/pin-tool/pin-tool").read_text())
+        saved = json.loads((app.CONFIG / "config.json").read_text())
+        self.assertEqual(saved["dependencies"]["overrides"], {"pandoc": "shared"})
+
+    def test_application_upgrade_rolls_back_failed_dependency_cleanup(self):
+        env = self.isolated()
+        release = {"name": "legacy-priv", "url": "https://example.invalid/legacy-priv.tar.gz",
+                   "sha256": "d" * 64, "members": ["legacy-priv"]}
+        old_archive = self.build_edited_artifact(
+            "deps-old-rollback",
+            self.minimal_dependency_edits(
+                features=[{"id": "legacy_private", "name": "Legacy Private",
+                           "tools": ["legacy-priv"], "platforms": ["linux", "darwin"]}],
+                releases=[release], apt=["legacy-priv"]))
+        app = self.upgrade_fake_app(env, old_archive)
+        config = app.renorm_config.load(app, app.renorm_config.Catalog(app.ROOT))
+        config["dependencies"]["overrides"]["legacy-priv"] = "private"
+        app.renorm_config.save(app, config)
+        path = self.write_private_tool(app, "legacy-priv", "d" * 64)
+        (app.STATE / "dependencies.json").write_text(json.dumps({
+            "apt": {}, "files": {}, "mason": {}, "transactions": []}) + "\n")
+        new_archive = self.build_edited_artifact(
+            "deps-new-rollback", self.minimal_dependency_edits())
+        manifest = app.MANIFEST.read_bytes()
+        config_before = (app.CONFIG / "config.json").read_bytes()
+        selection_before = (app.RUNTIME_DATA / "dependencies.json").read_bytes()
+        replace = app.replace_file
+        def fail_manifest(file_path, data, mode):
+            if file_path == app.MANIFEST and data != manifest:
+                raise OSError("manifest write interrupted")
+            return replace(file_path, data, mode)
+        with patch.object(app, "replace_file", side_effect=fail_manifest):
+            with self.assertRaisesRegex(OSError, "manifest write interrupted"):
+                self.upgrade_target(app, new_archive)
+        self.assertEqual(app.MANIFEST.read_bytes(), manifest)
+        self.assertEqual((app.CONFIG / "config.json").read_bytes(), config_before)
+        self.assertEqual((app.RUNTIME_DATA / "dependencies.json").read_bytes(),
+                         selection_before)
+        self.assertTrue(path.is_file())
+        self.assertTrue((app.RUNTIME_DATA / "commands/legacy-priv").is_file())
+        self.assertFalse(managed.pending(app))
 
     def test_interrupted_joint_activation_recovers_using_manifest_digest(self):
         env = self.isolated()

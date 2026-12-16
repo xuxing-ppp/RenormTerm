@@ -302,24 +302,25 @@ def _run_probe(deps, name, path, kind, probe, *, recheck=False):
     if after != before:
         return {"ok": False, "version": version, "target": str(path),
                 "error": "installation changed during validation", "cached": False}
-    try:
-        _atomic_write(_record_path(deps.app, key), {
-            "version": STATUS_VERSION,
-            "revision": PROBE_REVISION,
-            "name": name,
-            "kind": kind,
-            "identity": before,
-            "env": _probe_env(deps),
-            "checked": time.time(),
-            "result": [version, error],
-            "stable": stable,
-        })
-    except OSError:
-        pass
-    try:
-        _prune(deps.app)
-    except OSError:
-        pass
+    if not getattr(deps.app, "_renorm_ephemeral_probes", False):
+        try:
+            _atomic_write(_record_path(deps.app, key), {
+                "version": STATUS_VERSION,
+                "revision": PROBE_REVISION,
+                "name": name,
+                "kind": kind,
+                "identity": before,
+                "env": _probe_env(deps),
+                "checked": time.time(),
+                "result": [version, error],
+                "stable": stable,
+            })
+        except OSError:
+            pass
+        try:
+            _prune(deps.app)
+        except OSError:
+            pass
     return {"ok": not error, "version": version, "error": error,
             "target": str(path), "cached": False}
 

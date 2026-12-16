@@ -73,14 +73,22 @@ These records answer different questions and are deliberately separate:
 - **Managed application store** (`renormterm-app/versions/<artifact-id>`
   under the XDG data directory) holds immutable verified application trees.
   The deployment manifest selects the active version. Application upgrades
-  reconcile changed Private pins, Mason lock inputs and plugin locks in the
-  existing activation transaction, and `scripts/deploy-local.sh` writes a local
-  build only through an explicit deployment. After a successful switch, unused
-  old versions are cleaned up when ownership and contents still verify;
-  incomplete transactions retain the versions needed for automatic rollback
-  and recovery. Package install, repair, Redeploy and activation use the
-  package repair planner and scoped runtime transaction; runtime reconciliation
-  belongs to the application lifecycle.
+  reconcile the old and new Catalog dependency declarations in the existing
+  activation transaction: added Core dependencies are resolved or installed
+  and validated (missing or incompatible Shared Core dependencies block the
+  switch), added Optional dependencies are not provisioned automatically,
+  removed RenormTerm-owned Private releases and Mason packages are cleaned
+  only with verified ownership and actual file/receipt evidence, and removed
+  Shared dependencies lose only internal references without modifying external
+  software. Removed dependency overrides and internal records are cleaned
+  atomically, while retained valid overrides and identifier-unchanged Private
+  pins continue through the existing refresh path. `scripts/deploy-local.sh`
+  writes a local build only through an explicit deployment. After a successful
+  switch, unused old versions are cleaned up when ownership and contents still
+  verify; incomplete transactions retain the versions needed for automatic
+  rollback and recovery. Package install, repair, Redeploy and activation use
+  the package repair planner and scoped runtime transaction; runtime
+  reconciliation belongs to the application lifecycle.
 
 ### Review, apply, transactions and recovery
 

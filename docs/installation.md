@@ -230,13 +230,46 @@ active message and exits with status 0 without redeploying, reconciling the
 runtime or changing configuration. Switching is never decided by version number
 alone, because separate development builds can share a version number.
 
-An Application Upgrade reuses the current private runtime when the release
-changes only application files. If pins, locks or runtime inputs changed, the
-compatible Private runtime changes are staged in the same transaction. Prepare
-incompatible Shared dependency changes separately through their package
-manager before upgrading. Application switching preserves strict
-configured-provider eligibility, Shared ownership and transactional rollback on
-failure.
+An Application Upgrade reconciles the target application's dependency
+declarations in the same transaction. It reuses the current private runtime
+when the release changes only application files; if pins, locks, runtime inputs
+or the dependency set changed, compatible Private runtime changes are staged
+atomically.
+
+- Added Core dependencies are resolved before switching. A compatible
+  installation for the configured provider is reused; a missing Private
+  dependency is installed at the target version; a missing or incompatible
+  Shared dependency blocks the switch with manual install or update guidance.
+  Every target Core dependency and its applied execution binding is validated
+  even when no prior installation record exists.
+- Added Optional dependencies are not installed automatically, including
+  Private Releases, Mason tools and Shared software. An added uninstalled
+  Optional dependency does not block the upgrade, its default provider policy
+  is unchanged, and it can be installed later through Manager or the CLI.
+- Dependencies removed from the target declarations are cleaned only with
+  verified RenormTerm ownership. A Private Release requires a safe owned
+  installation directory, the historical release pin, the selected target and
+  a matching current content signature; a Mason package requires matching
+  receipt and ownership records. Removed command wrappers, selection,
+  verified, release and Mason records, obsolete internal ownership records and
+  provider overrides for deleted dependencies are cleaned. User-modified or
+  unverified installations, manual Mason packages, files still used by another
+  dependency, unsafe paths and all Shared software are preserved. Shared
+  dependencies lose only RenormTerm's internal references; external software
+  and links are never modified.
+- Replacing dependency A with a dependency B that has a different identifier
+  applies the same deletion and addition rules. There is no replacement mapping
+  and no automatic Provider override migration. Dependencies whose identifier
+  is unchanged continue through the existing Private pin and content refresh
+  path.
+- Existing valid Provider overrides for retained dependencies are preserved,
+  while overrides for removed dependencies are dropped during configuration
+  coordination. Strict configured-provider eligibility remains in force with no
+  automatic cross-provider fallback.
+
+Application switching preserves Shared ownership and transactional rollback on
+failure. `--dry-run` uses the same dependency and runtime planning logic without
+modifying the deployment, configuration, runtime or validation cache.
 
 Application switching is available only between compatible application
 formats: the target artifact's project index, dependency configuration and

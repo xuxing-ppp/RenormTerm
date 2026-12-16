@@ -770,23 +770,114 @@ def cleanup_candidates(app, *, include_active=False):
             if root.name not in keep and deletable_version(app, root)]
 
 
-def migrate_config(app, target, source):
-    """Prove that the target still expresses the enabled user configuration."""
+def dependency_names(root):
+    """Return the dependency identifiers declared by one application."""
     import renorm_config
 
-    with using_root(app, source):
-        old = renorm_config.load(app, renorm_config.Catalog(source))
+    catalog = renorm_config.Catalog(root)
+    return set(catalog.tool_names()) | set(catalog.mason)
+
+
+def migrate_config(app, target, source, *, removed=(), base_config=None):
+    """Normalize the user configuration for the target application."""
+    import renorm_config
+
+    if base_config is None:
+        with using_root(app, source):
+            old = renorm_config.load(app, renorm_config.Catalog(source))
+    else:
+        old = base_config
     if old is None:
         raise RuntimeError("The active RenormTerm configuration is missing; "
                            "clean reinstall RenormTerm")
     with using_root(app, target):
-        new = renorm_config.Catalog(target).normalized(old)
-    if (any(enabled and not new["features"].get(name) for name, enabled in old["features"].items())
-            or any(enabled and not new["languages"].get(name, {}).get(role)
-                   for name, roles in old["languages"].items() for role, enabled in roles.items())
-            or any(new[field] != old[field] for field in ("dependencies", "python", "preset"))):
+        catalog = renorm_config.Catalog(target)
+        known = set(catalog.tool_names()) | set(catalog.mason)
+        ignored = set(removed)
+        old_overrides = old["dependencies"]["overrides"]
+        overrides = {name: policy for name, policy in old_overrides.items()
+                     if name in known and name not in ignored}
+        adjusted = dict(old, dependencies={"overrides": overrides})
+        new = catalog.normalized(adjusted)
+        new = renorm_config.normalized_dependencies(app, new)
+    if any(new[field] != adjusted[field] for field in ("dependencies", "python", "preset")):
         raise RuntimeError("The target application cannot preserve the current configuration")
     return new
+
+
+def private_release_owned(app, deps, name, saved):
+    """Require matching release pin, applied target and current content signature."""
+    import renorm_deps
+
+    release = deps.releases.get(name)
+    if not release:
+        return False
+    if (saved.get("releases") or {}).get(name) != release.get("sha256"):
+        return False
+    selected = (saved.get("selected") or {}).get(name)
+    signature = (saved.get("verified") or {}).get(name)
+    if not isinstance(selected, str) or signature is None:
+        return False
+    tools = app.RUNTIME_DATA / "tools"
+    directory = tools / name
+    entry = directory / deps.release_entry(name)
+    try:
+        if (tools.is_symlink() or not tools.is_dir()
+                or tools.lstat().st_uid != os.getuid()):
+            return False
+        if (directory.is_symlink() or not directory.is_dir()
+                or directory.lstat().st_uid != os.getuid()):
+            return False
+        path = Path(selected)
+        if not path.is_absolute():
+            path = app.RUNTIME_DATA / path
+        if path.is_symlink() or not path.is_file():
+            return False
+        current = directory
+        for part in Path(deps.release_entry(name)).parts:
+            if part in ("", ".", ".."):
+                return False
+            current = current / part
+            if (current.is_symlink() or not current.exists()
+                    or current.lstat().st_uid != os.getuid()):
+                return False
+        if path.resolve(strict=True) != entry.resolve(strict=True):
+            return False
+        if deps.private_release_target_error(name, path):
+            return False
+        if not renorm_deps.signature_matches(path, signature):
+            return False
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return True
+
+
+def obsolete_dependency_state(app, old_root, removed):
+    """Collect cleanup evidence from the previous application and runtime."""
+    import renorm_deps
+
+    removed = sorted(set(removed))
+    result = {
+        "removed": removed,
+        "private": [],
+        "mason": [],
+        "packages": {},
+    }
+    if not removed:
+        return result
+    with using_root(app, old_root):
+        deps = renorm_deps.Dependencies(app)
+        saved = deps.saved()
+        packages = deps.mason_receipts()
+        for name in removed:
+            if name in deps.releases and private_release_owned(app, deps, name, saved):
+                result["private"].append(name)
+            if name in deps.mason and deps.mason_owned(name, packages):
+                result["mason"].append(name)
+            package = deps.packages.get(name)
+            if package:
+                result["packages"][name] = package
+    return result
 
 
 def mason_before_upgrade(app, deps, names):
@@ -805,7 +896,7 @@ def mason_before_upgrade(app, deps, names):
     return packages
 
 
-def staged_receipts(app, deps, temp, names, before, *, removed=()):
+def staged_receipts(app, deps, temp, names, before, *, removed=(), records_changed=False):
     old = dependency_receipt(app)
     live = app.RUNTIME_DATA
     try:
@@ -820,7 +911,17 @@ def staged_receipts(app, deps, temp, names, before, *, removed=()):
                 raise RuntimeError(f"The target would change the user-owned Mason package {name}")
     removed = None if removed is None else set(removed)
     changed = deps.sync_mason_records(names, before=before, removed=removed, packages=after, persist=False)
-    return old, json.dumps(deps.records, indent=2) + "\n" if changed else old
+    records = getattr(deps, "records", None)
+    if removed is not None and isinstance(records, dict):
+        mason = records.get("mason")
+        if isinstance(mason, dict):
+            for name in sorted(removed):
+                if name in mason:
+                    del mason[name]
+                    changed = True
+    if changed or records_changed:
+        return old, json.dumps(records, indent=2) + "\n"
+    return old, old
 
 
 def runtime_compatible(app, config, selection):
@@ -891,6 +992,30 @@ def runtime_compatible(app, config, selection):
     return True
 
 
+def cleanup_dependency_records(deps, cleanup):
+    """Remove obsolete internal records without touching external software."""
+    removed = set(cleanup.get("removed") or ())
+    records = getattr(deps, "records", None)
+    if not removed or not isinstance(records, dict):
+        return False
+    before = (deps.snapshot_records() if hasattr(deps, "snapshot_records")
+              else json.loads(json.dumps(records)))
+    for section in ("files", "private_files", "brew"):
+        values = records.get(section)
+        if isinstance(values, dict):
+            for name in removed:
+                values.pop(name, None)
+    remaining_packages = set((getattr(deps, "packages", None) or {}).values())
+    for name, package in (cleanup.get("packages") or {}).items():
+        if package in remaining_packages:
+            continue
+        for section in ("apt", "apt_identity"):
+            values = records.get(section)
+            if isinstance(values, dict):
+                values.pop(package, None)
+    return deps.records != before
+
+
 def change_version(app, current, source, metadata, options, maintenance):
     import renorm_config
 
@@ -909,7 +1034,18 @@ def change_version(app, current, source, metadata, options, maintenance):
     destination = stage(app, source, metadata, dry_run=True)
     deployment.verify_tree(active, old)
     snapshot = renorm_config.snapshot(app)
-    config = migrate_config(app, source, active)
+    removed = sorted(dependency_names(active) - dependency_names(source))
+    added = sorted(dependency_names(source) - dependency_names(active))
+    with using_root(app, active):
+        old_config = renorm_config.load(app, renorm_config.Catalog(active))
+    config = migrate_config(app, source, active, removed=removed, base_config=old_config)
+    old_overrides = ((old_config or {}).get("dependencies") or {}).get("overrides") or {}
+    new_overrides = (config.get("dependencies") or {}).get("overrides") or {}
+    removed_overrides = sorted(name for name in old_overrides if name not in new_overrides)
+    cleanup = obsolete_dependency_state(app, active, removed)
+    cleanup.update(added=added, overrides=removed_overrides)
+    config_changed = config != old_config
+    config_data = (json.dumps(config, indent=2) + "\n").encode() if config_changed else None
     drift = [name for name in RUNTIME_INPUTS
              if old["files"].get(name) != metadata["files"].get(name)]
     targets = app.paths(destination)
@@ -920,32 +1056,55 @@ def change_version(app, current, source, metadata, options, maintenance):
     print(f'Upgrade application: {old["version"]} ({old["artifact_id"][:12]})'
           f' -> {metadata["version"]} ({metadata["artifact_id"][:12]})')
     runtime_plan = None
-    with using_root(app, source):
-        stamp = app.RUNTIME_DATA / ".locks"
-        selection = app.Manager.read_json(app.RUNTIME_DATA / "dependencies.json")
-        if (drift or not stamp.is_file() or stamp.is_symlink()
-                or stamp.read_text() != app.lock_hash() or any(app.runtime_repairs(None).values())
-                or not runtime_compatible(app, config, selection)):
-            if drift:
-                print("Changed runtime inputs: " + ", ".join(drift))
-            settings = maintenance._install_options(
-                config, dry_run=True, archives=getattr(options, "archives", None), pilot=True)
-            settings.application_upgrade = True
-            settings.yes = True
-            # Probe and plan, then stage only the actions that can participate
-            # in the application/runtime transaction.
-            deps, selected, actions, policy = app.dependency_plan(settings)
-            if settings.plan_blockers:
-                raise RuntimeError("; ".join(settings.plan_blockers))
-            saved = deps.saved()
-            required = deps.catalog.runtime_tools(config, "darwin" if app.host.DARWIN else "linux")
-            for name, value in saved.get("selected", {}).items():
-                if name not in required and isinstance(value, str):
+    removed_set = set(removed)
+    previous_ephemeral = getattr(app, "_renorm_ephemeral_probes", False)
+    app._renorm_ephemeral_probes = True
+    try:
+        with using_root(app, source):
+            stamp = app.RUNTIME_DATA / ".locks"
+            selection = app.Manager.read_json(app.RUNTIME_DATA / "dependencies.json")
+            if (drift or removed or added or not stamp.is_file() or stamp.is_symlink()
+                    or stamp.read_text() != app.lock_hash()
+                    or any(app.runtime_repairs(None).values())
+                    or not runtime_compatible(app, config, selection)):
+                if drift:
+                    print("Changed runtime inputs: " + ", ".join(drift))
+                settings = maintenance._install_options(
+                    config, dry_run=True, archives=getattr(options, "archives", None), pilot=True)
+                settings.application_upgrade = True
+                settings.yes = True
+                settings.application_base_config = old_config
+                settings.added_dependencies = set(added)
+                settings.removed_dependencies = removed_set
+                settings.removed_private_dependencies = set(cleanup["private"])
+                settings.removed_mason_dependencies = set(cleanup["mason"])
+                settings.removed_dependency_packages = dict(cleanup["packages"])
+                settings.removed_overrides = list(removed_overrides)
+                # Plan only; mutation stays in the activation transaction below.
+                deps, selected, actions, policy = app.dependency_plan(settings)
+                if settings.plan_blockers:
+                    raise RuntimeError("; ".join(settings.plan_blockers))
+                mason_selection = [
+                    name for name in (getattr(settings, "mason_selection", None) or [])
+                    if name not in removed_set]
+                settings.mason_selection = mason_selection
+                for name in removed_set:
+                    selected.pop(name, None)
+                saved = deps.saved()
+                required = deps.catalog.runtime_tools(
+                    config, "darwin" if app.host.DARWIN else "linux")
+                for name, value in saved.get("selected", {}).items():
+                    if (name in required or name in removed_set
+                            or not isinstance(value, str)):
+                        continue
                     selected.setdefault(name, app.RUNTIME_DATA / value)
-            before = mason_before_upgrade(app, deps, settings.mason_selection)
-            runtime_plan = deps, selected, actions, policy, settings.mason_selection, before
-        else:
-            print("Reuse the current private runtime.")
+                before = mason_before_upgrade(app, deps, mason_selection)
+                runtime_plan = deps, selected, actions, policy, mason_selection, before, cleanup
+            else:
+                print("Reuse the current private runtime.")
+    finally:
+        if not previous_ephemeral:
+            app.__dict__.pop("_renorm_ephemeral_probes", None)
     if options.dry_run:
         return 0
     if not options.yes:
@@ -957,14 +1116,31 @@ def change_version(app, current, source, metadata, options, maintenance):
     try:
         stage(app, source, metadata, dry_run=False)
         runtime = None
+        receipt_update = None
         with using_root(app, destination):
             if runtime_plan:
-                deps, selected, actions, policy, mason, before = runtime_plan
-                temp = app.setup_runtime(deps, selected, actions, False,
-                                         archives=getattr(options, "archives", None),
-                                         mason_selection=mason, prepare=True)
+                deps, selected, actions, policy, mason, before, cleanup = runtime_plan
+                removed_set = set(cleanup.get("removed") or ())
+                temp = app.setup_runtime(
+                    deps, selected, actions, False,
+                    archives=getattr(options, "archives", None),
+                    mason_selection=mason, prepare=True,
+                    drop=set(cleanup.get("private") or ()),
+                    prune_mason=set(cleanup.get("mason") or ()),
+                    retired=removed_set,
+                    removed_mason=set(cleanup.get("mason") or ()))
+                records_changed = cleanup_dependency_records(deps, cleanup)
                 if temp is not None:
-                    runtime = runtime_evidence(app, temp, staged_receipts(app, deps, temp, mason, before))
+                    receipts = staged_receipts(
+                        app, deps, temp, mason, before, removed=removed_set,
+                        records_changed=records_changed)
+                    runtime = runtime_evidence(app, temp, receipts)
+                elif removed_set or records_changed:
+                    receipts = staged_receipts(
+                        app, deps, None, mason, before, removed=removed_set,
+                        records_changed=records_changed)
+                    if receipts[0] != receipts[1]:
+                        receipt_update = receipts[1]
         check_inactive(app, maintenance)
         info = dict(current, root=str(destination), revision=metadata["revision"],
                     artifact_id=metadata["artifact_id"],
@@ -975,6 +1151,12 @@ def change_version(app, current, source, metadata, options, maintenance):
             if renorm_config.snapshot(app) != snapshot:
                 raise RuntimeError("Configuration changed during staging; review the application switch again")
             files = {}
+            if config_changed:
+                files["config"] = activation_file(
+                    app, "config", config_data, expected_data=snapshot)
+            if receipt_update is not None:
+                files["dependencies"] = activation_file(
+                    app, "dependencies", receipt_update.encode())
             with app.RollbackStack() as rollback:
                 activate(app, current, targets, deployment.canonical(info), rollback, managed=True,
                          runtime=runtime, files=files)
