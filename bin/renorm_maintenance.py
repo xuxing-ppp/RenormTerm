@@ -3658,6 +3658,11 @@ def _uninstall_config_items(app, owned_links, keep_config):
     for path in sorted(app.CONFIG.iterdir()):
         if path in linked:
             continue
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                continue
+        except OSError:
+            continue
         if path.name in GENERATED_CONFIG_NAMES:
             items.append(_clean_item("config", path, "Generated configuration lock"))
         elif not keep_config and path.name in USER_CONFIG_NAMES:

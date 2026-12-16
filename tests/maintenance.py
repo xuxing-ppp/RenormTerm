@@ -1822,6 +1822,10 @@ class MaintenanceTests(unittest.TestCase):
         external = self.base / "external/.bashrc"
         external.parent.mkdir(parents=True)
         external.write_bytes(self.app.BASH_HOOK)
+        linked = self.app.HOME / ".bash_login"
+        linked_target = self.base / "external/.bash-login"
+        linked_target.write_bytes(self.app.BASH_HOOK)
+        linked.symlink_to(linked_target)
         records = [
             {"path": str(bashrc.resolve()), "shell": "bash",
              "separator": False, "created": False},
@@ -1830,6 +1834,8 @@ class MaintenanceTests(unittest.TestCase):
             {"path": str(profile.resolve()), "shell": "bash",
              "separator": False, "created": False},
             {"path": str(external.resolve()), "shell": "bash",
+             "separator": False, "created": False},
+            {"path": str(linked), "shell": "bash",
              "separator": False, "created": False},
         ]
         self.app.MANIFEST.write_text(json.dumps({
@@ -1846,15 +1852,48 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn(
             f"Keep recorded Bash hook: {external.resolve()} "
             "(unsafe or unrecognized startup path)", output)
+        self.assertIn(
+            f"Keep recorded Bash hook: {linked} "
+            "(startup file was replaced with a symlink)", output)
         actions = {item["path"]: item for item in plan["shell_hook_actions"]}
         self.assertEqual(actions[str(bashrc.resolve())]["action"], "remove")
-        for path in (str(zshrc.resolve()), str(profile.resolve()), str(external.resolve())):
+        for path in (str(zshrc.resolve()), str(profile.resolve()),
+                     str(external.resolve()), str(linked)):
             self.assertEqual(actions[path]["action"], "keep")
         self.assertEqual(bashrc.read_bytes(), b"export USER=1\n" + self.app.BASH_HOOK)
         maintenance.apply_uninstall(self.app, plan)
         self.assertEqual(bashrc.read_bytes(), b"export USER=1\n")
         self.assertEqual(zshrc.read_bytes(), modified_zsh)
         self.assertEqual(external.read_bytes(), self.app.BASH_HOOK)
+        self.assertTrue(linked.is_symlink())
+        self.assertEqual(linked_target.read_bytes(), self.app.BASH_HOOK)
+
+    def test_uninstall_skips_non_regular_known_config_entries(self):
+        self.save_config()
+        config_path = renorm_config.config_path(self.app)
+        config_path.unlink()
+        config_path.mkdir()
+        (config_path / "keep").write_text("config directory\n")
+        settings = self.app.CONFIG / "settings.json"
+        settings.mkdir()
+        (settings / "keep").write_text("settings directory\n")
+        lock = self.app.CONFIG / "settings.lock"
+        lock.mkdir()
+        (lock / "keep").write_text("lock directory\n")
+        external = self.base / "external.lua"
+        external.write_text("user lua\n")
+        local = self.app.CONFIG / "local.lua"
+        local.symlink_to(external)
+        self.app.MANIFEST.write_text(json.dumps({"root": str(ROOT), "links": {}}))
+        plan = maintenance.uninstall(self.app, True)
+        self.assertEqual([item for item in plan["items"]
+                          if item["category"] == "config"], [])
+        maintenance.apply_uninstall(self.app, plan)
+        self.assertEqual((config_path / "keep").read_text(), "config directory\n")
+        self.assertEqual((settings / "keep").read_text(), "settings directory\n")
+        self.assertEqual((lock / "keep").read_text(), "lock directory\n")
+        self.assertTrue(local.is_symlink())
+        self.assertEqual(external.read_text(), "user lua\n")
 
     def test_uninstall_blocks_manual_mason_until_removed_elsewhere(self):
         self.save_config()

@@ -574,6 +574,31 @@ class DependencyTests(unittest.TestCase):
             app.remove_shell_hooks([], False)
             self.assertEqual(zshrc.read_bytes(), b"user\n" + app.ZSH_HOOK)
 
+    def test_shell_hook_removal_preserves_startup_file_replaced_by_symlink(self):
+        for name, shell, filename in (("bash-symlink", "bash", ".bashrc"),
+                                      ("zsh-symlink", "zsh", ".zshrc")):
+            with self.subTest(shell=shell):
+                home, home_patch, env_patch = self.shell_home(name, shell)
+                with home_patch, env_patch:
+                    startup = home / filename
+                    startup.write_text("user\n")
+                    records = self.install_hooks()
+                    record = next(item for item in records
+                                  if item["path"] == str(startup.resolve()))
+                    installed = startup.read_bytes()
+                    target = self.home / f"{name}-target"
+                    target.write_bytes(installed)
+                    startup.unlink()
+                    startup.symlink_to(target)
+                    actions = app.shell_hook_removal_plan([record])
+                    self.assertEqual(actions[0]["action"], "keep")
+                    self.assertIn("symlink", actions[0]["reason"])
+                    with patch("sys.stdout", new=io.StringIO()):
+                        app.remove_shell_hooks([record], False)
+                    self.assertTrue(startup.is_symlink())
+                    self.assertEqual(startup.readlink(), target)
+                    self.assertEqual(target.read_bytes(), installed)
+
     def test_shell_hook_removal_handles_legacy_records_and_created_files(self):
         home, home_patch, env_patch = self.shell_home("legacy", "bash")
         with home_patch, env_patch:

@@ -89,6 +89,12 @@ class ValidationTests(unittest.TestCase):
         self.save_evidence(name, path)
         return path
 
+    def nvim_command(self):
+        try:
+            return app_module.tool_command("nvim")
+        except (OSError, RuntimeError):
+            self.skipTest("A compatible configured Neovim is required for this integration test")
+
     def validate(self, names=None, **options):
         return renorm_validation.validate_startup(
             self.app, self.config, platform="linux", names=names, **options)
@@ -435,9 +441,7 @@ class ValidationTests(unittest.TestCase):
         self.assertTrue(status["tools"]["tinymist"]["ok"], status["tools"]["tinymist"])
         self.assertEqual(status["tools"]["tinymist"]["provider"], "private")
         self.assertTrue(status["features"]["typst_preview"], status["tools"])
-        nvim = shutil.which("nvim")
-        if nvim is None:
-            return
+        nvim = self.nvim_command()
         config_dir = self.base / "editor-config/renormterm"
         config_dir.mkdir(parents=True)
         config = self.catalog.default_config()
@@ -1146,9 +1150,7 @@ class ValidationTests(unittest.TestCase):
     def test_independent_contexts_keep_their_own_consumers(self):
         import shutil
         import subprocess
-        nvim = shutil.which("nvim")
-        if nvim is None:
-            self.skipTest("Neovim is required for the context integration test")
+        nvim = self.nvim_command()
         state = self.base / "context-state"
         config_dir = self.base / "context-config/renormterm"
         config_dir.mkdir(parents=True)
@@ -1277,9 +1279,7 @@ class ValidationTests(unittest.TestCase):
     def test_editor_consumers_respect_effective_availability(self):
         import shutil
         import subprocess
-        nvim = shutil.which("nvim")
-        if nvim is None:
-            self.skipTest("Neovim is required for the consumer integration test")
+        nvim = self.nvim_command()
         config = self.base / "config"
         state = self.base / "state"
         data = self.base / "data"
@@ -1298,9 +1298,7 @@ class ValidationTests(unittest.TestCase):
     def test_editor_consumers_do_not_fallback_without_checked_commands(self):
         import shutil
         import subprocess
-        nvim = shutil.which("nvim")
-        if nvim is None:
-            self.skipTest("Neovim is required for the consumer integration test")
+        nvim = self.nvim_command()
         config = self.base / "config"
         state = self.base / "state"
         data = self.base / "data"
@@ -1323,9 +1321,7 @@ class ValidationTests(unittest.TestCase):
         import hashlib
         import shlex
         import subprocess
-        nvim = shutil.which("nvim")
-        if nvim is None:
-            self.skipTest("Neovim is required for the wrapper integration test")
+        nvim = self.nvim_command()
         self.config["preset"] = "custom"
         self.config["languages"]["python"]["lsp"] = True
         self.config["languages"]["json"] = {"lsp": True, "formatter": True}

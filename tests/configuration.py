@@ -324,9 +324,10 @@ class CatalogTests(unittest.TestCase):
                 Catalog(root)
 
     def test_legacy_component_defaults_match_neovim(self):
-        nvim = shutil.which("nvim")
-        if nvim is None:
-            self.skipTest("Neovim is required for the cross-language smoke test")
+        try:
+            nvim = load_app().tool_command("nvim")
+        except (OSError, RuntimeError):
+            self.skipTest("A compatible configured Neovim is required for the cross-language smoke test")
         languages = ("c", "json", "toml", "typst")
         cases = []
         for settings in ({}, {"lsp": True}, {"lsp": False},

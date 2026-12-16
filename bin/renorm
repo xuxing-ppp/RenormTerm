@@ -2051,7 +2051,13 @@ def _shell_hook_removal(record, home):
         return None, None
     path = Path(raw_path)
     action = {"path": raw_path, "shell": shell, "action": "keep", "reason": ""}
-    if not path.is_absolute() or not _valid_shell_hook_path(path, shell, home):
+    if not path.is_absolute():
+        action["reason"] = "unsafe or unrecognized startup path"
+        return action, None
+    if path.is_symlink():
+        action["reason"] = "startup file was replaced with a symlink"
+        return action, None
+    if not _valid_shell_hook_path(path, shell, home):
         action["reason"] = "unsafe or unrecognized startup path"
         return action, None
     if not path.is_file():
