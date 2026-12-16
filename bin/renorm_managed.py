@@ -535,6 +535,25 @@ def check_inactive(app, maintenance):
         raise RuntimeError("Cannot switch the application while tasks are active or unverified: " + "; ".join(blockers))
 
 
+def upgrade_root(app):
+    """Only the interrupted switch's launcher may delegate back to the old root."""
+    active, metadata = active_version(app, app.manifest())
+    if active == app.ROOT:
+        return active
+    if pending(app) and not app.STATE.is_symlink():
+        record = deployment.read_json(app.STATE, JOURNAL)
+        if (isinstance(record, dict) and record.get("old_root") == str(active)
+                and record.get("old_manifest") == fingerprint(manifest_bytes(app))
+                and record.get("artifact_id") == app.ROOT.name
+                and owned(app, app.ROOT, app.ROOT.name)
+                and link_value(app.ENTRY) == str(app.ROOT / "bin/renorm")):
+            # The active installer delegates to the manifest owner, which
+            # validates the complete journal and recovers under its normal lock.
+            deployment.verify_tree(active, metadata)
+            return active
+    raise RuntimeError("Run upgrade from the active RenormTerm installation")
+
+
 def _active_installation(app):
     current = app.manifest()
     active, _ = active_version(app, current)
@@ -935,7 +954,7 @@ def runtime_compatible(app, config, selection):
         return False
     deps = renorm_deps.Dependencies(app)
     required = deps.catalog.runtime_tools(config, "darwin" if app.host.DARWIN else "linux")
-    core = set(deps.catalog.core)
+    core = renorm_deps.platform_tools(deps.catalog.core)
     choices = selection["selected"]
     try:
         with deps.observation():
@@ -954,7 +973,7 @@ def runtime_compatible(app, config, selection):
                 except OSError:
                     return False
 
-            for name in sorted(required & set(deps.names)):
+            for name in sorted((required & set(deps.names)) | (core - deps.mason.keys())):
                 if name not in choices:
                     if name in core:
                         return False
@@ -1005,7 +1024,7 @@ def core_runtime_error(app, config, temp, records=None):
         if isinstance(records, dict):
             deps.records = json.loads(json.dumps(records))
             deps.owned_packages = None
-        for name in sorted(set(deps.catalog.core)):
+        for name in sorted(renorm_deps.platform_tools(deps.catalog.core)):
             decision = deps.resolve(name, config, probe=True, recheck=True)
             if decision["status"] != "compatible" or decision["target"] is None:
                 return f"{name}: {decision['error'] or 'target Core dependency is unavailable'}"

@@ -1809,6 +1809,26 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse(self.app.MANIFEST.exists())
         self.assertFalse(self.app.STATE.exists())
 
+    def test_uninstall_rejects_overlapping_roots_before_removal(self):
+        app = self.app
+        self.save_config()
+        custom = app.CONFIG / "custom.txt"
+        custom.write_text("keep")
+        alias = self.base / "alias"
+        alias.symlink_to(app.CONFIG.parent)
+        for changes in ({"DATA": app.CONFIG}, {"CACHE": alias / app.CONFIG.name},
+                        {"DATA": app.CONFIG / "nested/renormterm"},
+                        {"CONFIG": app.DATA / "nested/renormterm"},
+                        {"CACHE": app.STATE}, {"CONFIG": app.STATE},
+                        {"DATA": app.STATE.parent.parent},
+                        {"zellij_env": lambda make: {"ZELLIJ_SOCKET_DIR": str(app.CONFIG)}}):
+            with self.subTest(changes=changes), patch.multiple(app, **changes):
+                for keep in (True, False):
+                    with self.assertRaisesRegex(RuntimeError, "overlap"):
+                        maintenance.plan_uninstall(app, keep_config=keep)
+        self.assertEqual(custom.read_text(), "keep")
+        self.assertTrue(renorm_config.config_path(app).is_file())
+
     def test_uninstall_dry_run_reports_shell_hook_removal_status(self):
         self.save_config()
         bashrc = self.app.HOME / ".bashrc"

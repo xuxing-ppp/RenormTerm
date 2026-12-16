@@ -3687,7 +3687,25 @@ def _uninstall_state_items(app):
     return items
 
 
+def _check_uninstall_roots(app):
+    """Keep recursive removal separate from configuration and journal storage."""
+    sockets = Path(app.zellij_env(False)["ZELLIJ_SOCKET_DIR"])
+    roots = [app.CONFIG, app.STATE, app.DATA, app.CACHE, renorm_managed.store(app)]
+    if sockets not in (app.CACHE, app.DATA):
+        roots.append(sockets)
+    resolved = sorted((path.resolve() for path in roots), key=lambda path: len(path.parts))
+    for index, path in enumerate(resolved):
+        for other in resolved[:index]:
+            # Compare directory identities too, including differently cased
+            # ancestors on a case-insensitive filesystem.
+            ancestor = Path(*path.parts[:len(other.parts)])
+            if ancestor == other or (ancestor.exists() and other.exists() and ancestor.samefile(other)):
+                raise RuntimeError(f"Uninstall paths overlap: {path} and {other}")
+    return sockets
+
+
 def plan_uninstall(app, keep_config=False):
+    sockets = _check_uninstall_roots(app)
     deps = renorm_deps.Dependencies(app)
     current = app.manifest() if hasattr(app, "manifest") else {}
     deployment = renorm_deployment.inspect(app, current)
@@ -3710,7 +3728,6 @@ def plan_uninstall(app, keep_config=False):
         items.append(_clean_item("runtime", app.DATA, "Private runtime and editor data"))
     if app.CACHE.is_dir() and not app.CACHE.is_symlink():
         items.append(_clean_item("cache", app.CACHE, "Caches and compiled Lua"))
-    sockets = Path(app.zellij_env(False)["ZELLIJ_SOCKET_DIR"])
     if (sockets.is_dir() and not sockets.is_symlink()
             and sockets != app.CACHE and sockets != app.DATA):
         items.append(_clean_item("cache", sockets, "Zellij runtime sockets"))
@@ -3768,6 +3785,7 @@ def print_uninstall(plan, dry_run=True):
 
 
 def apply_uninstall(app, plan, dry_run=False):
+    _check_uninstall_roots(app)
     deps = renorm_deps.Dependencies(app)
     if plan["blockers"]:
         raise RuntimeError("; ".join(plan["blockers"]))
@@ -3834,7 +3852,8 @@ def apply_uninstall(app, plan, dry_run=False):
 
 
 def uninstall(app, dry_run, keep_config=False, yes=False):
-    if not dry_run:
+    if not dry_run and os.path.lexists(_clean_journal(app)):
+        _check_uninstall_roots(app)
         _recover_clean(app)
     plan = plan_uninstall(app, keep_config)
     print_uninstall(plan, dry_run)

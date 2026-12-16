@@ -992,9 +992,11 @@ def _dependency_plan(deps, options, refresh):
                 pending.append(name)
     required = ((required | repair_names | changed_policy | runtime_prerequisites)
                 - excluded_names) - removed_dependencies
-    required_names = {name for name in required if name in deps.names}
     if getattr(options, "application_upgrade", False):
-        required_names |= {name for name in required if name not in deps.mason}
+        required = renorm_deps.platform_tools(required)
+        required_names = required - deps.mason.keys()
+    else:
+        required_names = {name for name in required if name in deps.names}
     mason_names = sorted({name for name in required if name in deps.mason})
 
     scope = None
@@ -2829,12 +2831,10 @@ def main():
         parser.add_argument("--interactive", action="store_true")
         options = parser.parse_args(args)
         app = sys.modules[__name__]
-        active, _ = renorm_managed.active_version(app, manifest())
-        if active != ROOT:
-            raise RuntimeError("Run upgrade from the active RenormTerm installation")
+        active = renorm_managed.upgrade_root(app)
         env = os.environ.copy()
         env["RENORM_BOOTSTRAP_PYTHON"] = sys.executable
-        execute("/bin/sh", ROOT / "install.sh", "--upgrade", *args, env=env)
+        execute("/bin/sh", active / "install.sh", "--upgrade", *args, env=env)
     if action in ("install", "deploy", "clean", "uninstall"):
         descriptions = {
             "deploy": "Deploy a verified unpacked application into managed storage.",

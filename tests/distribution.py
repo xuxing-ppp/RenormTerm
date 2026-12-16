@@ -1444,6 +1444,52 @@ esac
             json.dumps(selection, indent=2) + "\n")
         return path
 
+    def test_upgrade_uses_platform_core_from_production_catalog(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        config = app.renorm_config.Catalog(app.ROOT).default_config()
+        config["features"] = dict.fromkeys(config["features"], False)
+        config["languages"] = {name: dict.fromkeys(roles, False)
+                               for name, roles in config["languages"].items()}
+        expected = {"nvim", "zellij", "rg", "fd", "git"}
+        if not app.host.DARWIN:
+            expected.update(("gio", "systemctl", "systemd-run"))
+        tools = Path(env["HOME"]) / "tools"
+        tools.mkdir()
+        for name in expected:
+            (tools / name).touch(mode=0o700)
+        config["dependencies"]["overrides"] = dict.fromkeys(expected, "shared")
+        options = maintenance._install_options(config, dry_run=True)
+        options.application_upgrade = True
+        options.application_base_config = config
+        checked = set()
+
+        def evidence(deps, name, path, **kwargs):
+            checked.add(name)
+            self.assertEqual(path, tools / name)
+            return {"ok": True, "version": "fixture", "error": ""}
+
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(app.renorm_deps.Dependencies, "public_path", return_value=[tools]), \
+                patch.object(app.renorm_deps.Dependencies, "candidate_evidence", evidence):
+            _, selected, _, _ = app.dependency_plan(options)
+            self.assertEqual(set(selected), expected)
+            self.assertFalse(options.plan_blockers)
+            runtime = app.RUNTIME_DATA
+            runtime.mkdir(parents=True)
+            choices = {name: str(path) for name, path in selected.items()}
+            selection = {"schema": 3, "selected": choices, "verified": {}, "releases": {}}
+            app.renorm_deps.write_selection(runtime, choices, selection)
+            checked.clear()
+            self.assertIsNone(managed.core_runtime_error(app, config, app.DATA))
+            self.assertEqual(checked, expected)
+            checked.clear()
+            with patch.object(app.renorm_deps.Dependencies, "check", return_value=("ok", "")):
+                self.assertTrue(managed.runtime_compatible(app, config, selection))
+            self.assertEqual(checked, expected)
+            (runtime / "commands/git").unlink()
+            self.assertIn("git", managed.core_runtime_error(app, config, app.DATA))
+
     def test_application_upgrade_installs_added_core_private_and_reuses_shared(self):
         env = self.isolated()
         old_archive = self.build_edited_artifact(
@@ -2591,6 +2637,50 @@ esac
                                              self.managed_options(dry_run=True))
             self.assertEqual(self.persistent_snapshot(env), before)
 
+    def test_installed_upgrade_recovers_after_launcher_switch(self):
+        env = self.isolated()
+        original = self.build_edited_artifact("pending-old", self.minimal_runtime_edits())
+        candidate = self.build_edited_artifact("pending-new", self.minimal_runtime_edits({
+            "config/tmux.conf": "# pending upgrade\n"}))
+        app = self.install_minimal_deployment(env, original)
+        current = app.manifest()
+        metadata = self.artifact_metadata(candidate)
+        root = managed.stage(app, self.extract_artifact(candidate), metadata, dry_run=False)
+        targets = app.paths(root)
+        info = dict(current, root=str(root), artifact_id=metadata["artifact_id"],
+                    links={str(path): str(dest) for path, dest in targets.items()})
+        replace = app.replace_file
+
+        def interrupt(path, data, mode):
+            if path == app.MANIFEST:
+                raise OSError("interrupted before commit")
+            replace(path, data, mode)
+
+        with patch.object(app, "replace_file", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted before commit"):
+                managed.activate(app, current, targets, deployment.canonical(info),
+                                 app.RollbackStack(), managed=True)
+        self.assertEqual(app.ENTRY.resolve(), root / "bin/renorm")
+        self.assertEqual(app.manifest(), current)
+        journal = app.STATE / managed.JOURNAL
+        saved = journal.read_bytes()
+        journal.write_text(json.dumps(dict(json.loads(saved), old_manifest="0" * 64)))
+        rejected = self.run_active_cli(env, "manage", "upgrade", "--archive", candidate, "--yes")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("active RenormTerm installation", rejected.stderr)
+        self.assertEqual(app.manifest(), current)
+        journal.write_bytes(saved)
+        before = self.persistent_snapshot(env)
+        dry = self.run_active_cli(env, "manage", "upgrade", "--archive", candidate, "--dry-run")
+        self.assertNotEqual(dry.returncode, 0)
+        self.assertEqual(self.persistent_snapshot(env), before)
+        retry = self.run_active_cli(env, "manage", "upgrade", "--archive", candidate, "--yes")
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertFalse(managed.pending(app))
+        self.assertEqual(app.manifest()["root"], str(root))
+        self.assertEqual({path: path.readlink() for path in targets}, targets)
+        self.assertFalse(Path(current["root"]).exists())
+
     def test_expected_root_allows_pending_activation_recovery(self):
         env = self.isolated()
         app = self.load_app(env)
@@ -2737,6 +2827,14 @@ esac
         shared.parent.mkdir()
         shared.write_text("shared")
         before = self.persistent_snapshot(env)
+
+        overlap = dict(env, XDG_CACHE_HOME=env["XDG_CONFIG_HOME"])
+        for flags in (("--dry-run",), ("--yes",), ("--keep-config", "--yes")):
+            blocked = self.run_active_cli(overlap, "manage", "uninstall", *flags)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("overlap", blocked.stderr)
+            self.assertEqual(self.persistent_snapshot(env), before)
+            self.assertTrue(app.ENTRY.is_symlink())
 
         dry = self.run_active_cli(env, "manage", "uninstall", "--dry-run",
                                   "--keep-config")

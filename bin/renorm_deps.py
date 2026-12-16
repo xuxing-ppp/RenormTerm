@@ -26,6 +26,11 @@ from renorm_test import Frontend
 DEPENDENCY_SCHEMA_VERSION = 3
 
 
+def platform_tools(names):
+    """Exclude Linux integrations and the viewer provided by AppKit on Darwin."""
+    return set(names) - ({"gio", "systemctl", "systemd-run", "timg"} if host.DARWIN else set())
+
+
 def require_current_schema(app):
     import renorm_config
     try:
@@ -188,8 +193,7 @@ class Dependencies:
                 self.packages.update(dict.fromkeys(names, package))
         self.brew = {}
         if host.DARWIN:
-            self.packages = {name: None for name in self.packages
-                             if name not in ("gio", "systemctl", "systemd-run", "timg")}
+            self.packages = dict.fromkeys(platform_tools(self.packages))
             self.libraries = {"utf8proc": host.utf8proc()}
             self.brew = {
                 "tmux": "tmux", "utf8proc": "utf8proc", "node": "node", "npm": "node",
@@ -198,7 +202,7 @@ class Dependencies:
                 "pandoc": "pandoc", "typst": "typst", "tree-sitter": "tree-sitter",
                 "zellij": "zellij",
             }
-        self.names = sorted((self.packages.keys() | self.requirements.keys()) - ({"timg"} if host.DARWIN else set()))
+        self.names = sorted(platform_tools(self.packages.keys() | self.requirements.keys()))
         self.receipt = app.STATE / "dependencies.json"
         self.records = app.Manager.read_json(self.receipt) or {"apt": {}, "files": {}, "transactions": []}
         self.base_path = self.public_path()
