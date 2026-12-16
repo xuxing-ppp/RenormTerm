@@ -2042,31 +2042,61 @@ def install_shell_hooks(rollback, current=None):
     return records
 
 
+def _shell_hook_removal(record, home):
+    if not isinstance(record, dict):
+        return None, None
+    shell = record.get("shell") or "bash"
+    raw_path = record.get("path")
+    if shell not in SHELL_HOOK_BLOCKS or not isinstance(raw_path, str):
+        return None, None
+    path = Path(raw_path)
+    action = {"path": raw_path, "shell": shell, "action": "keep", "reason": ""}
+    if not path.is_absolute() or not _valid_shell_hook_path(path, shell, home):
+        action["reason"] = "unsafe or unrecognized startup path"
+        return action, None
+    if not path.is_file():
+        action["reason"] = "startup file is missing"
+        return action, None
+    try:
+        data = path.read_bytes()
+    except OSError:
+        action["reason"] = "startup file is not readable"
+        return action, None
+    state, block = _inspect_shell_hook(data, shell)
+    if state != "exact" or block is None:
+        action["reason"] = ("hook was modified or duplicated"
+                            if state in ("modified", "conflict") else "hook is no longer present")
+        return action, None
+    start = data.find(block)
+    if start < 0 or (start and data[start - 1:start] != b"\n"):
+        action["reason"] = "hook is not a standalone block"
+        return action, None
+    end = start + len(block)
+    if (record.get("separator") and end == len(data) and start
+            and not data[:start - 1].endswith(b"\n")):
+        start -= 1
+    action.update(path=str(path), action="remove", reason="unchanged installer hook")
+    return action, (path, record, data, start, end)
+
+
+def shell_hook_removal_plan(records):
+    home = Path(HOME)
+    actions = []
+    for record in records or ():
+        action, _details = _shell_hook_removal(record, home)
+        if action is not None:
+            actions.append(action)
+    return actions
+
+
 def remove_shell_hooks(records, dry_run=False):
     home = Path(HOME)
     for record in records or ():
-        if not isinstance(record, dict):
+        action, details = _shell_hook_removal(record, home)
+        if action is None or action["action"] != "remove":
             continue
-        shell = record.get("shell") or "bash"
-        if shell not in SHELL_HOOK_BLOCKS or not isinstance(record.get("path"), str):
-            continue
-        path = Path(record["path"])
-        if not path.is_absolute() or not _valid_shell_hook_path(path, shell, home):
-            continue
-        if not path.is_file():
-            continue
-        data = path.read_bytes()
-        state, block = _inspect_shell_hook(data, shell)
-        if state != "exact" or block is None:
-            continue
-        start = data.find(block)
-        if start < 0 or (start and data[start - 1:start] != b"\n"):
-            continue
-        end = start + len(block)
-        if (record.get("separator") and end == len(data) and start
-                and not data[:start - 1].endswith(b"\n")):
-            start -= 1
-        print(f"Remove RenormTerm {shell.title()} hook from {path}")
+        path, record, data, start, end = details
+        print(f"Remove RenormTerm {action['shell'].title()} hook from {path}")
         if not dry_run:
             remaining = data[:start] + data[end:]
             if not remaining and record.get("created"):
@@ -2780,9 +2810,10 @@ def main():
         epilogs = {
             "uninstall": (
                 "By default removes the application, private runtime, cache, state,\n"
-                "recovery data, configuration, deployment links and installer-managed\n"
-                "shell hooks. --keep-config preserves user configuration. Save work\n"
-                "and stop projects before uninstalling."),
+                "recovery data, RenormTerm-managed configuration, deployment links and\n"
+                "installer-managed shell hooks. Unknown user files are retained.\n"
+                "--keep-config preserves user configuration. Save work and stop projects\n"
+                "before uninstalling."),
         }
         parser = argparse.ArgumentParser(prog=f"renorm manage {action}",
                                          description=descriptions[action],
@@ -2799,7 +2830,7 @@ def main():
                                 help="confirm explicit Mason removal from a script")
         if action == "uninstall":
             parser.add_argument("--keep-config", action="store_true",
-                                help="preserve user configuration files")
+                                help="preserve user configuration; unknown user files are always retained")
             parser.add_argument("--yes", action="store_true",
                                 help="confirm uninstall without prompting")
         if action == "deploy":

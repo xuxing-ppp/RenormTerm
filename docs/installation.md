@@ -257,6 +257,21 @@ every version needed for recovery; interrupted activation recovery uses the
 manifest and journal before any cleanup. A failed switch automatically rolls
 back to the previous application and runtime inside the same transaction.
 
+Application Upgrade and `scripts/deploy-local.sh` preserve the existing shell
+hook ownership records and startup files; the target application does not take
+over the switch or rewrite external shell files. When upgrading an older
+managed deployment that recorded only the legacy Bash hook, run the ordinary
+installation entry once from the new active version to refresh shell
+integration:
+
+```sh
+renorm manage install
+```
+
+This replaces an unchanged legacy Bash hook with the guarded unified hook and
+adds the Zsh hook where applicable. Use `--pilot` to leave external shell files
+unchanged. No separate migration step is required.
+
 Installed Private packages whose release pin or content changed can be refreshed
 through **Redeploy** in Package Detail. Redeploy uses the existing package
 repair planner and scoped runtime transaction; it preserves configured
@@ -697,11 +712,17 @@ terminal.
 
 Default uninstall removes the RenormTerm-managed Application, Private Runtime,
 Cache, State, Configuration, Recovery records, Dependency Metadata, deployment
-links and installer-owned shell hooks. `--keep-config` preserves genuine user
-configuration and custom content, including `config.json`, `settings.json` and
-`local.lua`, while still removing generated files such as deployment links and
-lock files, managed runtime data, state, recovery records and installer-owned
-shell hooks.
+links and installer-owned shell hooks. RenormTerm-managed configuration means
+recognized files such as `config.json`, `settings.json`, `local.lua`, legacy
+preference files (`menu-theme`, `tab-icons`, `file-tabs`) and generated lock
+files. Unknown files in the configuration directory are retained even on
+default uninstall.
+
+`--keep-config` preserves genuine user configuration and custom content,
+including `config.json`, `settings.json`, `local.lua` and unknown user files,
+while still removing generated files such as deployment links and
+`settings.lock`, managed runtime data, state, recovery records and
+installer-owned shell hooks.
 
 Verified managed application versions are removed only while their contents
 match the recorded artifact. Empty `renormterm-app` and
@@ -712,6 +733,11 @@ outside RenormTerm. If the deployment link is already gone after an interrupted
 uninstall, run `manage clean` from a trusted checkout or another RenormTerm
 copy with the same HOME and XDG paths, or invoke the still-present managed
 `bin/renorm manage uninstall` to retry the final removal.
+
+Uninstall dry-run reports each recorded shell hook accurately: unchanged
+installer-owned hooks are shown as removed, while hooks that were modified,
+duplicated, missing or otherwise unsafe to touch are shown as kept with the
+reason.
 
 Uninstall never removes Shared software, user project files, Git repositories
 or external files with unknown ownership; remove Shared software with its own

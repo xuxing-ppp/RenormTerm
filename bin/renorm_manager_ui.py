@@ -2067,9 +2067,10 @@ class ManagerUI:
             self._block("blank"),
             self._block("text", text="Uninstall", role="title"),
             self._block("note", text="Default uninstall removes the application, private "
-                                     "runtime, cache, state, recovery data, configuration, "
-                                     "deployment links and shell hooks. --keep-config preserves "
-                                     "user configuration."),
+                                     "runtime, cache, state, recovery data, RenormTerm-managed "
+                                     "configuration, deployment links and shell hooks; unknown "
+                                     "user files are retained. --keep-config preserves user "
+                                     "configuration."),
             self._block("text", text="  renorm manage uninstall"),
             self._block("text", text="  renorm manage uninstall --keep-config"),
             self._block("note", text="Both commands support --dry-run. Remove individual "

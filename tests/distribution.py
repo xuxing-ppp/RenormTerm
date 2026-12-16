@@ -1505,6 +1505,96 @@ esac
                                      (json.dumps(config, indent=2) + "\n").encode() if commit else before_config)
                     self.assertFalse(list(app.DATA.glob(".candidate-*")))
 
+    def test_existing_managed_upgrade_preserves_hooks_until_install_refreshes(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True), patch.object(managed, "check_inactive"):
+            self.lifecycle_fixture(app)
+            manifest = app.manifest()
+            manifest.pop("shell_hooks", None)
+            bashrc = app.HOME / ".bashrc"
+            bashrc.parent.mkdir(parents=True, exist_ok=True)
+            bashrc.write_bytes(b"# user bash\n" + app.LEGACY_BASH_HOOK)
+            zshrc = app.HOME / ".zshrc"
+            zshrc.write_bytes(b"# user zsh\n")
+            manifest["bash_hook"] = {
+                "path": str(bashrc.resolve()), "separator": False, "created": False}
+            app.replace_file(app.MANIFEST, deployment.canonical(manifest), 0o600)
+            target = self.altered_artifact("legacy-hook-upgrade", "config/tmux.conf")
+            with managed.using_root(app, Path(app.manifest()["root"])), \
+                    patch.object(app, "runtime_repairs", return_value={}), \
+                    patch.object(managed, "runtime_compatible", return_value=True):
+                managed.upgrade_artifact(app, target, self.managed_options())
+            switched = app.manifest()
+            self.assertEqual(switched["bash_hook"], manifest["bash_hook"])
+            self.assertNotIn("shell_hooks", switched)
+            self.assertFalse((app.HOME / ".profile").exists())
+            self.assertEqual(bashrc.read_bytes(), b"# user bash\n" + app.LEGACY_BASH_HOOK)
+            self.assertEqual(zshrc.read_bytes(), b"# user zsh\n")
+
+            options = self.managed_options(pilot=False)
+            with managed.using_root(app, Path(switched["root"])), \
+                    patch.object(app, "dependency_plan", return_value=(None, {}, {}, {})), \
+                    patch.object(app, "setup_runtime", return_value=None):
+                with app.renorm_maintenance.locked(app):
+                    app.renorm_maintenance.install(app, options)
+            refreshed = app.manifest()
+            self.assertNotIn("bash_hook", refreshed)
+            hooks = {item["path"] for item in refreshed["shell_hooks"]}
+            self.assertIn(str(bashrc.resolve()), hooks)
+            self.assertIn(str(zshrc.resolve()), hooks)
+            self.assertEqual(bashrc.read_bytes(), b"# user bash\n" + app.BASH_HOOK)
+            self.assertEqual(zshrc.read_bytes(), b"# user zsh\n" + app.ZSH_HOOK)
+
+    def test_zdotdir_change_fails_safe_during_shell_hook_recovery(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        with patch.dict(os.environ, env, clear=True), patch.object(managed, "check_inactive"):
+            self.lifecycle_fixture(app)
+            current = app.manifest()
+            target = self.altered_artifact("zdotdir-recovery", "config/tmux.conf")
+            metadata = deployment.artifact_metadata(
+                deployment.read_json(target, deployment.ARTIFACT))
+            root = managed.stage(app, target, metadata, dry_run=False)
+            targets = app.paths(root)
+            info = dict(current, root=str(root), artifact_id=metadata["artifact_id"],
+                        links={str(path): str(dest) for path, dest in targets.items()})
+            zdot_a = self.base / "zdot-a"
+            zdot_b = self.base / "zdot-b"
+            zdot_a.mkdir()
+            zdot_b.mkdir()
+            zsh_b = zdot_b / ".zshrc"
+            zsh_b.write_bytes(b"user-b\n")
+            zsh_a = zdot_a / ".zshrc"
+            replace = app.replace_file
+
+            def interrupt_manifest(path, data, mode):
+                if path == app.MANIFEST:
+                    raise OSError("manifest write interrupted")
+                replace(path, data, mode)
+
+            with patch.dict(os.environ, {"ZDOTDIR": str(zdot_a)}):
+                entry = managed.activation_file(app, "shell_zshrc", app.ZSH_HOOK, 0o600)
+                with patch.object(app, "replace_file", side_effect=interrupt_manifest):
+                    with self.assertRaisesRegex(OSError, "manifest write interrupted"):
+                        managed.activate(
+                            app, current, targets, deployment.canonical(info),
+                            app.RollbackStack(), managed=True, files={"shell_zshrc": entry})
+            self.assertTrue(managed.pending(app))
+            self.assertEqual(zsh_a.read_bytes(), app.ZSH_HOOK)
+            with patch.dict(os.environ, {"ZDOTDIR": str(zdot_b)}):
+                with self.assertRaisesRegex(RuntimeError, "ZDOTDIR"):
+                    managed.recover(app)
+            self.assertTrue(managed.pending(app))
+            self.assertEqual(zsh_a.read_bytes(), app.ZSH_HOOK)
+            self.assertEqual(zsh_b.read_bytes(), b"user-b\n")
+            with patch.dict(os.environ, {"ZDOTDIR": str(zdot_a)}):
+                managed.recover(app)
+            self.assertFalse(managed.pending(app))
+            self.assertFalse(zsh_a.exists())
+            self.assertEqual(app.manifest(), current)
+            self.assertEqual(zsh_b.read_bytes(), b"user-b\n")
+
     def test_runtime_reuse_checks_required_recorded_tools_without_discovery(self):
         env = self.isolated()
         app = self.load_app(env)

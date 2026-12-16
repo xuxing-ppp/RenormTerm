@@ -179,8 +179,14 @@ def activation_files(app, entries):
     validated = []
     for name, entry in entries.items():
         path = paths.get(name)
-        if (path is None or not isinstance(entry, dict) or entry.keys() != {"path", "before", "after"}
-                or entry["path"] != str(path)):
+        if (path is None or not isinstance(entry, dict)
+                or entry.keys() != {"path", "before", "after"}):
+            raise RuntimeError("Invalid application file evidence")
+        if entry["path"] != str(path):
+            if name == "shell_zshrc" and isinstance(entry["path"], str):
+                raise RuntimeError(
+                    "Shell hook activation path differs because ZDOTDIR changed; "
+                    "restore the original ZDOTDIR before continuing")
             raise RuntimeError("Invalid application file evidence")
         for state in (entry["before"], entry["after"]):
             if state is None:

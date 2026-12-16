@@ -342,9 +342,16 @@ file is created on demand. Bash login startup follows Bash's startup-file
 order; Zsh resolves `.zshrc` through `ZDOTDIR` when set. Hooks use a guard to
 avoid duplicate loading, preserve user content and manually added hooks, and
 are recorded in the deployment manifest. Legacy Bash hook ownership records
-remain readable. Uninstall removes unchanged installer-owned hooks even with
-`--keep-config`, and removes an installer-created startup file only when it
-contains no user content. `--pilot` skips all external shell startup changes.
+remain readable. Application Upgrade and local deployment preserve those hook
+records and startup files rather than running the target application's
+integration code; the ordinary `renorm manage install` entry refreshes an
+unchanged legacy Bash hook and adds Zsh integration when desired. Pending
+shell-hook activation recovery validates fixed startup paths from the current
+environment; a changed `ZDOTDIR` fails safely until the original `ZDOTDIR` is
+restored instead of trusting a path stored in the journal. Uninstall removes
+unchanged installer-owned hooks even with `--keep-config`, and removes an
+installer-created startup file only when it contains no user content.
+`--pilot` skips all external shell startup changes.
 
 ## Project status and resources
 

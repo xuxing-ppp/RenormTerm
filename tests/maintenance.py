@@ -1782,10 +1782,12 @@ class MaintenanceTests(unittest.TestCase):
         local = self.app.CONFIG / "local.lua"
         lock = self.app.CONFIG / "settings.lock"
         legacy = self.app.CONFIG / "menu-theme"
+        unknown = self.app.CONFIG / "custom.txt"
         settings.write_text('{"version": 1, "menu_theme": "light"}\n')
         local.write_text("-- user customization\n")
         lock.write_text("")
         legacy.write_text("light\n")
+        unknown.write_text("custom\n")
         link = self.app.CONFIG / "nvim"
         target = self.base / "checkout/nvim"
         target.mkdir(parents=True)
@@ -1799,12 +1801,60 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(settings.read_text(), '{"version": 1, "menu_theme": "light"}\n')
         self.assertEqual(local.read_text(), "-- user customization\n")
         self.assertEqual(legacy.read_text(), "light\n")
+        self.assertEqual(unknown.read_text(), "custom\n")
         self.assertTrue(renorm_config.config_path(self.app).is_file())
         self.assertFalse(lock.exists())
         self.assertFalse(link.is_symlink())
         self.assertFalse(runtime.exists())
         self.assertFalse(self.app.MANIFEST.exists())
         self.assertFalse(self.app.STATE.exists())
+
+    def test_uninstall_dry_run_reports_shell_hook_removal_status(self):
+        self.save_config()
+        bashrc = self.app.HOME / ".bashrc"
+        bashrc.parent.mkdir(parents=True, exist_ok=True)
+        bashrc.write_bytes(b"export USER=1\n" + self.app.BASH_HOOK)
+        zshrc = self.app.HOME / ".zshrc"
+        modified_zsh = (b"# manual\n" + self.app.ZSH_HOOK).replace(
+            b"__RENORM_SHELL_HOOK_LOADED", b"__USER_EDITED")
+        zshrc.write_bytes(modified_zsh)
+        profile = self.app.HOME / ".profile"
+        external = self.base / "external/.bashrc"
+        external.parent.mkdir(parents=True)
+        external.write_bytes(self.app.BASH_HOOK)
+        records = [
+            {"path": str(bashrc.resolve()), "shell": "bash",
+             "separator": False, "created": False},
+            {"path": str(zshrc.resolve()), "shell": "zsh",
+             "separator": False, "created": False},
+            {"path": str(profile.resolve()), "shell": "bash",
+             "separator": False, "created": False},
+            {"path": str(external.resolve()), "shell": "bash",
+             "separator": False, "created": False},
+        ]
+        self.app.MANIFEST.write_text(json.dumps({
+            "root": str(ROOT), "links": {}, "shell_hooks": records}))
+        plan = maintenance.uninstall(self.app, True)
+        output = sys.stdout.getvalue()
+        self.assertIn(f"Remove recorded Bash hook: {bashrc.resolve()}", output)
+        self.assertIn(
+            f"Keep recorded Zsh hook: {zshrc.resolve()} "
+            "(hook was modified or duplicated)", output)
+        self.assertIn(
+            f"Keep recorded Bash hook: {profile.resolve()} (startup file is missing)",
+            output)
+        self.assertIn(
+            f"Keep recorded Bash hook: {external.resolve()} "
+            "(unsafe or unrecognized startup path)", output)
+        actions = {item["path"]: item for item in plan["shell_hook_actions"]}
+        self.assertEqual(actions[str(bashrc.resolve())]["action"], "remove")
+        for path in (str(zshrc.resolve()), str(profile.resolve()), str(external.resolve())):
+            self.assertEqual(actions[path]["action"], "keep")
+        self.assertEqual(bashrc.read_bytes(), b"export USER=1\n" + self.app.BASH_HOOK)
+        maintenance.apply_uninstall(self.app, plan)
+        self.assertEqual(bashrc.read_bytes(), b"export USER=1\n")
+        self.assertEqual(zshrc.read_bytes(), modified_zsh)
+        self.assertEqual(external.read_bytes(), self.app.BASH_HOOK)
 
     def test_uninstall_blocks_manual_mason_until_removed_elsewhere(self):
         self.save_config()

@@ -3727,11 +3727,14 @@ def plan_uninstall(app, keep_config=False):
             "Manual or unverified Mason packages would be removed with the runtime: "
             + ", ".join(manual_mason) + ". Remove them outside RenormTerm first")
     hooks = app.shell_hook_records(current) if hasattr(app, "shell_hook_records") else []
+    hook_actions = (app.shell_hook_removal_plan(hooks)
+                    if hasattr(app, "shell_hook_removal_plan") else [])
     return _json({
         "kind": "uninstall", "registered": bool(current),
         "keep_config": bool(keep_config), "items": items,
         "blockers": blockers, "private": private,
         "manual_mason": manual_mason, "shell_hooks": hooks,
+        "shell_hook_actions": hook_actions,
     })
 
 
@@ -3742,8 +3745,12 @@ def print_uninstall(plan, dry_run=True):
         print(f"Remove {item['category']:8} {item['path']} ({item['size']} bytes)")
     if plan.get("keep_config"):
         print("Keep user configuration (--keep-config).")
-    for hook in plan.get("shell_hooks") or ():
-        print(f"Remove recorded {hook.get('shell', 'bash').title()} hook: {hook.get('path')}")
+    for action in plan.get("shell_hook_actions") or []:
+        label = f"recorded {action['shell'].title()} hook: {action['path']}"
+        if action["action"] == "remove":
+            print(f"Remove {label}")
+        else:
+            print(f"Keep {label} ({action['reason']})")
     if plan.get("private"):
         print("Private releases removed with the runtime: "
               + ", ".join(plan["private"]))

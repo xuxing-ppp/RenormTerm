@@ -826,6 +826,8 @@ Keep manually installed Mason packages: ruff
         self.assertTrue(any("upgrades and downgrades" in note and "--dry-run" in note
                             for note in notes))
         self.assertTrue(any("Default uninstall" in note
+                            and "RenormTerm-managed configuration" in note
+                            and "unknown user files are retained" in note
                             and "--keep-config preserves user configuration" in note
                             for note in notes))
         self.assertFalse(any(block.get("payload") for block in blocks))
