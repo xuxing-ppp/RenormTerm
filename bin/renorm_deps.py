@@ -23,7 +23,6 @@ import renorm_platform as host
 from renorm_config import Catalog
 from renorm_test import Frontend
 
-CLANGD_MINIMUM_MAJOR = 21
 DEPENDENCY_SCHEMA_VERSION = 3
 
 
@@ -1038,8 +1037,7 @@ class Dependencies:
         elif host.LINUX:
             versioned = []
             for path in Path("/usr/bin").glob("clangd-*"):
-                if ((major := path.name.removeprefix("clangd-")).isdigit()
-                        and int(major) >= CLANGD_MINIMUM_MAJOR):
+                if (major := path.name.removeprefix("clangd-")).isdigit():
                     versioned.append((int(major), path))
             yield from (path for _, path in sorted(versioned, reverse=True))
 
@@ -1060,7 +1058,7 @@ class Dependencies:
             result = probe([path, "--version"], self.env, timeout=2)
             version = next(iter(result.stdout.splitlines()), version)
             match = re.match(r"(?:(?:Apple|Ubuntu|Debian) )?clangd version (\d+)\.\d+\.\d+\b", version)
-            if result.returncode or not match or int(match[1]) < CLANGD_MINIMUM_MAJOR:
+            if result.returncode or not match:
                 return version, False
             with tempfile.TemporaryDirectory(prefix="renorm-clangd-") as folder:
                 root = Path(folder)

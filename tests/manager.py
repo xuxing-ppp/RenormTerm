@@ -2419,6 +2419,51 @@ Keep manually installed Mason packages: ruff
         self.assertIsNone(ui._inventory_key)
         self.assertEqual(ui._rows_cache, {})
 
+    def test_overview_optional_missing_and_unchecked_only_warn_when_incompatible(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        tools = {
+            "termpdf": {"ok": False, "status": "uninstalled",
+                        "error": "Private termpdf is not installed"},
+            "typst": {"ok": False, "status": "not-checked", "unverified": True,
+                      "error": "compatibility has not been checked"},
+        }
+        validation = {
+            "status": "ok", "core_errors": [], "tools": tools, "features": {},
+            "unavailable": ["feature.pdf_preview", "feature.typst_static_preview"],
+        }
+        status = {
+            "python": {}, "missing": [], "duplicates": [], "unused_private": [],
+            "mason": {"manual": []}, "validation": validation,
+        }
+        ui._status = lambda: status
+
+        def warnings():
+            return [text for _role, text in ui._attention_items()
+                    if text.startswith("Unavailable features/components")]
+
+        def overview():
+            with patch.object(ui, "_storage_blocks", return_value=[]):
+                return ui._overview_blocks()[0]
+
+        self.assertEqual(warnings(), [])
+        self.assertEqual(overview()["text"], "Runtime ready")
+        tools["termpdf"] = {"ok": False, "status": "incompatible",
+                            "error": "Private release content changed"}
+        validation["unavailable"] = ["feature.pdf_preview"]
+        self.assertEqual(warnings(), [
+            "Unavailable features/components: feature.pdf_preview"])
+        self.assertEqual(overview()["text"], "Runtime ready with attention")
+        status["missing"] = ["nvim"]
+        self.assertEqual(overview()["text"], "Runtime incomplete")
+        status["missing"] = []
+        validation.update(status="error",
+                          core_errors=["clangd: incompatible installation"])
+        self.assertIn("Dependency validation failed: clangd: incompatible installation",
+                      [text for _role, text in ui._attention_items()])
+        self.assertEqual(overview()["text"], "Runtime ready with attention")
+
     def test_overview_duplicate_attention_requires_two_compatible_candidates(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)

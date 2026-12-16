@@ -845,6 +845,7 @@ class DependencyTests(unittest.TestCase):
         old = self.tool(self.public / "clangd", "clangd version 20.1.0")
         good = self.tool(self.home / "system/clangd-22", "Ubuntu clangd version 22.1.0")
         older = self.tool(self.home / "system/clangd-21", "clangd version 21.1.0")
+        legacy = self.tool(self.home / "system/clangd-19", "clangd version 19.1.0")
         private = self.mason_binary("clangd", "clangd version 23.1.0")
         self.own_mason("clangd", "23.1.0")
         self.deps.base_path = []
@@ -867,10 +868,32 @@ class DependencyTests(unittest.TestCase):
             self.assertEqual(self.deps.mason_provider("clangd", "shared")["target"], str(good))
             self.assertEqual(self.deps.mason_provider("clangd", "private")["provider"], "private")
             self.assertEqual(self.deps.resolve("clangd", policy="shared")["target"], good)
-            self.assertFalse(self.deps.candidate_evidence("clangd", old)["ok"])
+            self.assertTrue(self.deps.candidate_evidence("clangd", old)["ok"])
             self.assertEqual(self.deps.mason_presence("clangd")["private"], private)
+            with patch.object(Path, "glob", return_value=[legacy]):
+                self.assertEqual(list(self.deps._clangd_paths([])), [legacy])
         self.assertGreaterEqual(sum(binary == good for binary, _ in calls), 1)
         self.assertFalse(any(binary == older for binary, _ in calls))
+
+    def test_tree_sitter_uses_abi_interface_without_version_floor(self):
+        compatible = self.home / "tree-sitter-old"
+        compatible.write_text(
+            "#!/bin/sh\ncase \"$1\" in\n"
+            "  --version) printf '%s\\n' 'tree-sitter 0.25.0' ;;\n"
+            "  generate) printf '%s\\n' '      --abi <VERSION>' ;;\n"
+            "esac\n")
+        compatible.chmod(0o755)
+        incompatible = self.home / "tree-sitter-no-abi"
+        incompatible.write_text(
+            "#!/bin/sh\ncase \"$1\" in\n"
+            "  --version) printf '%s\\n' 'tree-sitter 0.25.0' ;;\n"
+            "  generate) printf '%s\\n' '      --output <DIRECTORY>' ;;\n"
+            "esac\n")
+        incompatible.chmod(0o755)
+        self.assertEqual(self.deps.check("tree-sitter", compatible), ("tree-sitter 0.25.0", ""))
+        version, error = self.deps.check("tree-sitter", incompatible)
+        self.assertEqual(version, "tree-sitter 0.25.0")
+        self.assertIn("--abi", error)
 
     def test_clangd_rejects_an_unproven_candidate_and_rechecks_next_request(self):
 

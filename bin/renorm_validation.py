@@ -985,14 +985,19 @@ def _startup_item_reportable(catalog, config, status, item, seen=None):
         for required in catalog.component_requires(language, role))
 
 
+def startup_unavailable_items(catalog, config, status):
+    """Return only actionable unavailable items for startup and Overview."""
+    return [
+        item for item in status.get("unavailable") or []
+        if _startup_item_reportable(catalog, config, status, item)
+    ]
+
+
 def startup_unavailable_lines(catalog, config, status):
     """Return only actionable unavailable items for automatic startup output."""
     filtered = {
         **status,
-        "unavailable": [
-            item for item in status.get("unavailable") or []
-            if _startup_item_reportable(catalog, config, status, item)
-        ],
+        "unavailable": startup_unavailable_items(catalog, config, status),
     }
     return unavailable_lines(catalog, config, filtered)
 

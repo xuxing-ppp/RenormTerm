@@ -1502,6 +1502,132 @@ esac
                 self.upgrade_target(app, new_archive)
         self.assertEqual(self.persistent_snapshot(env), snapshot)
 
+    def test_application_upgrade_rejects_incompatible_core_shared_with_historical_selected(self):
+        import renorm_deps
+        env = self.isolated()
+        compatibility = json.loads(
+            (self.checkout / "deps/compatibility.json").read_text())
+        old_edits = self.minimal_dependency_edits(
+            core=["legacy-shared"], apt=["legacy-shared"])
+        compatibility["legacy-shared"] = {"version": "--version", "minimum": "1.0"}
+        old_edits["deps/compatibility.json"] = json.dumps(compatibility, indent=2) + "\n"
+        old_archive = self.build_edited_artifact("deps-old-compatible-shared", old_edits)
+        app = self.upgrade_fake_app(env, old_archive)
+        shared_bin = self.base / "shared-compat-bin"
+        shared_bin.mkdir()
+        shared = shared_bin / "legacy-shared"
+        shared.write_text("#!/bin/sh\nprintf '%s\\n' 'legacy-shared 1.0'\n")
+        shared.chmod(0o755)
+        selection = app.Manager.read_json(app.RUNTIME_DATA / "dependencies.json")
+        selection["selected"]["legacy-shared"] = str(shared)
+        (app.RUNTIME_DATA / "dependencies.json").write_text(
+            json.dumps(selection, indent=2) + "\n")
+        wrapper = app.RUNTIME_DATA / "commands/legacy-shared"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text(renorm_deps.command_script("legacy-shared", str(shared)))
+        wrapper.chmod(0o755)
+        new_edits = self.minimal_dependency_edits(
+            core=["legacy-shared"], apt=["legacy-shared"])
+        compatibility["legacy-shared"] = {"version": "--version", "minimum": "2.0"}
+        new_edits["deps/compatibility.json"] = json.dumps(compatibility, indent=2) + "\n"
+        new_archive = self.build_edited_artifact(
+            "deps-new-incompatible-shared", new_edits)
+        with patch.dict(os.environ, {"PATH": f"{shared_bin}:{env['PATH']}"}):
+            config = app.renorm_config.load(
+                app, app.renorm_config.Catalog(app.ROOT))
+            self.assertEqual(
+                app.renorm_deps.Dependencies(app).resolve(
+                    "legacy-shared", config, probe=True)["status"],
+                "compatible")
+            manifest = app.MANIFEST.read_bytes()
+            config_before = (app.CONFIG / "config.json").read_bytes()
+            selection_before = (app.RUNTIME_DATA / "dependencies.json").read_bytes()
+            with self.assertRaisesRegex(RuntimeError, "legacy-shared"):
+                self.upgrade_target(app, new_archive)
+            self.assertEqual(app.MANIFEST.read_bytes(), manifest)
+            self.assertEqual((app.CONFIG / "config.json").read_bytes(), config_before)
+            self.assertEqual((app.RUNTIME_DATA / "dependencies.json").read_bytes(),
+                             selection_before)
+            self.assertTrue(shared.is_file())
+            self.assertTrue(wrapper.is_file())
+
+    def test_application_upgrade_preserves_valid_optional_and_drops_missing_selection(self):
+        env = self.isolated()
+        old_archive = self.build_edited_artifact(
+            "deps-old-optional-selection",
+            self.minimal_dependency_edits(
+                features=[
+                    {"id": "legacy_optional", "name": "Legacy Optional",
+                     "tools": ["legacy-opt", "missing-opt"],
+                     "platforms": ["linux", "darwin"]},
+                    {"id": "new_optional_marker", "name": "New Optional Marker",
+                     "tools": [], "platforms": ["linux", "darwin"]},
+                ]))
+        app = self.upgrade_fake_app(env, old_archive)
+        optional_bin = self.base / "optional-bin"
+        optional_bin.mkdir()
+        optional = optional_bin / "legacy-opt"
+        optional.write_text("#!/bin/sh\nprintf '%s\\n' 'legacy-opt 1.0'\n")
+        optional.chmod(0o755)
+        selection = app.Manager.read_json(app.RUNTIME_DATA / "dependencies.json")
+        selection["selected"]["legacy-opt"] = str(optional)
+        selection["selected"]["missing-opt"] = str(optional_bin / "missing-opt")
+        (app.RUNTIME_DATA / "dependencies.json").write_text(
+            json.dumps(selection, indent=2) + "\n")
+        new_archive = self.build_edited_artifact(
+            "deps-new-optional-selection",
+            self.minimal_dependency_edits(
+                features=[
+                    {"id": "legacy_optional", "name": "Legacy Optional",
+                     "tools": ["legacy-opt", "missing-opt"],
+                     "platforms": ["linux", "darwin"]},
+                    {"id": "new_optional_marker", "name": "New Optional Marker",
+                     "tools": [], "platforms": ["linux", "darwin"]},
+                    {"id": "added_optional_marker", "name": "Added Optional",
+                     "tools": [], "platforms": ["linux", "darwin"]},
+                ]))
+        with patch.dict(os.environ, {"PATH": f"{optional_bin}:{env['PATH']}"}):
+            self.upgrade_target(app, new_archive)
+        selection = json.loads((app.RUNTIME_DATA / "dependencies.json").read_text())
+        self.assertEqual(selection["selected"]["legacy-opt"], str(optional))
+        self.assertNotIn("missing-opt", selection["selected"])
+
+    def test_application_upgrade_rejects_incompatible_staged_core_before_commit(self):
+        env = self.isolated()
+        old_archive = self.build_edited_artifact(
+            "deps-old-staged-core", self.minimal_dependency_edits())
+        app = self.upgrade_fake_app(env, old_archive)
+        release = {"name": "legacy-core",
+                   "url": "https://example.invalid/legacy-core.tar.gz",
+                   "sha256": "5" * 64, "members": ["legacy-core"]}
+        compatibility = json.loads(
+            (self.checkout / "deps/compatibility.json").read_text())
+        compatibility["legacy-core"] = {"version": "--version", "minimum": "2.0"}
+        new_edits = self.minimal_dependency_edits(
+            core=["legacy-core"], releases=[release], apt=["legacy-core"])
+        new_edits["deps/compatibility.json"] = json.dumps(compatibility, indent=2) + "\n"
+        new_archive = self.build_edited_artifact(
+            "deps-new-staged-core", new_edits)
+        def unpack(deps, name, target, archive=None):
+            target.mkdir(parents=True)
+            path = target / name
+            path.write_text("#!/bin/sh\nprintf '%s\\n' 'legacy-core 1.0'\n")
+            path.chmod(0o755)
+            return path
+        manifest = app.MANIFEST.read_bytes()
+        config_before = (app.CONFIG / "config.json").read_bytes()
+        selection_before = (app.RUNTIME_DATA / "dependencies.json").read_bytes()
+        with patch.object(app.renorm_deps.Dependencies, "unpack", unpack):
+            with self.assertRaisesRegex(
+                    RuntimeError, "Target Core dependencies are not compatible after staging"):
+                self.upgrade_target(app, new_archive)
+        self.assertEqual(app.MANIFEST.read_bytes(), manifest)
+        self.assertEqual((app.CONFIG / "config.json").read_bytes(), config_before)
+        self.assertEqual((app.RUNTIME_DATA / "dependencies.json").read_bytes(),
+                         selection_before)
+        self.assertFalse((app.RUNTIME_DATA / "tools/legacy-core").exists())
+        self.assertFalse(managed.pending(app))
+
     def test_application_upgrade_does_not_install_added_optional_dependencies(self):
         env = self.isolated()
         old_archive = self.build_edited_artifact(

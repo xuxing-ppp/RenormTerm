@@ -992,6 +992,41 @@ def runtime_compatible(app, config, selection):
     return True
 
 
+def core_runtime_error(app, config, temp, records=None):
+    """Verify every target Core dependency and binding in a staged runtime."""
+    import renorm_deps
+    import renorm_validation
+
+    live = app.RUNTIME_DATA
+    runtime = Path(temp) / "runtime"
+    app.RUNTIME_DATA = runtime
+    try:
+        deps = renorm_deps.Dependencies(app)
+        if isinstance(records, dict):
+            deps.records = json.loads(json.dumps(records))
+            deps.owned_packages = None
+        for name in sorted(set(deps.catalog.core)):
+            decision = deps.resolve(name, config, probe=True, recheck=True)
+            if decision["status"] != "compatible" or decision["target"] is None:
+                return f"{name}: {decision['error'] or 'target Core dependency is unavailable'}"
+            target = decision["target"]
+            aliases = None
+            if name in deps.mason:
+                aliases = renorm_deps.mason_wrapper_aliases(
+                    deps, {name: deps.encode(Path(target))}, runtime)
+            ok, _applied, error = renorm_validation.binding_state(
+                deps, name, target, aliases=aliases, primary=name not in deps.mason)
+            if not ok:
+                return f"{name}: target Core execution binding is invalid: {error}"
+        for library in deps.libraries.values():
+            ctypes.CDLL(library)
+        return None
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        return f"Could not verify target Core dependencies: {error}"
+    finally:
+        app.RUNTIME_DATA = live
+
+
 def cleanup_dependency_records(deps, cleanup):
     """Remove obsolete internal records without touching external software."""
     removed = set(cleanup.get("removed") or ())
@@ -1090,14 +1125,6 @@ def change_version(app, current, source, metadata, options, maintenance):
                 settings.mason_selection = mason_selection
                 for name in removed_set:
                     selected.pop(name, None)
-                saved = deps.saved()
-                required = deps.catalog.runtime_tools(
-                    config, "darwin" if app.host.DARWIN else "linux")
-                for name, value in saved.get("selected", {}).items():
-                    if (name in required or name in removed_set
-                            or not isinstance(value, str)):
-                        continue
-                    selected.setdefault(name, app.RUNTIME_DATA / value)
                 before = mason_before_upgrade(app, deps, mason_selection)
                 runtime_plan = deps, selected, actions, policy, mason_selection, before, cleanup
             else:
@@ -1134,6 +1161,13 @@ def change_version(app, current, source, metadata, options, maintenance):
                     receipts = staged_receipts(
                         app, deps, temp, mason, before, removed=removed_set,
                         records_changed=records_changed)
+                    if hasattr(deps, "resolve"):
+                        error = core_runtime_error(
+                            app, config, temp, getattr(deps, "records", None))
+                        if error:
+                            raise RuntimeError(
+                                "Target Core dependencies are not compatible after staging: "
+                                + error)
                     runtime = runtime_evidence(app, temp, receipts)
                 elif removed_set or records_changed:
                     receipts = staged_receipts(

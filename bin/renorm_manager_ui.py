@@ -1145,9 +1145,11 @@ class ManagerUI:
                 if validation.get("status") == "error":
                     items.append(("error", "Dependency validation failed: " + ", ".join(
                         validation.get("core_errors") or [])))
-                if validation.get("unavailable"):
+                unavailable = renorm_validation.startup_unavailable_items(
+                    self.catalog, self.base_config, validation)
+                if unavailable:
                     items.append(("warning", "Unavailable features/components: " + ", ".join(
-                        validation["unavailable"])))
+                        unavailable)))
             elif (self.base_config.get("version") or 0) >= 2:
                 items.append(("warning", "Dependency validation has not run; reopen a workspace"))
             if status.get("unused_private"):

@@ -522,13 +522,16 @@ authorize execution.
 
 Startup never rewrites an execution binding. A compatible configured provider
 without a usable binding reports `Activation pending` and requires **Review &
-Apply** in Manager; a binding from the other provider is a mismatch. A missing or
-incompatible optional dependency disables only its dependent feature or language
-component and prints one summary when a workspace is created. A missing
-runtime-core dependency produces an actionable startup error and opens the
-standalone recovery Manager. Restoring a dependency recovers the feature after
-the next validation. Do not edit the validation cache manually. After changing
-an installation, run:
+Apply** in Manager; a binding from the other provider is a mismatch. An
+incompatible optional dependency disables its dependent feature or language
+component and prints one summary when a workspace is created. Optional
+dependencies that are merely uninstalled or not checked leave their dependent
+feature or component unavailable without an Overview attention warning or
+startup summary, while Features, Packages and detailed diagnostics still report
+their status. A missing runtime-core dependency produces an actionable startup
+error and opens the standalone recovery Manager. Restoring a dependency recovers
+the feature after the next validation. Do not edit the validation cache
+manually. After changing an installation, run:
 
 ```sh
 renorm manage doctor
@@ -599,18 +602,20 @@ never change a configured provider or fall back to the other one. For a first
 unattended installation, pass an explicit preset or dependency mode. For an
 established installation, pass explicit per-tool providers.
 
-For C/C++ support, a Shared clangd 21 or newer is validated against C and C++
-compilation databases. This includes Xcode or Homebrew LLVM on macOS and
-versioned system executables on Ubuntu. An explicit Private choice keeps clangd
-on the Mason backend.
+For C/C++ support, a Shared clangd is validated against C and C++ compilation
+databases through its own compilation check, without a fixed version floor.
+This includes Xcode or Homebrew LLVM on macOS and versioned system executables
+on Ubuntu. An explicit Private choice keeps clangd on the Mason backend.
 
 Legacy RenormTerm-owned Shared releases may remain under `~/.local/opt/<tool>/`
 or `~/.local/opt/renormterm/<tool>/`. RenormTerm discovers and uses them when
 configured, but never updates, relocates or removes them.
 
 The [compatibility manifest](../deps/compatibility.json) lists required
-interfaces and minimum versions. The [release manifest](../deps/tools.json)
-records recommended downloads and SHA-256 digests. Pass `--archives DIR`
+interfaces and minimum versions. Tree-sitter CLI compatibility checks the
+`generate --abi` interface rather than a fixed version floor. The [release
+manifest](../deps/tools.json) records recommended downloads and SHA-256
+digests. Pass `--archives DIR`
 to reuse matching private release archives with the same checksum verification.
 `--local` checks a pre-provisioned runtime without fetching missing dependencies.
 

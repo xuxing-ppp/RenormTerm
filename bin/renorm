@@ -1151,7 +1151,8 @@ def _dependency_plan(deps, options, refresh):
         if target is not None:
             selected[name] = Path(target)
     for name, value in saved_selected.items():
-        if name in selected or name in required_names or name in mason_names:
+        if (name in selected or name in required_names or name in mason_names
+                or name in removed_dependencies):
             continue
         if scope is not None and name in scope:
             continue
@@ -1189,17 +1190,6 @@ def _dependency_plan(deps, options, refresh):
                     if path is not None and not path.is_relative_to(RUNTIME_DATA))
     if reused:
         print("Reuse: " + ", ".join(reused))
-
-    if application_upgrade:
-        for name, value in saved_selected.items():
-            if (name in selected or name in removed_dependencies
-                    or not isinstance(value, str)):
-                continue
-            path = Path(value)
-            if not path.is_absolute():
-                path = RUNTIME_DATA / path
-            if path.is_file() and os.access(path, os.X_OK):
-                selected[name] = path
 
     actions = {}
     blockers = []

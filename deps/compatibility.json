@@ -9,7 +9,7 @@
       [["prompt", "--help"], ["notify"]]
     ]
   },
-  "tree-sitter": {"minimum": "0.26.1", "interfaces": [[["generate", "--help"], ["--abi"]]]},
+  "tree-sitter": {"interfaces": [[["generate", "--help"], ["--abi"]]]},
   "typst": {"interfaces": [[["compile", "--help"], ["--root"]]]},
   "pandoc": {
     "minimum": "3.8.3",
