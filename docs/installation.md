@@ -224,11 +224,11 @@ renorm manage upgrade --archive /path/to/renormterm-VERSION.tar.gz --dry-run
 Remove `--dry-run` to apply. Use `--yes` for unattended runs. The commands must
 run from the active installation and outside RenormTerm workspaces.
 
-If the target Artifact ID is identical to the active one, the command is a
-no-op for both normal execution and `--dry-run`: it prints a concise already
-active message and exits with status 0 without redeploying, reconciling the
-runtime or changing configuration. Switching is never decided by version number
-alone, because separate development builds can share a version number.
+If the target Artifact ID is identical to the active one, the command reports
+that it is already active. It leaves the active application, runtime and
+configuration unchanged. Repeating the command can still reclaim verified
+inactive versions. A dry run leaves them in place. Separate development
+builds can share a version number, so the Artifact ID determines the switch.
 
 An Application Upgrade reconciles the target application's dependency
 declarations in the same transaction. It reuses the current private runtime
@@ -290,11 +290,12 @@ files and ownership must verify; unknown files, symlinks or modified files are
 reported and retained. Unlisted Finder `.DS_Store` metadata and legacy history
 inside an old Artifact do not block cleanup; that embedded command history is
 deleted with the obsolete Artifact. Cleanup never touches the stable user
-history file. Plain repeated deployment and maintenance recovery also settle
-obsolete versions. Incomplete transactions preserve every version needed for
-recovery; interrupted activation recovery uses the manifest and journal before
-cleanup, and a failed switch automatically rolls back to the previous
-application and runtime inside the same transaction.
+history file. Repeating a deployment or recovering a committed activation also
+reclaims eligible old versions. Taking the maintenance lock alone leaves them
+in place. Clean respects the reviewed selection. Incomplete transactions
+preserve every version needed for recovery. Interrupted activation recovery
+uses the manifest and journal before cleanup. A failed switch automatically
+rolls back to the previous application and runtime inside the same transaction.
 
 An upgrade from v0.2.0 is initially performed by the old active application.
 Because that released upgrade code only accepts pristine old versions, a

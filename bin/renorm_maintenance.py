@@ -60,14 +60,12 @@ def locked(app, *, deploying=False, expected_root=None):
                 raise RuntimeError(
                     "The active RenormTerm installation changed; rerun the operation")
         if hasattr(app, "MANIFEST"):
-            renorm_managed.recover(app, reconcile=False)
+            renorm_managed.recover(app)
         if hasattr(app, "manifest") and not deploying:
             current = app.manifest()
             deployment = renorm_deployment.inspect(app, current)
             if deployment["artifact"] or current.get("artifact_id") or deployment["owner"] == "external":
                 renorm_deployment.check_install(app, current, deployment)
-        if hasattr(app, "MANIFEST") and (not deploying or not app.manifest()):
-            reconcile_applications(app)
         # A killed package removal must be resolved before any other writer
         # continues.  Recovery is deliberately conservative: if it cannot
         # prove that a path was restored, it keeps the backups and journal.
@@ -3462,9 +3460,8 @@ def _quarantine(app, paths):
     versions = renorm_managed.store(app) / "versions"
     for path in paths:
         if (path.parent == versions and deployment.digest(path.name)
-                and renorm_managed.owned(app, path, path.name)):
-            if not renorm_managed.deletable_version(app, path):
-                raise RuntimeError(f"Application version changed before removal: {path}")
+                and not renorm_managed.deletable_version(app, path)):
+            raise RuntimeError(f"Application version changed before removal: {path}")
     entries = [{"path": str(path),
                 "quarantine": str(path.with_name(f".renorm-clean-{uuid.uuid4().hex}-{path.name}"))}
                for path in paths]

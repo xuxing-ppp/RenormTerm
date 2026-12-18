@@ -2961,13 +2961,14 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
         state = Path(env["XDG_STATE_HOME"]) / "renormterm/deployment.json"
         entry = Path(env["HOME"]) / ".local/bin/renorm"
         entry.parent.mkdir(parents=True)
-        entry.write_text("""import os, shutil, sys
+        probe = checkout / "bin/renorm"
+        probe.write_text("""import os, shutil, sys
 args = sys.argv[1:]
 archive = args[args.index("--archive") + 1]
 shutil.copyfile(archive, os.environ["DEPLOY_ARCHIVE"])
 open(os.environ["ACTIVE_LOG"], "w").write("\\n".join(args))
 """)
-        entry.chmod(0o755)
+        probe.chmod(0o755)
         install_log = Path(env["DEPLOY_LOG"])
         active_log = Path(env["ACTIVE_LOG"])
         copied = Path(env["DEPLOY_ARCHIVE"])
@@ -2999,22 +3000,32 @@ open(os.environ["ACTIVE_LOG"], "w").write("\\n".join(args))
             self.assertTrue(metadata["dirty"])
             self.assertIn("# local deploy",
                           tar.extractfile("renormterm/config/tmux.conf").read().decode())
-            identity = metadata["artifact_id"]
+        app = self.load_app(env)
+        same = managed.stage(app, self.extract_artifact(copied), metadata, dry_run=False)
+        other = self.build_edited_artifact("other-entry", {"bin/renorm": probe.read_bytes()})
+        different = managed.stage(app, self.extract_artifact(other),
+                                  self.artifact_metadata(other), dry_run=False)
+        self.assertNotEqual(same, different)
+
+        def register(path, version):
+            path.write_text(json.dumps({"application_owner": "renormterm",
+                                        "root": str(version), "artifact_id": version.name}))
+            entry.unlink(missing_ok=True)
+            entry.symlink_to(version / "bin/renorm")
 
         # Existing managed deployments always use the active Application's
         # formal upgrade entry: no checkout delegation and no identity branch.
         state.parent.mkdir(parents=True)
-        for artifact_id, extra in (
-            (identity, ("--dry-run", "--pilot")),
-            ("0" * 64, ("--dry-run", "--pilot")),
-            ("0" * 64, ("--yes", "--pilot")),
-            ("0" * 64, ("--yes", "--non-interactive", "--pilot",
+        for version, extra in (
+            (same, ("--dry-run", "--pilot")),
+            (different, ("--dry-run", "--pilot")),
+            (different, ("--yes", "--pilot")),
+            (different, ("--yes", "--non-interactive", "--pilot",
                         "--dependency-mode", "private", "--archives", "/private/archives",
                         "--dry-run")),
         ):
-            with self.subTest(artifact_id=artifact_id, extra=extra):
-                state.write_text(json.dumps({
-                    "application_owner": "renormterm", "artifact_id": artifact_id}))
+            with self.subTest(version=version, extra=extra):
+                register(state, version)
                 installed, active, _ = run(*extra)
                 self.assertIsNone(installed)
                 self.assertEqual(active[:4], ["manage", "upgrade", "--archive", active[3]])
@@ -3033,7 +3044,7 @@ open(os.environ["ACTIVE_LOG"], "w").write("\\n".join(args))
 
         # Installer-only provisioning overrides remain rejected for a managed
         # change, as before; invalid compatibility values also fail clearly.
-        state.write_text(json.dumps({"application_owner": "renormterm", "artifact_id": "0" * 64}))
+        register(state, different)
         for extra in (("--preset", "minimal"), ("--feature", "git=on"),
                       ("--language", "python=lsp=on"), ("--dep", "typst=private"),
                       ("--component", "python:lsp=on"), ("--dependency-mode", "invalid")):
@@ -3052,15 +3063,13 @@ open(os.environ["ACTIVE_LOG"], "w").write("\\n".join(args))
 
         original = Path(env["TMPDIR"]) / "original-state/renormterm"
         original.mkdir(parents=True)
-        (original / "deployment.json").write_text(
-            json.dumps({"application_owner": "renormterm", "artifact_id": identity}))
+        register(original / "deployment.json", same)
         env["RENORM_ORIGINAL_XDG_STATE_HOME"] = str(original.parent)
         env["XDG_STATE_HOME"] = str(Path(env["TMPDIR"]) / "unused-state")
         installed, active, _ = run("--dry-run", "--pilot")
         self.assertIsNone(installed)
         self.assertEqual(active[:3], ["manage", "upgrade", "--archive"])
-        (original / "deployment.json").write_text(
-            json.dumps({"application_owner": "renormterm", "artifact_id": "0" * 64}))
+        register(original / "deployment.json", different)
         installed, active, _ = run("--dry-run", "--pilot")
         self.assertIsNone(installed)
         self.assertEqual(active[:3], ["manage", "upgrade", "--archive"])
@@ -3079,6 +3088,20 @@ open(os.environ["ACTIVE_LOG"], "w").write("\\n".join(args))
                     original_lock + b"\n")
         finally:
             runtime_input.write_bytes(original_lock)
+
+        # Neither an unrelated executable nor a different owned version may
+        # intercept the archive, even when only requesting a preview.
+        for replacement in (probe, same / "bin/renorm"):
+            entry.unlink()
+            entry.symlink_to(replacement)
+            installed, active, _ = run("--dry-run", expect=1)
+            self.assertIsNone(installed)
+            self.assertIsNone(active)
+        register(original / "deployment.json", different)
+        (different / "bin/renorm").write_text(probe.read_text() + "\n# replaced\n")
+        installed, active, _ = run("--dry-run", expect=1)
+        self.assertIsNone(installed)
+        self.assertIsNone(active)
 
     def test_shell_sessions_leave_the_application_artifact_unchanged(self):
         env = self.isolated()
@@ -3225,10 +3248,17 @@ open(os.environ["ACTIVE_LOG"], "w").write("\\n".join(args))
                 redirect_stdout(io.StringIO()):
             self.assertEqual(steady.main(), 0)
 
-        # Entering the existing maintenance lifecycle later settles it once.
+        # Taking the lock alone must preserve the reviewed selection.
         with patch.dict(os.environ, env, clear=True), \
                 maintenance.locked(steady, expected_root=Path(app.manifest()["root"])):
-            pass
+            self.assertTrue(stale.exists())
+        args = ("manage", "clean", "--select", str(stale))
+        preview = self.run_active_cli(env, *args, "--dry-run")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn(str(stale), preview.stdout)
+        self.assertTrue(stale.exists())
+        result = self.run_active_cli(env, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(stale.exists())
         self.assertFalse(history.exists())
         self.assertFalse(backup_state.exists())
@@ -3237,6 +3267,43 @@ open(os.environ["ACTIVE_LOG"], "w").write("\\n".join(args))
                           if path.is_dir()}, {current_id})
         self.assertFalse(managed.pending(app))
         self.assertFalse((app.STATE / "clean-journal.json").exists())
+
+    def test_fresh_install_reclaims_uninstalled_version_with_embedded_history(self):
+        env = self.isolated()
+        app = self.load_app(env)
+        stale = managed.stage(app, self.root, self.artifact_metadata(self.archive), dry_run=False)
+        (stale / managed.LEGACY_ZSH_HISTORY).write_text("obsolete history")
+        (stale / managed.DS_STORE).write_bytes(b"finder")
+        archive = self.build_edited_artifact("fresh-install", self.minimal_runtime_edits())
+        installed = self.install_minimal_deployment(env, archive)
+        self.assertTrue(Path(installed.manifest()["root"]).is_dir())
+        self.assertFalse(stale.exists())
+
+    def test_reviewed_clean_preserves_unselected_versions_and_rechecks_ownership(self):
+        env = self.isolated()
+        app = self.install_minimal_deployment(env, self.archive)
+        active = self.load_app(env, root=app.manifest()["root"], name="clean_fixture")
+        manager = active.renorm_manager
+        versions = []
+        for label in ("selected", "unselected"):
+            archive = self.build_edited_artifact(label, {"config/tmux.conf": "# " + label})
+            versions.append(managed.stage(active, self.extract_artifact(archive),
+                                          self.artifact_metadata(archive), dry_run=False))
+        selected, other = versions
+        with patch.dict(os.environ, env, clear=True):
+            request = {"kind": "clean", "paths": [str(selected)]}
+            plan = manager.build_operation_plan(active, request)
+            manager.apply_request(active, {"request": request, "expect": manager.plan_digest(plan)})
+            self.assertFalse(selected.exists())
+            self.assertTrue(other.exists())
+            self.assertIn(other, managed.cleanup_candidates(active))
+            (other / deployment.OWNER).unlink()
+            notes = other / "notes.txt"
+            notes.write_text("preserve")
+            with self.assertRaisesRegex(RuntimeError, "changed before removal"):
+                maintenance._quarantine(active, [other])
+            self.assertEqual(notes.read_text(), "preserve")
+            self.assertFalse((active.STATE / "clean-journal.json").exists())
 
     def test_unsafe_old_versions_are_reported_and_reclaimed_after_review(self):
         env = self.isolated()
@@ -3325,7 +3392,7 @@ open(os.environ["ACTIVE_LOG"], "w").write("\\n".join(args))
             self.assertTrue(active_report()["deletable"])
 
             # Same-artifact repeat deployment has no activation transaction,
-            # but maintenance recovery still settles the now-safe old version.
+            # but the verified repeat still settles the now-safe old version.
             with managed.using_root(app, managed.version_path(app, second_id)):
                 managed.upgrade_artifact(app, second, self.managed_options())
             self.assertFalse(root.exists())

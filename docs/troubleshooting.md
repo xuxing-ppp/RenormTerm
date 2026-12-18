@@ -139,14 +139,17 @@ check when a download is truncated or a sidecar is missing.
 The released v0.2.0 upgrade code may leave the replaced Application in
 `~/.local/share/renormterm-app/versions/`, because it accepts only pristine old
 directories. The new version does not clean it during ordinary `renorm` startup.
-Run the existing Clean command to reclaim safely deletable old Artifacts now, or
-wait for a later managed maintenance action such as another install or
-Application Upgrade, Uninstall, or Clean:
+A later successful managed upgrade can reclaim it. To remove just that old
+version now, run `renorm manage clean --dry-run` and copy the complete path
+of the removable old version. Replace the example path in both commands.
 
 ```sh
-renorm manage clean --dry-run
-renorm manage clean
+renorm manage clean --dry-run --select "/absolute/path/to/old-version"
+renorm manage clean --select "/absolute/path/to/old-version"
 ```
+
+Omitting `--select` applies the default Clean selection, which can also
+include caches and rotated logs.
 
 Embedded in-artifact Zsh history is deleted with the old version. Unknown files,
 modified files and unsafe paths remain blocked and reported; do not delete

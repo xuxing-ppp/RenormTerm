@@ -52,8 +52,10 @@ the live application. It builds a local artifact from tracked, allowlisted
 files, including uncommitted tracked modifications, verifies it, and deploys it.
 First installation and checkout migration pass it to the checkout `install.sh`;
 an existing managed deployment is handed to the active Application through
-`renorm manage upgrade --archive`. The temporary build directory is removed
-afterwards.
+`renorm manage upgrade --archive`. The wrapper checks the deployment record,
+ownership, public link and recorded application files before executing the
+verified launcher directly. A journaled switch can use the recorded owner's
+launcher for recovery. The temporary build directory is removed afterwards.
 
 ```bash
 scripts/deploy-local.sh --dry-run

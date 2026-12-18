@@ -85,11 +85,11 @@ These records answer different questions and are deliberately separate:
   pins continue through the existing refresh path. `scripts/deploy-local.sh`
   writes a local build only through an explicit deployment. Every successful
   activation settles obsolete versions through the same maintenance lock and
-  quarantine as recovery, including repeated deployments and checkout
-  migration. Installation, upgrade, uninstall and maintenance/recovery paths
-  own this lifecycle; ordinary `renorm` startup does not scan for or clean old
-  versions. Only the current Artifact is kept in steady state; incomplete
-  transactions retain the versions needed for automatic rollback and recovery.
+  quarantine as recovery. Verified repeat deployments and recovery of a
+  committed activation also reclaim eligible old versions. Acquiring the
+  maintenance lock alone leaves versions in place so Clean can recheck and
+  apply exactly the reviewed selection. Ordinary `renorm` startup skips this
+  scan. Incomplete transactions retain the versions needed for recovery.
   Recorded files must still verify. The only tolerated
   unlisted regular user-owned files are Finder `.DS_Store` metadata and legacy
   Zsh history at the exact path `config/shell/zsh/.zsh_history`; both are

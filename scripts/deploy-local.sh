@@ -6,19 +6,6 @@ umask 077
 fail() { printf 'renorm deploy-local: %s\n' "$*" >&2; exit 1; }
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-home=$HOME
-if [ "$(uname -s)" = Darwin ] && [ -n "${RENORM_OUTER_HOME:-}" ]; then
-    home=$RENORM_OUTER_HOME
-fi
-if [ "${RENORM_ORIGINAL_XDG_STATE_HOME+set}" = set ]; then
-    state=$RENORM_ORIGINAL_XDG_STATE_HOME
-else
-    state=${XDG_STATE_HOME:-}
-fi
-[ -n "$state" ] || state=$home/.local/state
-case "$state" in /*) ;; *) state=$home/.local/state ;; esac
-manifest=$state/renormterm/deployment.json
-
 for option in "$@"; do
     case "$option" in
         --help|-h)
@@ -63,34 +50,61 @@ trap 'exit 143' TERM
 
 archive=$("$python" -B "$root/scripts/package_release.py" build --local --output-dir "$temp") ||
     fail "could not build the local artifact"
-identity=$("$python" -B "$root/scripts/package_release.py" verify "$archive") ||
+"$python" -B "$root/scripts/package_release.py" verify "$archive" >/dev/null ||
     fail "could not verify the local artifact"
 
-# Only the currently active Application may upgrade itself. An intact managed
-# record always goes through its formal upgrade entry, including same-artifact
-# repeats. First installs and checkout migrations keep their separate bootstrap.
-managed=no
-if [ -f "$manifest" ]; then
-    if "$python" -I - "$manifest" <<'PY'
+# Resolve the manifest owner before running any installed code. Execute the
+# verified path directly, even if the public link changes after validation.
+status=0
+"$python" -IB - "$root" "$archive" "$@" <<'PY' || status=$?
 import json
+import os
+from pathlib import Path
 import sys
+from types import SimpleNamespace
 
-try:
-    record = json.load(open(sys.argv[1], encoding="utf-8"))
-except (OSError, ValueError):
-    raise SystemExit(1)
-raise SystemExit(not isinstance(record, dict) or record.get("application_owner") != "renormterm")
-PY
-    then managed=yes; fi
-fi
+root, archive = sys.argv[1:3]
+sys.path.insert(0, str(Path(root) / "bin"))
+import renorm_deployment as deployment
+import renorm_managed as managed
 
-if [ "$managed" = yes ]; then
-    entry=$home/.local/bin/renorm
-    [ -x "$entry" ] || fail "the active RenormTerm entry is unavailable: $entry"
-    status=0
-    "$python" -B - "$entry" "$archive" "$@" <<'PY' || status=$?
-import subprocess
-import sys
+
+def xdg(name, default):
+    value = Path(os.environ.get("RENORM_ORIGINAL_" + name, os.environ.get(name)) or default)
+    return (value if value.is_absolute() else default) / "renormterm"
+
+
+def active_launcher():
+    home = Path.home()
+    if sys.platform == "darwin" and os.environ.get("RENORM_OUTER_HOME"):
+        home = Path(os.environ["RENORM_OUTER_HOME"])
+    state = xdg("XDG_STATE_HOME", home / ".local/state")
+    app = SimpleNamespace(STATE=state, MANIFEST=state / "deployment.json",
+                          DATA=xdg("XDG_DATA_HOME", home / ".local/share"),
+                          ENTRY=home / ".local/bin/renorm")
+    data = managed.manifest_bytes(app)
+    if data is None:
+        return None
+    record = json.loads(data)
+    if not isinstance(record, dict):
+        raise RuntimeError("Invalid deployment record")
+    if record.get("application_owner") != "renormterm":
+        return None
+    active, metadata = managed.active_version(app, record)
+    launcher = active / "bin/renorm"
+    link = managed.link_value(app.ENTRY)
+    if link != str(launcher):
+        # A journaled switch may have moved the link before manifest commit.
+        if not link or Path(link).parts[-2:] != ("bin", "renorm") or not managed.pending(app):
+            raise RuntimeError("The active RenormTerm entry is missing or changed")
+        app.ROOT = Path(link).parent.parent
+        app.manifest = lambda: record
+        managed.upgrade_root(app)
+    else:
+        deployment.verify_tree(active, metadata)
+    if launcher.stat().st_uid != os.getuid() or not os.access(launcher, os.X_OK):
+        raise RuntimeError("Unsafe managed application launcher")
+    return launcher
 
 
 def normalize(arguments):
@@ -125,23 +139,14 @@ def normalize(arguments):
 
 
 try:
+    launcher = active_launcher()
+    if launcher is None:
+        os.execv("/bin/sh", ["/bin/sh", root + "/install.sh", "--archive", archive, *sys.argv[3:]])
     forwarded = normalize(sys.argv[3:])
-except ValueError as error:
+    os.execv(sys.executable, [sys.executable, "-EB", str(launcher), "manage", "upgrade",
+                              "--archive", archive, *forwarded])
+except (OSError, ValueError, RuntimeError) as error:
     print(f"renorm deploy-local: {error}", file=sys.stderr)
-    raise SystemExit(2)
-try:
-    completed = subprocess.run(
-        [sys.executable, "-B", sys.argv[1], "manage", "upgrade", "--archive", sys.argv[2], *forwarded])
-except OSError as error:
-    print(f"renorm deploy-local: cannot run the active RenormTerm entry: {error}", file=sys.stderr)
-    raise SystemExit(1)
-if completed.returncode < 0:
-    raise SystemExit(128 - completed.returncode)
-raise SystemExit(completed.returncode)
+    raise SystemExit(2 if isinstance(error, ValueError) else 1)
 PY
-    exit "$status"
-fi
-
-status=0
-/bin/sh "$root/install.sh" --archive "$archive" "$@" || status=$?
 exit "$status"

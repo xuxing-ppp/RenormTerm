@@ -69,6 +69,8 @@ def owned(app, root, identity):
         return False
     for path in (store(app), root.parent, root):
         private_directory(path)
+    if (root / deployment.OWNER).lstat().st_uid != os.getuid():
+        return False
     return deployment.read_json(root, deployment.OWNER) == {
         "owner": "renormterm", "artifact_id": identity,
     }
@@ -307,12 +309,9 @@ def pending(app):
     return os.path.lexists(app.STATE / JOURNAL)
 
 
-def recover(app, *, reconcile=True):
+def recover(app):
     """Resolve links using the atomic manifest write as the commit record."""
     if not pending(app):
-        if reconcile:
-            import renorm_maintenance as maintenance
-            maintenance.reconcile_applications(app)
         return
     record = deployment.read_json(app.STATE, JOURNAL)
     fields = {"artifact_id", "old_root", "old_manifest", "new_manifest", "previous"}
@@ -370,7 +369,7 @@ def recover(app, *, reconcile=True):
     # Successful activations settle obsolete versions here. A failed
     # activation that rolled back keeps its verified staged target for retry;
     # the next completed activation or maintenance recovery can reclaim it.
-    if reconcile and committed:
+    if committed:
         import renorm_maintenance as maintenance
         maintenance.reconcile_applications(app)
 
@@ -614,6 +613,8 @@ def upgrade_locked(app, source, metadata, options, maintenance):
         raise RuntimeError("Managed application ownership is unverified")
     if any(link_value(path) != str(target) for path, target in targets.items()):
         raise RuntimeError("Registered application links are incomplete")
+    if not options.dry_run:
+        maintenance.reconcile_applications(app)
     print(f"Already active: {destination}")
     return 0
 
@@ -670,6 +671,8 @@ def deploy_locked(app, source, metadata, options, maintenance):
             raise RuntimeError("Managed application ownership is unverified")
         if any(link_value(path) != str(target) for path, target in targets.items()):
             raise RuntimeError("Registered application links are incomplete")
+        if not options.dry_run:
+            maintenance.reconcile_applications(app)
         print(f"Already deployed: {destination}")
         return 0
     if current or app.RUNTIME_DATA.exists():
