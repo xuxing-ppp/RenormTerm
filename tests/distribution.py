@@ -3010,6 +3010,7 @@ open(os.environ["ACTIVE_LOG"], "w").write("\\n".join(args))
         def register(path, version):
             path.write_text(json.dumps({"application_owner": "renormterm",
                                         "root": str(version), "artifact_id": version.name}))
+            path.chmod(0o600)
             entry.unlink(missing_ok=True)
             entry.symlink_to(version / "bin/renorm")
 
@@ -3056,6 +3057,7 @@ open(os.environ["ACTIVE_LOG"], "w").write("\\n".join(args))
 
         # A registered checkout still uses the existing migration bootstrap.
         state.write_text(json.dumps({"root": str(checkout.resolve())}))
+        state.chmod(0o600)
         installed, active, _ = run("--dry-run", "--pilot")
         self.assertIsNone(active)
         self.assertEqual(installed[:2], ["--archive", installed[1]])
@@ -3103,9 +3105,39 @@ open(os.environ["ACTIVE_LOG"], "w").write("\\n".join(args))
         self.assertIsNone(installed)
         self.assertIsNone(active)
 
-    def test_shell_sessions_leave_the_application_artifact_unchanged(self):
+    def test_bash_sessions_and_shell_command_leave_the_application_artifact_unchanged(self):
         env = self.isolated()
         root = self.altered_artifact("stable-shell-history", "config/tmux.conf")
+        metadata = deployment.artifact_metadata(deployment.read_json(root, deployment.ARTIFACT))
+        home = Path(env["HOME"])
+        run_env = {key: value for key, value in os.environ.items()
+                   if key not in ("HISTFILE", "ZDOTDIR")}
+        run_env.update(env)
+        run_env.update(SHELL="/bin/bash", PATH=os.environ["PATH"])
+        with patch.dict(os.environ, {"HOME": str(home)}, clear=False):
+            os.environ.pop("HISTFILE", None)
+            argv, extra = manage.shell_command(root, "zsh")
+            self.assertEqual(extra["HISTFILE"], str(home / ".zsh_history"))
+            self.assertEqual(extra["RENORM_ZSH_HISTORY"], str(home / ".zsh_history"))
+            custom = str(home / "custom-zsh-history")
+            with patch.dict(os.environ, {"HISTFILE": custom}):
+                command = manage.shell_command(root, "zsh")[1]
+            self.assertEqual(command["HISTFILE"], custom)
+            self.assertEqual(command["RENORM_ZSH_HISTORY"], custom)
+
+            bash_argv, bash_extra = manage.shell_command(root, "bash")
+            self.assertEqual(bash_extra, {})
+            code, output = run_in_pty(
+                bash_argv, dict(run_env, SHELL="/bin/bash", RENORM_ROOT=str(root)), home,
+                "printf '%s\\n' bash-session-ok >/dev/null\nexit 0\n")
+            self.assertEqual(code, 0, output.decode(errors="replace"))
+            self.assertNotIn(b"command not found", output)
+            self.assertFalse(managed.verify_version_contents(root, metadata))
+
+    @unittest.skipUnless(shutil.which("zsh"), "zsh is required for interactive history checks")
+    def test_zsh_sessions_leave_the_application_artifact_unchanged(self):
+        env = self.isolated()
+        root = self.altered_artifact("stable-zsh-history", "config/tmux.conf")
         metadata = deployment.artifact_metadata(deployment.read_json(root, deployment.ARTIFACT))
         home = Path(env["HOME"])
         run_env = {key: value for key, value in os.environ.items()
@@ -3115,7 +3147,6 @@ open(os.environ["ACTIVE_LOG"], "w").write("\\n".join(args))
         with patch.dict(os.environ, {"HOME": str(home)}, clear=False):
             os.environ.pop("HISTFILE", None)
             argv, extra = manage.shell_command(root, "zsh")
-            self.assertEqual(extra["HISTFILE"], str(home / ".zsh_history"))
             zsh_env = dict(run_env, RENORM_ROOT=str(root), HISTSIZE="100",
                            SAVEHIST="100", **extra)
             code, output = run_in_pty(
@@ -3128,22 +3159,11 @@ open(os.environ["ACTIVE_LOG"], "w").write("\\n".join(args))
             custom = str(home / "custom-zsh-history")
             with patch.dict(os.environ, {"HISTFILE": custom}):
                 command = manage.shell_command(root, "zsh")[1]
-            self.assertEqual(command["HISTFILE"], custom)
-            self.assertEqual(command["RENORM_ZSH_HISTORY"], custom)
             code, output = run_in_pty(
                 argv, dict(zsh_env, **command), home,
                 "print -r -- custom-history-works\nexit 0\n")
             self.assertEqual(code, 0, output.decode(errors="replace"))
             self.assertIn(b"custom-history-works", (home / "custom-zsh-history").read_bytes())
-
-            bash_argv, bash_extra = manage.shell_command(root, "bash")
-            self.assertEqual(bash_extra, {})
-            code, output = run_in_pty(
-                bash_argv, dict(run_env, SHELL="/bin/bash", RENORM_ROOT=str(root)), home,
-                "printf '%s\\n' bash-session-ok >/dev/null\nexit 0\n")
-            self.assertEqual(code, 0, output.decode(errors="replace"))
-            self.assertNotIn(b"command not found", output)
-            self.assertFalse(managed.verify_version_contents(root, metadata))
 
     def test_legacy_runtime_state_is_discarded_across_upgrades_without_touching_user_history(self):
         env = self.isolated()

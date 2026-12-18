@@ -21,8 +21,17 @@ import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-NVIM = shutil.which("nvim")
 RUNTIME = Path(os.environ.get("RENORM_DATA", Path.home() / ".local/share/renormterm/runtime"))
+
+
+def nvim_executable():
+    wrapper = RUNTIME / "commands/nvim"
+    if wrapper.is_file() and os.access(wrapper, os.X_OK):
+        return str(wrapper)
+    return shutil.which("nvim")
+
+
+NVIM = nvim_executable()
 
 PROBE_ON = """\
 import os, tty
@@ -105,29 +114,31 @@ class Nvim:
                 os._exit(127)
         os.set_inheritable(self.fd, False)
         threading.Thread(target=self._read, daemon=True).start()
-        self.wait(lambda: self.ready(), "Neovim RPC started", timeout=10)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if self.rpc("1+1") == "2":
-                break
-            time.sleep(.1)
-        else:
+        try:
+            self.wait(lambda: self.ready(), "Neovim RPC started", timeout=10)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if self.rpc("1+1") == "2":
+                    break
+                time.sleep(.1)
+            else:
+                raise AssertionError("Neovim did not start")
+            time.sleep(.6)
+            alpha = self.dir / "alpha.txt"
+            alpha.write_text("\n".join(f"alpha line {i:02d}" for i in range(1, 100)) + "\n")
+            self.cmd("edit " + str(alpha))
+            self.cmd("lua require('renorm.terminals').action('terminal_right')")
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if self.log.exists() and b"READY" in self.log.read_bytes() and self.state()["mode"] == "t":
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError("RenormTerm terminal probe did not start in Terminal mode")
+            time.sleep(.3)
+        except BaseException:
             self.close()
-            raise AssertionError("Neovim did not start")
-        time.sleep(.6)
-        alpha = self.dir / "alpha.txt"
-        alpha.write_text("\n".join(f"alpha line {i:02d}" for i in range(1, 100)) + "\n")
-        self.cmd("edit " + str(alpha))
-        self.cmd("lua require('renorm.terminals').action('terminal_right')")
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if self.log.exists() and b"READY" in self.log.read_bytes() and self.state()["mode"] == "t":
-                break
-            time.sleep(.05)
-        else:
-            self.close()
-            raise AssertionError("RenormTerm terminal probe did not start in Terminal mode")
-        time.sleep(.3)
+            raise
 
     def ready(self):
         return self.sock and os.path.exists(self.sock)
