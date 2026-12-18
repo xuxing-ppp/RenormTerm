@@ -3229,6 +3229,13 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
             self.assertIn("Unrecognized files", item["blocked"])
             self.assertEqual(item["description"], item["blocked"])
             self.assertNotIn(str(root), plan["default_selection"])
+            with redirect_stdout(io.StringIO()) as preview:
+                maintenance.clean(app, True)
+            self.assertIn(str(root), preview.getvalue())
+            self.assertIn("Unrecognized files", preview.getvalue())
+            self.assertNotIn("Live components block private and Mason removal",
+                             preview.getvalue())
+            self.assertTrue(root.is_dir())
             with self.assertRaisesRegex(RuntimeError, "Cannot clean"):
                 maintenance.select_clean(plan, [str(root)])
 

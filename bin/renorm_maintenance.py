@@ -3420,11 +3420,11 @@ def plan_clean(app):
                 items.append(_clean_item("logs", path, "Rotated Neovim log"))
     try:
         for entry in renorm_managed.application_cleanup_report(app):
-            blocked = entry["reason"]
+            reason = entry["reason"]
             items.append(_clean_item(
                 "application", entry["path"],
-                "Inactive owned application artifact" if not blocked else blocked,
-                blocked=blocked))
+                "Inactive owned application artifact" if not reason else reason,
+                blocked=reason))
     except (OSError, RuntimeError, ValueError) as error:
         notices.append(f"Application cleanup is unavailable: {error}")
     for path, mode in _recover_clean(app, dry=True):
@@ -3626,12 +3626,18 @@ def clean(app, dry_run, select=()):
         _recover_clean(app)
     plan = plan_clean(app)
     chosen = list(select) if select else plan.get("default_selection", [])
-    plan = (select_clean(plan, chosen) if chosen
-            else dict(plan, items=[], selection=[], total=0))
+    selected = (select_clean(plan, chosen) if chosen
+                else dict(plan, items=[], selection=[], total=0))
     if dry_run:
-        print_clean(plan)
-        return plan
-    return apply_clean(app, plan)
+        if not select:
+            kept = {item["path"] for item in selected["items"]}
+            selected["items"] = [
+                item for item in plan["items"]
+                if item["path"] in kept
+                or (item["category"] == "application" and item.get("blocked"))]
+        print_clean(selected)
+        return selected
+    return apply_clean(app, selected)
 
 
 def print_clean(plan):

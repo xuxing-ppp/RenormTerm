@@ -27,6 +27,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 
 import renorm_config
+import renorm_deployment
 import renorm_deps
 import renorm_maintenance as maintenance
 import renorm_managed
@@ -1191,6 +1192,148 @@ class MaintenanceTests(unittest.TestCase):
 
 
 
+
+    def managed_application_version(self, label, *, active=False):
+        content = f"#!/usr/bin/env python3\n# {label}\n".encode()
+        metadata = {
+            "schema": 1, "version": "0.2.1",
+            "revision": hashlib.sha256(label.encode()).hexdigest(),
+            "provenance": "official", "dirty": False,
+            "files": {"bin/renorm": {"sha256": hashlib.sha256(content).hexdigest(),
+                                     "mode": 0o755}},
+        }
+        metadata["artifact_id"] = hashlib.sha256(
+            renorm_deployment.canonical(metadata)).hexdigest()
+        identity = metadata["artifact_id"]
+        versions = renorm_managed.store(self.app) / "versions"
+        root = versions / identity
+        root.mkdir(parents=True)
+        for directory in (versions.parent, versions, root):
+            directory.chmod(0o700)
+        binary = root / "bin/renorm"
+        binary.parent.mkdir(mode=0o700)
+        binary.write_bytes(content)
+        binary.chmod(0o755)
+        (root / renorm_deployment.ARTIFACT).write_text(
+            renorm_deployment.canonical(metadata).decode())
+        (root / renorm_deployment.OWNER).write_text(json.dumps({
+            "owner": "renormterm", "artifact_id": identity}))
+        if active:
+            self.app.MANIFEST.write_text(json.dumps({
+                "root": str(root), "artifact_id": identity,
+                "application_owner": "renormterm"}))
+        return root
+
+    def test_clean_dry_run_reports_blocked_and_removable_applications(self):
+        self.save_config()
+        self.selection({})
+        active = self.managed_application_version("active", active=True)
+        removable = self.managed_application_version("removable")
+        blocked = self.managed_application_version("blocked")
+        unknown = blocked / "user-notes.txt"
+        unknown.write_text("keep user notes\n")
+        (self.app.CACHE / "nvim").mkdir(parents=True)
+        plan = maintenance.plan_clean(self.app)
+        removable_item = next(item for item in plan["items"]
+                              if item["path"] == str(removable))
+        blocked_item = next(item for item in plan["items"]
+                            if item["path"] == str(blocked))
+        self.assertIsNone(removable_item["blocked"])
+        self.assertEqual(removable_item["description"],
+                         "Inactive owned application artifact")
+        self.assertIn(str(removable), plan["default_selection"])
+        self.assertIn("Unrecognized files", blocked_item["blocked"])
+        self.assertIn("user-notes.txt", blocked_item["blocked"])
+        self.assertEqual(blocked_item["description"], blocked_item["blocked"])
+        self.assertNotIn(str(blocked), plan["default_selection"])
+        self.assertIsNone(plan["blocked"])
+        with redirect_stdout(io.StringIO()) as output:
+            preview = maintenance.clean(self.app, True)
+        text = output.getvalue()
+        self.assertIn(str(removable), text)
+        self.assertIn(str(blocked), text)
+        self.assertIn("Unrecognized files", text)
+        self.assertNotIn("Live components block private and Mason removal", text)
+        self.assertEqual(
+            {item["path"] for item in preview["items"]
+             if item["category"] == "application"},
+            {str(removable), str(blocked)})
+        self.assertIn(str(removable), preview["selection"])
+        self.assertNotIn(str(blocked), preview["selection"])
+        self.assertNotIn(str(blocked), preview["default_selection"])
+        with redirect_stdout(io.StringIO()):
+            executed = maintenance.clean(self.app, False)
+        self.assertFalse(removable.exists())
+        self.assertTrue(active.is_dir())
+        self.assertTrue(blocked.is_dir())
+        self.assertEqual(unknown.read_text(), "keep user notes\n")
+        self.assertNotIn(str(blocked), executed["selection"])
+        self.assertFalse((self.app.STATE / "clean-journal.json").exists())
+        self.assertEqual(list((renorm_managed.store(self.app) / "versions").glob(
+            ".renorm-clean-*")), [])
+
+    def test_clean_reports_only_blocked_application_without_deleting(self):
+        self.save_config()
+        self.selection({})
+        self.managed_application_version("active-only", active=True)
+        blocked = self.managed_application_version("blocked-only")
+        unknown = blocked / "only-unknown.txt"
+        unknown.write_text("private note\n")
+        plan = maintenance.plan_clean(self.app)
+        self.assertEqual(plan["default_selection"], [])
+        self.assertIsNone(plan["blocked"])
+        with redirect_stdout(io.StringIO()) as output:
+            preview = maintenance.clean(self.app, True)
+        text = output.getvalue()
+        self.assertIn(str(blocked), text)
+        self.assertIn("Unrecognized files", text)
+        self.assertIn("Total removable: 0 bytes", text)
+        self.assertNotIn("Live components block private and Mason removal", text)
+        self.assertEqual(preview["default_selection"], [])
+        self.assertEqual(preview["selection"], [])
+        self.assertEqual(
+            [item["path"] for item in preview["items"]
+             if item["category"] == "application"],
+            [str(blocked)])
+        with redirect_stdout(io.StringIO()):
+            maintenance.clean(self.app, False)
+        self.assertTrue(blocked.is_dir())
+        self.assertEqual(unknown.read_text(), "private note\n")
+        self.assertFalse((self.app.STATE / "clean-journal.json").exists())
+
+    def test_clean_preserves_runtime_block_separate_from_blocked_application(self):
+        self.save_config()
+        self.selection({})
+        fake_tool(self.app.RUNTIME_DATA / "tools/pandoc/pandoc")
+        self.managed_application_version("active-runtime", active=True)
+        blocked = self.managed_application_version("blocked-runtime")
+        (blocked / "user-notes.txt").write_text("keep runtime notes\n")
+        with self.running_workspace("renormterm-active"):
+            plan = maintenance.plan_clean(self.app)
+            blocked_item = next(item for item in plan["items"]
+                                if item["path"] == str(blocked))
+            package_item = next(item for item in plan["items"]
+                                if item.get("name") == "pandoc")
+            self.assertIn("Unrecognized files", blocked_item["blocked"])
+            self.assertTrue(plan["blocked"])
+            self.assertNotIn("Unrecognized files", plan["blocked"])
+            self.assertNotEqual(blocked_item["blocked"], plan["blocked"])
+            self.assertEqual(package_item["blocked"], plan["blocked"])
+            with redirect_stdout(io.StringIO()) as output:
+                preview = maintenance.clean(self.app, True)
+            text = output.getvalue()
+            self.assertIn(str(blocked), text)
+            self.assertIn("Unrecognized files", text)
+            self.assertIn("Live components block private and Mason removal: "
+                          + plan["blocked"], text)
+            self.assertNotIn("Live components block private and Mason removal: "
+                             + blocked_item["blocked"], text)
+            self.assertIn(str(blocked),
+                          {item["path"] for item in preview["items"]})
+            self.assertNotIn(str(blocked), preview["selection"])
+            self.assertTrue(blocked.is_dir())
+            self.assertEqual((blocked / "user-notes.txt").read_text(),
+                             "keep runtime notes\n")
 
     def test_clean_removes_owned_unused_items_and_preserves_manual_mason(self):
         self.save_config()
