@@ -4,6 +4,12 @@ else
     unset ZDOTDIR
 fi
 unset RENORM_USER_ZDOTDIR RENORM_USER_ZDOTDIR_SET
+# Zsh defaults HISTFILE under the wrapper ZDOTDIR. Keep history in stable
+# user state; an explicit HISTFILE from user startup still wins below.
+if [[ -z ${HISTFILE:-} || $HISTFILE == "$RENORM_ROOT/config/shell/zsh/.zsh_history" ]]; then
+    HISTFILE=${RENORM_ZSH_HISTORY:-$HOME/.zsh_history}
+fi
+unset RENORM_ZSH_HISTORY
 [[ ! -r ${ZDOTDIR:-$HOME}/.zshrc ]] || source "${ZDOTDIR:-$HOME}/.zshrc"
 source "$RENORM_ROOT/config/shell/init.zsh"
 

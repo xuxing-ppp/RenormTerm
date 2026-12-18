@@ -134,12 +134,35 @@ together. The bootstrap verifies the checksum, artifact identity, file hashes,
 permissions and archive paths before executing anything. Do not bypass the
 check when a download is truncated or a sidecar is missing.
 
+## Old Artifact remains after upgrading from v0.2.0
+
+The released v0.2.0 upgrade code may leave the replaced Application in
+`~/.local/share/renormterm-app/versions/`, because it accepts only pristine old
+directories. The new version does not clean it during ordinary `renorm` startup.
+Run the existing Clean command to reclaim safely deletable old Artifacts now, or
+wait for a later managed maintenance action such as another install or
+Application Upgrade, Uninstall, or Clean:
+
+```sh
+renorm manage clean --dry-run
+renorm manage clean
+```
+
+Embedded in-artifact Zsh history is deleted with the old version. Unknown files,
+modified files and unsafe paths remain blocked and reported; do not delete
+version directories manually.
+
 ## Uninstall left empty application directories
 
 Uninstall removes `renormterm-app/versions` and `renormterm-app` only when they
-are empty, user-owned and contain no unknown files. A retained version is
-reported when its contents changed. Inspect the remaining path before removing
-it manually; RenormTerm deliberately keeps unknown content.
+are empty, user-owned and contain no unknown files. Unlisted `.DS_Store`
+metadata is removed when pruning those directories. Legacy Zsh history found
+inside an obsolete or active Application is discarded with that Artifact; it is
+not backed up. Normal Shell history in the user's stable `HISTFILE` location is
+not part of the Application and is not removed or modified by Uninstall. A
+retained version is reported with the reason; unknown content, modified files
+and unsafe paths are deliberately kept. Inspect the reported path before
+removing it manually.
 
 ## Upgrade reports incompatible RenormTerm data
 

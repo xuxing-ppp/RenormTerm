@@ -88,7 +88,11 @@ def shell_command(root, shell=None):
     if name == "bash":
         return [shell, "--rcfile", str(Path(root) / "config/shell/rc.bash"), "-i"], {}
     if name == "zsh":
-        return [shell, "-i"], {"ZDOTDIR": str(Path(root) / "config/shell/zsh")}
+        # Zsh otherwise keeps history under its startup ZDOTDIR, which is the
+        # immutable application version. Keep the user's normal history stable.
+        history = os.environ.get("HISTFILE") or str(Path.home() / ".zsh_history")
+        return [shell, "-i"], {"ZDOTDIR": str(Path(root) / "config/shell/zsh"),
+                               "HISTFILE": history, "RENORM_ZSH_HISTORY": history}
     return [shell, "-i"], {}
 
 

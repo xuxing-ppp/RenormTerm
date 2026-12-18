@@ -60,12 +60,14 @@ def locked(app, *, deploying=False, expected_root=None):
                 raise RuntimeError(
                     "The active RenormTerm installation changed; rerun the operation")
         if hasattr(app, "MANIFEST"):
-            renorm_managed.recover(app)
+            renorm_managed.recover(app, reconcile=False)
         if hasattr(app, "manifest") and not deploying:
             current = app.manifest()
             deployment = renorm_deployment.inspect(app, current)
             if deployment["artifact"] or current.get("artifact_id") or deployment["owner"] == "external":
                 renorm_deployment.check_install(app, current, deployment)
+        if hasattr(app, "MANIFEST") and (not deploying or not app.manifest()):
+            reconcile_applications(app)
         # A killed package removal must be resolved before any other writer
         # continues.  Recovery is deliberately conservative: if it cannot
         # prove that a path was restored, it keeps the backups and journal.
@@ -3417,9 +3419,13 @@ def plan_clean(app):
             if path.is_file() and not path.is_symlink():
                 items.append(_clean_item("logs", path, "Rotated Neovim log"))
     try:
-        items.extend(_clean_item("application", root, "Inactive owned application artifact")
-                     for root in renorm_managed.cleanup_candidates(app))
-    except (OSError, RuntimeError) as error:
+        for entry in renorm_managed.application_cleanup_report(app):
+            blocked = entry["reason"]
+            items.append(_clean_item(
+                "application", entry["path"],
+                "Inactive owned application artifact" if not blocked else blocked,
+                blocked=blocked))
+    except (OSError, RuntimeError, ValueError) as error:
         notices.append(f"Application cleanup is unavailable: {error}")
     for path, mode in _recover_clean(app, dry=True):
         item = _clean_item("recovery", None, "Interrupted clean transaction", name=path.name)
@@ -3432,7 +3438,33 @@ def plan_clean(app):
                   "blocked": blocked, "running": running})
 
 
+def reconcile_applications(app):
+    """Settle obsolete owned versions after activation or recovery."""
+    try:
+        report = renorm_managed.application_cleanup_report(app)
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"Application cleanup is unavailable: {error}", file=sys.stderr)
+        return []
+    removable = [entry["path"] for entry in report if entry["deletable"]]
+    if removable:
+        try:
+            _quarantine(app, removable)
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"Application cleanup is pending and can be retried: {error}",
+                  file=sys.stderr)
+    for entry in report:
+        if not entry["deletable"]:
+            print(f"Keep {entry['path']}: {entry['reason']}", file=sys.stderr)
+    return report
+
+
 def _quarantine(app, paths):
+    versions = renorm_managed.store(app) / "versions"
+    for path in paths:
+        if (path.parent == versions and deployment.digest(path.name)
+                and renorm_managed.owned(app, path, path.name)):
+            if not renorm_managed.deletable_version(app, path):
+                raise RuntimeError(f"Application version changed before removal: {path}")
     entries = [{"path": str(path),
                 "quarantine": str(path.with_name(f".renorm-clean-{uuid.uuid4().hex}-{path.name}"))}
                for path in paths]
@@ -3644,6 +3676,14 @@ def _prune_application_store(app):
     for path in (versions, versions.parent):
         try:
             renorm_managed.private_directory(path)
+            marker = path / renorm_managed.DS_STORE
+            try:
+                info = marker.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
+                    marker.unlink()
             path.rmdir()
         except (OSError, RuntimeError):
             continue
@@ -3719,10 +3759,12 @@ def plan_uninstall(app, keep_config=False):
                    if app.owned_link(path, current.get("links", {}))]
     items = []
     try:
-        items.extend(_clean_item("application", root, "Owned application artifact")
-                     for root in renorm_managed.cleanup_candidates(
-                         app, include_active=True))
-    except (OSError, RuntimeError) as error:
+        items.extend(_clean_item(
+            "application", entry["path"], "Owned application artifact" if entry["deletable"]
+            else entry["reason"], blocked=entry["reason"])
+            for entry in renorm_managed.application_cleanup_report(
+                app, include_active=True))
+    except (OSError, RuntimeError, ValueError) as error:
         raise RuntimeError(f"Application cleanup is unavailable: {error}") from error
     if app.DATA.is_dir() and not app.DATA.is_symlink():
         items.append(_clean_item("runtime", app.DATA, "Private runtime and editor data"))
@@ -3764,7 +3806,11 @@ def print_uninstall(plan, dry_run=True):
     if not plan["registered"]:
         print("No RenormTerm deployment is registered.")
     for item in plan["items"]:
-        print(f"Remove {item['category']:8} {item['path']} ({item['size']} bytes)")
+        if item["category"] == "application" and item.get("blocked"):
+            print(f"Retain {item['category']:8} {item['path']} ({item['size']} bytes) - "
+                  f"{item['description']}")
+        else:
+            print(f"Remove {item['category']:8} {item['path']} ({item['size']} bytes)")
     if plan.get("keep_config"):
         print("Keep user configuration (--keep-config).")
     for action in plan.get("shell_hook_actions") or []:
@@ -3804,7 +3850,7 @@ def apply_uninstall(app, plan, dry_run=False):
             raise RuntimeError("; ".join(messages))
 
     applications = [Path(item["path"]) for item in plan["items"]
-                    if item["category"] == "application"]
+                    if item["category"] == "application" and not item.get("blocked")]
     if applications:
         available = set(renorm_managed.cleanup_candidates(app, include_active=True))
         if not set(applications) <= available:
@@ -3845,6 +3891,9 @@ def apply_uninstall(app, plan, dry_run=False):
         for root in set(applications) - set(verified):
             print(f"Retained {root}: application files changed")
         _prune_application_store(app)
+    for item in plan["items"]:
+        if item["category"] == "application" and item.get("blocked"):
+            print(f"Retained {item['path']}: {item['description']}")
     for path in (app.CONFIG, app.STATE):
         with suppress(OSError):
             path.rmdir()

@@ -83,12 +83,22 @@ These records answer different questions and are deliberately separate:
   software. Removed dependency overrides and internal records are cleaned
   atomically, while retained valid overrides and identifier-unchanged Private
   pins continue through the existing refresh path. `scripts/deploy-local.sh`
-  writes a local build only through an explicit deployment. After a successful
-  switch, unused old versions are cleaned up when ownership and contents still
-  verify; incomplete transactions retain the versions needed for automatic
-  rollback and recovery. Package install, repair, Redeploy and activation use
-  the package repair planner and scoped runtime transaction; runtime
-  reconciliation belongs to the application lifecycle.
+  writes a local build only through an explicit deployment. Every successful
+  activation settles obsolete versions through the same maintenance lock and
+  quarantine as recovery, including repeated deployments and checkout
+  migration. Installation, upgrade, uninstall and maintenance/recovery paths
+  own this lifecycle; ordinary `renorm` startup does not scan for or clean old
+  versions. Only the current Artifact is kept in steady state; incomplete
+  transactions retain the versions needed for automatic rollback and recovery.
+  Recorded files must still verify. The only tolerated
+  unlisted regular user-owned files are Finder `.DS_Store` metadata and legacy
+  Zsh history at the exact path `config/shell/zsh/.zsh_history`; both are
+  discarded with the obsolete Artifact. User history in the stable `HISTFILE`
+  location is never touched by Application cleanup. Unknown files, symlinks,
+  modified files and unverified ownership are reported and retained. Package
+  install, repair, Redeploy and activation use the package repair planner and
+  scoped runtime transaction; runtime reconciliation belongs to the
+  application lifecycle.
 
 ### Review, apply, transactions and recovery
 
@@ -348,7 +358,10 @@ interactively with RenormTerm's rc wrapper; Zsh runs interactively with a
 private `ZDOTDIR` wrapper; other shells run natively. The wrappers load normal
 user configuration first, then RenormTerm's shell integration and the selected
 Python environment. `.bashrc` and `.zshrc` apply; startup is interactive
-non-login, so `.bash_profile` and `.zprofile` do not.
+non-login, so `.bash_profile` and `.zprofile` do not. Interactive Zsh history
+uses the stable user location (`HISTFILE` when set, otherwise
+`$HOME/.zsh_history`), never the versioned Application directory. Bash
+interactive sessions likewise leave the Application content unchanged.
 
 External interactive shells are integrated by one unified hook mechanism for
 Bash and Zsh. Existing `.bashrc` and `.zshrc` files are integrated

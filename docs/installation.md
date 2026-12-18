@@ -284,11 +284,35 @@ The installer only downloads, verifies and unpacks the target artifact before
 handing it to the active application; the target artifact's code does not take
 over the running deployment.
 
-After a successful switch, unused old managed versions are removed safely when
-their ownership and contents still verify. Incomplete transactions preserve
-every version needed for recovery; interrupted activation recovery uses the
-manifest and journal before any cleanup. A failed switch automatically rolls
-back to the previous application and runtime inside the same transaction.
+After a successful activation, unused old managed Artifacts are removed
+regardless of official/local provenance, revision or version label. Recorded
+files and ownership must verify; unknown files, symlinks or modified files are
+reported and retained. Unlisted Finder `.DS_Store` metadata and legacy history
+inside an old Artifact do not block cleanup; that embedded command history is
+deleted with the obsolete Artifact. Cleanup never touches the stable user
+history file. Plain repeated deployment and maintenance recovery also settle
+obsolete versions. Incomplete transactions preserve every version needed for
+recovery; interrupted activation recovery uses the manifest and journal before
+cleanup, and a failed switch automatically rolls back to the previous
+application and runtime inside the same transaction.
+
+An upgrade from v0.2.0 is initially performed by the old active application.
+Because that released upgrade code only accepts pristine old versions, a
+replaced Artifact may remain temporarily after the switch to v0.2.1. Ordinary
+`renorm` startup does not clean it. Later managed maintenance such as another
+install or Application Upgrade, or running Clean or Uninstall from the new
+version, reclaims every safely deletable old Artifact automatically. Users who
+want to clean immediately can review or run the existing Clean command:
+
+```sh
+renorm manage clean --dry-run
+renorm manage clean
+```
+
+Embedded legacy `config/shell/zsh/.zsh_history` is discarded with the old
+Artifact; normal user history outside the Application is not modified, and no
+history backup directory is created. Do not delete version directories by hand
+when a version is reported as blocked.
 
 Application Upgrade and `scripts/deploy-local.sh` preserve the existing shell
 hook ownership records and startup files; the target application does not take

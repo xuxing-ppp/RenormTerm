@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Release reproducibility and isolated application registration."""
 
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import gzip
 import importlib.machinery
 import importlib.util
@@ -32,7 +32,43 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 import renorm_deployment as deployment
 import renorm_maintenance as maintenance
+import renorm_manage as manage
 import renorm_managed as managed
+
+
+def run_in_pty(argv, env, cwd, commands, timeout=20):
+    binary = shutil.which(argv[0], path=env.get("PATH")) or argv[0]
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.chdir(cwd)
+            os.execve(binary, argv, env)
+        finally:
+            os._exit(127)
+    output = bytearray()
+    status = None
+    try:
+        os.write(fd, commands.encode())
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            ready = select.select([fd], [], [], 0.05)[0]
+            if ready:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    output.extend(chunk[-8192:])
+            done, value = os.waitpid(pid, os.WNOHANG)
+            if done:
+                status = value
+                break
+        if status is None:
+            os.kill(pid, signal.SIGKILL)
+            _, status = os.waitpid(pid, 0)
+    finally:
+        os.close(fd)
+    return os.waitstatus_to_exitcode(status), bytes(output)
 
 
 class DistributionTests(unittest.TestCase):
@@ -2983,7 +3019,317 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
         self.assertIn("--upgrade", run())
         self.assertEqual(list(Path(env["TMPDIR"]).glob("renorm-local.*")), [])
 
+    def test_shell_sessions_leave_the_application_artifact_unchanged(self):
+        env = self.isolated()
+        root = self.altered_artifact("stable-shell-history", "config/tmux.conf")
+        metadata = deployment.artifact_metadata(deployment.read_json(root, deployment.ARTIFACT))
+        home = Path(env["HOME"])
+        run_env = {key: value for key, value in os.environ.items()
+                   if key not in ("HISTFILE", "ZDOTDIR")}
+        run_env.update(env)
+        run_env.update(SHELL="/bin/zsh", PATH=os.environ["PATH"])
+        with patch.dict(os.environ, {"HOME": str(home)}, clear=False):
+            os.environ.pop("HISTFILE", None)
+            argv, extra = manage.shell_command(root, "zsh")
+            self.assertEqual(extra["HISTFILE"], str(home / ".zsh_history"))
+            zsh_env = dict(run_env, RENORM_ROOT=str(root), HISTSIZE="100",
+                           SAVEHIST="100", **extra)
+            code, output = run_in_pty(
+                argv, zsh_env, home, "print -r -- history-survives-upgrade\nfalse\nexit 0\n")
+            self.assertEqual(code, 0, output.decode(errors="replace"))
+            history = (home / ".zsh_history").read_bytes()
+            self.assertIn(b"history-survives-upgrade", history)
+            self.assertFalse((root / managed.LEGACY_ZSH_HISTORY).exists())
+            self.assertFalse(managed.verify_version_contents(root, metadata))
+            custom = str(home / "custom-zsh-history")
+            with patch.dict(os.environ, {"HISTFILE": custom}):
+                command = manage.shell_command(root, "zsh")[1]
+            self.assertEqual(command["HISTFILE"], custom)
+            self.assertEqual(command["RENORM_ZSH_HISTORY"], custom)
+            code, output = run_in_pty(
+                argv, dict(zsh_env, **command), home,
+                "print -r -- custom-history-works\nexit 0\n")
+            self.assertEqual(code, 0, output.decode(errors="replace"))
+            self.assertIn(b"custom-history-works", (home / "custom-zsh-history").read_bytes())
 
+            bash_argv, bash_extra = manage.shell_command(root, "bash")
+            self.assertEqual(bash_extra, {})
+            code, output = run_in_pty(
+                bash_argv, dict(run_env, SHELL="/bin/bash", RENORM_ROOT=str(root)), home,
+                "printf '%s\\n' bash-session-ok >/dev/null\nexit 0\n")
+            self.assertEqual(code, 0, output.decode(errors="replace"))
+            self.assertNotIn(b"command not found", output)
+            self.assertFalse(managed.verify_version_contents(root, metadata))
+
+    def test_legacy_runtime_state_is_discarded_across_upgrades_without_touching_user_history(self):
+        env = self.isolated()
+        original = (self.checkout / "config/tmux.conf").read_bytes()
+        archives = [self.build_edited_artifact(
+            f"settle-{label}", {"config/tmux.conf": original + f"\n# {label}\n".encode()})
+            for label in ("first", "second", "third")]
+        artifacts = [self.extract_artifact(archive, f"settle-target-{index}-")
+                     for index, archive in enumerate(archives)]
+        app = self.install_minimal_deployment(env, archives[0])
+        ids = [deployment.artifact_metadata(deployment.read_json(path, deployment.ARTIFACT))["artifact_id"]
+               for path in artifacts]
+        versions = managed.store(app) / "versions"
+        stable_history = app.HOME / ".zsh_history"
+        stable_history.write_bytes(b"normal user history stays untouched\n")
+        backup_state = app.HOME / ".local/share/renormterm-history"
+        histories = {
+            ids[0]: b": 1797500000:0;first session command\n",
+            ids[1]: b": 1797500001:0;second session command\nmore history\n",
+        }
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            managed, "check_inactive"
+        ), patch.object(app, "runtime_repairs", return_value={}), patch.object(
+            managed, "runtime_compatible", return_value=True
+        ):
+            for index, target in enumerate(artifacts[1:]):
+                previous = managed.version_path(app, ids[index])
+                self.assertTrue(previous.is_dir())
+                (previous / managed.DS_STORE).write_bytes(b"finder metadata")
+                (previous / "config" / managed.DS_STORE).write_bytes(b"more metadata")
+                (versions / managed.DS_STORE).write_bytes(b"versions metadata")
+                history = previous / managed.LEGACY_ZSH_HISTORY
+                history.parent.mkdir(parents=True, exist_ok=True)
+                history.write_bytes(histories[ids[index]])
+                history.chmod(0o600)
+                metadata = deployment.artifact_metadata(deployment.read_json(previous, deployment.ARTIFACT))
+                # Source/staging verification remains strict; cleanup is the
+                # only operation that tolerates these known runtime files.
+                with self.assertRaisesRegex(RuntimeError, "Unrecognized files"):
+                    managed.verify_version_contents(previous, metadata)
+                with managed.using_root(app, Path(app.manifest()["root"])):
+                    managed.upgrade_artifact(app, target, self.managed_options())
+                self.assertTrue(Path(app.manifest()["root"]).is_dir())
+                self.assertEqual(app.manifest()["artifact_id"], ids[index + 1])
+                self.assertFalse(previous.exists())
+                self.assertFalse(history.exists())
+                self.assertFalse(backup_state.exists())
+                self.assertEqual({path.name for path in versions.iterdir() if path.is_dir()},
+                                 {ids[index + 1]})
+                self.assertFalse(managed.pending(app))
+                self.assertFalse((app.STATE / "clean-journal.json").exists())
+                self.assertEqual(list(versions.glob(".renorm-clean-*")), [])
+                self.assertEqual(stable_history.read_bytes(), b"normal user history stays untouched\n")
+        self.assertEqual(stable_history.read_bytes(), b"normal user history stays untouched\n")
+        self.assertFalse(backup_state.exists())
+
+    def test_ordinary_startup_does_not_run_application_cleanup(self):
+        env = self.isolated()
+        current_archive = self.build_edited_artifact(
+            "startup-current", self.minimal_runtime_edits({
+                "config/tmux.conf": (self.checkout / "config/tmux.conf").read_bytes()
+                                    + b"\n# current\n"}))
+        stale_archive = self.build_edited_artifact(
+            "startup-stale", self.minimal_runtime_edits({
+                "config/tmux.conf": (self.checkout / "config/tmux.conf").read_bytes()
+                                    + b"\n# stale\n"}))
+        app = self.install_minimal_deployment(env, current_archive)
+        current_id = app.manifest()["artifact_id"]
+        stale_root = self.extract_artifact(stale_archive, "startup-stale-target-")
+        metadata = deployment.artifact_metadata(
+            deployment.read_json(stale_root, deployment.ARTIFACT))
+        stale_id = metadata["artifact_id"]
+        self.assertNotEqual(current_id, stale_id)
+        with patch.dict(os.environ, env, clear=True):
+            stale = managed.stage(app, stale_root, metadata, dry_run=False)
+        history = stale / managed.LEGACY_ZSH_HISTORY
+        history.parent.mkdir(parents=True, exist_ok=True)
+        history.write_bytes(b"history removed only by maintenance cleanup\n")
+        history.chmod(0o600)
+        (stale / managed.DS_STORE).write_bytes(b"finder metadata")
+        stable_history = app.HOME / ".zsh_history"
+        stable_history.write_bytes(b"normal user history stays untouched\n")
+        backup_state = app.HOME / ".local/share/renormterm-history"
+        before = self.persistent_snapshot(env)
+
+        # Ordinary startup must neither clean nor inspect obsolete versions.
+        result = self.run_active_cli(env, "--version")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("RenormTerm development", result.stdout)
+        self.assertEqual(self.persistent_snapshot(env), before)
+        self.assertTrue(stale.is_dir())
+        self.assertTrue(history.is_file())
+        self.assertFalse(backup_state.exists())
+        self.assertEqual(stable_history.read_bytes(), b"normal user history stays untouched\n")
+
+        steady = self.load_app(env, root=Path(app.manifest()["root"]), name="ordinary_startup_fixture")
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(sys, "argv", ["renorm", "--version"]), \
+                patch.object(managed, "application_cleanup_report", side_effect=AssertionError("cleanup scanned")), \
+                patch.object(maintenance, "reconcile_applications", side_effect=AssertionError("cleanup ran")), \
+                patch.object(maintenance, "locked", side_effect=AssertionError("maintenance lock acquired")), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(steady.main(), 0)
+
+        # Entering the existing maintenance lifecycle later settles it once.
+        with patch.dict(os.environ, env, clear=True), \
+                maintenance.locked(steady, expected_root=Path(app.manifest()["root"])):
+            pass
+        self.assertFalse(stale.exists())
+        self.assertFalse(history.exists())
+        self.assertFalse(backup_state.exists())
+        self.assertEqual(stable_history.read_bytes(), b"normal user history stays untouched\n")
+        self.assertEqual({path.name for path in managed.store(app).joinpath("versions").iterdir()
+                          if path.is_dir()}, {current_id})
+        self.assertFalse(managed.pending(app))
+        self.assertFalse((app.STATE / "clean-journal.json").exists())
+
+    def test_unsafe_old_versions_are_reported_and_reclaimed_after_review(self):
+        env = self.isolated()
+        original_source = (self.checkout / "config/tmux.conf").read_bytes()
+        first_archive = self.build_edited_artifact(
+            "unsafe-old", {"config/tmux.conf": original_source + b"\n# old\n"})
+        second_archive = self.build_edited_artifact(
+            "unsafe-new", {"config/tmux.conf": original_source + b"\n# new\n"})
+        first = self.extract_artifact(first_archive, "unsafe-old-target-")
+        second = self.extract_artifact(second_archive, "unsafe-new-target-")
+        app = self.install_minimal_deployment(env, first_archive)
+        first_id = app.manifest()["artifact_id"]
+        second_id = deployment.artifact_metadata(
+            deployment.read_json(second, deployment.ARTIFACT))["artifact_id"]
+        root = managed.version_path(app, first_id)
+        original = (root / "config/tmux.conf").read_bytes()
+        owner = (root / deployment.OWNER).read_bytes()
+        unknown = root / "config/user-notes.txt"
+        (root / managed.DS_STORE).write_bytes(b"finder")
+        history = root / managed.LEGACY_ZSH_HISTORY
+        history.parent.mkdir(parents=True, exist_ok=True)
+        history.write_bytes(b"discardable old shell history\n")
+        history.chmod(0o600)
+        backup_state = app.HOME / ".local/share/renormterm-history"
+
+        def active_report():
+            return next(entry for entry in managed.application_cleanup_report(
+                app, include_active=True) if entry["path"] == root)
+
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            managed, "check_inactive"
+        ), patch.object(app, "runtime_repairs", return_value={}), patch.object(
+            managed, "runtime_compatible", return_value=True
+        ):
+            unknown.write_text("do not delete user notes\n")
+            entry = active_report()
+            self.assertFalse(entry["deletable"])
+            self.assertIn("Unrecognized files", entry["reason"])
+            with redirect_stderr(io.StringIO()) as errors:
+                with managed.using_root(app, root):
+                    managed.upgrade_artifact(app, second, self.managed_options())
+            self.assertIn("Keep", errors.getvalue())
+            self.assertIn("Unrecognized files", errors.getvalue())
+            self.assertTrue(root.is_dir())
+            self.assertTrue(unknown.is_file())
+            self.assertTrue(history.is_file())
+            self.assertFalse(backup_state.exists())
+            plan = maintenance.plan_clean(app)
+            item = next(item for item in plan["items"] if item["path"] == str(root))
+            self.assertEqual(item["category"], "application")
+            self.assertIn("Unrecognized files", item["blocked"])
+            self.assertEqual(item["description"], item["blocked"])
+            self.assertNotIn(str(root), plan["default_selection"])
+            with self.assertRaisesRegex(RuntimeError, "Cannot clean"):
+                maintenance.select_clean(plan, [str(root)])
+
+            unknown.unlink()
+            (root / "config/tmux.conf").write_bytes(original + b"# tampered\n")
+            entry = active_report()
+            self.assertFalse(entry["deletable"])
+            self.assertIn("failed verification: config/tmux.conf", entry["reason"])
+            (root / "config/tmux.conf").write_bytes(original)
+
+            outside = Path(env["HOME"]) / "outside-user-file"
+            outside.write_text("protected\n")
+            (root / "config/external-link").symlink_to(outside)
+            entry = active_report()
+            self.assertFalse(entry["deletable"])
+            self.assertIn("symlink", entry["reason"])
+            (root / "config/external-link").unlink()
+            self.assertEqual(outside.read_text(), "protected\n")
+
+            (root / deployment.OWNER).write_text(json.dumps({
+                "owner": "renormterm", "artifact_id": "0" * 64}))
+            entry = active_report()
+            self.assertFalse(entry["deletable"])
+            self.assertIn("ownership", entry["reason"])
+            (root / deployment.OWNER).write_bytes(owner)
+            self.assertTrue(active_report()["deletable"])
+
+            # Same-artifact repeat deployment has no activation transaction,
+            # but maintenance recovery still settles the now-safe old version.
+            with managed.using_root(app, managed.version_path(app, second_id)):
+                managed.upgrade_artifact(app, second, self.managed_options())
+            self.assertFalse(root.exists())
+            self.assertFalse(backup_state.exists())
+            self.assertEqual({path.name for path in managed.store(app).joinpath("versions").iterdir()
+                              if path.is_dir()}, {second_id})
+            self.assertFalse(maintenance.plan_clean(app)["items"])
+
+    def test_uninstall_discards_legacy_history_and_reports_unsafe_application(self):
+        env = self.isolated()
+        archive = self.build_edited_artifact(
+            "uninstall-runtime-state", self.minimal_runtime_edits({
+                "config/tmux.conf": (self.checkout / "config/tmux.conf").read_bytes()
+                                    + b"\n# uninstall runtime state\n"}))
+        app = self.install_minimal_deployment(env, archive)
+        identity = app.manifest()["artifact_id"]
+        root = managed.version_path(app, identity)
+        history = root / managed.LEGACY_ZSH_HISTORY
+        history.parent.mkdir(parents=True, exist_ok=True)
+        history.write_bytes(b"discarded history before uninstall\n")
+        (root / managed.DS_STORE).write_bytes(b"finder")
+        (managed.store(app) / managed.DS_STORE).write_bytes(b"finder root")
+        (managed.store(app) / "versions" / managed.DS_STORE).write_bytes(b"finder versions")
+        stable_history = app.HOME / ".zsh_history"
+        stable_history.write_bytes(b"normal user history survives uninstall\n")
+        backup_state = app.HOME / ".local/share/renormterm-history"
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            app.renorm_maintenance, "_uninstall_blockers", return_value=[]
+        ):
+            with managed.using_root(app, root):
+                plan = app.renorm_maintenance.plan_uninstall(app, keep_config=True)
+                item = next(item for item in plan["items"] if item["category"] == "application")
+                self.assertEqual(item["path"], str(root))
+                self.assertIsNone(item["blocked"])
+                with redirect_stdout(io.StringIO()):
+                    app.renorm_maintenance.apply_uninstall(app, plan)
+            self.assertFalse(root.exists())
+            self.assertFalse(managed.store(app).exists())
+            self.assertFalse(backup_state.exists())
+            self.assertEqual(stable_history.read_bytes(), b"normal user history survives uninstall\n")
+            self.assertFalse(managed.pending(app))
+
+        env = self.isolated()
+        app = self.install_minimal_deployment(env, archive)
+        identity = app.manifest()["artifact_id"]
+        root = managed.version_path(app, identity)
+        history = root / managed.LEGACY_ZSH_HISTORY
+        history.parent.mkdir(parents=True, exist_ok=True)
+        history.write_bytes(b"discarded with blocked artifact\n")
+        unknown = root / "config/user-notes.txt"
+        unknown.write_text("private notes\n")
+        backup_state = app.HOME / ".local/share/renormterm-history"
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            app.renorm_maintenance, "_uninstall_blockers", return_value=[]
+        ):
+            with managed.using_root(app, root):
+                plan = app.renorm_maintenance.plan_uninstall(app, keep_config=True)
+                item = next(item for item in plan["items"] if item["category"] == "application")
+                self.assertIn("Unrecognized files", item["blocked"])
+                with redirect_stdout(io.StringIO()) as review:
+                    app.renorm_maintenance.print_uninstall(plan)
+                with redirect_stdout(io.StringIO()) as output:
+                    app.renorm_maintenance.apply_uninstall(app, plan)
+            self.assertIn(f"Retain application {root}", review.getvalue())
+            self.assertIn("Unrecognized files", review.getvalue())
+            self.assertIn(f"Retained {root}: Unrecognized files", output.getvalue())
+            self.assertFalse(app.MANIFEST.exists())
+            self.assertFalse(app.ENTRY.is_symlink())
+            self.assertTrue(root.is_dir())
+            self.assertEqual(unknown.read_text(), "private notes\n")
+            self.assertEqual(history.read_bytes(), b"discarded with blocked artifact\n")
+            self.assertFalse(backup_state.exists())
 
 
 if __name__ == "__main__":

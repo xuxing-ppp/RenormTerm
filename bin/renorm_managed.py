@@ -18,6 +18,8 @@ import renorm_deployment as deployment
 
 JOURNAL = "application-activation.json"
 INDEX_VERSION = 3
+DS_STORE = ".DS_Store"
+LEGACY_ZSH_HISTORY = "config/shell/zsh/.zsh_history"
 
 
 class LegacyProjectIndex(ValueError):
@@ -82,7 +84,7 @@ def stage(app, source, metadata, *, dry_run):
             raise RuntimeError(f"Conflicting unowned application directory: {destination}")
         if deployment.artifact_metadata(deployment.read_json(destination, deployment.ARTIFACT)) != metadata:
             raise RuntimeError(f"Managed application metadata changed: {destination}")
-        verify_version_contents(destination, metadata)
+        verify_version_contents(destination, metadata, tolerate_runtime=True)
         return destination
     if dry_run:
         deployment.verify_tree(source, metadata)
@@ -305,9 +307,12 @@ def pending(app):
     return os.path.lexists(app.STATE / JOURNAL)
 
 
-def recover(app):
+def recover(app, *, reconcile=True):
     """Resolve links using the atomic manifest write as the commit record."""
     if not pending(app):
+        if reconcile:
+            import renorm_maintenance as maintenance
+            maintenance.reconcile_applications(app)
         return
     record = deployment.read_json(app.STATE, JOURNAL)
     fields = {"artifact_id", "old_root", "old_manifest", "new_manifest", "previous"}
@@ -362,6 +367,12 @@ def recover(app):
         if observed[path] != value:
             replace_link(app, path, observed[path], value)
     (app.STATE / JOURNAL).unlink()
+    # Successful activations settle obsolete versions here. A failed
+    # activation that rolled back keeps its verified staged target for retry;
+    # the next completed activation or maintenance recovery can reclaim it.
+    if reconcile and committed:
+        import renorm_maintenance as maintenance
+        maintenance.reconcile_applications(app)
 
 
 def activate(app, current, targets, data, rollback, *, managed=False, runtime=None, files=None):
@@ -752,30 +763,38 @@ def active_version(app, current):
     return root, metadata
 
 
-def verify_version_contents(root, metadata):
+def verify_version_contents(root, metadata, *, tolerate_runtime=False):
+    """Verify recorded files; only cleanup may tolerate known runtime state."""
     allowed = set(metadata["files"]) | {deployment.ARTIFACT, deployment.OWNER}
     directories = {str(parent) for name in allowed for parent in Path(name).parents if parent != Path(".")}
+    unexpected = []
     for path in root.rglob("*"):
         name = str(path.relative_to(root))
-        if (path.is_symlink() or (path.is_dir() and name not in directories)
-                or (not path.is_dir() and (not path.is_file() or name not in allowed))):
-            raise RuntimeError(f"Unexpected file in the managed application: {path}")
-    deployment.verify_tree(root, metadata)
-
-
-def deletable_version(app, root):
-    """Delete only complete, pristine version directories with our receipt."""
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            raise RuntimeError(f"Application entry is a symlink: {path}")
+        if stat.S_ISDIR(info.st_mode):
+            if name not in directories:
+                raise RuntimeError(f"Unexpected directory in the managed application: {name}")
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError(f"Unexpected non-regular application entry: {name}")
+        if name in allowed:
+            continue
+        if (tolerate_runtime and info.st_uid == os.getuid()
+                and (path.name == DS_STORE or name == LEGACY_ZSH_HISTORY)):
+            continue
+        unexpected.append(name)
+    if unexpected:
+        raise RuntimeError("Unrecognized files in the managed application: " + ", ".join(unexpected))
     try:
-        version, metadata = recorded_version(app, root.name)
-        if root != version:
-            return False
-        verify_version_contents(root, metadata)
-    except (OSError, RuntimeError, ValueError):
-        return False
-    return True
+        deployment.verify_tree(root, metadata)
+    except FileNotFoundError as error:
+        raise RuntimeError(f"Recorded application file is missing: {error.filename}") from error
 
 
-def cleanup_candidates(app, *, include_active=False):
+def application_cleanup_report(app, *, include_active=False):
+    """Account for every version; deletable entries contain no unknown data."""
     if pending(app):
         return []
     current = app.manifest()
@@ -784,9 +803,47 @@ def cleanup_candidates(app, *, include_active=False):
         return []
     private_directory(store(app))
     private_directory(versions)
-    keep = set() if include_active else {current.get("artifact_id")}
-    return [root for root in sorted(versions.iterdir())
-            if root.name not in keep and deletable_version(app, root)]
+    keep = current.get("artifact_id")
+    report = []
+    for root in sorted(versions.iterdir()):
+        try:
+            info = root.lstat()
+        except FileNotFoundError:
+            continue
+        if (root.name == DS_STORE and stat.S_ISREG(info.st_mode)
+                and info.st_uid == os.getuid()):
+            continue
+        active = root.name == keep
+        if active and not include_active:
+            continue
+        entry = {"path": root, "deletable": False, "reason": None}
+        try:
+            version, metadata = recorded_version(app, root.name)
+            if root != version:
+                raise RuntimeError("Application version is not at its owned store path")
+            verify_version_contents(root, metadata, tolerate_runtime=True)
+            entry["deletable"] = True
+        except (OSError, RuntimeError, ValueError) as error:
+            entry["reason"] = str(error)
+        report.append(entry)
+    return report
+
+
+def deletable_version(app, root):
+    """Accept recorded content plus the two known runtime-generated files."""
+    try:
+        version, metadata = recorded_version(app, root.name)
+        if root != version:
+            return False
+        verify_version_contents(root, metadata, tolerate_runtime=True)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return True
+
+
+def cleanup_candidates(app, *, include_active=False):
+    return [entry["path"] for entry in application_cleanup_report(
+        app, include_active=include_active) if entry["deletable"]]
 
 
 def dependency_names(root):
@@ -1218,10 +1275,4 @@ def change_version(app, current, source, metadata, options, maintenance):
     finally:
         if temp is not None and not pending(app) and temp.exists():
             shutil.rmtree(temp)
-    try:
-        obsolete = cleanup_candidates(app)
-        if obsolete:
-            maintenance._quarantine(app, obsolete)
-    except (OSError, ValueError, RuntimeError) as error:
-        print(f"Application switched. Cleanup can be retried: {error}", file=sys.stderr)
     return 0
