@@ -26,14 +26,16 @@ for option in "$@"; do
 Usage: scripts/deploy-local.sh [--dry-run] [--interactive | --yes | --non-interactive]
                                [installer options]
 
-Build the current Git checkout as a local artifact, including modified tracked
-files, verify it, and deploy it through install.sh. An existing managed
-deployment is upgraded, a checkout deployment is migrated, and the same
-artifact is left unchanged. The current private runtime is reused when the
-build changes only application files.
+Build the current Git checkout as a local artifact, verify it, and deploy it.
+An existing managed deployment goes through its active `renorm manage upgrade`
+entry; first installation and checkout migration use the checkout installer.
+The same managed artifact is left unchanged. The current private runtime is
+reused when the build changes only application files.
 
-Installer options include --preset, --dependency-mode, --dep, --feature, --language,
---component, --archives and --pilot.
+Managed upgrades accept --dry-run, --yes, --non-interactive, --interactive and
+--archives and preserve existing configuration and dependency policy. First
+installation and checkout migration also accept --preset, --dependency-mode,
+--dep, --feature, --language, --component and --pilot.
 HELP
             exit 0
             ;;
@@ -64,31 +66,81 @@ archive=$("$python" -B "$root/scripts/package_release.py" build --local --output
 identity=$("$python" -B "$root/scripts/package_release.py" verify "$archive") ||
     fail "could not verify the local artifact"
 
-# Managed records carry an explicit owner. A checkout migration has the
-# checkout root but no managed owner, so only a different managed artifact
-# needs the application-switch path.
-upgrade=no
+# Only the currently active Application may upgrade itself. An intact managed
+# record always goes through its formal upgrade entry, including same-artifact
+# repeats. First installs and checkout migrations keep their separate bootstrap.
+managed=no
 if [ -f "$manifest" ]; then
-    action=$("$python" -I - "$manifest" "$identity" <<'PY'
+    if "$python" -I - "$manifest" <<'PY'
 import json
 import sys
 
 try:
     record = json.load(open(sys.argv[1], encoding="utf-8"))
 except (OSError, ValueError):
-    print("unknown")
-else:
-    if record.get("application_owner") != "renormterm":
-        print("migrate")
-    elif record.get("artifact_id") == sys.argv[2]:
-        print("repeat")
-    else:
-        print("upgrade")
+    raise SystemExit(1)
+raise SystemExit(not isinstance(record, dict) or record.get("application_owner") != "renormterm")
 PY
-)
-    if [ "$action" = upgrade ]; then upgrade=yes; fi
+    then managed=yes; fi
 fi
-[ "$upgrade" = no ] || set -- "$@" --upgrade
+
+if [ "$managed" = yes ]; then
+    entry=$home/.local/bin/renorm
+    [ -x "$entry" ] || fail "the active RenormTerm entry is unavailable: $entry"
+    status=0
+    "$python" -B - "$entry" "$archive" "$@" <<'PY' || status=$?
+import subprocess
+import sys
+
+
+def normalize(arguments):
+    forwarded = []
+    rejected = ("--preset", "--dep", "--feature", "--language", "--component")
+    index = 0
+    while index < len(arguments):
+        option = arguments[index]
+        index += 1
+        if option == "--":
+            forwarded.extend(arguments[index - 1:])
+            break
+        if option == "--non-interactive":
+            forwarded.append("--yes")
+        elif option == "--pilot":
+            continue
+        elif option == "--dependency-mode" or option.startswith("--dependency-mode="):
+            value = arguments[index] if option == "--dependency-mode" and index < len(arguments) else option.partition("=")[2]
+            if option == "--dependency-mode":
+                index += 1
+            if value not in ("auto", "private", "advanced"):
+                raise ValueError("invalid --dependency-mode value")
+            # Valid managed upgrade compatibility option; upgrades preserve policy.
+        elif option in rejected or any(option.startswith(item + "=") for item in rejected):
+            raise ValueError("Application upgrades preserve existing configuration and dependency policy")
+        elif option == "--archives" and index < len(arguments):
+            forwarded.extend((option, arguments[index]))
+            index += 1
+        else:
+            forwarded.append(option)
+    return forwarded
+
+
+try:
+    forwarded = normalize(sys.argv[3:])
+except ValueError as error:
+    print(f"renorm deploy-local: {error}", file=sys.stderr)
+    raise SystemExit(2)
+try:
+    completed = subprocess.run(
+        [sys.executable, "-B", sys.argv[1], "manage", "upgrade", "--archive", sys.argv[2], *forwarded])
+except OSError as error:
+    print(f"renorm deploy-local: cannot run the active RenormTerm entry: {error}", file=sys.stderr)
+    raise SystemExit(1)
+if completed.returncode < 0:
+    raise SystemExit(128 - completed.returncode)
+raise SystemExit(completed.returncode)
+PY
+    exit "$status"
+fi
 
 status=0
 /bin/sh "$root/install.sh" --archive "$archive" "$@" || status=$?

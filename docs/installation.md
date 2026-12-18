@@ -456,9 +456,10 @@ Zsh and the file is missing. Open a new shell to enable `renorm`, `rp` and
 ### Local deployment workflow
 
 `scripts/deploy-local.sh` builds the current checkout, including modified
-tracked files, verifies the local artifact, and deploys it through the same
-bootstrap used by releases. It keeps the temporary build outside the checkout
-and removes it afterwards.
+tracked files, verifies the local artifact, and deploys it through the active
+Application's formal upgrade entry or, for a first installation/checkout
+migration, the checkout installer. It keeps the temporary build outside the
+checkout and removes it afterwards.
 
 ```sh
 scripts/deploy-local.sh --dry-run
@@ -474,19 +475,25 @@ The wrapper selects the operation automatically:
 
 - no deployment: first managed installation;
 - a registered compatible checkout: lossless migration to managed storage;
-- another managed application: an Application Upgrade;
-- the same artifact: no change, after verifying the deployment.
+- another managed application or the same managed artifact: a normal
+  Application Upgrade through the current active installation; the same
+  artifact is reported as already active without replacement.
 
 Only tracked, allowlisted files are included. `git add` a new file and list it
 in `scripts/release-files.txt` before building. Editing source does not affect
 the running managed application; only an explicit deploy does. A pure
 application change reuses the private runtime, while changed Private release
 pins, archive checksums, Mason lock inputs or plugin locks are reconciled in
-the same deployment transaction. `--dry-run`, `--yes`,
-`--non-interactive`, `--interactive` and installer options such as `--preset`,
-`--dependency-mode`, `--dep`, `--feature`, `--language`, `--component`,
-`--archives` and `--pilot` are forwarded. `--archive`, `--version` and
-`--upgrade` are selected by the wrapper and cannot be passed through.
+the same deployment transaction. For an existing managed deployment the
+wrapper invokes the active Application's `renorm manage upgrade --archive`
+entry and forwards `--dry-run`, `--yes`, `--non-interactive`, `--interactive`
+and `--archives`; `--non-interactive` maps to `--yes`, and valid
+`--dependency-mode` or `--pilot` installation options are accepted as no-ops
+because managed upgrades preserve the existing configuration, dependencies and
+shell integration. Provisioning overrides such as `--preset`, `--dep`,
+`--feature`, `--language` and `--component` are accepted only for first
+installation and checkout migration. `--archive`, `--version` and `--upgrade`
+are selected by the wrapper and cannot be passed through.
 
 Each successful deployment removes the replaced unused managed version when it
 can be verified. The checkout is never overwritten; deploy from the desired

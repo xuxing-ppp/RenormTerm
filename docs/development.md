@@ -49,8 +49,11 @@ requires the installed editor runtime.
 
 Use `scripts/deploy-local.sh` to run current source without making the checkout
 the live application. It builds a local artifact from tracked, allowlisted
-files, including uncommitted tracked modifications, verifies it, and passes it
-to `install.sh`. The temporary build directory is removed afterwards.
+files, including uncommitted tracked modifications, verifies it, and deploys it.
+First installation and checkout migration pass it to the checkout `install.sh`;
+an existing managed deployment is handed to the active Application through
+`renorm manage upgrade --archive`. The temporary build directory is removed
+afterwards.
 
 ```bash
 scripts/deploy-local.sh --dry-run
@@ -61,15 +64,20 @@ scripts/deploy-local.sh --yes
 Run this from an external terminal. An active workspace or persistent terminal
 blocks the application switch.
 
-The wrapper selects first installation, checkout migration, Application
-Upgrade or an unchanged repeat deployment automatically. It adds `--upgrade`
-only for a different managed artifact. A build that changes only application
-files reuses the private runtime; changed runtime inputs, including added or
-removed dependency declarations, use the normal staged runtime transition with
-Application Upgrade dependency reconciliation. `--interactive`, `--non-interactive` and installer options
-such as `--preset`, `--dependency-mode`, `--dep`, `--feature`, `--language`,
-`--component` and `--archives` are forwarded. Do not pass `--archive`, `--version` or `--upgrade`;
-the wrapper selects those.
+The wrapper selects first installation, checkout migration, or the active
+Application's normal upgrade entry automatically. Existing managed deployments
+always use that active entry, including same-artifact repeats, which report the
+artifact as already active without replacing it. A build that changes only
+application files reuses the private runtime; changed runtime inputs, including
+added or removed dependency declarations, use the normal staged runtime
+transition with Application Upgrade dependency reconciliation. Managed upgrades
+forward `--dry-run`, `--yes`, `--non-interactive`, `--interactive` and
+`--archives`; `--non-interactive` maps to `--yes`, and valid `--dependency-mode`
+or `--pilot` are accepted as no-ops because configuration, dependency policy and
+shell integration are preserved. Provisioning options such as `--preset`,
+`--dep`, `--feature`, `--language` and `--component` apply only to first
+installation and checkout migration. Do not pass `--archive`, `--version` or
+`--upgrade`; the wrapper selects those.
 
 Editing the checkout does not change the managed application. Only a deploy
 does. New distributed files must be tracked and listed in

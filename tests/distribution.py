@@ -2936,7 +2936,7 @@ esac
         self.assertFalse((Path(env["XDG_DATA_HOME"]) / "renormterm-app").exists())
         self.assertEqual(list(Path(env["TMPDIR"]).glob("renorm-local.*")), [])
 
-    def test_local_deploy_selects_first_migration_repeat_and_upgrade(self):
+    def test_local_deploy_selects_first_migration_and_active_upgrade_entry(self):
         checkout = self.local_deploy_checkout()
         overlay = checkout / "config/tmux.conf"
         overlay.write_text(overlay.read_text() + "\n# local deploy\n")
@@ -2954,58 +2954,101 @@ cp -- "$archive" "$DEPLOY_ARCHIVE"
 printf '%s\\n' "$@" > "$DEPLOY_LOG"
 """)
         env = self.isolated()
-        env.update(DEPLOY_LOG=str(Path(env["TMPDIR"]) / "args"),
+        env.update(DEPLOY_LOG=str(Path(env["TMPDIR"]) / "install-args"),
+                   ACTIVE_LOG=str(Path(env["TMPDIR"]) / "active-args"),
                    DEPLOY_ARCHIVE=str(Path(env["TMPDIR"]) / "artifact.tar.gz"))
         script = checkout / "scripts/deploy-local.sh"
         state = Path(env["XDG_STATE_HOME"]) / "renormterm/deployment.json"
+        entry = Path(env["HOME"]) / ".local/bin/renorm"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("""import os, shutil, sys
+args = sys.argv[1:]
+archive = args[args.index("--archive") + 1]
+shutil.copyfile(archive, os.environ["DEPLOY_ARCHIVE"])
+open(os.environ["ACTIVE_LOG"], "w").write("\\n".join(args))
+""")
+        entry.chmod(0o755)
+        install_log = Path(env["DEPLOY_LOG"])
+        active_log = Path(env["ACTIVE_LOG"])
+        copied = Path(env["DEPLOY_ARCHIVE"])
 
-        def run():
+        def run(*args, expect=0):
+            install_log.unlink(missing_ok=True)
+            active_log.unlink(missing_ok=True)
+            copied.unlink(missing_ok=True)
             result = subprocess.run(
-                ["/bin/sh", script, "--dry-run", "--pilot"],
-                env=env, cwd=checkout, capture_output=True, text=True,
+                ["/bin/sh", script, *args], env=env, cwd=checkout,
+                capture_output=True, text=True, timeout=90,
             )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            args = Path(env["DEPLOY_LOG"]).read_text().splitlines()
-            self.assertTrue(Path(env["DEPLOY_ARCHIVE"]).is_file())
-            built = Path(args[args.index("--archive") + 1])
-            self.assertFalse(built.exists())
-            return args
+            self.assertEqual(result.returncode, expect, result.stdout + result.stderr)
+            self.assertEqual(list(Path(env["TMPDIR"]).glob("renorm-local.*")), [])
+            return (install_log.read_text().splitlines() if install_log.exists() else None,
+                    active_log.read_text().splitlines() if active_log.exists() else None,
+                    result)
 
-        first = run()
-        self.assertNotIn("--upgrade", first)
-        with tarfile.open(env["DEPLOY_ARCHIVE"]) as tar:
+        # No deployment: the checked-out installer remains the first-install entry.
+        installed, active, _ = run("--dry-run", "--pilot")
+        self.assertIsNone(active)
+        self.assertEqual(installed[:3], ["--archive", installed[1], "--dry-run"])
+        built = Path(installed[1])
+        self.assertFalse(built.exists())
+        self.assertNotIn("--upgrade", installed)
+        self.assertTrue(copied.is_file())
+        with tarfile.open(copied) as tar:
             metadata = json.load(tar.extractfile("renormterm/artifact.json"))
             self.assertTrue(metadata["dirty"])
             self.assertIn("# local deploy",
                           tar.extractfile("renormterm/config/tmux.conf").read().decode())
             identity = metadata["artifact_id"]
 
+        # Existing managed deployments always use the active Application's
+        # formal upgrade entry: no checkout delegation and no identity branch.
         state.parent.mkdir(parents=True)
-        state.write_text(json.dumps({"application_owner": "renormterm", "artifact_id": identity}))
-        self.assertNotIn("--upgrade", run())
+        for artifact_id, extra in (
+            (identity, ("--dry-run", "--pilot")),
+            ("0" * 64, ("--dry-run", "--pilot")),
+            ("0" * 64, ("--yes", "--pilot")),
+            ("0" * 64, ("--yes", "--non-interactive", "--pilot",
+                        "--dependency-mode", "private", "--archives", "/private/archives",
+                        "--dry-run")),
+        ):
+            with self.subTest(artifact_id=artifact_id, extra=extra):
+                state.write_text(json.dumps({
+                    "application_owner": "renormterm", "artifact_id": artifact_id}))
+                installed, active, _ = run(*extra)
+                self.assertIsNone(installed)
+                self.assertEqual(active[:4], ["manage", "upgrade", "--archive", active[3]])
+                self.assertNotIn("--upgrade", active)
+                self.assertNotIn("--pilot", active)
+                self.assertNotIn("--dependency-mode", active)
+                self.assertTrue(copied.is_file())
+                if "--yes" in extra or "--non-interactive" in extra:
+                    self.assertIn("--yes", active)
+                if "--non-interactive" in extra:
+                    self.assertNotIn("--non-interactive", active)
+                if "--archives" in extra:
+                    self.assertEqual(active[active.index("--archives") + 1], "/private/archives")
+                if "--dry-run" in extra:
+                    self.assertIn("--dry-run", active)
 
+        # Installer-only provisioning overrides remain rejected for a managed
+        # change, as before; invalid compatibility values also fail clearly.
         state.write_text(json.dumps({"application_owner": "renormterm", "artifact_id": "0" * 64}))
-        self.assertIn("--upgrade", run())
+        for extra in (("--preset", "minimal"), ("--feature", "git=on"),
+                      ("--language", "python=lsp=on"), ("--dep", "typst=private"),
+                      ("--component", "python:lsp=on"), ("--dependency-mode", "invalid")):
+            with self.subTest(rejected=extra):
+                installed, active, result = run(*extra, expect=2)
+                self.assertIsNone(installed)
+                self.assertIsNone(active)
+                self.assertIn("deploy-local:", result.stderr)
 
+        # A registered checkout still uses the existing migration bootstrap.
         state.write_text(json.dumps({"root": str(checkout.resolve())}))
-        self.assertNotIn("--upgrade", run())
-
-        runtime_input = checkout / "config/nvim/lazy-lock.json"
-        original_lock = runtime_input.read_bytes()
-        try:
-            runtime_input.write_bytes(original_lock + b"\n")
-            state.write_text(json.dumps({"application_owner": "renormterm",
-                                         "artifact_id": "0" * 64}))
-            args = run()
-            self.assertIn("--upgrade", args)
-            self.assertIn("--archive", args)
-            with tarfile.open(env["DEPLOY_ARCHIVE"]) as tar:
-                self.assertIn("renormterm/config/nvim/lazy-lock.json", tar.getnames())
-                self.assertEqual(tar.extractfile(
-                    "renormterm/config/nvim/lazy-lock.json").read(),
-                    original_lock + b"\n")
-        finally:
-            runtime_input.write_bytes(original_lock)
+        installed, active, _ = run("--dry-run", "--pilot")
+        self.assertIsNone(active)
+        self.assertEqual(installed[:2], ["--archive", installed[1]])
+        self.assertNotIn("--upgrade", installed)
 
         original = Path(env["TMPDIR"]) / "original-state/renormterm"
         original.mkdir(parents=True)
@@ -3013,11 +3056,29 @@ printf '%s\\n' "$@" > "$DEPLOY_LOG"
             json.dumps({"application_owner": "renormterm", "artifact_id": identity}))
         env["RENORM_ORIGINAL_XDG_STATE_HOME"] = str(original.parent)
         env["XDG_STATE_HOME"] = str(Path(env["TMPDIR"]) / "unused-state")
-        self.assertNotIn("--upgrade", run())
+        installed, active, _ = run("--dry-run", "--pilot")
+        self.assertIsNone(installed)
+        self.assertEqual(active[:3], ["manage", "upgrade", "--archive"])
         (original / "deployment.json").write_text(
             json.dumps({"application_owner": "renormterm", "artifact_id": "0" * 64}))
-        self.assertIn("--upgrade", run())
-        self.assertEqual(list(Path(env["TMPDIR"]).glob("renorm-local.*")), [])
+        installed, active, _ = run("--dry-run", "--pilot")
+        self.assertIsNone(installed)
+        self.assertEqual(active[:3], ["manage", "upgrade", "--archive"])
+
+        runtime_input = checkout / "config/nvim/lazy-lock.json"
+        original_lock = runtime_input.read_bytes()
+        try:
+            runtime_input.write_bytes(original_lock + b"\n")
+            installed, active, _ = run("--dry-run")
+            self.assertIsNone(installed)
+            self.assertEqual(active[:3], ["manage", "upgrade", "--archive"])
+            with tarfile.open(copied) as tar:
+                self.assertIn("renormterm/config/nvim/lazy-lock.json", tar.getnames())
+                self.assertEqual(tar.extractfile(
+                    "renormterm/config/nvim/lazy-lock.json").read(),
+                    original_lock + b"\n")
+        finally:
+            runtime_input.write_bytes(original_lock)
 
     def test_shell_sessions_leave_the_application_artifact_unchanged(self):
         env = self.isolated()
