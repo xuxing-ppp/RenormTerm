@@ -24,6 +24,15 @@ project-oriented terminal environment. Edit source code, run computations, read
 documents and manage Git without leaving the terminal. Use the same workflow
 locally or on a remote machine over SSH.
 
+## Product Showcase
+
+[![RenormTerm — Product Trailer](assets/trailer-cover.jpg)](https://youtu.be/-MK_2Rx9fEo)
+
+<p align="center">
+  <a href="https://youtu.be/-MK_2Rx9fEo">▶ Watch on YouTube</a> ·
+  <a href="https://www.bilibili.com/video/BV11ymZz5Efc/">▶ 哔哩哔哩（中文版）</a>
+</p>
+
 ## Features
 
 | | |
