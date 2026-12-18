@@ -725,11 +725,11 @@ def lifecycle(manager, source, destination):
     third.keys(b"\x1c\x0e")
     eventually("terminal Normal mode", lambda: manager.editor(project, "mode()") == "n")
     third.click(0, click_x + 1 + origin_x, click_y + origin_y)
-    eventually("the click in Normal mode was processed",
-               lambda: manager.editor(project, "getmousepos().screencol") == str(click_x + 1))
-    assert manager.editor(project, "mode()") == "n"
-    third.keys(b"i")
-    eventually("i restores terminal input", lambda: manager.editor(project, "mode()") == "t")
+    eventually("a click in Terminal-Normal restores terminal input",
+               lambda: manager.editor(project, "mode()") == "t")
+    third.keys(b"printf 'click-resumed\\n'\r")
+    eventually("input after the restoring click reaches the shell",
+               lambda: "\nclick-resumed\n" in manager.capture(terminal))
     find_output = """(function()
         for i, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
           if vim.trim(line) == 'click-input' then

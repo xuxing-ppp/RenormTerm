@@ -9,6 +9,9 @@ ui {
     pane_frames { border_style "heavy"; }
 }
 mouse_hover_effects false
+// Native click-through: the first click on inactive pane content also reaches
+// programs that requested mouse reporting.
+mouse_click_through true
 // Ctrl+wheel belongs to the focused application (TermPDF zoom/scroll);
 // pane resizing stays on the native frame drag. Zellij's default ResizeScroll
 // binding silently consumes Ctrl+wheel when mouse_scroll_resize is false, so

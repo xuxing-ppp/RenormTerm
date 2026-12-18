@@ -50,8 +50,10 @@ local function is_normal(mode)
   return mode == "n" or mode == "nt"
 end
 
-local function resume_if_idle(buf)
-  if terminal(buf) and not vim.b[buf].renorm_browsing and is_normal(api.nvim_get_mode().mode) then
+local function resume_if_idle(buf, from_click)
+  if terminal(buf) and is_normal(api.nvim_get_mode().mode)
+    and (from_click or not vim.b[buf].renorm_browsing) then
+    if from_click then vim.b[buf].renorm_browsing = nil end
     vim.cmd.startinsert()
   end
 end
@@ -2042,12 +2044,14 @@ function M.setup()
     local buf, win = api.nvim_get_current_buf(), api.nvim_get_current_win()
     local mode = api.nvim_get_mode().mode
     local mouse = name:gsub("^<[234]%-", "<")
+    terminal_exit = nil
     if mouse == "<LeftMouse>" then
       if tab_press then cancel_press() end
       local pos = vim.fn.getmousepos()
-      if mode == "t" or pos.winid ~= win then
+      if terminal(buf) or pos.winid ~= win then
         pointer = pos.winid == 0 and win or pos.winid
       end
+      if mode == "t" then terminal_exit = "mouse" end
     elseif tab_press and (mouse == "<LeftDrag>" or mouse == "<LeftRelease>") then
       local press, pos = tab_press, vim.fn.getmousepos()
       press.dragged = press.dragged or pos.screenrow ~= 1 or math.abs(pos.screencol - press.column) >= 2
@@ -2087,11 +2091,10 @@ function M.setup()
     elseif mouse == "<LeftRelease>" then
       local click = pointer
       pointer = nil
-      if click == win then resume_if_idle(buf) end
+      if click == win then resume_if_idle(buf, true) end
     elseif name ~= "<MouseMove>" then
       pointer = nil
     end
-    terminal_exit = nil
     if not persistent(buf) then return end
     if name == "<ScrollWheelUp>" and typed ~= "" then
       local hovered = vim.fn.getmousepos().winid
@@ -2109,7 +2112,11 @@ function M.setup()
     if vim.v.event.new_mode == "t" then
       vim.b[buf].renorm_browsing = nil
     elseif vim.v.event.old_mode == "t" then
-      if persistent(buf) then
+      if terminal_exit == "mouse" then
+        -- Neovim consumes a left press by leaving Terminal mode when the
+        -- program has not requested mouse reporting. The release restores
+        -- input unless the gesture becomes a Visual selection.
+      elseif persistent(buf) then
         if terminal_exit == "browse" then
           vim.b[buf].renorm_browsing = true
         elseif terminal_exit == "wheel" then
