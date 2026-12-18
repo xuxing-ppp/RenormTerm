@@ -2954,7 +2954,7 @@ def main():
         env = editor_env()
         env["RENORM_GH"] = tool_command("gh")
         env["RENORM_GIT"] = tool_command("git")
-        execute(sys.executable, ROOT / "bin/renorm_github.py", *args, env=env)
+        execute(sys.executable, "-B", ROOT / "bin/renorm_github.py", *args, env=env)
     if action == "_apply-ignore-rules":
         from renorm_ignore import main as apply_ignore_rules
         return apply_ignore_rules(*args)
