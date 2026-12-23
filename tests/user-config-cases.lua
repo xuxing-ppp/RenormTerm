@@ -1,10 +1,17 @@
 -- Runtime assertions after starting the real RenormTerm Neovim init.
 -- tests/user-config.sh supplies the two user files and selects the case.
 local case = assert(vim.env.RENORM_USER_CASE, "RENORM_USER_CASE is required")
+local api = vim.api
 local usercfg = require("renorm.usercfg")
 local settings = require("renorm.settings")
 local warnings = usercfg.last_warnings
 local function check(value, message) if not value then error(case .. ": " .. (message or "assertion failed"), 2) end end
+local function localopt(name, buf)
+  return api.nvim_get_option_value(name, { buf = buf or api.nvim_get_current_buf(), scope = "local" })
+end
+local function globalopt(name)
+  return api.nvim_get_option_value(name, { scope = "global" })
+end
 local function map(lhs)
   local entry = vim.fn.maparg(lhs, "n", false, true)
   return entry and next(entry) and entry or nil
@@ -102,6 +109,180 @@ elseif case == "private-budget" then
     "private budget failure partially applied operations")
   check(#warnings == 1 and warnings[1]:find(private .. ":2:", 1, true)
     and contains(warnings[1], "instruction budget"), "private budget warning: " .. vim.inspect(warnings))
+elseif case == "ft-layers" then
+  local public_ft = assert(vim.env.RENORM_PUBLIC_FT_DIR)
+  local buf = api.nvim_get_current_buf()
+  check(vim.bo[buf].filetype == "python", "direct startup file did not receive its native Python filetype")
+  local native_index, indent_index, user_index
+  for index, autocmd in ipairs(api.nvim_get_autocmds({ event = "FileType" })) do
+    if autocmd.command and autocmd.command:find("LoadFTPlugin", 1, true) then native_index = index
+    elseif autocmd.command and autocmd.command:find("LoadIndent", 1, true) then indent_index = index
+    elseif autocmd.desc == "Apply RenormTerm whitelisted after/ftplugin settings" then user_index = index end
+  end
+  check(native_index and indent_index and user_index and native_index < user_index and indent_index < user_index,
+    "filetype callback is not registered after native ftplugin and indent autocommands")
+  check(vim.bo[buf].commentstring:find("#", 1, true) ~= nil and vim.bo[buf].indentexpr ~= "",
+    "native Python ftplugin or indent initialization did not run")
+  check(localopt("expandtab", buf) == true and localopt("tabstop", buf) == 3
+    and localopt("shiftwidth", buf) == 5 and localopt("softtabstop", buf) == 2,
+    "layered buffer-local values are wrong: " .. vim.inspect({
+      expandtab = localopt("expandtab", buf), tabstop = localopt("tabstop", buf),
+      shiftwidth = localopt("shiftwidth", buf), softtabstop = localopt("softtabstop", buf),
+    }))
+  check(globalopt("tabstop") == 8 and globalopt("expandtab") == false
+    and globalopt("shiftwidth") == 8 and globalopt("softtabstop") == 0,
+    "filetype settings leaked into global defaults")
+  check(vim.o.number == true and vim.wo.number == true and vim.wo.listchars == "tab:> ,trail:-,nbsp:+",
+    "window/global whitelist options were applied by after/ftplugin")
+  local ft_warnings = usercfg.last_ft_warnings
+  check(#ft_warnings == 1 and ft_warnings[1]:find(public_ft .. "/python.lua:4:", 1, true)
+    and ft_warnings[1]:find("softtabstop must be an integer", 1, true),
+    "public after/ftplugin warning mismatch: " .. vim.inspect(ft_warnings))
+  local undo = vim.b[buf].undo_ftplugin
+  check(type(undo) == "string" and undo:find("setlocal expandtab< tabstop< shiftwidth< softtabstop<", 1, true),
+    "filetype undo command missing: " .. vim.inspect(undo))
+  check(undo:find("setlocal comments<", 1, true) ~= nil, "native Python undo_ftplugin was overwritten")
+  api.nvim_set_option_value("tabstop", 7, { buf = buf, scope = "local" })
+  vim.cmd("vsplit")
+  vim.cmd("wincmd w")
+  vim.cmd("wincmd p")
+  vim.cmd("only")
+  check(localopt("tabstop", buf) == 7, "buffer/window switching reapplied filetype configuration")
+  vim.cmd("setfiletype text")
+  for _, name in ipairs({ "expandtab", "tabstop", "shiftwidth", "softtabstop" }) do
+    check(localopt(name, buf) == globalopt(name), "old filetype value was not undone: " .. name)
+  end
+  vim.cmd("setfiletype python")
+  check(localopt("expandtab", buf) == true and localopt("tabstop", buf) == 3
+    and localopt("shiftwidth", buf) == 5 and localopt("softtabstop", buf) == 2,
+    "changing back to Python did not reapply native and user configuration")
+  check(type(vim.b[buf].undo_ftplugin) == "string", "new Python filetype undo was not recorded")
+elseif case == "ft-rollback" then
+  local private_ft = assert(vim.env.RENORM_PRIVATE_FT_DIR)
+  local buf = api.nvim_get_current_buf()
+  local original = {
+    tabstop = localopt("tabstop", buf), shiftwidth = localopt("shiftwidth", buf),
+    softtabstop = localopt("softtabstop", buf), expandtab = localopt("expandtab", buf),
+  }
+  local global_tabstop, global_shiftwidth = globalopt("tabstop"), globalopt("shiftwidth")
+  local set_value = api.nvim_set_option_value
+  local injected = false
+  api.nvim_set_option_value = function(name, value, opts)
+    if name == "softtabstop" and not injected then
+      injected = true
+      error("injected filetype apply failure")
+    end
+    return set_value(name, value, opts)
+  end
+  local ok, batch = pcall(usercfg.apply_ftplugin, buf, "rollbacktest")
+  api.nvim_set_option_value = set_value
+  check(ok and injected, "filetype application failure could not be injected: " .. tostring(batch))
+  check(localopt("tabstop", buf) == 5 and localopt("shiftwidth", buf) == 5,
+    "private failure did not retain the applied public layer")
+  check(localopt("softtabstop", buf) == original.softtabstop
+    and localopt("expandtab", buf) == original.expandtab,
+    "private failure did not roll back earlier private options")
+  check(globalopt("tabstop") == global_tabstop and globalopt("shiftwidth") == global_shiftwidth,
+    "rollback changed global defaults")
+  check(#batch == 1 and batch[1]:find(private_ft .. "/rollbacktest.lua:3:", 1, true)
+    and batch[1]:find("rolled back", 1, true),
+    "filetype rollback warning mismatch: " .. vim.inspect(batch))
+  local undo = vim.b[buf].undo_ftplugin
+  check(type(undo) == "string" and undo:find("setlocal tabstop< shiftwidth<", 1, true)
+    and not undo:find("softtabstop<", 1, true), "undo recorded an uncommitted private option: " .. vim.inspect(undo))
+elseif case == "ft-private-isolation" then
+  local private_ft = assert(vim.env.RENORM_PRIVATE_FT_DIR)
+  local buf = api.nvim_get_current_buf()
+  local native_expandtab = localopt("expandtab", buf)
+  vim.cmd("setfiletype privtest")
+  check(localopt("tabstop", buf) == 6, "valid public filetype option was lost after private failure")
+  check(localopt("expandtab", buf) == native_expandtab, "private filetype execution partially applied")
+  check(map("Qx") == nil, "private filetype mapping was applied")
+  local ft_warnings = usercfg.last_ft_warnings
+  check(#ft_warnings == 1 and ft_warnings[1]:find(private_ft .. "/privtest.lua:3:", 1, true)
+    and ft_warnings[1]:find("keymap", 1, true), "private filetype isolation warning mismatch: " .. vim.inspect(ft_warnings))
+  local undo = vim.b[buf].undo_ftplugin
+  check(type(undo) == "string" and undo == "setlocal tabstop<", "private failure left a filetype undo entry: " .. vim.inspect(undo))
+elseif case == "ft-public-syntax" then
+  local public_ft = assert(vim.env.RENORM_PUBLIC_FT_DIR)
+  local buf = api.nvim_get_current_buf()
+  vim.cmd("setfiletype syntaxft")
+  check(localopt("tabstop", buf) == 3 and localopt("expandtab", buf) == true,
+    "syntax-broken public filetype file should not block valid private settings")
+  local ft_warning = usercfg.last_ft_warnings[1]
+  check(#usercfg.last_ft_warnings == 1
+    and ft_warning:find(public_ft .. "/syntaxft.lua:2:", 1, true) ~= nil
+    and ft_warning:find("Lua syntax", 1, true) ~= nil,
+    "public filetype syntax warning mismatch: " .. vim.inspect(usercfg.last_ft_warnings))
+elseif case == "ft-dotted" then
+  local buf = api.nvim_get_current_buf()
+  vim.cmd("setfiletype alpha.beta")
+  check(localopt("tabstop", buf) == 4 and localopt("shiftwidth", buf) == 4
+    and localopt("expandtab", buf) == true and localopt("softtabstop", buf) == 5,
+    "dotted filetype component order is wrong: " .. vim.inspect({
+      tabstop = localopt("tabstop", buf), shiftwidth = localopt("shiftwidth", buf),
+      expandtab = localopt("expandtab", buf), softtabstop = localopt("softtabstop", buf),
+    }))
+  check(#usercfg.last_ft_warnings == 0, "valid dotted filetype produced warnings: " .. vim.inspect(usercfg.last_ft_warnings))
+  local undo = vim.b[buf].undo_ftplugin
+  check(undo == "setlocal tabstop< shiftwidth< expandtab< softtabstop<",
+    "dotted filetype undo order mismatch: " .. vim.inspect(undo))
+  check(#usercfg.apply_ftplugin(buf, "../alpha") == 0 and localopt("tabstop", buf) == 4,
+    "unsafe filetype name was not ignored")
+elseif case == "ft-internal" then
+  local buf = api.nvim_get_current_buf()
+  check(localopt("tabstop", buf) == 7, "ordinary file type did not receive its private setting")
+  for _, other in ipairs(api.nvim_list_bufs()) do
+    if other ~= buf and api.nvim_buf_is_valid(other) then
+      local recorded = vim.b[other].undo_ftplugin
+      check(localopt("tabstop", other) ~= 37 and not (type(recorded) == "string"
+        and recorded:find("setlocal tabstop<", 1, true)), "initialization applied configuration to an internal buffer")
+    end
+  end
+  local function internal(filetype, listed, buftype, terminal)
+    local other = api.nvim_create_buf(listed, true)
+    if listed then api.nvim_buf_set_name(other, "renorm-review://" .. filetype .. "-" .. buftype) end
+    if buftype ~= "" then vim.bo[other].buftype = buftype end
+    if terminal then vim.b[other].renorm_terminal_id = "review-terminal" end
+    vim.bo[other].filetype = filetype
+    local value = localopt("tabstop", other)
+    local recorded = vim.b[other].undo_ftplugin
+    pcall(api.nvim_buf_delete, other, { force = true })
+    return value, recorded
+  end
+  for _, item in ipairs({
+    { "renorm_welcome", true, "nofile", false },
+    { "renorm_welcome", true, "", false },
+    { "renorm_context_menu", true, "nofile", false },
+    { "renorm_help", true, "nofile", false },
+    { "snacks_picker_list", false, "nofile", false },
+    { "markdown", false, "", false },
+    { "terminal", true, "", true },
+  }) do
+    local value, recorded = internal(item[1], item[2], item[3], item[4])
+    check(value ~= 37 and not (type(recorded) == "string"
+      and recorded:find("setlocal tabstop<", 1, true)), "internal buffer was treated as an edit buffer: " .. vim.inspect(item))
+  end
+  vim.cmd("enew")
+  local job = vim.fn.jobstart({ "/bin/cat" }, { term = true })
+  check(job > 0, "terminal fixture did not start")
+  local terminal_buf
+  for _, other in ipairs(api.nvim_list_bufs()) do
+    if vim.bo[other].buftype == "terminal" then terminal_buf = other end
+  end
+  check(terminal_buf ~= nil, "terminal fixture buffer is missing")
+  vim.bo[terminal_buf].filetype = "terminal"
+  local terminal_undo = vim.b[terminal_buf].undo_ftplugin
+  check(localopt("tabstop", terminal_buf) ~= 37 and not (type(terminal_undo) == "string"
+    and terminal_undo:find("setlocal tabstop<", 1, true)), "terminal buffer was treated as an edit buffer")
+  pcall(vim.fn.jobstop, job)
+  pcall(api.nvim_buf_delete, terminal_buf, { force = true })
+  local welcome = require("renorm.welcome").empty()
+  vim.bo[welcome].filetype = "renorm_welcome"
+  check(localopt("tabstop", welcome) ~= 37 and not (type(vim.b[welcome].undo_ftplugin) == "string"
+    and vim.b[welcome].undo_ftplugin:find("setlocal tabstop<", 1, true)),
+    "welcome placeholder was treated as an edit buffer")
+  check(localopt("tabstop", buf) == 7, "internal FileType traffic changed the ordinary edit buffer")
 elseif case == "private-unreadable" or case == "private-syntax" or case == "public-unreadable" then
   -- Path and syntax warnings are checked below.
 else

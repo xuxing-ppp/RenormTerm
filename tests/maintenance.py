@@ -1952,6 +1952,91 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse(self.app.MANIFEST.exists())
         self.assertFalse(self.app.STATE.exists())
 
+    def test_uninstall_removes_only_recognized_private_filetype_configuration(self):
+        self.save_config()
+        self.selection({})
+        ftplugin = self.app.CONFIG / "after/ftplugin"
+        ftplugin.mkdir(parents=True)
+        recognized = [ftplugin / "python.lua", ftplugin / "alpha_beta-2.lua"]
+        for path in recognized:
+            path.write_text("vim.opt_local.tabstop = 4\n")
+        unknown = ftplugin / "notes.txt"
+        unknown.write_text("user notes\n")
+        invalid_name = ftplugin / "bad.name.lua"
+        invalid_name.write_text("vim.opt_local.tabstop = 2\n")
+        nested = ftplugin / "nested" / "extra.lua"
+        nested.parent.mkdir()
+        nested.write_text("nested\n")
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "keep.lua").write_text("outside\n")
+        linked = ftplugin / "linked.lua"
+        linked.symlink_to(outside / "keep.lua")
+
+        keep = maintenance.plan_uninstall(self.app, keep_config=True)
+        self.assertFalse(any(Path(item["path"]).is_relative_to(self.app.CONFIG / "after")
+                             for item in keep["items"]))
+        maintenance.apply_uninstall(self.app, keep)
+        self.assertTrue(all(path.is_file() for path in recognized))
+
+        plan = maintenance.plan_uninstall(self.app, keep_config=False)
+        config_paths = {Path(item["path"]) for item in plan["items"] if item["category"] == "config"}
+        self.assertTrue(set(recognized) <= config_paths)
+        self.assertTrue(config_paths.isdisjoint({unknown, invalid_name, nested, linked}))
+        maintenance.apply_uninstall(self.app, plan)
+        self.assertTrue(all(not path.exists() for path in recognized))
+        self.assertEqual(unknown.read_text(), "user notes\n")
+        self.assertEqual(invalid_name.read_text(), "vim.opt_local.tabstop = 2\n")
+        self.assertEqual(nested.read_text(), "nested\n")
+        self.assertEqual((outside / "keep.lua").read_text(), "outside\n")
+        self.assertEqual(linked.readlink(), outside / "keep.lua")
+        self.assertTrue(ftplugin.is_dir())
+
+    def test_private_filetype_uninstall_prunes_only_owned_empty_directories(self):
+        self.save_config()
+        self.selection({})
+        ftplugin = self.app.CONFIG / "after/ftplugin"
+        ftplugin.mkdir(parents=True)
+        (ftplugin / "python.lua").write_text("vim.opt_local.expandtab = true\n")
+        plan = maintenance.plan_uninstall(self.app, keep_config=False)
+        self.assertIn(ftplugin / "python.lua",
+                      {Path(item["path"]) for item in plan["items"] if item["category"] == "config"})
+        maintenance.apply_uninstall(self.app, plan)
+        self.assertFalse((self.app.CONFIG / "after").exists())
+        self.assertFalse(self.app.CONFIG.exists())
+
+    def test_keep_config_preserves_empty_private_filetype_directories(self):
+        self.save_config()
+        ftplugin = self.app.CONFIG / "after/ftplugin"
+        ftplugin.mkdir(parents=True)
+        plan = maintenance.plan_uninstall(self.app, keep_config=True)
+        maintenance.apply_uninstall(self.app, plan)
+        self.assertTrue(ftplugin.is_dir())
+        self.assertTrue((self.app.CONFIG / "after").is_dir())
+
+    def test_uninstall_does_not_follow_private_filetype_directory_symlinks(self):
+        outside = self.base / "outside-ftplugin"
+        outside.mkdir()
+        protected = outside / "python.lua"
+        protected.write_text("outside\n")
+        for directory in ("after", "ftplugin"):
+            with self.subTest(directory=directory):
+                if self.app.CONFIG.exists():
+                    shutil.rmtree(self.app.CONFIG)
+                self.save_config()
+                if directory == "after":
+                    (self.app.CONFIG / "after").symlink_to(outside, target_is_directory=True)
+                else:
+                    (self.app.CONFIG / "after").mkdir()
+                    (self.app.CONFIG / "after/ftplugin").symlink_to(outside, target_is_directory=True)
+                plan = maintenance.plan_uninstall(self.app, keep_config=False)
+                config_paths = {Path(item["path"]) for item in plan["items"] if item["category"] == "config"}
+                self.assertNotIn(protected, config_paths)
+                maintenance.apply_uninstall(self.app, plan)
+                self.assertEqual(protected.read_text(), "outside\n")
+                self.assertTrue((self.app.CONFIG / "after").exists())
+        self.assertEqual(sorted(path.name for path in outside.iterdir()), ["python.lua"])
+
     def test_uninstall_rejects_overlapping_roots_before_removal(self):
         app = self.app
         self.save_config()

@@ -837,6 +837,55 @@ RHS, arbitrary options and arbitrary globals are unavailable. Existing
 be rewritten; RenormTerm does not migrate or rewrite them. Loops are stopped by
 a fixed instruction budget.
 
+#### Filetype-specific `after/ftplugin`
+
+RenormTerm also supports buffer-local settings for an individual filetype in
+the native after-ftplugin locations:
+
+- Public: `${XDG_CONFIG_HOME:-$HOME/.config}/nvim/after/ftplugin/<filetype>.lua`
+- Private: `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/after/ftplugin/<filetype>.lua`
+
+Only the four existing whitelist options with buffer-local scope are supported:
+`expandtab`, `tabstop`, `shiftwidth` and `softtabstop`. In public files they use
+top-level static `vim.opt_local.<option> = <literal>` or
+`vim.bo.<option> = <literal>` declarations with the same value validation as
+the global whitelist. Private files use the same restricted Lua evaluator as
+`local.lua`, but their environment exposes only `vim.opt_local` and `vim.bo`.
+Mappings, autocommands, plugin configuration, window/global options,
+RenormTerm-specific switches and other runtime directories such as
+`ftplugin/`, `after/indent/`, `after/syntax/` and `after/plugin/` are not read.
+
+For each ordinary edited buffer, Neovim's native `ftplugin` and indent loading
+runs first, then all public component files in component order, then all
+private component files in component order, so no public setting can overwrite
+an applied private setting. Public declarations across components are applied
+as one transaction. Each private file is its own layer and transaction: a
+broken or rejected private file rolls back only its own changes while already
+applied native, public and earlier private-component values remain. Dotted
+filetypes follow Neovim's component order: `alpha.beta` loads `alpha.lua`, then
+`beta.lua` in each enabled directory. Literal `alpha.beta.lua` is not loaded.
+
+Settings use buffer-local scope only and never change global defaults or other
+buffers. RenormTerm appends recovery commands such as
+`setlocal expandtab< tabstop<` to `b:undo_ftplugin` only for successfully
+applied options. Changing the buffer's filetype triggers Neovim's native undo,
+so old filetype-local values are reset to global inheritance before the next
+native and user configuration is loaded. As with any native ftplugin, merely
+switching buffers or windows does not reapply settings; manual edits in the
+current session persist until an actual filetype change resets those options.
+Only normal listed edit buffers are considered, so terminals, menus, pickers,
+help pages, preview scratch buffers and pristine welcome buffers are unaffected
+even if a file with their internal filetype name exists.
+
+For a private file to apply, it must be valid as a whole: accessing unavailable
+APIs or using an unsupported option rejects that file for the buffer and emits
+a warning with its path and line. Public unsupported content is silently
+ignored, invalid recognized values are skipped individually with warnings, and
+syntax/read errors skip that public file only. Missing files are silent.
+Filetype warnings are aggregated when the filetype is applied and never prevent
+the buffer from opening. Neovim's own `$VIMRUNTIME` filetype behavior and the
+standalone `after/ftplugin` at the public path continue to work normally.
+
 #### Reading and errors
 
 - A missing public or private file is silent.
@@ -922,14 +971,16 @@ Cache, State, Configuration, Recovery records, Dependency Metadata, deployment
 links and installer-owned shell hooks. RenormTerm-managed configuration means
 recognized files such as `config.json`, `settings.json`, `local.lua`, legacy
 preference files (`menu-theme`, `tab-icons`, `file-tabs`) and generated lock
-files. Unknown files in the configuration directory are retained even on
-default uninstall.
+files. Default uninstall also removes recognized private
+`after/ftplugin/<name>.lua` files and prunes those directories only when empty;
+it never follows symlinks for files or directories. Unknown files in the
+configuration directory are retained even on default uninstall.
 
 `--keep-config` preserves genuine user configuration and custom content,
-including `config.json`, `settings.json`, `local.lua` and unknown user files,
-while still removing generated files such as deployment links and
-`settings.lock`, managed runtime data, state, recovery records and
-installer-owned shell hooks.
+including `config.json`, `settings.json`, `local.lua`, private
+`after/ftplugin` files and unknown user files, while still removing generated
+files such as deployment links and `settings.lock`, managed runtime data,
+state, recovery records and installer-owned shell hooks.
 
 Verified managed application versions are removed only while their contents
 match the recorded artifact. Empty `renormterm-app` and

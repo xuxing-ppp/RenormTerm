@@ -148,6 +148,21 @@ RenormTerm's managed configuration, upgrade and uninstall paths. Private
 `local.lua` remains an ordinary RenormTerm configuration file with the existing
 upgrade and uninstall lifecycle. Neither user file is rewritten by RenormTerm.
 
+The same operation registry, validator, restricted evaluator and transactional
+applier also serve optional filetype-local settings. A `FileType` autocmd
+registered after Neovim's native filetype and indent autocommands reads
+`after/ftplugin/<component>.lua` for each dotted component: public files are
+statically extracted from `vim.opt_local`/`vim.bo` for the four buffer-local
+whitelist options, then private files are evaluated in an environment exposing
+only those two entries. Application writes only the target buffer's local
+scope and rolls back that layer on failure. Successfully committed option names
+are appended to native `b:undo_ftplugin`, so native undo handles filetype
+changes without a separate state machine. Only listed normal edit buffers are
+eligible; transient RenormTerm UI, terminals, unlisted preview buffers and the
+pristine welcome placeholder are excluded. Public filetype files remain outside
+RenormTerm ownership; private ones follow the normal uninstall and upgrade
+configuration rules.
+
 ## Workspace components
 
 | Component | Role |

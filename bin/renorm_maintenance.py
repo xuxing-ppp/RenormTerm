@@ -3661,6 +3661,7 @@ USER_CONFIG_NAMES = {
     "menu-theme", "tab-icons", "file-tabs",
 }
 GENERATED_CONFIG_NAMES = {"settings.lock"}
+PRIVATE_FTPLUGIN_NAME = re.compile(r"^[A-Za-z0-9_-]+\.lua$")
 
 
 def _unowned_uninstall_mason(deps):
@@ -3693,6 +3694,24 @@ def _prune_application_store(app):
         print(f"Remove {path}")
 
 
+def _private_ftplugin_directories(app):
+    config = app.CONFIG
+    if not config.is_dir() or config.is_symlink():
+        return None
+    directories = []
+    current = config
+    for name in ("after", "ftplugin"):
+        current = current / name
+        try:
+            info = current.lstat()
+        except OSError:
+            return None
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            return None
+        directories.append(current)
+    return directories
+
+
 def _uninstall_config_items(app, owned_links, keep_config):
     if not app.CONFIG.is_dir() or app.CONFIG.is_symlink():
         return []
@@ -3710,7 +3729,33 @@ def _uninstall_config_items(app, owned_links, keep_config):
             items.append(_clean_item("config", path, "Generated configuration lock"))
         elif not keep_config and path.name in USER_CONFIG_NAMES:
             items.append(_clean_item("config", path, "User configuration"))
+    directories = None if keep_config else _private_ftplugin_directories(app)
+    if directories:
+        try:
+            entries = sorted(directories[1].iterdir())
+        except OSError:
+            entries = []
+        for path in entries:
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and PRIVATE_FTPLUGIN_NAME.match(path.name)):
+                items.append(_clean_item("config", path, "Private filetype configuration"))
     return items
+
+
+def _prune_private_ftplugin_directories(app):
+    directories = _private_ftplugin_directories(app)
+    if not directories:
+        return
+    for path in reversed(directories):
+        try:
+            path.rmdir()
+        except OSError:
+            continue
+        print(f"Remove {path}")
 
 
 def _uninstall_state_items(app):
@@ -3881,6 +3926,8 @@ def apply_uninstall(app, plan, dry_run=False):
                     if item["category"] == "config"]
     if config_paths:
         _quarantine(app, config_paths)
+    if not plan.get("keep_config"):
+        _prune_private_ftplugin_directories(app)
     if hasattr(app, "remove_shell_hooks"):
         app.remove_shell_hooks(plan.get("shell_hooks"), False)
     manifest = app.MANIFEST

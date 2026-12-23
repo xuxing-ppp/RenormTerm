@@ -55,4 +55,5 @@ if vim.env.RENORM_BOOTSTRAP ~= "1" then
   if not ok then
     vim.notify("RenormTerm user configuration could not be loaded: " .. tostring(failure), vim.log.levels.WARN)
   end
+  usercfg.setup_ftplugin()
 end

@@ -500,6 +500,10 @@ also statically extracts supported settings from Neovim's native public
 `init.lua`; see
 [editor configuration layers](installation.md#editor-configuration-layers) for
 the precedence, supported settings, mixed-config example and error behavior.
+Filetype-local buffer options can also be configured through native-style
+`after/ftplugin/<filetype>.lua` files in the public Neovim config and the
+private RenormTerm config; see
+[filetype-specific after/ftplugin](installation.md#filetype-specific-afterftplugin).
 
 Zellij draws a native frame around tiled panes: the focused pane uses the
 RenormTerm cyan accent and inactive panes a low-contrast gray. The frame palette

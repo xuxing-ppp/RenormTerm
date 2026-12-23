@@ -387,4 +387,93 @@ vim.g.renorm_tab_icons = saved_icons
 vim.g.renorm_typst_save_only = saved_typst
 settings.tab_icons_override = saved_override
 
+-- Filetype context reuses the same extractor, validator and transaction with
+-- only the four buffer-local options and local-scope application.
+local ft_public = [[
+vim.opt_local.expandtab = true
+vim.bo.tabstop = 2
+vim.opt_local.shiftwidth = 3
+vim.bo.softtabstop = -1
+vim.bo.tabstop = 0
+vim.opt_local.number = false
+vim.opt_local.listchars = "tab:> "
+vim.opt.tabstop = 7
+vim.keymap.set("n", "Q", "x")
+local width = 4
+vim.bo.shiftwidth = width
+if true then vim.bo.expandtab = false end
+]]
+local ft_valid, ft_errors, ft_ignored = {}, {}, {}
+for _, op in ipairs(usercfg._extract("/tmp/ft.lua", ft_public, "ftplugin")) do
+  local state, value = usercfg._validate(op, false, {}, "ftplugin")
+  if state == "ok" then ft_valid[#ft_valid + 1] = value
+  elseif state == "invalid" then ft_errors[#ft_errors + 1] = value
+  else ft_ignored[#ft_ignored + 1] = op end
+end
+local ft_names = {}
+for _, op in ipairs(ft_valid) do ft_names[#ft_names + 1] = op.name .. "=" .. tostring(op.value) end
+check(table.concat(ft_names, ",") == "expandtab=true,tabstop=2,shiftwidth=3,softtabstop=-1",
+  "unexpected filetype option extraction: " .. table.concat(ft_names, ","))
+check(#ft_errors == 1 and ft_errors[1]:find("tabstop", 1, true), "invalid filetype value was not reported")
+check(#ft_ignored == 2, "window/global whitelist options should be ignored in filetype context")
+
+local ft_buf = vim.api.nvim_create_buf(true, false)
+local ft_private = [[
+local width = vim.bo.tabstop
+vim.opt_local.expandtab = false
+for i = 1, 2 do
+  vim.bo.shiftwidth = width + i
+end
+vim.opt_local.softtabstop = 2
+string.ft_probe = true
+]]
+local ft_private_raw, ft_private_error = usercfg._evaluate_private(
+  "/tmp/ft-private.lua", ft_private, 200000, "ftplugin", ft_buf)
+check(ft_private_raw and not ft_private_error, "filetype private evaluation failed: " .. tostring(ft_private_error))
+check(#ft_private_raw == 4 and ft_private_raw[1].line == 2 and ft_private_raw[1].value == false
+  and ft_private_raw[2].value == 9 and ft_private_raw[3].value == 10 and ft_private_raw[3].line == 4
+  and ft_private_raw[4].value == 2 and ft_private_raw[4].line == 6,
+  "filetype private computation or line numbers changed")
+check(string.ft_probe == nil, "filetype private script mutated host string library")
+local ft_private_valid = {}
+for _, op in ipairs(ft_private_raw) do
+  local state, value = usercfg._validate(op, true, {}, "ftplugin")
+  check(state == "ok", "valid filetype private operation rejected: " .. tostring(value))
+  ft_private_valid[#ft_private_valid + 1] = value
+end
+check(usercfg._validate({ kind = "option", name = "number", value = false, line = 1 }, true, {}, "ftplugin") == "invalid",
+  "window-local option accepted in strict filetype context")
+check(usercfg._validate({ kind = "keymap", mode = "n", lhs = "Q", rhs = "x" }, true, {}, "ftplugin") == "invalid",
+  "keymap accepted in strict filetype context")
+for _, unsupported in ipairs({ "vim.keymap.set('n', 'Q', 'x')", "vim.g.renorm_tab_icons = true", "vim.opt.tabstop = 2" }) do
+  local ops, failure = usercfg._evaluate_private("/tmp/ft-bad.lua", unsupported .. "\n", 200000, "ftplugin", ft_buf)
+  check(not ops and failure, "filetype private script reached unsupported API: " .. unsupported)
+end
+
+local ft_global_before = {
+  tabstop = vim.api.nvim_get_option_value("tabstop", { scope = "global" }),
+  expandtab = vim.api.nvim_get_option_value("expandtab", { scope = "global" }),
+}
+vim.api.nvim_set_option_value("tabstop", 6, { buf = ft_buf, scope = "local" })
+vim.api.nvim_set_option_value("expandtab", true, { buf = ft_buf, scope = "local" })
+local ft_changed, ft_apply_error, ft_failed = usercfg._apply({
+  { kind = "option", name = "tabstop", value = 2, line = 1 },
+  { kind = "option", name = "expandtab", value = false, line = 2 },
+  { kind = "option", name = "tabstop", value = 100000, line = 3 },
+}, { buffer = ft_buf })
+check(not ft_changed and ft_apply_error and ft_failed and ft_failed.line == 3, "filetype apply failure was not reported")
+check(vim.api.nvim_get_option_value("tabstop", { buf = ft_buf, scope = "local" }) == 6
+  and vim.api.nvim_get_option_value("expandtab", { buf = ft_buf, scope = "local" }) == true,
+  "filetype rollback did not restore buffer-local values")
+check(vim.api.nvim_get_option_value("tabstop", { scope = "global" }) == ft_global_before.tabstop
+  and vim.api.nvim_get_option_value("expandtab", { scope = "global" }) == ft_global_before.expandtab,
+  "filetype transaction changed global option values")
+local ft_applied = usercfg._apply(ft_private_valid, { buffer = ft_buf })
+check(ft_applied and vim.api.nvim_get_option_value("tabstop", { buf = ft_buf, scope = "local" }) == 6
+  and vim.api.nvim_get_option_value("shiftwidth", { buf = ft_buf, scope = "local" }) == 10
+  and vim.api.nvim_get_option_value("softtabstop", { buf = ft_buf, scope = "local" }) == 2
+  and vim.api.nvim_get_option_value("expandtab", { buf = ft_buf, scope = "local" }) == false,
+  "filetype private options did not apply buffer-locally")
+vim.api.nvim_buf_delete(ft_buf, { force = true })
+
 print("user-config unit tests passed")

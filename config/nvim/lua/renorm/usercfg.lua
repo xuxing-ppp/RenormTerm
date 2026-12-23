@@ -42,10 +42,10 @@ local OPTIONS = {
   ignorecase = { kind = "boolean" },
   smartcase = { kind = "boolean" },
   showmatch = { kind = "boolean" },
-  expandtab = { kind = "boolean" },
-  tabstop = { kind = "integer", min = 1, max = 9999 },
-  shiftwidth = { kind = "integer", min = 0, max = 9999 },
-  softtabstop = { kind = "integer", min = -1, max = 9999 },
+  expandtab = { kind = "boolean", ftplugin = true },
+  tabstop = { kind = "integer", min = 1, max = 9999, ftplugin = true },
+  shiftwidth = { kind = "integer", min = 0, max = 9999, ftplugin = true },
+  softtabstop = { kind = "integer", min = -1, max = 9999, ftplugin = true },
   splitright = { kind = "boolean" },
   splitbelow = { kind = "boolean" },
 }
@@ -130,17 +130,23 @@ end
 
 -- Return "ok" with a normalized op, "ignore" for unsupported public content,
 -- or "invalid" with a reason for a recognized value that cannot be applied.
-local function validate(op, strict, protected)
+local function validate(op, strict, protected, profile)
   if type(op) ~= "table" or type(op.kind) ~= "string" then return "ignore" end
   if op.kind == "option" then
     local def = OPTIONS[op.name]
-    if not def then
-      if strict then return "invalid", "unsupported option: " .. tostring(op.name) end
+    if not def or (profile == "ftplugin" and not def.ftplugin) then
+      if strict then
+        if def then return "invalid", "option " .. op.name .. " is not supported in after/ftplugin" end
+        return "invalid", "unsupported option: " .. tostring(op.name)
+      end
       return "ignore"
     end
     local ok, value = option_value(def, op.value)
     if not ok then return "invalid", "option " .. op.name .. " " .. value end
-    return "ok", { kind = "option", name = op.name, value = value, line = op.line }
+    return "ok", { kind = "option", name = op.name, value = value, line = op.line, path = op.path }
+  elseif profile == "ftplugin" then
+    if strict then return "invalid", "only buffer-local options are supported in after/ftplugin" end
+    return "ignore"
   elseif op.kind == "keymap" then
     local modes, mode_error = normalized_modes(op.mode)
     if not modes then
@@ -178,7 +184,7 @@ local function validate(op, strict, protected)
       return "invalid", "mapping conflicts with a RenormTerm mapping in " .. mode .. " mode: " .. op.lhs
     end
     return "ok", { kind = "keymap", modes = modes, lhs = op.lhs, key = key,
-      rhs = op.rhs, opts = opts, line = op.line }
+      rhs = op.rhs, opts = opts, line = op.line, path = op.path }
   elseif op.kind == "renorm" then
     if not strict then return "ignore" end
     if type(op.name) ~= "string" or not RENORM_GLOBALS[op.name] then
@@ -187,7 +193,7 @@ local function validate(op, strict, protected)
     if type(op.value) ~= "boolean" then
       return "invalid", "setting vim.g." .. op.name .. " must be a boolean"
     end
-    return "ok", { kind = "renorm", name = op.name, value = op.value, line = op.line }
+    return "ok", { kind = "renorm", name = op.name, value = op.value, line = op.line, path = op.path }
   end
   if strict then return "invalid", "unsupported setting operation" end
   return "ignore"
@@ -439,8 +445,9 @@ end
 -- Static extraction deliberately recognizes only direct top-level declarations.
 -- Anything in a function, branch, or dynamically computed expression is absent
 -- from the resulting operation list.
-local function extract_public(path, source)
+local function extract_public(path, source, profile)
   local result = {}
+  profile = profile or "global"
   local added_ok, added = pcall(vim.treesitter.language.add, "lua")
   if not added_ok or not added then
     warn(path, nil, "Lua parser is unavailable; public configuration skipped")
@@ -479,8 +486,14 @@ local function extract_public(path, source)
           local table_node = target:type() == "dot_index_expression" and target:field("table")[1] or nil
           local name = name_node and name_node:type() == "identifier"
             and vim.treesitter.get_node_text(name_node, source) or nil
-          local base_ok = table_node
-            and (dotted(table_node, source, { "vim", "opt" }) or dotted(table_node, source, { "vim", "o" }))
+          local base_ok
+          if profile == "ftplugin" then
+            base_ok = table_node and (dotted(table_node, source, { "vim", "opt_local" })
+              or dotted(table_node, source, { "vim", "bo" }))
+          else
+            base_ok = table_node and (dotted(table_node, source, { "vim", "opt" })
+              or dotted(table_node, source, { "vim", "o" }))
+          end
           if name and base_ok then
             local value = literal_value(expressions[1], source)
             if value ~= nil then
@@ -489,7 +502,7 @@ local function extract_public(path, source)
             end
           end
         end
-      elseif not vim_mutated and kind == "function_call" then
+      elseif profile == "global" and not vim_mutated and kind == "function_call" then
         local callee = statement:field("name")[1]
         if callee and dotted(callee, source, { "vim", "keymap", "set" }) then
           local arguments = statement:field("arguments")[1]
@@ -524,7 +537,8 @@ local function user_line(path)
   return 0
 end
 
-local function evaluate_private(path, source, budget)
+local function evaluate_private(path, source, budget, profile, buf)
+  profile = profile or "global"
   local ops = {}
   local function add(op)
     for key, value in pairs(op) do
@@ -543,6 +557,12 @@ local function evaluate_private(path, source, budget)
     end,
     __index = function(_, name)
       if option_values[name] ~= nil then return option_values[name] end
+      if profile == "ftplugin" then
+        if OPTIONS[name] and OPTIONS[name].ftplugin then
+          return api.nvim_get_option_value(name, { buf = buf, scope = "local" })
+        end
+        return nil
+      end
       if OPTIONS[name] then return vim.o[name] end
       return nil
     end,
@@ -564,6 +584,10 @@ local function evaluate_private(path, source, budget)
   local vim_proxy = {}
   local vim_mt = {
     __index = function(_, key)
+      if profile == "ftplugin" then
+        if key == "opt_local" or key == "bo" then return option_proxy end
+        return nil
+      end
       if key == "opt" or key == "o" then return option_proxy end
       if key == "g" then return g_proxy end
       if key == "keymap" then
@@ -661,16 +685,23 @@ local function restore_option(name, saved)
   end
 end
 
-local function apply_transaction(ops)
-  local option_before, map_before, renorm_before = {}, {}, nil
+local function apply_transaction(ops, context)
+  local buf = context and context.buffer
+  local option_before, buffer_before, map_before, renorm_before = {}, {}, {}, nil
   local active
   local ok, failure = pcall(function()
     for _, op in ipairs(ops) do
       active = op
-      if op.kind == "option" then
+      if op.kind == "option" and buf then
+        if buffer_before[op.name] == nil then
+          buffer_before[op.name] = api.nvim_get_option_value(op.name, { buf = buf, scope = "local" })
+        end
+        api.nvim_set_option_value(op.name, op.value, { buf = buf, scope = "local" })
+      elseif op.kind == "option" then
         if option_before[op.name] == nil then option_before[op.name] = snapshot_option(op.name) end
         vim.opt[op.name] = op.value
       elseif op.kind == "keymap" then
+        if buf then error("only buffer-local options are supported in after/ftplugin") end
         for _, mode in ipairs(op.modes) do
           local id = mode .. "\0" .. op.key
           if map_before[id] == nil then
@@ -680,6 +711,7 @@ local function apply_transaction(ops)
           api.nvim_set_keymap(mode, op.lhs, op.rhs, api_map_options(op.opts))
         end
       elseif op.kind == "renorm" then
+        if buf then error("only buffer-local options are supported in after/ftplugin") end
         if renorm_before == nil then
           renorm_before = {
             icons = vim.g.renorm_tab_icons, typst = vim.g.renorm_typst_save_only,
@@ -697,6 +729,13 @@ local function apply_transaction(ops)
   end)
   if ok then return true end
   local rollback_errors = {}
+  for name, value in pairs(buffer_before) do
+    local restored, restore_error = pcall(api.nvim_set_option_value, name, value,
+      { buf = buf, scope = "local" })
+    if not restored then
+      rollback_errors[#rollback_errors + 1] = "buffer option " .. name .. ": " .. tostring(restore_error)
+    end
+  end
   for name, saved in pairs(option_before) do
     local restored, restore_error = pcall(restore_option, name, saved)
     if not restored then
@@ -735,14 +774,14 @@ local function private_path()
   return vim.fs.dirname(vim.fn.stdpath("config")) .. "/local.lua"
 end
 
-local function load_public(path, protected)
+local function load_public(path, protected, profile)
   local source, status = read_source(path)
   if status == "missing" then return {} end
   if status ~= "ok" then warn(path, nil, status); return {} end
-  local raw = extract_public(path, source)
+  local raw = extract_public(path, source, profile)
   local result = {}
   for _, op in ipairs(raw) do
-    local state, value = validate(op, false, protected)
+    local state, value = validate(op, false, protected, profile)
     if state == "ok" then
       result[#result + 1] = value
     elseif state == "invalid" then
@@ -752,11 +791,11 @@ local function load_public(path, protected)
   return result
 end
 
-local function load_private(path, protected)
+local function load_private(path, protected, profile, buf)
   local source, status = read_source(path)
   if status == "missing" then return nil end
   if status ~= "ok" then warn(path, nil, status); return nil end
-  local raw, failure = evaluate_private(path, source, PRIVATE_BUDGET)
+  local raw, failure = evaluate_private(path, source, PRIVATE_BUDGET, profile, buf)
   if not raw then
     failure = tostring(failure)
     local prefix = PRIVATE_CHUNK .. ":"
@@ -771,7 +810,7 @@ local function load_private(path, protected)
   end
   local result = {}
   for _, op in ipairs(raw) do
-    local state, value = validate(op, true, protected)
+    local state, value = validate(op, true, protected, profile)
     if state ~= "ok" then
       warn(path, op.line or 0, value)
       return nil
@@ -779,6 +818,103 @@ local function load_private(path, protected)
     result[#result + 1] = value
   end
   return result
+end
+
+local function filetype_components(filetype)
+  if type(filetype) ~= "string" or filetype == "" then return {} end
+  local result = {}
+  for component in filetype:gmatch("[^%.]+") do
+    if not component:match("^[%w_%-]+$") then return {} end
+    result[#result + 1] = component
+  end
+  if table.concat(result, ".") ~= filetype then return {} end
+  return result
+end
+
+local function ordinary_file_buffer(buf)
+  if type(buf) ~= "number" or not api.nvim_buf_is_valid(buf) then return false end
+  if not vim.bo[buf].buflisted or vim.bo[buf].buftype ~= "" then return false end
+  local ok, result = pcall(function() return require("renorm.terminals").file_buffer(buf) end)
+  return ok and result
+end
+
+local function record_filetype_undo(buf, ops)
+  local names, seen = {}, {}
+  for _, op in ipairs(ops) do
+    if op.kind == "option" and not seen[op.name] then
+      seen[op.name] = true
+      names[#names + 1] = op.name .. "<"
+    end
+  end
+  if #names == 0 then return end
+  local existing = vim.b[buf].undo_ftplugin
+  local command = "setlocal " .. table.concat(names, " ")
+  vim.b[buf].undo_ftplugin = type(existing) == "string" and existing ~= ""
+    and (existing .. "\n" .. command) or command
+end
+
+local function apply_filetype_settings(buf, filetype)
+  local components = filetype_components(filetype)
+  if #components == 0 then return end
+  local public_root = vim.fs.dirname(public_path())
+  local private_root = vim.fs.dirname(vim.fn.stdpath("config"))
+  local public_ops = {}
+  for _, component in ipairs(components) do
+    local path = public_root .. "/after/ftplugin/" .. component .. ".lua"
+    for _, op in ipairs(load_public(path, {}, "ftplugin")) do public_ops[#public_ops + 1] = op end
+  end
+  local committed = {}
+  if #public_ops > 0 then
+    local applied, failure, failed_op = apply_transaction(public_ops, { buffer = buf })
+    if applied then
+      for _, op in ipairs(public_ops) do committed[#committed + 1] = op end
+    else
+      warn(failed_op and failed_op.path or public_path(), failed_op and failed_op.line or nil,
+        "could not apply public after/ftplugin settings; public layer rolled back: " .. tostring(failure))
+    end
+  end
+  for _, component in ipairs(components) do
+    local path = private_root .. "/after/ftplugin/" .. component .. ".lua"
+    local ops = load_private(path, {}, "ftplugin", buf)
+    if ops then
+      local applied, failure, failed_op = apply_transaction(ops, { buffer = buf })
+      if applied then
+        for _, op in ipairs(ops) do committed[#committed + 1] = op end
+      else
+        warn(path, failed_op and failed_op.line or nil,
+          "could not apply private after/ftplugin settings; private layer rolled back: " .. tostring(failure))
+      end
+    end
+  end
+  record_filetype_undo(buf, committed)
+end
+
+function M.apply_ftplugin(buf, filetype)
+  if not ordinary_file_buffer(buf) then
+    M.last_ft_warnings = {}
+    return {}
+  end
+  local previous = warnings
+  warnings = {}
+  local ok, failure = xpcall(function() apply_filetype_settings(buf, filetype) end, debug.traceback)
+  local batch = warnings
+  warnings = previous
+  if not ok then batch[#batch + 1] = "RenormTerm after/ftplugin could not be applied: " .. tostring(failure) end
+  if #batch > 0 then
+    vim.notify("RenormTerm filetype configuration warnings:\n  " .. table.concat(batch, "\n  "), vim.log.levels.WARN)
+  end
+  M.last_ft_warnings = vim.deepcopy(batch)
+  return batch
+end
+
+function M.setup_ftplugin()
+  local group = api.nvim_create_augroup("renorm_user_ftplugin", { clear = true })
+  api.nvim_create_autocmd("FileType", {
+    group = group,
+    pattern = "*",
+    desc = "Apply RenormTerm whitelisted after/ftplugin settings",
+    callback = function(event) M.apply_ftplugin(event.buf, event.match) end,
+  })
 end
 
 function M.finish()

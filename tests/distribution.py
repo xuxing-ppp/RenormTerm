@@ -2386,6 +2386,11 @@ esac
         self.assertNotEqual(active_meta["artifact_id"], candidate_meta["artifact_id"])
         self.install_minimal_deployment(env, active_archive)
         self.assertEqual(self.manifest_record(env)["artifact_id"], active_meta["artifact_id"])
+        private_ft = Path(env["XDG_CONFIG_HOME"]) / "renormterm/after/ftplugin/python.lua"
+        private_ft.parent.mkdir(parents=True)
+        private_ft.write_text("vim.opt_local.tabstop = 2\nvim.opt_local.shiftwidth = 2\n")
+        private_ft.chmod(0o600)
+        private_ft_before = private_ft.stat()
         before = self.persistent_snapshot(env)
         versions = Path(env["XDG_DATA_HOME"]) / "renormterm-app/versions"
 
@@ -2422,6 +2427,10 @@ esac
                              SimpleNamespace(DATA=Path(env["XDG_DATA_HOME"]) / "renormterm"),
                              candidate_meta["artifact_id"]).joinpath("bin/renorm").resolve())
         after_upgrade = self.persistent_snapshot(env)
+        self.assertEqual(private_ft.read_text(),
+                         "vim.opt_local.tabstop = 2\nvim.opt_local.shiftwidth = 2\n")
+        self.assertEqual(stat.S_IMODE(private_ft.stat().st_mode), 0o600)
+        self.assertEqual(private_ft.stat().st_mtime_ns, private_ft_before.st_mtime_ns)
 
         # A compatible older release can be selected again (downgrade).
         downgraded = self.run_active_cli(env, "manage", "upgrade", "--archive",
