@@ -241,58 +241,23 @@ class FakePrompt:
 class FakeWorkspace:
     """Stateful editor stand-in for runtime Settings checks."""
 
-    def __init__(self, config, *, icons=True, typst=False, icons_override=False,
-                 typst_override=False, editor_failure=False,
-                 ignore_icons_apply=False):
+    def __init__(self, config, *, icons=True, typst=False, editor_failure=False):
         self.config = Path(config)
         self.icons = icons
         self.typst = typst
-        self.icons_override = icons_override
-        self.typst_override = typst_override
         self.editor_failure = editor_failure
-        self.ignore_icons_apply = ignore_icons_apply
         self.calls = []
 
     def origin(self):
         return "renormterm-abcdef012345"
 
-    def state(self):
-        data, status = renorm_settings.read(self.config, ROOT)
-        if self.icons_override:
-            icon_source = "local.lua"
-        elif status != "ok":
-            icon_source = "unavailable"
-        elif "tab_icons" in data:
-            icon_source = "store"
-        else:
-            icon_source = "default"
-        if self.typst_override:
-            typst_source = "local.lua"
-        elif status != "ok":
-            typst_source = "unavailable"
-        elif "typst_save_only" in data:
-            typst_source = "store"
-        else:
-            typst_source = "default"
-        return {
-            "tab_icons": {"value": self.icons,
-                          "stored": bool(data.get("tab_icons", True)),
-                          "source": icon_source},
-            "typst_save_only": {"value": self.typst,
-                                "stored": bool(data.get("typst_save_only", False)),
-                                "source": typst_source},
-        }
-
     def editor(self, _session, expression):
         self.calls.append(expression)
         if self.editor_failure:
             return None
-        if "effective" in expression:
-            return json.dumps(self.state())
         match = re.search(r"apply_tab_icons\((true|false)\)", expression)
         if match:
-            if not self.ignore_icons_apply:
-                self.icons = match.group(1) == "true"
+            self.icons = match.group(1) == "true"
             return "1"
         return "1"
 
@@ -328,26 +293,6 @@ class SettingsUITests(unittest.TestCase):
         self.assertEqual(len(rows), len(EXPECTED) + 1)
         self.assertEqual(rows[-1]["kind"], "typst_save_only")
         self.assertIn(".docx  Word document", [row.get("label") for row in rows])
-
-    def test_remote_override_marks_only_that_row_read_only(self):
-        manager = SimpleNamespace(
-            origin=lambda: "renormterm-abcdef012345",
-            editor=lambda *args: json.dumps({
-                "tab_icons": {"value": True, "stored": False, "source": "local.lua"},
-                "typst_save_only": {"value": False, "stored": False, "source": "default"},
-            }))
-        app = SimpleNamespace(CONFIG=self.config, STATE=self.state, ROOT=ROOT,
-                              manager=lambda: manager)
-        ui = renorm_settings_ui.SettingsUI(app)
-        ui.section = 1
-        rows = ui.rows()
-        self.assertTrue(rows[0]["readonly"])
-        self.assertIn("local.lua", rows[0]["note"])
-        self.assertFalse(rows[1]["readonly"])
-        self.assertEqual(rows[0]["value"], "on")
-        ui._reset_current()
-        self.assertFalse((self.config / "settings.json").exists())
-        self.assertEqual(ui.notice_role, "warning")
 
     def test_theme_write_persists_without_runtime_changes(self):
         fake, app = self.workspace()
@@ -420,24 +365,6 @@ class SettingsUITests(unittest.TestCase):
         self.assertEqual(ui.notice, "All settings reset")
         self.assertTrue(fake.icons)
 
-    def test_reset_all_keeps_theme_notice_with_icon_failure(self):
-        renorm_settings.set_value(self.config, ROOT, "menu_theme", "light")
-        renorm_settings.set_value(self.config, ROOT, "tab_icons", False)
-        fake, app = self.workspace(icons=False, ignore_icons_apply=True)
-        ui = renorm_settings_ui.SettingsUI(app)
-        ui._reset_all()
-        self.assertIn(renorm_settings_ui.THEME_NOTICE, ui.notice)
-        self.assertIn("editor did not apply it", ui.notice)
-        self.assertFalse(fake.icons)
-        self.assertEqual(ui.notice_role, "warning")
-
-    def test_reset_all_reports_icon_override(self):
-        renorm_settings.set_value(self.config, ROOT, "tab_icons", False)
-        fake, app = self.workspace(icons=False, icons_override=True)
-        ui = renorm_settings_ui.SettingsUI(app)
-        ui._reset_all()
-        self.assertEqual(ui.notice, "All settings reset; active overrides still apply.")
-
     def test_workspace_writes_use_the_existing_editor_rpc(self):
         fake, app = self.workspace(icons=True)
         ui = renorm_settings_ui.SettingsUI(app)
@@ -451,7 +378,7 @@ class SettingsUITests(unittest.TestCase):
         self.assertTrue(any("apply_tab_icons(false)" in call for call in fake.calls))
         self.assertTrue(any("promote_all()" in call for call in fake.calls))
 
-    def test_reset_applies_default_tab_icons_without_an_override(self):
+    def test_reset_applies_default_tab_icons(self):
         renorm_settings.set_value(self.config, ROOT, "tab_icons", False)
         fake, app = self.workspace(icons=False)
         ui = renorm_settings_ui.SettingsUI(app)
@@ -468,7 +395,7 @@ class SettingsUITests(unittest.TestCase):
         ui.section = 1
         ui._save(ui.rows()[0], "off")
         self.assertFalse(renorm_settings.read(self.config, ROOT)[0]["tab_icons"])
-        self.assertIn("could not be verified", ui.notice)
+        self.assertEqual(ui.notice, "Saved; the running editor could not apply tab icons.")
         self.assertEqual(ui.notice_role, "warning")
 
     def test_keyboard_navigation_matches_manager(self):

@@ -149,13 +149,7 @@ function M.load()
     vim.notify("RenormTerm settings were written by a newer version; using defaults.",
       vim.log.levels.WARN)
   end
-  if vim.g.renorm_tab_icons ~= nil then
-    -- A caller already owns the session value.
-    M.tab_icons_override = true
-  else
-    M.tab_icons_override = false
-    apply_icons(bool(data.tab_icons, true))
-  end
+  apply_icons(bool(data.tab_icons, true))
 end
 
 local function tab_icons_enabled()
@@ -163,8 +157,6 @@ local function tab_icons_enabled()
 end
 
 function M.typst_save_only()
-  local override = vim.g.renorm_typst_save_only
-  if override ~= nil then return override and true or false end
   local data, status = decode()
   if status == "ok" then return bool(data.typst_save_only, false) end
   return false
@@ -172,29 +164,10 @@ end
 
 function M.effective()
   local data, status = decode()
-  local typst_override = vim.g.renorm_typst_save_only ~= nil
   local stored_icons = bool(data.tab_icons, true)
   local stored_typst = bool(data.typst_save_only, false)
-  local icon_source
-  if M.tab_icons_override then
-    icon_source = "local.lua"
-  elseif status ~= "ok" then
-    icon_source = "unavailable"
-  elseif data.tab_icons ~= nil then
-    icon_source = "store"
-  else
-    icon_source = "default"
-  end
-  local typst_source
-  if typst_override then
-    typst_source = "local.lua"
-  elseif status ~= "ok" then
-    typst_source = "unavailable"
-  elseif data.typst_save_only ~= nil then
-    typst_source = "store"
-  else
-    typst_source = "default"
-  end
+  local icon_source = status ~= "ok" and "unavailable" or data.tab_icons ~= nil and "store" or "default"
+  local typst_source = status ~= "ok" and "unavailable" or data.typst_save_only ~= nil and "store" or "default"
   return {
     status = status,
     tab_icons = {
@@ -259,12 +232,9 @@ function M.command(opts)
     return vim.notify("Use :IdeTabIcons on, :IdeTabIcons off, or no argument to toggle.",
       vim.log.levels.WARN)
   end
-  local override = M.tab_icons_override
   local ok, err = M.set(value)
   if not ok then return vim.notify(err, vim.log.levels.WARN) end
-  local message = "Tab icons " .. (value and "enabled" or "disabled") .. "."
-  if override then message = message .. " The local.lua override will apply again on the next start." end
-  vim.notify(message, vim.log.levels.INFO)
+  vim.notify("Tab icons " .. (value and "enabled" or "disabled") .. ".", vim.log.levels.INFO)
 end
 
 return M

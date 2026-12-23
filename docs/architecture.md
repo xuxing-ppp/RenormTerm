@@ -138,30 +138,30 @@ Zellij frame hue and Neovim's `background` when a workspace is opened. Theme
 changes are saved only; an existing workspace keeps its current theme until
 it is reopened.
 
-`renorm.usercfg` owns the optional user editor settings. It reads the native
-public Neovim `init.lua` with Treesitter static extraction, without executing
-it, and evaluates the private `local.lua` in a restricted API environment with
-an instruction budget. Both produce operations for one whitelist registry and
-transactional applier; internal RenormTerm behavior is not in that registry.
-Public settings apply before private settings. The public file is outside
-RenormTerm's managed configuration, upgrade and uninstall paths. Private
-`local.lua` remains an ordinary RenormTerm configuration file with the existing
-upgrade and uninstall lifecycle. Neither user file is rewritten by RenormTerm.
+`renorm.usercfg` owns the optional public Neovim settings. It reads the native
+`init.lua` and `after/ftplugin` files with Treesitter static extraction, without
+executing them. Only direct declarations for a small native options/mappings
+whitelist are applied; unsupported or dynamic content is ignored. Public files
+are outside RenormTerm's managed configuration and are never rewritten.
+RenormTerm-specific preferences remain in the Settings store.
 
-The same operation registry, validator, restricted evaluator and transactional
-applier also serve optional filetype-local settings. A `FileType` autocmd
-registered after Neovim's native filetype and indent autocommands reads
-`after/ftplugin/<component>.lua` for each dotted component: public files are
-statically extracted from `vim.opt_local`/`vim.bo` for the four buffer-local
-whitelist options, then private files are evaluated in an environment exposing
-only those two entries. Application writes only the target buffer's local
-scope and rolls back that layer on failure. Successfully committed option names
-are appended to native `b:undo_ftplugin`, so native undo handles filetype
-changes without a separate state machine. Only listed normal edit buffers are
-eligible; transient RenormTerm UI, terminals, unlisted preview buffers and the
-pristine welcome placeholder are excluded. Public filetype files remain outside
-RenormTerm ownership; private ones follow the normal uninstall and upgrade
-configuration rules.
+The same static extractor and validator serve optional filetype-local settings.
+A `FileType` autocmd registered after Neovim's native filetype and indent
+autocommands reads public `after/ftplugin/<component>.lua` for each dotted
+component. Only `vim.opt_local`/`vim.bo` declarations for four buffer-local
+options are supported. Settings write only the target buffer's local scope;
+successfully applied option names are appended to native `b:undo_ftplugin`, so
+native undo handles filetype changes without a separate state machine. Only
+listed normal edit buffers are supported, so terminals, pickers, help and
+other internal buffers are unaffected. Public filetype files remain outside
+RenormTerm ownership.
+
+`renorm.toolcfg` bridges optional public configuration only for tools without
+automatic user-level discovery: markdownlint-cli2 receives a base `--config`
+path, and settings-only LSP servers receive strict JSON filtered through a
+small top-level whitelist. Native tool discovery and project configuration keep
+their original precedence. RenormTerm creates no private tool configuration and
+never writes these public files.
 
 ## Workspace components
 
@@ -279,9 +279,9 @@ preview and any in-flight export finish. When the language component owns the
 client, it stops after the last Typst editing buffer closes unless a live
 preview still needs it. Static preview and persistent compilation never start
 Tinymist. Feature tools only describe packages; they do not activate an LSP.
-The Settings preference `Typst live-preview refresh` (`On change` or `On save`,
-or `vim.g.renorm_typst_save_only` in `local.lua`) narrows live refresh events to
-buffer writes; pending unsaved import edits are flushed before export.
+The Settings preference `Typst live-preview refresh` (`On change` or `On save`)
+narrows live refresh events to buffer writes; pending unsaved import edits are
+flushed before export.
 
 ## Typst source/PDF synchronization
 

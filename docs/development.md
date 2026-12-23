@@ -22,10 +22,11 @@ python3 -B tests/validation.py
 
 `tests/settings.py` covers the preference store, migration, preview catalog and
 the Settings UI/PTY smoke test. `bash tests/user-config.sh` requires the
-installed editor runtime and checks the public Treesitter extractor, private
-restricted evaluator and runtime budget, whitelist/transaction rollback,
-startup warning aggregation, mixed native `init.lua` behavior and
-`after/ftplugin` precedence, undo, isolation and internal-buffer guards.
+installed editor runtime and checks the public Treesitter extractor, whitelist,
+startup warning aggregation, mixed native `init.lua` behavior, legacy
+`local.lua` being ignored, and public `after/ftplugin` precedence, undo,
+isolation and internal-buffer guards. `tests/tool-config.lua` checks the
+read-only public external tool settings filter.
 
 `tests/manager.py` includes a PTY smoke test for the curses entry, page
 switching and terminal resize. The launcher requires Python 3.11+ with

@@ -151,8 +151,7 @@ Tab icons are enabled by default: files use the bundled file-type icon set,
 temporary terminals use a terminal icon, and persistent terminals use a server
 icon. Run `:IdeTabIcons off` to use the text fallback (`[P]` for persistent
 terminals); the bare command toggles. The stored preference applies immediately
-and on future launches; `vim.g.renorm_tab_icons` in `local.lua` overrides it.
-Glyph rendering depends on the terminal client's font, including over SSH; the
+and on future launches. Glyph rendering depends on the terminal client's font, including over SSH; the
 text indicators remain fully functional without a Nerd Font. File-type icons
 come from the bundled, locked internal Neovim plugin `nvim-web-devicons`; they
 are not a Manage dependency.
@@ -493,17 +492,16 @@ sections, `r` to reset the current setting, `R` to open reset choices for the
 current setting, section or all settings, Esc to return to navigation, and `q`
 to close.
 
-Persisted settings and `local.lua` overrides remain distinct. A setting
-overridden in `local.lua` is shown read-only with an override note. The private
-file is strictly whitelisted and is not general Lua customization. RenormTerm
-also statically extracts supported settings from Neovim's native public
-`init.lua`; see
+Settings are stored only in `settings.json`. RenormTerm also statically extracts
+supported native options and mappings from Neovim's public `init.lua` and reads
+public `after/ftplugin/<filetype>.lua` files; see
 [editor configuration layers](installation.md#editor-configuration-layers) for
-the precedence, supported settings, mixed-config example and error behavior.
-Filetype-local buffer options can also be configured through native-style
-`after/ftplugin/<filetype>.lua` files in the public Neovim config and the
-private RenormTerm config; see
-[filetype-specific after/ftplugin](installation.md#filetype-specific-afterftplugin).
+the whitelist, mixed-config example and error behavior. `local.lua` is
+deprecated from v0.2.2 and is no longer loaded or modified; RenormTerm-specific
+preferences belong in Settings, while native editor settings can be moved to
+the public Neovim configuration. External tool public configuration paths are
+listed in
+[public external tool configuration](installation.md#public-external-tool-configuration).
 
 Zellij draws a native frame around tiled panes: the focused pane uses the
 RenormTerm cyan accent and inactive panes a low-contrast gray. The frame palette

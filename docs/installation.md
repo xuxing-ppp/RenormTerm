@@ -707,31 +707,31 @@ workspace. Stored preferences live in
 `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/settings.json`. See the
 [user guide](user-guide.md#settings) for the settings and keys.
 
-Persisted settings and user configuration files remain distinct. RenormTerm
-reads two optional user-owned editor configuration files. Both are read before
-their supported settings are applied; arbitrary plugin or runtime code is not
-loaded from the public file.
+RenormTerm-specific features are configured through Settings. Optional public
+configuration uses files owned by Neovim or the relevant external tool;
+RenormTerm reads them without modifying them.
 
 ### Editor configuration layers
 
-- **Public:** Neovim's native
-  `${XDG_CONFIG_HOME:-$HOME/.config}/nvim/init.lua`. This is the same file
-  standalone Neovim uses for plugins, modules and personal configuration.
-  RenormTerm never creates, writes, migrates, chmods or removes it; upgrades and
-  uninstall do not touch it.
-- **Private:** `local.lua` beside `settings.json` in
-  `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm`. It applies only to
-  RenormTerm's Neovim. It is an optional user-authored file (not created or
-  filled by RenormTerm), preserved by upgrades, removed by default uninstall and
-  preserved together with other RenormTerm configuration by
-  `renorm manage uninstall --keep-config`.
+RenormTerm reads Neovim's native
+`${XDG_CONFIG_HOME:-$HOME/.config}/nvim/init.lua` and
+`after/ftplugin/<filetype>.lua` through a small static whitelist. This is the
+same configuration standalone Neovim uses for plugins, modules and personal
+settings. RenormTerm never creates, writes, migrates, chmods or removes these
+files; upgrades and uninstall do not touch them.
 
-The precedence is **built-in RenormTerm behavior, then public, then private**.
-Private overrides public for the same supported option or mapping. Dependency
-providers, feature availability, plugin loading, formatting, diagnostics and
-LSP activation, theme, tabline, sidebar, terminals and preview behavior are
-RenormTerm internals. They are not part of the whitelist and cannot be changed
-through either file.
+The supported public declarations override built-in RenormTerm editor behavior.
+Dependency providers, feature availability, plugin loading, formatting,
+diagnostics, LSP activation, theme, tabline, sidebar, terminals and preview
+behavior remain RenormTerm internals. RenormTerm-specific switches previously
+placed in `local.lua` are managed in Settings.
+
+`local.lua` in the RenormTerm configuration directory is deprecated from
+v0.2.2 and is no longer loaded. RenormTerm does not delete, migrate, back up or
+rewrite it. Move any native editor options or mappings you still need into the
+public Neovim configuration, move RenormTerm-specific preferences into Settings,
+then remove the old file yourself if desired. Default uninstall keeps its
+existing handling of recognized `local.lua` files.
 
 #### Public `init.lua` is statically extracted
 
@@ -783,7 +783,7 @@ vim.api.nvim_create_autocmd("BufWritePost", { command = "echo 'saved'" })
 
 #### Supported whitelist
 
-The first version accepts these `vim.opt.<name> = value` and
+The whitelist accepts these `vim.opt.<name> = value` and
 `vim.o.<name> = value` declarations with literal values:
 
 - Display and editing: `number`, `relativenumber`, `wrap`, `linebreak`,
@@ -810,102 +810,82 @@ whitelist is a supported interface and compatibility boundary, not a security
 sandbox: a static RHS is still a normal Neovim mapping and may execute Ex or Lua
 when pressed.
 
-#### Private `local.lua` is strictly whitelisted
-
-`local.lua` uses a restricted Lua environment for ordinary computation such as
-variables, loops and string building. It can only record the same whitelisted
-options and mappings plus two RenormTerm-specific boolean overrides:
-
-```lua
--- ~/.config/renormterm/local.lua
-local width = 2
-for i = 1, 2 do
-  vim.opt.shiftwidth = width + i - 1
-end
-vim.opt.wrap = false
-vim.keymap.set("n", "<Esc>", "<cmd>nohlsearch<CR>", { silent = true })
-vim.g.renorm_tab_icons = true
-vim.g.renorm_typst_save_only = true
-```
-
-`vim.g.renorm_typst_save_only` makes Typst Live Preview update on save;
-`vim.g.renorm_tab_icons` overrides the stored tab-icon preference. These two
-and the whitelisted editor settings are the complete private interface.
-`require`, `vim.api`, `vim.cmd`, `vim.fn`, callbacks, autocommands, functions as
-RHS, arbitrary options and arbitrary globals are unavailable. Existing
-`local.lua` files using unrestricted Lua are outside this contract and need to
-be rewritten; RenormTerm does not migrate or rewrite them. Loops are stopped by
-a fixed instruction budget.
-
 #### Filetype-specific `after/ftplugin`
 
-RenormTerm also supports buffer-local settings for an individual filetype in
-the native after-ftplugin locations:
-
-- Public: `${XDG_CONFIG_HOME:-$HOME/.config}/nvim/after/ftplugin/<filetype>.lua`
-- Private: `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/after/ftplugin/<filetype>.lua`
-
-Only the four existing whitelist options with buffer-local scope are supported:
-`expandtab`, `tabstop`, `shiftwidth` and `softtabstop`. In public files they use
-top-level static `vim.opt_local.<option> = <literal>` or
-`vim.bo.<option> = <literal>` declarations with the same value validation as
-the global whitelist. Private files use the same restricted Lua evaluator as
-`local.lua`, but their environment exposes only `vim.opt_local` and `vim.bo`.
-Mappings, autocommands, plugin configuration, window/global options,
-RenormTerm-specific switches and other runtime directories such as
+RenormTerm reads public files from
+`${XDG_CONFIG_HOME:-$HOME/.config}/nvim/after/ftplugin/<filetype>.lua`.
+Only four buffer-local whitelist options are supported: `expandtab`, `tabstop`,
+`shiftwidth` and `softtabstop`, using top-level static
+`vim.opt_local.<option> = <literal>` or `vim.bo.<option> = <literal>`
+declarations. Mappings, autocommands, plugin configuration, window/global
+options, RenormTerm-specific switches and other runtime directories such as
 `ftplugin/`, `after/indent/`, `after/syntax/` and `after/plugin/` are not read.
 
 For each ordinary edited buffer, Neovim's native `ftplugin` and indent loading
-runs first, then all public component files in component order, then all
-private component files in component order, so no public setting can overwrite
-an applied private setting. Public declarations across components are applied
-as one transaction. Each private file is its own layer and transaction: a
-broken or rejected private file rolls back only its own changes while already
-applied native, public and earlier private-component values remain. Dotted
-filetypes follow Neovim's component order: `alpha.beta` loads `alpha.lua`, then
-`beta.lua` in each enabled directory. Literal `alpha.beta.lua` is not loaded.
+runs first, then public component files in component order. Dotted filetypes
+follow Neovim's component order: `alpha.beta` loads `alpha.lua`, then
+`beta.lua`; literal `alpha.beta.lua` is not loaded. Settings use buffer-local
+scope only and never change global defaults or other buffers. RenormTerm
+appends recovery commands such as `setlocal expandtab< tabstop<` to
+`b:undo_ftplugin` only for successfully applied options. Changing the buffer's
+filetype triggers Neovim's native undo, so old filetype-local values reset to
+global inheritance before the next native and public configuration is loaded.
+Merely switching buffers or windows does not reapply settings.
 
-Settings use buffer-local scope only and never change global defaults or other
-buffers. RenormTerm appends recovery commands such as
-`setlocal expandtab< tabstop<` to `b:undo_ftplugin` only for successfully
-applied options. Changing the buffer's filetype triggers Neovim's native undo,
-so old filetype-local values are reset to global inheritance before the next
-native and user configuration is loaded. As with any native ftplugin, merely
-switching buffers or windows does not reapply settings; manual edits in the
-current session persist until an actual filetype change resets those options.
 Only normal listed edit buffers are considered, so terminals, menus, pickers,
 help pages, preview scratch buffers and pristine welcome buffers are unaffected
-even if a file with their internal filetype name exists.
-
-For a private file to apply, it must be valid as a whole: accessing unavailable
-APIs or using an unsupported option rejects that file for the buffer and emits
-a warning with its path and line. Public unsupported content is silently
-ignored, invalid recognized values are skipped individually with warnings, and
-syntax/read errors skip that public file only. Missing files are silent.
-Filetype warnings are aggregated when the filetype is applied and never prevent
-the buffer from opening. Neovim's own `$VIMRUNTIME` filetype behavior and the
-standalone `after/ftplugin` at the public path continue to work normally.
+even if a file with their internal filetype name exists. Neovim's own
+`$VIMRUNTIME` filetype behavior and standalone `after/ftplugin` continue to work
+normally.
 
 #### Reading and errors
 
-- A missing public or private file is silent.
+- Missing public files are silent. Public files are read only, never executed.
 - Unsupported public content, non-whitelist options and dynamic declarations are
   silently ignored; other static declarations in the same file still apply.
 - Recognized public declarations with invalid values or protected mappings are
   skipped individually with a warning. Duplicate assignments apply in source
   order; the last valid assignment wins, while a later invalid one does not erase
   an earlier valid value.
-- An unreadable public file, unavailable Lua parser or Lua parse error warns and
-  skips the entire public layer. A public `init.vim` is not read.
-- Any read, syntax, execution, budget, whitelist or application error in the
-  private file warns and rejects the entire private layer. Every private option,
-  mapping and RenormTerm override is committed as one transaction. If Neovim
-  fails while applying it, all changes from that layer, including staged
-  RenormTerm switches and any public mapping it overrode, are rolled back to the
-  previous state. Public settings already applied remain effective.
-- Warnings are aggregated at startup and include the file path, line number
-  when available and reason. User configuration errors never prevent RenormTerm
-  from starting.
+- An unreadable public file, unavailable Lua parser or Lua syntax error warns and
+  skips that file. A public `init.vim` is not read.
+- Public settings are applied sequentially without a rollback transaction. A
+  runtime application failure warns and skips that operation; earlier valid
+  declarations remain effective. Warnings include the file path and line when
+  available and never prevent RenormTerm from starting.
+
+### Public external tool configuration
+
+Tools with native public configuration keep their own discovery rules and
+project precedence. RenormTerm preserves the real HOME and XDG configuration
+root for tool processes and does not copy these files. Tools without automatic
+user-level discovery use one small read-only bridge when a native explicit
+configuration parameter or LSP settings interface makes that practical. Bridge
+paths below are RenormTerm conventions, not upstream auto-discovery.
+
+| Tool | Public path | Reading |
+|---|---|---|
+| Ruff | `${XDG_CONFIG_HOME}/ruff/{.ruff.toml,ruff.toml,pyproject.toml}` | Native fallback when no project configuration is found. |
+| StyLua | `${XDG_CONFIG_HOME}/stylua/stylua.toml` and native variants | Native fallback through the existing parent-directory search. |
+| tex-fmt | macOS `~/Library/Application Support/tex-fmt/tex-fmt.toml`; Linux `~/.config/tex-fmt/tex-fmt.toml` | Native; existing command-line indentation still overrides the file. |
+| Marksman | macOS `~/Library/Application Support/marksman/config.toml`; Linux `~/.config/marksman/config.toml` | Native. |
+| chktex | `~/.chktexrc` or `$XDG_CONFIG_HOME/chktexrc` | Native. |
+| shfmt | `~/.editorconfig` and project `.editorconfig` | Native EditorConfig. |
+| clangd | `$XDG_CONFIG_HOME/clangd/config.yaml`, `~/.clang-format` | Native after RenormTerm enables `--enable-config`; `.clang-format` was already native. |
+| markdownlint-cli2 | `${XDG_CONFIG_HOME}/markdownlint-cli2/markdownlint-cli2.jsonc` | RenormTerm passes `--config` as the base layer; project configuration overrides it. |
+| Pyright | `${XDG_CONFIG_HOME}/pyright/settings.json` | RenormTerm sends whitelisted public `python.analysis` and `pyright` LSP settings; project configuration keeps native precedence. |
+| LuaLS | `${XDG_CONFIG_HOME}/lua-language-server/settings.json` | RenormTerm sends public `Lua` LSP settings; workspace `.luarc` keeps native precedence. |
+| BashLS | `${XDG_CONFIG_HOME}/bash-language-server/settings.json` | RenormTerm sends public `bashIde` editing settings; `shellcheckPath` and `shfmt.path` are excluded. |
+| JSON LS | `${XDG_CONFIG_HOME}/vscode-json-language-server/settings.json` | RenormTerm sends public `json` and `http` settings; `provideFormatter` stays fixed. |
+| TexLab | `${XDG_CONFIG_HOME}/texlab/settings.json` | RenormTerm sends public `texlab` editing settings; build, forward-search, formatter process, chktex process and root overrides are excluded. |
+| Tinymist | `${XDG_CONFIG_HOME}/tinymist/settings.json` | RenormTerm sends whitelisted editing settings; export and preview bindings stay fixed. |
+
+Taplo has no automatic public user configuration; its native project
+`.taplo.toml`/`taplo.toml` remains unchanged. LSP bridge JSON files are strict
+JSON objects read at server start. Missing files are silent; malformed files
+warn and leave defaults effective. Unsupported keys are ignored. These files
+never change commands, environment, roots or initialization options. No
+RenormTerm private tool configuration is provided.
 
 Temporary file tabs are enabled by default. Run `:IdeFileTabs persistent` to
 open files permanently; `:IdeFileTabs preview` restores the default and
@@ -917,20 +897,18 @@ File-type icons come from the bundled, locked internal Neovim plugin
 terminal client's font. Without a Nerd Font, text-only indicators remain fully
 functional, including when RenormTerm runs over SSH.
 
-If you set `XDG_CONFIG_HOME`, use its `renormterm` directory instead. Theme is a
-global persisted preference. Choose Dark or Light in Settings. Theme changes
-take effect when the workspace is reopened; detaching and reattaching keeps the
-current theme. Settings always displays the persisted preference, including
-outside a workspace. Theme controls Manager, Settings, prompts, Zellij pane
-frames and the Neovim editor, including the file tree, statusline, tabs and
-Snacks pickers. `local.lua` is limited to the private whitelist described above;
-it is not a theme preference and cannot override the persisted theme.
+If you set `XDG_CONFIG_HOME`, use its `renormterm` directory for RenormTerm
+preferences. Theme is a global persisted preference; choose Dark or Light in
+Settings. Theme changes take effect when the workspace is reopened; detaching
+and reattaching keeps the current theme. Settings always displays the persisted
+preference, including outside a workspace.
 
 On first start, older standalone preference files (`menu-theme`, `tab-icons`,
 `file-tabs` and the old preview settings under the state directory) are
 migrated into `settings.json`. Original files are renamed with a `.migrated`
 suffix only after the new store has been written and verified. An old `edit`
-preview choice is treated as the automatic preview default.
+preview choice is treated as the automatic preview default. This existing
+Settings migration is unrelated to the deprecated `local.lua`.
 
 ## Cleanup
 
@@ -971,16 +949,14 @@ Cache, State, Configuration, Recovery records, Dependency Metadata, deployment
 links and installer-owned shell hooks. RenormTerm-managed configuration means
 recognized files such as `config.json`, `settings.json`, `local.lua`, legacy
 preference files (`menu-theme`, `tab-icons`, `file-tabs`) and generated lock
-files. Default uninstall also removes recognized private
-`after/ftplugin/<name>.lua` files and prunes those directories only when empty;
-it never follows symlinks for files or directories. Unknown files in the
-configuration directory are retained even on default uninstall.
+files. It never follows symlinks for files. Unknown files in the configuration
+directory and unrecognized directories are retained even on default uninstall.
 
 `--keep-config` preserves genuine user configuration and custom content,
-including `config.json`, `settings.json`, `local.lua`, private
-`after/ftplugin` files and unknown user files, while still removing generated
-files such as deployment links and `settings.lock`, managed runtime data,
-state, recovery records and installer-owned shell hooks.
+including `config.json`, `settings.json`, `local.lua` and unknown user files,
+while still removing generated files such as deployment links and
+`settings.lock`, managed runtime data, state, recovery records and
+installer-owned shell hooks.
 
 Verified managed application versions are removed only while their contents
 match the recorded artifact. Empty `renormterm-app` and

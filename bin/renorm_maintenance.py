@@ -3456,7 +3456,7 @@ def reconcile_applications(app):
     return report
 
 
-def _quarantine(app, paths, identities=None):
+def _quarantine(app, paths):
     versions = renorm_managed.store(app) / "versions"
     for path in paths:
         if (path.parent == versions and deployment.digest(path.name)
@@ -3465,7 +3465,6 @@ def _quarantine(app, paths, identities=None):
     entries = [{"path": str(path),
                 "quarantine": str(path.with_name(f".renorm-clean-{uuid.uuid4().hex}-{path.name}"))}
                for path in paths]
-    identities = identities or {}
     journal = _clean_journal(app)
     try:
         journal.lstat()
@@ -3477,44 +3476,15 @@ def _quarantine(app, paths, identities=None):
     def write(phase):
         app.Manager.write_file(journal, json.dumps({"phase": phase, "entries": entries}, indent=2) + "\n")
 
-    def stage(entry):
-        path, quarantine = Path(entry["path"]), Path(entry["quarantine"])
-        identity = identities.get(entry["path"])
-        if identity is None:
-            if not os.path.lexists(path):
-                return
-            if os.path.lexists(quarantine):
-                raise RuntimeError(f"Clean quarantine already exists: {quarantine}")
-            path.rename(quarantine)
-            return
-        with _open_clean_directory(path.parent) as directory:
-            if directory is None:
-                return
-            parent = os.fstat(directory)
-            if (parent.st_dev != identity["directory_device"]
-                    or parent.st_ino != identity["directory_inode"]
-                    or parent.st_uid != identity["directory_uid"]):
-                raise RuntimeError(f"Private filetype directory changed before removal: {path.parent}")
-            try:
-                info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
-            except FileNotFoundError:
-                return
-            if (not stat.S_ISREG(info.st_mode) or info.st_dev != identity["device"]
-                    or info.st_ino != identity["inode"] or info.st_uid != identity["uid"]
-                    or stat.S_IFMT(info.st_mode) != identity["type"]):
-                raise RuntimeError(f"Private filetype file changed before removal: {path}")
-            try:
-                os.stat(quarantine.name, dir_fd=directory, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                raise RuntimeError(f"Clean quarantine already exists: {quarantine}")
-            os.rename(path.name, quarantine.name, src_dir_fd=directory, dst_dir_fd=directory)
-
     write("staging")
     try:
         for entry in entries:
-            stage(entry)
+            path, quarantine = Path(entry["path"]), Path(entry["quarantine"])
+            if not os.path.lexists(path):
+                continue
+            if os.path.lexists(quarantine):
+                raise RuntimeError(f"Clean quarantine already exists: {quarantine}")
+            path.rename(quarantine)
         write("deleting")
     except BaseException:
         # The journal is authoritative even if the phase write succeeded just
@@ -3691,7 +3661,6 @@ USER_CONFIG_NAMES = {
     "menu-theme", "tab-icons", "file-tabs",
 }
 GENERATED_CONFIG_NAMES = {"settings.lock"}
-PRIVATE_FTPLUGIN_NAME = re.compile(r"^[A-Za-z0-9_-]+\.lua$")
 
 
 def _unowned_uninstall_mason(deps):
@@ -3724,24 +3693,6 @@ def _prune_application_store(app):
         print(f"Remove {path}")
 
 
-def _private_ftplugin_directories(app):
-    config = app.CONFIG
-    if not config.is_dir() or config.is_symlink():
-        return None
-    directories = []
-    current = config
-    for name in ("after", "ftplugin"):
-        current = current / name
-        try:
-            info = current.lstat()
-        except OSError:
-            return None
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-            return None
-        directories.append(current)
-    return directories
-
-
 def _uninstall_config_items(app, owned_links, keep_config):
     if not app.CONFIG.is_dir() or app.CONFIG.is_symlink():
         return []
@@ -3759,75 +3710,7 @@ def _uninstall_config_items(app, owned_links, keep_config):
             items.append(_clean_item("config", path, "Generated configuration lock"))
         elif not keep_config and path.name in USER_CONFIG_NAMES:
             items.append(_clean_item("config", path, "User configuration"))
-    directories = None if keep_config else _private_ftplugin_directories(app)
-    if directories:
-        try:
-            with _open_clean_directory(directories[1]) as directory:
-                if directory is None:
-                    return items
-                parent = os.fstat(directory)
-                if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid()):
-                    return items
-                for name in sorted(os.listdir(directory)):
-                    if not PRIVATE_FTPLUGIN_NAME.match(name):
-                        continue
-                    try:
-                        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-                        continue
-                    items.append(_clean_item(
-                        "config", directories[1] / name, "Private filetype configuration",
-                        size=info.st_size,
-                        identity={
-                            "directory_device": parent.st_dev,
-                            "directory_inode": parent.st_ino,
-                            "directory_uid": parent.st_uid,
-                            "device": info.st_dev,
-                            "inode": info.st_ino,
-                            "uid": info.st_uid,
-                            "type": stat.S_IFMT(info.st_mode),
-                        }))
-        except OSError:
-            pass
     return items
-
-
-def _prune_private_ftplugin_directories(app):
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    try:
-        with _open_clean_directory(app.CONFIG) as config_fd:
-            if config_fd is None:
-                return
-            try:
-                after_fd = os.open("after", flags, dir_fd=config_fd)
-            except OSError:
-                return
-            try:
-                try:
-                    ftplugin_fd = os.open("ftplugin", flags, dir_fd=after_fd)
-                except OSError:
-                    return
-                try:
-                    if (os.fstat(after_fd).st_uid != os.getuid()
-                            or os.fstat(ftplugin_fd).st_uid != os.getuid()):
-                        return
-                    removed = []
-                    for parent_fd, name in ((after_fd, "ftplugin"), (config_fd, "after")):
-                        try:
-                            os.rmdir(name, dir_fd=parent_fd)
-                        except OSError:
-                            break
-                        removed.append(app.CONFIG / ("after" if name == "after" else "after/ftplugin"))
-                    for path in removed:
-                        print(f"Remove {path}")
-                finally:
-                    os.close(ftplugin_fd)
-            finally:
-                os.close(after_fd)
-    except OSError:
-        return
 
 
 def _uninstall_state_items(app):
@@ -3994,13 +3877,9 @@ def apply_uninstall(app, plan, dry_run=False):
              if item["category"] not in ("links", "config", "application")]
     if paths:
         _quarantine(app, paths)
-    config_items = [item for item in plan["items"] if item["category"] == "config"]
-    config_paths = [Path(item["path"]) for item in config_items]
+    config_paths = [Path(item["path"]) for item in plan["items"] if item["category"] == "config"]
     if config_paths:
-        identities = {item["path"]: item["identity"] for item in config_items if item.get("identity")}
-        _quarantine(app, config_paths, identities=identities)
-    if not plan.get("keep_config"):
-        _prune_private_ftplugin_directories(app)
+        _quarantine(app, config_paths)
     if hasattr(app, "remove_shell_hooks"):
         app.remove_shell_hooks(plan.get("shell_hooks"), False)
     manifest = app.MANIFEST
