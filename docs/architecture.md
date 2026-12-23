@@ -158,10 +158,13 @@ RenormTerm ownership.
 
 `renorm.toolcfg` bridges optional public configuration only for tools without
 automatic user-level discovery: markdownlint-cli2 receives a base `--config`
-path, and settings-only LSP servers receive strict JSON filtered through a
-small top-level whitelist. Native tool discovery and project configuration keep
-their original precedence. RenormTerm creates no private tool configuration and
-never writes these public files.
+path with `--no-globs`, and settings-only LSP servers receive strict JSON
+filtered through a small top-level whitelist. Native tool discovery and project
+configuration keep their original precedence. Markdownlint diagnostics and
+manual formatting run from the workspace root and honor only configuration at
+that root, not subdirectory overrides. Malformed LSP bridge JSON is reported in
+one aggregated notification at editor startup. RenormTerm creates no private
+tool configuration and never writes these public files.
 
 ## Workspace components
 

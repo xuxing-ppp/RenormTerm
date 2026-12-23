@@ -127,13 +127,41 @@ check(#json.json.schemas == 1 and json.json.schemas[1].url == "schema.json"
   and json.json.validate.enable == true and json.http.proxy == "",
   "JSON LS nested arrays or objects did not merge correctly")
 
-vim.fn.writefile({ "{broken" }, temp .. "/texlab/settings.json")
+local notifications = {}
+local original_notify = vim.notify
+vim.notify = function(message, level)
+  notifications[#notifications + 1] = { message = message, level = level }
+end
 toolcfg._reset_warnings()
-check(toolcfg.lsp_settings("texlab", { texlab = { formatterLineLength = 80 } }) == nil,
+check(toolcfg.lsp_settings("ruff", {}) == nil and #toolcfg.last_warnings() == 0,
+  "unsupported server should not produce public config warnings")
+toolcfg.notify_warnings()
+check(#notifications == 0, "missing or unsupported config should not notify")
+
+vim.fn.writefile({ "{broken" }, temp .. "/texlab/settings.json")
+vim.fn.mkdir(temp .. "/pyright", "p")
+vim.fn.writefile({ "{broken" }, temp .. "/pyright/settings.json")
+toolcfg._reset_warnings()
+check(toolcfg.lsp_settings("texlab", { texlab = { formatterLineLength = 80 } }) == nil
+  and toolcfg.lsp_settings("pyright", {}) == nil,
   "malformed public settings were partially applied")
 local warnings = toolcfg.last_warnings()
-check(#warnings == 1 and warnings[1]:find("settings.json", 1, true)
-  and warnings[1]:find("JSON object", 1, true), "malformed public settings warning mismatch: " .. vim.inspect(warnings))
+check(#warnings == 2
+  and warnings[1]:find("texlab/settings.json", 1, true)
+  and warnings[2]:find("pyright/settings.json", 1, true)
+  and warnings[1]:find("JSON object", 1, true)
+  and warnings[2]:find("JSON object", 1, true),
+  "malformed public settings warning mismatch: " .. vim.inspect(warnings))
+toolcfg.notify_warnings()
+toolcfg.notify_warnings()
+vim.notify = original_notify
+check(#notifications == 1
+  and notifications[1].level == vim.log.levels.WARN
+  and notifications[1].message:find("RenormTerm external tool configuration warnings:", 1, true)
+  and notifications[1].message:find("texlab/settings.json", 1, true)
+  and notifications[1].message:find("pyright/settings.json", 1, true),
+  "startup warnings were not aggregated into one notification: " .. vim.inspect(notifications))
+check(#toolcfg.last_warnings() == 2, "warning notification cleared diagnostic state")
 
 print("tool-config unit tests passed")
 vim.fn.delete(temp, "rf")

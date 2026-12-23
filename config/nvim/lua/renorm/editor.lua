@@ -87,6 +87,7 @@ function M.setup()
     local settings = toolcfg.lsp_settings(server, defaults)
     if settings then vim.lsp.config(server, { settings = settings }) end
   end
+  toolcfg.notify_warnings()
   vim.lsp.config("ruff", { on_attach = function(client) client.server_capabilities.hoverProvider = false end })
   vim.lsp.config("clangd", { filetypes = { "c", "cpp", "objc", "objcpp", "cuda" },
     cmd = { "clangd", "--enable-config" } })

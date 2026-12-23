@@ -872,7 +872,7 @@ paths below are RenormTerm conventions, not upstream auto-discovery.
 | chktex | `~/.chktexrc` or `$XDG_CONFIG_HOME/chktexrc` | Native. |
 | shfmt | `~/.editorconfig` and project `.editorconfig` | Native EditorConfig. |
 | clangd | `$XDG_CONFIG_HOME/clangd/config.yaml`, `~/.clang-format` | Native after RenormTerm enables `--enable-config`; `.clang-format` was already native. |
-| markdownlint-cli2 | `${XDG_CONFIG_HOME}/markdownlint-cli2/markdownlint-cli2.jsonc` | RenormTerm passes `--config` as the base layer; project configuration overrides it. |
+| markdownlint-cli2 | `${XDG_CONFIG_HOME}/markdownlint-cli2/markdownlint-cli2.jsonc` | RenormTerm uses `--config` as the base and `--no-globs` for per-buffer diagnostics and formatting. Only workspace-root markdownlint configuration overrides it; subdirectory configuration files are not applied to individual buffers. |
 | Pyright | `${XDG_CONFIG_HOME}/pyright/settings.json` | RenormTerm sends whitelisted public `python.analysis` and `pyright` LSP settings; project configuration keeps native precedence. |
 | LuaLS | `${XDG_CONFIG_HOME}/lua-language-server/settings.json` | RenormTerm sends public `Lua` LSP settings; workspace `.luarc` keeps native precedence. |
 | BashLS | `${XDG_CONFIG_HOME}/bash-language-server/settings.json` | RenormTerm sends public `bashIde` editing settings; `shellcheckPath` and `shfmt.path` are excluded. |
@@ -882,10 +882,11 @@ paths below are RenormTerm conventions, not upstream auto-discovery.
 
 Taplo has no automatic public user configuration; its native project
 `.taplo.toml`/`taplo.toml` remains unchanged. LSP bridge JSON files are strict
-JSON objects read at server start. Missing files are silent; malformed files
-warn and leave defaults effective. Unsupported keys are ignored. These files
-never change commands, environment, roots or initialization options. No
-RenormTerm private tool configuration is provided.
+JSON objects read at server start. Missing or valid files are silent; malformed
+files leave defaults effective, and all bridge warnings are aggregated into one
+startup notification. Unsupported keys are ignored. These files never change
+commands, environment, roots or initialization options. No RenormTerm private
+tool configuration is provided.
 
 Temporary file tabs are enabled by default. Run `:IdeFileTabs persistent` to
 open files permanently; `:IdeFileTabs preview` restores the default and

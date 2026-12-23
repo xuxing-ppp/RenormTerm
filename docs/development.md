@@ -26,7 +26,10 @@ installed editor runtime and checks the public Treesitter extractor, whitelist,
 startup warning aggregation, mixed native `init.lua` behavior, legacy
 `local.lua` being ignored, and public `after/ftplugin` precedence, undo,
 isolation and internal-buffer guards. `tests/tool-config.lua` checks the
-read-only public external tool settings filter.
+read-only public external tool settings filter and startup warning aggregation.
+`bash tests/markdownlint-config.sh` requires the installed editor runtime and
+validation state and checks `--no-globs` diagnostic safety, workspace-root-only
+configuration, and manual formatting behavior.
 
 `tests/manager.py` includes a PTY smoke test for the curses entry, page
 switching and terminal resize. The launcher requires Python 3.11+ with

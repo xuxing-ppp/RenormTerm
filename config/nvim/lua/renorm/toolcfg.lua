@@ -3,6 +3,7 @@
 local M = {}
 local uv = vim.uv
 local warnings = {}
+local notified = false
 
 local function warn(path, reason)
   warnings[#warnings + 1] = path .. ": " .. reason
@@ -108,6 +109,19 @@ function M.lsp_settings(server, defaults)
 end
 
 function M.last_warnings() return vim.deepcopy(warnings) end
-function M._reset_warnings() warnings = {} end
+
+function M.notify_warnings()
+  if notified then return end
+  notified = true
+  local batch = M.last_warnings()
+  if #batch == 0 then return end
+  vim.notify("RenormTerm external tool configuration warnings:\n  " .. table.concat(batch, "\n  "),
+    vim.log.levels.WARN)
+end
+
+function M._reset_warnings()
+  warnings = {}
+  notified = false
+end
 
 return M

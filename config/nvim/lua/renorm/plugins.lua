@@ -10,7 +10,7 @@ local markdownlint_config = toolcfg.public_file("markdownlint-cli2", "markdownli
 local function markdownlint_lint_args()
   local args = {}
   if markdownlint_config then vim.list_extend(args, { "--config", markdownlint_config }) end
-  args[#args + 1] = "-"
+  vim.list_extend(args, { "--no-globs", "-" })
   return args
 end
 
