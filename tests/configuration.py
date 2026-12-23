@@ -670,6 +670,17 @@ class InstallConfigurationTests(unittest.TestCase):
         self.assertEqual(load(self.app, Catalog(ROOT))["preset"], "minimal")
         self.assertFalse((self.base / "state/config.json").exists())
 
+    def test_nvim_child_receives_original_user_init_path(self):
+        original = self.base / "original xdg"
+        runtime = self.base / "runtime"
+        (runtime / "tools").mkdir(parents=True)
+        with patch.dict(os.environ, {
+                "RENORM_ORIGINAL_XDG_CONFIG_HOME": str(original),
+                "PATH": os.environ.get("PATH", "")}):
+            env = self.app.nvim_env(runtime)
+        self.assertEqual(env["RENORM_USER_NVIM_INIT"], str(original / "nvim/init.lua"))
+        self.assertEqual(env["XDG_CONFIG_HOME"], str(self.app.CONFIG.parent))
+
     def test_dry_run_does_not_write_configuration(self):
         options = SimpleNamespace(dry_run=True, local=True, archives=None, pilot=True,
                                   update=False, mode=None, dep=[], preset=None,

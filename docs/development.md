@@ -21,7 +21,10 @@ python3 -B tests/validation.py
 ```
 
 `tests/settings.py` covers the preference store, migration, preview catalog and
-the Settings UI/PTY smoke test.
+the Settings UI/PTY smoke test. `bash tests/user-config.sh` requires the
+installed editor runtime and checks the public Treesitter extractor, private
+restricted evaluator and runtime budget, whitelist/transaction rollback,
+startup warning aggregation and mixed native `init.lua` behavior.
 
 `tests/manager.py` includes a PTY smoke test for the curses entry, page
 switching and terminal resize. The launcher requires Python 3.11+ with

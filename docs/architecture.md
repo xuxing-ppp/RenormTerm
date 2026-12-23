@@ -138,6 +138,16 @@ Zellij frame hue and Neovim's `background` when a workspace is opened. Theme
 changes are saved only; an existing workspace keeps its current theme until
 it is reopened.
 
+`renorm.usercfg` owns the optional user editor settings. It reads the native
+public Neovim `init.lua` with Treesitter static extraction, without executing
+it, and evaluates the private `local.lua` in a restricted API environment with
+an instruction budget. Both produce operations for one whitelist registry and
+transactional applier; internal RenormTerm behavior is not in that registry.
+Public settings apply before private settings. The public file is outside
+RenormTerm's managed configuration, upgrade and uninstall paths. Private
+`local.lua` remains an ordinary RenormTerm configuration file with the existing
+upgrade and uninstall lifecycle. Neither user file is rewritten by RenormTerm.
+
 ## Workspace components
 
 | Component | Role |

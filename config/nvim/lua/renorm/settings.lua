@@ -29,11 +29,6 @@ local function valid_theme(value)
   return value == "dark" or value == "light"
 end
 
-local function refresh_theme()
-  vim.api.nvim_exec_autocmds("ColorScheme", {})
-  vim.cmd.redraw()
-end
-
 local function decode()
   local path = M.path()
   local stat = vim.uv.fs_stat(path)
@@ -161,26 +156,6 @@ function M.load()
     M.tab_icons_override = false
     apply_icons(bool(data.tab_icons, true))
   end
-end
-
-function M.begin_override()
-  M.override_pending = true
-  M.pre_override_icons = vim.g.renorm_tab_icons
-  vim.g.renorm_tab_icons = nil
-end
-
-function M.end_override()
-  if not M.override_pending then return end
-  M.override_pending = false
-  if vim.g.renorm_tab_icons ~= nil then
-    M.tab_icons_override = true
-  else
-    M.tab_icons_override = false
-    vim.g.renorm_tab_icons = M.pre_override_icons
-  end
-  local theme = configured_theme()
-  if vim.o.background ~= theme then vim.o.background = theme end
-  refresh_theme()
 end
 
 local function tab_icons_enabled()

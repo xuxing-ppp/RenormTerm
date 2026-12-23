@@ -58,6 +58,7 @@ config/nvim/lua/renorm/terminals.lua
 config/nvim/lua/renorm/tinymist.lua
 config/nvim/lua/renorm/trash.lua
 config/nvim/lua/renorm/truncate.lua
+config/nvim/lua/renorm/usercfg.lua
 config/nvim/lua/renorm/welcome.lua
 config/nvim/lua/renorm/workspace.lua
 config/nvim/markdown-preview.lua

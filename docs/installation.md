@@ -707,21 +707,156 @@ workspace. Stored preferences live in
 `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/settings.json`. See the
 [user guide](user-guide.md#settings) for the settings and keys.
 
-Persisted settings and `local.lua` overrides remain distinct. `local.lua` lives
-beside `settings.json` in the RenormTerm configuration directory. The following
-overrides Typst Live Preview to update on save:
+Persisted settings and user configuration files remain distinct. RenormTerm
+reads two optional user-owned editor configuration files. Both are read before
+their supported settings are applied; arbitrary plugin or runtime code is not
+loaded from the public file.
+
+### Editor configuration layers
+
+- **Public:** Neovim's native
+  `${XDG_CONFIG_HOME:-$HOME/.config}/nvim/init.lua`. This is the same file
+  standalone Neovim uses for plugins, modules and personal configuration.
+  RenormTerm never creates, writes, migrates, chmods or removes it; upgrades and
+  uninstall do not touch it.
+- **Private:** `local.lua` beside `settings.json` in
+  `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm`. It applies only to
+  RenormTerm's Neovim. It is an optional user-authored file (not created or
+  filled by RenormTerm), preserved by upgrades, removed by default uninstall and
+  preserved together with other RenormTerm configuration by
+  `renorm manage uninstall --keep-config`.
+
+The precedence is **built-in RenormTerm behavior, then public, then private**.
+Private overrides public for the same supported option or mapping. Dependency
+providers, feature availability, plugin loading, formatting, diagnostics and
+LSP activation, theme, tabline, sidebar, terminals and preview behavior are
+RenormTerm internals. They are not part of the whitelist and cannot be changed
+through either file.
+
+#### Public `init.lua` is statically extracted
+
+RenormTerm parses the public file with the bundled Treesitter Lua parser and
+reads only direct, top-level declarations with statically known values. It does
+not execute the file. This is a static extraction of supported declarations,
+**not** a complete inheritance of Neovim's final runtime state: values computed
+at runtime, settings inside functions or conditionals, autocommands and plugin
+configuration are ignored without warnings. Plugin managers, `require`,
+arbitrary Lua functions and other normal `init.lua` content can remain; they do
+not need to be moved to another file. Standalone Neovim continues to execute
+the whole file normally, so content outside the subset only affects RenormTerm
+by being absent.
+
+A realistic mixed example:
 
 ```lua
+-- ~/.config/nvim/init.lua
+local ok_lazy, lazy = pcall(require, "lazy")
+if ok_lazy then
+  lazy.setup({
+    { "folke/tokyonight.nvim", lazy = false, priority = 1000 },
+    { "numToStr/Comment.nvim", opts = {} },
+  })
+end
+require("my.plugin.config")
+
+-- Extracted by RenormTerm: direct, top-level and statically known.
+vim.opt.number = true
+vim.opt.relativenumber = true
+vim.opt.wrap = false
+vim.opt.expandtab = true
+vim.opt.shiftwidth = 2
+vim.opt.scrolloff = 4
+vim.opt.hlsearch = true
+vim.keymap.set("n", "<Esc>", "<cmd>nohlsearch<CR>", { silent = true, desc = "Clear search" })
+
+-- Ignored by RenormTerm's extractor; still used by standalone Neovim.
+local width = 4
+vim.opt.tabstop = width
+if vim.fn.has("macunix") == 1 then
+  vim.opt.clipboard = "unnamedplus"
+end
+vim.api.nvim_create_autocmd("BufWritePost", { command = "echo 'saved'" })
+```
+
+`<leader>` in an extracted mapping uses RenormTerm's own leader Space, not a
+`mapleader` declared only in the standalone `init.lua`.
+
+#### Supported whitelist
+
+The first version accepts these `vim.opt.<name> = value` and
+`vim.o.<name> = value` declarations with literal values:
+
+- Display and editing: `number`, `relativenumber`, `wrap`, `linebreak`,
+  `breakindent`, `cursorline`, `cursorcolumn`, `list`, `listchars`, `scrolloff`,
+  `sidescrolloff`.
+- Search and indentation: `hlsearch`, `incsearch`, `ignorecase`, `smartcase`,
+  `showmatch`, `expandtab`, `tabstop`, `shiftwidth`, `softtabstop`,
+  `splitright`, `splitbelow`.
+
+Booleans require boolean literals; integer options require valid integers;
+`listchars` accepts a string or a table of string values with keys `tab`,
+`trail`, `nbsp`, `extends`, `precedes`, `conceal`, `eol` or `space`. Literal
+tables use identifier keys.
+
+Mappings use top-level static `vim.keymap.set(mode, lhs, rhs, opts)` calls with
+string LHS/RHS, optional static table options, and modes `n`, `x` or `v`
+(`v` expands to visual and select modes). Supported options are `remap`,
+`nowait`, `silent`, `script`, `expr`, `desc` and `replace_keycodes` with boolean
+values except string `desc`. Dynamic RHS expressions/functions and callbacks are
+not extracted. Ordinary Neovim default mappings may be overridden. RenormTerm
+rejects mappings that conflict with its own mappings, including normalized key
+aliases, leader expansion and prefix conflicts in overlapping modes. The
+whitelist is a supported interface and compatibility boundary, not a security
+sandbox: a static RHS is still a normal Neovim mapping and may execute Ex or Lua
+when pressed.
+
+#### Private `local.lua` is strictly whitelisted
+
+`local.lua` uses a restricted Lua environment for ordinary computation such as
+variables, loops and string building. It can only record the same whitelisted
+options and mappings plus two RenormTerm-specific boolean overrides:
+
+```lua
+-- ~/.config/renormterm/local.lua
+local width = 2
+for i = 1, 2 do
+  vim.opt.shiftwidth = width + i - 1
+end
+vim.opt.wrap = false
+vim.keymap.set("n", "<Esc>", "<cmd>nohlsearch<CR>", { silent = true })
+vim.g.renorm_tab_icons = true
 vim.g.renorm_typst_save_only = true
 ```
 
-Tab icons are enabled by default. Run `:IdeTabIcons off` to use the text
-fallback, where persistent terminals have a `[P]` prefix; the bare command
-toggles. `vim.g.renorm_tab_icons` in `local.lua` overrides the stored value:
+`vim.g.renorm_typst_save_only` makes Typst Live Preview update on save;
+`vim.g.renorm_tab_icons` overrides the stored tab-icon preference. These two
+and the whitelisted editor settings are the complete private interface.
+`require`, `vim.api`, `vim.cmd`, `vim.fn`, callbacks, autocommands, functions as
+RHS, arbitrary options and arbitrary globals are unavailable. Existing
+`local.lua` files using unrestricted Lua are outside this contract and need to
+be rewritten; RenormTerm does not migrate or rewrite them. Loops are stopped by
+a fixed instruction budget.
 
-```lua
-vim.g.renorm_tab_icons = true
-```
+#### Reading and errors
+
+- A missing public or private file is silent.
+- Unsupported public content, non-whitelist options and dynamic declarations are
+  silently ignored; other static declarations in the same file still apply.
+- Recognized public declarations with invalid values or protected mappings are
+  skipped individually with a warning. Duplicate assignments apply in source
+  order; the last valid assignment wins, while a later invalid one does not erase
+  an earlier valid value.
+- An unreadable public file, unavailable Lua parser or Lua parse error warns and
+  skips the entire public layer. A public `init.vim` is not read.
+- Any read, syntax, execution, budget, whitelist or application error in the
+  private file warns and rejects the entire private layer. Every private option,
+  mapping and RenormTerm override is committed as one transaction. If Neovim
+  fails while applying it, all changes from that layer, including staged
+  RenormTerm switches and any public mapping it overrode, are rolled back to the
+  previous state. Public settings already applied remain effective.
+- Warnings are aggregated at startup and include the file path, line number
+  when available and reason. User configuration errors never prevent RenormTerm
+  from starting.
 
 Temporary file tabs are enabled by default. Run `:IdeFileTabs persistent` to
 open files permanently; `:IdeFileTabs preview` restores the default and
@@ -739,8 +874,8 @@ take effect when the workspace is reopened; detaching and reattaching keeps the
 current theme. Settings always displays the persisted preference, including
 outside a workspace. Theme controls Manager, Settings, prompts, Zellij pane
 frames and the Neovim editor, including the file tree, statusline, tabs and
-Snacks pickers. `local.lua` remains available for unrelated customization; it is
-not a theme preference.
+Snacks pickers. `local.lua` is limited to the private whitelist described above;
+it is not a theme preference and cannot override the persisted theme.
 
 On first start, older standalone preference files (`menu-theme`, `tab-icons`,
 `file-tabs` and the old preview settings under the state directory) are

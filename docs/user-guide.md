@@ -494,9 +494,12 @@ current setting, section or all settings, Esc to return to navigation, and `q`
 to close.
 
 Persisted settings and `local.lua` overrides remain distinct. A setting
-overridden in `local.lua` is shown read-only with an override note. See
-[local settings](installation.md#local-settings) for customization and
-migration details.
+overridden in `local.lua` is shown read-only with an override note. The private
+file is strictly whitelisted and is not general Lua customization. RenormTerm
+also statically extracts supported settings from Neovim's native public
+`init.lua`; see
+[editor configuration layers](installation.md#editor-configuration-layers) for
+the precedence, supported settings, mixed-config example and error behavior.
 
 Zellij draws a native frame around tiled panes: the focused pane uses the
 RenormTerm cyan accent and inactive panes a low-contrast gray. The frame palette
