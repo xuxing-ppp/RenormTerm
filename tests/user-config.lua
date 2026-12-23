@@ -79,11 +79,13 @@ check(#ignored == 3, "expected ignored non-whitelist declarations, got " .. #ign
 check(not invalid[1][1]:find("background", 1, true), "non-whitelist option was warned")
 check(not invalid[2][1]:find("jj", 1, true), "non-whitelist mapping mode was warned")
 local clear, leader = valid[7], valid[8]
-check(clear.modes[1] == "n" and clear.lhs == "\27" and clear.rhs == "<cmd>nohlsearch<CR>", "Esc mapping mismatch")
+check(clear.modes[1] == "n" and clear.lhs == "<Esc>" and clear.key == "\27"
+  and clear.rhs == "<cmd>nohlsearch<CR>", "Esc mapping mismatch")
 check(clear.opts.silent == true and clear.opts.desc == "Clear", "mapping options mismatch")
 check(vim.deep_equal(leader.modes, { "n", "x", "s" }), "v mode should expand to visual/select")
 -- Built-in RenormTerm leader is Space, not the public init.lua's ignored mapleader.
-check(leader.lhs == " z" and leader.opts.silent == false, "leader expansion or remap option mismatch")
+check(leader.lhs == "<leader>z" and leader.key == " z"
+  and leader.opts.silent == false, "leader expansion or remap option mismatch")
 
 -- Top-level declarations of local vim shadow later references conservatively.
 local shadow = [[
@@ -152,6 +154,9 @@ check(usercfg._validate({ kind = "keymap", mode = "n", lhs = "<leader>z", rhs = 
   "normal mode must not conflict with a visual-only protected mapping")
 check(usercfg._validate({ kind = "keymap", mode = "v", lhs = "<leader>z", rhs = "x" }, false, mode_protected) == "invalid",
   "v mode must conflict with protected visual mapping")
+local ctrl_protected = { n = {}, x = { keys("<C-S-c>") }, s = {} }
+check(usercfg._validate({ kind = "keymap", mode = "x", lhs = "<C-S-c>", rhs = "x" }, false, ctrl_protected) == "invalid",
+  "modified special key must match canonical protected mapping")
 
 -- Private computation is allowed, but only the facade can be called.
 local private_source = [[
@@ -164,10 +169,15 @@ vim.opt.listchars = { tab = "> ", trail = "·" }
 vim.g.renorm_tab_icons = not vim.g.renorm_tab_icons
 local prefix = string.rep("x", 2)
 vim.keymap.set("n", "<leader>" .. prefix, "<cmd>echo " .. width .. "<CR>", { silent = true })
+string.private_probe = true
+table.private_probe = true
+math.private_probe = true
 ]]
 vim.g.renorm_tab_icons = true
 local private_raw, eval_error = usercfg._evaluate_private("/tmp/private.lua", private_source, 200000)
 check(private_raw and not eval_error, "private computation failed: " .. tostring(eval_error))
+check(string.private_probe == nil and table.private_probe == nil and math.private_probe == nil,
+  "private Lua mutated host libraries")
 check(#private_raw == 6, "unexpected private operation count " .. #private_raw)
 check(private_raw[1].line == 3 and private_raw[1].value == 2 and private_raw[2].value == 3, "loop results/lines mismatch")
 check(private_raw[5].kind == "renorm" and private_raw[5].value == false, "pending private read/write mismatch")
@@ -177,7 +187,59 @@ for _, op in ipairs(private_raw) do
   check(state == "ok", "valid private operation rejected: " .. tostring(value))
   private_valid[#private_valid + 1] = value
 end
-check(private_valid[6].lhs == " xx", "private computed mapping should expand the leader")
+check(private_valid[6].lhs == "<leader>xx" and private_valid[6].key == " xx",
+  "private computed mapping should expand the leader")
+
+-- Mutable tables passed to local.lua are snapshotted when the operation is recorded.
+local mutable_source = [[
+local modes = { "n", "x" }
+local opts = { silent = true }
+vim.keymap.set(modes, "<F5>", "<cmd>echo 1<CR>", opts)
+opts.silent = false
+modes[2] = "v"
+local chars = { tab = "> " }
+vim.opt.listchars = chars
+chars.tab = "xx"
+]]
+local mutable_ops, mutable_error = usercfg._evaluate_private("/tmp/mutable.lua", mutable_source, 200000)
+check(mutable_ops and not mutable_error, "mutable private fixture failed: " .. tostring(mutable_error))
+check(mutable_ops[1].opts.silent == true and mutable_ops[1].mode[2] == "x",
+  "private mapping tables changed after recording")
+check(mutable_ops[2].value.tab == "> ", "private option table changed after recording")
+
+-- Special keys keep their original notation for API registration/deletion;
+-- canonical bytes are only used for matching. Expression mappings default to
+-- replace_keycodes like vim.keymap.set.
+local special_raw = [[
+vim.keymap.set("n", "<F5>", "<cmd>let g:special_hit = 'private'<CR>", { silent = true })
+vim.keymap.set("n", "<C-S-c>", "<cmd>let g:special_ctrl = 1<CR>")
+vim.keymap.set("n", "<F6>", "'x'", { expr = true })
+vim.keymap.set("n", "<F7>", "'x'", { expr = true, replace_keycodes = false })
+]]
+local special_ops = {}
+for _, op in ipairs(usercfg._extract("/tmp/special.lua", special_raw)) do
+  local state, value = usercfg._validate(op, false, setup())
+  check(state == "ok", "special key validation failed: " .. tostring(value))
+  special_ops[#special_ops + 1] = value
+end
+local special_applied, special_error = usercfg._apply(special_ops)
+check(special_applied, "special key mapping apply failed: " .. tostring(special_error))
+local f5 = vim.fn.maparg("<F5>", "n", false, true)
+check(f5 and f5.rhs == "<cmd>let g:special_hit = 'private'<CR>", "special key mapping not registered")
+local f6 = vim.fn.maparg("<F6>", "n", false, true)
+local f7 = vim.fn.maparg("<F7>", "n", false, true)
+check(f6.expr == 1 and f6.replace_keycodes == 1, "expr mapping did not default replace_keycodes")
+check(f7.expr == 1 and f7.replace_keycodes == 0, "explicit replace_keycodes=false was lost")
+vim.g.special_hit, vim.g.special_ctrl = nil, nil
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<F5>", true, false, true), "mx", false)
+check(vim.g.special_hit == "private", "special key mapping did not trigger")
+local ctrl = vim.fn.maparg("<C-S-c>", "n", false, true)
+check(ctrl and next(ctrl) ~= nil, "modified special key mapping not registered")
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-S-c>", true, false, true), "mx", false)
+check(vim.g.special_ctrl == 1, "modified special key mapping did not trigger")
+for _, lhs in ipairs({ "<F5>", "<C-S-c>", "<F6>", "<F7>" }) do
+  vim.api.nvim_del_keymap("n", lhs)
+end
 
 local bad_private = {
   { "require('plugin')", "require" },
@@ -236,8 +298,8 @@ local changed, apply_error, failed_op = usercfg._apply({
   { kind = "option", name = "number", value = not saved_number, line = 1 },
   { kind = "renorm", name = "renorm_tab_icons", value = false, line = 2 },
   { kind = "renorm", name = "renorm_typst_save_only", value = true, line = 3 },
-  { kind = "keymap", modes = { "n" }, lhs = "grx", rhs = "<cmd>echo user<CR>", opts = { silent = true }, line = 4 },
-  { kind = "keymap", modes = { "n" }, lhs = "Qz", rhs = "<cmd>echo override<CR>", opts = {}, line = 5 },
+  { kind = "keymap", modes = { "n" }, lhs = "grx", key = keys("grx"), rhs = "<cmd>echo user<CR>", opts = { silent = true }, line = 4 },
+  { kind = "keymap", modes = { "n" }, lhs = "Qz", key = keys("Qz"), rhs = "<cmd>echo override<CR>", opts = {}, line = 5 },
   { kind = "option", name = "tabstop", value = 100000, line = 6 },
 })
 check(not changed and apply_error and failed_op and failed_op.line == 6, "late apply failure was not reported at its operation")
@@ -252,6 +314,75 @@ local restored_qz = vim.fn.maparg("Qz", "n", false, true)
 for _, field in ipairs({ "rhs", "expr", "noremap", "silent", "nowait", "script", "desc", "replace_keycodes" }) do
   check(restored_qz[field] == prior_qz[field], "mapping attribute was not restored: " .. field)
 end
+-- Rollback preserves both global and local option values, including
+-- global-local inheritance.
+local function option_scopes(name)
+  return vim.api.nvim_get_option_value(name, { scope = "global" }),
+    vim.api.nvim_get_option_value(name, { scope = "local" })
+end
+local saved_scroll_global, saved_scroll_local = option_scopes("scrolloff")
+local saved_tab_global, saved_tab_local = option_scopes("tabstop")
+local saved_list_global, saved_list_local = option_scopes("listchars")
+vim.api.nvim_set_option_value("scrolloff", 4, { scope = "global" })
+vim.api.nvim_set_option_value("scrolloff", -1, { scope = "local" })
+vim.keymap.set("n", "<C-S-c>", "<cmd>let g:ctrl_prior = 1<CR>")
+local special_rollback_changed = usercfg._apply({
+  { kind = "keymap", modes = { "n" }, lhs = "<F8>", key = keys("<F8>"),
+    rhs = "<cmd>echo new<CR>", opts = {}, line = 1 },
+  { kind = "keymap", modes = { "n" }, lhs = "<C-S-c>", key = keys("<C-S-c>"),
+    rhs = "<cmd>echo override<CR>", opts = {}, line = 2 },
+  { kind = "option", name = "tabstop", value = 100000, line = 3 },
+})
+check(not special_rollback_changed, "special key rollback fixture should fail")
+check(not next(vim.fn.maparg("<F8>", "n", false, true)), "special key mapping was not deleted on rollback")
+local restored_ctrl = vim.fn.maparg("<C-S-c>", "n", false, true)
+check(restored_ctrl.rhs and restored_ctrl.rhs:lower() == "<cmd>let g:ctrl_prior = 1<cr>",
+  "special key mapping was not restored on rollback")
+vim.g.ctrl_prior = nil
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-S-c>", true, false, true), "mx", false)
+check(vim.g.ctrl_prior == 1, "restored special key mapping did not trigger")
+vim.api.nvim_del_keymap("n", "<C-S-c>")
+local inherited_changed = usercfg._apply({
+  { kind = "option", name = "scrolloff", value = 2, line = 1 },
+  { kind = "option", name = "tabstop", value = 100000, line = 2 },
+})
+check(not inherited_changed)
+local scroll_global, scroll_local = option_scopes("scrolloff")
+check(scroll_global == 4 and scroll_local == -1 and vim.wo.scrolloff == 4,
+  "rollback lost global-local inheritance state")
+vim.api.nvim_set_option_value("scrolloff", 6, { scope = "local" })
+local explicit_changed = usercfg._apply({
+  { kind = "option", name = "scrolloff", value = 2, line = 1 },
+  { kind = "option", name = "tabstop", value = 100000, line = 2 },
+})
+check(not explicit_changed)
+scroll_global, scroll_local = option_scopes("scrolloff")
+check(scroll_global == 4 and scroll_local == 6 and vim.wo.scrolloff == 6,
+  "rollback lost distinct global/local values")
+vim.api.nvim_set_option_value("tabstop", 3, { scope = "global" })
+vim.api.nvim_set_option_value("tabstop", 5, { scope = "local" })
+local buffer_changed = usercfg._apply({
+  { kind = "option", name = "tabstop", value = 7, line = 1 },
+  { kind = "option", name = "listchars", value = "tab:a", line = 2 },
+})
+check(not buffer_changed)
+local tab_global, tab_local = option_scopes("tabstop")
+check(tab_global == 3 and tab_local == 5, "rollback lost buffer-local/global tabstop values")
+vim.api.nvim_set_option_value("listchars", "tab:>>", { scope = "global" })
+vim.api.nvim_set_option_value("listchars", "", { scope = "local" })
+local list_changed = usercfg._apply({
+  { kind = "option", name = "listchars", value = "tab:.. ", line = 1 },
+  { kind = "option", name = "tabstop", value = 100000, line = 2 },
+})
+check(not list_changed)
+local list_global, list_local = option_scopes("listchars")
+check(list_global == "tab:>>" and list_local == "", "rollback lost listchars inheritance state")
+vim.api.nvim_set_option_value("scrolloff", saved_scroll_global, { scope = "global" })
+vim.api.nvim_set_option_value("scrolloff", saved_scroll_local, { scope = "local" })
+vim.api.nvim_set_option_value("tabstop", saved_tab_global, { scope = "global" })
+vim.api.nvim_set_option_value("tabstop", saved_tab_local, { scope = "local" })
+vim.api.nvim_set_option_value("listchars", saved_list_global, { scope = "global" })
+vim.api.nvim_set_option_value("listchars", saved_list_local, { scope = "local" })
 vim.g.renorm_tab_icons = saved_icons
 vim.g.renorm_typst_save_only = saved_typst
 settings.tab_icons_override = saved_override

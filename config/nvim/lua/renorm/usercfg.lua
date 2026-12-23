@@ -151,8 +151,8 @@ local function validate(op, strict, protected)
       if strict then return "invalid", "mapping right-hand side must be a string" end
       return "ignore"
     end
-    local lhs, lhs_error = canonical_lhs(op.lhs)
-    if not lhs then
+    local key, lhs_error = canonical_lhs(op.lhs)
+    if not key then
       if strict then return "invalid", lhs_error end
       return "invalid", lhs_error
     end
@@ -173,11 +173,12 @@ local function validate(op, strict, protected)
         opts[key] = value
       end
     end
-    local mode = protected_conflict(modes, lhs, protected)
+    local mode = protected_conflict(modes, key, protected)
     if mode then
       return "invalid", "mapping conflicts with a RenormTerm mapping in " .. mode .. " mode: " .. op.lhs
     end
-    return "ok", { kind = "keymap", modes = modes, lhs = lhs, rhs = op.rhs, opts = opts, line = op.line }
+    return "ok", { kind = "keymap", modes = modes, lhs = op.lhs, key = key,
+      rhs = op.rhs, opts = opts, line = op.line }
   elseif op.kind == "renorm" then
     if not strict then return "ignore" end
     if type(op.name) ~= "string" or not RENORM_GLOBALS[op.name] then
@@ -200,12 +201,20 @@ local function map_signature(entry)
   }, "\0")
 end
 
+local function entry_key(entry)
+  if type(entry.lhs) == "string" and entry.lhs ~= "" then
+    local key = canonical_lhs(entry.lhs)
+    if key then return key end
+  end
+  return entry.lhsraw or entry.lhs
+end
+
 local function map_snapshot()
   local result = {}
   for _, mode in ipairs({ "n", "x", "s" }) do
     result[mode] = {}
     for _, entry in ipairs(api.nvim_get_keymap(mode)) do
-      result[mode][entry.lhsraw or entry.lhs] = map_signature(entry)
+      result[mode][entry_key(entry)] = map_signature(entry)
     end
   end
   return result
@@ -518,6 +527,9 @@ end
 local function evaluate_private(path, source, budget)
   local ops = {}
   local function add(op)
+    for key, value in pairs(op) do
+      if type(value) == "table" then op[key] = vim.deepcopy(value) end
+    end
     op.line = user_line(path)
     op.path = path
     ops[#ops + 1] = op
@@ -564,8 +576,13 @@ local function evaluate_private(path, source, budget)
     __newindex = function() error("vim is read-only in local.lua", 2) end,
   }
   setmetatable(vim_proxy, vim_mt)
+  local function library_copy(source)
+    local copy = {}
+    for key, value in pairs(source) do copy[key] = value end
+    return copy
+  end
   local env = {
-    vim = vim_proxy, string = string, table = table, math = math,
+    vim = vim_proxy, string = library_copy(string), table = library_copy(table), math = library_copy(math),
     pairs = pairs, ipairs = ipairs, next = next, type = type, tostring = tostring,
     tonumber = tonumber, select = select, error = error, assert = assert, unpack = unpack,
     _VERSION = _VERSION,
@@ -597,17 +614,19 @@ local function evaluate_private(path, source, budget)
   return ops, nil, spent
 end
 
-local function find_map(mode, lhs)
+local function find_map(mode, key)
   for _, entry in ipairs(api.nvim_get_keymap(mode)) do
-    if (entry.lhsraw or entry.lhs) == lhs then return entry end
+    if entry_key(entry) == key then return entry end
   end
 end
 
 local function api_map_options(opts)
+  local replace_keycodes = opts.replace_keycodes
+  if opts.expr and replace_keycodes == nil then replace_keycodes = true end
   local result = {
     noremap = opts.remap == nil or not opts.remap,
     nowait = opts.nowait, silent = opts.silent, script = opts.script,
-    expr = opts.expr, desc = opts.desc, replace_keycodes = opts.replace_keycodes,
+    expr = opts.expr, desc = opts.desc, replace_keycodes = replace_keycodes,
   }
   return result
 end
@@ -626,6 +645,22 @@ local function restore_map(mode, lhs, prior)
   return pcall(api.nvim_set_keymap, mode, lhs, prior.rhs or "", opts)
 end
 
+local function snapshot_option(name)
+  local info = api.nvim_get_option_info2(name, {})
+  local saved = { global = api.nvim_get_option_value(name, { scope = "global" }) }
+  if info.scope ~= "global" then
+    saved.local_value = api.nvim_get_option_value(name, { scope = "local" })
+  end
+  return saved
+end
+
+local function restore_option(name, saved)
+  api.nvim_set_option_value(name, saved.global, { scope = "global" })
+  if saved.local_value ~= nil then
+    api.nvim_set_option_value(name, saved.local_value, { scope = "local" })
+  end
+end
+
 local function apply_transaction(ops)
   local option_before, map_before, renorm_before = {}, {}, nil
   local active
@@ -633,13 +668,13 @@ local function apply_transaction(ops)
     for _, op in ipairs(ops) do
       active = op
       if op.kind == "option" then
-        if option_before[op.name] == nil then option_before[op.name] = { value = vim.o[op.name] } end
+        if option_before[op.name] == nil then option_before[op.name] = snapshot_option(op.name) end
         vim.opt[op.name] = op.value
       elseif op.kind == "keymap" then
         for _, mode in ipairs(op.modes) do
-          local id = mode .. "\0" .. op.lhs
+          local id = mode .. "\0" .. op.key
           if map_before[id] == nil then
-            local prior = find_map(mode, op.lhs)
+            local prior = find_map(mode, op.key)
             map_before[id] = { mode = mode, lhs = op.lhs, prior = prior or false }
           end
           api.nvim_set_keymap(mode, op.lhs, op.rhs, api_map_options(op.opts))
@@ -663,7 +698,7 @@ local function apply_transaction(ops)
   if ok then return true end
   local rollback_errors = {}
   for name, saved in pairs(option_before) do
-    local restored, restore_error = pcall(function() vim.o[name] = saved.value end)
+    local restored, restore_error = pcall(restore_option, name, saved)
     if not restored then
       rollback_errors[#rollback_errors + 1] = "option " .. name .. ": " .. tostring(restore_error)
     end

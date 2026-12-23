@@ -344,13 +344,16 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         live.write_text("on disk\n")
         assert manager.editor(project, f"execute('edit {live}')") is not None
         assert manager.editor(project, "setline(1, 'unsaved preview regression')") == "0"
-        layout = manager.editor(project, "string(winlayout())")
         keys(b"\x12ln")
         wait("Hide Neovim while a preview remains", lambda: editor_pane().get("is_suppressed"))
         keys(b"\x12ln")
         wait("Restore the same editor in the tiled layout", lambda: editor_focused()
              and not editor_pane().get("is_floating") and editor_pane().get("id") == editor
              and even_layout())
+        # Adaptive layout may resize the editor pane; the responsive sidebar
+        # recreates its window on that resize. Test the Esc restore against the
+        # settled layout.
+        layout = manager.editor(project, "string(winlayout())")
         keys(b"\x12ln")
         wait("Editor hidden again", lambda: editor_pane().get("is_suppressed"))
         keys(b"\x1b")
