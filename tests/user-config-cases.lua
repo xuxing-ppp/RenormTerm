@@ -229,6 +229,28 @@ elseif case == "ft-dotted" then
     "dotted filetype undo order mismatch: " .. vim.inspect(undo))
   check(#usercfg.apply_ftplugin(buf, "../alpha") == 0 and localopt("tabstop", buf) == 4,
     "unsafe filetype name was not ignored")
+elseif case == "ft-enew" then
+  vim.cmd("enew")
+  local buf = api.nvim_get_current_buf()
+  check(api.nvim_buf_get_name(buf) == "" and vim.bo[buf].buflisted and vim.bo[buf].buftype == ""
+    and not vim.bo[buf].modified, "enew did not create an unnamed pristine editable buffer")
+  check(require("renorm.terminals").file_buffer(buf) == false,
+    "terminals.file_buffer public classification changed")
+  vim.cmd("set filetype=python")
+  check(vim.bo[buf].filetype == "python", "set filetype did not trigger for enew buffer")
+  check(localopt("expandtab", buf) == true and localopt("tabstop", buf) == 2
+    and localopt("shiftwidth", buf) == 3,
+    "unnamed enew buffer did not receive layered filetype settings: " .. vim.inspect({
+      expandtab = localopt("expandtab", buf), tabstop = localopt("tabstop", buf),
+      shiftwidth = localopt("shiftwidth", buf),
+    }))
+  check(#usercfg.last_ft_warnings == 0, "valid enew filetype produced warnings")
+  local enew_undo = vim.b[buf].undo_ftplugin
+  local enew_command = "setlocal expandtab< tabstop< shiftwidth<"
+  local first = type(enew_undo) == "string" and enew_undo:find(enew_command, 1, true) or nil
+  check(first ~= nil and enew_undo:find(enew_command, first + 1, true) == nil
+    and enew_undo:sub(-#enew_command) == enew_command,
+    "unnamed enew filetype undo mismatch: " .. vim.inspect(enew_undo))
 elseif case == "ft-internal" then
   local buf = api.nvim_get_current_buf()
   check(localopt("tabstop", buf) == 7, "ordinary file type did not receive its private setting")
@@ -244,6 +266,7 @@ elseif case == "ft-internal" then
     if listed then api.nvim_buf_set_name(other, "renorm-review://" .. filetype .. "-" .. buftype) end
     if buftype ~= "" then vim.bo[other].buftype = buftype end
     if terminal then vim.b[other].renorm_terminal_id = "review-terminal" end
+    if filetype == "renorm_welcome" then vim.b[other].snacks_main = true end
     vim.bo[other].filetype = filetype
     local value = localopt("tabstop", other)
     local recorded = vim.b[other].undo_ftplugin

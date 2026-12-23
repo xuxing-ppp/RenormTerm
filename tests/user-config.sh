@@ -286,6 +286,17 @@ printf 'vim.opt_local.tabstop = 1\nvim.opt_local.shiftwidth = 1\n' >"$RENORM_PUB
 printf 'vim.opt_local.tabstop = 1\nvim.opt_local.shiftwidth = 1\n' >"$RENORM_PRIVATE_FT_DIR/alpha.beta.lua"
 run_file_case ft-dotted "$temp/project/sample.txt"
 
+# A pristine unnamed :enew buffer is ordinary editing state, unlike internal
+# listed/nofile scratch buffers and markers. Existing terminals helper stays unchanged.
+reset_files
+reset_ft_files
+cat >"$RENORM_PUBLIC_FT_DIR/python.lua" <<'EOF'
+vim.opt_local.expandtab = true
+vim.opt_local.tabstop = 2
+EOF
+printf 'vim.bo.shiftwidth = 3\n' >"$RENORM_PRIVATE_FT_DIR/python.lua"
+run_case ft-enew
+
 # Internal, terminal, unlisted, nofile and pristine welcome buffers never load
 # public or private filetype settings, including during startup initialization.
 reset_files

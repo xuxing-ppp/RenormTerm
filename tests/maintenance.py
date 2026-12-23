@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -2036,6 +2037,65 @@ class MaintenanceTests(unittest.TestCase):
                 self.assertEqual(protected.read_text(), "outside\n")
                 self.assertTrue((self.app.CONFIG / "after").exists())
         self.assertEqual(sorted(path.name for path in outside.iterdir()), ["python.lua"])
+
+    def test_uninstall_rejects_filetype_parents_replaced_by_symlink_after_plan(self):
+        for directory in ("after", "ftplugin"):
+            with self.subTest(directory=directory):
+                if self.app.CONFIG.exists():
+                    shutil.rmtree(self.app.CONFIG)
+                if self.app.STATE.exists():
+                    shutil.rmtree(self.app.STATE)
+                self.app.STATE.mkdir(parents=True)
+                self.save_config()
+                ftplugin = self.app.CONFIG / "after/ftplugin"
+                ftplugin.mkdir(parents=True)
+                planned = ftplugin / "python.lua"
+                planned.write_text("planned private setting\n")
+                outside = self.base / f"outside-after-plan-{directory}"
+                outside.mkdir()
+                external = outside / "python.lua"
+                external.write_text("external file must stay untouched\n")
+                external.chmod(0o640)
+                before = external.stat()
+                plan = maintenance.plan_uninstall(self.app, keep_config=False)
+                item = next(item for item in plan["items"] if item["path"] == str(planned))
+                self.assertIn("identity", item)
+                if directory == "after":
+                    shutil.rmtree(self.app.CONFIG / "after")
+                    (self.app.CONFIG / "after").symlink_to(outside, target_is_directory=True)
+                else:
+                    shutil.rmtree(ftplugin)
+                    ftplugin.symlink_to(outside, target_is_directory=True)
+                with self.assertRaises(RuntimeError):
+                    maintenance.apply_uninstall(self.app, plan)
+                after = external.stat()
+                self.assertEqual(external.read_text(), "external file must stay untouched\n")
+                self.assertEqual((stat.S_IMODE(after.st_mode), after.st_ino, after.st_mtime_ns),
+                                 (stat.S_IMODE(before.st_mode), before.st_ino, before.st_mtime_ns))
+                self.assertEqual(sorted(path.name for path in outside.iterdir()), ["python.lua"])
+                self.assertTrue(maintenance._clean_journal(self.app).exists())
+
+    def test_uninstall_rejects_filetype_file_replaced_after_plan(self):
+        self.save_config()
+        ftplugin = self.app.CONFIG / "after/ftplugin"
+        ftplugin.mkdir(parents=True)
+        planned = ftplugin / "python.lua"
+        planned.write_text("planned private setting\n")
+        outside = self.base / "outside-file-after-plan"
+        outside.mkdir()
+        external = outside / "python.lua"
+        external.write_text("external replacement\n")
+        before = external.stat()
+        plan = maintenance.plan_uninstall(self.app, keep_config=False)
+        planned.unlink()
+        planned.symlink_to(external)
+        with self.assertRaisesRegex(RuntimeError, "Private filetype file changed before removal"):
+            maintenance.apply_uninstall(self.app, plan)
+        after = external.stat()
+        self.assertEqual(external.read_text(), "external replacement\n")
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.assertTrue(planned.is_symlink())
+        self.assertEqual(planned.readlink(), external)
 
     def test_uninstall_rejects_overlapping_roots_before_removal(self):
         app = self.app

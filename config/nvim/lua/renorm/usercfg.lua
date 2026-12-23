@@ -833,9 +833,11 @@ end
 
 local function ordinary_file_buffer(buf)
   if type(buf) ~= "number" or not api.nvim_buf_is_valid(buf) then return false end
-  if not vim.bo[buf].buflisted or vim.bo[buf].buftype ~= "" then return false end
-  local ok, result = pcall(function() return require("renorm.terminals").file_buffer(buf) end)
-  return ok and result
+  local bo = vim.bo[buf]
+  if not bo.buflisted or bo.buftype ~= "" then return false end
+  local vars = vim.b[buf]
+  return not (vars.snacks_main or vars.renorm_modal or vars.renorm_terminal_id
+    or vars.renorm_native or vars.renorm_native_id)
 end
 
 local function record_filetype_undo(buf, ops)
@@ -849,6 +851,9 @@ local function record_filetype_undo(buf, ops)
   if #names == 0 then return end
   local existing = vim.b[buf].undo_ftplugin
   local command = "setlocal " .. table.concat(names, " ")
+  if existing == command or (type(existing) == "string" and existing:sub(-#command - 1) == "\n" .. command) then
+    return
+  end
   vim.b[buf].undo_ftplugin = type(existing) == "string" and existing ~= ""
     and (existing .. "\n" .. command) or command
 end
