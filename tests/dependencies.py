@@ -364,27 +364,35 @@ class DependencyTests(unittest.TestCase):
                           "--watch --force-kitty --control-socket")
         self.assertTrue(self.deps.capability("termpdf", "control_socket", current))
 
-    def test_termpdf_manifest_pins_the_verified_fork_release(self):
+    def test_termpdf_manifest_pins_the_verified_official_release(self):
         releases = json.loads((ROOT / "deps/tools.json").read_text())
         expected = {
             "linux-x86_64": (
-                "termpdf-0.5.1-renorm.2-x86_64-unknown-linux-gnu.tar.gz",
-                "3f8d32ebf852d904b838aac38a91d4b2a0e094fe4ff7a89038bc674b31d75bb2",
-                "termpdf-0.5.1-renorm.2-x86_64-unknown-linux-gnu",
+                "termpdf-0.6.0-x86_64-unknown-linux-gnu.tar.gz",
+                "72ee93bdc4f487e640751fa904f74d1deb45e16072305d999f66433f0a007d43",
+                "termpdf-0.6.0-x86_64-unknown-linux-gnu",
+                ["termpdf", "libpdfium.so", "LICENSE", "README.md"],
             ),
             "darwin-arm64": (
-                "termpdf-0.5.1-renorm.2-aarch64-apple-darwin.tar.gz",
-                "e5a391dffca1f9c2a28b20ec42fd55965f835e32ebbbd441de5bacfa89e4f433",
-                "termpdf-0.5.1-renorm.2-aarch64-apple-darwin",
+                "termpdf-0.6.0-aarch64-apple-darwin.tar.gz",
+                "44f3dff7e693a510828f50bac06dca9f9fe4919dd6f823d6afe3b45bcf2d885f",
+                "termpdf-0.6.0-aarch64-apple-darwin",
+                ["termpdf", "libpdfium.dylib", "LICENSE", "README.md"],
             ),
         }
-        for target, (archive, digest, strip) in expected.items():
+        for target, (archive, digest, strip, members) in expected.items():
             entry = next(item for item in releases[target] if item["name"] == "termpdf")
-            self.assertTrue(entry["url"].endswith(archive))
+            self.assertTrue(entry["url"].endswith(
+                "NiJingzhe/TermPDF/releases/download/v0.6.0/" + archive))
             self.assertEqual(entry["sha256"], digest)
             self.assertEqual(entry["strip"], strip)
-            self.assertEqual(entry["members"][0], "termpdf")
+            self.assertEqual(entry["members"], members)
             self.assertEqual(entry["notice"], "termpdf-PDFIUM-NOTICES.txt")
+        notice = (ROOT / "deps/termpdf-PDFIUM-NOTICES.txt").read_text()
+        self.assertIn("TermPDF v0.6.0", notice.splitlines()[0])
+        self.assertIn("bblanchon/pdfium-binaries/releases/tag/chromium/7789", notice)
+        self.assertIn("4b0db9ce4d3681b911d13692a48d01c833e2a91b46d156fdff95494aa86553dc", notice)
+        self.assertIn("cb8e259f914dda33f8930751e9a70afd3168893a569f7e59d34d29c4bc5701c3", notice)
 
     def test_runtime_swap_failure_restores_previous_runtime(self):
         (self.runtime / "marker").write_text("previous")
