@@ -2562,7 +2562,6 @@ def _install_signature(options):
 def _package_install_options(config, name, installation=None, excluded=(), scope=None, **kwargs):
     options = _install_options(config, excluded_packages=excluded, **kwargs)
     options.review_observation = True
-    options.preserve_policy = True
     options.forced_scope = sorted(set(scope or ()))
     options.scoped = scope is not None
     if installation is not None:

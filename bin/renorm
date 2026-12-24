@@ -1029,10 +1029,9 @@ def _dependency_plan(deps, options, refresh):
     options.prior_mason = prior_mason
     policy = config.get("dependencies", {})
     configured_overrides = dict(policy.get("overrides", {}))
-    overrides = dict(configured_overrides)
     cli_overrides = dict(getattr(options, "dep", []) or [])
     known = set(deps.catalog.tool_names()) | set(deps.libraries)
-    unknown = (set(overrides) | set(cli_overrides)) - known
+    unknown = (set(configured_overrides) | set(cli_overrides)) - known
     if unknown:
         raise RuntimeError("Unknown dependencies: " + ", ".join(sorted(unknown)))
 
@@ -1074,23 +1073,28 @@ def _dependency_plan(deps, options, refresh):
         if mode == "advanced":
             cli_overrides.update(interactive_dependency_choices(deps, names))
 
-    chosen = dict(overrides)
-    chosen.update(cli_overrides)
+    saved_overrides = dict(configured_overrides)
+    saved_overrides.update(cli_overrides)
+    overrides = dict(saved_overrides)
     for name in sorted(set(required_names) | set(mason_names)):
-        if name in cli_overrides:
-            continue
-        if name in chosen:
+        if name in overrides:
             continue
         if initial and mode is not None:
-            chosen[name] = mode_policy(name)
+            overrides[name] = mode_policy(name)
         elif base_config is None:
-            chosen[name] = auto_policy(name)
+            overrides[name] = auto_policy(name)
         else:
-            chosen[name] = deps.configured_policy(base_config, name)
+            overrides[name] = deps.default_policy(name)
+        # First-install provisioning records only the concrete non-default
+        # choices needed to keep its selected provider. Explicit user
+        # overrides above are always saved, including values equal to default.
+        if (base_config is None
+                and overrides[name] != deps.default_policy(name)):
+            saved_overrides[name] = overrides[name]
     # A newly selected Shared provider must already have a compatible leading
     # installation, including for an unused package. An unchanged Shared
     # selection is allowed to remain pending.
-    for name, provider in sorted(chosen.items()):
+    for name, provider in sorted(overrides.items()):
         base_provider = (deps.configured_policy(base_config, name)
                          if base_config is not None
                          else deps.default_policy(name))
@@ -1101,13 +1105,7 @@ def _dependency_plan(deps, options, refresh):
             raise RuntimeError(
                 f"{name}: choose a compatible Shared installation before switching; "
                 + decision["error"])
-    if not getattr(options, "preserve_policy", False):
-        chosen = {name: provider for name, provider in chosen.items()
-                  if provider != deps.default_policy(name)}
-    overrides = chosen
-    config["dependencies"] = {"overrides": (
-        dict(configured_overrides)
-        if getattr(options, "preserve_policy", False) else chosen)}
+    config["dependencies"] = {"overrides": saved_overrides}
     options.config_data = config
     stable = bool(options.update or options.local)
 
@@ -1455,7 +1453,7 @@ def _dependency_plan(deps, options, refresh):
             "prune_private": getattr(options, "prune_private", []),
             "prune_mason": getattr(options, "prune_mason", []),
             "prune_identity": prune_identities(deps, options),
-            "policy": {"overrides": overrides},
+            "policy": {"overrides": saved_overrides},
             "pins": review_pins(deps, actions),
             "selection": saved,
             "repair": runtime_repairs(
@@ -1474,7 +1472,7 @@ def _dependency_plan(deps, options, refresh):
                          if name not in scope and name not in excluded_names
                          and value is not None})
     if options.dry_run:
-        return deps, selected, actions, {"overrides": overrides}
+        return deps, selected, actions, {"overrides": saved_overrides}
     if blockers:
         raise RuntimeError("Dependencies need attention: " + "; ".join(blockers))
     explicit = bool(getattr(options, "yes", False) or getattr(options, "dep", None)
@@ -1494,7 +1492,7 @@ def _dependency_plan(deps, options, refresh):
             import ctypes
             ctypes.CDLL(library)
             selected.pop(package, None)
-    return deps, selected, actions, {"overrides": overrides}
+    return deps, selected, actions, {"overrides": saved_overrides}
 
 def prune_identities(deps, options):
     result = {}
@@ -1565,18 +1563,6 @@ def runtime_repairs(scope, removed_mason=()):
                 or not stamp.is_file() or stamp.read_text() != source):
             native_digest = source
     return {"lua_launcher": lua, "native_source": native_digest}
-
-
-def policy_changes(app, config):
-    try:
-        base = renorm_config.load(app, renorm_config.Catalog(app.ROOT))
-    except (OSError, RuntimeError, ValueError):
-        return set()
-    if base is None:
-        return set()
-    old = ((base.get("dependencies") or {}).get("overrides") or {})
-    new = ((config or {}).get("dependencies") or {}).get("overrides") or {}
-    return {name for name in set(old) | set(new) if old.get(name) != new.get(name)}
 
 
 def binding_changes(deps, selected, previous=None):
@@ -2272,10 +2258,9 @@ def install(options, refresh=(), drop=(), prune_mason=None):
         return
     deps, selected, actions, policy = plan
     changed_bindings = binding_changes(deps, selected) if deps is not None else set()
-    if getattr(options, "config_data", None) is not None:
-        changed_bindings |= policy_changes(app, options.config_data)
     if deps is not None and hasattr(deps, "saved"):
-        if (current or RUNTIME_DATA.exists()) and (actions or changed_bindings):
+        if ((current or RUNTIME_DATA.exists())
+                and (actions or changed_bindings or refresh)):
             running = renorm_maintenance.activity(sys.modules[__name__])
             if renorm_maintenance._active(running):
                 raise RuntimeError("Close running RenormTerm work before changing dependency "
@@ -2904,8 +2889,6 @@ def main():
         settings = parser.parse_args(args)
         if action == "install":
             settings.repair = sorted(set(settings.package))
-            if settings.repair:
-                settings.preserve_policy = True
         settings.update = False
         if action == "clean" and settings.remove_mason and settings.select:
             parser.error("Use either --remove-mason or --select for a single clean operation")

@@ -585,6 +585,18 @@ class ConfigurationTests(unittest.TestCase):
             config = from_options(self.app, options)
             self.assertEqual(config["dependencies"]["overrides"]["zellij"], "shared")
 
+    def test_explicit_default_override_round_trips_while_missing_override_inherits(self):
+        config = self.catalog.default_config()
+        config["dependencies"]["overrides"]["typst"] = "private"
+        save(self.app, config)
+        saved = load(self.app, self.catalog)
+        self.assertEqual(saved["dependencies"]["overrides"], {"typst": "private"})
+        deps = Dependencies(self.app)
+        self.assertEqual(deps.configured_policy(saved, "typst"), "private")
+        saved["dependencies"]["overrides"].clear()
+        self.assertEqual(deps.configured_policy(saved, "typst"), "private")
+        self.assertIsNone(saved["dependencies"].get("default"))
+
     def test_existing_config_is_not_replaced_by_a_new_default(self):
         save(self.app, self.catalog.preset_config("full"))
         config, source = renorm_config.load_or_default(self.app, self.catalog, "linux")

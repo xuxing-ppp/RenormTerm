@@ -792,11 +792,11 @@ class ManagerUI:
         self._stage_policy(name, target)
 
     def _stage_policy(self, name, policy):
-        default = self._deps().default_policy(name)
         overrides = self.stage["dependencies"]["overrides"]
-        if policy == (overrides.get(name) or default):
+        if overrides.get(name) == policy:
             self._set_notice(f"{name}: {policy} (unchanged)", "hint")
             return
+        default = self._deps().default_policy(name)
         base_overrides = self.base_config["dependencies"]["overrides"]
         base = base_overrides.get(name) or default
         if policy == "private" and not self._deps().policy_supported(name, "private"):
@@ -809,13 +809,9 @@ class ManagerUI:
                     f"{name}: no compatible Shared installation is available; "
                     + decision["error"], "warning")
                 return
-        if policy == base and base_overrides.get(name) is not None:
-            # Restore the original explicit override when reverting a change.
-            overrides[name] = policy
-        elif policy == default:
-            overrides.pop(name, None)
-        else:
-            overrides[name] = policy
+        # An explicit user choice is always stored, including when it equals
+        # the static default or only changes inherited to explicit semantics.
+        overrides[name] = policy
         self._after_edit()
         self._set_notice(f"{name}: {policy} (staged)")
 
@@ -850,10 +846,14 @@ class ManagerUI:
         staged_overrides = self.stage["dependencies"].get("overrides", {})
         default_policy = self._deps().default_policy
         for name in sorted(base_overrides.keys() | staged_overrides.keys()):
-            before = base_overrides.get(name) or default_policy(name)
-            after = staged_overrides.get(name) or default_policy(name)
-            if before != after:
-                result["policies"].append((name, before, after))
+            before_override = base_overrides.get(name)
+            after_override = staged_overrides.get(name)
+            if before_override == after_override:
+                continue
+            default = default_policy(name)
+            before = before_override or f"inherited ({default})"
+            after = after_override or f"inherited ({default})"
+            result["policies"].append((name, before, after))
         if self.base_config.get("python") != self.stage.get("python"):
             before = self.base_config.get("python") or {"mode": "auto", "path": None}
             after = self.stage.get("python") or {"mode": "auto", "path": None}
@@ -1598,9 +1598,8 @@ class ManagerUI:
         if record.get("kind") == "python":
             staged = bool(record.get("staged_python"))
         else:
-            default = self._deps().default_policy(name)
-            staged = ((self.base_config["dependencies"]["overrides"].get(name) or default)
-                      != (self.stage["dependencies"]["overrides"].get(name) or default))
+            staged = (self.base_config["dependencies"]["overrides"].get(name)
+                      != self.stage["dependencies"]["overrides"].get(name))
             if record["applied_required"] != record["staged_required"]:
                 staged = True
                 staged_field = 0
@@ -3384,16 +3383,27 @@ class ManagerUI:
                     "action", label="Activate", button=True,
                     action="activate-package", name=name,
                     right="Apply binding"))
-            dependencies = self.base_config["dependencies"]
-            applied = dependencies["overrides"].get(name) or self._deps().default_policy(name)
+            base_overrides = self.base_config["dependencies"]["overrides"]
+            staged_overrides = self.stage["dependencies"]["overrides"]
+            applied_override = base_overrides.get(name)
+            staged_override = staged_overrides.get(name)
+            default = self._deps().default_policy(name)
+            applied = applied_override or default
+            staged_provider = staged_override or default
+            policy_changed = applied_override != staged_override
             if configured_options:
                 blocks.append(self._block("section", text="Configured Provider"))
                 for value in configured_options:
                     label = ("Mason (Private)" if value == "private" and name in self.catalog.mason
                              else value.title())
                     current = value == applied
-                    staged = value == policy.get("provider") and not current
-                    state = "Staged" if staged else "Configured" if current else ""
+                    staged = policy_changed and value == staged_provider
+                    if staged:
+                        state = "Default" if staged_override is None else "Staged"
+                    elif current:
+                        state = "Inherited" if applied_override is None else "Configured"
+                    else:
+                        state = ""
                     blocks.append(self._block(
                         "action", label=label, button=True,
                         configured=bool(current), action="select-provider",

@@ -416,8 +416,11 @@ compatibility, version, path, provenance, ownership and the active execution
 binding. A compatible configured provider without a usable binding reports
 `Activation pending`; use **Review & Apply** to activate it. Switching to a new
 Shared provider requires a compatible Shared installation before review, while
-Private requires a supported Private backend. **Install Private**,
-**Uninstall Private**, **Repair**, **Redeploy**, **Remove Copy**, **Activate**
+Private requires a supported Private backend. Choosing Private or Shared stores
+an explicit override even when it matches the tool's default; an inherited
+default is shown separately from an explicit configured choice.
+**Install Private**, **Uninstall Private**, **Repair**, **Redeploy**,
+**Remove Copy**, **Activate**
 and **Validate providers** act only on eligible Private or configured-provider
 installations. Redeploy refreshes a Private release through the package repair
 planner using inventory freshness evidence without modifying Shared software or

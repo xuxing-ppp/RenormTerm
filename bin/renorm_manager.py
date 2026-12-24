@@ -552,6 +552,9 @@ def apply_config_plan(app, plan, dry_run=False, *, progress=False):
         options.reviewed_clangd = clangd
         options.reviewed_signature = execution
         options.manager_progress = progress
+        # Review already approved exactly this plan. The installer re-plans and
+        # compares reviewed_signature before executing any action.
+        options.yes = True
         renorm_maintenance.install(app, options)
         return 0
 

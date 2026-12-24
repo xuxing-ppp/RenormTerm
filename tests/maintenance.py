@@ -3066,6 +3066,46 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn("Homebrew: brew install zellij", output)
         self.assertNotIn("brew install None", output)
 
+    def test_reviewed_install_signature_rejects_changed_plan_before_execution(self):
+        import renorm_manager
+        config = self.catalog.default_config()
+        options = self.dependency_options(config, dry_run=False)
+        options.yes = True
+        options.manager_apply = True
+        options.reviewed_signature = {"reviewed": "different plan"}
+        with self.assertRaises(renorm_manager.PlanChanged):
+            self.app.dependency_plan(options)
+
+    def test_target_inherited_default_is_not_overridden_by_old_shared_policy(self):
+        base = self.catalog.default_config()
+        base["dependencies"]["overrides"] = {"nvim": "shared"}
+        config = self.catalog.default_config()
+        (_deps, _selected, actions, policy), captured, output = self.dependency_plan_with(
+            config, base=base, names=("nvim",), shared={"nvim"})
+        self.assertEqual(captured["policies"], {"nvim": "private"})
+        self.assertEqual(policy["overrides"], {})
+        self.assertEqual(actions["nvim"][0], "private")
+
+    def test_explicit_default_private_survives_planning_with_old_shared_policy(self):
+        base = self.catalog.default_config()
+        base["dependencies"]["overrides"] = {"nvim": "shared"}
+        config = self.catalog.default_config()
+        config["dependencies"]["overrides"] = {"nvim": "private"}
+        (_deps, _selected, actions, policy), captured, output = self.dependency_plan_with(
+            config, base=base, names=("nvim",), shared={"nvim"})
+        self.assertEqual(captured["policies"], {"nvim": "private"})
+        self.assertEqual(policy["overrides"], {"nvim": "private"})
+        self.assertEqual(actions["nvim"][0], "private")
+
+    def test_explicit_private_confirmation_is_saved_even_when_already_inherited(self):
+        base = self.catalog.default_config()
+        config = self.catalog.default_config()
+        config["dependencies"]["overrides"] = {"nvim": "private"}
+        (_deps, _selected, _actions, policy), captured, output = self.dependency_plan_with(
+            config, base=base, names=("nvim",), shared={"nvim"})
+        self.assertEqual(captured["policies"], {"nvim": "private"})
+        self.assertEqual(policy["overrides"], {"nvim": "private"})
+
     def test_auto_mode_reuses_shared_then_falls_back_to_private(self):
         config = self.catalog.default_config()
         (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
@@ -3139,7 +3179,7 @@ class MaintenanceTests(unittest.TestCase):
                 patch("builtins.input", side_effect=answer):
             (_deps, selected, actions, policy), captured, output = self.dependency_plan_with(
                 config, shared={"nvim", "pandoc"}, dry_run=False)
-        self.assertEqual(policy["overrides"], {"pandoc": "shared"})
+        self.assertEqual(policy["overrides"], {"pandoc": "shared", "nvim": "private"})
         self.assertEqual(actions["nvim"][0], "private")
         self.assertTrue(any("Mode" in prompt for prompt in prompts))
         self.assertTrue(any("nvim [auto: shared]" in prompt for prompt in prompts))
@@ -3253,7 +3293,7 @@ class MaintenanceTests(unittest.TestCase):
             config, base=base, base_names=("nvim",), names=("nvim", "pandoc"),
             shared={"pandoc"})
         self.assertEqual(captured["policies"], {"pandoc": "private", "nvim": "private"})
-        self.assertEqual(policy["overrides"], {})
+        self.assertEqual(policy["overrides"], {"nvim": "private"})
 
     def test_refresh_does_not_switch_a_missing_private_tool_to_shared(self):
         config = self.save_config("document_preview")

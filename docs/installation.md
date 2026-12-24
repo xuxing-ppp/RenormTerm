@@ -169,12 +169,15 @@ Persistent terminals depend on tmux and remain optional.
 
 Each tool has a static default provider: **Private** for tools with a RenormTerm
 release or Mason backend, and **Shared** for tools without a Private backend.
+Explicit user choices (`private` or `shared`) are always stored as overrides,
+even when equal to the static default. A missing override inherits the static
+default; removing an override is the explicit way to return to inheritance.
 The first-install dependency mode **Auto** is a provisioning plan: it chooses a
 compatible Shared installation when one is available, otherwise provisions
-Private when supported, and leaves Shared-only tools Shared. A first-install
-choice that differs from the static default is stored as an explicit provider
-override. This planning choice does not create runtime fallback. After
-installation, only the configured provider is eligible.
+Private when supported, and leaves Shared-only tools Shared. For tools without
+an explicit user choice, Auto records only concrete non-default choices needed
+to keep the selected provider. This planning choice does not create runtime
+fallback. After installation, only the configured provider is eligible.
 
 Existing configured providers and selections are preserved, and Manager Packages
 can set Private or Shared for an individual tool. See
@@ -511,10 +514,12 @@ automatic transaction rollback and recovery.
 ```
 
 Dependency installation modes plan a first installation only. They choose which
-provider to provision; they are not runtime resolution rules. The configuration
-stores concrete Private/Shared overrides that differ from the static default;
-later installs, updates, repairs and application upgrades preserve configured
-providers.
+provider to provision; they are not runtime resolution rules. Explicit
+per-tool Private/Shared choices are always stored, including choices equal to
+the static default. Automatic provisioning choices for tools without an
+explicit user choice store only the concrete non-default overrides needed to
+retain the selected provider; later installs, updates, repairs and application
+upgrades preserve configured providers.
 
 | Mode | Behaviour |
 | --- | --- |
@@ -629,12 +634,16 @@ at `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/config.json`.
 | Shared | Reuses a compatible external tool. RenormTerm never installs, updates, relocates or removes Shared software. |
 
 Use `--dep NAME=shared|private` to change an individual tool. Unsupported or
-unknown providers are rejected during configuration validation. New plans
-persist concrete choices that differ from the static backend default; existing
-explicit overrides are validated and preserved. Startup and later installs
-never change a configured provider or fall back to the other one. For a first
-unattended installation, pass an explicit preset or dependency mode. For an
-established installation, pass explicit per-tool providers.
+unknown providers are rejected during configuration validation. Explicit
+per-tool choices are saved even when equal to the static backend default;
+existing explicit overrides are validated and preserved, and only a deliberate
+return to inheritance removes an override. Startup and later installs never
+change a configured provider or fall back to the other one. Switching a tool
+from Shared to Private installs the current manifest pin when no verified
+matching Private copy exists; a retained copy with a stale archive pin is
+replaced as part of the same reviewed transaction, not reused as a fallback.
+For a first unattended installation, pass an explicit preset or dependency
+mode. For an established installation, pass explicit per-tool providers.
 
 For C/C++ support, a Shared clangd is validated against C and C++ compilation
 databases through its own compilation check, without a fixed version floor.

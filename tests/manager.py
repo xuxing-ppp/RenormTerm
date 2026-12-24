@@ -203,6 +203,29 @@ class ManagerTests(unittest.TestCase):
         self.catalog = renorm_config.Catalog(ROOT)
         renorm_config.save(self.app, self.catalog.default_config())
 
+    def review_manager_config(self, ui):
+        """Approve the real Manager Review plan and run its worker functions."""
+        outcome = {}
+
+        def run_worker(argv, _title, concise=False):
+            value = renorm_manager.load_plan(self.app, Path(argv[-1]))
+            try:
+                with redirect_stdout(io.StringIO()):
+                    code = renorm_manager.apply_config_plan(self.app, value)
+            except renorm_manager.PlanChanged as error:
+                outcome["error"] = error
+                return renorm_manager.PLAN_CHANGED, str(error)
+            except Exception as error:
+                outcome["error"] = error
+                return 1, str(error)
+            return code, ""
+
+        with patch.object(ui, "_review", return_value=True), \
+                patch.object(ui, "_system", side_effect=run_worker), \
+                patch.object(ui, "_refresh"):
+            ui._config_review()
+        return outcome
+
     def test_projects_restores_linux_systemd_runtime(self):
         self.manager.projects = Mock(return_value=0)
         with patch.object(sys, "argv", ["renorm", "projects"]), patch.dict(
@@ -346,9 +369,20 @@ class ManagerTests(unittest.TestCase):
         plan = {"version": 1, "kind": "config", "base": renorm_manager.snapshot_digest(base),
                 "config": config, "prune_unused_private": False,
                 "output": "reviewed", "digest": "0" * 64}
-        with patch.object(renorm_manager, "capture_install", return_value="different plan"):
+        real = renorm_maintenance.install
+        calls = []
+
+        def tracked(app, options):
+            calls.append(options.dry_run)
+            if options.dry_run:
+                return real(app, options)
+            raise AssertionError("unreviewed operation executed")
+
+        with patch.object(renorm_maintenance, "install", side_effect=tracked), \
+                patch.object(renorm_manager, "capture_install", return_value="different plan"):
             with self.assertRaises(renorm_manager.PlanChanged):
                 renorm_manager.apply_config_plan(self.app, plan)
+        self.assertEqual(calls, [])
 
     def test_package_uninstall_plans_the_reviewed_installation(self):
         installation = {"source": "private", "backend": "Mason",
@@ -396,6 +430,7 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(options.expected_config, base)
         self.assertFalse(options.prune_unused_private)
         self.assertTrue(options.full_scan)
+        self.assertTrue(options.yes)
         self.assertEqual(options.config_data["features"]["pdf_preview"],
                          config["features"]["pdf_preview"])
 
@@ -427,6 +462,200 @@ class ManagerTests(unittest.TestCase):
             renorm_manager.apply_config_plan(self.app, value)
         self.assertEqual(captured["options"].config_data["dependencies"]["overrides"],
                          {"node": "shared", "npm": "shared"})
+
+    def test_manager_review_apply_persists_explicit_default_without_binding_change(self):
+        from renorm_manager_ui import ManagerUI
+        runtime = self.app.RUNTIME_DATA
+        private = self.tool(runtime / "tools/pandoc/pandoc", "pandoc 3.14")
+        deps = renorm_deps.Dependencies(self.app)
+        selection = {
+            "schema": 3,
+            "selected": {"pandoc": "tools/pandoc/pandoc"},
+            "verified": {"pandoc": renorm_deps.signature(private)},
+            "releases": {"pandoc": deps.releases["pandoc"]["sha256"]},
+        }
+        renorm_deps.write_selection(runtime, selection["selected"], selection)
+        before_wrapper = (runtime / "commands/pandoc").read_text()
+        ui = ManagerUI(self.app)
+        ui.session = None
+        self.assertNotIn("pandoc", ui.base_config["dependencies"]["overrides"])
+        ui._stage_policy("pandoc", "private")
+        self.assertEqual(ui.stage["dependencies"]["overrides"].get("pandoc"), "private")
+        self.assertEqual(ui._pending_changes(), 1)
+        self.assertEqual(ui._config_diff()["policies"],
+                         [("pandoc", "inherited (private)", "private")])
+        with patch.object(renorm_maintenance, "activity",
+                          side_effect=AssertionError("semantic-only change checked activity")):
+            outcome = self.review_manager_config(ui)
+        self.assertNotIn("error", outcome)
+        self.assertEqual(renorm_config.load(self.app, self.catalog)
+                         ["dependencies"]["overrides"].get("pandoc"), "private")
+        saved = json.loads((runtime / "dependencies.json").read_text())
+        self.assertEqual(saved["selected"], selection["selected"])
+        self.assertEqual(saved["releases"], selection["releases"])
+        self.assertEqual((runtime / "commands/pandoc").read_text(), before_wrapper)
+        self.assertEqual(ui._pending_changes(), 0)
+        self.assertEqual(ui._config_diff()["policies"], [])
+        restarted = ManagerUI(self.app)
+        restarted.session = None
+        self.assertEqual(restarted.base_config["dependencies"]["overrides"].get("pandoc"),
+                         "private")
+        restarted._stage_policy("pandoc", "private")
+        self.assertIn("unchanged", restarted.notice)
+        self.assertEqual(restarted._pending_changes(), 0)
+
+    def test_manager_review_apply_private_to_shared_keeps_external_and_private_copy(self):
+        from renorm_manager_ui import ManagerUI
+        config = renorm_config.load(self.app, self.catalog)
+        config["dependencies"]["overrides"]["pandoc"] = "private"
+        renorm_config.save(self.app, config)
+        runtime = self.app.RUNTIME_DATA
+        private = self.tool(runtime / "tools/pandoc/pandoc", "pandoc 3.14")
+        shared = self.tool(self.app.ENTRY.parent / "pandoc", "pandoc 3.14")
+        shared_before = shared.read_bytes()
+        deps = renorm_deps.Dependencies(self.app)
+        selection = {
+            "schema": 3,
+            "selected": {"pandoc": "tools/pandoc/pandoc"},
+            "verified": {"pandoc": renorm_deps.signature(private)},
+            "releases": {"pandoc": deps.releases["pandoc"]["sha256"]},
+        }
+        renorm_deps.write_selection(runtime, selection["selected"], selection)
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._stage_policy("pandoc", "shared")
+        self.assertEqual(ui.stage["dependencies"]["overrides"].get("pandoc"), "shared")
+        self.assertEqual(ui._config_diff()["policies"], [("pandoc", "private", "shared")])
+        outcome = self.review_manager_config(ui)
+        self.assertNotIn("error", outcome)
+        self.assertEqual(renorm_config.load(self.app, self.catalog)
+                         ["dependencies"]["overrides"].get("pandoc"), "shared")
+        saved = json.loads((runtime / "dependencies.json").read_text())
+        self.assertEqual(saved["selected"].get("pandoc"), str(shared))
+        self.assertTrue(renorm_deps.command_matches(runtime, "pandoc", str(shared)))
+        self.assertTrue(private.is_file())
+        self.assertEqual(shared.read_bytes(), shared_before)
+        self.assertEqual(ui._pending_changes(), 0)
+
+    def test_manager_review_apply_shared_to_private_reuses_current_pin_private(self):
+        from renorm_manager_ui import ManagerUI
+        config = renorm_config.load(self.app, self.catalog)
+        config["dependencies"]["overrides"]["pandoc"] = "shared"
+        renorm_config.save(self.app, config)
+        runtime = self.app.RUNTIME_DATA
+        private = self.tool(runtime / "tools/pandoc/pandoc", "pandoc 3.14")
+        shared = self.tool(self.app.ENTRY.parent / "pandoc", "pandoc 3.14")
+        shared_before = shared.read_bytes()
+        deps = renorm_deps.Dependencies(self.app)
+        selection = {
+            "schema": 3,
+            "selected": {"pandoc": str(shared)},
+            "verified": {"pandoc": renorm_deps.signature(private)},
+            "releases": {"pandoc": deps.releases["pandoc"]["sha256"]},
+        }
+        renorm_deps.write_selection(runtime, selection["selected"], selection)
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._stage_policy("pandoc", "private")
+        self.assertEqual(ui.stage["dependencies"]["overrides"].get("pandoc"), "private")
+        self.assertEqual(ui._config_diff()["policies"], [("pandoc", "shared", "private")])
+        plan, error = ui._config_plan()
+        self.assertIsNone(error)
+        self.assertEqual(plan["providers"].get("pandoc"), "private")
+        self.assertEqual(plan["paths"].get("pandoc"), "tools/pandoc/pandoc")
+        self.assertNotIn("Plan pandoc:", plan["output"])
+        with patch.object(renorm_deps.Dependencies, "unpack",
+                          side_effect=AssertionError("current-pin private copy was replaced")):
+            outcome = self.review_manager_config(ui)
+        self.assertNotIn("error", outcome)
+        self.assertEqual(renorm_config.load(self.app, self.catalog)
+                         ["dependencies"]["overrides"].get("pandoc"), "private")
+        saved = json.loads((runtime / "dependencies.json").read_text())
+        self.assertEqual(saved["selected"].get("pandoc"), "tools/pandoc/pandoc")
+        self.assertEqual(saved["releases"].get("pandoc"), deps.releases["pandoc"]["sha256"])
+        self.assertTrue(renorm_deps.command_matches(runtime, "pandoc", str(private)))
+        self.assertEqual(shared.read_bytes(), shared_before)
+
+    def test_manager_review_apply_refreshes_stale_private_pin_during_provider_switch(self):
+        from renorm_manager_ui import ManagerUI
+        config = renorm_config.load(self.app, self.catalog)
+        config["dependencies"]["overrides"]["pandoc"] = "shared"
+        renorm_config.save(self.app, config)
+        runtime = self.app.RUNTIME_DATA
+        old_private = self.tool(runtime / "tools/pandoc/pandoc", "pandoc 3.13-old")
+        shared = self.tool(self.app.ENTRY.parent / "pandoc", "pandoc 3.14")
+        shared_before = shared.read_bytes()
+        deps = renorm_deps.Dependencies(self.app)
+        pin = deps.releases["pandoc"]["sha256"]
+        selection = {
+            "schema": 3,
+            "selected": {"pandoc": str(shared)},
+            "verified": {"pandoc": renorm_deps.signature(old_private)},
+            "releases": {"pandoc": "0" * 64},
+        }
+        renorm_deps.write_selection(runtime, selection["selected"], selection)
+
+        def unpack(_deps, name, target, archive=None):
+            self.assertEqual(name, "pandoc")
+            target.mkdir()
+            return self.tool(target / "pandoc", "pandoc 3.14-refreshed")
+
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._stage_policy("pandoc", "private")
+        plan, error = ui._config_plan()
+        self.assertIsNone(error)
+        self.assertEqual(plan["blockers"], [])
+        self.assertEqual(plan["providers"].get("pandoc"), "private")
+        self.assertEqual(plan["paths"].get("pandoc"), "tools/pandoc/pandoc")
+        self.assertIn("Plan pandoc: private release", plan["output"])
+        with patch.object(renorm_deps.Dependencies, "unpack", unpack):
+            outcome = self.review_manager_config(ui)
+        self.assertNotIn("error", outcome)
+        self.assertEqual(renorm_config.load(self.app, self.catalog)
+                         ["dependencies"]["overrides"].get("pandoc"), "private")
+        saved = json.loads((runtime / "dependencies.json").read_text())
+        self.assertEqual(saved["selected"].get("pandoc"), "tools/pandoc/pandoc")
+        self.assertEqual(saved["releases"].get("pandoc"), pin)
+        self.assertIn("pandoc 3.14-refreshed", (runtime / "tools/pandoc/pandoc").read_text())
+        self.assertTrue(renorm_deps.signature_matches(
+            runtime / "tools/pandoc/pandoc", saved["verified"]["pandoc"]))
+        self.assertTrue(renorm_deps.command_matches(
+            runtime, "pandoc", str(runtime / "tools/pandoc/pandoc")))
+        self.assertEqual(shared.read_bytes(), shared_before)
+        self.assertEqual(list(self.app.DATA.glob(".candidate-*")), [])
+
+    def test_manager_refresh_failure_preserves_shared_binding_and_old_private_copy(self):
+        from renorm_manager_ui import ManagerUI
+        config = renorm_config.load(self.app, self.catalog)
+        config["dependencies"]["overrides"]["pandoc"] = "shared"
+        renorm_config.save(self.app, config)
+        runtime = self.app.RUNTIME_DATA
+        old_private = self.tool(runtime / "tools/pandoc/pandoc", "pandoc 3.13-old")
+        old_contents = old_private.read_text()
+        shared = self.tool(self.app.ENTRY.parent / "pandoc", "pandoc 3.14")
+        deps = renorm_deps.Dependencies(self.app)
+        selection = {
+            "schema": 3,
+            "selected": {"pandoc": str(shared)},
+            "verified": {"pandoc": renorm_deps.signature(old_private)},
+            "releases": {"pandoc": "0" * 64},
+        }
+        renorm_deps.write_selection(runtime, selection["selected"], selection)
+        before_receipt = (runtime / "dependencies.json").read_bytes()
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._stage_policy("pandoc", "private")
+        with patch.object(renorm_deps.Dependencies, "unpack",
+                          side_effect=RuntimeError("injected archive failure")):
+            outcome = self.review_manager_config(ui)
+        self.assertIn("injected archive failure", str(outcome.get("error")))
+        self.assertEqual(renorm_config.load(self.app, self.catalog)
+                         ["dependencies"]["overrides"].get("pandoc"), "shared")
+        self.assertEqual((runtime / "dependencies.json").read_bytes(), before_receipt)
+        self.assertTrue(renorm_deps.command_matches(runtime, "pandoc", str(shared)))
+        self.assertEqual(old_private.read_text(), old_contents)
+        self.assertEqual(list(self.app.DATA.glob(".candidate-*")), [])
 
     def test_manager_config_apply_rolls_back_after_manifest_failure(self):
         config = self.catalog.default_config()
@@ -943,7 +1172,7 @@ Keep manually installed Mason packages: ruff
         ui.stage["dependencies"]["overrides"]["node"] = "private"
         ui._cycle_policy("node")
         self.assertEqual(ui._deps().configured_policy(ui.stage, "node"), "shared")
-        self.assertNotIn("node", ui.stage["dependencies"]["overrides"])
+        self.assertEqual(ui.stage["dependencies"]["overrides"].get("node"), "shared")
 
     def test_legacy_invalid_private_policies_can_be_fixed_centrally(self):
         from renorm_manager_ui import ManagerUI
@@ -1219,8 +1448,17 @@ Keep manually installed Mason packages: ruff
             self.assertEqual(plan["providers"].get("gh"), "shared", plan)
             shared.write_text(shared.read_text() + "# drifted\n")
             shared.chmod(0o755)
-            with self.assertRaises(renorm_manager.PlanChanged):
-                renorm_manager.apply_config_plan(self.app, plan, dry_run=True)
+            real = renorm_maintenance.install
+            calls = []
+
+            def tracked(app, options):
+                calls.append(options.dry_run)
+                return real(app, options)
+
+            with patch.object(renorm_maintenance, "install", side_effect=tracked), \
+                    self.assertRaises(renorm_manager.PlanChanged):
+                renorm_manager.apply_config_plan(self.app, plan)
+            self.assertEqual(calls, [True])
 
     def test_python_package_uses_applied_status_when_another_path_is_staged(self):
         ui = renorm_manager_ui.ManagerUI(self.app)
@@ -3377,7 +3615,7 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(ui._pending_changes(), 0)
         self.assertEqual(ui._config_diff()["policies"], [])
 
-    def test_staging_default_policy_without_override_is_a_no_op(self):
+    def test_staging_inherited_default_policy_persists_explicit_choice(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
@@ -3385,8 +3623,10 @@ Keep manually installed Mason packages: ruff
         ui.stage = json.loads(json.dumps(ui.base_config))
         self.assertEqual(ui._deps().default_policy("pandoc"), "private")
         ui._stage_policy("pandoc", "private")
-        self.assertNotIn("pandoc", ui.stage["dependencies"]["overrides"])
-        self.assertEqual(ui._pending_changes(), 0)
+        self.assertEqual(ui.stage["dependencies"]["overrides"].get("pandoc"), "private")
+        self.assertEqual(ui._pending_changes(), 1)
+        self.assertEqual(ui._config_diff()["policies"],
+                         [("pandoc", "inherited (private)", "private")])
 
     def test_cycle_policy_reverts_to_the_original_override_without_pending_change(self):
         from renorm_manager_ui import ManagerUI
@@ -3403,6 +3643,31 @@ Keep manually installed Mason packages: ruff
         ui._cycle_policy("pandoc")
         self.assertEqual(ui.stage["dependencies"]["overrides"].get("pandoc"), "private")
         self.assertEqual(ui._pending_changes(), 0)
+
+    def test_package_detail_distinguishes_inherited_and_explicit_default_provider(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        record = self.package_record(
+            name="pandoc", label="Pandoc", installed=True, compatible=True,
+            source="private", backend="Official Release", ownership="renormterm",
+            path=str(self.app.RUNTIME_DATA / "tools/pandoc/pandoc"), version="3.14",
+            status="compatible", status_label="Compatible", provider="private",
+            policy={"configured": "private", "provider": "private",
+                    "status": "compatible", "explicit": False,
+                    "exception": None, "capabilities": {"private": True, "shared": True},
+                    "installable": True, "options": ["private", "shared"]})
+        ui._inventory = lambda: {"by_name": {"pandoc": record}, "packages": [record]}
+
+        def states():
+            blocks = ui._package_detail_blocks("pandoc")
+            return {block["payload"]["id"]: block.get("right") for block in blocks
+                    if (block.get("payload") or {}).get("action") == "select-provider"}
+
+        self.assertEqual(states(), {"private": "Inherited", "shared": ""})
+        ui._stage_policy("pandoc", "private")
+        self.assertEqual(ui.stage["dependencies"]["overrides"].get("pandoc"), "private")
+        self.assertEqual(states(), {"private": "Staged", "shared": ""})
 
     def test_package_staged_marker_uses_resolved_policy(self):
         from renorm_manager_ui import ManagerUI
@@ -3421,6 +3686,8 @@ Keep manually installed Mason packages: ruff
         ui.stage = json.loads(json.dumps(ui.base_config))
         self.assertFalse(ui._package_row(record).get("staged"))
         ui.stage["dependencies"]["overrides"].pop("pandoc")
+        self.assertTrue(ui._package_row(record).get("staged"))
+        ui.stage["dependencies"]["overrides"]["pandoc"] = "private"
         self.assertFalse(ui._package_row(record).get("staged"))
         ui.stage["dependencies"]["overrides"]["pandoc"] = "shared"
         self.assertTrue(ui._package_row(record).get("staged"))
@@ -3439,7 +3706,7 @@ Keep manually installed Mason packages: ruff
         self.assertEqual(called, [])
         self.assertIn("No pending changes", ui.notice)
 
-    def test_maintenance_review_label_ignores_representation_only_differences(self):
+    def test_inherited_and_explicit_default_are_distinct_pending_configuration(self):
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
@@ -3449,8 +3716,10 @@ Keep manually installed Mason packages: ruff
         ui.stage = json.loads(json.dumps(ui.base_config))
         ui.stage["dependencies"]["overrides"].pop("pandoc")
         self.assertTrue(ui._dirty())
-        self.assertEqual(ui._pending_changes(), 0)
-        self.assertEqual(ui._review_label(), "Review Maintenance")
+        self.assertEqual(ui._pending_changes(), 1)
+        self.assertEqual(ui._review_label(), "Review & Apply")
+        self.assertEqual(ui._config_diff()["policies"],
+                         [("pandoc", "private", "inherited (private)")])
 
     def test_pending_language_marker_uses_component_diff(self):
         from renorm_manager_ui import ManagerUI
