@@ -22,6 +22,7 @@ import time
 import uuid
 
 from renorm_client import Client
+import renorm_activity
 import renorm_managed
 import renorm_settings
 import renorm_title
@@ -167,13 +168,7 @@ class Manager:
                     data = {}
                 data.setdefault("workspaces", {})
                 data.setdefault("terminals", {})
-                for name, record in data["workspaces"].items():
-                    if self.workspace_name(Path(record["path"])) != name or not Path(record["path"]).is_absolute():
-                        raise ValueError("Invalid workspace record")
-                for identifier, record in data["terminals"].items():
-                    if (not self.valid_identifier(identifier) or record["workspace"] not in data["workspaces"]
-                            or not isinstance(record["name"], str) or not isinstance(record["created"], int)):
-                        raise ValueError("Invalid terminal record")
+                renorm_activity.validate_index(data)
             except renorm_managed.LegacyProjectIndex as error:
                 import renorm_config
                 raise RuntimeError(renorm_config.legacy_error()) from error
@@ -471,17 +466,6 @@ class Manager:
         if scope is None and getattr(self.app.host, "DARWIN", False):
             return set()
         return scope
-
-    def _settle_terminals(self, data, live):
-        affected = set()
-        for identifier, record in list(data["terminals"].items()):
-            if identifier in live:
-                continue
-            if self.terminal_scope(identifier) != set():
-                continue
-            del data["terminals"][identifier]
-            affected.add(record["workspace"])
-        return affected
 
     def terminals(self, workspace=None):
         with self.locked() as data:
@@ -858,42 +842,40 @@ class Manager:
             return name in data["workspaces"]
 
     def workspaces(self, *, all=False):
-        self.discover()
-        with self.locked(write=True) as data:
-            have_terminals = bool(data["terminals"])
-            available = have_terminals and self.tmux_available()
-            live = self.live() if available else None
-            if live is not None and self._settle_terminals(data, live):
-                self.write_index(data)
-            sessions = self.zellij_sessions()
-            rows = []
-            for name, record in data["workspaces"].items():
-                # A known exited or absent session must not revive stale panes.
-                running = sessions is not None and sessions.get(name) is True
-                panes = [] if sessions is not None and not running else self.panes(name)
-                terminals = [row for row in data["terminals"].values() if row["workspace"] == name]
-                if panes is None:
-                    status = "Unknown"
-                elif panes:
-                    clients = self.client_count(name)
-                    status = "Attached" if clients else "Detached" if clients == 0 else "Unknown"
-                elif running:
-                    # The session is alive, so its UI may only be temporarily unreadable.
-                    status = "Unknown"
+        evidence = renorm_activity.activity(self.app)
+        if evidence.get("index_error"):
+            if evidence.get("index_legacy"):
+                import renorm_config
+                raise RuntimeError(renorm_config.legacy_error())
+            raise RuntimeError(evidence["index_error"])
+        rows = []
+        for name, record in evidence["workspace_records"].items():
+            state = evidence["workspace_states"].get(name, {})
+            value = state.get("state", renorm_activity.INACTIVE)
+            if value == renorm_activity.ACTIVE:
+                if state.get("workspace_live"):
+                    attached = state.get("attached")
+                    status = ("Unknown" if attached is None else
+                              "Attached" if attached else "Detached")
                 else:
                     status = "Closed"
-                if terminals:
-                    if not have_terminals or not self.tmux_available():
-                        tasks = "persistent terminals unavailable"
-                    elif live is None:
-                        tasks = "persistent terminal state unverified"
-                    else:
-                        tasks = f"{len(terminals)} persistent terminal{'s' if len(terminals) > 1 else ''}"
-                else:
-                    tasks = ""
-                rows.append(dict(record, id=name, status=status,
-                                 active=running or bool(panes) or bool(terminals), tasks=tasks))
-            return rows
+            elif value == renorm_activity.UNKNOWN:
+                status = "Unknown"
+            else:
+                status = "Closed"
+            terminals = state.get("terminals") or []
+            if terminals:
+                amount = len(terminals)
+                tasks = f"{amount} persistent terminal{'s' if amount > 1 else ''}"
+            elif state.get("terminal_unknown"):
+                tasks = "persistent terminal state unverified"
+            elif state.get("has_terminals"):
+                tasks = "persistent terminals unavailable"
+            else:
+                tasks = ""
+            rows.append(dict(record, id=name, status=status,
+                             active=value != renorm_activity.INACTIVE, tasks=tasks))
+        return rows
 
     def menu_theme(self):
         return menu_theme(self.app)

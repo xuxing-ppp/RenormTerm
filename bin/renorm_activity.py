@@ -1,8 +1,8 @@
-"""Read direct runtime activity evidence without Core tools or Manager loading.
+"""Classify direct RenormTerm activity evidence without Core tools or Manager.
 
-Every evidence source is read from owned sockets, process identities, owner
-records, preview resources, the project index or platform process data.  Missing
-or broken managed commands are never executed or treated as evidence.
+Maintenance and `renorm ls` share this reader. Preview panes live inside the
+workspace Zellij session, so workspace and persistent-terminal evidence already
+covers them; stale preview resource directories are cleanup artifacts only.
 """
 
 import hashlib
@@ -18,6 +18,9 @@ import renorm_platform
 import renorm_process
 
 
+ACTIVE = "active"
+INACTIVE = "inactive"
+UNKNOWN = "unknown"
 _ZELLIJ_INFRASTRUCTURE = {"api", "web_server_bus"}
 
 
@@ -25,8 +28,35 @@ def _valid_pid(value):
     return type(value) is int and value > 0
 
 
-def _unknown(reasons, message):
-    reasons.append(message)
+def _workspace_name(path):
+    return "renormterm-" + hashlib.sha256(os.fsencode(path)).hexdigest()[:12]
+
+
+def validate_index(data):
+    """Validate project index records and return independent copies."""
+    if not isinstance(data, dict):
+        raise ValueError("Invalid management index")
+    workspaces = data.get("workspaces", {})
+    terminals = data.get("terminals", {})
+    if not isinstance(workspaces, dict) or not isinstance(terminals, dict):
+        raise ValueError("Invalid management index")
+    records, terminal_records = {}, {}
+    for name, record in workspaces.items():
+        if (not isinstance(record, dict) or not isinstance(record.get("path"), str)
+                or not record["path"]):
+            raise ValueError("Invalid workspace record")
+        path = Path(record["path"])
+        if not path.is_absolute() or _workspace_name(path) != name:
+            raise ValueError("Invalid workspace record")
+        records[name] = dict(record)
+    for identifier, record in terminals.items():
+        if (not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier)
+                or not isinstance(record, dict) or record.get("workspace") not in records
+                or not isinstance(record.get("name"), str)
+                or not isinstance(record.get("created"), int)):
+            raise ValueError("Invalid terminal record")
+        terminal_records[identifier] = dict(record)
+    return {"workspaces": records, "terminals": terminal_records}
 
 
 def _socket_root(app, reasons):
@@ -34,64 +64,73 @@ def _socket_root(app, reasons):
         return renorm_platform.socket_root(
             Path(app.RUNTIME), Path(app.CACHE).parent, False, namespace=Path(app.STATE))
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
-        _unknown(reasons, f"runtime socket root could not be verified: {error}")
+        reasons.append(f"runtime socket root could not be verified: {error}")
         return None
 
 
-def _live_process(pid, start, reasons, description):
+def _live_process(pid, start):
     try:
         identity = renorm_process.process(pid)
     except (ProcessLookupError, FileNotFoundError):
-        return False
+        return False, None
     except (OSError, RuntimeError, ValueError, TypeError, sp.SubprocessError) as error:
-        _unknown(reasons, f"{description}: cannot verify process {pid}: {error}")
-        return None
-    if identity.start != start:
-        return False
-    if identity.state in ("Z", "X"):
-        return False
-    return True
+        return None, str(error)
+    if identity.start != start or identity.state in ("Z", "X"):
+        return False, None
+    return True, None
 
 
 def _read_clients(socket_root, reasons):
+    if socket_root is None:
+        return set(), False
     clients = socket_root / "clients"
     if not os.path.lexists(clients):
-        return set()
-    if clients.is_symlink():
-        _unknown(reasons, f"client records directory is a symlink: {clients}")
-        return set()
+        return set(), True
     try:
         info = clients.lstat()
+    except FileNotFoundError:
+        return set(), True
     except OSError as error:
-        _unknown(reasons, f"client records directory is unreadable: {clients}: {error}")
-        return set()
+        reasons.append(f"client records directory is unreadable: {clients}: {error}")
+        return set(), False
+    if stat.S_ISLNK(info.st_mode):
+        reasons.append(f"client records directory is a symlink: {clients}")
+        return set(), False
     if not stat.S_ISDIR(info.st_mode):
-        _unknown(reasons, f"client records path is not a directory: {clients}")
-        return set()
+        reasons.append(f"client records path is not a directory: {clients}")
+        return set(), False
     try:
         entries = sorted(clients.iterdir())
     except OSError as error:
-        _unknown(reasons, f"client records directory is unreadable: {clients}: {error}")
-        return set()
-    projects = set()
+        reasons.append(f"client records directory is unreadable: {clients}: {error}")
+        return set(), False
+    projects, complete = set(), True
+
+    def fault(message):
+        nonlocal complete
+        reasons.append(message)
+        complete = False
+
     for entry in entries:
         if not re.fullmatch(r"[0-9a-f]{32}", entry.name):
-            _unknown(reasons, f"unexpected client record entry: {entry}")
+            fault(f"unexpected client record entry: {entry}")
             continue
         try:
             entry_info = entry.lstat()
+        except FileNotFoundError:
+            continue
         except OSError as error:
-            _unknown(reasons, f"client record entry is unreadable: {entry}: {error}")
+            fault(f"client record entry is unreadable: {entry}: {error}")
             continue
         if stat.S_ISLNK(entry_info.st_mode):
-            _unknown(reasons, f"client record directory is a symlink: {entry}")
+            fault(f"client record directory is a symlink: {entry}")
             continue
         if not stat.S_ISDIR(entry_info.st_mode):
-            _unknown(reasons, f"client record entry is not a directory: {entry}")
+            fault(f"client record entry is not a directory: {entry}")
             continue
         record_path = entry / "client.json"
         if not os.path.lexists(record_path):
-            _unknown(reasons, f"client record is missing: {record_path}")
+            fault(f"client record is missing: {record_path}")
             continue
         try:
             if record_path.is_symlink():
@@ -100,82 +139,71 @@ def _read_clients(socket_root, reasons):
         except FileNotFoundError:
             continue
         except (OSError, ValueError, UnicodeError, RuntimeError) as error:
-            _unknown(reasons, f"client record is unreadable: {record_path}: {error}")
+            fault(f"client record is unreadable: {record_path}: {error}")
             continue
-        if not isinstance(record, dict):
-            _unknown(reasons, f"client record is invalid: {record_path}")
-            continue
-        if not record:
+        if not isinstance(record, dict) or not record:
+            fault(f"client record is invalid: {record_path}")
             continue
         if (not isinstance(record.get("project"), str) or not record["project"]
                 or not _valid_pid(record.get("pid"))
                 or not isinstance(record.get("start"), str) or not record["start"]):
-            _unknown(reasons, f"client record is invalid: {record_path}")
+            fault(f"client record is invalid: {record_path}")
             continue
-        state = _live_process(record["pid"], record["start"], reasons,
-                              f"client record {record_path}")
-        if state is True:
+        live, error = _live_process(record["pid"], record["start"])
+        if error:
+            fault(f"client record {record_path}: cannot verify process {record['pid']}: {error}")
+        elif live:
             projects.add(record["project"])
-    return projects
-
-
-def _workspace_name(path):
-    return "renormterm-" + hashlib.sha256(os.fsencode(path)).hexdigest()[:12]
+    return projects, complete
 
 
 def _read_index(app, reasons):
-    empty = {"workspaces": {}, "terminals": {}, "operations": []}
+    empty = {"workspaces": {}, "terminals": {}, "error": None, "legacy": False}
     store = Path(app.STATE) / "managed"
     if not os.path.lexists(store):
         return empty
     try:
         info = store.lstat()
-    except OSError as error:
-        _unknown(reasons, f"managed project store is unreadable: {store}: {error}")
+    except FileNotFoundError:
         return empty
+    except OSError as error:
+        message = f"managed project store is unreadable: {store}: {error}"
+        reasons.append(message)
+        return dict(empty, error=message)
     if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
             or info.st_uid != os.getuid() or info.st_mode & 0o077):
-        _unknown(reasons, f"managed project store is unsafe: {store}")
-        return empty
+        message = f"managed project store is unsafe: {store}"
+        reasons.append(message)
+        return dict(empty, error=message)
     index = store / "index.json"
     if not os.path.lexists(index):
         return empty
     try:
         import renorm_managed
+    except ImportError as error:
+        message = f"managed project index reader is unavailable: {error}"
+        reasons.append(message)
+        return dict(empty, error=message)
+
+    def invalid(error, *, legacy=False):
+        message = f"managed project index is unreadable or invalid: {index}: {error}"
+        reasons.append(message)
+        return dict(empty, error=message, legacy=legacy)
+
+    try:
         data = renorm_managed.read_project_index(index)
+    except renorm_managed.LegacyProjectIndex as error:
+        return invalid(error, legacy=True)
     except (OSError, ValueError, UnicodeError, RuntimeError) as error:
-        _unknown(reasons, f"managed project index is unreadable or invalid: {index}: {error}")
-        return empty
+        return invalid(error)
     if data is None:
         return empty
     try:
-        workspaces = data.get("workspaces", {})
-        terminals = data.get("terminals", {})
-        if not isinstance(workspaces, dict) or not isinstance(terminals, dict):
-            raise ValueError("Invalid management index")
-        registry, operations = {}, []
-        for name, record in workspaces.items():
-            if (not isinstance(record, dict) or not isinstance(record.get("path"), str)
-                    or not record["path"]):
-                raise ValueError("Invalid workspace record")
-            path = Path(record["path"])
-            if not path.is_absolute() or _workspace_name(path) != name:
-                raise ValueError("Invalid workspace record")
-            registry[name] = record["path"]
-            if record.get("operation"):
-                operations.append(name)
-        records = {}
-        for identifier, record in terminals.items():
-            if (not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier)
-                    or not isinstance(record, dict) or record.get("workspace") not in registry
-                    or not isinstance(record.get("name"), str)
-                    or not isinstance(record.get("created"), int)):
-                raise ValueError("Invalid terminal record")
-            records[identifier] = dict(record)
+        records = validate_index(data)
     except (AttributeError, KeyError, TypeError, ValueError) as error:
-        _unknown(reasons, f"managed project index is unreadable or invalid: {index}: {error}")
-        return empty
-    return {"workspaces": registry, "terminals": records, "operations": operations}
+        return invalid(error)
+    return {"workspaces": records["workspaces"], "terminals": records["terminals"],
+            "error": None, "legacy": False}
 
 
 def _session_endpoint_live(path):
@@ -191,43 +219,51 @@ def _session_endpoint_live(path):
 
 
 def _zellij_activity(socket_root, reasons):
-    states = {}
+    """Return (session states, unverifiable) from direct Zellij sockets."""
     if socket_root is None:
-        return states
+        return {}, True
     try:
         root_info = socket_root.lstat()
     except FileNotFoundError:
-        return states
+        return {}, False
     except OSError as error:
-        _unknown(reasons, f"zellij socket directory is unreadable: {socket_root}: {error}")
-        return states
+        reasons.append(f"zellij socket directory is unreadable: {socket_root}: {error}")
+        return {}, True
     if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
-        _unknown(reasons, f"zellij socket directory is unsafe: {socket_root}")
-        return states
+        reasons.append(f"zellij socket directory is unsafe: {socket_root}")
+        return {}, True
     try:
         entries = list(socket_root.iterdir())
     except OSError as error:
-        _unknown(reasons, f"zellij socket directory is unreadable: {socket_root}: {error}")
-        return states
-    directories = [socket_root]
+        reasons.append(f"zellij socket directory is unreadable: {socket_root}: {error}")
+        return {}, True
+    directories, unverifiable = [socket_root], False
     for entry in entries:
         if not entry.name.startswith("contract_version_"):
             continue
         try:
             info = entry.lstat()
+        except FileNotFoundError:
+            continue
         except OSError as error:
-            _unknown(reasons, f"zellij socket directory is unreadable: {entry}: {error}")
+            reasons.append(f"zellij socket directory is unreadable: {entry}: {error}")
+            unverifiable = True
             continue
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            _unknown(reasons, f"zellij socket directory is unsafe: {entry}")
+            reasons.append(f"zellij socket directory is unsafe: {entry}")
+            unverifiable = True
             continue
         directories.append(entry)
+    states = {}
     exclude = socket_root / "tmux"
     for directory in directories:
         try:
             children = list(directory.iterdir())
+        except FileNotFoundError:
+            continue
         except OSError as error:
-            _unknown(reasons, f"zellij socket directory is unreadable: {directory}: {error}")
+            reasons.append(f"zellij socket directory is unreadable: {directory}: {error}")
+            unverifiable = True
             continue
         for path in children:
             if path == exclude:
@@ -236,40 +272,48 @@ def _zellij_activity(socket_root, reasons):
                 continue
             try:
                 info = path.lstat()
+            except FileNotFoundError:
+                continue
             except OSError as error:
-                _unknown(reasons, f"zellij socket is unreadable: {path}: {error}")
+                reasons.append(f"zellij socket is unreadable: {path}: {error}")
+                unverifiable = True
                 continue
             if not stat.S_ISSOCK(info.st_mode):
                 continue
             live = _session_endpoint_live(path)
             if live is None:
-                _unknown(reasons, f"zellij session socket cannot be verified: {path}")
+                reasons.append(f"zellij session socket cannot be verified: {path}")
+                if states.get(path.name) != ACTIVE:
+                    states[path.name] = UNKNOWN
             elif live:
-                states[path.name] = True
+                states[path.name] = ACTIVE
             else:
-                states.setdefault(path.name, False)
-    return states
+                states.setdefault(path.name, INACTIVE)
+    return states, unverifiable
 
 
-def _endpoint_state(path, reasons, label):
+def _tmux_socket_state(socket_root, reasons):
+    if socket_root is None:
+        return UNKNOWN
+    path = socket_root / "tmux"
     try:
         info = path.lstat()
     except FileNotFoundError:
-        return False
+        return INACTIVE
     except OSError as error:
-        _unknown(reasons, f"{label} socket is unreadable: {path}: {error}")
-        return False
+        reasons.append(f"private tmux socket is unreadable: {path}: {error}")
+        return UNKNOWN
     if not stat.S_ISSOCK(info.st_mode):
-        _unknown(reasons, f"{label} path is not a Unix socket: {path}")
-        return False
+        reasons.append(f"private tmux path is not a Unix socket: {path}")
+        return UNKNOWN
     live = _session_endpoint_live(path)
     if live is None:
-        _unknown(reasons, f"{label} socket cannot be verified: {path}")
-        return False
-    return bool(live)
+        reasons.append(f"private tmux socket cannot be verified: {path}")
+        return UNKNOWN
+    return ACTIVE if live else INACTIVE
 
 
-def backend_owner(socket_path, boot=None, *, reasons=None):
+def backend_owner(socket_path, *, reasons=None):
     """Return whether tmux-owner.json proves a live Darwin private backend.
 
     ``True`` is a matching live owner, ``False`` is verified stale evidence and
@@ -295,6 +339,8 @@ def backend_owner(socket_path, boot=None, *, reasons=None):
                 return False
             try:
                 info = socket_path.lstat()
+            except FileNotFoundError:
+                return False
             except OSError as error:
                 return unknown(f"private tmux socket is unreadable: {socket_path}: {error}")
             if not stat.S_ISSOCK(info.st_mode):
@@ -313,11 +359,10 @@ def backend_owner(socket_path, boot=None, *, reasons=None):
             return unknown(f"private tmux owner record is invalid: {owner}: {error}")
         if not isinstance(record, dict) or not record or not isinstance(record.get("boot"), str):
             return unknown(f"private tmux owner record is invalid: {owner}")
-        if boot is None:
-            try:
-                boot = renorm_process.boot_id()
-            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-                return unknown(f"current boot identity could not be verified for {owner}: {error}")
+        try:
+            boot = renorm_process.boot_id()
+        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+            return unknown(f"current boot identity could not be verified for {owner}: {error}")
         if record.get("boot") != boot:
             return False
         if record.get("pending"):
@@ -325,20 +370,73 @@ def backend_owner(socket_path, boot=None, *, reasons=None):
         pid, start = record.get("pid"), record.get("start")
         if not _valid_pid(pid) or not isinstance(start, str) or not start:
             return unknown(f"private tmux owner record is invalid: {owner}")
-        try:
-            identity = renorm_process.process(pid)
-        except (ProcessLookupError, FileNotFoundError):
-            return False
-        except (OSError, RuntimeError, ValueError, TypeError, sp.SubprocessError) as error:
+        live, error = _live_process(pid, start)
+        if error:
             return unknown(f"cannot verify private tmux owner process {pid} for {owner}: {error}")
-        return identity.start == start and identity.state not in ("Z", "X")
+        return live is True
     except OSError as error:
         return unknown(f"private tmux owner evidence is unreadable for {socket_path}: {error}")
+
+
+def _linux_scopes(app, host, reasons):
+    if not getattr(host, "MANAGED", False):
+        return set(), set(), False, False
+    try:
+        tag = hashlib.sha256(os.fsencode(Path(app.STATE))).hexdigest()[:10]
+        import renorm_linux
+        workspaces, identifiers, backend, uncertain = renorm_linux.activity_scopes(tag)
+    except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError) as error:
+        reasons.append(f"owned process scopes could not be inspected: {error}")
+        return set(), set(), False, True
+    if uncertain:
+        reasons.append(
+            f"owned process scope evidence in /proc is unreadable (renorm-{tag}-*.scope)")
+    return workspaces, identifiers, backend, uncertain
 
 
 def _terminal_label(records, identifier):
     record = records.get(identifier) or {}
     return record.get("name") or identifier
+
+
+def _terminal_evidence(index, socket_root, host, scope_terminals,
+                       scope_backend, scope_unverifiable, reasons):
+    records = index["terminals"]
+    socket_state = _tmux_socket_state(socket_root, reasons)
+    owner_state = INACTIVE
+    if getattr(host, "DARWIN", False):
+        if socket_root is None:
+            owner_state = UNKNOWN
+        else:
+            owner = backend_owner(socket_root / "tmux", reasons=reasons)
+            owner_state = ACTIVE if owner is True else (UNKNOWN if owner is None else INACTIVE)
+    backend_active = (socket_state == ACTIVE or owner_state == ACTIVE or bool(scope_backend))
+    unknown = (socket_state == UNKNOWN or owner_state == UNKNOWN
+               or bool(scope_unverifiable))
+    labels, by_workspace = [], {}
+
+    def add(label, workspace=None):
+        if label not in labels:
+            labels.append(label)
+        if workspace:
+            workspace_labels = by_workspace.setdefault(workspace, [])
+            if label not in workspace_labels:
+                workspace_labels.append(label)
+
+    live_ids = sorted(scope_terminals)
+    if live_ids:
+        for identifier in live_ids:
+            record = records.get(identifier)
+            add(_terminal_label(records, identifier), record.get("workspace") if record else None)
+    elif backend_active:
+        if records:
+            for identifier in sorted(records):
+                record = records[identifier]
+                add(_terminal_label(records, identifier), record.get("workspace"))
+        else:
+            add("private backend")
+    return {"active": backend_active or bool(live_ids), "labels": labels,
+            "by_workspace": by_workspace, "unknown": unknown}
 
 
 def display_project_path(app, value):
@@ -372,100 +470,6 @@ def _session_labels(app, registry, origin, sessions):
     return labels, details
 
 
-def preview_roots(app, reasons=None):
-    cache = Path(app.CACHE)
-    roots = [cache / "preview"]
-    workspaces = cache / "workspaces"
-    try:
-        if workspaces.is_symlink():
-            if reasons is not None:
-                _unknown(reasons, f"preview workspace directory is a symlink: {workspaces}")
-            return roots
-        if workspaces.exists():
-            for path in workspaces.iterdir():
-                if path.name.startswith(str(app.APP) + "-") and not path.is_symlink():
-                    roots.append(path / "preview")
-    except (FileNotFoundError, NotADirectoryError):
-        pass
-    except OSError as error:
-        if reasons is not None:
-            _unknown(reasons, f"preview workspace directory is unreadable: {workspaces}: {error}")
-    return roots
-
-
-def preview_state(path, reasons=None):
-    """Return True for a live preview, False when ended or stale, None unknown."""
-    path = Path(path)
-
-    def unknown(message):
-        if reasons is not None:
-            _unknown(reasons, message)
-        return None
-
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False
-    except OSError as error:
-        return unknown(f"preview resource is unreadable: {path}: {error}")
-    if stat.S_ISLNK(info.st_mode):
-        return unknown(f"preview resource is a symlink: {path}")
-    if not stat.S_ISDIR(info.st_mode):
-        return False
-    try:
-        pid = int(path.name)
-    except ValueError:
-        return False
-    if pid < 1:
-        return False
-    try:
-        identity = renorm_process.process(pid)
-    except (ProcessLookupError, FileNotFoundError):
-        return False
-    except (OSError, RuntimeError, ValueError, TypeError, sp.SubprocessError) as error:
-        return unknown(f"preview process {pid} could not be verified for {path}: {error}")
-    if identity.state in ("Z", "X"):
-        return False
-    try:
-        started = renorm_process.start_epoch(identity)
-    except (OSError, RuntimeError, ValueError, TypeError) as error:
-        return unknown(f"preview process start identity could not be verified for {path}: {error}")
-    # A directory older than the owning process was left by a reused PID.
-    # /proc/stat btime can differ from the real start time by up to one second.
-    if started > info.st_mtime + 1:
-        return False
-    return True
-
-
-def _previews(app, reasons):
-    live = []
-    for root in preview_roots(app, reasons):
-        try:
-            info = root.lstat()
-        except FileNotFoundError:
-            continue
-        except OSError as error:
-            _unknown(reasons, f"preview directory is unreadable: {root}: {error}")
-            continue
-        if stat.S_ISLNK(info.st_mode):
-            _unknown(reasons, f"preview directory is a symlink: {root}")
-            continue
-        if not stat.S_ISDIR(info.st_mode):
-            continue
-        try:
-            entries = sorted(root.iterdir())
-        except OSError as error:
-            _unknown(reasons, f"preview directory is unreadable: {root}: {error}")
-            continue
-        for path in entries:
-            if not path.name.isdecimal():
-                continue
-            state = preview_state(path, reasons)
-            if state is True:
-                live.append(str(path))
-    return live
-
-
 def _origin(workspaces):
     origin = os.environ.get("ZELLIJ_SESSION_NAME")
     if not origin and os.environ.get("RENORM_TERMINAL_ID"):
@@ -474,64 +478,80 @@ def _origin(workspaces):
 
 
 def activity(app):
-    """Describe running components from direct evidence without changing them."""
+    """Describe direct activity evidence for maintenance and workspace listing."""
     reasons = []
     host = getattr(app, "host", renorm_platform)
     socket_root = _socket_root(app, reasons)
     index = _read_index(app, reasons)
-    states = _zellij_activity(socket_root, reasons)
-    if socket_root is not None:
-        for project in _read_clients(socket_root, reasons):
-            states[project] = True
-    sessions = {name for name, live in states.items() if live}
-    terminals = []
-    if getattr(host, "DARWIN", False) and socket_root is not None:
-        owner = backend_owner(socket_root / "tmux", reasons=reasons)
-        if owner is True:
-            terminals.append("private backend")
-    elif getattr(host, "MANAGED", False):
-        try:
-            import renorm_linux
-            tag = hashlib.sha256(os.fsencode(Path(app.STATE))).hexdigest()[:10]
-            workspaces, identifiers, backend, uncertain = renorm_linux.activity_scopes(tag)
-        except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError) as error:
-            _unknown(reasons, f"owned process scopes could not be inspected: {error}")
+    zellij_states, zellij_unverifiable = _zellij_activity(socket_root, reasons)
+    client_projects, clients_complete = _read_clients(socket_root, reasons)
+    scope_workspaces, scope_terminals, scope_backend, scope_unverifiable = _linux_scopes(
+        app, host, reasons)
+    terminal = _terminal_evidence(
+        index, socket_root, host, scope_terminals, scope_backend, scope_unverifiable, reasons)
+    active_sessions = {name for name, state in zellij_states.items() if state == ACTIVE}
+    active_sessions.update(scope_workspaces)
+    active_sessions.update(client_projects)
+    workspace_states = {}
+    for name in index["workspaces"]:
+        socket_state = zellij_states.get(name, INACTIVE)
+        workspace_live = (socket_state == ACTIVE or name in scope_workspaces
+                          or name in client_projects)
+        live_terms = terminal["by_workspace"].get(name, [])
+        has_terminals = any(item.get("workspace") == name
+                            for item in index["terminals"].values())
+        terminal_unknown = bool(not live_terms and terminal["unknown"] and has_terminals)
+        if workspace_live:
+            state = ACTIVE
+            attached = (name in client_projects) if clients_complete else None
+        elif live_terms:
+            state, attached = ACTIVE, False
+        elif (socket_state == UNKNOWN or zellij_unverifiable or scope_unverifiable
+              or not clients_complete or terminal_unknown):
+            state, attached = UNKNOWN, None
         else:
-            sessions.update(workspaces)
-            if backend:
-                terminals.append("private backend")
-            for identifier in sorted(identifiers):
-                label = _terminal_label(index["terminals"], identifier)
-                if label not in terminals:
-                    terminals.append(label)
-            if uncertain:
-                _unknown(reasons, f"owned process scope evidence in /proc is unreadable "
-                                  f"(renorm-{tag}-*.scope)")
-    if socket_root is not None and _endpoint_state(socket_root / "tmux", reasons, "private tmux"):
-        labels = [_terminal_label(index["terminals"], identifier)
-                  for identifier in sorted(index["terminals"])]
-        for label in labels or ["private backend"]:
-            if label not in terminals:
-                terminals.append(label)
-    previews = _previews(app, reasons)
-    registry = index["workspaces"]
-    _labels, workspaces = _session_labels(app, registry, _origin(registry), sorted(sessions))
+            state, attached = INACTIVE, False
+        workspace_states[name] = {
+            "state": state,
+            "workspace_live": workspace_live,
+            "attached": attached,
+            "terminals": list(live_terms),
+            "terminal_unknown": terminal_unknown,
+            "has_terminals": has_terminals,
+        }
+    unknown = bool(reasons)
+    active = bool(active_sessions) or terminal["active"]
+    status = ACTIVE if active else (UNKNOWN if unknown else INACTIVE)
+    registry = {name: record["path"] for name, record in index["workspaces"].items()}
+    _labels, workspaces = _session_labels(app, registry, _origin(registry), sorted(active_sessions))
     return {
-        "sessions": sorted(sessions),
-        "terminals": terminals,
-        "previews": previews,
+        "status": status,
+        "sessions": sorted(active_sessions),
+        "terminals": terminal["labels"],
         "workspaces": workspaces,
-        "operations": index["operations"],
-        "unknown": bool(reasons),
+        "unknown": unknown,
         "evidence": reasons,
+        "workspace_states": workspace_states,
+        "workspace_records": index["workspaces"],
+        "terminal_records": index["terminals"],
+        "index_error": index["error"],
+        "index_legacy": index["legacy"],
     }
 
 
-def active(activity_result, include_previews=True):
-    return bool(activity_result.get("sessions") or activity_result.get("terminals")
-                or activity_result.get("operations")
-                or activity_result.get("unknown")
-                or (include_previews and activity_result.get("previews")))
+def status_of(activity_result):
+    status = activity_result.get("status")
+    if status in (ACTIVE, INACTIVE, UNKNOWN):
+        return status
+    if activity_result.get("sessions") or activity_result.get("terminals"):
+        return ACTIVE
+    if activity_result.get("unknown"):
+        return UNKNOWN
+    return INACTIVE
+
+
+def blocks(activity_result):
+    return status_of(activity_result) != INACTIVE
 
 
 def activity_message(activity_result):
@@ -548,25 +568,11 @@ def activity_message(activity_result):
                 label += " (Current)"
             labels.append(label)
         parts.append("workspaces: " + ", ".join(labels))
-    operations = activity_result.get("operations") or []
-    if operations:
-        labels = []
-        for item in operations:
-            if isinstance(item, dict):
-                label = item.get("workspace") or "workspace"
-                if item.get("operation"):
-                    label += f" ({item['operation']})"
-            else:
-                label = str(item)
-            labels.append(label)
-        parts.append("operations: " + ", ".join(labels))
     unresolved = [name for name in activity_result.get("sessions") or [] if name not in known]
     if unresolved:
         parts.append("sessions: " + ", ".join(unresolved))
     if activity_result.get("terminals"):
         parts.append("terminals: " + ", ".join(activity_result["terminals"]))
-    if activity_result.get("previews"):
-        parts.append("previews: " + str(len(activity_result["previews"])))
     if activity_result.get("unknown"):
         evidence = [str(item) for item in activity_result.get("evidence") or []]
         parts.append("unverified process state"

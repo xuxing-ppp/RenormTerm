@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import time
 
 
 class RiskChanged(RuntimeError):
@@ -51,18 +50,6 @@ def process(pid):
     if sys.platform == "darwin":
         return _darwin_process(pid)
     return _linux_process(pid)
-
-
-def start_epoch(identity):
-    """Return the epoch start time represented by a verified process identity."""
-    if sys.platform == "darwin":
-        normalized = " ".join(identity.start.split())
-        return time.mktime(time.strptime(normalized, "%a %b %d %H:%M:%S %Y"))
-    ticks = int(identity.start)
-    for line in Path("/proc/stat").read_text().splitlines():
-        if line.startswith("btime "):
-            return int(line.split()[1]) + ticks / os.sysconf("SC_CLK_TCK")
-    raise RuntimeError("Could not read /proc/stat boot time")
 
 
 def boot_id():

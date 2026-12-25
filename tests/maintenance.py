@@ -1634,7 +1634,7 @@ class MaintenanceTests(unittest.TestCase):
         self.save_config()
         self.selection({})
         package = self.owned_mason("ruff")
-        idle = {"sessions": [], "terminals": [], "previews": [],
+        idle = {"status": "inactive", "sessions": [], "terminals": [],
                 "workspaces": [], "unknown": False}
         with patch.object(maintenance, "activity", return_value=idle), \
                 patch.object(maintenance, "apply_package_uninstall",
@@ -2569,8 +2569,8 @@ class MaintenanceTests(unittest.TestCase):
                     "revision": "test", "version": "test", "summary": "test",
                     "dirty": False, "provenance": "checkout"}), \
                 patch.object(maintenance, "activity", return_value={
-                    "sessions": ["renormterm-active"], "terminals": [],
-                    "previews": [], "workspaces": [], "unknown": False}), \
+                    "status": "active", "sessions": ["renormterm-active"],
+                    "terminals": [], "workspaces": [], "unknown": False}), \
                 patch.object(self.app, "dependency_plan",
                              return_value=(deps, {}, {}, {"overrides": {}})):
             with self.assertRaisesRegex(RuntimeError, "Close running"):
@@ -2647,7 +2647,7 @@ class MaintenanceTests(unittest.TestCase):
                     "registered": False}),                 patch.object(renorm_deployment, "check_install"),                 patch.object(renorm_deployment, "revision_info", return_value={
                     "revision": "test", "version": "test", "summary": "test",
                     "dirty": False, "provenance": "checkout"}),                 patch.object(maintenance, "activity", return_value={
-                    "sessions": [], "terminals": [], "previews": [],
+                    "status": "inactive", "sessions": [], "terminals": [],
                     "workspaces": [], "unknown": False}),                 patch.object(self.app, "dependency_plan",
                              return_value=(deps, {"nvim": shared}, {}, {
                                  "default": "private",
@@ -4926,9 +4926,8 @@ class MaintenanceTests(unittest.TestCase):
         runtime = self.runtime()
         fake_tool(runtime / "tools/typst/typst")
         self.selection({"typst": "tools/typst/typst"}, releases={})
-        activity = {"sessions": ["renormterm-live"], "terminals": [],
-                    "previews": [], "workspaces": [], "operations": [],
-                    "unknown": False}
+        activity = {"status": "active", "sessions": ["renormterm-live"],
+                    "terminals": [], "workspaces": [], "unknown": False}
         with patch.object(maintenance, "_capture_install", return_value="plan"), \
                 patch.object(maintenance, "activity", return_value=activity):
             plan = maintenance.plan_package_repair(self.app, ["typst"])

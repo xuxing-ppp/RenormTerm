@@ -433,8 +433,8 @@ class DistributionTests(unittest.TestCase):
                 app, "dependency_plan",
                 return_value=(deps, {}, {"zellij": ("private", "zellij")}, {}),
             ), patch.object(app.renorm_maintenance, "activity", return_value={
-                "sessions": ["renormterm-live"], "terminals": [],
-                "previews": [], "unknown": False,
+                "status": "active", "sessions": ["renormterm-live"], "terminals": [],
+                "unknown": False,
             }) as activity:
                 with self.assertRaisesRegex(RuntimeError, "Close running RenormTerm work"):
                     app.renorm_maintenance.install(app, options)
@@ -1311,7 +1311,7 @@ esac
             with managed.using_root(app, Path(current["root"])), patch.object(
                 app.renorm_maintenance, "_uninstall_blockers", return_value=[]
             ), patch.object(app.renorm_maintenance, "activity", return_value={
-                "sessions": [], "terminals": [], "previews": [], "unknown": False,
+                "status": "inactive", "sessions": [], "terminals": [], "unknown": False,
             }):
                 clean = app.renorm_maintenance.plan_clean(app)
                 self.assertIn(str(legacy), [item["path"] for item in clean["items"]])

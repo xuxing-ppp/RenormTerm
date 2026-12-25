@@ -421,9 +421,14 @@ installer-created startup file only when it contains no user content.
 | Unknown | The UI or its clients could not be verified. |
 
 `renorm ls` lists projects with a live workspace or persistent terminals;
-`--all` also lists retained inactive projects. The Tasks column reports the
-number of live persistent terminals, or that the persistent backend is
-unavailable or unverified. It does not classify terminal activity.
+`--all` also lists retained inactive projects. Unverifiable owned runtime
+state is shown as Unknown and also blocks maintenance; a closed UI with a live
+persistent terminal stays visible. Listing and maintenance share direct owned
+socket, verified process identity and platform scope evidence without executing
+Core tools. Preview panes live inside the workspace session and are covered by
+workspace and persistent-terminal evidence. The Tasks column reports the number
+of live persistent terminals, or that the persistent backend is unavailable or
+unverified. It does not classify terminal activity.
 
 The last explicit Close saves file and temporary terminal tabs, splits and
 focus, keeps persistent terminals running, and closes the UI. Stop terminates

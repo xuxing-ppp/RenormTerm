@@ -411,7 +411,7 @@ JSON""", name="python3-nocurses")
                     ENTRY=base / "home/.local/bin/renorm",
                     host=SimpleNamespace(DARWIN=False, LINUX=True, MANAGED=False)), \
                     patch.object(renorm_maintenance, "activity", return_value={
-                        "sessions": [], "terminals": [], "previews": [],
+                        "status": "inactive", "sessions": [], "terminals": [],
                         "workspaces": [], "unknown": False}):
                 config_path = base / "config/renormterm/config.json"
                 config_path.parent.mkdir(parents=True)
@@ -435,8 +435,8 @@ JSON""", name="python3-nocurses")
                 self.assertEqual(manifest.read_text(), original_manifest)
                 before = renorm_config.config_path(app).read_bytes()
                 with patch.object(renorm_maintenance, "activity", return_value={
-                        "sessions": ["live-workspace"], "terminals": [], "previews": [],
-                        "workspaces": [], "unknown": False}):
+                        "status": "active", "sessions": ["live-workspace"],
+                        "terminals": [], "workspaces": [], "unknown": False}):
                     with self.assertRaisesRegex(RuntimeError, "Close running"):
                         renorm_maintenance.set_python(app, "auto")
                 self.assertEqual(renorm_config.config_path(app).read_bytes(), before)

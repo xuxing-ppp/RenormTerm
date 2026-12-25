@@ -30,6 +30,7 @@ import renorm_deps
 import renorm_deployment
 import renorm_deployment as deployment
 import renorm_managed
+import renorm_process
 import renorm_python
 import renorm_validation
 
@@ -922,7 +923,7 @@ def _status(context, *, include_python=True):
 
 
 activity = renorm_activity.activity
-_active = renorm_activity.active
+_active = renorm_activity.blocks
 _activity_message = renorm_activity.activity_message
 _display_project_path = renorm_activity.display_project_path
 
@@ -2815,6 +2816,16 @@ def _candidate_items(app):
     return items, notices
 
 
+def _preview_ended(path):
+    try:
+        identity = renorm_process.process(int(path.name))
+    except (ProcessLookupError, FileNotFoundError):
+        return True
+    except (OSError, RuntimeError, ValueError, TypeError, sp.SubprocessError):
+        return False
+    return identity.state in ("Z", "X")
+
+
 def _stale_previews(app):
     items = []
     previews = [app.CACHE / "preview"]
@@ -2833,7 +2844,7 @@ def _stale_previews(app):
         except OSError:
             continue
         for path in entries:
-            if path.name.isdecimal() and renorm_activity.preview_state(path) is False:
+            if path.name.isdecimal() and _preview_ended(path):
                 items.append(_clean_item("cache", path, "Ended preview session"))
     return items
 

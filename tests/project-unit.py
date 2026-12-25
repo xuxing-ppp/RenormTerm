@@ -355,11 +355,18 @@ class WorkspaceRuntimeTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(prefix="rt-runtime-", dir="/tmp")
         self.addCleanup(directory.cleanup)
         self.base = Path(directory.name).resolve()
-        app = SimpleNamespace(ROOT=ROOT, STATE=self.base / "state", CACHE=self.base / "cache",
-                              zellij_env=lambda _: {"ZELLIJ_SOCKET_DIR": str(self.base / "runtime")},
-                              tool_command=lambda name: name, SHELL_BASELINE="RENORM_SHELL_BASELINE",
-                              shell_baseline=lambda: "{}",
-                              terminal_env=lambda: {"PATH": os.environ.get("PATH", "")})
+        self.runtime = self.base / "run"
+        self.runtime.mkdir(mode=0o700)
+        self.sockets = self.runtime / "renormterm"
+        self.sockets.mkdir(mode=0o700)
+        app = SimpleNamespace(
+            ROOT=ROOT, HOME=self.base / "home", STATE=self.base / "state",
+            CACHE=self.base / "cache", RUNTIME=self.runtime, APP="renormterm",
+            host=SimpleNamespace(DARWIN=False, MANAGED=False),
+            zellij_env=lambda _: {"ZELLIJ_SOCKET_DIR": str(self.sockets)},
+            tool_command=lambda name: name, SHELL_BASELINE="RENORM_SHELL_BASELINE",
+            shell_baseline=lambda: "{}",
+            terminal_env=lambda: {"PATH": os.environ.get("PATH", "")})
         self.manager = Manager(app)
         self.paths = {}
         self.names = {}
@@ -371,23 +378,6 @@ class WorkspaceRuntimeTests(unittest.TestCase):
                 self.names[key] = self.manager.workspace_name(str(path))
                 data["workspaces"][self.names[key]] = {
                     "path": str(path), "closed": key == "exited"}
-
-    def rows(self, sessions, panes, clients=None, terminals=None):
-        clients = clients or {}
-        if terminals is not None:
-            with self.manager.locked(write=True) as data:
-                data["terminals"].update(terminals)
-        calls = []
-        with patch.object(self.manager, "discover"), \
-                patch.object(self.manager, "tmux_available", return_value=True), \
-                patch.object(self.manager, "live", return_value={}), \
-                patch.object(self.manager, "scope", return_value=set()), \
-                patch.object(self.manager, "zellij_sessions", return_value=sessions), \
-                patch.object(self.manager, "panes", side_effect=lambda name: (calls.append(name), panes.get(name))[1]), \
-                patch.object(self.manager, "client_count", side_effect=lambda name: clients.get(name)), \
-                patch.object(self.manager, "legacy_panes", return_value=[]):
-            rows = self.manager.workspaces(all=True)
-        return {row["id"]: row for row in rows}, calls
 
     def test_manager_pane_is_internal_but_user_shells_remain_legacy(self):
         entry = self.manager.entry
@@ -466,13 +456,28 @@ class WorkspaceRuntimeTests(unittest.TestCase):
              "list-panes", "-a"],
             env={"PATH": os.environ.get("PATH", "")}, stdin=subprocess.DEVNULL)
 
-    def test_live_sessions_are_active_and_stale_panes_are_ignored(self):
+    def socket(self, path):
+        if os.path.lexists(path):
+            path.unlink()
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(path))
+        listener.listen(8)
+        self.addCleanup(listener.close)
+        return listener
+
+    def test_live_sessions_are_active_and_closed_records_are_inactive(self):
         names = self.names
-        rows, calls = self.rows(
-            {names["detached"]: True, names["attached"]: True, names["exited"]: False},
-            {names["detached"]: [{"id": 1}], names["attached"]: [{"id": 2}],
-             names["exited"]: [{"id": 3}], names["stopped"]: [{"id": 4}]},
-            {names["detached"]: 0, names["attached"]: 2})
+        contract = self.sockets / "contract_version_1"
+        contract.mkdir(mode=0o700)
+        detached = self.socket(contract / names["detached"])
+        attached = self.socket(contract / names["attached"])
+        client = self.sockets / "clients" / ("a" * 32)
+        client.mkdir(parents=True, mode=0o700)
+        identity = process_state.process(os.getpid())
+        (client / "client.json").write_text(json.dumps({
+            "project": names["attached"], "pid": os.getpid(),
+            "start": identity.start, "opened": 1}))
+        rows = {row["id"]: row for row in self.manager.workspaces(all=True)}
         self.assertEqual((rows[names["detached"]]["status"], rows[names["detached"]]["active"]),
                          ("Detached", True))
         self.assertEqual((rows[names["attached"]]["status"], rows[names["attached"]]["active"]),
@@ -481,21 +486,34 @@ class WorkspaceRuntimeTests(unittest.TestCase):
                          ("Closed", False))
         self.assertEqual((rows[names["stopped"]]["status"], rows[names["stopped"]]["active"]),
                          ("Closed", False))
-        self.assertNotIn(names["exited"], calls)
-        self.assertNotIn(names["stopped"], calls)
+        detached.close()
+        attached.close()
+        (client / "client.json").unlink()
+        client.rmdir()
+        rows = {row["id"]: row for row in self.manager.workspaces(all=True)}
+        self.assertEqual((rows[names["detached"]]["status"], rows[names["detached"]]["active"]),
+                         ("Closed", False))
 
-    def test_live_but_unreadable_ui_stays_active_and_unknown(self):
+    def test_live_but_unreadable_client_state_stays_active_and_unknown(self):
         name = self.names["unknown"]
-        rows, _ = self.rows({name: True}, {name: None})
+        contract = self.sockets / "contract_version_1"
+        contract.mkdir(mode=0o700)
+        live = self.socket(contract / name)
+        client = self.sockets / "clients" / ("b" * 32)
+        client.mkdir(mode=0o700, parents=True)
+        (client / "client.json").write_text("{broken")
+        rows = {row["id"]: row for row in self.manager.workspaces(all=True)}
         self.assertEqual((rows[name]["status"], rows[name]["active"]), ("Unknown", True))
+        live.close()
 
-    def test_query_failure_falls_back_to_panes_and_keeps_unknown(self):
-        attached = self.names["attached"]
-        unknown = self.names["unknown"]
-        rows, _ = self.rows(None, {attached: [{"id": 1}], unknown: None},
-                            {attached: 1, unknown: 0})
-        self.assertEqual((rows[attached]["status"], rows[attached]["active"]), ("Attached", True))
-        self.assertEqual((rows[unknown]["status"], rows[unknown]["active"]), ("Unknown", False))
+    def test_unverifiable_socket_root_reports_unknown_rows(self):
+        name = self.names["unknown"]
+        self.sockets.chmod(0o755)
+        try:
+            rows = {row["id"]: row for row in self.manager.workspaces(all=True)}
+        finally:
+            self.sockets.chmod(0o700)
+        self.assertEqual((rows[name]["status"], rows[name]["active"]), ("Unknown", True))
 
     def test_persistent_terminal_keeps_closed_project_visible(self):
         name = self.names["residual"]
@@ -503,16 +521,15 @@ class WorkspaceRuntimeTests(unittest.TestCase):
         with self.manager.locked(write=True) as data:
             data["terminals"][identifier] = {"workspace": name, "name": "term",
                                              "default_name": "term", "name_auto": True, "created": 1}
-        with patch.object(self.manager, "discover"), \
-                patch.object(self.manager, "tmux_available", return_value=True), \
-                patch.object(self.manager, "live", return_value={identifier: (False, False, 123, "/dev/tty", False)}), \
-                patch.object(self.manager, "scope", return_value={123}), \
-                patch.object(self.manager, "zellij_sessions", return_value={}), \
-                patch.object(self.manager, "panes", return_value=[]), \
-                patch.object(self.manager, "legacy_panes", return_value=[]):
-            rows = {row["id"]: row for row in self.manager.workspaces(all=True)}
+        live = self.socket(self.sockets / "tmux")
+        rows = {row["id"]: row for row in self.manager.workspaces(all=True)}
         self.assertEqual((rows[name]["status"], rows[name]["active"], rows[name]["tasks"]),
                          ("Closed", True, "1 persistent terminal"))
+        live.close()
+        (self.sockets / "tmux").unlink()
+        rows = {row["id"]: row for row in self.manager.workspaces(all=True)}
+        self.assertEqual((rows[name]["status"], rows[name]["active"], rows[name]["tasks"]),
+                         ("Closed", False, "persistent terminals unavailable"))
 
     def test_persistent_backend_unavailable_is_reported_without_pruning(self):
         name = self.names["residual"]
@@ -520,13 +537,9 @@ class WorkspaceRuntimeTests(unittest.TestCase):
         with self.manager.locked(write=True) as data:
             data["terminals"][identifier] = {"workspace": name, "name": "term",
                                              "default_name": "term", "name_auto": True, "created": 1}
-        with patch.object(self.manager, "discover"), \
-                patch.object(self.manager, "tmux_available", return_value=False), \
-                patch.object(self.manager, "zellij_sessions", return_value={}), \
-                patch.object(self.manager, "panes", return_value=[]), \
-                patch.object(self.manager, "legacy_panes", return_value=[]):
-            rows = {row["id"]: row for row in self.manager.workspaces(all=True)}
+        rows = {row["id"]: row for row in self.manager.workspaces(all=True)}
         self.assertEqual(rows[name]["tasks"], "persistent terminals unavailable")
+        self.assertFalse(rows[name]["active"])
         with self.manager.locked() as data:
             self.assertIn(identifier, data["terminals"])
 
@@ -565,12 +578,18 @@ class WorkspaceRuntimeTests(unittest.TestCase):
                 pass
         self.assertEqual(self.manager.index.read_bytes(), before)
 
-    def test_missing_project_index_initializes_current_format(self):
+    def test_missing_project_index_is_listed_read_only_without_initialization(self):
         fresh = self.base / "fresh"
         project = fresh / "project"
         project.mkdir(parents=True)
-        app = SimpleNamespace(ROOT=ROOT, STATE=fresh / "state", CACHE=fresh / "cache",
-                              zellij_env=lambda _: {"ZELLIJ_SOCKET_DIR": str(fresh / "runtime")},
+        runtime = fresh / "run"
+        runtime.mkdir(mode=0o700)
+        sockets = runtime / "renormterm"
+        sockets.mkdir(mode=0o700)
+        app = SimpleNamespace(ROOT=ROOT, HOME=fresh / "home", STATE=fresh / "state",
+                              CACHE=fresh / "cache", RUNTIME=runtime, APP="renormterm",
+                              host=SimpleNamespace(DARWIN=False, MANAGED=False),
+                              zellij_env=lambda _: {"ZELLIJ_SOCKET_DIR": str(sockets)},
                               tool_command=lambda name: name, SHELL_BASELINE="RENORM_SHELL_BASELINE",
                               shell_baseline=lambda: "{}",
                               terminal_env=lambda: {"PATH": os.environ.get("PATH", "")})
@@ -586,17 +605,21 @@ class WorkspaceRuntimeTests(unittest.TestCase):
         self.assertEqual(rows[name]["status"], "Closed")
         listed = self.base / "fresh-listed"
         listed.mkdir()
-        app2 = SimpleNamespace(ROOT=ROOT, STATE=listed / "state", CACHE=listed / "cache",
-                               zellij_env=lambda _: {"ZELLIJ_SOCKET_DIR": str(listed / "runtime")},
+        runtime2 = listed / "run"
+        runtime2.mkdir(mode=0o700)
+        sockets2 = runtime2 / "renormterm"
+        sockets2.mkdir(mode=0o700)
+        app2 = SimpleNamespace(ROOT=ROOT, HOME=listed / "home", STATE=listed / "state",
+                               CACHE=listed / "cache", RUNTIME=runtime2, APP="renormterm",
+                               host=SimpleNamespace(DARWIN=False, MANAGED=False),
+                               zellij_env=lambda _: {"ZELLIJ_SOCKET_DIR": str(sockets2)},
                                tool_command=lambda name: name, SHELL_BASELINE="RENORM_SHELL_BASELINE",
                                shell_baseline=lambda: "{}",
                                terminal_env=lambda: {"PATH": os.environ.get("PATH", "")})
         manager2 = Manager(app2)
         manager2.zellij_sessions = lambda: {}
         self.assertEqual(manager2.workspaces(), [])
-        listed_data = json.loads(manager2.index.read_text())
-        self.assertEqual(listed_data["version"], renorm_managed.INDEX_VERSION)
-        self.assertEqual(listed_data["workspaces"], {})
+        self.assertFalse(manager2.index.exists())
 
     def test_terminals_settle_dead_sessions_and_preserve_unavailable_records(self):
         name = self.names["attached"]
@@ -1257,8 +1280,7 @@ class ProjectTests(unittest.TestCase):
         blockers = maintenance._uninstall_blockers(app)
         self.assertEqual(report["terminals"], [])
         self.assertEqual(report["sessions"], [])
-        self.assertEqual(report["operations"], [])
-        self.assertEqual(report["previews"], [])
+        self.assertEqual(report["status"], "inactive")
         self.assertFalse(report["unknown"], report)
         self.assertEqual(blockers, [])
         self.assertEqual(self.manager.index.read_bytes(), index_before)
@@ -1305,7 +1327,7 @@ class ProjectTests(unittest.TestCase):
         renorm_managed.check_inactive(app, maintenance)
         self.assertEqual(report["sessions"], [])
         self.assertEqual(report["terminals"], [])
-        self.assertEqual(report["previews"], [])
+        self.assertEqual(report["status"], "inactive")
         self.assertFalse(report["unknown"], report)
         self.assertEqual(self.manager.index.read_bytes(), before)
 
@@ -1344,7 +1366,7 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "private backend"):
             renorm_managed.check_inactive(app, maintenance)
 
-    def test_pending_workspace_operation_and_live_preview_block(self):
+    def test_closed_workspace_operation_and_preview_resource_do_not_block(self):
         import renorm_maintenance as maintenance
         name = "renormterm-" + hashlib.sha256(os.fsencode(self.project)).hexdigest()[:12]
         self.manager.private(self.manager.store)
@@ -1353,26 +1375,20 @@ class ProjectTests(unittest.TestCase):
             "workspaces": {name: {"path": str(self.project), "operation": "close"}},
             "terminals": {},
         })
+        index_before = self.manager.index.read_bytes()
         app = self.activity_app()
         child = self.sleep_child()
         preview = Path(app.CACHE) / "preview" / str(child.pid)
         preview.mkdir(parents=True, exist_ok=True)
         report = maintenance.activity(app)
         blockers = maintenance._uninstall_blockers(app)
-        self.assertEqual(report["operations"], [name])
-        self.assertEqual(report["previews"], [str(preview)])
+        self.assertEqual(report["status"], "inactive", report)
         self.assertFalse(report["unknown"], report)
-        self.assertTrue(blockers, blockers)
-        self.assertIn("operations:", blockers[0])
-        self.assertIn("previews: 1", blockers[0])
-        self.assertIn(name, blockers[0])
+        self.assertEqual(blockers, [])
+        self.assertEqual(self.manager.index.read_bytes(), index_before)
         child.terminate()
         child.wait(timeout=5)
-        report = maintenance.activity(app)
-        self.assertEqual(report["previews"], [])
-        blockers = maintenance._uninstall_blockers(app)
-        self.assertTrue(any("operations:" in blocker for blocker in blockers))
-        self.assertFalse(any("previews:" in blocker for blocker in blockers))
+        self.assertEqual(maintenance._uninstall_blockers(app), [])
 
     def test_confirmed_activity_survives_an_unrelated_probe_failure(self):
         import renorm_maintenance as maintenance
@@ -1411,27 +1427,25 @@ class ProjectTests(unittest.TestCase):
         self.assertIn("unverified process state", blockers[0])
         self.assertIn(str(clients), blockers[0])
 
-    def test_unreadable_preview_evidence_is_unknown_without_hiding_activity(self):
+    def test_unreadable_owned_evidence_is_unknown_without_hiding_activity(self):
         import renorm_maintenance as maintenance
         self.manager.private(self.manager.store)
         self.manager.write_json(self.manager.index, {"version": 3, "workspaces": {}, "terminals": {}})
         app = self.activity_app()
         self.zellij_socket(app, "abcdef123456")
-        preview = Path(app.CACHE) / "preview"
-        preview.mkdir(parents=True)
-        preview.chmod(0)
-        try:
-            report = maintenance.activity(app)
-            blockers = maintenance._uninstall_blockers(app)
-        finally:
-            preview.chmod(0o700)
+        record = self.activity_sockets(app) / "clients" / ("9" * 32) / "client.json"
+        record.parent.mkdir(mode=0o700, parents=True)
+        record.write_text("{broken")
+        report = maintenance.activity(app)
+        blockers = maintenance._uninstall_blockers(app)
+        self.assertEqual(report["status"], "active", report)
         self.assertEqual(report["sessions"], ["abcdef123456"])
-        self.assertEqual(report["previews"], [])
         self.assertTrue(report["unknown"])
-        self.assertTrue(any(str(preview) in item for item in report["evidence"]))
+        self.assertTrue(any(str(record) in item for item in report["evidence"]))
         self.assertTrue(blockers, blockers)
         self.assertIn("abcdef123456", blockers[0])
         self.assertIn("unverified process state", blockers[0])
+        self.assertIn(str(record), blockers[0])
 
     def test_scope_activity_includes_descendants_and_orphan_scopes(self):
         import renorm_linux
