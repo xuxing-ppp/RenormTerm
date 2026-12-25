@@ -476,6 +476,16 @@ def workspace_start(app):
             current = app.manifest()
             if current.get("artifact_id") and not deployment.registered(app, current):
                 raise RuntimeError("Open this workspace from the active RenormTerm deployment")
+            import renorm_install
+            evidence = renorm_install.transaction_evidence(app)
+            if evidence:
+                detail = evidence.get("error") or (
+                    f"state={evidence.get('state')} | root={evidence.get('root')}")
+                raise RuntimeError(
+                    "An interrupted installation transaction must be recovered before opening "
+                    f"a workspace. Rerun the installation from an external terminal or use "
+                    f"Manager; the journal and backups were preserved at {evidence['journal']} "
+                    f"({detail})")
         yield
 
 

@@ -11,6 +11,7 @@ bin/renorm_display.py
 bin/renorm_github.py
 bin/renorm_ignore.py
 bin/renorm_image.py
+bin/renorm_install.py
 bin/renorm_keys.py
 bin/renorm_linux.py
 bin/renorm_macos.py

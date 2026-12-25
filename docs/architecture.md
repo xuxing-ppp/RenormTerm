@@ -151,6 +151,34 @@ boundary and their reviewed plan digest. Files outside dedicated Private
 directories, external Shared installations, user projects and user
 configuration follow their own ownership boundaries.
 
+First installation is a single reviewed plan built from explicit v3 settings,
+the Catalog, Private records and Shared observations. The invocation-only
+preset chooses this installation's scope and always includes every applicable
+Core; all Features and language components default On independently. Missing
+Providers are initialized explicitly for the whole Catalog, while tools outside
+the chosen preset range are initialized only and never installed. A missing or
+incompatible in-scope Shared dependency rejects the whole order; Auto selects
+Private only when the configured Private backend is supported and never
+provisions Shared software. The plan lists selected scope, verified Shared or
+healthy Private reuse, and newly installed Private releases or Mason packages.
+Anything installed beyond the explicitly selected range is derived from the
+same complete plan and shown under Additional Installations with its source,
+installation type, reason and dependency chain; healthy reuse is never counted
+as additional. Confirmation covers the complete plan.
+
+First-install preparation owns a staging directory under the data directory and
+the journal `install-transaction.json` in the state directory. Private packages
+are prepared and staged there; their records are captured only after the staged
+content satisfies the current specification, and the complete configuration
+is saved in the same transaction. The journal records owned staging/backup
+paths and content evidence before runtime, configuration, Private records,
+shell hooks, deployment links and manifest are applied under the maintenance
+lock. A committed journal is the commit point; temporary evidence is removed
+only after that point. Failure rolls back the original state. The common
+maintenance lock recovers a provable interrupted transaction before the next
+modification, while ambiguous journal, target or backup evidence is preserved
+and reported; workspace startup refuses pending installation evidence.
+
 Package removal uses a journal and a token. Original paths are renamed into a
 backup area before installation or removal continues. Recovery runs at the
 start of a writing maintenance operation and restores a transaction only when

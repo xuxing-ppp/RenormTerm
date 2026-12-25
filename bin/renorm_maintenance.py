@@ -27,6 +27,7 @@ import uuid
 import renorm_activity
 import renorm_config
 import renorm_deps
+import renorm_install
 import renorm_deployment
 import renorm_deployment as deployment
 import renorm_managed
@@ -80,6 +81,7 @@ def locked(app, *, deploying=False, expected_root=None):
         # continues.  Recovery is deliberately conservative: if it cannot
         # prove that a path was restored, it keeps the backups and journal.
         _recover_package_transaction(app)
+        renorm_install.recover(app)
         yield
 
 

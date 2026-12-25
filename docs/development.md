@@ -13,6 +13,7 @@ python3 -B tests/configuration.py
 python3 -B tests/configuration-v3.py
 python3 -B tests/dependencies.py
 python3 -B tests/execution-plan.py
+python3 -B tests/first-install.py
 python3 -B tests/distribution.py
 python3 -B tests/maintenance.py
 python3 -B tests/manager.py

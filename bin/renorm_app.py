@@ -23,6 +23,7 @@ import renorm_config
 import renorm_deps
 import renorm_deployment
 import renorm_image
+import renorm_install
 import renorm_keys
 import renorm_maintenance
 import renorm_managed
@@ -1922,6 +1923,8 @@ def _private_install_changes(deps, runtime_root, actions):
 
 def install(options, refresh=(), drop=(), prune_mason=None):
     app = sys.modules[__name__]
+    if renorm_config.snapshot(app) is None and not renorm_config.legacy_evidence(app):
+        return renorm_install.install_first(app, options)
     if renorm_config.legacy_evidence(app):
         raise RuntimeError(renorm_config.legacy_error())
     renorm_deps.require_current_schema(app)
@@ -2217,6 +2220,11 @@ def _doctor(context, full, validation=None, plan=None):
     for transaction in deps.records["transactions"]:
         if transaction["result"] == "pending":
             print("Package transaction interrupted; ownership is unverified for: " + ", ".join(transaction["packages"]))
+    install_evidence = renorm_install.transaction_evidence(context.app)
+    if install_evidence:
+        detail = install_evidence.get("error") or (
+            f"state={install_evidence.get('state')} | root={install_evidence.get('root')}")
+        print("Installation transaction preserved:", install_evidence["journal"], "|", detail)
     for path, target in paths().items():
         print(f"{path}: {'ok' if path.is_symlink() and path.readlink() == target and path.exists() else 'not linked'}")
     if deps.records.get("brew"):
@@ -2564,6 +2572,8 @@ def main():
             parser.add_argument("--pilot", action="store_true",
                                 help="Leave external shell startup files unchanged and provide rp/rb in RenormTerm shells")
             if action == "install":
+                parser.add_argument("--yes", action="store_true",
+                                    help="confirm the complete first-installation plan without prompting")
                 parser.add_argument("--package", action="append", default=[],
                                     metavar="NAME",
                                     help="install or repair one package without changing feature preferences")

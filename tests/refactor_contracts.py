@@ -10,6 +10,7 @@ converted into skips or permanent failing tests.
 """
 
 import argparse
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -26,7 +27,7 @@ import refactor_isolation as isolation
 
 ROOT = isolation.ROOT
 sys.path.insert(0, str(ROOT / "bin"))
-ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6, 7, 8})
+ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9})
 
 
 @dataclass(frozen=True)
@@ -2224,6 +2225,345 @@ def _private_record_probe(case):
         raise AssertionError(f"unknown private record probe case: {case}")
 
 
+def _first_install_app(base):
+    import renorm_install
+
+    class Manager:
+        @staticmethod
+        def read_json(path):
+            try:
+                return json.loads(path.read_text())
+            except FileNotFoundError:
+                return None
+
+        @staticmethod
+        def write_file(path, value):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(value)
+
+    app = SimpleNamespace(
+        ROOT=ROOT, HOME=base / "home", CONFIG=base / "config/renormterm",
+        DATA=base / "data/renormterm", STATE=base / "state/renormterm",
+        RUNTIME_DATA=base / "data/renormterm/runtime",
+        CACHE=base / "cache/renormterm", RUNTIME=base / "run",
+        ENTRY=base / "home/.local/bin/renorm",
+        MANIFEST=base / "state/renormterm/deployment.json",
+        Manager=Manager, host=SimpleNamespace(DARWIN=False, LINUX=True),
+    )
+    for directory in (app.CONFIG, app.STATE, app.CACHE, app.RUNTIME):
+        directory.mkdir(parents=True, exist_ok=True)
+    app.install_lazy = lambda runtime: None
+    app.editor_check = lambda *args, **kwargs: None
+    app.relocate_links = lambda stage: None
+    app.shell_hook_plan = lambda _app, current=None: ([], [])
+    app.paths = lambda: {}
+    app.manifest = lambda: {}
+    app.owned_link = lambda path, known: (
+        path.is_symlink() and str(path.readlink()) == known.get(str(path)))
+    app.replace_deployment_link = lambda path, target: (
+        path.unlink() if target is None else path.symlink_to(target))
+    return app
+
+
+def _first_install_options(**overrides):
+    values = dict(preset=None, feature=[], language=[], component=[], dep=[],
+                  mode=None, dependency_mode=None, update=False, local=False,
+                  dry_run=False, archives=None, pilot=False, yes=True,
+                  prune_unused_private=False)
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _first_install_resolver(shared_missing, base):
+    def decision(deps, name, config=None, *, policy=None, probe=True,
+                 recheck=False, exclude=None):
+        provider = policy or deps.configured_policy(config, name)
+        if provider == "shared" and name not in shared_missing:
+            target = base / "shared" / name
+            return {"name": name, "provider": "shared", "target": target,
+                    "result": {"ok": True, "version": "shared 1.0"},
+                    "status": "compatible", "error": "", "installable": False,
+                    "candidates": [{"source": "shared", "path": target, "ok": True}],
+                    "alternative": None}
+        return {"name": name, "provider": provider, "target": None, "result": None,
+                "status": "uninstalled" if provider == "private" else "incompatible",
+                "error": f"no compatible {provider} installation",
+                "installable": provider == "private", "candidates": [],
+                "alternative": None}
+    return decision
+
+
+def _extra_install_plan(app, base):
+    import copy
+    import renorm_config
+    import renorm_install
+    import renorm_private
+
+    catalog = copy.copy(renorm_config.Catalog(ROOT))
+    catalog.mason = dict(catalog.mason)
+    catalog.mason["pyright"] = dict(catalog.mason["pyright"], runtime=["node", "typst"])
+    catalog.mason["node"] = {"label": "Node", "executable": "node", "runtime": ["helper"]}
+    catalog.mason["helper"] = {"label": "Helper", "executable": "helper"}
+    catalog.private_supported("nvim")
+    catalog._release_names |= {"pyright", "node", "typst", "helper", "make"}
+    config = catalog.default_config()
+    for name in catalog.tool_names():
+        config["dependencies"]["providers"][name] = (
+            "private" if name in {"pyright", "node", "typst", "helper", "make"} else "shared")
+    root = renorm_private.expected_location(app, "typst", renorm_private.BACKEND_RELEASE)
+    healthy_tool = _tool(root / "typst", compatible=True)
+    records = renorm_private.load(app)
+    record = renorm_private.capture(
+        app, "typst", renorm_private.BACKEND_RELEASE, root, version="typst 0.15.1")
+    renorm_private.save(app, renorm_private.set_record(records, "typst", record))
+    releases = {name: {"url": f"https://example.invalid/{name}-1.0.tar.gz",
+                       "sha256": "b" * 64}
+                for name in ("pyright", "node", "helper", "make")}
+    shared = _tool(base / "shared" / "rg", compatible=True)
+
+    class PlanDeps:
+        def __init__(self):
+            self.catalog, self.mason, self.releases = catalog, catalog.mason, releases
+
+        @contextmanager
+        def observation(self):
+            yield
+
+        @staticmethod
+        def configured_policy(config, name):
+            return config["dependencies"]["providers"][name]
+
+        @staticmethod
+        def release_entry(name):
+            return name
+
+        def resolve(self, name, config=None, probe=True):
+            provider = self.configured_policy(config, name)
+            if provider == "shared" and name == "rg":
+                return {"status": "compatible", "target": shared,
+                        "result": {"ok": True, "version": "ripgrep 16.0.0"},
+                        "error": "", "installable": False, "candidates": [],
+                        "alternative": None}
+            if provider == "private" and name == "typst":
+                return {"status": "compatible", "target": healthy_tool,
+                        "result": {"ok": True, "version": "typst 0.15.1"},
+                        "error": "", "installable": False, "candidates": [],
+                        "alternative": None}
+            return {"status": "uninstalled", "target": None, "result": None,
+                    "error": "not installed", "installable": True,
+                    "candidates": [], "alternative": None}
+
+    plan = renorm_install.build_plan(
+        app, config, goals={"pyright"},
+        required={"pyright", "node", "typst", "helper", "make", "rg"},
+        operation="install", deps=PlanDeps(), catalog=catalog)
+    return plan, renorm_install.format_plan(plan), {item["name"]: item for item in plan["items"]}
+
+
+def _extra_install_probe(case):
+    with TemporaryDirectory(prefix="rt-contract-extra-") as folder:
+        base = Path(folder)
+        app = _first_install_app(base / "app")
+        plan, text, items = _extra_install_plan(app, base)
+    assert not plan["blockers"], plan["blockers"]
+    additional = {item["name"]: item for item in plan["additional"]}
+    section = text.split("Additional Installations:", 1)[1].split("Blocked:", 1)[0]
+    if case == "direct-target":
+        assert not items["pyright"]["additional"] and "pyright" not in additional
+        assert "  pyright@" in text.split("Additional Installations:", 1)[0]
+        assert "  pyright@" not in section and "pyright@" not in section
+        return True, "explicitly selected target pyright is in the selected plan, not Additional Installations"
+    if case == "prereqs":
+        assert items["node"]["additional"] and items["helper"]["additional"]
+        assert items["node"]["type"] == "direct-runtime-prerequisite"
+        assert items["helper"]["type"] == "indirect-runtime-prerequisite"
+        assert items["node"]["chain"] == ["pyright", "node"]
+        assert items["helper"]["chain"] == ["pyright", "node", "helper"]
+        for name in ("node", "helper"):
+            assert name in section and f"reason: " in section and "chain: " in section
+        assert "chain: pyright -> node -> helper" in text
+        return True, "direct node and indirect helper prerequisites listed with name, source, type, reason and chain"
+    if case == "preparation":
+        item = items["make"]
+        assert item["additional"] and item["type"] == "preparation-only"
+        assert item["type_label"] == "preparation-only tool"
+        assert "Preparation-only" in item["reason"] and item["chain"] == ["pyright", "make"]
+        assert "  make@" in section and "preparation-only tool" in section
+        return True, "preparation-only make is listed as an additional installation with source, reason and chain"
+    if case == "reuse":
+        assert items["typst"]["action"] == "reuse" and not items["typst"]["additional"]
+        assert items["rg"]["action"] == "verify-shared" and not items["rg"]["additional"]
+        assert "typst" not in additional and "rg" not in additional
+        assert "  typst@" not in section and "  rg@" not in section
+        return True, "healthy Private typst and compatible Shared rg are reused, shown in plan outside Additional Installations"
+    raise AssertionError(case)
+
+
+def _first_install_runtime_fixture(app, base, release_calls=None):
+    import renorm_deps
+
+    def unpack(deps, name, target, archive_path=None):
+        if release_calls is not None:
+            release_calls.append(name)
+        target.mkdir(parents=True, exist_ok=True)
+        entry = target / deps.release_entry(name)
+        entry.write_text(f"#!/bin/sh\nprintf '%s\\n' '{name} 1.0'\n")
+        entry.chmod(0o755)
+        (target / "LICENSE").write_text("fixture license")
+        return entry
+
+    def check(deps, name, path, env=None):
+        return f"{name} 1.0", ""
+
+    return (patch.object(renorm_deps.Dependencies, "unpack", new=unpack),
+            patch.object(renorm_deps.Dependencies, "check", new=check))
+
+
+def _first_install_probe(case):
+    import io
+    from contextlib import ExitStack, redirect_stdout
+    import renorm_config
+    import renorm_deps
+    import renorm_install
+    import renorm_maintenance
+    import renorm_private
+
+    inactive = {"status": "inactive", "sessions": [], "terminals": [],
+                "workspaces": [], "unknown": False}
+    if case == "presets":
+        with TemporaryDirectory(prefix="rt-contract-install-") as folder:
+            base = Path(folder)
+            app = _first_install_app(base / "app")
+            scopes = {}
+            for preset in ("minimal", "recommended", "full"):
+                with patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                                  side_effect=_first_install_resolver({"typst"}, base)):
+                    plan = renorm_install.plan_first_install(
+                        app, _first_install_options(preset=preset, dep=[("zellij", "private")]))
+                assert not plan["blockers"], plan["blockers"]
+                scopes[preset] = set(plan["scope"])
+                assert set(plan["core"]) <= set(plan["scope"])
+                assert all(plan["config"]["features"].values())
+                assert all(value for roles in plan["config"]["languages"].values()
+                           for value in roles.values())
+                assert set(plan["config"]["dependencies"]["providers"]) == set(
+                    renorm_config.Catalog(ROOT).tool_names())
+                assert "preset" not in plan["config"]
+                providers = plan["config"]["dependencies"]["providers"]
+                assert providers["zellij"] == "private" and providers["typst"] == "private"
+                names = {item["name"] for item in plan["items"]}
+                assert ("typst" in names) if preset == "full" else ("typst" not in names)
+                assert all(not item["additional"] for item in plan["installations"])
+                assert not renorm_config.config_path(app).exists()
+                assert not renorm_private.record_path(app).exists()
+                assert not app.RUNTIME_DATA.exists()
+            assert scopes["minimal"] < scopes["recommended"] < scopes["full"]
+            return True, ("Minimal/Recommended/Full ranges nest, include all applicable Core, keep "
+                          "Features On, initialize all explicit Providers and install nothing while planning")
+    if case == "shared":
+        with TemporaryDirectory(prefix="rt-contract-install-") as folder:
+            base = Path(folder)
+            app = _first_install_app(base / "app")
+            with patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                              side_effect=_first_install_resolver({"zellij", "git"}, base)):
+                plan = renorm_install.plan_first_install(
+                    app, _first_install_options(preset="minimal"))
+                providers = plan["config"]["dependencies"]["providers"]
+                assert providers["zellij"] == "private" and providers["git"] == "shared"
+                assert any(item["name"] == "zellij" and item["action"] == "install"
+                           for item in plan["items"])
+                assert any("git:" in blocker for blocker in plan["blockers"])
+                with patch.object(renorm_install, "_begin",
+                                  side_effect=AssertionError("started transaction")):
+                    try:
+                        with redirect_stdout(io.StringIO()):
+                            renorm_install.install_first(app, _first_install_options(preset="minimal"))
+                    except renorm_install.InstallError as error:
+                        assert "blocked" in str(error)
+                    else:
+                        raise AssertionError("blocked first installation was accepted")
+                assert not renorm_config.config_path(app).exists()
+                assert not renorm_private.record_path(app).exists()
+                assert not app.RUNTIME_DATA.exists()
+                assert not renorm_install.journal_path(app).exists()
+            return True, ("missing Shared Core rejects the whole order while Auto Private selection "
+                          "provisions only Private; no configuration, runtime or record was written")
+    if case in ("transaction", "evidence"):
+        with TemporaryDirectory(prefix="rt-contract-install-") as folder:
+            base = Path(folder)
+            app = _first_install_app(base / "app")
+            calls = []
+            unpack_patch, check_patch = _first_install_runtime_fixture(app, base, calls)
+            options = _first_install_options(
+                preset="minimal", yes=True, dep=[("zellij", "private")])
+            with patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                              side_effect=_first_install_resolver(set(), base)), \
+                    unpack_patch, check_patch, \
+                    patch.object(renorm_install, "host", SimpleNamespace(DARWIN=False, LINUX=True)), \
+                    patch.object(renorm_maintenance, "activity", return_value=inactive), \
+                    redirect_stdout(io.StringIO()):
+                if case == "transaction":
+                    assert renorm_install.install_first(app, options) == 0
+                    assert renorm_config.load(app, renorm_config.Catalog(ROOT))["version"] == 3
+                    state = renorm_private.health(app, "zellij")
+                    assert state["status"] == renorm_private.HEALTHY, state
+                    assert renorm_private.record(app, "zellij")["version"] == "zellij 1.0"
+                    assert calls == ["zellij"]
+                    assert not renorm_install.transaction_pending(app)
+                    assert not list(Path(app.DATA).glob(".renorm-install-*"))
+                    assert not (app.RUNTIME_DATA / "dependencies.json").exists()
+                    assert not (app.RUNTIME_DATA / "commands").exists()
+                    assert not (app.STATE / "execution-plan.json").exists()
+                    # A failure after runtime/config writes restores the original empty state.
+                    failing = _first_install_app(base / "failing")
+                    records_path = renorm_private.record_path(failing)
+                    original = renorm_install._atomic_write
+
+                    def fail(path, data, mode, *, temporary=None):
+                        if Path(path) == records_path:
+                            raise renorm_install.InstallError("injected record-write failure")
+                        return original(path, data, mode, temporary=temporary)
+
+                    with patch.object(renorm_install, "_atomic_write", side_effect=fail):
+                        try:
+                            renorm_install.install_first(failing, options)
+                        except renorm_install.InstallError:
+                            pass
+                        else:
+                            raise AssertionError("injected failure did not reject installation")
+                    assert not renorm_config.config_path(failing).exists()
+                    assert not records_path.exists()
+                    assert not failing.RUNTIME_DATA.exists()
+                    assert not renorm_install.transaction_pending(failing)
+                    assert not list(Path(failing.DATA).glob(".renorm-install-*"))
+                    return True, ("verified Private content committed with full configuration; "
+                                  "injected record-write failure restored runtime, configuration and records")
+                # Durable crash evidence: leave an installing journal after partial writes.
+                journal = renorm_install._begin(app)
+                plan = renorm_install.plan_first_install(app, options)
+                prepared = renorm_install._prepare_transaction(app, plan, options, journal)
+                payloads = prepared.pop("payloads")
+                journal.update(prepared)
+                journal["state"] = "installing"
+                renorm_install._write_journal(app, journal)
+                runtime = journal["runtime"]
+                Path(runtime["staged"]).rename(Path(runtime["target"]))
+                entry = next(item for item in journal["files"]
+                             if Path(item["path"]) == renorm_config.config_path(app))
+                renorm_install._atomic_write(
+                    Path(entry["path"]), payloads[entry["path"]], entry["after"]["mode"])
+                with renorm_maintenance.exclusive(app):
+                    renorm_install.recover(app)
+                assert not renorm_config.config_path(app).exists()
+                assert not renorm_private.record_path(app).exists()
+                assert not app.RUNTIME_DATA.exists()
+                assert not renorm_install.transaction_pending(app)
+                assert not Path(journal["root"]).exists()
+                return True, ("interrupted installing journal recovered under the maintenance lock, "
+                              "restored empty state and removed owned staging evidence")
+    raise AssertionError(case)
+
+
 def _register_contracts():
     add(
         "BASE-DISPLAY-GOLDEN",
@@ -2848,6 +3188,42 @@ def _register_contracts():
     )
 
     add(
+        "FIRST-INSTALL-PRESET-PROVIDER-CORE",
+        "§2.2, §2.3, §7.1, §16.3",
+        9,
+        "First installation builds one complete explicit v3 plan with preset scope and Core guarantee",
+        "Minimal, Recommended and Full presets; explicit Provider choices; Shared-only out-of-scope dependencies",
+        "Scope nests by preset, includes all applicable Core, all Features/components default On, every Provider explicit, out-of-scope tools only initialized; planning writes no config/record/runtime",
+        check=lambda: _first_install_probe("presets"),
+    )
+    add(
+        "FIRST-INSTALL-SHARED-MISSING-REJECTS",
+        "§2.1, §2.4, §7.1, §16.3",
+        9,
+        "Missing Shared dependency rejects the whole first installation while Auto Private never provisions Shared",
+        "Shared Core git missing with Auto; Private-capable zellij missing Shared; explicit/unattended order",
+        "Auto selects supported Private for zellij without installing Shared software; git blocks the whole order before config, runtime or record writes",
+        check=lambda: _first_install_probe("shared"),
+    )
+    add(
+        "FIRST-INSTALL-RECORD-COMMIT-ROLLBACK",
+        "§2.3, §7.1, §7.2, §16.3",
+        9,
+        "First installation commits records only after verified content and rolls back failed atomic apply",
+        "Verified Private release staged in transaction runtime; injected record-write failure after runtime/config apply",
+        "Healthy record matches staged content and current pin; configuration and runtime commit with it; failure restores original empty config/runtime/records and leaves no staging/journal",
+        check=lambda: _first_install_probe("transaction"),
+    )
+    add(
+        "FIRST-INSTALL-DURABLE-EVIDENCE",
+        "§4.1, §5.2, §7.2, §16.3",
+        9,
+        "Interrupted first installation preserves evidence and recovers or refuses safely",
+        "Installing journal after runtime move and partial config write; maintenance lock recovery; ambiguous external modification",
+        "Proven interrupted transaction rolls back under the common lock; ambiguous evidence is preserved and blocks writes instead of overwriting",
+        check=lambda: _first_install_probe("evidence"),
+    )
+    add(
         "EXTRA-DIRECT-TARGET-NOT-EXTRA",
         "§6, §16.7",
         9,
@@ -2856,6 +3232,7 @@ def _register_contracts():
         "Show P in complete plan as selected goal, not in the Additional Installations section",
         evidence="Legacy CLI marks installed tools as generic 'Plan name:' lines; Manager config review shows generic Install Dependencies table. There is no selected-goal versus extra classification.",
         legacy="mismatch",
+        check=lambda: _extra_install_probe("direct-target"),
     )
     add(
         "EXTRA-DIRECT-AND-INDIRECT-PREREQS",
@@ -2866,6 +3243,7 @@ def _register_contracts():
         "Each additional item lists software name/version or source, installation type and dependency chain to P; rendered prominently in CLI and Manager",
         evidence="Legacy install output has generic Plan lines for planned Mason runtimes (e.g. node/npm) without a separate additional section, stable categories, version/source or dependency chain fields.",
         legacy="mismatch",
+        check=lambda: _extra_install_probe("prereqs"),
     )
     add(
         "EXTRA-PREP-ONLY-TOOLS",
@@ -2876,6 +3254,7 @@ def _register_contracts():
         "Name it, classify as preparation-only, give reason/chain; show in plan before confirmation",
         evidence="Legacy installer plans required tools as ordinary plans; there is no preparation-only category in the shared plan data.",
         legacy="mismatch",
+        check=lambda: _extra_install_probe("preparation"),
     )
     add(
         "EXTRA-UPGRADE-ADDED-CORE",
@@ -2896,6 +3275,7 @@ def _register_contracts():
         "List as reuse/keep in complete plan, not Additional Installations or warning",
         evidence="Legacy manager UI parses 'Reuse:' separately; behavior must move into the shared plan rather than text parsing.",
         legacy="partial",
+        check=lambda: _extra_install_probe("reuse"),
     )
     add(
         "EXTRA-FIRST-INSTALL-PRESET-RANGE",
@@ -2906,16 +3286,17 @@ def _register_contracts():
         "Packages within explicitly chosen preset scope are selected range, not additional; all Core and every planned installation still displayed; all Core must be included",
         evidence="Legacy Catalog.preset_tools includes core and selected features, but legacy plans do not share structured scope/additional data or guarantee Core independently of old catalog defaults.",
         legacy="partial",
+        check=lambda: _first_install_probe("presets"),
     )
     add(
         "EXTRA-SAME-SHARED-PLAN-DATA",
         "§6, §16.7",
-        9,
+        14,
         "Manager and CLI consume one structured plan and disclose extras equivalently",
         "Any installation/Upgrade plan with additional dependencies",
         "Manager and CLI use identical items/types/reasons/chains; Manager prominent section, CLI equivalent heading and per-item output; not only logs/progress/collapsed detail; confirmation covers complete plan",
-        evidence="Legacy CLI prints raw 'Plan' lines parsed by ManagerUI._parse_install_plan; there is no shared structured additional plan data, and Manager displays generic Install Dependencies or raw output.",
-        legacy="mismatch",
+        evidence="Step 9 provides the shared structured plan and CLI presentation; Manager installation review rendering is added by step 14 on top of the same data.",
+        legacy="partial",
     )
     add(
         "EXTRA-RECONFIRM-AFTER-CHANGE",

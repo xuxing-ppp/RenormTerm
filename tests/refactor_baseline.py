@@ -33,6 +33,7 @@ SUITES = (
     "dependencies",
     "distribution",
     "execution-plan",
+    "first-install",
     "maintenance",
     "manager",
     "private-maintenance",

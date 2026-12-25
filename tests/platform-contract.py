@@ -211,9 +211,12 @@ assert termios.tcgetattr(0) == previous
                                      "--dep", "zellij=private"],
                                     env=env, text=True, capture_output=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(f"gh: {gh} -> {gh.resolve()} | gh version 2.105.0 | existing shared | compatible",
-                          result.stdout)
-            self.assertIn("Plan zellij: private release", result.stdout)
+            self.assertIn("gh@gh version 2.105.0: verify Shared installation", result.stdout)
+            self.assertIn(f"target={gh.resolve()}", result.stdout)
+            self.assertIn("zellij@", result.stdout)
+            self.assertIn(": install |", result.stdout)
+            self.assertIn("provider=private", result.stdout)
+            self.assertIn("Additional Installations:", result.stdout)
             self.assertFalse((base / "data/renormterm").exists())
             self.assertFalse((base / "state/renormterm/deployment.json").exists())
             self.assertFalse((base / ".local/bin/renorm").exists())
