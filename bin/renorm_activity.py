@@ -1,8 +1,10 @@
 """Classify direct RenormTerm activity evidence without Core tools or Manager.
 
-Maintenance and `renorm ls` share this reader. Preview panes live inside the
-workspace Zellij session, so workspace and persistent-terminal evidence already
-covers them; stale preview resource directories are cleanup artifacts only.
+Maintenance uses this reader for independent safety decisions. `renorm ls`
+uses normal Zellij/tmux read-only queries and falls back to this reader when
+those tools are unavailable. Preview panes live inside the workspace Zellij
+session, so workspace and persistent-terminal evidence already covers them;
+stale preview resource directories are cleanup artifacts only.
 """
 
 import hashlib
@@ -188,7 +190,7 @@ def _read_clients(socket_root, reasons):
     return projects, complete
 
 
-def _read_index(app, reasons):
+def read_index(app, reasons):
     empty = {"workspaces": {}, "terminals": {}, "error": None, "legacy": False}
     store = Path(app.STATE) / "managed"
     try:
@@ -633,7 +635,7 @@ def activity(app):
     reasons = []
     host = getattr(app, "host", renorm_platform)
     socket_root = _socket_root(app, reasons)
-    index = _read_index(app, reasons)
+    index = read_index(app, reasons)
     zellij_states, zellij_unverifiable = _zellij_activity(socket_root, reasons)
     client_projects, clients_complete = _read_clients(socket_root, reasons)
     scope_workspaces, scope_terminals, scope_backend, scope_unverifiable = _linux_scopes(

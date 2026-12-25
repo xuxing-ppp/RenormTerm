@@ -1184,8 +1184,8 @@ print(json.dumps({"status": report["status"], "sessions": report["sessions"],
             if marker.exists():
                 return False, "standalone activity executed a managed command"
             before = {str(path): isolation.tree_snapshot(path)
-                      for path in (layout.config, layout.data, layout.state,
-                                   layout.cache, layout.home) if path.exists()}
+                      for path in (layout.config, layout.data, layout.home / "project",
+                                   layout.state / "renormterm/managed") if path.exists()}
             env["RENORM_PYTHON"] = sys.executable
             env["RENORM_ORIGINAL_XDG_RUNTIME_DIR"] = str(runtime)
             env["XDG_RUNTIME_DIR"] = str(runtime)
@@ -1194,8 +1194,8 @@ print(json.dumps({"status": report["status"], "sessions": report["sessions"],
                 [sys.executable, "-B", str(ROOT / "bin/renorm"), "ls", "--format", "tsv"],
                 env=env, cwd=str(home), capture_output=True, text=True, timeout=60)
             after = {str(path): isolation.tree_snapshot(path)
-                     for path in (layout.config, layout.data, layout.state,
-                                  layout.cache, layout.home) if path.exists()}
+                     for path in (layout.config, layout.data, layout.home / "project",
+                                  layout.state / "renormterm/managed") if path.exists()}
         finally:
             listener.close()
             if server.poll() is None:
@@ -1210,13 +1210,12 @@ print(json.dumps({"status": report["status"], "sessions": report["sessions"],
         lines = [line.split("\t") for line in listing.stdout.splitlines()]
         rows = {parts[0]: parts[1:] for parts in lines[1:] if len(parts) >= 3}
         if rows.get(str(project)) != ["Detached", ""]:
-            return False, f"renorm ls did not use shared direct evidence: {listing.stdout!r}"
-        if marker.exists():
-            return False, "renorm ls executed a managed command"
+            return False, f"renorm ls did not fall back to direct evidence: {listing.stdout!r}"
         if before != after:
-            return False, "renorm ls mutated state while reading direct evidence"
-    return True, ("no-Core standalone activity and renorm ls share direct socket evidence "
-                  "with Manager/Core modules blocked and broken managed tools never executed")
+            return False, "renorm ls mutated config, project or managed records while falling back"
+    return True, ("no-Core standalone activity reads direct socket evidence without commands; "
+                  "renorm ls falls back to direct evidence when managed tools are unavailable "
+                  "without changing config, project or managed records")
 
 
 def _activity_unknown_probe():
@@ -1477,10 +1476,24 @@ def _activity_closed_ui_terminal_probe():
                             or report["unknown"] or not renorm_activity.blocks(report)):
                         return False, f"live private terminal with closed UI not classified: {report}"
                     manager = renorm_manage.Manager(app)
+                    manager.zellij_sessions = lambda: {}
+                    manager.panes = lambda name: []
+                    manager.tmux_available = lambda: True
+                    manager.live = lambda: {
+                        identifier: (False, False, 1, "/dev/null", False)}
                     rows = {row["id"]: row for row in manager.workspaces(all=True)}
-                if ((rows[workspace]["status"], rows[workspace]["active"], rows[workspace]["tasks"])
-                        != ("Closed", True, "1 persistent terminal")):
-                    return False, f"renorm ls did not share terminal activity: {rows[workspace]}"
+                    if ((rows[workspace]["status"], rows[workspace]["active"],
+                         rows[workspace]["tasks"])
+                            != ("Closed", True, "1 persistent terminal")):
+                        return False, f"renorm ls did not use tmux query for terminal count: {rows[workspace]}"
+                    manager.zellij_sessions = lambda: (_ for _ in ()).throw(
+                        RuntimeError("zellij unavailable"))
+                    manager.tmux_available = lambda: False
+                    rows = {row["id"]: row for row in manager.workspaces(all=True)}
+                    if ((rows[workspace]["status"], rows[workspace]["active"],
+                         rows[workspace]["tasks"])
+                            != ("Closed", True, "persistent terminals unavailable")):
+                        return False, f"renorm ls fallback lost live terminal activity: {rows[workspace]}"
                 tmux.close()
                 (sockets / "tmux").unlink()
                 if owner is not None:
@@ -1528,8 +1541,9 @@ def _activity_closed_ui_terminal_probe():
         if (report["status"] != "active" or report["sessions"] != [workspace]
                 or "term" not in report["terminals"] or report["unknown"]):
             return False, f"background scope classification failed: {report}"
-    return True, ("closed-UI live terminal blocks through shared direct evidence, "
-                  "renorm ls shares it, preview resources are covered, and exited/unrelated tmux "
+    return True, ("closed-UI live terminal blocks maintenance through direct evidence; "
+                  "normal tool queries report its terminal count and fallback keeps it visible; "
+                  "preview resources are covered, exited/unrelated tmux stays inactive, "
                   "and background scopes classify independently")
 
 
@@ -1591,15 +1605,18 @@ def _activity_readonly_manager_probe():
                 return False, f"live workspace evidence not classified: {report}"
             if identity.start == "":
                 return False, "manager process identity unavailable"
-            roots = (layout.config, layout.data, layout.state, layout.cache, layout.home)
-            before = {str(path): isolation.tree_snapshot(path) for path in roots if path.exists()}
+            stable = (layout.config, layout.data, home / "project",
+                      state / "managed")
+            before = {str(path): isolation.tree_snapshot(path)
+                      for path in stable if path.exists()}
             status_query = subprocess.run(
                 [sys.executable, "-B", str(ROOT / "bin/renorm"), "manage", "python", "--json"],
                 env=env, cwd=str(home), capture_output=True, text=True, timeout=60)
             list_query = subprocess.run(
                 [sys.executable, "-B", str(ROOT / "bin/renorm"), "ls", "--format", "tsv"],
                 env=env, cwd=str(home), capture_output=True, text=True, timeout=60)
-            after = {str(path): isolation.tree_snapshot(path) for path in roots if path.exists()}
+            after = {str(path): isolation.tree_snapshot(path)
+                     for path in stable if path.exists()}
         finally:
             listener.close()
             if server.poll() is None:
@@ -1627,8 +1644,9 @@ def _activity_readonly_manager_probe():
             for root in set(before) & set(after):
                 if before[root] != after[root]:
                     changed.append(root)
-            return False, f"read-only query or activity mutated state: {changed}"
-    return True, "live activity allows read-only query and renorm ls; Manager record is not activity and state is unchanged"
+            return False, f"read-only query or activity mutated config, project or managed records: {changed}"
+    return True, ("live activity allows read-only query and renorm ls; Manager record is not activity; "
+                  "config, installation data, project files and managed records are unchanged")
 
 def _register_contracts():
     add(
@@ -1975,7 +1993,7 @@ def _register_contracts():
         4,
         "Read-only status/query and opening Manager are allowed while work is active",
         "A protected workspace or persistent terminal is live; user opens Manager or runs read-only query",
-        "No configuration, installation or execution-plan mutation; operation succeeds as a read-only view",
+        "No configuration, installation, execution-plan or project-record mutation; operation succeeds and ephemeral tool caches do not count as managed state",
         evidence="Legacy status/importer read-only commands do not check activity; standalone Manager and manager-not-activity semantics are implemented in step 13.",
         legacy="partial",
         check=_activity_readonly_manager_probe,
@@ -2410,9 +2428,9 @@ def _register_contracts():
         "ACT-INDEPENDENT-OF-CORE-AND-MANAGER",
         "§5.1, §5.2, §8, §16.5",
         4,
-        "Direct activity evidence is shared by maintenance and renorm ls without Core or Manager",
-        "All optional tools and Core removed; only app files, compatible Python/stdlib, platform data readable",
-        "Activity and renorm ls read owned sockets, process/start identity, scopes and backend records directly; preview panes are covered by workspace evidence; zellij/tmux/systemctl absent/corrupt is not activity or unknown",
+        "Maintenance safety uses direct activity evidence without Core/Manager; listing falls back when tools are unavailable",
+        "All optional tools and Core removed or unavailable; only app files, compatible Python/stdlib, platform data readable",
+        "Maintenance activity reads owned sockets, process/start identity, scopes and backend records directly without executing managed tools; normal renorm ls uses read-only Zellij/tmux queries and falls back conservatively when they are unavailable without mutating config/project/managed records",
         evidence="Legacy bin/renorm imports the complete application modules before selecting Python, and maintenance.activity(app) calls app.manager() then legacy Manager/platform methods. Direct socket helpers exist, but no standalone no-Core activity entry.",
         legacy="mismatch",
         check=_activity_independent_probe,
@@ -2434,7 +2452,7 @@ def _register_contracts():
         4,
         "Live persistent terminal protects even when workspace UI is closed",
         "Workspace UI exited; Private tmux terminal still alive; another idle६ unrelated tmux session",
-        "Owned live terminal blocks modifications; unrelated tmux does not; exited terminal/only stale record does not; Preview is covered by workspace/terminal evidence; background scope independently classified",
+        "Owned live terminal blocks modifications; normal tools report live terminal count; fallback keeps live backend visible without tools; unrelated tmux/exited terminal/only stale record does not block; Preview is covered by workspace/terminal evidence; background scope independently classified",
         evidence="Legacy has direct tmux socket check and host integration tests, but final cross-platform evidence without Manager/Core belongs to step 4 and real Ubuntu acceptance to step 5/6.",
         legacy="partial",
         check=_activity_closed_ui_terminal_probe,

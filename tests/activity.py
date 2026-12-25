@@ -420,7 +420,9 @@ class ActivityTests(unittest.TestCase):
         self.assertTrue(report["workspace_states"][name]["terminals"])
         tmux.close()
         (self.sockets / "tmux").unlink()
-        report = renorm_activity.activity(app)
+        with patch.object(renorm_activity, "_linux_scopes",
+                          return_value=(set(), set(), False, False)):
+            report = renorm_activity.activity(app)
         self.assertEqual(report["status"], renorm_activity.INACTIVE, report)
         self.assertEqual(report["terminals"], [])
         self.assertFalse(report["unknown"], report)
@@ -551,7 +553,10 @@ class ActivityTests(unittest.TestCase):
 
         manager_app = self.app()
         manager_app.zellij_env = lambda make=True: {"ZELLIJ_SOCKET_DIR": str(self.sockets)}
-        manager_app.tool_command = lambda name: (_ for _ in ()).throw(AssertionError(name))
+        manager_app.zellij = lambda *args, **options: (_ for _ in ()).throw(
+            RuntimeError("zellij is unavailable"))
+        manager_app.tool_command = lambda name: (_ for _ in ()).throw(
+            RuntimeError(name + " is unavailable"))
         rows = {row["id"]: row for row in renorm_manage.Manager(manager_app).workspaces(all=True)}
         self.assertEqual(rows[name]["status"], "Unknown")
         self.assertTrue(rows[name]["active"])
@@ -613,10 +618,13 @@ class ActivityTests(unittest.TestCase):
         self.assertTrue(identity.start)
         self.assertEqual(renorm_activity.activity_message(report), "")
 
-    def test_workspace_listing_uses_shared_direct_evidence_without_core_tools(self):
+    def test_workspace_listing_falls_back_to_direct_evidence_without_tools(self):
         app = self.app()
         app.zellij_env = lambda make=True: {"ZELLIJ_SOCKET_DIR": str(self.sockets)}
-        app.tool_command = lambda name: (_ for _ in ()).throw(AssertionError(name))
+        app.zellij = lambda *args, **options: (_ for _ in ()).throw(
+            RuntimeError("zellij is unavailable"))
+        app.tool_command = lambda name: (_ for _ in ()).throw(
+            RuntimeError(name + " is unavailable"))
         app.SHELL_BASELINE = "RENORM_SHELL_BASELINE"
         app.shell_baseline = lambda: "{}"
         app.terminal_env = lambda: {"PATH": os.environ.get("PATH", "")}
@@ -648,7 +656,10 @@ class ActivityTests(unittest.TestCase):
     def test_workspace_listing_reports_detached_without_live_clients(self):
         app = self.app()
         app.zellij_env = lambda make=True: {"ZELLIJ_SOCKET_DIR": str(self.sockets)}
-        app.tool_command = lambda name: (_ for _ in ()).throw(AssertionError(name))
+        app.zellij = lambda *args, **options: (_ for _ in ()).throw(
+            RuntimeError("zellij is unavailable"))
+        app.tool_command = lambda name: (_ for _ in ()).throw(
+            RuntimeError(name + " is unavailable"))
         name, path = self.workspace("detached")
         self.write_index({name: {"path": str(path)}})
         live = self.zellij_socket(name)
@@ -659,10 +670,13 @@ class ActivityTests(unittest.TestCase):
         row = {item["id"]: item for item in manager.workspaces(all=True)}[name]
         self.assertEqual((row["status"], row["active"]), ("Closed", False))
 
-    def test_workspace_listing_tracks_live_dead_and_unknown_persistent_terminals(self):
+    def test_workspace_listing_fallback_tracks_terminal_backend_and_unknown_state(self):
         app = self.app(MANAGED=True)
         app.zellij_env = lambda make=True: {"ZELLIJ_SOCKET_DIR": str(self.sockets)}
-        app.tool_command = lambda name: (_ for _ in ()).throw(AssertionError(name))
+        app.zellij = lambda *args, **options: (_ for _ in ()).throw(
+            RuntimeError("zellij is unavailable"))
+        app.tool_command = lambda name: (_ for _ in ()).throw(
+            RuntimeError(name + " is unavailable"))
         name, path = self.workspace("closed-terminal")
         identifier = "a" * 32
         self.write_index({name: {"path": str(path), "closed": True}},
@@ -678,12 +692,12 @@ class ActivityTests(unittest.TestCase):
                           return_value=(set(), set(), True, False)):
             row = {item["id"]: item for item in manager.workspaces(all=True)}[name]
         self.assertEqual((row["status"], row["active"], row["tasks"]),
-                         ("Closed", False, "persistent terminals unavailable"))
+                         ("Closed", True, "persistent terminals unavailable"))
         with patch.object(renorm_activity, "_linux_scopes",
                           return_value=(set(), {identifier}, True, False)):
             row = {item["id"]: item for item in manager.workspaces(all=True)}[name]
         self.assertEqual((row["status"], row["active"], row["tasks"]),
-                         ("Closed", True, "1 persistent terminal"))
+                         ("Closed", True, "persistent terminals unavailable"))
         tmux.close()
         (self.sockets / "tmux").unlink()
         with patch.object(renorm_activity, "_linux_scopes",
@@ -691,6 +705,14 @@ class ActivityTests(unittest.TestCase):
             row = {item["id"]: item for item in manager.workspaces(all=True)}[name]
         self.assertEqual((row["status"], row["active"], row["tasks"]),
                          ("Closed", False, "persistent terminals unavailable"))
+        tmux_path = self.sockets / "tmux"
+        tmux_path.write_text("not a socket")
+        try:
+            row = {item["id"]: item for item in manager.workspaces(all=True)}[name]
+        finally:
+            tmux_path.unlink()
+        self.assertEqual((row["status"], row["active"], row["tasks"]),
+                         ("Unknown", True, "persistent terminal state unverified"))
 
     def test_linux_scope_classification_integrates_with_activity(self):
         name, _path = self.workspace("scoped")

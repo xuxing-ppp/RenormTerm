@@ -421,14 +421,22 @@ installer-created startup file only when it contains no user content.
 | Unknown | The UI or its clients could not be verified. |
 
 `renorm ls` lists projects with a live workspace or persistent terminals;
-`--all` also lists retained inactive projects. Unverifiable owned runtime
-state is shown as Unknown and also blocks maintenance; a closed UI with a live
-persistent terminal stays visible. Listing and maintenance share direct owned
-socket, verified process identity and platform scope evidence without executing
-Core tools. Preview panes live inside the workspace session and are covered by
-workspace and persistent-terminal evidence. The Tasks column reports the number
-of live persistent terminals, or that the persistent backend is unavailable or
-unverified. It does not classify terminal activity.
+`--all` also lists retained inactive projects. Normal status queries reuse
+Zellij's read-only session/pane/client queries for workspace status and tmux's
+read-only session query for the Tasks count. Stale terminal records are filtered
+out of the count without modifying the project index. If those tools are
+unavailable or cannot answer, listing falls back to conservative owned
+socket/process/scope evidence and reports unavailable or unverified state with
+known live activity kept visible.
+
+Maintenance safety is independent of Core and normal status tools: it reads
+owned sockets, verified process identity, boot/owner records and platform scopes
+directly without executing Zellij, tmux or systemctl. Unverifiable owned runtime
+state is shown as Unknown and blocks maintenance; a closed UI with a live
+persistent terminal stays visible. Preview panes live inside the workspace
+session and are covered by workspace and persistent-terminal evidence. The Tasks
+column reports the number of live persistent terminals, or that the persistent
+backend is unavailable or unverified. It does not classify terminal activity.
 
 The last explicit Close saves file and temporary terminal tabs, splits and
 focus, keeps persistent terminals running, and closes the UI. Stop terminates
