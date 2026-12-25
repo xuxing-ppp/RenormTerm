@@ -1018,5 +1018,36 @@ class UpgradeTests(UpgradeBase):
             shutil.rmtree(prepared["temporary"], ignore_errors=True)
 
 
+    def test_manager_upgrade_review_shows_added_core_as_additional_in_primary_content(self):
+        import renorm_manager
+
+        config = renorm_config.Catalog(ROOT).default_config()
+        for name in config["dependencies"]["providers"]:
+            config["dependencies"]["providers"][name] = "shared"
+        config["dependencies"]["providers"]["shfmt"] = "private"
+        self.install_active(config=config, records=())
+        catalog = json.loads((ROOT / "deps/catalog.json").read_text())
+        catalog["core"].append("shfmt")
+        source, target_meta = self.target_artifact(overrides={
+            "deps/catalog.json": (json.dumps(catalog, indent=2) + "\n").encode(),
+        }, version="0.3.1")
+        archive = self.archive_target(source, target_meta, name="added-core.tar.gz")
+        prepared = renorm_manager.prepare_upgrade(self.app, str(archive))
+        try:
+            plan = prepared["plan"]
+            self.assertEqual(plan["blockers"], [], plan["blockers"])
+            item = next(item for item in plan["additional"] if item["name"] == "shfmt")
+            self.assertEqual(item["type"], "upgrade-core")
+            lines = renorm_manager.operation_review_lines(plan)
+            text = "\n".join(line for _role, line in lines)
+            self.assertEqual(text, installer.format_plan(plan))
+            self.assertIn("Additional Installations:", text)
+            self.assertIn("shfmt@v3.15.0", text)
+            self.assertIn("type=upgrade-added Core installation", text)
+            self.assertIn("Upgrade restores it to guarantee Core availability", text)
+            self.assertIn("chain: shfmt", text)
+        finally:
+            shutil.rmtree(prepared["temporary"], ignore_errors=True)
+
 if __name__ == "__main__":
     unittest.main()
