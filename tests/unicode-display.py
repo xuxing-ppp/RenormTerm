@@ -436,7 +436,7 @@ def _utf8_locale():
         ).stdout.splitlines())
     except (OSError, subprocess.SubprocessError):
         available = set()
-    for candidate in ("C.UTF-8", "en_US.UTF-8", "UTF-8"):
+    for candidate in ("C.UTF-8", "C.utf8", "en_US.UTF-8", "en_US.utf8", "UTF-8"):
         if candidate in available:
             return candidate
     return os.environ.get("LC_ALL") or os.environ.get("LANG") or "C.UTF-8"

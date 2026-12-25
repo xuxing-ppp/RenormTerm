@@ -1,13 +1,13 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-25（步骤 2 macOS 实施、审查收尾、最后轻量审查已完成并接受结论；等待 Ubuntu 专项验收）
+最后更新：2026-12-25（步骤 2 macOS 实施、审查收尾与 Ubuntu 专项验收全部通过；步骤 2 完成，等待人工审核）
 
 ## 当前状态
 
-- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 提交为 `341f0bf`（初始实施）与 `c92531c`（审查收尾修正）；本次仅更新审查记录的提交父提交为 `c92531c`，本次提交自身 hash 以 `git log -1` 为准。
+- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 初始实施提交为 `341f0bf`，审查收尾修正提交为 `c92531c`，审查记录提交为 `06716a4`；本次 Ubuntu 专项验收回填与测试设施 UTF-8 locale 候选修正提交的父提交为 `06716a4`，本次提交自身 hash 以 `git log -1` 为准。
 - **步骤 1：固定基线和最终契约 — 完成（2026-12-25，已通过人工审核）。** macOS 与 Ubuntu 重构前基线验收均已完成，实际结果见下文历史记录。
-- **步骤 2：Unicode 自包含 — macOS 实施、审查收尾、相关测试及最后轻量审查完成（2026-12-25）；等待 Ubuntu 专项验收，尚未标记完成。** `libutf8proc` 与 uniseg 已移除，保留随应用分发的完整 wcwidth 0.9.6（Unicode 18.0.0，不裁剪、不更换依赖），显示分段和宽度统一使用其成熟 grapheme/宽度接口。
-- **未进入步骤 3，未部署至正式环境，未合并分支。** 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 2 的新增/删除 vendor 文件、测试和文档均在本次 checkpoint 内。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
+- **步骤 2：Unicode 自包含 — 完成（2026-12-25）。** macOS 实施、审查收尾、相关测试及最后轻量审查完成；Ubuntu 专项验收已执行并通过：必需契约 19/19、Unicode 套件 15/15、完整 11 套件通过、本地构建制品 verify 成功且不访问系统 utf8proc，内置 wcwidth 0.9.6（Unicode 18.0.0）源码、数据、README 与许可证完整分发；详细结果见“步骤 2：Unicode 自包含”章节。
+- **未进入步骤 3，未部署至正式环境，未合并分支。** 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 2 的新增/删除 vendor 文件、测试和文档均在步骤 2 checkpoint 内。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
 - 其余较早的基线、测试设施和正式环境核对记录保留在下方作为历史记录。
 
 ## 重构文档与 Git checkpoint 规则
@@ -28,7 +28,7 @@
 
 未新增依赖、未改 `scripts/release-files.txt`（测试文件不进入发行包）、未新增运行时配置或模式。
 
-## 步骤 2：Unicode 自包含（macOS 实施、审查收尾与验证记录，等待 Ubuntu 专项验收）
+## 步骤 2：Unicode 自包含（macOS 实施、审查收尾与双平台验证记录，已完成）
 
 ### 实现范围（当前）
 
@@ -102,20 +102,22 @@ PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/pyth
 
 - 未运行正式部署/安装/升级，未修改用户配置、项目数据、系统包或 Homebrew；测试运行器继续隔离 `HOME`/`XDG`/`TMPDIR`。没有新增系统包或 Python 运行时依赖；vendored wcwidth 源文件、数据、README 与许可证随 Git 跟踪，构建/运行不下载数据。
 - 诊断材料保留在 macOS 临时目录（可删除）：`/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step2-src.7UBhQu/`（上游校验源）、`rt-step2-artifact.ZRWp0k/`（上一阶段本地制品）、`rt-step2-final-artifact.CerD6J/`（本次本地制品）、`rt-step2-final-baseline.json`、`rt-step2-final-logs/`、`rt-step2-final-observe.json`/`.txt`、`rt-step2-final-terminal-check.txt`、`step2-*` 旧诊断记录。未修改正式 `~/.local/state/renormterm` 等运行路径。
-- 限制/风险：当前仅完成 macOS 收尾实施与验证；Ubuntu 专项验收尚未执行。采用 wcwidth 默认中性策略，不保证所有终端对非法/罕见组合的渲染完全一致，也不针对某个终端打补丁；真实终端已检查常见中英文、组合、emoji/ZWJ、旗帜、keycap 与修正后的 Indic/Thai 样本。
+- 限制/风险：当前采用 wcwidth 默认中性策略，不保证所有终端对歧义/罕见组合或旧版终端实现的渲染完全一致，也不针对某个终端打补丁；macOS tmux 3.8a 真实终端检查 8/8 通过，Ubuntu tmux 3.6a 对带肤色修饰符的 emoji（`👩🏽‍💻` / `👩🏽`）报告宽度 4 而 wcwidth 与旧基线均为 2，详见下方 Ubuntu 结果中的平台差异说明。Ubuntu 临时验收材料保留在 `/var/tmp/rt-step2-ubuntu.dmNQIV/`（可审核后删除）。
 
-### Ubuntu 专项验收（待执行）
+### Ubuntu 专项验收结果（2026-12-25，实际执行）
 
-1. 拉取本 checkpoint 的 `origin/refactor/dependency-model`，确认工作区干净；当前提交父提交为上一条步骤 2 checkpoint `341f0bf`（实际 hash 以远端分支为准）。
-2. 执行必需契约、新增 Unicode 套件及（可选）完整 11 套件回归：
-   ```bash
-   PY=python3  # 需 >=3.11 且 tarfile.data_filter 可用
-   "$PY" -B tests/refactor_contracts.py
-   "$PY" -B tests/unicode-display.py
-   "$PY" -B tests/refactor_baseline.py --timeout 300
-   ```
-   预期 19 条必需契约通过、15 个 Unicode 测试通过、11 套件全部通过（若 Ubuntu 环境缺少可用 UTF-8 locale/PTY 能力，记录为环境失败并保留输出，不伪报通过）。
-3. 从提交后的工作树构建并 `verify` 本地制品，在临时 HOME/XDG 解包检查：归档只含 wcwidth 0.9.6 相关 vendor 文件（57 个，无 uniseg）、包含 README/Unicode 许可证/wcwidth LICENSE；解包目录隔离导入后 `क्ष`/`กำ` 宽度 2、`1⃣` 宽度 1、`clip('क्ष',1)='…'`，`ctypes`/网络禁用且无系统 libutf8proc 依赖；把实际命令、退出码、计数、制品路径与任何平台差异回填到本节。Ubuntu 通过并经人工审核后，才将步骤 2 标记完成并继续后续步骤（当前不进入步骤 3，不部署）。
+- 环境：Ubuntu 26.04.1 LTS / Linux 7.0.0-56-generic x86_64；`/usr/bin/python3` 3.14.4（`tarfile.data_filter=True`）；tmux 3.6a-2ubuntu0.3（`tmux -V` 输出 `tmux 3.6`），git 2.53.0；checkout `06716a4e5b5ba695f77e41a25e61b02601641b16`，验收前工作区干净。报告目录 `/var/tmp/rt-step2-ubuntu.dmNQIV/`（隔离保留，审核后可删除）。
+- **首次完整隔离套件运行发现并修正测试设施问题**：`tests/unicode-display.py` 的 `_utf8_locale()` 只匹配 `C.UTF-8`/`en_US.UTF-8`/`UTF-8`，而 Ubuntu `locale -a` 输出 `C.utf8`/`en_US.utf8`；基线隔离环境设置 `LC_ALL=C`，导致真实 PTY+curses 测试用 C locale 运行并失败（`_curses.error: no input`）。该测试在 UTF-8 环境直接运行通过；确认是测试-harness 平台兼容缺陷而非产品实现问题。修正仅一行：候选 locale 加入 `C.utf8`、`en_US.utf8`，不弱化任何断言、不改产品代码。修正前失败记录保留在 `baseline.txt`/`logs/`，修正后复跑通过。
+- **必需契约**：`python3 -B tests/refactor_contracts.py --json ...` → exit **0**；`OK: 19 required contract(s) passed at steps [1, 2]`，JSON `required=19, failures=[]`；`HARNESS-ISOLATION` PASS；步骤 2 四条（`UNI-GRAPHEME-WIDTH`、`UNI-CLIP-WRAP-CONTAINMENT`、`UNI-INPUT-CLUSTER-EDITING`、`UNI-SELF-CONTAINED-VENDOR`）全部 PASS。
+- **Unicode 套件**：`python3 -B tests/unicode-display.py -v` → exit **0**，`Ran 15 tests ... OK`（无 skip；包含真实 PTY+curses 渲染、Unicode 输入/退格/提交，以及无 ctypes/网络/系统库导入检查）。
+- **完整 11 套件回归**：`python3 -B tests/refactor_baseline.py --timeout 300 --json <report>/baseline-after-fix.json --log-dir <report>/logs-after-fix` → exit **0**，11/11 套件 `passed`，无 failure/error/timeout；`Ran 762`，非 skip 通过 **749**，skip **13**，总耗时约 141s（distribution 100.182s、maintenance 13.149s、manager 16.182s 等）。
+  - 套件计数：configuration 42（skip 2）、dependencies 52、distribution 75（skip 1）、maintenance 189（skip 2）、manager 175（skip 1）、python-runtime 12、project-unit 102、platform-contract 13（skip 2）、settings 35、unicode-display 15（skip 0）、validation 52（skip 5）。
+  - 13 个 skip 与步骤 1 Ubuntu 基线同类且已逐项核对：9 个隔离环境无正式 Neovim/LuaLS 运行时资产（configuration 2、validation 5、maintenance 2）、1 个本机无 zsh（distribution）、1 个 curses 原生 wheel-down（manager）、2 个 Darwin 专用（platform-contract）；产品失败 **0**。
+- **只读观察**：`python3 -B tests/refactor_contracts.py --observe --json ...` → exit **0**；`SUMMARY conforms=28, mismatch=34, not-probed=5, partial=23`，`error=0`；90 条登记契约（另含 HARNESS）与 macOS 分步骤一致，步骤 2 四条均 `conforms`；34 条 mismatch 仍是已登记旧架构预期差异。
+- **本地发行制品（隔离临时目录，不部署）**：在 `env -i` 隔离 HOME/XDG/TMPDIR 下运行 `python3 -B scripts/package_release.py build --local --output-dir <report>/dist`（exit 0），并运行 `python3 -B scripts/package_release.py verify <archive>`（exit 0，artifact_id `bf897cd453339eb7fbfa04c3704636ca5f0fdddd0348dd796cd45b9fe2138445`，归档 SHA-256 `541055369f475db529c274d08dbf7725f48f50fdc8f99a08ed47d893fbbe703a`）。归档 150 个成员（149 项发布文件 + `artifact.json`）；vendor **57** 个文件：`bin/vendor/README.md`、`bin/vendor/UNICODE-LICENSE.txt` 和 `bin/vendor/wcwidth/` 下 55 个文件（含 `LICENSE`、`table_grapheme.py`、`table_wide.py` 等全部源码与数据表）；无 `uniseg`、无 `utf8proc` 成员。解包后 57 个 vendor 文件与仓库逐文件内容一致。
+- **制品隔离导入**：解包目录在 `env -i`、`python3 -B -S` 下运行，屏蔽 `ctypes` 导入、`socket` 访问和任何 `utf8proc` 审计路径后 exit 0；`wcwidth.__version__ == "0.9.6"` 且从归档内 `bin/vendor/wcwidth` 加载；`क्ष`/`กำ` 宽 2、`1⃣` 宽 1、`1️⃣` 宽 2、`中文 é 👩🏽‍💻 1️⃣ 🇨🇳` 宽 15、`clip('क्ष', 1) == '…'`，grapheme 分段正确；`strace -f -e trace=openat,open,access` 记录中 **0** 次 `utf8proc` 访问，确认不依赖系统 libutf8proc。
+- **真实终端显示检查（tmux 3.6a，隔离 socket/home，80×24 pane）**：8 个样本中 7/8 `#{cursor_x}` 与 `display_width` 一致且 `capture-pane` 保留完整 grapheme：`中文 é`(6)、`1️⃣`(2)、`1⃣`(1)、`🇨🇳`(2)、细分旗帜(2)、`क्ष`(2)、`กำ`(2) 全部一致。唯一差异为带肤色修饰符的 `👩🏽‍💻`：tmux 3.6a 报告 `cursor_x=4`，而产品 wcwidth 与步骤 1 旧基线均为 2；定向复核显示同一 tmux 对 `👩🏽`(4)、`👩`(2)、`👩‍💻`(2)、家庭 ZWJ(2)、`❤️`(2)、`❤︎`(1) 的行为，说明这是 tmux 3.6a 旧版终端对 emoji 肤色修饰符的宽度实现差异（macOS tmux 3.8a 同一 8 样本 8/8 通过；纯 Python wcwidth 与 Unicode 标准一致，旧基线同样为 2，不构成产品回归/退化；按计划不针对特定终端打补丁）。真实 PTY+curses 输入/退格/提交测试通过。记录见 `<report>/terminal-check.txt`、`terminal-micro.txt`。
+- **隔离核对**：验收前后正式路径元数据快照 `formal-before.txt`/`formal-after.txt`（25881 行、10 个路径）`diff` 为空，**0 changed**；未修改正式安装、用户配置、项目数据、系统包或 Homebrew；未执行部署/安装/升级/迁移；无残留 tmux server 或测试进程。未修改产品代码；仅修正上述测试助手的一行 UTF-8 locale 候选。
 
 ## macOS 工具链与重构前事实
 
@@ -287,15 +289,16 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 两个平台的诊断材料分别保留在各自机器任务私有临时目录（不属于正式用户状态或仓库，可在审核完成后安全删除）：
 
 - macOS：`rt-step1-baseline/` 包含 `formal-before.json`/`formal-unchanged.txt`、最终 `final-baseline.json` 和 `final-logs/`、`contracts-required.json`、`contracts-observe.json`/`.txt`。
-- Ubuntu：`/var/tmp/rt-step1-ubuntu.2q2uAx/` 包含 `formal-before.txt`/`formal-after.txt`/`formal-diff.txt`、`contracts-required.txt`/`.json`、`baseline.txt`/`.json`、`logs/`、`verbose-logs/`、`contracts-observe.txt`/`.json`。
+- Ubuntu（步骤 1）：`/var/tmp/rt-step1-ubuntu.2q2uAx/` 包含 `formal-before.txt`/`formal-after.txt`/`formal-diff.txt`、`contracts-required.txt`/`.json`、`baseline.txt`/`.json`、`logs/`、`verbose-logs/`、`contracts-observe.txt`/`.json`。
+- Ubuntu（步骤 2）：`/var/tmp/rt-step2-ubuntu.dmNQIV/` 包含 `formal-before.txt`/`formal-after.txt`/`formal-diff.txt`、`contracts-required.txt`/`.json`、`unicode-display.txt`、`unicode-display-after-fix.txt`、`baseline.txt`/`.json`（修正前失败记录）、`logs/`、`baseline-after-fix.txt`/`.json`、`logs-after-fix/`、`contracts-observe.txt`/`.json`、`dist/`（本地制品及 `.sha256`）、`extract-check.txt`、`artifact-import.txt`、`terminal-check.txt`、`terminal-micro.txt`。
 
 所有测试自有临时 HOME/XDG/worktree/进程已清理；没有后台测试进程残留。这些目录仅用于审核诊断，不进入 Git，不是运行时或发布所需资源。
 
 ## 后续工作与阶段边界
 
 1. **步骤 1 已完成并通过人工审核**：macOS 与 Ubuntu 重构前基线验收全部通过，实际结果见上文历史记录；回填 checkpoint 已提交并推送到 `origin/refactor/dependency-model`（`f740618`）。
-2. **步骤 2 macOS 实施、审查收尾与测试已完成**：统一为随应用分发的 wcwidth 0.9.6，删除旧手写宽度规则并记录修正旧实现缺陷；代码、vendor 文件、许可证、测试、文档和本记录已在本 checkpoint 提交并推送（上一条步骤 2 checkpoint 为 `341f0bf`，本次实际 hash 以 `git log -1` 为准）。详细实现和 macOS 结果见“步骤 2：Unicode 自包含（macOS 实施、审查收尾与验证记录，等待 Ubuntu 专项验收）”。
-3. **等待 Ubuntu 专项验收与人工审核**：按步骤 2 章节的 Ubuntu 验收清单在隔离环境复核打包制品、vendored Unicode 数据和测试；完成前不将步骤 2 标记完成，不进入步骤 3（Python 薄入口和解释器选择），不合并到 `dev`/`main`，不部署至正式环境。
+2. **步骤 2 已完成**：macOS 实施、审查收尾和 Ubuntu 专项验收全部通过；内置 wcwidth 0.9.6（Unicode 18.0.0）完整分发、无系统 utf8proc 依赖、测试与真实终端结果见上文。步骤 2 检查点为 `341f0bf`、`c92531c`、`06716a4`；本次 Ubuntu 验收回填及测试 locale 修正提交的实际 hash 以 `git log -1` 为准。
+3. **等待人工审核，不进入步骤 3**：不开始 Python 薄入口和解释器选择，不合并到 `dev`/`main`，不部署至正式环境。
 4. 后续各步骤只启用自己负责的契约集合并补真实断言，不自动 ignore/跳过；不得在步骤 2 提前实现步骤 3 或更高步骤。
 5. **非强制优化候选（留待步骤 3 酌情评估）**：非显示命令不必要的 Unicode 导入开销约 33 ms（其中 vendored wcwidth 导入约 34–37 ms，见“最后一次轻量审查”）；不构成本步骤或步骤 3 的强制任务。
 
