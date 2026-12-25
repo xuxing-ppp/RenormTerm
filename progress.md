@@ -1,13 +1,13 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-25（步骤 3 macOS 启动性能优化、契约修订与完整隔离验收完成，等待 Ubuntu 专项验收；尚未标记完成）
+最后更新：2026-12-25（步骤 3 macOS 启动性能优化、契约修订与双平台专项验收完成；等待人工审核）
 
 ## 当前状态
 
-- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 初始实施提交为 `341f0bf`，审查收尾修正提交为 `c92531c`，审查记录提交为 `06716a4`，Ubuntu 验收提交为 `6e870ed`。步骤 3 初次 macOS 实现提交为 `65ccd0c`，进度回填提交为 `a236ea5`；本次启动性能修正与修订文档提交为 `b97ce78`（`b97ce78c70f968e6523143b5b8a85d467902379e`），单探针模式统一整理提交为 `831f74d`（`831f74db5880b046196dc6c011371a496f3f3e23`）；本回填提交仅记录最终进度与结果，Ubuntu 专项验收仍待执行。
+- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 初始实施提交为 `341f0bf`，审查收尾修正提交为 `c92531c`，审查记录提交为 `06716a4`，Ubuntu 验收提交为 `6e870ed`。步骤 3 初次 macOS 实现提交为 `65ccd0c`，进度回填提交为 `a236ea5`；启动性能修正与修订文档提交为 `b97ce78`（`b97ce78c70f968e6523143b5b8a85d467902379e`），单探针模式统一整理提交为 `831f74d`（`831f74db5880b046196dc6c011371a496f3f3e23`），最终性能结果记录提交为 `d5d6d22`；本次 Ubuntu 专项验收与进度回填提交自身 hash 以 `git log -1` 为准。
 - **步骤 1：固定基线和最终契约 — 完成（2026-12-25，已通过人工审核）。** macOS 与 Ubuntu 重构前基线验收均已完成，实际结果见下文历史记录。
 - **步骤 2：Unicode 自包含 — 完成（2026-12-25）。** macOS 实施、审查收尾、相关测试及最后轻量审查完成；Ubuntu 专项验收已执行并通过：必需契约 19/19、Unicode 套件 15/15、完整 11 套件通过、本地构建制品 verify 成功且不访问系统 utf8proc，内置 wcwidth 0.9.6（Unicode 18.0.0）源码、数据、README 与许可证完整分发；详细结果见“步骤 2：Unicode 自包含”章节。
-- **步骤 3：Python 薄入口与解释器选择 — macOS 实施、启动性能优化与隔离验收完成，等待 Ubuntu 专项验收（尚未标记完成）。** `bin/renorm` 旧语法薄入口先选择并验证兼容解释器，再加载 `bin/renorm_app.py` 完整应用；运行时采用重构前的轻量能力探测，源码语法兼容性由开发测试和发行构建校验；Auto 普通启动按优先级惰性探测候选，Manager/状态保留完整枚举；Auto、Explicit、`RENORM_PYTHON`、维护替代边界、工作区子进程解释器和部署清单移除均完成；macOS 必需契约 27/27、11 套件 11/11、只读观察 `error=0`，详见下文步骤 3 章节及保留报告。
+- **步骤 3：Python 薄入口与解释器选择 — 完成（2026-12-25，等待人工审核）。** `bin/renorm` 旧语法薄入口先选择并验证兼容解释器，再加载 `bin/renorm_app.py` 完整应用；运行时采用重构前的轻量能力探测，源码语法兼容性由开发测试和发行构建校验；Auto 普通启动按优先级惰性探测候选，Manager/状态保留完整枚举；Auto、Explicit、`RENORM_PYTHON`、维护替代边界、工作区子进程解释器和部署清单移除均完成；macOS 必需契约 27/27、11 套件 11/11、只读观察 `error=0`；Ubuntu 必需契约 27/27、python-runtime 23/23、完整 11 套件 11/11（Ran 774，非 skip 761，skip 13）、只读观察 `error=0`，并完成本地制品隔离构建/校验、安装后入口/符号链接、真实解释器路径、Auto/Explicit/`RENORM_PYTHON`、维护替代及清单字段验证，详见下文步骤 3 章节及保留报告。
 - **未进入步骤 4，未部署至正式环境，未合并分支。** 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 3 新增/修改文件、完整应用拆分文件、测试和文档均在步骤 3 提交内。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
 - 其余较早的基线、测试设施和正式环境核对记录保留在下方作为历史记录。
 
@@ -120,7 +120,7 @@ PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/pyth
 - **真实终端显示检查（tmux 3.6a，隔离 socket/home，80×24 pane）**：8 个样本中 7/8 `#{cursor_x}` 与 `display_width` 一致且 `capture-pane` 保留完整 grapheme：`中文 é`(6)、`1️⃣`(2)、`1⃣`(1)、`🇨🇳`(2)、细分旗帜(2)、`क्ष`(2)、`กำ`(2) 全部一致。唯一差异为带肤色修饰符的 `👩🏽‍💻`：tmux 3.6a 报告 `cursor_x=4`，而产品 wcwidth 与步骤 1 旧基线均为 2；定向复核显示同一 tmux 对 `👩🏽`(4)、`👩`(2)、`👩‍💻`(2)、家庭 ZWJ(2)、`❤️`(2)、`❤︎`(1) 的行为，说明这是 tmux 3.6a 旧版终端对 emoji 肤色修饰符的宽度实现差异（macOS tmux 3.8a 同一 8 样本 8/8 通过；纯 Python wcwidth 与 Unicode 标准一致，旧基线同样为 2，不构成产品回归/退化；按计划不针对特定终端打补丁）。真实 PTY+curses 输入/退格/提交测试通过。记录见 `<report>/terminal-check.txt`、`terminal-micro.txt`。
 - **隔离核对**：验收前后正式路径元数据快照 `formal-before.txt`/`formal-after.txt`（25881 行、10 个路径）`diff` 为空，**0 changed**；未修改正式安装、用户配置、项目数据、系统包或 Homebrew；未执行部署/安装/升级/迁移；无残留 tmux server 或测试进程。未修改产品代码；仅修正上述测试助手的一行 UTF-8 locale 候选。
 
-## 步骤 3：Python 薄入口与解释器选择（macOS 实施、性能优化与隔离验收完成，等待 Ubuntu 专项验收）
+## 步骤 3：Python 薄入口与解释器选择（macOS 实施、性能优化与双平台专项验收完成）
 
 ### 实现范围
 
@@ -188,11 +188,39 @@ PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/pyth
 - **本地打包制品构建与隔离验收（macOS，临时目录，不部署）**：在 `env -i` 隔离 HOME/XDG/TMPDIR 下执行 `package_release.py build --local --output-dir <report>/isolated-build/dist` 与 `package_release.py verify <archive>`，均 exit 0；归档 `renormterm-local-0a78d45498901d1d87071339a04ccb76219cd94331e6bb7e486e980b4999b5f4.tar.gz`，artifact_id `0a78d45498901d1d87071339a04ccb76219cd94331e6bb7e486e980b4999b5f4`，SHA-256 `edca0144e5d394bfad9073bd41a6897f33dd65f118ff7effc93e5c4d0685e31b`，151 个成员（150 项发行文件 + `artifact.json`）。解包到隔离目录后复验：安装后入口符号链接 `$HOME/.local/bin/renorm` 直接 `--help` exit 0 且不写配置/清单；真实旧系统 `/usr/bin/python3` 3.9.6 运行解包制品入口选择 uv 3.12.16 后 `--help` exit 0；无效 `RENORM_PYTHON` 在加载应用前 exit 1（`RENORM_PYTHON` 在 stderr，无帮助输出）。Explicit/维护替代、清单字段与子解释器边界在完整回归和契约中覆盖。
 - **正式环境未修改**：验收前后对 `~/.config/renormterm`、`~/.local/state/renormterm`、`~/.local/share/renormterm*`、`~/.local/bin/renorm`、`~/.bashrc`、`~/.zshrc`、`~/.profile`、`~/.local/state/nvim` 等 10 个路径及子树生成元数据/内容快照（`<report>/formal-before.txt.gz` / `formal-after.txt.gz`，各 348,983 行），`diff` 为空：**0 changed**；未部署、未安装/修改系统软件、未执行正式升级或迁移。
 
+### Ubuntu 专项验收结果（2026-12-25，实际执行）
+
+- **环境**：Ubuntu 26.04.1 LTS / Linux 7.0.0-56-generic x86_64；`/usr/bin/python3` 为 Python **3.14.4**（`tarfile.data_filter=True`），git 2.53.0，bash 5.3.9，tmux 3.6，nvim 0.11.6；本机无 zsh。验收检出 `d5d6d22043a6aa081ab1c26075d88530e8e431e4`，开始/结束时工作区干净。报告目录：`/var/tmp/rt-step3-ubuntu.Bv3qXl/`（隔离保留，可审核后删除）。
+- **执行命令**（均使用 `/usr/bin/python3 -B` 和隔离测试环境）：
+
+```bash
+PY=/usr/bin/python3
+"$PY" -B tests/refactor_contracts.py --json <report>/contracts-required.json
+"$PY" -B tests/python-runtime.py -v
+"$PY" -B tests/refactor_baseline.py --timeout 300 --json <report>/baseline.json --log-dir <report>/logs
+"$PY" -B tests/refactor_contracts.py --observe --json <report>/contracts-observe.json
+```
+
+- **必需契约（步骤 1–3）**：exit **0**，`OK: 27 required contract(s) passed at steps [1, 2, 3]`；步骤 3 八条契约（薄入口旧语法、单一轻量能力探针、Auto 惰性选择与 Manager 完整枚举、Auto 不持久化、`RENORM_PYTHON`、Explicit 维护替代、清单无 Python 选择、工作区/终端子解释器）全部 PASS。
+- **聚焦 Python 运行时套件**：exit **0**，`Ran 23 tests ... OK`；覆盖轻量探针不编译源码、发行源码语法校验拒绝坏语法及 Python 3.12 `type` 语句、Auto 只完整探测选中候选、Manager 枚举全部候选、Auto/Explicit/`RENORM_PYTHON` 边界、维护替代、清单遗留字段忽略及子进程解释器。
+- **完整 11 套件回归**：exit **0**，**11/11 passed**，`Ran 774`，非 skip 通过 **761**，skip **13**，总耗时约 **175.2s**；无 failure/error/timeout。其中 `distribution` 运行 76（新增的发行构建拒绝高于最低 Python 语法源码测试在 Python 3.14 环境通过），其余计数：configuration 42（skip 2）、dependencies 52、maintenance 189（skip 2）、manager 175（skip 1）、python-runtime 23、project-unit 102、platform-contract 13（skip 2）、settings 35、unicode-display 15、validation 52（skip 5）。13 个 skip 与步骤 2 Ubuntu 相同且均属环境/平台边界：9 个隔离环境无正式 Neovim/LuaLS 运行时资产、1 个无 zsh、1 个 curses 原生 wheel-down、2 个 Darwin 专用；产品失败 **0**。
+- **只读全量观察**：exit **0**，`SUMMARY conforms=36, mismatch=34, not-probed=5, partial=23`，`error=0`；登记总数 **98**，步骤 3 八条全部 conforms；34 条 mismatch 仍是已登记旧架构预期差异。
+- **隔离本地制品构建与校验**：在 `env -i` 隔离 HOME/XDG/TMPDIR（PATH 仅 `/usr/bin:/bin`）下运行 `package_release.py build --local --output-dir <report>/dist` 和 `package_release.py verify <archive>`，均 exit **0**；本地制品 `renormterm-local-cdc58cbe3a754f040b0c74cda30c80207195849aedccf71c521d535595d77790.tar.gz`，artifact_id `cdc58cbe3a754f040b0c74cda30c80207195849aedccf71c521d535595d77790`，SHA-256 `d58352b4ea189c781d4fae36c40f432ae99b3c68602e726a3f91966e24fb3f06`，151 个成员（150 项发行文件 + `artifact.json`）。
+- **隔离安装、安装后入口与解释器行为**：在全新隔离 HOME/XDG/TMPDIR 下用 `install.sh --archive <archive> --yes --local --pilot` 安装本地制品（exit **0**）。系统 nvim 0.11.6 低于文档规定的 Neovim 0.13+ 基线，首次直接安装会因既有 Neovim 配置 `whichwrap:append` 兼容性在 Core 编辑器检查处失败；为仅验证步骤 3 的安装制品入口，安装时 PATH 临时放置无操作 `nvim` 占位程序，安装后所有入口/解释器检查均恢复干净 `/usr/bin:/bin:/usr/sbin:/sbin` PATH 且不调用 nvim。结果：
+  - 安装后入口 `$HOME/.local/bin/renorm` 为符号链接，指向受管制品 `.../renormterm-app/versions/cdc58c.../bin/renorm`；配置目录 symlink 正确；新 `deployment.json` 仅记录 `activation/application_owner/artifact_id/index_version/links/revision/root`，**无 `python` 字段**。
+  - Auto 通过真实安装后入口选择 `/usr/bin/python3`（3.14.4，source/system），`--help` 和 `manage python --json` 均不写配置；配置保持 mode auto。
+  - 有效 `RENORM_PYTHON=/home/xuxing/miniforge3/bin/python3` 选择第二份真实兼容解释器 3.14.7（source/environment），不写配置；无效 `RENORM_PYTHON=/nonexistent/override-python` 在加载应用前 exit 1，stderr 含 `RENORM_PYTHON` 与 Python 3.11+ 能力要求，无 Traceback/Usage，不写配置。
+  - Explicit 通过符号链接 `linkdir/python3 -> /usr/bin/python3` 设置并保存链接路径；有效时 `manage python --json` effective source/config 且无 warning。删除链接后配置字节保持，维护查询仍 exit 0 并输出 “maintenance interpreter only” 及失效路径，effective 回退 `/usr/bin/python3` 且 `fallback=true`；普通工作区启动 exit 1 并在加载应用前拒绝，项目目录、配置和部署清单均不变。重新设置有效解释器或 `--set auto` 后恢复正常，`auto` 配置为 `{"mode":"auto","path":null}`；设置/重置 Python 仅改 Python 配置，Feature、语言组件、Provider 与部署清单不变。
+  - 在部署清单临时加入遗留 `python: "/nonexistent/legacy-python"` 字段后，安装入口 `--help` 与状态查询仍成功且不使用该路径，配置仍为 auto，随后恢复清单原字节。
+  - 使用部署制品内 `bin/renorm_app.py` 验证 `editor_env()` 与 `terminal_env()` 在父环境存在陈旧 `RENORM_PYTHON` 时均导出本次选定 `/usr/bin/python3`。
+  - 对部署制品执行探测：`probe_python()` compatible、`data_filter=true`、8 个关键模块集合无编译源码；轻量 metadata 模式 `imports=false/compatible=false/potential_stable=true`；`validate_application_sources()` 校验 80 个发行 Python 源文件通过（与 macOS 计数一致）。
+- **隔离核对**：验收前后正式用户路径元数据快照 `formal-before.txt`/`formal-after.txt`（各 25,763 行、10 个路径）`diff` 为空，**0 changed**；未修改正式安装、用户配置、项目数据、系统包或 Homebrew；未部署、未执行正式升级/迁移；无残留测试进程或 tmux/zellij/nvim 进程；未修改产品代码。
+
 ### 限制与待办
 
-- **等待 Ubuntu 专项验收**：使用安装后的入口、真实解释器路径、符号链接和隔离环境验证 `--help`、Auto/Explicit/`RENORM_PYTHON`、维护替代边界、清单忽略遗留 Python 字段及工作区子进程解释器；同时复核轻量探针与发行源码语法校验在 Ubuntu 的 Python 3.14 环境通过。Windows 不支持；不进入步骤 4。
-- 本机未运行依赖真实工作区/Neovim/PDF 的 `project-darwin.py` 等重测试（留待完整双平台验收），本次只执行步骤 3 相关单元/契约、真实解释器入口、发行构建与隔离性能验收。
-- 步骤 3 的 `RENORM_PYTHON` 维护替代标记仅存在于当前进程及其子进程；没有新增持久状态、服务、缓存或兼容层。
+- 本机系统 nvim 0.11.6 低于当前文档支持的 Neovim 0.13.0+ 基线，不能作为步骤 15 最终真实验收的 Core 运行时；本次仅在步骤 3 隔离安装验证中用临时无操作 `nvim` 占位程序绕过无关 Core 编辑器检查，未修改实现，也不宣称完整 Neovim/Core/工作区交互已验收。
+- 本机未运行依赖真实工作区/Neovim/PDF 的 `project-darwin.py` 等重测试（留待完整双平台验收步骤 15），本次只执行步骤 3 相关单元/契约、真实安装入口、发行构建与隔离性能验收。
+- 步骤 3 的 `RENORM_PYTHON` 维护替代标记仅存在于当前进程及其子进程；没有新增持久状态、服务、缓存或兼容层。Windows 不支持；未进入步骤 4。
 
 ## macOS 工具链与重构前事实
 
@@ -366,6 +394,7 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 - macOS：`rt-step1-baseline/` 包含 `formal-before.json`/`formal-unchanged.txt`、最终 `final-baseline.json` 和 `final-logs/`、`contracts-required.json`、`contracts-observe.json`/`.txt`。
 - Ubuntu（步骤 1）：`/var/tmp/rt-step1-ubuntu.2q2uAx/` 包含 `formal-before.txt`/`formal-after.txt`/`formal-diff.txt`、`contracts-required.txt`/`.json`、`baseline.txt`/`.json`、`logs/`、`verbose-logs/`、`contracts-observe.txt`/`.json`。
 - Ubuntu（步骤 2）：`/var/tmp/rt-step2-ubuntu.dmNQIV/` 包含 `formal-before.txt`/`formal-after.txt`/`formal-diff.txt`、`contracts-required.txt`/`.json`、`unicode-display.txt`、`unicode-display-after-fix.txt`、`baseline.txt`/`.json`（修正前失败记录）、`logs/`、`baseline-after-fix.txt`/`.json`、`logs-after-fix/`、`contracts-observe.txt`/`.json`、`dist/`（本地制品及 `.sha256`）、`extract-check.txt`、`artifact-import.txt`、`terminal-check.txt`、`terminal-micro.txt`。
+- Ubuntu（步骤 3）：`/var/tmp/rt-step3-ubuntu.Bv3qXl/` 包含 `environment.txt`、`formal-before.txt`/`formal-after.txt`/`formal-diff.txt`、`contracts-required.txt`/`.json`、`python-runtime.txt`、`baseline.txt`/`.json`、`logs/`、`contracts-observe.txt`/`.json`、`build.txt`/`build.err`、`verify.txt`/`verify.err`、`archive.sha256`、`archive-path.txt`、`dist/`、`install.txt`/`install.err`、`installed-check.py`/`.json`/`.err`（含隔离 HOME/XDG、安装链接、安装后入口与解释器状态检查）。
 
 所有测试自有临时 HOME/XDG/worktree/进程已清理；没有后台测试进程残留。这些目录仅用于审核诊断，不进入 Git，不是运行时或发布所需资源。
 
@@ -373,7 +402,7 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 
 1. **步骤 1 已完成并通过人工审核**：macOS 与 Ubuntu 重构前基线验收全部通过，实际结果见上文历史记录；回填 checkpoint 已提交并推送到 `origin/refactor/dependency-model`（`f740618`）。
 2. **步骤 2 已完成**：macOS 实施、审查收尾和 Ubuntu 专项验收全部通过；内置 wcwidth 0.9.6（Unicode 18.0.0）完整分发、无系统 utf8proc 依赖、测试与真实终端结果见上文。步骤 2 检查点为 `341f0bf`、`c92531c`、`06716a4`、`6e870ed`。
-3. **步骤 3 macOS 实施与启动性能优化完成，等待 Ubuntu 专项验收**：macOS 实现、轻量探针、惰性候选选择、测试、性能对比与隔离验收见“步骤 3：Python 薄入口与解释器选择”章节；Ubuntu 需从推送的 `origin/refactor/dependency-model` 拉取后验证安装后入口、真实解释器路径、符号链接和隔离环境，并复核轻量运行时探测与发行源码语法校验，之后才记录步骤 3 完成。未进入步骤 4。
+3. **步骤 3 已完成，等待人工审核**：macOS 实施、轻量探针、惰性候选选择、性能对比与隔离验收，以及 Ubuntu 专项验收（必需契约 27/27、python-runtime 23/23、完整 11 套件 11/11、安装后入口/符号链接/真实解释器路径、Auto/Explicit/`RENORM_PYTHON`/维护替代、清单字段与部署制品源码校验）全部通过；详见“步骤 3：Python 薄入口与解释器选择”章节。本次验收未修改产品代码，未进入步骤 4。
 4. **尚未进入步骤 4 / 合并 / 部署**：不开始独立活动证据、不修改旧活动模型，不合并到 `dev`/`main`，不部署至正式环境，不修改正式安装、用户配置或项目数据。
 5. **后续各步骤只启用自己负责的契约集合并补真实断言**，不自动 ignore/跳过；不得在步骤 3 提前实现步骤 4 或更高步骤。
 6. **非强制优化候选（已评估，未实施）**：非显示命令不必要的 `wcwidth` 导入开销仍存在（修复后 `renorm --help` 兼容解释器首位约 164ms，其中相对步骤 2 的启动验证增量仅约 6ms）；避免它需要延迟多处显示模块导入并影响步骤 2 已验收导入检查，未在步骤 3 改动；不作为步骤 4 或任何后续步骤的强制前置。
