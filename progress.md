@@ -1,12 +1,12 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-25（步骤 2 Unicode 自包含 macOS 实施、审查收尾与相关测试完成；等待 Ubuntu 专项验收）
+最后更新：2026-12-25（步骤 2 macOS 实施、审查收尾、最后轻量审查已完成并接受结论；等待 Ubuntu 专项验收）
 
 ## 当前状态
 
-- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。上一条步骤 2 checkpoint 为 `341f0bf`，本次审查收尾 checkpoint 的父提交为 `341f0bf`，本次提交自身 hash 以 `git log -1` 为准。
+- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 提交为 `341f0bf`（初始实施）与 `c92531c`（审查收尾修正）；本次仅更新审查记录的提交父提交为 `c92531c`，本次提交自身 hash 以 `git log -1` 为准。
 - **步骤 1：固定基线和最终契约 — 完成（2026-12-25，已通过人工审核）。** macOS 与 Ubuntu 重构前基线验收均已完成，实际结果见下文历史记录。
-- **步骤 2：Unicode 自包含 — macOS 实施、审查收尾与相关测试完成（2026-12-25）；等待 Ubuntu 专项验收，尚未标记完成。** `libutf8proc` 与 uniseg 已移除，仅保留随应用分发的 wcwidth 0.9.6（Unicode 18.0.0），显示分段和宽度统一使用其成熟 grapheme/宽度接口。
+- **步骤 2：Unicode 自包含 — macOS 实施、审查收尾、相关测试及最后轻量审查完成（2026-12-25）；等待 Ubuntu 专项验收，尚未标记完成。** `libutf8proc` 与 uniseg 已移除，保留随应用分发的完整 wcwidth 0.9.6（Unicode 18.0.0，不裁剪、不更换依赖），显示分段和宽度统一使用其成熟 grapheme/宽度接口。
 - **未进入步骤 3，未部署至正式环境，未合并分支。** 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 2 的新增/删除 vendor 文件、测试和文档均在本次 checkpoint 内。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
 - 其余较早的基线、测试设施和正式环境核对记录保留在下方作为历史记录。
 
@@ -89,6 +89,14 @@ PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/pyth
 - **真实终端检查（tmux 3.8a，隔离 socket）**：在真实 80×24 pane 中检查 8 个代表性样本（`中文 é`、`👩🏽‍💻`、`1️⃣`、`1⃣`、`🇨🇳`、细分旗帜 tag 序列、`क्ष`、`กำ`），终端 `#{cursor_x}` 全部与 `display_width` 一致（**8/8**），`capture-pane` 保留完整 grapheme；修正后的 `क्ष`/`กำ`=2、`1⃣`=1 与 tmux 一致。记录保留在 `rt-step2-final-terminal-check.txt`。
 - **本地打包制品验证（macOS，临时目录，不部署）**：构建并 `verify` 本地制品 `rt-step2-final-artifact.CerD6J/renormterm-local-cfad85e989c6864977844a5b44f0f067b4deb5fe835cf40779ed63d73273eb91.tar.gz`（artifact id `cfad85e989c6864977844a5b44f0f067b4deb5fe835cf40779ed63d73273eb91`）；解包后确认归档含全部 57 个 vendor 文件和三份说明/许可证，且无 `uniseg` 成员；在解包目录隔离导入 `renorm_display`，仅加载归档内 `bin/vendor/wcwidth` 0.9.6（无 ctypes/网络、无 uniseg），`中文 é 👩🏽‍💻 1️⃣ 🇨🇳`=15，`क्ष`=2、`กำ`=2、`1⃣`=1，`clip('क्ष',1)='…'`，grapheme 分段正确。该制品为本地开发验证制品，不是发行版本或部署包。
 - **现有显示接口检查**：`graphemes`、`cluster_width`、`display_width`、`clip`、`tail_clip`、`wrap`、`table`、`compact` 均通过回归；24/36/48/80 宽表格无行超宽、无拆簇。
+
+### 最后一次轻量审查（2026-12-25，只读审查，结论已接受）
+
+- **生产调用方**：仅 4 个模块直接消费 `renorm_display`：`bin/renorm_manage.py`（项目列表表格/TSV 与路径展示）、`bin/renorm_prompt.py`（项目选择、确认框、搜索编辑/光标、提示与命中区）、`bin/renorm_manager_ui.py`（Manager 导航、内容/表格布局、对话框、包搜索整簇编辑）、`bin/renorm_settings_ui.py`（Settings 布局、裁剪与命中区）。
+- **体积与启动**：vendor 共 57 文件 **1,747,136 B**（约 1.67 MiB）原始体积；本地制品对照无 vendor 构建的压缩增量 **301,286 B**（约 294 KiB；1,376,977 B 对 1,075,691 B，占当前归档约 21.9%）。`renorm_display` 冷导入中位 **54.7 ms**，其中 vendored wcwidth 导入约 **34–37 ms**；真实 `bin/renorm --help` 中位 **153.4 ms**，相较步骤 2 前 `f740618` 的 120.3 ms 增加约 **33 ms**。
+- **Terminal-specific grapheme override 数据**：`table_grapheme_overrides/` 22 个 `_known_*.py` 共 **1,102,555 B**（整个 override 目录 1,104,681 B）随完整上游 wheel 分发，但当前 `term_program=False` 中性策略下**不加载、不使用**：导入后仅加载 `table_grapheme_overrides/__init__.py` 与 `_registry.py` 共 2,126 B，无任何 `_known_*` 模块进入 `sys.modules`，全部显示操作后 `get.cache_info()` 仍为 `hits=0, misses=0, currsize=0`；导入 wcwidth 模块合计 30 个、637,765 B，首次及后续显示调用无新增模块加载。
+- **结论**：当前完整 `wcwidth 0.9.6` 方案没有明显的体积、性能或维护负担，未发现更轻量且同样成熟、单库单数据版本的自包含替代；**保留完整上游实现，不裁剪第三方库、不更换依赖**。未使用 override 数据是唯一的体积余量，但不进入启动路径，按上游完整性保留。
+- **后续非强制优化候选**：非显示命令（如 `--help` 等不渲染文本的命令）当前也承担约 33 ms 的 Unicode 导入开销；留待**步骤 3 酌情评估**是否值得延迟导入/按需加载，**不作为步骤 3 或本步骤的强制任务**，本次不修改生产代码。
 
 ### 隔离、环境与临时材料
 
@@ -289,6 +297,7 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 2. **步骤 2 macOS 实施、审查收尾与测试已完成**：统一为随应用分发的 wcwidth 0.9.6，删除旧手写宽度规则并记录修正旧实现缺陷；代码、vendor 文件、许可证、测试、文档和本记录已在本 checkpoint 提交并推送（上一条步骤 2 checkpoint 为 `341f0bf`，本次实际 hash 以 `git log -1` 为准）。详细实现和 macOS 结果见“步骤 2：Unicode 自包含（macOS 实施、审查收尾与验证记录，等待 Ubuntu 专项验收）”。
 3. **等待 Ubuntu 专项验收与人工审核**：按步骤 2 章节的 Ubuntu 验收清单在隔离环境复核打包制品、vendored Unicode 数据和测试；完成前不将步骤 2 标记完成，不进入步骤 3（Python 薄入口和解释器选择），不合并到 `dev`/`main`，不部署至正式环境。
 4. 后续各步骤只启用自己负责的契约集合并补真实断言，不自动 ignore/跳过；不得在步骤 2 提前实现步骤 3 或更高步骤。
+5. **非强制优化候选（留待步骤 3 酌情评估）**：非显示命令不必要的 Unicode 导入开销约 33 ms（其中 vendored wcwidth 导入约 34–37 ms，见“最后一次轻量审查”）；不构成本步骤或步骤 3 的强制任务。
 
 ## Ubuntu 重构前基线验收步骤与预期（已执行，留作原始记录）
 
