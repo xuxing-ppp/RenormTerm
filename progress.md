@@ -1,6 +1,6 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-26（步骤 11 遗留 Mason refresh 修正已完成并独立提交 `6cb42f7`：Upgrade 清除暂存目录中待重新制备的 Mason 包后再制备，补充同 pin 损坏包的定向回归；步骤 12 Clean 按下文记录实施中/完成后回填；此前步骤 11 Upgrade、Catalog 变化和格式边界验收通过，等待人工审核）
+最后更新：2026-12-26（先独立完成步骤 11 遗留 Mason refresh 修正 `6cb42f7`/进度 `da74bb6`；步骤 12 Clean 已恢复并重构：仅按资源规则清理缓存、暂存、旧已验证制品与可识别隔离恢复，显式选择无记录 Private 专属目录残留，不清理任何有记录安装、不读取 Provider/Feature/计划、不改用户意愿；实现提交 `b3b45ed`，macOS 与 Ubuntu 定向验收全部通过，等待人工审核，不进入步骤 13）
 
 ## 当前状态
 
@@ -19,6 +19,7 @@
 - **步骤 10 遗留 Mason 制备修正 — 完成（2026-12-26，独立提交 `b516e57`，进度 `4615d33`）。** `renorm_install` 将包操作改为先解包并校验本次计划中的全部 release 包，再制备 Mason 包；首次安装也先完成 release 校验后才进入 Mason/编辑器同步。Mason 制备不再直接信任暂存目录里仅可执行的 Private Neovim，而是通过既有 `renorm_private.health` 与 `Dependencies.resolve(..., probe=True)` 选择经验证可用的绝对 Neovim 路径：包括本次刚制备校验的 Private Neovim；已记录 Private Neovim 必须健康且兼容，未安装残留或破损记录会被跳过并改用可用的 Shared Neovim。复用现有规划/检查/事务机制，未新增状态或抽象层。新增针对性回归：`tests/private-maintenance.py` 3 项（release 先于 Mason 且传入已校验暂存绝对路径、无记录残留 Private 不遮蔽 Shared、损坏记录 Private 即使可执行也不遮蔽 Shared）、`tests/first-install.py` 1 项（不兼容暂存 Private Neovim 在 Mason 制备前失败）；聚焦 `private-maintenance` 13/13 与 `first-install` 14/14 通过，macOS `refactor_contracts.py` 82/82 通过；未重复步骤 10 完整验收或 Ubuntu 验收。
 - **步骤 11：Upgrade、Catalog 变化和格式边界 — 完成（2026-12-26，等待人工审核）。** 新增 `renorm_managed.plan_upgrade`/`upgrade_artifact`/`upgrade_locked` 与 `renorm_install._prepare_upgrade_transaction`/`apply_upgrade_plan`：Upgrade 成为独立事务，直接从完整 v3 配置、目标 Catalog/pins、全部 Private 记录与现有 runtime 生成计划；所有记录均维护（含 Provider 为 Shared、Feature Off、未被当前计划引用），健康且兼容/同 pin 只读复用，缺失/损坏/pin 变化/不兼容直接按目标规格制备并原子替换；Healthy 未变 pin 不重装，应用文件变化且无需 runtime 准备时不替换 runtime。新增 Core Private 必须制备并列入 Additional Installations，configured Shared Core 缺失/不兼容在任何写入前阻止；新增 Optional 只初始化 Provider 不安装；Catalog 删除项列出并同事务删除整个 Private 专属目录（含额外/残留内容）、记录和旧 Provider，外部 Shared/目录外文件不变，不安全路径拒绝；Feature/语言组件/Python/保留 Provider 保持不变。格式预检扩展到 Private 记录 `SCHEMA_VERSION`（active app `check_artifact_compatibility` 与 `install.sh` 声明核对），在活动检查/计划/任何持久写入前拒绝。事务支持 runtime 无变化（new=None，保持原 runtime 目录身份）及 runtime 暂存替换，manifest 仍最后写入并作为日志提交点；失败或中断恢复应用、配置、runtime、Private 记录、链接与清单，保留可验证暂存目标。删除旧 `application-activation.json` 激活/恢复逻辑、旧 Upgrade 专用 `runtime_compatible`/`core_runtime_error`/`staged_receipts`/`mason_before_upgrade`/`obsolete_dependency_state`/`private_release_owned`/`cleanup_dependency_records` 等被替代机制；恢复 CLI `renorm manage upgrade` 解析与 `_apply-upgrade` 委派，未恢复 Clean。新增 `tests/upgrade.py` 14 用例与步骤 11 契约（必需契约 93/93），更新 `docs/architecture.md`、`docs/installation.md`、`docs/user-guide.md`、`docs/development.md`。macOS 与 Ubuntu 定向验收全部通过（详见下文“步骤 11”章节），未部署、未合并、未进入步骤 12。
 - **步骤 11 遗留 Mason refresh 修正 — 完成（2026-12-26，独立提交 `6cb42f7`）。** `renorm_install._prepare_upgrade_transaction` 对升级计划中需要重新制备的 Mason 包，在调用 Mason 制备前逐个复用既有 `_remove_stage_package()` 清除事务暂存 runtime 中的旧包目录、Mason bin 链接和 staging；仅处理计划的 `installations`，不触碰健康且无需 refresh 的包，不直接修改正式 runtime，不新增状态或机制。新增 `tests/upgrade.py::test_upgrade_reinstalls_corrupt_recorded_mason_with_same_pin`：同 pin 损坏的已记录 Mason 包在暂存制备前被移除，模拟 Mason 在 receipt 仍匹配 pin 时会跳过安装，验证其真正重新安装、损坏残留消失、同 pin 健康且无需 refresh 的 Mason 记录保持不变；`tests/upgrade.py` 15/15 通过（修正前该用例按预期失败）。按用户要求未重复步骤 11 完整验收或 Ubuntu 验收。
+- **步骤 12：Clean — 完成（2026-12-26，等待人工审核）。** 实现提交 `b3b45ed`。恢复 CLI `renorm manage clean --dry-run/--select` 与 Manager Clean Up 共用计划；复用维护锁和 `locked()` 安装事务恢复，Clean 非 dry-run 在锁内执行，活动或未知证据在写入前拒绝，`apply_clean` 在锁内重验选择和残留路径。删除旧 `_package_clean_items`、`_drop_mason_selection`、`_drop_runtime_records`、按 Provider/Feature/用法清理 Private 包和 `--remove-mason` 旧入口。新规则仅包括缓存/结束 preview 缓存/旧锁外插件、`.candidate-*` 不完整暂存、轮转日志、已验证旧应用制品，以及 `runtime/tools/<name>`、`runtime/mason/packages/<name>` 中无 Private 记录且非隐藏的直接残留目录（显式选择，整目录边界含 Mason bin 链接与非符号链接 staging）。任何有记录安装（健康/缺失/损坏/pending/不安全路径）均不列入也不删除，Clean 不读取配置、Provider、Feature 或计划，不改记录和配置；外部 Shared、专属目录外用户文件、符号链接目标和未识别隔离目录保留。中断 Clean 通过既有 Clean journal 恢复/完成隔离删除，权限失败保留 journal/quarantine 待重试；新增 `tests/clean.py` 8 用例、`upgrade` 15 用例（含 Mason 同 pin 损坏包回归），启用步骤 12 契约并新增恢复与审阅重验契约，必需契约 98/98。macOS 与 Ubuntu 定向验收通过（详见“步骤 12”章节），未部署、未合并、未进入步骤 13。
 - 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 4 新增/修改的代码、测试、`scripts/release-files.txt`、`docs/development.md` 与三份文档一起提交。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
 - 其余较早的基线、测试设施和正式环境核对记录保留在下方作为历史记录。
 
@@ -629,6 +630,35 @@ cd ~/Projects/RenormTerm
 - 未部署、未合并分支、未进入步骤 12；后续进度/回填提交以 `git log -1` 为准。
 
 
+## 步骤 12：Clean（macOS 与 Ubuntu 定向验收完成）
+
+### 实现范围（提交 `b3b45ed`；此前 Mason refresh 修正 `6cb42f7`）
+
+- **清理规则与单一计划**：`bin/renorm_maintenance.py` 的 `plan_clean` 继续作为 CLI 与 Manager 唯一计划来源；`clean()` 非 dry-run 取得既有维护独占锁（`locked()` 先恢复可证明的安装事务并核对部署），`apply_clean` 在锁内先检查独立活动证据（活动或未知证据在任何文件修改前拒绝），再恢复 Clean journal 并按最新状态重验审阅选择。保留 disposable 资源规则：`DATA/.candidate-*` 不完整 runtime 暂存、结束 preview PID 缓存（`CACHE/preview` 与 `CACHE/workspaces/renormterm-*/preview`）、未在当前 lazy-lock 中的旧插件目录、可重建缓存 `CACHE/{nvim,npm,zellij-home,zellij-runtime}`、`STATE/nvim/*.1` 轮转日志，以及 `renorm_managed.application_cleanup_report` 判定可删除的旧已验证应用制品；不可验证应用制品和活动版本作为 blocked/不选中保留。
+- **Private 残留与记录/健康边界**：新增 `_residual_items`/`_residual_paths` 以 `renorm_private.load` 与 `renorm_private.health`（无记录残留/unsafe/pending）和 `renorm_install._safe_path_under`/`_dedicated_path` 路径检查识别 `RUNTIME_DATA/tools/<name>` 与 `RUNTIME_DATA/mason/packages/<name>` 的直接子目录。任何有记录的安装名一律跳过，无论健康、缺失、损坏、pending 或路径异常，Clean 不改其记录或文件；仅无记录残留作为 `group="residual"` 条目列出，默认绝不选中，需用户 `--select`/Manager 明确勾选。选中项通过既有 `_quarantine`/`_recover_clean`（`clean-journal.json` 加原子隔离重命名）按完整专属目录边界删除；Mason 残留同时清理指向该包的 bin 符号链接和非符号链接 staging 目录，符号链接/非目录/非当前用户所有残留 blocked 不跟随；外部 Shared、专属目录外用户文件和隐藏/未识别隔离目录保留。Clean 不读取配置、Provider、Feature 或执行计划（测试以损坏配置并禁止 `renorm_config.load`/Dependencies.resolve 证明），不改 Provider/Feature/Python/记录/计划。
+- **旧逻辑删除与入口恢复**：删除被替代的旧 `_package_clean_items`（按 Provider/Feature/配置 On 状态和 resolver 使用情况把 Private 包判为 inactive/unused）、旧 Clean 包删除路径、`clean_mason`/旧 `--remove-mason` 入口、`_drop_mason_selection`、`_drop_runtime_records` 及其旧状态写入；`renorm_app.py` 恢复 `renorm manage clean`（`--dry-run`、`--select`）并在未注册部署时仅允许既有 Clean journal 恢复，`renorm_manager_ui.py` Clean Up 标签/说明同步资源边界与记录保护语义。文档 `docs/architecture.md`、`docs/installation.md`、`docs/user-guide.md`、`docs/development.md` 更新 Clean 规则、恢复/权限语义和测试列表。
+- **中断、权限与隔离恢复**：复用 `_recover_clean` 的 staging 回滚/删除完成和 `_quarantine` 的 durable journal；清理前恢复已存在 journal，权限导致删除失败时保留 journal/quarantine 并在权限修复后重试成功；替换为符号链接的父目录经 `_open_clean_directory`/`O_NOFOLLOW` 拒绝且不触碰外部目标；损坏 journal 拒绝且不改写；未关联 journal 的 `.renorm-clean-*` 隔离物和 `.renorm-install-*` 事务暂存不删除；安装事务证据存在时只报告保留，不由 Clean 误删。
+- **测试与契约**：新增 `tests/clean.py` 8 用例（disposable 资源与旧应用制品、记录/健康/配置不读取与显式残留选择、活动/未知阻止、符号链接与非目录安全、staging/deleting 恢复/损坏 journal/未识别隔离保留、符号链接父目录恢复拒绝、权限失败保留重试、锁内审阅重验及 Manager 计划应用）；`tests/upgrade.py` 15 用例含同 pin 损坏 Mason 包真实重装回归；`tests/refactor_contracts.py` 启用步骤 12（必需 98 条）并新增 `CLEAN-INTERRUPTED-RECOVERY`、`CLEAN-REVIEW-REVALIDATED-BEFORE-COMMIT` 可执行探针；`tests/refactor_baseline.py` 与 `docs/development.md` 加入 clean 套件。未新增状态、配置或依赖，未恢复任何旧兼容分支。
+
+### macOS 定向验收（2026-12-26，实际执行，报告目录 `/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step12-mac.DsZAY7/`）
+
+- 隔离 uv CPython 3.12.16 + `-B`；最终 HEAD `b3b45ed17d0b1c201a227b091e59de7638a1ba32`；`tests/clean.py` 8/8 通过（无 skip），`tests/upgrade.py` 15/15 通过（含同 pin 损坏 Mason 包回归）。
+- `tests/refactor_baseline.py --timeout 300 --suite clean --suite upgrade --suite first-install --suite execution-plan --suite configuration-v3 --suite private-records --suite private-maintenance --suite activity --suite project-unit --suite startup-lock --suite settings --suite platform-contract --suite unicode-display` → **13/13 passed，Ran 282，无 skip/failure/error/timeout**（clean 8、upgrade 15、first-install 14、execution-plan 7、configuration-v3 12、private-records 20、private-maintenance 13、activity 19、project-unit 104、startup-lock 7、settings 35、platform-contract 13、unicode-display 15）。
+- `python -B tests/refactor_contracts.py` → exit **0**，`OK: 98 required contract(s) passed at steps [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]`；`--observe` → exit **0**，`SUMMARY conforms=98, mismatch=5, not-probed=1, partial=5`、`error=0`（剩余 mismatch/partial 均为后续步骤 13/14/15 的既定未来契约，不是 Clean 失败）。
+- `bin/renorm manage clean --help` 隔离调用 exit **0**，输出恢复的 `--dry-run`/`--select`（旧 `--remove-mason` 已不存在）；`python -B scripts/package_release.py build --local --output-dir <report>/dist` exit **0**、`verify` exit **0**，最终 HEAD 本地制品 `artifact_id=c766698ed317837d613d1eb1daaaca11e02a5cbbed760c6f84ade3a952716fc1`；未部署。`git diff --check` 通过。
+
+### Ubuntu 定向验收结果（2026-12-26，实际执行，报告 `/var/tmp/rt-step12-ubuntu.A4Kpjl/`）
+
+- 通过 `ssh xx-ubuntu` 在 `~/Projects/RenormTerm` 快进到 `b3b45ed17d0b1c201a227b091e59de7638a1ba32`（开始/结束 `git status --porcelain` 为空）；Ubuntu 26.04.1 LTS / Linux 7.0.0-56-generic x86_64，`/usr/bin/python3` 3.14.4；全部测试使用隔离临时 `HOME/XDG_CONFIG_HOME/XDG_STATE_HOME/XDG_CACHE_HOME/TMPDIR`（`<report>/iso-*`），未修改正式安装或用户数据，未读取或传输任何 SSH 私钥内容。
+- **Clean 定向（真实 Linux 文件系统权限/符号链接/恢复）**：`python3 -B tests/clean.py -v` → exit **0**，**8/8 通过、无 skip**；其中 `test_clean_permission_failure_keeps_quarantine_for_recovery_retry` 以非 root 权限失败注入并验证保留 journal/quarantine 后 retry 成功，`test_clean_recovery_refuses_symlinked_parent_and_keeps_journal` 验证父目录替换为符号链接时拒绝且外部目标不变，`test_clean_recovers_interrupted_quarantine_and_preserves_unrecognized_isolation` 验证 staging/deleting 恢复、损坏 journal、`.renorm-install-*`/`.renorm-clean-*` 未识别隔离保留；日志保存在 `<report>/clean.txt`。
+- **必需契约与聚焦回归**：`tests/refactor_contracts.py` → exit **0**，**98/98 PASS**（步骤 1–12，`failures=[]`）；`tests/refactor_baseline.py --timeout 300` 同一 13 套件 → **13/13 passed，Ran 282，skip 3（活动套件 1 个既有 Linux 环境项、platform-contract 2 个既有 Darwin 专用项），产品 failure/error 0**；CLI `bin/renorm manage clean --help` 以隔离环境 `/usr/bin/python3` 调用 exit **0**，输出恢复的 `--dry-run`/`--select`。
+- **正式路径核对**：验收前后对 `~/.config/renormterm`、`~/.local/state/renormterm`、`~/.local/share/renormterm`、`~/.local/share/renormterm-app`、`~/.local/bin/renorm`、`~/.bashrc`、`~/.profile`、`~/.zshrc`、`~/.local/state/nvim` 生成元数据快照（路径/类型/权限/属主/大小/mtime/链接目标，共 **25763** 项），`diff -u` 为空、**0 changed**；报告目录保留供审核，可安全删除。
+
+### 限制与下一步
+
+- 与步骤 10/11 相同，未重新运行旧 `distribution`/`maintenance`/`manager` 套件中已废止的旧 Clean/升级夹具及完整 GUI/PDF 平台矩阵，不将它们计入通过；步骤 12 的普通资源规则、权限、符号链接和中断恢复已由 `tests/clean.py`、契约探针与真实 Ubuntu 文件系统验证。Manager 安装操作页面（含 Clean 的完整审核/结果页面交互）仍属步骤 13/14 范围，本步骤只恢复并共享 CLI/现有 Clean Up 的计划与执行核心。未进行完整双平台最终验收、未部署、未合并分支、未进入步骤 13。
+
+
 ## macOS 工具链与重构前事实
 
 - 机器：Darwin 27.2.0 / macOS 27.2.1 / arm64。
@@ -823,7 +853,7 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 9. **步骤 9 已完成，等待人工审核**：首次安装共享制备设施/完整计划与额外安装披露、内容验证后记录提交、持久可恢复事务、真实 Ubuntu 制品安装及事务失败回滚已完成；实现提交 `d25b3e6`，Private Neovim 制备修复提交 `36adabd`，测试补充提交 `57ad087`，父目录权限安全修正 `6308d26`；macOS/Ubuntu 契约与聚焦回归、macOS 本地制品 build/verify、Ubuntu 从本地制品真实首次安装与回滚通过；详见“步骤 9：共享制备设施和首次安装”章节及后续修正记录。未部署、未合并分支。
 10. **步骤 10 已完成，等待人工审核**：已有安装的 Install/Repair/Uninstall 已迁移到步骤 9 共享计划/持久事务，旧依赖规划/运行时制备/包日志/repair/redeploy 逻辑已删除；实现提交 `8334b30`；macOS 与 Ubuntu 必需契约 82/82、聚焦 11 套件 11/11、macOS 本地制品 build/verify、Ubuntu 新制品真实 Repair 失败回滚/成功替换、Install 覆盖残留、Uninstall 不级联、并发审阅重验和最终健康复验通过；详见“步骤 10：Install、Repair、Uninstall 迁移”章节。未部署、未合并分支。
 11. **步骤 11 已完成，等待人工审核**：步骤 10 遗留 Mason 制备修正已独立提交 `b516e57`（进度 `4615d33`）。Upgrade 已恢复并重构为复用共享计划/持久事务的独立事务，Catalog 新增/删除、全部 Private 记录维护、缺失/新增 Core 保证、Optional 不自动安装、共享不受修改、目录边界与格式预检均完成；实现提交 `d3f11fa`、测试 fixture 私有模式修正 `e1aa808`；macOS 与 Ubuntu 契约 93/93、聚焦 12 套件 12/12（Ran 273）、macOS 本地制品 build/verify（`57031113…`）、Ubuntu 真实三制品（A/B/C）升级/中断恢复/格式预检零写入和正式路径核对 25762 项 0 changed 全部通过；详见“步骤 11：Upgrade、Catalog 变化和格式边界”章节。未部署、未合并、未进入步骤 12。
-12. **尚未进入步骤 12 / 合并 / 部署**：不提前实现 Clean、Manager 完整安装 UI 或步骤 12 之后范围；后续各步骤只启用自己负责的契约集合并补真实断言，不自动 ignore/跳过。本次进度记录提交自身 hash 以 `git log -1` 为准。
+12. **步骤 12 已完成，等待人工审核**：Clean 已按最终资源边界模型恢复并重构，macOS 与 Ubuntu 定向验收全部通过；实现提交 `b3b45ed`，Mason refresh 修正 `6cb42f7`（进度 `da74bb6`）。未部署、未合并，未进入步骤 13，不宣称完成步骤 13 的 Manager 安装操作 UI 或完整平台矩阵。后续进度/回填提交自身 hash 以 `git log -1` 为准。
 8. **非强制优化候选（已评估，未实施）**：非显示命令不必要的 `wcwidth` 导入开销仍存在（修复后 `renorm --help` 兼容解释器首位约 164ms，其中相对步骤 2 的启动验证增量仅约 6ms）；避免它需要延迟多处显示模块导入并影响步骤 2 已验收导入检查，未在步骤 3 改动；不作为后续步骤的强制前置。
 
 ## Ubuntu 重构前基线验收步骤与预期（已执行，留作原始记录）
