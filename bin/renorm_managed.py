@@ -3,7 +3,6 @@
 from contextlib import contextmanager
 import base64
 import ctypes
-import fcntl
 import json
 import re
 import shutil
@@ -455,34 +454,28 @@ def using_root(app, root):
 
 @contextmanager
 def workspace_start(app):
-    """Keep a workspace from starting against a partially switched deployment."""
-    if not hasattr(app, "MANIFEST"):
+    """Serialize creating a protected runtime with maintenance changes."""
+    import renorm_maintenance as maintenance
+
+    with maintenance.exclusive(app):
+        if hasattr(app, "MANIFEST"):
+            if pending(app):
+                raise RuntimeError("Recover the interrupted application activation before opening a workspace")
+            evidence = maintenance.package_transaction_evidence(app)
+            if evidence and evidence.get("journal"):
+                state = evidence.get("state") or "unreadable"
+                message = (
+                    f"An interrupted package transaction ({state}) must be recovered before "
+                    "opening a workspace. Rerun the interrupted maintenance operation from an "
+                    "external terminal (for example `renorm manage install`) or use Manager; "
+                    "do not delete the journal, install token, or backups.")
+                if evidence.get("error"):
+                    message += " " + evidence["error"]
+                raise RuntimeError(message)
+            current = app.manifest()
+            if current.get("artifact_id") and not deployment.registered(app, current):
+                raise RuntimeError("Open this workspace from the active RenormTerm deployment")
         yield
-        return
-    app.STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(app.STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_SH)
-        if pending(app):
-            raise RuntimeError("Recover the interrupted application activation before opening a workspace")
-        import renorm_maintenance as maintenance
-        evidence = maintenance.package_transaction_evidence(app)
-        if evidence and evidence.get("journal"):
-            state = evidence.get("state") or "unreadable"
-            message = (
-                f"An interrupted package transaction ({state}) must be recovered before "
-                "opening a workspace. Rerun the interrupted maintenance operation from an "
-                "external terminal (for example `renorm manage install`) or use Manager; "
-                "do not delete the journal, install token, or backups.")
-            if evidence.get("error"):
-                message += " " + evidence["error"]
-            raise RuntimeError(message)
-        current = app.manifest()
-        if current.get("artifact_id") and not deployment.registered(app, current):
-            raise RuntimeError("Open this workspace from the active RenormTerm deployment")
-        yield
-    finally:
-        os.close(fd)
 
 
 def _artifact_constant(root, relative, name):

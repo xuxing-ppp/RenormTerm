@@ -18,6 +18,7 @@ python3 -B tests/python-runtime.py
 python3 -B tests/project-unit.py
 python3 -B tests/platform-contract.py
 python3 -B tests/settings.py
+python3 -B tests/startup-lock.py
 python3 -B tests/unicode-display.py
 python3 -B tests/validation.py
 ```

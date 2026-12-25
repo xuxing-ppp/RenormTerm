@@ -37,6 +37,7 @@ SUITES = (
     "project-unit",
     "platform-contract",
     "settings",
+    "startup-lock",
     "unicode-display",
     "validation",
 )

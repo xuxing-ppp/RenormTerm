@@ -371,6 +371,10 @@ class Manager:
         return self.history_text(self.capture(identifier))
 
     def new_terminal(self, workspace, venv=None, shell=None):
+        with renorm_managed.workspace_start(self.app):
+            return self._new_terminal(workspace, venv, shell)
+
+    def _new_terminal(self, workspace, venv=None, shell=None):
         if not self.tmux_available():
             raise RuntimeError("Persistent terminals require tmux. Enable Persistent Terminals in RenormTerm Manager.")
         with self.locked() as data:
@@ -571,56 +575,59 @@ class Manager:
             return None
         return result.stdout.strip()
 
-    def ensure_ui(self, name):
-        failure = None
+    def _prepare_ui(self, name):
+        """Start or verify a workspace UI while the startup lock is held."""
         self.created = False
-        with renorm_managed.workspace_start(self.app):
-            try:
-                self.validation = dependency_preflight(self.app, "workspace",
-                                                       recover=False)
-            except (OSError, RuntimeError, sp.SubprocessError) as error:
-                failure = error
-            else:
-                with self.locked() as data:
-                    record = data["workspaces"].get(name)
-                    if not record:
-                        raise RuntimeError(f"Unknown project: {name}")
-                    if record.get("operation"):
-                        raise RuntimeError("Finish the pending project operation before reopening")
+        try:
+            self.validation = dependency_preflight(self.app, "workspace",
+                                                   recover=False)
+        except (OSError, RuntimeError, sp.SubprocessError) as error:
+            return error
+        with self.locked() as data:
+            record = data["workspaces"].get(name)
+            if not record:
+                raise RuntimeError(f"Unknown project: {name}")
+            if record.get("operation"):
+                raise RuntimeError("Finish the pending project operation before reopening")
+            panes = self.panes(name)
+            if panes is None:
+                raise RuntimeError(f"Cannot query project: {name}")
+            if not panes:
+                if self.scope("workspace", name) != set():
+                    raise RuntimeError(f"Project still has processes or its process state is unknown: {name}")
+                self.zellij("delete-session", name)
+                argv, env = self.app.zellij("attach", "--create-background", name, layout="workspace")
+                for key in tuple(env):
+                    if (key.startswith("ZELLIJ_") and key != "ZELLIJ_SOCKET_DIR") or key == "ZELLIJ":
+                        env.pop(key, None)
+                with tempfile.TemporaryFile(mode="w+t") as output:
+                    result = sp.run(self.scoped("workspace", name) + argv, env=env, cwd=record["path"],
+                                    stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=output, timeout=15)
+                    if result.returncode:
+                        output.seek(0)
+                        raise RuntimeError(output.read().strip() or f"Could not open project: {name}")
+                self.created = True
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
                     panes = self.panes(name)
-                    if panes is None:
-                        raise RuntimeError(f"Cannot query project: {name}")
-                    if not panes:
-                        if self.scope("workspace", name) != set():
-                            raise RuntimeError(f"Project still has processes or its process state is unknown: {name}")
-                        self.zellij("delete-session", name)
-                        argv, env = self.app.zellij("attach", "--create-background", name, layout="workspace")
-                        for key in tuple(env):
-                            if (key.startswith("ZELLIJ_") and key != "ZELLIJ_SOCKET_DIR") or key == "ZELLIJ":
-                                env.pop(key, None)
-                        with tempfile.TemporaryFile(mode="w+t") as output:
-                            result = sp.run(self.scoped("workspace", name) + argv, env=env, cwd=record["path"],
-                                            stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=output, timeout=15)
-                            if result.returncode:
-                                output.seek(0)
-                                raise RuntimeError(output.read().strip() or f"Could not open project: {name}")
-                        self.created = True
-                        deadline = time.monotonic() + 5
-                        while time.monotonic() < deadline:
-                            panes = self.panes(name)
-                            if panes:
-                                break
-                            time.sleep(.05)
-                        else:
-                            raise RuntimeError(f"Project UI did not initialize: {name}")
-                    elif not any(self.is_editor(pane) for pane in panes):
-                        result = self.zellij("--session", name, "action", "new-pane", "--name", "Workspace",
-                                             "--close-on-exit", "--cwd", record["path"], "--",
-                                             self.entry, "_edit")
-                        if result.returncode:
-                            raise RuntimeError(result.stderr.strip() or "Could not reopen the editor")
-                    record["closed"] = False
-                    self.write_index(data)
+                    if panes:
+                        break
+                    time.sleep(.05)
+                else:
+                    raise RuntimeError(f"Project UI did not initialize: {name}")
+            elif not any(self.is_editor(pane) for pane in panes):
+                result = self.zellij("--session", name, "action", "new-pane", "--name", "Workspace",
+                                     "--close-on-exit", "--cwd", record["path"], "--",
+                                     self.entry, "_edit")
+                if result.returncode:
+                    raise RuntimeError(result.stderr.strip() or "Could not reopen the editor")
+            record["closed"] = False
+            self.write_index(data)
+        return None
+
+    def ensure_ui(self, name):
+        with renorm_managed.workspace_start(self.app):
+            failure = self._prepare_ui(name)
         if failure is not None:
             dependency_preflight(self.app, "workspace", recover=True)
         elif self.created:
@@ -713,15 +720,23 @@ class Manager:
 
     def open(self, directory):
         # Validate before Zellij discovery uses the configured multiplexer.
-        dependency_preflight(self.app, "workspace")
-        name = self.project_for(directory, opening=True)
-        origin = self.origin()
-        if origin:
-            if origin != name:
-                self.switch(origin, name, self.identify_client(origin))
-            return 0
-        if os.environ.get("ZELLIJ") or os.environ.get("TMUX"):
-            raise RuntimeError("Open the project from the SSH shell outside this terminal multiplexer")
+        while True:
+            with renorm_managed.workspace_start(self.app):
+                try:
+                    dependency_preflight(self.app, "workspace", recover=False)
+                except (OSError, RuntimeError, sp.SubprocessError):
+                    pass
+                else:
+                    name = self.project_for(directory, opening=True)
+                    origin = self.origin()
+                    if origin:
+                        if origin != name:
+                            self.switch(origin, name, self.identify_client(origin))
+                        return 0
+                    if os.environ.get("ZELLIJ") or os.environ.get("TMUX"):
+                        raise RuntimeError("Open the project from the SSH shell outside this terminal multiplexer")
+                    break
+            dependency_preflight(self.app, "workspace", recover=True)
         return self.frontend(name)
 
     def frontend(self, name):

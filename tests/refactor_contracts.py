@@ -26,7 +26,7 @@ import refactor_isolation as isolation
 
 ROOT = isolation.ROOT
 sys.path.insert(0, str(ROOT / "bin"))
-ENABLED_STEPS = frozenset({1, 2, 3, 4})
+ENABLED_STEPS = frozenset({1, 2, 3, 4, 5})
 
 
 @dataclass(frozen=True)
@@ -732,6 +732,360 @@ def _lock_exclusive_probe():
                 f"waiter did not acquire after release: exit {child.returncode}, {error.decode('utf-8', 'replace')[:160]}",
             )
         return True, "second process blocked while held and acquired after release"
+
+
+def _lock_scripts(layout, tools, **extra):
+    import refactor_lock as fixture
+
+    return fixture.child_env(layout, tools, **extra)
+
+
+def _lock_startup_probe():
+    import subprocess
+    import time
+
+    import refactor_lock as fixture
+    import refactor_isolation as isolation
+
+    with isolation.isolated_environment(prefix="rt-lk-") as layout:
+        tools = fixture.make_tools(layout.root / "tools")
+        project = layout.home / "project"
+        project.mkdir(parents=True)
+        try:
+            acquired = layout.root / "acquired"
+            release = layout.root / "release"
+            observed = layout.root / "observed"
+            maintenance = fixture.CHILD_PRELUDE + """
+import time
+import renorm_maintenance
+
+app = fixture.make_app(layout, tools)
+with renorm_maintenance.locked(app):
+    (layout.root / "acquired").write_text("1")
+    (layout.root / "config-state.txt").write_text("new")
+    deadline = time.time() + 10
+    while not (layout.root / "release").exists() and time.time() < deadline:
+        time.sleep(0.01)
+"""
+            startup = fixture.CHILD_PRELUDE + """
+def validate(command):
+    (layout.root / "observed").write_text(
+        (layout.root / "config-state.txt").read_text() if (layout.root / "config-state.txt").exists() else "missing")
+
+app = fixture.make_app(layout, tools, startup_validation=validate)
+manager = fixture.manager_for(app)
+manager.frontend = lambda name: 0
+os.environ.pop("ZELLIJ", None)
+os.environ.pop("TMUX", None)
+(layout.root / "startup-started").write_text("1")
+manager.open(str(layout.home / "project"))
+"""
+            (layout.root / "config-state.txt").write_text("old")
+            env = _lock_scripts(layout, tools)
+            with isolation.owned_process(
+                    [sys.executable, "-B", "-c", maintenance], env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE) as waiting:
+                if not isolation.wait_until(acquired.exists):
+                    return False, "maintenance could not acquire the lock"
+                with isolation.owned_process(
+                        [sys.executable, "-B", "-c", startup], env,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE) as creating:
+                    storage = layout.state / "renormterm"
+                    try:
+                        if not isolation.wait_until(
+                                (layout.root / "startup-started").exists):
+                            return False, "startup child did not start"
+                        time.sleep(0.25)
+                        if creating.poll() is not None:
+                            return False, "startup did not wait for the maintenance lock"
+                        if observed.exists():
+                            return False, "startup planned before maintenance released the lock"
+                        if (storage / "managed/index.json").exists():
+                            return False, "startup created project state while maintenance was running"
+                        if (storage / "fake-tools/attach-started").exists():
+                            return False, "startup spawned a runtime while maintenance was running"
+                        release.write_text("1")
+                        _, waiting_error = waiting.communicate(timeout=10)
+                        if waiting.returncode:
+                            return False, "maintenance failed: " + waiting_error.decode("utf-8", "replace")[:200]
+                        _, creating_error = creating.communicate(timeout=10)
+                        if creating.returncode:
+                            return False, "startup failed after waiting: " + creating_error.decode("utf-8", "replace")[:200]
+                    finally:
+                        release.write_text("1")
+            if observed.read_text() != "new":
+                return False, f"startup used stale state: {observed.read_text()!r}"
+            index = layout.state / "renormterm/managed/index.json"
+            if not index.is_file():
+                return False, "startup did not create project registry after release"
+            return True, "maintenance held the lock before startup planned or spawned; startup waited and read new state"
+        finally:
+            fixture.stop_tool_servers(layout, kill=True, unlink=True)
+
+
+def _lock_release_probe():
+    import subprocess
+    import time
+
+    import refactor_lock as fixture
+    import refactor_isolation as isolation
+
+    with isolation.isolated_environment(prefix="rt-lk-") as layout:
+        tools = fixture.make_tools(layout.root / "tools")
+        project = layout.home / "project"
+        project.mkdir(parents=True)
+        import hashlib
+        workspace = "renormterm-" + hashlib.sha256(os.fsencode(project)).hexdigest()[:12]
+        store = layout.state / "renormterm/managed"
+        store.mkdir(mode=0o700, parents=True)
+        (store / "index.json").write_text(json.dumps({
+            "version": 3, "workspaces": {workspace: {"path": str(project)}},
+            "terminals": {}}))
+        try:
+            startup = fixture.CHILD_PRELUDE + """
+def validate(command):
+    (layout.root / "validation").write_text("1")
+
+app = fixture.make_app(layout, tools, startup_validation=validate)
+manager = fixture.manager_for(app)
+manager.ensure_ui(os.environ["WORKSPACE_NAME"])
+"""
+            maintenance = fixture.CHILD_PRELUDE + """
+import renorm_activity
+import renorm_maintenance
+
+app = fixture.make_app(layout, tools)
+with renorm_maintenance.locked(app):
+    report = renorm_activity.activity(app)
+    (layout.root / "maintenance").write_text(json.dumps({
+        "status": report["status"], "sessions": report["sessions"],
+        "blocks": renorm_activity.blocks(report),
+    }))
+"""
+            env = _lock_scripts(layout, tools, WORKSPACE_NAME=workspace,
+                                FAKE_SERVER_DELAY="0.4")
+            with isolation.owned_process(
+                    [sys.executable, "-B", "-c", startup], env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE) as creating:
+                attach = layout.state / "renormterm/fake-tools/attach-started"
+                if not isolation.wait_until(attach.exists):
+                    return False, "workspace process was not created"
+                with isolation.owned_process(
+                        [sys.executable, "-B", "-c", maintenance], env,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE) as waiting:
+                    result = layout.root / "maintenance"
+                    time.sleep(0.15)
+                    if waiting.poll() is not None:
+                        return False, "maintenance did not wait for the startup lock"
+                    if result.exists():
+                        return False, "maintenance acquired the lock while startup was creating"
+                    _, creating_error = creating.communicate(timeout=10)
+                    if creating.returncode:
+                        return False, "workspace startup failed: " + creating_error.decode("utf-8", "replace")[:200]
+                    _, waiting_error = waiting.communicate(timeout=10)
+                    if waiting.returncode:
+                        return False, "maintenance failed after waiting: " + waiting_error.decode("utf-8", "replace")[:200]
+            report = json.loads(result.read_text())
+            if (report["status"] != "active" or workspace not in report["sessions"]
+                    or not report["blocks"]):
+                return False, f"waiting maintenance did not observe active runtime: {report}"
+            return True, "startup retained the lock through process creation and readiness; waiting maintenance observed active evidence"
+        finally:
+            fixture.stop_tool_servers(layout, kill=True, unlink=True)
+
+
+def _lock_maintenance_recheck_probe():
+    import subprocess
+    import time
+
+    import refactor_lock as fixture
+    import refactor_isolation as isolation
+
+    with isolation.isolated_environment(prefix="rt-lk-") as layout:
+        tools = fixture.make_tools(layout.root / "tools")
+        project = layout.home / "project"
+        project.mkdir(parents=True)
+        import hashlib
+        workspace = "renormterm-" + hashlib.sha256(os.fsencode(project)).hexdigest()[:12]
+        store = layout.state / "renormterm/managed"
+        store.mkdir(mode=0o700, parents=True)
+        (store / "index.json").write_text(json.dumps({
+            "version": 3, "workspaces": {workspace: {"path": str(project)}},
+            "terminals": {}}))
+        try:
+            startup = fixture.CHILD_PRELUDE + """
+app = fixture.make_app(layout, tools)
+manager = fixture.manager_for(app)
+manager.ensure_ui(os.environ["WORKSPACE_NAME"])
+"""
+            maintenance = fixture.CHILD_PRELUDE + """
+import renorm_activity
+import renorm_maintenance
+
+app = fixture.make_app(layout, tools)
+with renorm_maintenance.locked(app):
+    report = renorm_activity.activity(app)
+    if renorm_activity.blocks(report):
+        outcome = {"blocked": True, "status": report["status"]}
+    else:
+        (layout.root / "mutated").write_text("changed")
+        outcome = {"blocked": False, "status": report["status"]}
+    (layout.root / "outcome").write_text(json.dumps(outcome))
+"""
+            env = _lock_scripts(layout, tools, WORKSPACE_NAME=workspace,
+                                FAKE_SERVER_DELAY="0.4")
+            with isolation.owned_process(
+                    [sys.executable, "-B", "-c", startup], env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE) as creating:
+                attach = layout.state / "renormterm/fake-tools/attach-started"
+                if not isolation.wait_until(attach.exists):
+                    return False, "workspace process was not created"
+                with isolation.owned_process(
+                        [sys.executable, "-B", "-c", maintenance], env) as waiting:
+                    outcome = layout.root / "outcome"
+                    time.sleep(0.15)
+                    if waiting.poll() is not None or outcome.exists():
+                        return False, "maintenance checked activity before lock wait completed"
+                    _, creating_error = creating.communicate(timeout=10)
+                    if creating.returncode:
+                        return False, "workspace startup failed: " + creating_error.decode("utf-8", "replace")[:200]
+                    rc = waiting.wait(timeout=10)
+                    if rc:
+                        return False, f"waiting maintenance exited {rc}"
+            data = json.loads(outcome.read_text())
+            if not data["blocked"] or (layout.root / "mutated").exists():
+                return False, f"maintenance mutated after waiting for active startup: {data}"
+            return True, "maintenance acquired the lock only after startup finished and then rechecked active evidence to block mutation"
+        finally:
+            fixture.stop_tool_servers(layout, kill=True, unlink=True)
+
+
+def _lock_no_reentrant_probe():
+    import subprocess
+
+    import refactor_lock as fixture
+    import refactor_isolation as isolation
+
+    with isolation.isolated_environment(prefix="rt-lk-") as layout:
+        tools = fixture.make_tools(layout.root / "tools")
+        project = layout.home / "project"
+        project.mkdir(parents=True)
+        import hashlib
+        workspace = "renormterm-" + hashlib.sha256(os.fsencode(project)).hexdigest()[:12]
+        store = layout.state / "renormterm/managed"
+        store.mkdir(mode=0o700, parents=True)
+        (store / "index.json").write_text(json.dumps({
+            "version": 3, "workspaces": {workspace: {"path": str(project)}},
+            "terminals": {}}))
+        try:
+            script = fixture.CHILD_PRELUDE + """
+import renorm_manage
+import renorm_maintenance
+
+def forbidden(*args, **kwargs):
+    raise AssertionError("startup reentered the maintenance lock")
+
+renorm_maintenance.locked = forbidden
+app = fixture.make_app(layout, tools)
+manager = fixture.manager_for(app)
+manager.ensure_ui(os.environ["WORKSPACE_NAME"])
+manager.new_terminal(os.environ["WORKSPACE_NAME"], "", "/bin/sh")
+manager.frontend = lambda name: 0
+os.environ.pop("ZELLIJ", None)
+os.environ.pop("TMUX", None)
+second = layout.home / "second"
+second.mkdir()
+manager.open(str(second))
+print("ok")
+"""
+            result = fixture.run_child(
+                script, layout, tools, timeout=12, WORKSPACE_NAME=workspace)
+            if result.returncode != 0:
+                return False, f"startup reacquired the maintenance lock or failed: {result.stderr[:240]}"
+            if result.stdout.strip() != "ok":
+                return False, f"unexpected child output: {result.stdout!r}"
+            state = layout.state / "renormterm"
+            if not (state / "managed/index.json").is_file():
+                return False, "startup did not persist workspace state"
+            return True, "workspace UI, terminal creation and open completed without nested maintenance lock acquisition"
+        finally:
+            fixture.stop_tool_servers(layout, kill=True, unlink=True)
+
+
+def _lock_crash_probe():
+    import subprocess
+
+    import refactor_lock as fixture
+    import refactor_isolation as isolation
+
+    details = []
+    for kind in ("workspace", "terminal"):
+        with isolation.isolated_environment(prefix="rt-lk-") as layout:
+            tools = fixture.make_tools(layout.root / "tools")
+            project = layout.home / "project"
+            project.mkdir(parents=True)
+            import hashlib
+            workspace = "renormterm-" + hashlib.sha256(os.fsencode(project)).hexdigest()[:12]
+            if kind == "terminal":
+                store = layout.state / "renormterm/managed"
+                store.mkdir(mode=0o700, parents=True)
+                (store / "index.json").write_text(json.dumps({
+                    "version": 3, "workspaces": {workspace: {"path": str(project)}},
+                    "terminals": {}}))
+            try:
+                if kind == "workspace":
+                    script = fixture.CHILD_PRELUDE + """
+app = fixture.make_app(layout, tools)
+manager = fixture.manager_for(app)
+name = manager.project_for(str(layout.home / "project"), opening=True)
+manager.print_startup_summary = lambda: os._exit(91)
+manager.ensure_ui(name)
+"""
+                else:
+                    script = fixture.CHILD_PRELUDE + """
+app = fixture.make_app(layout, tools)
+manager = fixture.manager_for(app)
+
+def crash(data):
+    os._exit(92)
+
+manager.write_index = crash
+manager.new_terminal(os.environ["WORKSPACE_NAME"], "", "/bin/sh")
+"""
+                result = fixture.run_child(
+                    script, layout, tools, timeout=12, WORKSPACE_NAME=workspace)
+                expected = 91 if kind == "workspace" else 92
+                if result.returncode != expected:
+                    return False, f"{kind} fault injection exited {result.returncode}: {result.stderr[:200]}"
+                app = fixture.make_app(layout, tools)
+                import renorm_activity
+                if not isolation.wait_until(
+                        lambda: renorm_activity.activity(app)["status"] == "active"):
+                    return False, f"{kind} crash left surviving runtime undetected: {renorm_activity.activity(app)}"
+                import renorm_maintenance
+                with renorm_maintenance.locked(app):
+                    report = renorm_activity.activity(app)
+                    if report["status"] != "active" or not renorm_activity.blocks(report):
+                        return False, f"{kind} crash evidence did not block maintenance: {report}"
+                if kind == "terminal":
+                    data = json.loads((layout.state / "renormterm/managed/index.json").read_text())
+                    if data["terminals"]:
+                        return False, "terminal crash registered a terminal record before fault"
+                fixture.stop_tool_servers(layout, kill=True, unlink=False)
+                sockets = fixture.make_app_layout_sockets(layout)
+                leftover = [str(path) for path in sockets.rglob("*") if path.is_socket()]
+                if not leftover:
+                    return False, f"{kind} crash did not leave residual socket evidence to verify"
+                if not isolation.wait_until(
+                        lambda: not renorm_activity.blocks(renorm_activity.activity(app))):
+                    return False, f"{kind} stale residual socket was treated as active: {renorm_activity.activity(app)}"
+                with renorm_maintenance.locked(app):
+                    if renorm_activity.blocks(renorm_activity.activity(app)):
+                        return False, f"{kind} maintenance still blocked after runtime exited"
+                details.append(f"{kind} crash exit {expected}, live evidence blocked, stale socket ignored")
+            finally:
+                fixture.stop_tool_servers(layout, kill=True, unlink=True)
+    return True, "; ".join(details)
 
 
 def _install_active_probe():
@@ -2362,6 +2716,7 @@ def _register_contracts():
         "Startup acquires renorm_maintenance.locked before planning/spawning; maintenance and startup serialize by lock acquisition order",
         evidence="Legacy workspace open uses project index lock (Manager.locked) and dependency preflight without holding renorm_maintenance.locked across planning/spawn; existing tests explicitly expect preflight to release the maintenance lock before recovery.",
         legacy="mismatch",
+        check=_lock_startup_probe,
     )
     add(
         "LOCK-STARTUP-RELEASE-AFTER-VISIBLE",
@@ -2372,6 +2727,7 @@ def _register_contracts():
         "Plan/join or create, start process, make activity evidence observable/register, then release; waiter must see active runtime and block",
         evidence="Legacy has no outer startup maintenance critical section; activity can be observed only after preflight returns, leaving the maintenance-check to startup-create race.",
         legacy="mismatch",
+        check=_lock_release_probe,
     )
     add(
         "LOCK-MAINT-WAIT-THEN-RECHECK",
@@ -2382,6 +2738,7 @@ def _register_contracts():
         "Wait for lock, then check independent activity; if runtime now exists block/replan; if maintenance won first, startup waits and reads new state",
         evidence="Legacy maintenance.locked serializes maintenance writers, but does not include startup in that protocol; maintenance activity checks after its own lock cannot stop a concurrent legacy startup.",
         legacy="partial",
+        check=_lock_maintenance_recheck_probe,
     )
     add(
         "LOCK-NO-REENTRANT-INTERNAL",
@@ -2392,6 +2749,7 @@ def _register_contracts():
         "Use no-reentrancy internal functions; no nested lock acquisition or self-deadlock",
         evidence="Legacy acquisition is scattered across commands/Manager methods; there is no outermost startup-lock contract yet, so this rule is verified when step 5 introduces it.",
         legacy="not-probed",
+        check=_lock_no_reentrant_probe,
     )
     add(
         "LOCK-CRASH-BEFORE-REGISTRATION",
@@ -2402,6 +2760,7 @@ def _register_contracts():
         "Subsequent maintenance finds live independently observable runtime and blocks; no stale temp treated as active without evidence; no timeout-based safety assumption",
         evidence="Legacy startup has no proven child-before-registration fault-injection coverage tied to common lock; step 1 provides owned_process fixture for this future test but does not claim the property.",
         legacy="not-probed",
+        check=_lock_crash_probe,
     )
     add(
         "LOCK-WAIT-READS-NEW-STATE",
@@ -2412,6 +2771,7 @@ def _register_contracts():
         "Startup proceeds only after release and plans from new durable state rather than stale pre-lock observation",
         evidence="No startup wait on renorm_maintenance.locked exists in legacy path.",
         legacy="mismatch",
+        check=_lock_startup_probe,
     )
     add(
         "LOCK-MANAGER-SAME-PROTOCOL",

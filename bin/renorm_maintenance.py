@@ -44,14 +44,23 @@ PACKAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._+-]*$")
 
 
 @contextmanager
-def locked(app, *, deploying=False, expected_root=None):
-    """Serialize every operation that can change a deployment."""
+def exclusive(app):
+    """Hold the exclusive state lock shared by startup and maintenance."""
     if app.STATE.is_symlink():
         raise RuntimeError(f"Unexpected symlink: {app.STATE}")
     app.STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(app.STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def locked(app, *, deploying=False, expected_root=None):
+    """Serialize every operation that can change a deployment."""
+    with exclusive(app):
         if expected_root is not None:
             current = app.manifest() if hasattr(app, "manifest") else {}
             deployment = renorm_deployment.inspect(app, current)
@@ -72,8 +81,6 @@ def locked(app, *, deploying=False, expected_root=None):
         # prove that a path was restored, it keeps the backups and journal.
         _recover_package_transaction(app)
         yield
-    finally:
-        os.close(fd)
 
 
 class Context:

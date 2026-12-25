@@ -438,6 +438,15 @@ session and are covered by workspace and persistent-terminal evidence. The Tasks
 column reports the number of live persistent terminals, or that the persistent
 backend is unavailable or unverified. It does not classify terminal activity.
 
+Workspace startup and persistent-terminal creation acquire the same exclusive
+state lock as maintenance before planning or creating processes. The lock is
+held until the new runtime is independently observable, then released before
+the interactive client session. Maintenance waits for that lock and checks
+activity after acquiring it; startup waiting for maintenance reads the new
+configuration and installations after release. A crash after child creation
+releases the lock but leaves the live socket/scope/owner evidence visible to
+later maintenance, while stale residual files alone do not block.
+
 The last explicit Close saves file and temporary terminal tabs, splits and
 focus, keeps persistent terminals running, and closes the UI. Stop terminates
 persistent terminals and keeps the file layout. Forget removes project records
