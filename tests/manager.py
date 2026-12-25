@@ -170,6 +170,7 @@ class ManagerTests(unittest.TestCase):
         report = self.overview_reminders_for("compatible", alternative)
         self.assertEqual(report["reminders"], [])
         ui = renorm_manager_ui.ManagerUI(self.app)
+        ui._overview = lambda: (report, None)
         text = "\n".join(entry.get("text", "") for entry in ui._overview_entries())
         self.assertNotIn("does not switch Providers automatically", text)
 
