@@ -1462,6 +1462,66 @@ def _compile_macos_helper(app, root, stage):
     (native / ".source").write_text(digest)
 
 
+def _verify_release_stage(app, deps, stage, name):
+    directory = Path(stage) / "tools" / name
+    entry = directory / deps.release_entry(name)
+    if not entry.is_file():
+        raise InstallError(f"Prepared Private {name} executable is missing: {entry}")
+    version, error = deps.check(name, entry)
+    if error:
+        raise InstallError(f"Prepared Private {name} is not compatible: {error}")
+    ownership_error = deps.private_release_target_error(name, entry, runtime=stage)
+    if ownership_error:
+        raise InstallError(f"Prepared Private {name} is outside its installation: {ownership_error}")
+    return renorm_private.BACKEND_RELEASE, str(version), entry
+
+
+def _verify_mason_stage(app, deps, stage, name):
+    package = Path(stage) / "mason/packages" / name
+    executable = Path(stage) / "mason/bin" / deps.mason[name]["executable"]
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise InstallError(f"Prepared Mason {name} executable is missing: {executable}")
+    version = _mason_receipt_version(package, name)
+    _evidence, ready = deps._mason_probe(
+        name, executable, env=app.editor_env(stage), runtime=stage)
+    if not ready:
+        raise InstallError(f"Prepared Mason {name} did not start successfully")
+    return renorm_private.BACKEND_MASON, version
+
+
+def _mason_nvim(app, config, stage, deps, prepared=None):
+    """Return one verified absolute Neovim path for Mason preparation."""
+    if prepared and "nvim" in prepared:
+        return str(Path(prepared["nvim"]).absolute())
+    provider = deps.configured_policy(config, "nvim")
+    order = [provider, "shared" if provider == "private" else "private"]
+    errors = []
+    for policy in order:
+        if policy == "private":
+            try:
+                state = renorm_private.health(app, "nvim")
+            except (OSError, RuntimeError, ValueError) as error:
+                errors.append(str(error))
+                continue
+            if state["status"] != renorm_private.HEALTHY:
+                errors.append(f"Private nvim is not healthy: {state.get('reason')}")
+                continue
+        try:
+            decision = deps.resolve("nvim", config, policy=policy, probe=True)
+        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+            errors.append(str(error))
+            continue
+        target = decision.get("target")
+        if decision.get("status") == "compatible" and target is not None:
+            path = Path(os.path.abspath(os.fspath(target)))
+            if path.is_absolute():
+                return str(path)
+        errors.append(str(decision.get("error") or f"{policy} nvim is unavailable"))
+    raise InstallError(
+        "No verified compatible Neovim is available for Mason preparation: "
+        + "; ".join(errors))
+
+
 def _prepare_runtime(app, plan, root, options, deps):
     stage = root / "runtime"
     release_items = [item for item in plan["installations"]
@@ -1476,43 +1536,22 @@ def _prepare_runtime(app, plan, root, options, deps):
         deps.unpack(name, destination, archive)
     if host.DARWIN:
         _compile_macos_helper(app, root, stage)
-    nvim = None
+    installs = {}
+    prepared = {}
     for item in release_items:
-        if item["name"] == "nvim":
-            candidate = stage / "tools/nvim" / deps.release_entry("nvim")
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                nvim = str(candidate)
+        name = item["name"]
+        backend, version, entry = _verify_release_stage(app, deps, stage, name)
+        installs[name] = (backend, version)
+        prepared[name] = str(entry)
+    nvim = _mason_nvim(app, plan["config"], stage, deps, prepared)
     app.install_lazy(stage)
     mason_names = sorted(item["name"] for item in mason_items)
     app.editor_check(stage, sync=True, mason_selection=mason_names, nvim=nvim)
     app.relocate_links(stage)
-
-    installs = {}
-    for item in release_items:
-        name = item["name"]
-        directory = stage / "tools" / name
-        entry = directory / deps.release_entry(name)
-        if not entry.is_file():
-            raise InstallError(f"Prepared Private {name} executable is missing: {entry}")
-        version, error = deps.check(name, entry)
-        if error:
-            raise InstallError(f"Prepared Private {name} is not compatible: {error}")
-        ownership_error = deps.private_release_target_error(name, entry, runtime=stage)
-        if ownership_error:
-            raise InstallError(f"Prepared Private {name} is outside its installation: {ownership_error}")
-        installs[name] = (renorm_private.BACKEND_RELEASE, str(version))
     for item in mason_items:
         name = item["name"]
-        package = stage / "mason/packages" / name
-        executable = stage / "mason/bin" / deps.mason[name]["executable"]
-        if not executable.is_file() or not os.access(executable, os.X_OK):
-            raise InstallError(f"Prepared Mason {name} executable is missing: {executable}")
-        version = _mason_receipt_version(package, name)
-        _evidence, ready = deps._mason_probe(
-            name, executable, env=app.editor_env(stage), runtime=stage)
-        if not ready:
-            raise InstallError(f"Prepared Mason {name} did not start successfully")
-        installs[name] = (renorm_private.BACKEND_MASON, version)
+        backend, version = _verify_mason_stage(app, deps, stage, name)
+        installs[name] = (backend, version)
     current_records = renorm_private.load(app)
     updated = renorm_private.records_with_changes(
         app, current_records, stage, installs=installs)
@@ -1603,13 +1642,6 @@ def _remove_stage_package(app, stage, name, backend, deps):
         shutil.rmtree(path)
 
 
-def _nvim_for_stage(stage, deps):
-    candidate = Path(stage) / "tools/nvim" / deps.release_entry("nvim")
-    if candidate.is_file() and os.access(candidate, os.X_OK):
-        return str(candidate)
-    return None
-
-
 def _prepare_package_transaction(app, plan, journal):
     root = Path(journal["root"])
     stage = root / "runtime"
@@ -1634,45 +1666,40 @@ def _prepare_package_transaction(app, plan, journal):
         changed = updated != current
     else:
         items = {item["name"]: item for item in plan["items"]}
-        for name, action in sorted(plan.get("package_actions", {}).items()):
-            if action not in ("install", "repair"):
-                continue
+        actions = {name: action for name, action in
+                   sorted(plan.get("package_actions", {}).items())
+                   if action in ("install", "repair")}
+        releases = []
+        mason = []
+        for name in actions:
+            backend = items[name]["backend"]
+            if backend == renorm_private.BACKEND_RELEASE:
+                releases.append(name)
+            elif backend == renorm_private.BACKEND_MASON:
+                mason.append(name)
+            else:
+                raise InstallError(f"{name}: unsupported Private installation backend")
+        prepared = {}
+        for name in releases:
             item = items[name]
             backend = item["backend"]
             _remove_stage_package(app, stage, name, backend, deps)
-            if backend == renorm_private.BACKEND_RELEASE:
-                path = _dedicated_path(stage, name, backend)
-                path.parent.mkdir(mode=0o700, exist_ok=True)
-                archive = Path(item["archive"]) if item.get("archive") else None
-                deps.unpack(name, path, archive)
-                entry = path / deps.release_entry(name)
-                if not entry.is_file():
-                    raise InstallError(f"Prepared Private {name} executable is missing: {entry}")
-                version, error = deps.check(name, entry)
-                if error:
-                    raise InstallError(f"Prepared Private {name} is not compatible: {error}")
-                ownership_error = deps.private_release_target_error(
-                    name, entry, runtime=stage)
-                if ownership_error:
-                    raise InstallError(
-                        f"Prepared Private {name} is outside its installation: {ownership_error}")
-                installs[name] = (backend, str(version))
-            elif backend == renorm_private.BACKEND_MASON:
-                app.editor_check(stage, mason_names=[name],
-                                 nvim=_nvim_for_stage(stage, deps))
+            path = _dedicated_path(stage, name, backend)
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            archive = Path(item["archive"]) if item.get("archive") else None
+            deps.unpack(name, path, archive)
+            backend, version, entry = _verify_release_stage(app, deps, stage, name)
+            installs[name] = (backend, version)
+            prepared[name] = str(entry)
+        if mason:
+            nvim = _mason_nvim(app, plan["config"], stage, deps, prepared)
+            for name in mason:
+                backend = items[name]["backend"]
+                _remove_stage_package(app, stage, name, backend, deps)
+                app.editor_check(stage, mason_names=[name], nvim=nvim)
                 app.relocate_links(stage)
-                package = _dedicated_path(stage, name, backend)
-                executable = stage / "mason/bin" / deps.mason[name]["executable"]
-                if not executable.is_file() or not os.access(executable, os.X_OK):
-                    raise InstallError(f"Prepared Mason {name} executable is missing: {executable}")
-                version = _mason_receipt_version(package, name)
-                _evidence, ready = deps._mason_probe(
-                    name, executable, env=app.editor_env(stage), runtime=stage)
-                if not ready:
-                    raise InstallError(f"Prepared Mason {name} did not start successfully")
+                backend, version = _verify_mason_stage(app, deps, stage, name)
                 installs[name] = (backend, version)
-            else:
-                raise InstallError(f"{name}: unsupported Private installation backend")
         if installs:
             updated = renorm_private.records_with_changes(
                 app, current, stage, installs=installs)

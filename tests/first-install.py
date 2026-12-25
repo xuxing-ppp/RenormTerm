@@ -445,6 +445,27 @@ class DurableInstallationTests(FirstInstallBase):
         self.assertEqual(renorm_private.health(self.app, "nvim")["status"],
                          renorm_private.HEALTHY)
 
+    def test_incompatible_staged_private_nvim_is_not_used_for_mason_preparation(self):
+        calls = []
+        self.app.editor_check = lambda *args, **kwargs: calls.append((args, kwargs))
+
+        def check(deps, name, path, env=None):
+            if name == "nvim":
+                return "nvim 0.11.6", "requires >= 0.13.0"
+            return f"{name} 1.0", ""
+
+        with patch.object(renorm_deps.Dependencies, "check", new=check):
+            with self.assertRaisesRegex(installer.InstallError, "not compatible"):
+                with redirect_stdout(io.StringIO()):
+                    installer.install_first(
+                        self.app, self.options(preset="minimal", yes=True,
+                                               dep=[("nvim", "private")]))
+        self.assertEqual(calls, [])
+        self.assertFalse(renorm_config.config_path(self.app).exists())
+        self.assertFalse(renorm_private.record_path(self.app).exists())
+        self.assertFalse(self.app.RUNTIME_DATA.exists())
+        self.assertFalse(installer.journal_path(self.app).exists())
+
     def test_apply_failure_rolls_back_runtime_configuration_and_records(self):
         config_path = renorm_config.config_path(self.app)
         records_path = renorm_private.record_path(self.app)

@@ -89,6 +89,12 @@ class PackageOperationTests(unittest.TestCase):
         renorm_config.save(self.app, self.config)
         self.unpacks = []
         self.editor_calls = []
+        self.shared_bin = self.base / "shared-bin"
+        self.shared_nvim = write_tool(self.shared_bin / "nvim", "NVIM v0.13.0")
+        path_patch = patch.dict(os.environ, {
+            "PATH": str(self.shared_bin) + os.pathsep + os.environ.get("PATH", "")})
+        path_patch.start()
+        self.addCleanup(path_patch.stop)
 
         def unpack(deps, name, target, archive_path=None):
             self.unpacks.append(name)
@@ -519,32 +525,89 @@ class PackageOperationTests(unittest.TestCase):
         self.assertFalse(self.app.RUNTIME_DATA.exists())
         self.assertTrue((self.app.CONFIG / "user-config-marker").is_file())
 
-    def test_mason_install_repair_uninstall_use_directory_ownership(self):
-        name = "ruff"
-
-        def editor_check(stage, mason_names=None, nvim=None, **kwargs):
-            self.editor_calls.append((str(stage), list(mason_names or []), nvim))
-            for package_name in mason_names or []:
+    def _mason_editor(self, events=None):
+        def editor_check(stage, mason_names=None, nvim=None, sync=False,
+                         mason_selection=None, **kwargs):
+            names = list(mason_names or [])
+            if not names and mason_selection is not None:
+                names = list(mason_selection)
+            if events is not None:
+                events.append(("editor", names, nvim, len(self.unpacks),
+                               list(self.unpacks),
+                               bool(nvim and Path(nvim).is_file())))
+            self.editor_calls.append((str(stage), names, nvim))
+            for package_name in names:
                 package = stage / "mason/packages" / package_name
                 package.mkdir(parents=True, exist_ok=True)
-                executable = stage / "mason/bin" / self.catalog.mason[package_name]["executable"]
+                executable_name = self.catalog.mason[package_name]["executable"]
+                executable = stage / "mason/bin" / executable_name
                 executable.parent.mkdir(parents=True, exist_ok=True)
-                write_tool(package / self.catalog.mason[package_name]["executable"],
-                           "ruff 0.17.7")
-                (package / "mason-receipt.json").write_text(json.dumps({
-                    "source": {"id": f"pkg:github/astral-sh/ruff@{self.catalog.mason[package_name].get('version', '0.17.7')}"}}))
-                # Receipt version must match the current pin from deps/mason.txt.
+                write_tool(package / executable_name, f"{package_name} 1.0")
                 pin = next(line.split("@", 1)[1] for line in
                            (ROOT / "deps/mason.txt").read_text().splitlines()
                            if line.startswith(package_name + "@"))
                 (package / "mason-receipt.json").write_text(json.dumps({
-                    "source": {"id": f"pkg:github/astral-sh/{package_name}@{pin}"}}))
+                    "source": {"id": f"pkg:github/example/{package_name}@{pin}"}}))
                 if executable.is_symlink() or executable.exists():
                     executable.unlink()
-                executable.symlink_to(f"../packages/{package_name}/"
-                                      f"{self.catalog.mason[package_name]['executable']}")
+                executable.symlink_to(f"../packages/{package_name}/{executable_name}")
+        return editor_check
 
-        self.app.editor_check = editor_check
+    def test_package_plan_prepares_releases_before_mason_with_verified_nvim(self):
+        events = []
+        self.app.editor_check = self._mason_editor(events)
+        plan = self.install_plan(["clangd", "nvim"])
+        self.assertEqual(plan["blockers"], [])
+        self.apply(plan)
+        self.assertEqual(self.unpacks, ["nvim"])
+        self.assertEqual(len(events), 1)
+        _kind, names, nvim, unpacks_before, _names, existed = events[0]
+        self.assertEqual(names, ["clangd"])
+        self.assertEqual(unpacks_before, 1)
+        self.assertTrue(existed)
+        candidate = Path(nvim)
+        self.assertTrue(candidate.is_absolute(), candidate)
+        self.assertIn(installer.ROOT_PREFIX, str(candidate))
+        self.assertTrue(str(candidate).startswith(str(self.app.DATA) + os.sep))
+        self.assertEqual(renorm_private.health(self.app, "nvim")["status"],
+                         renorm_private.HEALTHY)
+        self.assertEqual(renorm_private.health(self.app, "clangd")["status"],
+                         renorm_private.HEALTHY)
+
+    def test_mason_preparation_uses_shared_nvim_when_private_is_residual_or_broken(self):
+        deps = renorm_deps.Dependencies(self.app)
+        entry_rel = deps.release_entry("nvim")
+        root = renorm_private.expected_location(
+            self.app, "nvim", renorm_private.BACKEND_RELEASE)
+        # An uninstalled Private Neovim executable must not shadow Shared Neovim.
+        write_tool(root / entry_rel, "NVIM v0.13.0")
+        self.assertEqual(renorm_private.health(self.app, "nvim")["status"],
+                         renorm_private.RESIDUAL)
+        self.app.editor_check = self._mason_editor()
+        plan = self.install_plan(["clangd"])
+        self.assertEqual(plan["blockers"], [])
+        self.apply(plan)
+        self.assertEqual(Path(self.editor_calls[-1][2]), self.shared_nvim)
+        # A recorded but broken Private Neovim is not used either, even when its
+        # executable still starts and reports a compatible version.
+        record = renorm_private.capture(
+            self.app, "nvim", renorm_private.BACKEND_RELEASE, root,
+            version="NVIM v0.13.0")
+        renorm_private.save(
+            self.app, renorm_private.set_record(renorm_private.load(self.app), "nvim", record))
+        (root / "unexpected-extra-file").write_text("breaks recorded content")
+        self.assertEqual(renorm_private.health(self.app, "nvim")["status"],
+                         renorm_private.BROKEN)
+        plan = self.install_plan(["shfmt"])
+        self.assertEqual(plan["blockers"], [])
+        self.apply(plan)
+        self.assertEqual(Path(self.editor_calls[-1][2]), self.shared_nvim)
+        self.assertEqual(renorm_private.health(self.app, "shfmt")["status"],
+                         renorm_private.HEALTHY)
+
+    def test_mason_install_repair_uninstall_use_directory_ownership(self):
+        name = "ruff"
+        self.app.editor_check = self._mason_editor()
         config = json.loads(json.dumps(self.config))
         config["dependencies"]["providers"][name] = "shared"
         self.save_config(config)
