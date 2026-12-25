@@ -29,12 +29,27 @@ class LegacyProjectIndex(ValueError):
 def read_project_index(path):
     """Read and version-check the project index without modifying it."""
     path = Path(path)
-    if path.is_symlink():
-        raise ValueError("Project index is a symlink")
     try:
-        data = json.loads(path.read_text())
+        info = path.lstat()
     except FileNotFoundError:
         return None
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError("Project index is a symlink")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Project index is not a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Project index is not a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            payload = handle.read()
+    finally:
+        os.close(fd)
+    data = json.loads(payload.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError("Project index must be a JSON object")
     version = data.get("version")

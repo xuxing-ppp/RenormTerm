@@ -1504,6 +1504,13 @@ class ProjectTests(unittest.TestCase):
             return report, blockers
 
         process = process_state.process(os.getpid())
+        if sys.platform == "darwin":
+            parsed = time.strptime(" ".join(process.start.split()),
+                                   "%a %b %d %H:%M:%S %Y")
+            other_start = time.strftime(
+                "%a %b %d %H:%M:%S %Y", time.localtime(time.mktime(parsed) - 86400))
+        else:
+            other_start = str(int(process.start) + 1)
         report, blockers = fixture({"boot": "boot-a", "pid": os.getpid(),
                                     "start": process.start})
         self.assertIn("private backend", report["terminals"])
@@ -1517,10 +1524,17 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(blockers, [])
 
         report, blockers = fixture({"boot": "boot-a", "pid": os.getpid(),
-                                    "start": "reused"})
+                                    "start": other_start})
         self.assertEqual(report["terminals"], [])
         self.assertFalse(report["unknown"], report)
         self.assertEqual(blockers, [])
+
+        report, blockers = fixture({"boot": "boot-a", "pid": os.getpid(),
+                                    "start": "reused"})
+        self.assertEqual(report["terminals"], [])
+        self.assertTrue(report["unknown"], report)
+        self.assertTrue(blockers, blockers)
+        self.assertIn("private tmux owner record is invalid", blockers[0])
 
         report, blockers = fixture({"boot": "boot-a", "pending": True})
         self.assertTrue(report["unknown"])

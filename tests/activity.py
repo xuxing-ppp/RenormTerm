@@ -122,6 +122,16 @@ class ActivityTests(unittest.TestCase):
         path.write_text(json.dumps(record))
         return path
 
+    @staticmethod
+    def other_start(identity):
+        """Return a syntactically valid start identity from another process."""
+        if renorm_platform.DARWIN:
+            parsed = time.strptime(" ".join(identity.start.split()),
+                                   "%a %b %d %H:%M:%S %Y")
+            earlier = time.localtime(time.mktime(parsed) - 86400)
+            return time.strftime("%a %b %d %H:%M:%S %Y", earlier)
+        return str(int(identity.start) + 1)
+
     def test_live_zellij_socket_is_active_and_closed_or_stale_socket_is_inactive(self):
         app = self.app()
         live = self.zellij_socket("renormterm-live")
@@ -143,7 +153,7 @@ class ActivityTests(unittest.TestCase):
         self.assertFalse(renorm_activity.blocks(report))
         self.assertEqual(renorm_activity.activity_message(report), "")
 
-    def test_live_client_is_attached_and_reused_or_dead_pid_is_ignored(self):
+    def test_live_client_is_attached_and_valid_start_mismatch_or_dead_pid_is_ignored(self):
         app = self.app()
         child = self.sleeper()
         identity = renorm_process.process(child.pid)
@@ -156,7 +166,7 @@ class ActivityTests(unittest.TestCase):
         self.assertFalse(report["unknown"], report)
         self.assertTrue(renorm_activity.blocks(report))
 
-        path.write_text(json.dumps(dict(record, start="reused")))
+        path.write_text(json.dumps(dict(record, start=self.other_start(identity))))
         report = renorm_activity.activity(app)
         self.assertEqual(report["status"], renorm_activity.INACTIVE, report)
         self.assertFalse(report["unknown"], report)
@@ -185,30 +195,103 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
         self.assertTrue(any(str(path) in item for item in report["evidence"]), report)
 
+        identity = renorm_process.process(os.getpid())
+        path.write_text(json.dumps({"project": "renormterm-client",
+                                    "pid": os.getpid(), "start": "not-a-start"}))
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
+        self.assertTrue(any(str(path) in item and "invalid" in item
+                            for item in report["evidence"]), report)
+
         if os.geteuid() != 0:
             path.write_text(json.dumps({"project": "renormterm-client",
-                                        "pid": os.getpid(), "start": "x"}))
+                                        "pid": os.getpid(), "start": identity.start}))
             path.chmod(0)
             try:
                 report = renorm_activity.activity(app)
             finally:
                 path.chmod(0o600)
             self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
-            self.assertTrue(any(str(path) in item for item in report["evidence"]), report)
+            self.assertTrue(any(str(path) in item and "unreadable" in item
+                                for item in report["evidence"]), report)
 
         path.unlink()
         report = renorm_activity.activity(app)
-        self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
-        self.assertTrue(any(str(path) in item for item in report["evidence"]), report)
+        self.assertEqual(report["status"], renorm_activity.INACTIVE, report)
+        self.assertFalse(report["unknown"], report)
+        self.assertFalse(renorm_activity.blocks(report))
 
-        shutil.rmtree(path.parent.parent)
+        path.mkdir()
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
+        self.assertTrue(any(str(path) in item and "not a regular file" in item
+                            for item in report["evidence"]), report)
+        path.rmdir()
+        os.mkfifo(path)
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
+        self.assertTrue(any(str(path) in item and "not a regular file" in item
+                            for item in report["evidence"]), report)
+        path.unlink()
         outside = self.base / "outside-clients"
         outside.mkdir()
+        path.symlink_to(outside)
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
+        self.assertTrue(any(str(path) in item and "symlink" in item
+                            for item in report["evidence"]), report)
+        path.unlink()
+        shutil.rmtree(path.parent.parent)
         clients = self.sockets / "clients"
         clients.symlink_to(outside)
         report = renorm_activity.activity(app)
         self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
         self.assertTrue(any(str(clients) in item for item in report["evidence"]), report)
+
+    def test_missing_unreadable_and_abnormal_owned_index_are_distinguished(self):
+        app = self.app()
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.INACTIVE, report)
+        self.assertFalse(report["unknown"], report)
+        store = self.state / "managed"
+        store.mkdir(mode=0o700)
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.INACTIVE, report)
+        index = store / "index.json"
+        outside = self.base / "outside-index.json"
+        outside.write_text('{"version": 3, "workspaces": {}, "terminals": {}}')
+        index.symlink_to(outside)
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
+        self.assertTrue(any(str(index) in item and "symlink" in item
+                            for item in report["evidence"]), report)
+        index.unlink()
+        index.mkdir()
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
+        self.assertTrue(any(str(index) in item and "not a regular file" in item
+                            for item in report["evidence"]), report)
+        index.rmdir()
+        os.mkfifo(index)
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
+        self.assertTrue(any(str(index) in item and "not a regular file" in item
+                            for item in report["evidence"]), report)
+        index.unlink()
+        index.write_text('{"version": 3, "workspaces": {}, "terminals": {}}')
+        if os.geteuid() != 0:
+            index.chmod(0)
+            try:
+                report = renorm_activity.activity(app)
+            finally:
+                index.chmod(0o600)
+            self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
+            self.assertTrue(any(str(index) in item and "unreadable" in item
+                                for item in report["evidence"]), report)
+        index.unlink()
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.INACTIVE, report)
+        self.assertFalse(report["unknown"], report)
 
     def test_unreadable_socket_root_is_unknown_not_exited(self):
         if os.geteuid() == 0:
@@ -298,10 +381,49 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(report["status"], renorm_activity.INACTIVE, report)
         self.assertFalse(report["unknown"], report)
 
-        owner.write_text(json.dumps({"boot": boot, "pid": os.getpid(), "start": "reused"}))
+        owner.write_text(json.dumps({"boot": boot, "pid": os.getpid(),
+                                     "start": self.other_start(identity)}))
         report = renorm_activity.activity(app)
         self.assertEqual(report["status"], renorm_activity.INACTIVE, report)
         self.assertFalse(report["unknown"], report)
+
+        owner.write_text(json.dumps({"boot": boot, "pid": os.getpid(), "start": "reused"}))
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
+        self.assertTrue(any(str(owner) in item and "invalid" in item
+                            for item in report["evidence"]), report)
+
+        if os.geteuid() != 0:
+            owner.write_text(json.dumps({"boot": boot, "pid": os.getpid(),
+                                         "start": identity.start}))
+            owner.chmod(0)
+            try:
+                report = renorm_activity.activity(app)
+            finally:
+                owner.chmod(0o600)
+            self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
+            self.assertTrue(any(str(owner) in item and "unreadable" in item
+                                for item in report["evidence"]), report)
+
+        owner.unlink()
+        owner.mkdir()
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
+        self.assertTrue(any(str(owner) in item and "not a regular file" in item
+                            for item in report["evidence"]), report)
+        owner.rmdir()
+        os.mkfifo(owner)
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
+        self.assertTrue(any(str(owner) in item and "not a regular file" in item
+                            for item in report["evidence"]), report)
+        owner.unlink()
+        owner.symlink_to(self.base / "missing-owner")
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
+        self.assertTrue(any(str(owner) in item and "symlink" in item
+                            for item in report["evidence"]), report)
+        owner.unlink()
 
         owner.write_text(json.dumps({"boot": boot, "pending": True}))
         report = renorm_activity.activity(app)
@@ -315,6 +437,9 @@ class ActivityTests(unittest.TestCase):
         self.assertTrue(any(str(owner) in item for item in report["evidence"]), report)
 
         owner.unlink()
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.INACTIVE, report)
+        self.assertFalse(report["unknown"], report)
         self.bind_socket(self.sockets / "tmux")
         report = renorm_activity.activity(app)
         self.assertEqual(report["status"], renorm_activity.ACTIVE, report)

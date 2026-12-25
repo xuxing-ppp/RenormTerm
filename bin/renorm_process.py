@@ -3,8 +3,10 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+import time
 
 
 class RiskChanged(RuntimeError):
@@ -50,6 +52,19 @@ def process(pid):
     if sys.platform == "darwin":
         return _darwin_process(pid)
     return _linux_process(pid)
+
+
+def valid_start(value):
+    """Return whether a stored process start identity has the platform format."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    if sys.platform == "darwin":
+        try:
+            time.strptime(" ".join(value.split()), "%a %b %d %H:%M:%S %Y")
+        except ValueError:
+            return False
+        return True
+    return re.fullmatch(r"[0-9]+", value) is not None
 
 
 def boot_id():

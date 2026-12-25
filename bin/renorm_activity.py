@@ -69,6 +69,8 @@ def _socket_root(app, reasons):
 
 
 def _live_process(pid, start):
+    if not renorm_process.valid_start(start):
+        return None, "invalid process start identity"
     try:
         identity = renorm_process.process(pid)
     except (ProcessLookupError, FileNotFoundError):
@@ -80,12 +82,41 @@ def _live_process(pid, start):
     return True, None
 
 
+def _read_record(path, label):
+    """Read a regular owned record, distinguishing missing, unreadable and invalid types."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "missing", None
+    except OSError as error:
+        return "error", f"{label} is unreadable: {path}: {error}"
+    if stat.S_ISLNK(info.st_mode):
+        return "invalid", f"{label} is a symlink: {path}"
+    if not stat.S_ISREG(info.st_mode):
+        return "invalid", f"{label} is not a regular file: {path}"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return "missing", None
+    except OSError as error:
+        return "error", f"{label} is unreadable: {path}: {error}"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "invalid", f"{label} is not a regular file: {path}"
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            payload = handle.read()
+        return "ok", payload
+    except OSError as error:
+        return "error", f"{label} is unreadable: {path}: {error}"
+    finally:
+        os.close(fd)
+
+
 def _read_clients(socket_root, reasons):
     if socket_root is None:
         return set(), False
     clients = socket_root / "clients"
-    if not os.path.lexists(clients):
-        return set(), True
     try:
         info = clients.lstat()
     except FileNotFoundError:
@@ -129,24 +160,24 @@ def _read_clients(socket_root, reasons):
             fault(f"client record entry is not a directory: {entry}")
             continue
         record_path = entry / "client.json"
-        if not os.path.lexists(record_path):
-            fault(f"client record is missing: {record_path}")
+        kind, payload = _read_record(record_path, "client record")
+        if kind == "missing":
+            continue
+        if kind != "ok":
+            fault(payload)
             continue
         try:
-            if record_path.is_symlink():
-                raise RuntimeError("symlink")
-            record = json.loads(record_path.read_text())
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError, UnicodeError, RuntimeError) as error:
-            fault(f"client record is unreadable: {record_path}: {error}")
+            record = json.loads(payload.decode("utf-8"))
+        except (UnicodeError, ValueError) as error:
+            fault(f"client record is invalid: {record_path}: {error}")
             continue
         if not isinstance(record, dict) or not record:
             fault(f"client record is invalid: {record_path}")
             continue
         if (not isinstance(record.get("project"), str) or not record["project"]
                 or not _valid_pid(record.get("pid"))
-                or not isinstance(record.get("start"), str) or not record["start"]):
+                or not isinstance(record.get("start"), str)
+                or not renorm_process.valid_start(record["start"])):
             fault(f"client record is invalid: {record_path}")
             continue
         live, error = _live_process(record["pid"], record["start"])
@@ -160,8 +191,6 @@ def _read_clients(socket_root, reasons):
 def _read_index(app, reasons):
     empty = {"workspaces": {}, "terminals": {}, "error": None, "legacy": False}
     store = Path(app.STATE) / "managed"
-    if not os.path.lexists(store):
-        return empty
     try:
         info = store.lstat()
     except FileNotFoundError:
@@ -176,8 +205,6 @@ def _read_index(app, reasons):
         reasons.append(message)
         return dict(empty, error=message)
     index = store / "index.json"
-    if not os.path.lexists(index):
-        return empty
     try:
         import renorm_managed
     except ImportError as error:
@@ -330,13 +357,8 @@ def backend_owner(socket_path, *, reasons=None):
         if socket_path.is_symlink():
             return unknown(f"private tmux socket is a symlink: {socket_path}")
         owner = socket_path.parent / "tmux-owner.json"
-        try:
-            if owner.is_symlink():
-                return unknown(f"private tmux owner record is a symlink: {owner}")
-            text = owner.read_text()
-        except FileNotFoundError:
-            if not os.path.lexists(socket_path):
-                return False
+        kind, payload = _read_record(owner, "private tmux owner record")
+        if kind == "missing":
             try:
                 info = socket_path.lstat()
             except FileNotFoundError:
@@ -351,11 +373,11 @@ def backend_owner(socket_path, *, reasons=None):
             if live is None:
                 return unknown(f"private tmux socket cannot be verified: {socket_path}")
             return unknown(f"private tmux socket has no owner record: {socket_path}")
-        except (OSError, UnicodeError) as error:
-            return unknown(f"private tmux owner record is unreadable: {owner}: {error}")
+        if kind != "ok":
+            return unknown(payload)
         try:
-            record = json.loads(text)
-        except ValueError as error:
+            record = json.loads(payload.decode("utf-8"))
+        except (UnicodeError, ValueError) as error:
             return unknown(f"private tmux owner record is invalid: {owner}: {error}")
         if not isinstance(record, dict) or not record or not isinstance(record.get("boot"), str):
             return unknown(f"private tmux owner record is invalid: {owner}")
@@ -368,7 +390,8 @@ def backend_owner(socket_path, *, reasons=None):
         if record.get("pending"):
             return unknown(f"private tmux owner record is pending: {owner}")
         pid, start = record.get("pid"), record.get("start")
-        if not _valid_pid(pid) or not isinstance(start, str) or not start:
+        if (not _valid_pid(pid) or not isinstance(start, str)
+                or not renorm_process.valid_start(start)):
             return unknown(f"private tmux owner record is invalid: {owner}")
         live, error = _live_process(pid, start)
         if error:

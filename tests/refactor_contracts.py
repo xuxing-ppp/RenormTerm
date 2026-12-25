@@ -1255,8 +1255,6 @@ def _activity_unknown_probe():
         clients.mkdir(mode=0o700)
         entry.mkdir(mode=0o700)
         record_path = entry / "client.json"
-        record_path.write_text(json.dumps({"project": "renormterm-client", "pid": child.pid,
-                                           "start": "reused"}))
         preview_root = cache / "preview"
         preview_root.mkdir(mode=0o700, parents=True)
         preview = preview_root / str(child.pid)
@@ -1268,12 +1266,29 @@ def _activity_unknown_probe():
         stale_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         stale_socket.bind(str(contract / "renormterm-stale"))
         stale_socket.close()
+        import time
+        identity = renorm_process.process(child.pid)
+        if renorm_platform.DARWIN:
+            parsed = time.strptime(" ".join(identity.start.split()),
+                                   "%a %b %d %H:%M:%S %Y")
+            other_start = time.strftime("%a %b %d %H:%M:%S %Y",
+                                        time.localtime(time.mktime(parsed) - 86400))
+        else:
+            other_start = str(int(identity.start) + 1)
+        record_path.write_text(json.dumps({"project": "renormterm-client", "pid": child.pid,
+                                           "start": other_start}))
         try:
             report = renorm_activity.activity(app)
             if (report["status"] != "inactive" or report["unknown"]
                     or report["sessions"] or report["terminals"]
                     or renorm_activity.blocks(report)):
-                return False, f"stale records, reused PID or preview dir were treated as active/unknown: {report}"
+                return False, f"stale records, valid PID mismatch or preview dir were treated as active/unknown: {report}"
+            record_path.write_text(json.dumps({"project": "renormterm-client",
+                                               "pid": child.pid, "start": "reused"}))
+            report = renorm_activity.activity(app)
+            if (report["status"] != "unknown" or not report["unknown"]
+                    or not any(str(record_path) in item for item in report["evidence"])):
+                return False, f"corrupt start identity was treated as exited: {report}"
             record_path.write_text("{broken")
             report = renorm_activity.activity(app)
             if (report["status"] != "unknown" or not report["unknown"]
@@ -1283,7 +1298,6 @@ def _activity_unknown_probe():
             if "unverified process state" not in message or str(record_path) not in message:
                 return False, f"unknown evidence message lacks concrete reason: {message}"
             if os.geteuid() != 0:
-                identity = renorm_process.process(child.pid)
                 record_path.write_text(json.dumps({
                     "project": "renormterm-client", "pid": child.pid,
                     "start": identity.start}))
@@ -1293,17 +1307,32 @@ def _activity_unknown_probe():
                 finally:
                     record_path.chmod(0o600)
                 if (report["status"] != "unknown"
-                        or not any(str(record_path) in item for item in report["evidence"])):
+                        or not any(str(record_path) in item and "unreadable" in item
+                                   for item in report["evidence"])):
                     return False, f"permission error was treated as exited: {report}"
             record_path.unlink()
+            report = renorm_activity.activity(app)
+            if (report["status"] != "inactive" or report["unknown"]
+                    or renorm_activity.blocks(report)):
+                return False, f"missing client record blocked maintenance: {report}"
+            record_path.mkdir()
+            report = renorm_activity.activity(app)
+            if (report["status"] != "unknown"
+                    or not any(str(record_path) in item and "not a regular file" in item
+                               for item in report["evidence"])):
+                return False, f"abnormal client record type was not rejected: {report}"
+            record_path.rmdir()
             outside = Path(folder) / "outside"
             outside.mkdir()
+            record_path.symlink_to(outside)
+            report = renorm_activity.activity(app)
+            if (report["status"] != "unknown"
+                    or not any(str(record_path) in item and "symlink" in item
+                               for item in report["evidence"])):
+                return False, f"symlink client record did not block: {report}"
+            record_path.unlink()
             workspaces = cache / "workspaces"
             workspaces.symlink_to(outside)
-            report = renorm_activity.activity(app)
-            if report["status"] != "unknown" or not any(
-                    str(record_path) in item for item in report["evidence"]):
-                return False, f"missing owned client record did not block: {report}"
             record_path.parent.rmdir()
             clients.rmdir()
             index.write_text("{broken")
@@ -1315,6 +1344,14 @@ def _activity_unknown_probe():
                 "version": 3, "workspaces": {}, "terminals": {}}))
             if renorm_platform.DARWIN:
                 owner = sockets / "tmux-owner.json"
+                owner.write_text(json.dumps({
+                    "boot": renorm_process.boot_id(), "pid": os.getpid(),
+                    "start": "reused"}))
+                report = renorm_activity.activity(app)
+                if (report["status"] != "unknown"
+                        or not any(str(owner) in item and "invalid" in item
+                                   for item in report["evidence"])):
+                    return False, f"corrupt Darwin owner start identity was treated as exited: {report}"
                 owner.write_text("{broken")
                 report = renorm_activity.activity(app)
                 if (report["status"] != "unknown"
@@ -1333,8 +1370,9 @@ def _activity_unknown_probe():
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait(timeout=5)
-    return True, ("stale records, reused PID, operation flag and preview resources were inactive; "
-                  "corrupt/permission-denied owned client, owner and index evidence blocked as Unknown")
+    return True, ("stale records, valid PID mismatch, operation flag and preview resources were inactive; "
+                  "missing record was ignored; corrupt start/permission-denied/abnormal-type owned client, "
+                  "owner and index evidence blocked as Unknown")
 
 
 def _activity_closed_ui_terminal_probe():
