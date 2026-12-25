@@ -194,9 +194,8 @@ class Dependencies:
         self.brew = {}
         if host.DARWIN:
             self.packages = dict.fromkeys(platform_tools(self.packages))
-            self.libraries = {"utf8proc": host.utf8proc()}
             self.brew = {
-                "tmux": "tmux", "utf8proc": "utf8proc", "node": "node", "npm": "node",
+                "tmux": "tmux", "node": "node", "npm": "node",
                 "rg": "ripgrep", "fd": "fd",
                 "gh": "gh", "lazygit": "lazygit", "nvim": "neovim",
                 "pandoc": "pandoc", "typst": "typst", "tree-sitter": "tree-sitter",

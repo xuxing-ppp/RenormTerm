@@ -7,6 +7,7 @@ import os
 import sys
 
 from renorm_display import ANSI, CONTROLS, clip, display_width, graphemes, tail_clip, wrap
+from uniseg.graphemecluster import GCB, grapheme_cluster_break
 
 
 PALETTES = {
@@ -162,10 +163,22 @@ class MouseInput:
             return None
         return 0, x, y, 0, mask
 
+
+def printable_input(key):
+    """Accept printable text plus joiners and extenders inside pasted clusters."""
+    if not isinstance(key, str) or not key:
+        return False
+    if key.isprintable():
+        return True
+    return all(grapheme_cluster_break(char) in (GCB.EXTEND, GCB.ZWJ, GCB.PACINGMARK,
+                                                 GCB.PREPEND)
+               for char in key)
+
+
 def read_paste(screen):
     parts = []
     while (key := screen.get_wch()) != PASTE_END:
-        if isinstance(key, str) and key.isprintable():
+        if printable_input(key):
             parts.append(key)
     return parts
 
@@ -484,7 +497,7 @@ class Search:
                 self.text, self.cursor = source.pop()
                 self.inserting = False
             return self.text != before[0]
-        inserting = isinstance(key, str) and key.isprintable()
+        inserting = printable_input(key)
         if key in ("\x1b", "\x03"):
             clusters, i = [], 0
         elif key in ("\x01", curses.KEY_HOME):

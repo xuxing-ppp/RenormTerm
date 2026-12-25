@@ -26,7 +26,7 @@ import refactor_isolation as isolation
 
 ROOT = isolation.ROOT
 sys.path.insert(0, str(ROOT / "bin"))
-ENABLED_STEPS = frozenset({1})
+ENABLED_STEPS = frozenset({1, 2})
 
 
 @dataclass(frozen=True)
@@ -191,6 +191,244 @@ def _display_probe():
         f"{len(record['clip_wrap'])} clip/wrap cases, "
         f"{len(record['tables'])} tables match frozen baseline"
     )
+
+
+def _unicode_grapheme_probe():
+    import renorm_display as display
+
+    samples = {
+        "chinese": ("中文abc", ["中", "文", "a", "b", "c"], [2, 2, 1, 1, 1]),
+        "combining": ("e\u0301x", ["e\u0301", "x"], [1, 1]),
+        "double_combining": ("a\u0301\u0302z", ["a\u0301\u0302", "z"], [1, 1]),
+        "variation15": ("\u2764\ufe0e", ["\u2764\ufe0e"], [1]),
+        "variation16": ("\u2764\ufe0f", ["\u2764\ufe0f"], [2]),
+        "skin_tone_zwj": ("\U0001f469\U0001f3fd\u200d\U0001f680",
+                          ["\U0001f469\U0001f3fd\u200d\U0001f680"], [2]),
+        "family": ("\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466",
+                   ["\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466"], [2]),
+        "keycap": ("1\ufe0f\u20e3", ["1\ufe0f\u20e3"], [2]),
+        "keycap_no_vs": ("1\u20e3", ["1\u20e3"], [2]),
+        "flags": ("\U0001f1e8\U0001f1f3\U0001f1fa\U0001f1f8",
+                  ["\U0001f1e8\U0001f1f3", "\U0001f1fa\U0001f1f8"], [2, 2]),
+        "subdivision_flag": (
+            "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f",
+            ["\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"], [2],
+        ),
+        "indic_conjunct": ("\u0915\u094d\u0937", ["\u0915\u094d\u0937"], [1]),
+        "hangul": ("\u1100\u1161", ["\u1100\u1161"], [2]),
+        "controls": ("A\tB\nC\x7f", ["A", "\t", "B", "\n", "C", "\x7f"],
+                     [1, 0, 1, 0, 1, 0]),
+        "zero_width": ("a\u200bb", ["a", "\u200b", "b"], [1, 0, 1]),
+        "crlf": ("\r\n", ["\r\n"], [0]),
+    }
+    for name, (text, clusters, widths) in samples.items():
+        actual = list(display.graphemes(text))
+        if actual != clusters:
+            return False, f"{name}: clusters {actual!r} != {clusters!r}"
+        actual_widths = [display.cluster_width(cluster) for cluster in actual]
+        if actual_widths != widths:
+            return False, f"{name}: widths {actual_widths!r} != {widths!r}"
+        if display.display_width(text) != sum(widths):
+            return False, f"{name}: total width mismatch"
+    ok, detail = _display_probe()
+    if not ok:
+        return False, detail
+    return True, f"{len(samples)} extended samples plus frozen baseline conform"
+
+
+def _unicode_containment_probe():
+    import contextlib
+
+    import renorm_display as display
+
+    def prefixes(clusters):
+        result = {""}
+        current = ""
+        for cluster in clusters:
+            current += cluster
+            result.add(current)
+        return result
+
+    def suffixes(clusters):
+        result = {""}
+        current = ""
+        for cluster in reversed(clusters):
+            current = cluster + current
+            result.add(current)
+        return result
+
+    corpus = [
+        "中文 e\u0301 👩🏽\u200d💻 1\ufe0f\u20e3 🇨🇳",
+        "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466",
+        "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f",
+        "\u0915\u094d\u0937\u0915\u094d\u0937",
+        "a\u200bb\u0301\u0302c",
+        "x\t\t\U0001f469\U0001f3fd\u200d\U0001f680\n",
+        "\u00b7\u03a9\u00a7",
+    ]
+    checked = 0
+    for text in corpus:
+        clusters = list(display.graphemes(text))
+        pre, suf = prefixes(clusters), suffixes(clusters)
+        total = display.display_width(text)
+        for width in range(max(4, total + 3)):
+            checked += 1
+            clipped = display.clip(text, width)
+            if width == 0:
+                if clipped != "":
+                    return False, f"clip({text!r}, 0) = {clipped!r}"
+            elif display.display_width(clipped) > width or (
+                total <= width and clipped != text
+            ) or (total > width and (
+                not clipped.endswith("…") or clipped[:-1] not in pre
+            )):
+                return False, f"clip({text!r}, {width}) split or overflow: {clipped!r}"
+            tail = display.tail_clip(text, width)
+            if width == 0:
+                if tail != "":
+                    return False, f"tail_clip({text!r}, 0) = {tail!r}"
+            elif display.display_width(tail) > width or (
+                total <= width and tail != text
+            ) or (total > width and (
+                not tail.startswith("…") or tail[1:] not in suf
+            )):
+                return False, f"tail_clip({text!r}, {width}) split or overflow: {tail!r}"
+            lines = list(display.wrap(text, width))
+            if width == 0:
+                if lines != [""]:
+                    return False, f"wrap({text!r}, 0) = {lines!r}"
+                continue
+            if any(display.display_width(line) > width for line in lines):
+                return False, f"wrap({text!r}, {width}) overflows: {lines!r}"
+            expected = [
+                cluster if display.cluster_width(cluster) <= width else "…"
+                for cluster in clusters
+            ]
+            actual = [cluster for line in lines for cluster in display.graphemes(line)]
+            if actual != expected:
+                return False, f"wrap({text!r}, {width}) split a cluster"
+    columns = [
+        display.Column("name", "Project", minimum=5),
+        display.Column("path", "Path", minimum=8),
+        display.Column("status", "Status", status=True, minimum=4),
+        display.Column("note", "Note", minimum=4),
+    ]
+    rows = [
+        {"name": "中文项目", "path": "/data/项目/长名称", "status": "Attached",
+         "note": "e\u0301 👩🏽\u200d💻"},
+        {"name": "ascii", "path": "/data/tmp/demo", "status": "Closed",
+         "note": "1️⃣ 🇨🇳"},
+        {"name": "empty", "path": None, "status": "", "note": "a\u0301\tb\nc" * 5},
+    ]
+    for width in (24, 36, 48, 80):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            display.table(columns, rows, width)
+        for line in output.getvalue().splitlines():
+            if display.display_width(line) > width:
+                return False, f"table at {width} overflowed: {line!r}"
+    return True, f"{checked} clip/tail/wrap width cases and four table widths contained clusters"
+
+
+def _unicode_editing_probe():
+    from types import SimpleNamespace
+
+    import renorm_display as display
+    import renorm_manager_ui
+    from renorm_prompt import Search
+
+    clusters = ["e\u0301", "👩🏽\u200d💻", "🇨🇳", "1️⃣", "中"]
+    text = "".join(clusters)
+    search = Search()
+    for char in text:
+        if not search.edit(char):
+            return False, f"Search rejected insertion of {char!r}"
+    if search.text != text or search.cursor != len(clusters):
+        return False, f"Search insertion state wrong: {search.text!r}/{search.cursor}"
+    for expected in ("".join(clusters[:-1]), "".join(clusters[:-2]),
+                     "".join(clusters[:-3]), "".join(clusters[:-4]), ""):
+        search.edit("\x7f")
+        if search.text != expected or search.cursor != len(list(display.graphemes(expected))):
+            return False, f"Search backspace state wrong: {search.text!r}/{search.cursor}"
+    search.text = "a中👩🏽\u200d💻e\u0301🇨🇳"
+    search.cursor = 0
+    for cells, expected in ((0, 0), (1, 1), (3, 2), (5, 3), (6, 4), (8, 5)):
+        search.position(0, cells)
+        if search.cursor != expected:
+            return False, f"Search position({cells}) = {search.cursor}, expected {expected}"
+    state = SimpleNamespace(
+        notice="",
+        _screen=SimpleNamespace(getmaxyx=lambda: (24, 80)),
+        _top_page=lambda: "packages",
+        _package_editing=True,
+        _package_search="👩🏽\u200d💻e\u0301🇨🇳",
+        _rows_cache=[],
+    )
+    renorm_manager_ui.ManagerUI._handle(state, "\x7f")
+    if state._package_search != "👩🏽\u200d💻e\u0301":
+        return False, f"Manager package search removed partial cluster: {state._package_search!r}"
+    return True, "search cursor/position and backspace keep grapheme clusters"
+
+
+def _unicode_vendor_probe():
+    import subprocess
+
+    script = r"""
+import builtins, socket, sys
+from pathlib import Path
+root = Path(sys.argv[1]).resolve()
+real_import = builtins.__import__
+def guarded(name, *args, **kwargs):
+    if name == "ctypes" or name.startswith("ctypes."):
+        raise AssertionError("ctypes import attempted")
+    return real_import(name, *args, **kwargs)
+builtins.__import__ = guarded
+def no_network(*_args, **_kwargs):
+    raise AssertionError("network attempted")
+socket.socket = no_network
+sys.path.insert(0, str(root / "bin"))
+import renorm_display as display
+for name in ("uniseg", "wcwidth"):
+    path = Path(sys.modules[name].__file__).resolve()
+    assert path.is_relative_to(root / "bin/vendor"), (name, path)
+assert sys.modules["uniseg"].unidata_version == "16.0.0"
+assert sys.modules["wcwidth"].__version__ == "0.9.6"
+assert "ctypes" not in sys.modules
+assert display.display_width("中文e\u0301👩🏽‍💻1️⃣🇨🇳") == 11
+assert list(display.graphemes("👨‍👩‍👧‍👦🇨🇳1️⃣")) == ["👨‍👩‍👧‍👦", "🇨🇳", "1️⃣"]
+print("OK")
+"""
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": os.environ.get("HOME", ""),
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    result = subprocess.run(
+        [sys.executable, "-B", "-S", "-c", script, str(ROOT)],
+        capture_output=True, text=True, timeout=30, env=env, check=False,
+    )
+    if result.returncode:
+        return False, f"isolated import failed: {result.stderr.strip() or result.stdout.strip()}"
+    listed = set((ROOT / "scripts/release-files.txt").read_text().splitlines())
+    for path in (ROOT / "bin/vendor").rglob("*"):
+        if not path.is_file() or path.name == ".DS_Store" or "__pycache__" in path.parts:
+            continue
+        relative = path.relative_to(ROOT).as_posix()
+        if relative not in listed:
+            return False, f"release manifest is missing {relative}"
+    for relative in ("bin/vendor/README.md", "bin/vendor/UNICODE-LICENSE.txt",
+                     "bin/vendor/uniseg/LICENSE", "bin/vendor/wcwidth/LICENSE"):
+        if relative not in listed:
+            return False, f"release manifest is missing {relative}"
+    for relative in ("bin/renorm_display.py", "bin/renorm_platform.py", "bin/renorm_deps.py",
+                     "deps/apt.txt", "docs/development.md", "docs/installation.md",
+                     ".github/workflows/platform.yml", ".github/workflows/release.yml",
+                     "THIRD_PARTY_NOTICES.md"):
+        if "utf8proc" in (ROOT / relative).read_text().lower():
+            return False, f"system utf8proc reference remains in {relative}"
+    return True, "vendored Unicode imports, data, licenses and release manifest verified without ctypes or network"
 
 
 def _provider_probe(selected, shared_compatible, private_healthy):
@@ -505,6 +743,42 @@ def _register_contracts():
         "The pre-refactor display baseline corpus and widths in tests/refactor-display-baseline.json",
         "Same grapheme boundaries, cluster widths, widths, clip/tail_clip/wrap outputs and table lines",
         check=_display_probe,
+    )
+    add(
+        "UNI-GRAPHEME-WIDTH",
+        "§10, §16.6",
+        2,
+        "Self-contained Unicode grapheme boundaries and widths cover accepted scripts",
+        "Chinese, combining marks, variation selectors, emoji modifiers, ZWJ sequences, keycaps, flags, Indic conjuncts, Hangul and controls",
+        "Vendored segmentation and widths split clusters correctly, preserve widths, and retain every frozen display sample",
+        check=_unicode_grapheme_probe,
+    )
+    add(
+        "UNI-CLIP-WRAP-CONTAINMENT",
+        "§10, §16.6",
+        2,
+        "Truncation, wrapping and tables never split a cluster or exceed target width",
+        "Unicode values and widths including zero, one, narrow and oversized targets",
+        "clip/tail_clip/wrap/table outputs contain only whole clusters and fit the requested width",
+        check=_unicode_containment_probe,
+    )
+    add(
+        "UNI-INPUT-CLUSTER-EDITING",
+        "§10, §16.6",
+        2,
+        "Editable Unicode input deletes and positions by grapheme cluster",
+        "Search and Manager package search contain combining, ZWJ, keycap and flag clusters",
+        "Backspace removes the whole cluster; cursor/position stay on cluster boundaries",
+        check=_unicode_editing_probe,
+    )
+    add(
+        "UNI-SELF-CONTAINED-VENDOR",
+        "§10, §16.6",
+        2,
+        "Unicode implementation and data ship with the application without system library loading",
+        "Fresh isolated import with ctypes and network blocked; frozen versions and release manifest checked",
+        "Vendored uniseg/wcwidth files, Unicode data, licenses and notices are present; no utf8proc loading or dependency remains",
+        check=_unicode_vendor_probe,
     )
     for selected in ("shared", "private"):
         for shared_ok in (True, False):

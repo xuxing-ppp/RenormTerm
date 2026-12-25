@@ -1085,7 +1085,8 @@ Keep manually installed Mason packages: ruff
         from renorm_manager_ui import ManagerUI
         ui = ManagerUI(self.app)
         ui.session = None
-        library = next(iter(ui._deps().libraries))
+        library = "fixture-library"
+        ui._deps().libraries = {library: "/nonexistent/libfixture.so"}
         ui._status = lambda: {
             "configuration": {"source": "saved"},
             "python": {"effective": {"compatible": True, "version": "3.12.16"}},
@@ -2953,6 +2954,26 @@ Keep manually installed Mason packages: ruff
         self.assertFalse(ui._package_editing)
         ui._handle("s")
         self.assertEqual(ui._package_status, "installed")
+
+    def test_package_search_backspace_removes_whole_unicode_cluster(self):
+        from renorm_manager_ui import ManagerUI
+        ui = ManagerUI(self.app)
+        ui.session = None
+        ui._screen = SimpleNamespace(getmaxyx=lambda: (35, 120))
+        ui._open_page("packages")
+        self.assertFalse(ui._handle("/"))
+        text = "👩🏽‍💻e\u03011️⃣🇨🇳"
+        for char in text:
+            ui._handle(char)
+        self.assertEqual(ui._package_search, text)
+        self.assertIs(ui._handle("\x7f"), False)
+        self.assertEqual(ui._package_search, "👩🏽‍💻e\u03011️⃣")
+        ui._handle("\x7f")
+        self.assertEqual(ui._package_search, "👩🏽‍💻e\u0301")
+        ui._handle("\x7f")
+        self.assertEqual(ui._package_search, "👩🏽‍💻")
+        ui._handle("\x7f")
+        self.assertEqual(ui._package_search, "")
 
     def test_mouse_leaves_package_search_and_dispatches_same_click(self):
         import curses

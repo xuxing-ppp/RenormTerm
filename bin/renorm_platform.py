@@ -63,10 +63,6 @@ def homebrew():
     return shutil.which("brew") or "/opt/homebrew/bin/brew"
 
 
-def utf8proc():
-    return "/opt/homebrew/opt/utf8proc/lib/libutf8proc.dylib" if DARWIN else "libutf8proc.so.3"
-
-
 def runtime_base():
     if DARWIN:
         return Path("/private/tmp") / f"rt-{os.getuid()}"

@@ -1,14 +1,14 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-25（步骤 1 macOS 与 Ubuntu 重构前基线验收全部通过；步骤 1 完成，等待人工审核）
+最后更新：2026-12-25（步骤 2 Unicode 自包含 macOS 实施与相关测试完成；等待 Ubuntu 专项验收）
 
 ## 当前状态
 
-- 工作分支：`refactor/dependency-model`；起点父提交：`f8debc7fa17c3e610209f632671e7972962a4404`（开始时工作区干净）。
-- **步骤 1：固定基线和最终契约 — 完成（2026-12-25）。** macOS 与 Ubuntu 重构前基线验收均已完成，实际结果见下文。
-- **未进入步骤 2，也未部署。** 本次仅回填 Ubuntu 验收记录并更新步骤 1 状态，未修改生产代码、正式安装、用户配置或项目数据。
-- 先前已验证的测试设施/文档 checkpoint 为 `69ac65588644b0aedb1d27385eeeced80229a474`（父提交为重构前基线 `f8debc7fa17c3e610209f632671e7972962a4404`）；本次回填提交的实际 hash 不能自包含在本文件中，以 `git log -1` 为准。
-- 根目录的 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件均受 Git 追踪；基线运行阶段没有暂存或提交，之后仅进行了测试设施/文档 checkpoint 和本次验收回填提交。没有暂时停用的产品功能，也没有改写或删除现有测试。
+- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。本次步骤 2 checkpoint 的父提交为 `f740618`，本次提交自身 hash 以 `git log -1` 为准。
+- **步骤 1：固定基线和最终契约 — 完成（2026-12-25，已通过人工审核）。** macOS 与 Ubuntu 重构前基线验收均已完成，实际结果见下文。
+- **步骤 2：Unicode 自包含 — macOS 实施与相关测试完成（2026-12-25）；等待 Ubuntu 专项验收，尚未标记完成。** `libutf8proc` 加载、探测和依赖声明已移除，Unicode 分段与宽度实现及数据随应用文件分发。
+- **未进入步骤 3，未部署至正式环境，未合并分支。** 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 2 新增的 vendor 文件、测试和文档均在本次 checkpoint 内。没有暂时停用的产品功能，也没有改写或删除步骤 1 契约；`tests/manager.py` 仅增加 Unicode 删除用例并解除对已移除系统库的测试假设。
+- 其余较早的基线、测试设施和正式环境核对记录保留在下方作为历史记录。
 
 ## 重构文档与 Git checkpoint 规则
 
@@ -27,6 +27,67 @@
 | `tests/refactor-display-baseline.json` | 从 `f8debc7` 的 `bin/renorm_display.py` 实际输出冻结的显示基线：25 个 grapheme/width 样本（中文、组合重音、变体选择、肤色修饰、emoji/ZWJ、家庭/职业 ZWJ、keycap、旗帜/细分旗帜、Devanagari、泰文、Hangul Jamo、CJK 扩展、全角、歧义宽度、控制字符、零宽空格、软连字符），10 组截断/尾截断/自动换行样本在多个宽度下的结果，6 组表格/紧凑布局输出（含空表）。低于 cluster 自身宽度的可疑宽度未冻结为“可接受行为”。 |
 
 未新增依赖、未改 `scripts/release-files.txt`（测试文件不进入发行包）、未新增运行时配置或模式。
+
+## 步骤 2：Unicode 自包含（macOS 实施与测试记录，等待 Ubuntu 专项验收）
+
+### 实现范围
+
+- **随应用分发固定的纯 Python Unicode 实现及数据**：`bin/vendor/uniseg` 为 uniseg **0.10.1**（MIT，Unicode **16.0.0**，UAX #29 grapheme 分段）；`bin/vendor/wcwidth` 为 wcwidth **0.9.6** 纯 Python wheel（MIT，Unicode **18.0.0** 宽度表）。源文件未改动，保留 `uniseg/LICENSE`、`wcwidth/LICENSE`（含 Markus Kuhn 声明）；`bin/vendor/UNICODE-LICENSE.txt` 保存 Unicode License V3；`bin/vendor/README.md` 固定来源 URL、版本、Unicode 数据版本及上游制品 SHA-256。全部 71 个 vendor 文件（含 `README.md`、Unicode 许可证与两个上游 `LICENSE`，不含忽略的 `.DS_Store`）已列入 `scripts/release-files.txt`，当前清单共 163 项。
+- **显示实现**：`bin/renorm_display.py` 删除 `ctypes`、`renorm_platform.utf8proc` 和内部 `unicode_width()`，使用应用内 `uniseg.graphemecluster.grapheme_clusters` 与 `wcwidth.wcwidth`；保留 `graphemes`、`cluster_width`、`display_width`、`clip`、`tail_clip`、`wrap`、`table`、`compact` 等现有展示接口。保留 VS16/keycap/区域指示符的 2 列规则，控制字符宽度钳为 0；修复 `clip`/`wrap` 在宽度 ≤0 时可能输出宽于目标的问题（返回空串）。
+- **可编辑 Unicode 输入**：`renorm_prompt.printable_input` 允许可打印字符及粘贴/输入中的 ZWJ、变体选择、emoji tag、组合/前置扩展字符，拒绝控制字符；`Search` 继续按 grapheme 删除、移动光标和定位命中；`renorm_manager_ui` 包搜索退格改为删除完整 grapheme cluster，并接受这些簇内字符。`renorm_prompt.read_paste` 不再丢失 ZWJ/tag 字符。
+- **移除系统依赖残留**：删除 `renorm_platform.utf8proc()`；`renorm_deps.Dependencies` 不再声明 `utf8proc` 库或 Homebrew 映射；`deps/apt.txt` 删除 `libutf8proc3`；`platform.yml`、`release.yml` 删除安装测试显示库步骤；`docs/development.md`、`docs/installation.md` 和 `THIRD_PARTY_NOTICES.md` 更新为随制品分发说明和 vendored 许可证声明。系统上已有的 Homebrew/apt utf8proc 未修改（用户管理的 Shared 软件）。
+- **步骤 2 契约与测试**：`tests/refactor_contracts.py` 的 `ENABLED_STEPS` 更新为 `{1, 2}`，新增 4 条可执行步骤 2 契约（共 19 条必需、90 条登记）：`UNI-GRAPHEME-WIDTH`、`UNI-CLIP-WRAP-CONTAINMENT`、`UNI-INPUT-CLUSTER-EDITING`、`UNI-SELF-CONTAINED-VENDOR`。新增 `tests/unicode-display.py`（14 个测试，覆盖中文/组合/emoji/ZWJ/变体选择/keycap/旗帜/控制字符/Indic conjunct/边界属性、全宽度 clip/tail_clip/wrap/表格宽度约束、grapheme 搜索编辑与光标、粘贴保留、隔离无 ctypes/网络导入、许可证和发行清单、真实 PTY+curses 终端渲染和输入）；`tests/manager.py` 新增包搜索按 grapheme 退格用例，并把诊断测试对已移除 `libraries` 的隐含依赖改为测试自身注入的 fixture library；`tests/refactor_baseline.py` 的 `SUITES` 纳入 `unicode-display`（现为 11 套件）。
+
+### macOS 实际测试命令与结果（2026-12-25）
+
+Python 环境沿用隔离的 uv CPython **3.12.16**（`/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12`），所有测试加 `-B`，不访问正式用户配置/安装。
+
+```bash
+PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12
+"$PY" -B tests/refactor_contracts.py
+"$PY" -B tests/unicode-display.py
+"$PY" -B tests/refactor_baseline.py --timeout 300 \
+  --json <temp>/step2-full-baseline.json --log-dir <temp>/step2-full-logs
+"$PY" -B tests/refactor_contracts.py --observe \
+  --json <temp>/step2-observe.json > <temp>/step2-observe.txt
+```
+
+- **必需契约**：`OK: 19 required contract(s) passed at steps [1, 2]`，exit **0**（步骤 1 的 15 条全部通过；步骤 2 的 4 条全部通过；`HARNESS-ISOLATION` 通过）。
+- **新 Unicode 套件**：`Ran 14 tests ... OK`，exit **0**（含真实 PTY+curses 用例，无 skip）。真实终端中向 curses `Prompt.choose` 输入的序列包含 `👩🏽‍💻`、退格、`中` 和 Enter，返回预期项目，验证了渲染/输入/簇删除链路。
+- **现有及新增 11 套件完整复跑**：`11/11 passed`，exit **0**，产品失败/错误 **0**，总耗时约 **166s**；`Ran 761`，非 skip 通过 **752**，skip **9**（与步骤 1 相同的运行时资产/环境边界，未把 skip 计为通过）：
+  - configuration OK，Ran 42（通过 40，skip 2）
+  - dependencies OK，Ran 52（通过 52）
+  - distribution OK，Ran 75（通过 75）
+  - maintenance OK，Ran 189（通过 187，skip 2）
+  - manager OK，Ran 175（通过 175；新增 1 个 Unicode 退格测试）
+  - python-runtime OK，Ran 12（通过 12）
+  - project-unit OK，Ran 102（通过 102）
+  - platform-contract OK，Ran 13（通过 13）
+  - settings OK，Ran 35（通过 35）
+  - unicode-display OK，Ran 14（通过 14）
+  - validation OK，Ran 52（通过 47，skip 5）
+- **只读观察**：exit **0**，`SUMMARY conforms=28, mismatch=34, not-probed=5, partial=23`，`error=0`；步骤 2 四条均 `conforms`，步骤 1 计数保持原样（登记总数从 86 增至 90）。
+- **真实终端检查（tmux 3.8a，隔离 socket，非字符串宽度替代）**：在真实 80×24 tmux pane 中输出样本后读取终端自身 `#{cursor_x}`：`中文 é`、`👩🏽‍💻`、`1️⃣`、`🇨🇳`、`❤️`、`❤︎`、细分旗帜 tag 序列以及组合样本 `中文 é 👩🏽‍💻 1️⃣ 🇨🇳` 共 **8/8** 与显示宽度一致；`capture-pane` 完整保留各 grapheme。结果保留于 macOS 临时目录 `step2-terminal-check.txt`。
+  - 另测 `क्ष`：tmux 终端把两个辅音基础字形计为 2 列，而步骤 1 冻结的 `utf8proc` 接受基线及当前 `uniseg`+`wcwidth` 的 grapheme 最大宽度为 1 列；为遵守“不退化已接受基线”保留 1，记录为终端对复杂 Indic 字形的实现差异，不声称所有终端对所有脚本渲染一致。
+- **本地打包制品验证（macOS，临时目录，不部署）**：在提交前暂存快照上执行 `scripts/package_release.py build --local --output-dir <temp>/rt-step2-artifact.ZRWp0k` 和 `verify`（artifact id `601c6fbfd655386f210edf23a173585061dfc7db5ab0937fd72ec1ac0f60a4c6`）；解包后确认 71 个 vendor 文件及四份说明/许可证均在归档中；在临时解包目录用 `python -B` 导入 `renorm_display`，确认加载的是解包目录内的 `bin/vendor/uniseg`（`unidata_version=16.0.0`）和 `bin/vendor/wcwidth`（`__version__=0.9.6`），显示宽度/分段/截断结果正确，且 `ctypes` 与网络均未被调用。该制品是本地开发验证制品，不是发行版本，也不是部署包。
+
+### 隔离、环境与临时材料
+
+- 未运行正式部署/安装/升级，未修改用户配置、项目数据、系统包或 Homebrew；测试运行器继续隔离 `HOME`/`XDG`/`TMPDIR`。没有新增系统包或 Python 依赖；vendored 源文件和许可证随 Git 跟踪，构建/运行不下载数据。
+- 步骤 2 诊断材料保留在 macOS 任务临时目录（可删除）：`/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step2-src.7UBhQu/`（上游 sdist/wheel 与校验源）、`rt-step2-artifact.ZRWp0k/`（本地临时制品）、`step2-full-baseline.json`、`step2-full-logs/`、`step2-observe.json`/`step2-observe.txt`、`step2-terminal-check.txt`。未修改正式 `~/.local/state/renormterm` 等运行路径。
+- 限制/风险：当前仅完成 macOS 实施与验证；Ubuntu 制品分发/无系统 utf8proc 验收尚未执行；真实 Windows 不支持不在范围。tmux 对 Devanagari conjunct 的 2 列计数是外部终端实现差异，已记录但不改变冻结基线。
+
+### Ubuntu 专项验收（待执行）
+
+1. 拉取本 checkpoint 的 `origin/refactor/dependency-model`，确认工作区干净、当前提交父提交为上一条 `f740618`（实际 hash 以远端分支为准）。
+2. 执行必需契约与新增 Unicode 套件：
+   ```bash
+   PY=python3  # 需 >=3.11 且 tarfile.data_filter 可用
+   "$PY" -B tests/refactor_contracts.py
+   "$PY" -B tests/unicode-display.py
+   ```
+   预期 19 条必需契约通过、14 个 Unicode 测试通过（含 PTY/curses；若 Ubuntu 环境缺少可用 UTF-8 locale 或 PTY 能力，记录为环境失败并保留输出，不伪报通过）。
+3. 从提交后的工作树构建并验证本地制品，在临时 HOME/XDG 下解包检查所有 `bin/vendor` 文件、许可证/README、`uniseg`/`wcwidth` 版本以及 `ctypes`/网络禁用的隔离导入；并运行相关现有套件（至少 `tests/project-unit.py`、`tests/manager.py`、`tests/dependencies.py` 或完整 `tests/refactor_baseline.py`），确认没有依赖系统 `libutf8proc` 的回归。把实际命令、退出码、计数和制品路径回填到本节；Ubuntu 通过并经人工审核后，才将步骤 2 标记完成并进入步骤 3。
 
 ## macOS 工具链与重构前事实
 
@@ -48,7 +109,7 @@
 | `scripts/release-files.txt` | `14d06a076cefdf8d912854669e725b0dbacbbb50982603e1a53aa8d8229aaf5b` |
 | `scripts/package_release.py` | `66a54bb6047c5d6e2691a102dda4bab06ef5e8e04fa06511e7dd00e1a21428f5` |
 
-新增测试文件的 SHA-256（Ubuntu 拉取后可核对）：
+步骤 1 checkpoint 当时新增测试文件的 SHA-256（历史记录；步骤 2 已更新 `refactor_baseline.py` 和 `refactor_contracts.py`，当前值以 git 为准）：
 
 ```text
 f0ee2585961e48f0137a643b1cd26276ce8da8688f43f9e1a4c0a8c516e9207a  tests/refactor_isolation.py
@@ -202,11 +263,12 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 
 所有测试自有临时 HOME/XDG/worktree/进程已清理；没有后台测试进程残留。这些目录仅用于审核诊断，不进入 Git，不是运行时或发布所需资源。
 
-## 剩余工作与后续
+## 后续工作与阶段边界
 
-1. **步骤 1 已完成**：macOS 与 Ubuntu 重构前基线验收全部通过，实际结果已回填上文；本次回填 checkpoint 已提交并推送到 `origin/refactor/dependency-model`，实际 commit hash 以 `git log -1` 为准。
-2. **等待人工审核**：审核人核对本记录与测试文件后指示下一步；不要自动进入步骤 2（Unicode 自包含），不进行部署、合并或正式环境修改。
-3. 后续各步骤启用自己负责的契约集合（更新 `ENABLED_STEPS` 并补真实断言，不自动 ignore/跳过），不得在步骤 1 提前实现。
+1. **步骤 1 已完成并通过人工审核**：macOS 与 Ubuntu 重构前基线验收全部通过，实际结果见上文历史记录；回填 checkpoint 已提交并推送到 `origin/refactor/dependency-model`（`f740618`）。
+2. **步骤 2 macOS 实施与测试已完成**：代码、vendor 文件、许可证、测试、文档和本记录已在本 checkpoint 提交并推送；详细实现和 macOS 结果见“步骤 2：Unicode 自包含（macOS 实施与测试记录）”。
+3. **等待 Ubuntu 专项验收与人工审核**：按步骤 2 章节的 Ubuntu 验收清单在隔离环境复核打包制品、vendored Unicode 数据和测试；完成前不将步骤 2 标记完成，不进入步骤 3（Python 薄入口和解释器选择），不合并到 `dev`/`main`，不部署至正式环境。
+4. 后续各步骤只启用自己负责的契约集合并补真实断言，不自动 ignore/跳过；不得在步骤 2 提前实现步骤 3 或更高步骤。
 
 ## Ubuntu 重构前基线验收步骤与预期（已执行，留作原始记录）
 

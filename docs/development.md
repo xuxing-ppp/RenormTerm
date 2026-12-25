@@ -17,6 +17,7 @@ python3 -B tests/python-runtime.py
 python3 -B tests/project-unit.py
 python3 -B tests/platform-contract.py
 python3 -B tests/settings.py
+python3 -B tests/unicode-display.py
 python3 -B tests/validation.py
 ```
 
@@ -45,13 +46,14 @@ pane. It is optional because it requires an installed Zellij:
 python3 -B tests/manager-zellij.py
 ```
 
-The platform workflow installs the native runtime dependency on each host:
-`libutf8proc3` on Ubuntu and the `utf8proc` Homebrew formula on macOS. The
-macOS host test, `tests/project-darwin.py`, also needs `pdftotext` from Poppler
-to check PDF preview content. `tests/project-host.py` uses the same helper for
-its preview checks. `pdftotext` is a test-only dependency for those PDF content
-assertions; it is not required to run RenormTerm. `bash tests/workspace-ui.sh`
-requires the installed editor runtime.
+Unicode grapheme segmentation and display widths are provided by the pure-Python
+libraries vendored under `bin/vendor/`; their source, data and licenses ship with
+the application, so no system display library is installed for development or
+CI. The macOS host test, `tests/project-darwin.py`, also needs `pdftotext` from
+Poppler to check PDF preview content. `tests/project-host.py` uses the same
+helper for its preview checks. `pdftotext` is a test-only dependency for those
+PDF content assertions; it is not required to run RenormTerm. `bash
+tests/workspace-ui.sh` requires the installed editor runtime.
 
 ## Local deployment workflow
 

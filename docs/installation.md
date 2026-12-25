@@ -394,7 +394,7 @@ RenormTerm targets Ubuntu 26.04 on x86-64. Workspaces require a user systemd
 manager and cgroup v2. The user manager must survive the last SSH logout for
 disconnected jobs to keep running. Check these conditions with
 `renorm manage doctor`. Install any required Shared system packages or libraries
-(for example `libutf8proc3`) with `apt` yourself.
+with `apt` yourself. Unicode display data is bundled with the application.
 
 ```bash
 ./bin/renorm manage install --dry-run
@@ -445,8 +445,8 @@ removes Python, uv, Homebrew or Conda environments.
 
 Auto provisioning can select a compatible Shared Zellij, including Homebrew
 Zellij, or provision a pinned Private Zellij. Homebrew installations of tools
-such as Zellij, tmux and `utf8proc` remain user-managed Shared packages; install
-them with Homebrew and recheck. RenormTerm does not install or update them.
+such as Zellij and tmux remain user-managed Shared packages; install them with
+Homebrew and recheck. RenormTerm does not install or update them.
 
 Installation uses your existing zsh configuration and `ZDOTDIR` when set. The
 installer adds the Zsh hook to `.zshrc` and creates it when the default shell is

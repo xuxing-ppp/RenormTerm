@@ -36,6 +36,7 @@ SUITES = (
     "project-unit",
     "platform-contract",
     "settings",
+    "unicode-display",
     "validation",
 )
 MANIFESTS = (

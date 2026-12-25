@@ -26,8 +26,8 @@ import renorm_maintenance
 import renorm_manager
 import renorm_validation
 from renorm_display import clip, display_width, graphemes, wrap
-from renorm_prompt import (ESCAPE, PALETTES, MouseInput, Prompt, clean, terminal_ui,
-                           wheel_delta)
+from renorm_prompt import (ESCAPE, PALETTES, MouseInput, Prompt, clean, printable_input,
+                           terminal_ui, wheel_delta)
 
 
 
@@ -2705,10 +2705,10 @@ class ManagerUI:
                 self.focus = "content"
                 return False
             if key in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
-                self._package_search = self._package_search[:-1]
+                self._package_search = "".join(list(graphemes(self._package_search))[:-1])
                 self._rows_cache.clear()
                 return False
-            if isinstance(key, str) and key.isprintable() and key not in ("\t",):
+            if printable_input(key) and key not in ("\t",):
                 self._package_search += key
                 self._rows_cache.clear()
             return False
