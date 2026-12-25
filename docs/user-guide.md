@@ -444,10 +444,11 @@ default:
   paths; Manager does not offer an unverified automatic recovery.
 - **Find Duplicates** shows the same package details as Packages and can
   validate every discovered copy.
-- **Clean Up** separates disposable resources, inactive Private copies and
-  unused Private packages. Disposable resources start selected; package copies
-  never do. In-use packages, pending transactions, unverifiable ownership
-  evidence and Shared installations are protected.
+- **Clean Up** separates disposable resources and unrecorded Private residual
+  directories. Disposable resources start selected; residual directories never
+  do. Recorded installations, pending transactions, unverifiable ownership
+  evidence, unsafe paths and Shared installations are protected; Clean never
+  changes Provider, Feature or installation preferences.
 - **Installation** is a static information page showing deployment information
   and the shared external-terminal guidance with **Upgrade** and **Uninstall**
   descriptions and commands. Upgrade covers the default latest stable release,

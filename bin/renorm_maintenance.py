@@ -26,6 +26,7 @@ import renorm_install
 import renorm_deployment
 import renorm_deployment as deployment
 import renorm_managed
+import renorm_private
 import renorm_process
 import renorm_python
 
@@ -1191,8 +1192,7 @@ def print_status(report):
 def clean_category_label(item):
     return {
         "disposable": "Disposable",
-        "inactive": "Inactive Private",
-        "unused": "Unused Private",
+        "residual": "Residual Private",
     }.get(item.get("group"), str(item.get("category") or "").title())
 
 
@@ -1427,86 +1427,150 @@ def _recover_clean(app, *, dry=False):
         raise RuntimeError(f"Could not recover Clean journal {journal}: {error}") from error
 
 
-def _package_clean_items(context, blocked):
-    """Classify owned Private installations from authoritative resolver targets."""
-    usage = context.catalog.runtime_closure(
-        context.catalog.runtime_tools(context.config, context.platform)
-        | set(context.catalog.install))
-    items, notices = [], []
-    decisions = {}
-
-    def decision(name):
-        if name not in decisions:
-            decisions[name] = context.deps.resolve(name, context.config, probe=False)
-        return decisions[name]
-
-    def active_private(name, path):
-        saved = context.choices.get(name)
-        if isinstance(saved, str):
-            value = Path(saved)
-            if not value.is_absolute():
-                value = context.app.RUNTIME_DATA / value
-            try:
-                if value.resolve().is_relative_to(Path(path).resolve()):
-                    return True
-            except (OSError, RuntimeError):
-                pass
-        target = decision(name).get("target")
-        if target is None:
-            return False
+def _residual_items(app, notices):
+    """List unrecorded Private dedicated directories without reading intent."""
+    document = renorm_private.load(app)
+    records = document["installations"]
+    items = []
+    for backend, parts in (
+            (renorm_private.BACKEND_RELEASE, ("tools",)),
+            (renorm_private.BACKEND_MASON, ("mason", "packages"))):
         try:
-            return Path(target).resolve().is_relative_to(Path(path).resolve())
-        except (OSError, RuntimeError):
-            return False
-
-    def configured(name):
-        return decision(name).get("provider") or "shared"
-
-    def add(name, path, source, backend, version, group, description):
-        items.append(_clean_item(
-            group, path, description, blocked=blocked, kind="package",
-            name=name, group=group,
-            installation={"source": source, "backend": backend,
-                          "installation": str(path)},
-            source=source, backend=backend, version=version,
-            default_selected=False))
-
-    private_tools = context.deps.private_tools(with_size=True)
-    for name, info in sorted(private_tools.items()):
-        directory = Path(info["directory"])
-        if active_private(name, directory):
-            if name in usage:
-                continue
-            add(name, directory, "private", "Official Release", None, "unused",
-                f"Private {name} is not needed by configured-On features or components")
-        else:
-            add(name, directory, "private", "Official Release", None, "inactive",
-                f"Inactive Private copy; configured provider is "
-                f"{str(configured(name)).title()}")
-
-    packages = context.deps.mason_receipts(with_size=True)
-    for name, package in sorted(packages.items()):
-        if not context.deps.mason_owned(name, packages):
-            notices.append(f"Keep manual or unverified Mason package {name}")
+            root = renorm_install._safe_path_under(app.RUNTIME_DATA, parts)
+        except (OSError, renorm_install.InstallError, RuntimeError) as error:
+            if any(os.path.lexists(Path(app.RUNTIME_DATA).joinpath(*parts[:index + 1]))
+                   for index in range(len(parts))):
+                notices.append(f"Keep Private {backend} residue: {error}")
             continue
-        directory = Path(package["path"])
-        if active_private(name, directory):
-            if name in usage:
+        if not _lexists(root):
+            continue
+        try:
+            entries = sorted(root.iterdir(), key=lambda path: path.name)
+        except OSError as error:
+            notices.append(f"Keep Private {backend} residue under {root}: {error}")
+            continue
+        for path in entries:
+            name = path.name
+            if name.startswith("."):
                 continue
-            add(name, directory, "private", "Mason", package.get("version"), "unused",
-                f"Private {name} is not needed by configured-On features or components")
-        else:
-            add(name, directory, "private", "Mason", package.get("version"), "inactive",
-                f"Inactive Private copy; configured provider is "
-                f"{str(configured(name)).title()}")
-    for name in context.deps.mason_unknown():
-        notices.append(f"Keep manual or unverified Mason package {name}")
-    return items, notices
+            if name in records:
+                continue
+            state = renorm_private.health(app, name, document)
+            if state["status"] == renorm_private.PENDING:
+                notices.append(
+                    f"Keep unverified Private {backend} directory {path}: "
+                    + str(state.get("detail") or state.get("reason")))
+                continue
+            try:
+                info = path.lstat()
+            except OSError as error:
+                notices.append(f"Keep Private {backend} directory {path}: {error}")
+                continue
+            blocked = None
+            if stat.S_ISLNK(info.st_mode):
+                blocked = "Unsafe symlinked dedicated Private directory; target is not followed"
+            elif not stat.S_ISDIR(info.st_mode):
+                blocked = "Unsafe non-directory in dedicated Private installation path"
+            elif info.st_uid != os.getuid():
+                blocked = "Dedicated Private directory is owned by another user"
+            detail = (blocked or
+                      f"Unrecorded Private {backend} residual directory; "
+                      "everything inside its dedicated boundary is removed")
+            items.append(_clean_item(
+                "private", path, detail, blocked=blocked, kind="residual",
+                name=name, backend=backend, group="residual"))
+    return items
+
+
+def _residual_paths(app, item):
+    """Return the dedicated directory and its owned Mason entry points."""
+    path = Path(item["path"])
+    backend = item["backend"]
+    name = item["name"]
+    if backend != renorm_private.BACKEND_MASON:
+        return [path]
+    deps = renorm_deps.Dependencies(app)
+    paths = []
+    try:
+        bin_dir = renorm_install._safe_path_under(app.RUNTIME_DATA, ("mason", "bin"))
+        if _lexists(bin_dir):
+            paths.extend(deps._mason_bin_links(bin_dir, path, path))
+    except (OSError, renorm_install.InstallError, RuntimeError):
+        pass
+    try:
+        staging = renorm_install._safe_path_under(
+            app.RUNTIME_DATA, ("mason", "staging", name))
+        if _lexists(staging) and not staging.is_symlink() and staging.is_dir():
+            paths.append(staging)
+    except (OSError, renorm_install.InstallError, RuntimeError):
+        pass
+    paths.append(path)
+    return paths
+
+
+def _build_clean_plan(app, running):
+    blocked = None if not _active(running) else _activity_message(running)
+    items, notices = _candidate_items(app)
+    items.extend(_stale_previews(app))
+    try:
+        plugins = json.loads((app.ROOT / "config/nvim/lazy-lock.json").read_text())
+    except (OSError, ValueError) as error:
+        notices.append(f"Keep obsolete plugin candidates: locked plugin list is unavailable: {error}")
+        plugins = None
+    lazy = app.RUNTIME_DATA / "lazy"
+    if plugins is not None and lazy.is_dir() and not lazy.is_symlink():
+        for path in sorted(lazy.glob("*")):
+            if (path.is_dir() and not path.is_symlink() and path.name not in plugins
+                    and (path / ".git").exists()):
+                items.append(_clean_item("runtime", path, "Plugin not in the current lock"))
+    items.extend(_residual_items(app, notices))
+    cache = app.CACHE
+    if not cache.is_symlink():
+        for name in ("nvim", "npm", "zellij-home", "zellij-runtime"):
+            path = cache / name
+            if path.is_dir() and not path.is_symlink():
+                items.append(_clean_item("cache", path, f"Rebuildable cache: {name}"))
+    logs = app.STATE / "nvim"
+    if logs.is_dir() and not logs.is_symlink():
+        for path in sorted(logs.glob("*.1")):
+            if path.is_file() and not path.is_symlink():
+                items.append(_clean_item("logs", path, "Rotated Neovim log"))
+    try:
+        for entry in renorm_managed.application_cleanup_report(app):
+            reason = entry["reason"]
+            items.append(_clean_item(
+                "application", entry["path"],
+                "Inactive owned application artifact" if not reason else reason,
+                blocked=reason))
+    except (OSError, RuntimeError, ValueError) as error:
+        notices.append(f"Application cleanup is unavailable: {error}")
+    evidence = renorm_install.transaction_evidence(app)
+    if evidence:
+        detail = evidence.get("error") or (
+            f"state={evidence.get('state')} | root={evidence.get('root')}")
+        notices.append(
+            f"Keep unfinished installation transaction evidence: {evidence['journal']} | {detail}")
+    for path, mode in _recover_clean(app, dry=True):
+        item = _clean_item("recovery", None, "Interrupted clean transaction", name=path.name)
+        item.update(path=str(path), size=0 if stat.S_ISLNK(mode) else _size(path),
+                    kind="recovery")
+        items.append(item)
+    if blocked:
+        for item in items:
+            if not item.get("blocked"):
+                item["blocked"] = blocked
+    return _json({
+        "kind": "clean", "items": items, "notices": notices,
+        "default_selection": [item["path"] for item in items
+                              if item.get("default") and not item.get("blocked")],
+        "total": sum(item["size"] for item in items if not item.get("blocked")),
+        "blocked": blocked, "blockers": [blocked] if blocked else [],
+        "running": running,
+    })
 
 
 def plan_clean(app):
-    raise RuntimeError(
-        "Clean is temporarily unavailable until Private record maintenance is migrated")
+    return _build_clean_plan(app, activity(app))
 
 
 def reconcile_applications(app):
@@ -1567,79 +1631,115 @@ def _quarantine(app, paths):
     _recover_clean(app)
 
 
-def _drop_mason_selection(app, names):
-    selected = app.RUNTIME_DATA / "mason-selected.txt"
-    if not selected.is_file() or selected.is_symlink() or not names:
-        return
-    wanted = [line for line in selected.read_text().splitlines() if line and line not in names]
-    app.Manager.write_file(selected, "".join(name + "\n" for name in wanted))
-
-
-def _drop_runtime_records(app, names):
-    path = app.RUNTIME_DATA / "dependencies.json"
-    if not path.is_file() or not names:
-        return
-    try:
-        data = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return
-    changed = False
-    for section in ("selected", "verified", "releases"):
-        values = data.get(section)
-        if not isinstance(values, dict):
-            continue
-        for name in names:
-            if name in values:
-                values.pop(name)
-                changed = True
-    if changed:
-        app.Manager.write_file(path, json.dumps(data, indent=2) + "\n")
-
-
 def apply_clean(app, plan):
-    raise RuntimeError(
-        "Clean is temporarily unavailable until Private record maintenance is migrated")
+    """Apply one reviewed Clean selection under the maintenance lock."""
+    if not isinstance(plan, dict) or plan.get("kind") != "clean":
+        raise RuntimeError("Unknown Clean plan")
+    running = activity(app)
+    if _active(running):
+        raise RuntimeError("Close running RenormTerm work before cleaning: "
+                           + _activity_message(running))
+    _recover_clean(app)
+    fresh = _build_clean_plan(app, running)
+    problems = list(fresh.get("errors") or []) + list(fresh.get("blockers") or [])
+    if problems:
+        raise RuntimeError("; ".join(problems))
+    selection = plan.get("selection")
+    if selection is None:
+        selection = plan.get("default_selection")
+    if selection is None:
+        selection = [item["path"] for item in plan.get("items") or []
+                     if item.get("default")]
+    wanted = set(selection)
+    selected = []
+    for item in plan.get("items") or []:
+        if item.get("blocked") or item["path"] not in wanted:
+            continue
+        if item.get("category") == "recovery":
+            continue
+        selected.append(item)
+    current = {item["path"]: item for item in fresh["items"]
+               if not item.get("blocked") and item.get("category") != "recovery"}
+    paths = []
+    for item in selected:
+        path = item["path"]
+        fresh_item = current.get(path)
+        if fresh_item is None:
+            raise RuntimeError(
+                f"Clean plan changed; review it again before removing {path}")
+        if fresh_item.get("kind") == "residual":
+            try:
+                target = renorm_install._dedicated_path(
+                    app.RUNTIME_DATA, fresh_item["name"], fresh_item["backend"])
+                info = target.lstat()
+            except (OSError, KeyError, renorm_install.InstallError, RuntimeError) as error:
+                raise RuntimeError(
+                    f"Residual Private directory changed after review: {path}: {error}") from error
+            if (Path(path) != target or stat.S_ISLNK(info.st_mode)
+                    or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()):
+                raise RuntimeError(
+                    f"Residual Private directory changed after review: {path}")
+            for related in _residual_paths(app, fresh_item):
+                if related not in paths:
+                    paths.append(related)
+        else:
+            paths.append(Path(path))
+    if paths:
+        _quarantine(app, paths)
+    for item in plan.get("items") or []:
+        if item.get("blocked"):
+            print(f"Keep {item['path']}: {item['blocked']}")
+        elif item.get("category") != "recovery" and item["path"] in wanted:
+            print(f"Removed {item['path']} ({item['size']} bytes)")
+    for notice in fresh.get("notices", []):
+        print(notice)
+    return plan
+
+
+def _selected_clean(plan, select):
+    chosen = list(select) if select else plan.get("default_selection", [])
+    if chosen:
+        return select_clean(plan, chosen)
+    return dict(plan, items=[], selection=[], total=0)
 
 
 def clean(app, dry_run, select=()):
-    control = app.manager()
-    if control.store.exists():
-        try:
-            if app.host.MANAGED and hasattr(control, "reap"):
-                control.reap(dry=dry_run)
-            elif app.host.DARWIN and hasattr(control, "clean_exits"):
-                control.clean_exits(dry=dry_run)
-        except (OSError, RuntimeError, sp.SubprocessError) as error:
-            print(f"Terminal cleanup deferred: {error}", file=sys.stderr)
-    if not dry_run:
-        _recover_clean(app)
-    plan = plan_clean(app)
-    chosen = list(select) if select else plan.get("default_selection", [])
-    selected = (select_clean(plan, chosen) if chosen
-                else dict(plan, items=[], selection=[], total=0))
     if dry_run:
-        if not select:
-            kept = {item["path"] for item in selected["items"]}
-            selected["items"] = [
-                item for item in plan["items"]
-                if item["path"] in kept
-                or (item["category"] == "application" and item.get("blocked"))]
+        plan = plan_clean(app)
+        if select:
+            selected = select_clean(plan, select)
+        else:
+            selected = dict(plan, selection=list(plan["default_selection"]))
         print_clean(selected)
         return selected
-    return apply_clean(app, selected)
+    with locked(app):
+        _recover_clean(app)
+        plan = plan_clean(app)
+        selected = _selected_clean(plan, select)
+        return apply_clean(app, selected)
 
 
 def print_clean(plan):
     total = 0
+    selection = (set(plan["selection"]) if plan.get("selection") is not None else None)
     for item in plan["items"]:
-        state = "keep" if item.get("blocked") else "remove"
-        total += 0 if item.get("blocked") else item["size"]
-        print(f"{state:6} {clean_category_label(item):16} {item['path']} "
+        blocked = bool(item.get("blocked"))
+        if blocked:
+            state = "keep"
+        elif selection is None:
+            state = "remove" if item.get("default") else "available"
+        elif item["path"] in selection:
+            state = "remove"
+        else:
+            state = "available"
+        if state == "remove":
+            total += item["size"]
+        print(f"{state:9} {clean_category_label(item):16} {item['path']} "
               f"({item['size']} bytes) - {item['description']}")
     for notice in plan.get("notices", []):
         print(notice)
     if plan.get("blocked"):
-        print("Live components block private and Mason removal: " + plan["blocked"])
+        print("Close running RenormTerm work before cleaning: " + plan["blocked"])
     print(f"Total removable: {total} bytes")
 
 

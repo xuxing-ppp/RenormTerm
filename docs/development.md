@@ -9,6 +9,7 @@ Python 3.12 is the recommended development interpreter.
 
 ```bash
 python3 -B tests/activity.py
+python3 -B tests/clean.py
 python3 -B tests/configuration.py
 python3 -B tests/configuration-v3.py
 python3 -B tests/dependencies.py

@@ -366,8 +366,10 @@ cross-Provider fallback; an already unusable selected Provider is reported
 factually rather than blamed on the removal. Install and Repair disclose any
 additional prerequisite installations in the same structured plan used by the
 CLI and Manager. `--yes` confirms from scripts and `--dry-run` shows the review
-without changing files or records. Application Upgrade uses the same reviewed
-transaction; Clean remains withdrawn until its later migration step.
+without changing files or records. Application Upgrade and Clean use the same
+reviewed maintenance lock and activity gate; Clean removes only disposable
+resource rules and explicitly selected unrecorded Private residual directories,
+never recorded installations, as described under Cleanup.
 
 ## Lossless checkout migration
 
@@ -956,23 +958,31 @@ Settings migration is unrelated to the deprecated `local.lua`.
 
 ## Cleanup
 
-Review items and their sizes with `renorm manage clean --dry-run`. Clean Up
-separates disposable resources, inactive Private copies and unused Private
-packages. Disposable resources such as incomplete swaps, rebuildable caches,
-rotated logs and obsolete owned application artifacts start selected. Inactive
-copies and unused packages are never selected automatically and show why they
-are inactive or unused. In-use packages, pending transactions, unverifiable
-ownership evidence, external Shared tools, active core targets and user data are
-excluded. Inactive core Private copies are eligible when the configured provider
-is Shared and a compatible Shared target remains. Dry-run and execution use the
-same default selection. `renorm manage clean --select PATH` removes only
-reviewed items; deliberate package removal uses the same package transaction as
-Packages. Live Zellij sessions, persistent terminals, private backends and
-previews block package removal. Interrupted clean transactions are recovered on
-the next run. A managed Mason package can also be removed explicitly with
-`renorm manage clean --remove-mason NAME --dry-run`; the normal command asks
-for confirmation, or use `--yes` in a reviewed script. Manual or unverifiable
-Mason packages are never removed by cleanup.
+Review items and their sizes with `renorm manage clean --dry-run`. Clean
+requires no active protected runtime and never changes configuration, Private
+installation records, Provider or Feature preferences, Python selection or the
+execution plan. Clean Up separates two groups:
+
+- **Disposable resources** start selected: rebuildable caches (`nvim`, `npm`,
+  `zellij-home`, `zellij-runtime`), ended preview session caches, incomplete
+  runtime-swap staging, obsolete locked-out plugin directories, rotated Neovim
+  logs and verified inactive managed application artifacts. Unverifiable
+  ownership, modified application files and active runtimes remain blocked.
+- **Residual Private** items are RenormTerm Private dedicated directories under
+  `runtime/tools/<name>` or `runtime/mason/packages/<name>` with no Private
+  installation record. They are never selected automatically. Selecting one
+  removes everything inside that dedicated directory boundary plus its owned
+  Mason bin links and staging directory. Recorded installations are never
+  listed or removed by Clean, including healthy, missing, corrupt, pending and
+  unsafe-path records; use Repair or Uninstall for those. Symlinked or unsafe
+  residual paths are blocked, and external Shared software and user files
+  outside dedicated directories are preserved.
+
+Dry-run and execution use the same reviewed selection. `renorm manage clean
+--select PATH` removes only the reviewed item or residual directory. Interrupted
+Clean staging or deletion is recovered from the Clean journal on the next run;
+permission failures retain the journal and quarantine for retry, and invalid
+journals or unrecognized transaction isolation directories are preserved.
 
 ## Uninstall and data retention
 
@@ -1006,9 +1016,11 @@ Verified managed application versions are removed only while their contents
 match the recorded artifact. Empty `renormterm-app` and
 `renormterm-app/versions` directories are pruned after removal. Unknown files,
 changed versions and unowned directories are retained. Manual or unverified
-Mason packages under the private runtime block uninstall until you remove them
-outside RenormTerm. If the deployment link is already gone after an interrupted
-uninstall, run `manage clean` from a trusted checkout or another RenormTerm
+Mason packages and unrecorded residue under Private dedicated directories are
+removed with those directories by overall uninstall; external Shared software
+and user files outside them remain untouched. If the deployment link is
+already gone after an interrupted uninstall, run `manage clean` from a trusted
+checkout or another RenormTerm
 copy with the same HOME and XDG paths, or invoke the still-present managed
 `bin/renorm manage uninstall` to retry the final removal.
 

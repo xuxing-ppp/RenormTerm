@@ -225,11 +225,27 @@ persistent change; staging prepares and verifies runtime changes, records are
 captured only from verified staged content, and manifest, deployment links,
 configuration and records are committed together. Failure or interruption
 restores the previous application, configuration, runtime, Private records and
-links, preserving ambiguous evidence for recovery. `renorm manage clean` and
-the old Clean management entries remain withdrawn at this checkpoint until
-their later migration step; Install, Repair, Uninstall and Upgrade use Private
-records and the dedicated directory boundary, and explicit Private maintenance
-is not blocked by a configured Shared Provider.
+links, preserving ambiguous evidence for recovery. Install, Repair, Uninstall
+and Upgrade use Private records and the dedicated directory boundary, and
+explicit Private maintenance is not blocked by a configured Shared Provider.
+
+Clean and Manager Clean Up share one reviewed plan under the same maintenance
+lock and require no active protected runtime. Clean removes only objects with
+explicit disposable resource rules: rebuildable caches and ended preview
+caches, incomplete runtime-swap staging, locked-out temporary plugin data,
+rotated logs and verified inactive managed application artifacts. It also
+lists unrecorded Private dedicated directories as residual items for explicit
+selection only; a selected residual directory is removed as one complete
+directory boundary, together with its owned Mason entry links and staging
+directory. Recorded Private installations, including healthy, missing,
+corrupt or pending records, are never listed or removed by Clean, and Clean
+does not read Provider, Feature or the execution plan to infer installation
+intent. External Shared installations and user files outside dedicated
+directories are never touched. Quarantine deletion uses the durable Clean
+journal: interrupted staging or deletion is restored or completed on retry,
+permission-blocked deletions retain their journal and quarantine until a
+retry succeeds, and invalid journals or unrecognized transaction isolation
+directories are preserved rather than deleted.
 
 ## Settings
 

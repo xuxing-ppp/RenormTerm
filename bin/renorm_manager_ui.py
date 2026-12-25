@@ -1980,17 +1980,11 @@ class ManagerUI:
                 payload={"kind": "clean", "item": item},
                 role="warning" if blocked else "body"))
         blocks.append(self._block(
-            "note", text="Disposable resources start selected. Inactive copies and unused "
-                         "Private packages are never selected automatically; unused does not "
-                         "mean unwanted."))
-        notices = plan.get("notices", [])
-        manual = [notice for notice in notices if notice.startswith("Keep manual")]
-        if manual:
-            blocks.append(self._block("note", text=f"{len(manual)} manual/unknown Mason packages are "
-                                                   "retained (see Packages)."))
-        for notice in notices:
-            if notice not in manual:
-                blocks.append(self._block("note", text=notice))
+            "note", text="Disposable resources start selected. Unrecorded Private residual "
+                         "directories are never selected automatically; recorded installations "
+                         "are never removed by Clean."))
+        for notice in plan.get("notices", []):
+            blocks.append(self._block("note", text=notice))
         if plan.get("blocked"):
             running = plan.get("running") or {}
             workspaces = running.get("workspaces") or []
@@ -2009,7 +2003,7 @@ class ManagerUI:
                     "note", text="Close the affected workspaces before proceeding."))
             else:
                 blocks.append(self._status_block(
-                    "Live components block private and Mason removal: "
+                    "Close running RenormTerm work before cleaning: "
                     + plan["blocked"], "warning"))
         if not plan["items"]:
             blocks.append(self._block("note", text="Nothing cleanable was found."))

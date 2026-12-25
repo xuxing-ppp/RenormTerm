@@ -1306,6 +1306,21 @@ def _doctor(context, full, validation=None, plan=None):
     return int(bool(failing) or validation_failed(validation))
 
 
+def clean(dry_run, select=()):
+    app = sys.modules[__name__]
+    if not renorm_deployment.inspect(app)["registered"]:
+        if not manifest() and not select and os.path.lexists(renorm_maintenance._clean_journal(app)):
+            if dry_run:
+                for path, _mode in renorm_maintenance._recover_clean(app, dry=True):
+                    print(f"Interrupted cleanup: {path}")
+                return
+            with renorm_maintenance.locked(app):
+                renorm_maintenance._recover_clean(app)
+            return
+        raise RuntimeError("No deployment for this application is registered")
+    return renorm_maintenance.clean(app, dry_run, select)
+
+
 def uninstall(dry_run, keep_config=False, yes=False):
     return renorm_maintenance.uninstall(
         sys.modules[__name__], dry_run, keep_config=keep_config, yes=yes)
@@ -1378,7 +1393,7 @@ Packages:
 
 Maintenance:
   doctor           Diagnose installation issues
-  clean            Clean unused resources
+  clean            Clean disposable resources and residual directories
 
 Advanced diagnostics:
   graphics-check   Check terminal graphics support
@@ -1544,7 +1559,7 @@ def main():
             "deploy": "Deploy a verified unpacked application into managed storage.",
             "install": "Install an application or a missing Private package.",
             "repair": "Repair recorded broken Private installation(s).",
-            "clean": "Remove disposable RenormTerm resources.",
+            "clean": "Remove disposable RenormTerm resources and selected residual directories.",
             "uninstall": "Remove RenormTerm or one Private installation.",
         }
         epilogs = {
@@ -1562,12 +1577,8 @@ def main():
         parser.add_argument("--dry-run", action="store_true",
                             help="review the plan without changing the deployment")
         if action == "clean":
-            parser.add_argument("--remove-mason", action="append", default=[], metavar="NAME",
-                                help="remove a named RenormTerm-owned Mason package")
             parser.add_argument("--select", action="append", default=[], metavar="PATH",
                                 help="remove only the reviewed clean-plan paths")
-            parser.add_argument("--yes", action="store_true",
-                                help="confirm explicit Mason removal from a script")
         if action == "repair":
             parser.add_argument("names", nargs="+", metavar="PACKAGE")
             parser.add_argument("--archives", type=Path, metavar="DIR",
@@ -1609,13 +1620,11 @@ def main():
                                     help="remove RenormTerm-owned packages no longer recorded as installed")
         settings = parser.parse_args(args)
         if action == "clean":
-            raise RuntimeError(
-                "Clean is temporarily unavailable until Private record maintenance is migrated")
+            clean(settings.dry_run, settings.select)
+            return 0
         if action == "uninstall" and settings.package and settings.keep_config:
             parser.error("--keep-config applies only to the overall RenormTerm uninstall")
         settings.update = False
-        if action == "clean" and settings.remove_mason and settings.select:
-            parser.error("Use either --remove-mason or --select for a single clean operation")
         app_module = sys.modules[__name__]
         if action == "deploy":
             if upgrade_source is not None:

@@ -27,7 +27,7 @@ import refactor_isolation as isolation
 
 ROOT = isolation.ROOT
 sys.path.insert(0, str(ROOT / "bin"))
-ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11})
+ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
 
 
 @dataclass(frozen=True)
@@ -3193,6 +3193,7 @@ def _register_contracts():
         "Delete eligible items by resource rules and directory boundary; never infer installation intent from Provider, Feature or use; never delete recorded installations, external Shared or user files outside the dedicated directory",
         evidence="Legacy Clean already protects active consumers, ownership and pending transactions, but classifies Private copies as unused using provider/requirements.",
         legacy="partial",
+        check=lambda: _clean_contract_probe("disposable"),
     )
     add(
         "OP-CLEAN-IGNORES-PROVIDER-FEATURE",
@@ -3203,6 +3204,25 @@ def _register_contracts():
         "Do not remove recorded installations; only recorded Broken can be repaired and only Uninstall removes it; external Shared is never touched",
         evidence="Legacy tests codify provider/use-based cleanup: test_shared_policy_clean_removes_private_copy_and_keeps_wrapper, test_clean_lists_unused_private_and_excludes_in_use, test_clean_removes_owned_unused_items_and_preserves_manual_mason.",
         legacy="mismatch",
+        check=lambda: _clean_contract_probe("ignores-intent"),
+    )
+    add(
+        "CLEAN-INTERRUPTED-RECOVERY",
+        "§7.5, §12, §16.2, §16.7",
+        12,
+        "Interrupted Clean recovers through its journal without deleting unrecognized isolation or following symlinked parents",
+        "Staging/deleting Clean journal, permission-blocked quarantine, invalid journal, orphan quarantine and transaction staging directories",
+        "Restore or finish only journal-scoped quarantines; keep invalid or unrecognized isolation evidence and user files; retry after permission repair removes the quarantined item",
+        check=lambda: _clean_contract_probe("recovery"),
+    )
+    add(
+        "CLEAN-REVIEW-REVALIDATED-BEFORE-COMMIT",
+        "§5.4, §7.2, §7.5, §12",
+        12,
+        "Reviewed Clean selections are revalidated under the maintenance lock",
+        "A residual Private directory becomes recorded before the reviewed Clean commit; Manager and CLI share the same plan",
+        "Reject stale selection before removing anything; Manager applies only a matching reviewed plan",
+        check=lambda: _clean_contract_probe("review"),
     )
 
     add(
@@ -3291,6 +3311,7 @@ def _register_contracts():
         "Reject cleanup that could touch runtime resources; recorded installs remain untouched",
         evidence="Legacy plan_clean/apply_clean check activity(); final independent activity and common lock requirements belong to steps 4/5/12.",
         legacy="partial",
+        check=lambda: _clean_contract_probe("blocked"),
     )
     add(
         "IND-FEATURE-NO-INSTALL",
@@ -4106,6 +4127,41 @@ def _upgrade_contract_probe(case):
                 detail.append(trace.splitlines()[-1])
             raise AssertionError(f"{method}: " + "; ".join(detail))
     return True, "upgrade contract probe passed: " + ", ".join(methods)
+
+
+def _clean_contract_probe(case):
+    import unittest
+    import clean as clean_tests
+
+    methods = {
+        "disposable": (
+            "test_clean_removes_disposable_resources_and_keeps_runtime_state",
+            "test_clean_keeps_unrecorded_symlinks_and_preserves_outside_targets",
+        ),
+        "ignores-intent": (
+            "test_clean_only_removes_explicitly_selected_unrecorded_private_residuals",
+        ),
+        "blocked": (
+            "test_clean_blocks_active_or_unknown_work_before_touching_resources",
+        ),
+        "recovery": (
+            "test_clean_recovers_interrupted_quarantine_and_preserves_unrecognized_isolation",
+            "test_clean_recovery_refuses_symlinked_parent_and_keeps_journal",
+            "test_clean_permission_failure_keeps_quarantine_for_recovery_retry",
+        ),
+        "review": (
+            "test_reviewed_residual_selection_is_revalidated_before_commit",
+        ),
+    }[case]
+    for method in methods:
+        result = unittest.TestResult()
+        unittest.TestSuite([clean_tests.CleanTests(method)]).run(result)
+        if not result.wasSuccessful():
+            detail = []
+            for _test, trace in result.failures + result.errors:
+                detail.append(trace.splitlines()[-1])
+            raise AssertionError(f"{method}: " + "; ".join(detail))
+    return True, "clean contract probe passed: " + ", ".join(methods)
 
 
 def main():
