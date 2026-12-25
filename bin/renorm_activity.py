@@ -379,13 +379,16 @@ def backend_owner(socket_path, *, reasons=None):
             record = json.loads(payload.decode("utf-8"))
         except (UnicodeError, ValueError) as error:
             return unknown(f"private tmux owner record is invalid: {owner}: {error}")
-        if not isinstance(record, dict) or not record or not isinstance(record.get("boot"), str):
+        if (not isinstance(record, dict) or not record
+                or not renorm_process.valid_boot_id(record.get("boot"))):
             return unknown(f"private tmux owner record is invalid: {owner}")
         try:
             boot = renorm_process.boot_id()
         except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
             return unknown(f"current boot identity could not be verified for {owner}: {error}")
-        if record.get("boot") != boot:
+        if not renorm_process.valid_boot_id(boot):
+            return unknown(f"current boot identity is invalid for {owner}")
+        if record["boot"].lower() != boot.lower():
             return False
         if record.get("pending"):
             return unknown(f"private tmux owner record is pending: {owner}")

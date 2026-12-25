@@ -1344,8 +1344,26 @@ def _activity_unknown_probe():
                 "version": 3, "workspaces": {}, "terminals": {}}))
             if renorm_platform.DARWIN:
                 owner = sockets / "tmux-owner.json"
+                identity = renorm_process.process(os.getpid())
                 owner.write_text(json.dumps({
-                    "boot": renorm_process.boot_id(), "pid": os.getpid(),
+                    "boot": "not-a-boot-uuid", "pid": os.getpid(),
+                    "start": identity.start}))
+                report = renorm_activity.activity(app)
+                if (report["status"] != "unknown"
+                        or not any(str(owner) in item and "invalid" in item
+                                   for item in report["evidence"])):
+                    return False, f"invalid Darwin boot UUID was not Unknown: {report}"
+                current_boot = renorm_process.boot_id()
+                other_boot = "00000000-0000-4000-8000-000000000000"
+                if current_boot.lower() == other_boot:
+                    other_boot = "11111111-1111-4111-8111-111111111111"
+                owner.write_text(json.dumps({
+                    "boot": other_boot, "pid": os.getpid(), "start": identity.start}))
+                report = renorm_activity.activity(app)
+                if report["status"] != "inactive" or report["unknown"]:
+                    return False, f"valid mismatched boot UUID was not stale/inactive: {report}"
+                owner.write_text(json.dumps({
+                    "boot": current_boot, "pid": os.getpid(),
                     "start": "reused"}))
                 report = renorm_activity.activity(app)
                 if (report["status"] != "unknown"
@@ -1370,8 +1388,8 @@ def _activity_unknown_probe():
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait(timeout=5)
-    return True, ("stale records, valid PID mismatch, operation flag and preview resources were inactive; "
-                  "missing record was ignored; corrupt start/permission-denied/abnormal-type owned client, "
+    return True, ("stale records, valid PID/boot UUID mismatch, operation flag and preview resources were inactive; "
+                  "missing record was ignored; corrupt start/boot UUID, permission-denied/abnormal-type owned client, "
                   "owner and index evidence blocked as Unknown")
 
 

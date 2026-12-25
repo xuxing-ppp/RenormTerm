@@ -67,6 +67,15 @@ def valid_start(value):
     return re.fullmatch(r"[0-9]+", value) is not None
 
 
+_BOOT_UUID = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def valid_boot_id(value):
+    """Return whether a boot ID has the canonical UUID format."""
+    return isinstance(value, str) and _BOOT_UUID.fullmatch(value) is not None
+
+
 def boot_id():
     """Identify the current boot session using the platform interface."""
     if sys.platform == "darwin":
@@ -78,8 +87,12 @@ def boot_id():
         value = result.stdout.strip()
         if not value:
             raise RuntimeError("Could not identify the current macOS boot")
+        if not valid_boot_id(value):
+            raise RuntimeError(f"Invalid macOS boot UUID: {value}")
         return value
     value = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     if not value:
         raise RuntimeError("Could not identify the current Linux boot")
+    if not valid_boot_id(value):
+        raise RuntimeError(f"Invalid Linux boot UUID: {value}")
     return value

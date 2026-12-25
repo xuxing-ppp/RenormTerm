@@ -375,10 +375,32 @@ class ActivityTests(unittest.TestCase):
         self.assertFalse(report["unknown"], report)
         self.assertEqual(owner.read_bytes(), before)
 
+        with patch("renorm_process.boot_id", return_value="not-a-boot-uuid"):
+            report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
+        self.assertTrue(any(str(owner) in item and "invalid" in item
+                            for item in report["evidence"]), report)
+
         owner.write_text(json.dumps({"boot": "different", "pid": os.getpid(),
                                      "start": identity.start}))
         report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
+        self.assertTrue(any(str(owner) in item and "invalid" in item
+                            for item in report["evidence"]), report)
+
+        other_boot = "11111111-1111-4111-8111-111111111111"
+        if boot.lower() == other_boot:
+            other_boot = "22222222-2222-4222-8222-222222222222"
+        owner.write_text(json.dumps({"boot": other_boot, "pid": os.getpid(),
+                                     "start": identity.start}))
+        report = renorm_activity.activity(app)
         self.assertEqual(report["status"], renorm_activity.INACTIVE, report)
+        self.assertFalse(report["unknown"], report)
+
+        owner.write_text(json.dumps({"boot": boot.swapcase(), "pid": os.getpid(),
+                                     "start": identity.start}))
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.ACTIVE, report)
         self.assertFalse(report["unknown"], report)
 
         owner.write_text(json.dumps({"boot": boot, "pid": os.getpid(),

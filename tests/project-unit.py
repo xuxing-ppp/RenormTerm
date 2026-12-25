@@ -1497,7 +1497,8 @@ class ProjectTests(unittest.TestCase):
                                   HOME=self.base / "home", RUNTIME=runtime, ROOT=ROOT,
                                   APP="renormterm", host=SimpleNamespace(MANAGED=False, DARWIN=True))
             before = (self.manager.index.read_bytes(), owner.read_bytes())
-            with patch("renorm_process.boot_id", return_value="boot-a"):
+            with patch("renorm_process.boot_id",
+                       return_value="11111111-1111-4111-8111-111111111111"):
                 report = maintenance.activity(app)
                 blockers = maintenance._uninstall_blockers(app)
             self.assertEqual((self.manager.index.read_bytes(), owner.read_bytes()), before)
@@ -1511,32 +1512,41 @@ class ProjectTests(unittest.TestCase):
                 "%a %b %d %H:%M:%S %Y", time.localtime(time.mktime(parsed) - 86400))
         else:
             other_start = str(int(process.start) + 1)
-        report, blockers = fixture({"boot": "boot-a", "pid": os.getpid(),
+        boot = "11111111-1111-4111-8111-111111111111"
+        other_boot = "22222222-2222-4222-8222-222222222222"
+        report, blockers = fixture({"boot": boot, "pid": os.getpid(),
                                     "start": process.start})
         self.assertIn("private backend", report["terminals"])
         self.assertFalse(report["unknown"], report)
         self.assertTrue(blockers, blockers)
 
-        report, blockers = fixture({"boot": "different", "pid": os.getpid(),
+        report, blockers = fixture({"boot": other_boot, "pid": os.getpid(),
                                     "start": process.start})
         self.assertEqual(report["terminals"], [])
         self.assertFalse(report["unknown"], report)
         self.assertEqual(blockers, [])
 
-        report, blockers = fixture({"boot": "boot-a", "pid": os.getpid(),
+        report, blockers = fixture({"boot": "different", "pid": os.getpid(),
+                                    "start": process.start})
+        self.assertEqual(report["terminals"], [])
+        self.assertTrue(report["unknown"], report)
+        self.assertTrue(blockers, blockers)
+        self.assertIn("private tmux owner record is invalid", blockers[0])
+
+        report, blockers = fixture({"boot": boot, "pid": os.getpid(),
                                     "start": other_start})
         self.assertEqual(report["terminals"], [])
         self.assertFalse(report["unknown"], report)
         self.assertEqual(blockers, [])
 
-        report, blockers = fixture({"boot": "boot-a", "pid": os.getpid(),
+        report, blockers = fixture({"boot": boot, "pid": os.getpid(),
                                     "start": "reused"})
         self.assertEqual(report["terminals"], [])
         self.assertTrue(report["unknown"], report)
         self.assertTrue(blockers, blockers)
         self.assertIn("private tmux owner record is invalid", blockers[0])
 
-        report, blockers = fixture({"boot": "boot-a", "pending": True})
+        report, blockers = fixture({"boot": boot, "pending": True})
         self.assertTrue(report["unknown"])
         self.assertTrue(blockers, blockers)
         self.assertIn("unverified process state", blockers[0])
