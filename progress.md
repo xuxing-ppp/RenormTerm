@@ -1,14 +1,15 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-25（步骤 3 macOS 启动性能优化、契约修订与双平台专项验收完成；等待人工审核）
+最后更新：2026-12-25（步骤 4 macOS 独立活动证据实现与专项验收完成；Ubuntu 专项验收与人工审核待后续）
 
 ## 当前状态
 
-- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 初始实施提交为 `341f0bf`，审查收尾修正提交为 `c92531c`，审查记录提交为 `06716a4`，Ubuntu 验收提交为 `6e870ed`。步骤 3 初次 macOS 实现提交为 `65ccd0c`，进度回填提交为 `a236ea5`；启动性能修正与修订文档提交为 `b97ce78`（`b97ce78c70f968e6523143b5b8a85d467902379e`），单探针模式统一整理提交为 `831f74d`（`831f74db5880b046196dc6c011371a496f3f3e23`），最终性能结果记录提交为 `d5d6d22`；本次 Ubuntu 专项验收与进度回填提交自身 hash 以 `git log -1` 为准。
+- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 初始实施提交为 `341f0bf`，审查收尾修正提交为 `c92531c`，审查记录提交为 `06716a4`，Ubuntu 验收提交为 `6e870ed`。步骤 3 初次 macOS 实现提交为 `65ccd0c`，进度回填提交为 `a236ea5`；启动性能修正与修订文档提交为 `b97ce78`（`b97ce78c70f968e6523143b5b8a85d467902379e`），单探针模式统一整理提交为 `831f74d`（`831f74db5880b046196dc6c011371a496f3f3e23`），最终性能结果记录提交为 `d5d6d22`。步骤 4 macOS 实现与测试提交为 `b8aa3f5`（`b8aa3f5e5ce62a6d0f8a624abe4c0ae33f2fd994`）；本次进度回填提交自身 hash 以 `git log -1` 为准。
 - **步骤 1：固定基线和最终契约 — 完成（2026-12-25，已通过人工审核）。** macOS 与 Ubuntu 重构前基线验收均已完成，实际结果见下文历史记录。
 - **步骤 2：Unicode 自包含 — 完成（2026-12-25）。** macOS 实施、审查收尾、相关测试及最后轻量审查完成；Ubuntu 专项验收已执行并通过：必需契约 19/19、Unicode 套件 15/15、完整 11 套件通过、本地构建制品 verify 成功且不访问系统 utf8proc，内置 wcwidth 0.9.6（Unicode 18.0.0）源码、数据、README 与许可证完整分发；详细结果见“步骤 2：Unicode 自包含”章节。
 - **步骤 3：Python 薄入口与解释器选择 — 完成（2026-12-25，等待人工审核）。** `bin/renorm` 旧语法薄入口先选择并验证兼容解释器，再加载 `bin/renorm_app.py` 完整应用；运行时采用重构前的轻量能力探测，源码语法兼容性由开发测试和发行构建校验；Auto 普通启动按优先级惰性探测候选，Manager/状态保留完整枚举；Auto、Explicit、`RENORM_PYTHON`、维护替代边界、工作区子进程解释器和部署清单移除均完成；macOS 必需契约 27/27、11 套件 11/11、只读观察 `error=0`；Ubuntu 必需契约 27/27、python-runtime 23/23、完整 11 套件 11/11（Ran 774，非 skip 761，skip 13）、只读观察 `error=0`，并完成本地制品隔离构建/校验、安装后入口/符号链接、真实解释器路径、Auto/Explicit/`RENORM_PYTHON`、维护替代及清单字段验证，详见下文步骤 3 章节及保留报告。
-- **未进入步骤 4，未部署至正式环境，未合并分支。** 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 3 新增/修改文件、完整应用拆分文件、测试和文档均在步骤 3 提交内。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
+- **步骤 4：独立活动证据 — macOS 实现与专项验收完成（2026-12-25，等待 Ubuntu 专项验收与人工审核）。** `bin/renorm_activity.py` 直接读取拥有的会话 socket、客户端记录与进程启动身份、Private 持久终端 socket / `tmux-owner.json` / 成员进程、Preview 资源与启动时间、Linux `/proc` 作用域、项目索引待处理操作及未知证据，不加载 Core/Manager、不执行受管工具、不修改状态；`bin/renorm_process.py` 统一 Darwin `/bin/ps`/`sysctl` 与 Linux `/proc` 进程及启动身份；删除旧 Manager 活动代理逻辑与 `Manager.client_snapshot`、Manager mixin `activity_scopes`、`renorm_platform.preview_ended`，现有操作继续使用新结果。macOS 必需契约 31/31、新 `activity` 套件 12/12、完整 12 套件 12/12（Ran 786，非 skip 777，skip 9）、只读观察 `error=0` 且步骤 4 四条全部 conforms；真实 CLI 活动时拒绝修改、隔离本地制品构建/verify 及解包独立活动检查通过、正式环境快照 0 changed。Ubuntu 真实 `/proc`/scope 专项验收尚未执行，留待后续；未进入步骤 5，未部署至正式环境，未合并分支。
+- 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 4 新增/修改的代码、测试、`scripts/release-files.txt`、`docs/development.md` 与三份文档一起提交。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
 - 其余较早的基线、测试设施和正式环境核对记录保留在下方作为历史记录。
 
 ## 重构文档与 Git checkpoint 规则
@@ -222,6 +223,75 @@ PY=/usr/bin/python3
 - 本机未运行依赖真实工作区/Neovim/PDF 的 `project-darwin.py` 等重测试（留待完整双平台验收步骤 15），本次只执行步骤 3 相关单元/契约、真实安装入口、发行构建与隔离性能验收。
 - 步骤 3 的 `RENORM_PYTHON` 维护替代标记仅存在于当前进程及其子进程；没有新增持久状态、服务、缓存或兼容层。Windows 不支持；未进入步骤 4。
 
+## 步骤 4：独立活动证据（macOS 实现与专项验收记录，Ubuntu 专项验收待后续）
+
+### 实现范围
+
+- **独立活动证据模块**：新增 `bin/renorm_activity.py`，仅使用标准库、`renorm_platform` 与 `renorm_process`；读取项目索引格式时延迟导入 `renorm_managed.read_project_index`（仅做版本/只读校验，不加载 Core/Manager/完整应用），Linux 作用域读取复用 `renorm_linux.activity_scopes(tag)` 的 `/proc` 直接扫描。活动检查不调用 `app.manager()`、不执行 `zellij`/`tmux`/`systemctl`、不解析 Provider 配置、不创建或改写任何状态。
+- **直接证据覆盖**：
+  - 工作区会话：按拥有的 `ZELLIJ_SOCKET_DIR` 直接探测 `contract_version_*` 下会话 Unix socket（连接成功=live，拒绝/消失=ended，其他不可验证=unknown），忽略基础设施/隐藏 socket 与无关路径中的会话。
+  - 客户端：直接读取 `<socket_root>/clients/<32位hex>/client.json`，用真实进程表和启动身份（Darwin `/bin/ps -o state= -o lstart=`，Linux `/proc/<pid>/stat`）校验 PID 与记录 `start`，只有身份匹配且非 Z/X 才算活动；缺失/损坏/symlink/越权记录作为具体 unknown 证据。
+  - 项目索引：只读读取 `STATE/managed/index.json`，校验现有索引版本与记录格式；待处理操作仍阻止修改；无法读取/旧格式/不安全目录记录具体证据且不重写。
+  - Private 持久终端：直接检查拥有的 `tmux` Unix socket；Darwin 另读 `tmux-owner.json` + 当前 boot 身份（`/usr/sbin/sysctl -n kern.bootsessionuuid`）+ 所有者 PID/启动身份，pending/缺失/损坏记录报告 unknown，stale boot 或复用 PID 不阻止；Linux 同时读取 `renorm-<tag>-{workspace,terminal,backend}.scope` 的 `/proc/<pid>/cgroup` 作用域（含后代/无索引记录 scope，unreadable 同用户 cgroup 报告 unknown）。
+  - Preview：扫描 `CACHE/preview/<pid>` 与 `CACHE/workspaces/<app>-*/preview/<pid>`，用真实进程身份与启动时间对比资源目录 mtime 识别 PID 复用（已退出/复用不阻止），不可读/symlink 资源报告 unknown。
+  - 未知证据：结果新增 `evidence` 原因列表，`activity_message` 保留 “unverified process state” 并附具体路径/对象；`active` 继续将 sessions/terminals/previews/operations/unknown 任一阻止。
+- **进程身份与平台接口复用**：`bin/renorm_process.py` 统一提供 `process(pid)`（Darwin `/bin/ps`，Linux `/proc`）、`start_epoch(identity)` 与 `boot_id()`；`DarwinManager.boot` 委托 `boot_id`，`DarwinManager.backend_owner` 委托 `renorm_activity.backend_owner`，移除重复的 `DarwinManager.client_process` 与旧判断逻辑。
+- **移除旧活动代理**：删除 `renorm_maintenance` 中 Manager 驱动的 `_manager_index`/`_zellij_sockets`/`_zellij_activity`/`_tmux_terminals`/`_platform_activity`/旧 `activity`；保留 `activity`、`_active`、`_activity_message`、`_display_project_path` 作为新模块别名以保持调用方与测试补丁接口。删除 `Manager.client_snapshot`、Manager mixin 的 `activity_scopes` 导入、`renorm_platform.preview_ended`；`renorm_linux.activity_scopes(tag)` 改为纯函数供新活动模块使用；`renorm_maintenance._stale_previews` 复用 `renorm_activity.preview_state`。现有 Install/Repair/Uninstall/Upgrade/Clean/set_python 等调用方按原语义使用新活动结果，未新增持久状态、配置项、服务或抽象层。
+- **制品与文档**：`scripts/release-files.txt` 加入 `bin/renorm_activity.py`（共 **151** 项，排序唯一）；`docs/development.md` 列出 `tests/activity.py`。未修改 `plan.md`/`stages.md` 契约语义；未开始步骤 5 的启动与维护共同锁协调。
+
+### 契约与测试调整
+
+- `tests/refactor_contracts.py`：`ENABLED_STEPS = frozenset({1, 2, 3, 4})`；为步骤 4 四条 `ACT-*` 契约加入可执行探针：
+  - `ACT-INDEPENDENT-OF-CORE-AND-MANAGER`：在阻断 `renorm_app`/`renorm_manage`/`renorm_deps`/`renorm_config`/`renorm_validation`/`renorm_manager*`/`renorm_maintenance`/`renorm_macos`/`renorm_display`/`wcwidth` 等导入的子进程中，以真实拥有的 Unix socket 验证独立活动检查；PATH 中 `zellij`/`tmux`/`systemctl` 为会写标记并失败的损坏脚本，验证未执行且不构成活动。
+  - `ACT-UNKNOWN-EVIDENCE-BLOCKS-WITH-REASON`：真实子进程 PID 记录复用错误 start、已退出 Preview、过期 socket 不阻止；损坏 `client.json`、损坏 Darwin `tmux-owner.json`、symlink Preview/workspace 目录阻止并带具体路径；确认活动与未知证据同时存在时不丢失活动。
+  - `ACT-CLOSED-UI-LIVE-TERMINAL`：无工作区 UI socket 时拥有 tmux socket（Darwin 配真实 boot/当前进程 owner 记录）阻止；无关路径 tmux 与已退出终端/旧索引记录不阻止；真实子进程 Preview 独立分类；Linux 作用域用 `/proc` 夹具集成分类 workspace/terminal/backend。
+  - `ACT-READ-AND-MANAGER-ALLOWED`：活动期间 `renorm manage python --json` 成功且配置/状态/缓存/数据树逐字节不变，Manager 记录与 Manager 形态进程不计活动。独立 Manager UI 的完整打开语义仍属步骤 13，未在本步骤提前实现。
+- **聚焦套件**：新增 `tests/activity.py`（12 个用例），覆盖真实 Unix socket、真实子进程启动身份/PID 复用、真实 Darwin `ps`/`sysctl`/owner 记录、Preview 实时/结束/复用/mtime 证据、损坏/缺失/symlink 证据原因、关闭 UI 存活终端 vs 已退出/无关 tmux、Manager 记录/进程不算活动、Linux `/proc` 作用域合成集成、Clean 旧 Preview 分类及证据文件只读不变。`tests/refactor_baseline.py` 加入 `activity` 套件（12 套件）。
+- 更新受影响的旧测试夹具/断言：`tests/project-unit.py` 活动用例改用独立证据/短私有 runtime 并保留防回归断言；`tests/maintenance.py` 使用独立 runtime/socket 布局并按真实 Manager 私有目录权限校验；移除 `tests/manager.py`/`tests/project-unit.py` 旧 `preview_ended` 夹具字段。未弱化任何断言，未产生新的 macOS skip。
+
+### macOS 最终验证命令与结果（2026-12-25，实际执行）
+
+Python 为隔离 uv CPython **3.12.16**（`/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12`），所有命令带 `-B`。最终报告目录（隔离保留，可审核后删除）：`/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step4-final.wJLgeR/`。
+
+```bash
+PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12
+"$PY" -B tests/refactor_contracts.py --json "$REPORT/contracts-required.json"
+"$PY" -B tests/activity.py -v
+"$PY" -B tests/refactor_baseline.py --timeout 300 \
+  --json "$REPORT/baseline.json" --log-dir "$REPORT/logs"
+"$PY" -B tests/refactor_contracts.py --observe --json "$REPORT/contracts-observe.json"
+```
+
+- **必需契约（步骤 1–4）**：`OK: 31 required contract(s) passed at steps [1, 2, 3, 4]`，exit **0**；JSON `required=31, failures=[]`；步骤 4 四条全部 PASS（`ACT-READ-AND-MANAGER-ALLOWED`、`ACT-INDEPENDENT-OF-CORE-AND-MANAGER`、`ACT-UNKNOWN-EVIDENCE-BLOCKS-WITH-REASON`、`ACT-CLOSED-UI-LIVE-TERMINAL`）。
+- **聚焦活动套件**：`Ran 12 tests ... OK`，exit **0**（0 skip）。
+- **完整 12 套件回归**：exit **0**，**12/12 passed**，无 failure/error/timeout；`Ran 786`，非 skip 通过 **777**，skip **9**（与步骤 1–3 相同的隔离环境资产边界，不计为通过），总耗时约 **175.4s**：
+  - activity OK，Ran 12，0.183s
+  - configuration OK，Ran 42（通过 40，skip 2），0.705s
+  - dependencies OK，Ran 52，25.408s
+  - distribution OK，Ran 76，93.280s
+  - maintenance OK，Ran 189（通过 187，skip 2），15.774s
+  - manager OK，Ran 175，18.498s
+  - python-runtime OK，Ran 23，3.255s
+  - project-unit OK，Ran 102，5.719s
+  - platform-contract OK，Ran 13，4.080s
+  - settings OK，Ran 35，0.876s
+  - unicode-display OK，Ran 15，0.249s
+  - validation OK，Ran 52（通过 47，skip 5），7.355s
+- **只读全量观察**：exit **0**，`SUMMARY conforms=40, mismatch=33, not-probed=5, partial=20`，`error=0`；登记总数 **98**（另含 HARNESS，观察记录共 99 条），步骤 4 四条全部 `conforms`；相较步骤 3（conforms=36、mismatch=34、partial=23），本次步骤 4 的 1 条 mismatch + 3 条 partial 全部转为 conforms，余下 33 mismatch / 20 partial / 5 not-probed 仍为已登记未实施步骤的预期旧架构差异。
+- **真实 macOS 平台与 CLI 专项**：
+  - 机器 Darwin 27.2.0 / macOS 27.2.1 / arm64；`/usr/sbin/sysctl -n kern.bootsessionuuid` 返回真实 boot UUID，`/bin/ps` 返回真实状态/启动时间；`renorm_process.process()`/`start_epoch()`/`boot_id()` 实测输出记录在报告 `platform-facts.txt`。
+  - `tests/activity.py` 与契约探针实际创建/关闭真实 Unix socket 与子进程；Darwin owner 用例实际读取当前 boot UUID、真实进程启动时间，并验证 stale boot、复用 start、pending、损坏/缺失 owner、已退出 socket 与 live socket 分类。
+  - 隔离环境中用真实入口 `renorm manage python --set auto` 在拥有的活动会话 socket 存在时实跑：exit **1**，stderr 为 `renorm: Close running RenormTerm work before changing Python selection: sessions: renormterm-acceptance`，配置未创建；结果保留 `real-cli-active-block.txt`。只读查询活动期间成功且状态树不变见 `ACT-READ-AND-MANAGER-ALLOWED` 探针。
+- **本地打包制品验证（隔离临时目录，仅本地验证，不部署）**：在 `env -i` 隔离 HOME/XDG/TMPDIR 下执行 `python3 -B scripts/package_release.py build --local --output-dir "$REPORT/dist"` 与 `verify`，均 exit **0**；本地制品 `renormterm-local-9d021c572f04769dc5b9c47167d60d2ef1b5f440928ea1ddc2a76ababf17d636.tar.gz`，artifact_id `9d021c572f04769dc5b9c47167d60d2ef1b5f440928ea1ddc2a76ababf17d636`，归档 SHA-256 `f1f3601584da80aa90a99f1ccac4fd6228d55b55ad7ff702e5490339528b55d7`，152 个成员（151 项发行文件 + `artifact.json`），含 `renormterm/bin/renorm_activity.py`。解包到隔离目录后，以阻断 Core/Manager/full app 模块导入且 PATH 仅含会失败并留标记的假 `zellij`/`tmux`/`systemctl` 的子进程直接导入归档内 `renorm_activity`，成功识别拥有的 live socket `renormterm-artifact`、`unknown=false`、无执行标记，加载路径为制品内 `bin/renorm_activity.py`；结果保留 `artifact-acceptance.txt`。
+- **正式环境未修改**：验收前后对 `~/.config/renormterm`、`~/.local/state/renormterm`、`~/.local/share/renormterm*`、`~/.local/bin/renorm`、shell 配置及 nvim state 等 10 个正式路径及子树生成元数据/内容/symlink 快照（各 6,672 行），`formal-before.txt`/`formal-after.txt` `diff` 为空：**0 changed**；未部署、未安装/升级、未修改系统软件或正式配置。测试自有临时目录与子进程已清理；保留报告目录仅用于审核，可安全删除。
+
+### 限制与待办
+
+- **Ubuntu 专项验收待后续执行**：本次只完成 macOS 实现与验收；Linux 真实 `/proc`/cgroup scope、真实进程启动身份、socket/权限验收未在 Ubuntu 隔离环境实跑，当前仅以 `tests/project-unit.py`、`tests/activity.py` 及契约探针中的合成 `/proc` 集成用例覆盖分类逻辑。`tests/activity.py` 的 Darwin owner 用例在 Linux 按 `skipUnless(renorm_platform.DARWIN)` 跳过（预期 Ubuntu 专项验收时新增 1 个平台 skip，需如实记录，不计为通过）。
+- **未开始步骤 5**：启动与维护共同锁协调、`renorm_maintenance.locked` 覆盖空闲到活动入口、崩溃前登记故障注入均未实现；本次不宣称解决并发启动/维护竞态，不将步骤 4 记为完整完成。
+- **Manager 边界**：步骤 4 已删除活动判断对 Manager 的代理依赖；独立 Manager 入口、无 Core 打开 Manager UI、Manager 不作为活动对象及单实例锁删除仍按 `stages.md` 属步骤 13；本次 `ACT-READ-AND-MANAGER-ALLOWED` 探针覆盖只读查询与 Manager 记录/进程不计活动，不改动现有 Manager 工作区行为。无暂时停用功能。
+- 本地制品仅为开发验证，不是发行版本或部署包；未执行步骤 6–15、未合并 `dev`/`main`、未部署。
+
 ## macOS 工具链与重构前事实
 
 - 机器：Darwin 27.2.0 / macOS 27.2.1 / arm64。
@@ -403,9 +473,10 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 1. **步骤 1 已完成并通过人工审核**：macOS 与 Ubuntu 重构前基线验收全部通过，实际结果见上文历史记录；回填 checkpoint 已提交并推送到 `origin/refactor/dependency-model`（`f740618`）。
 2. **步骤 2 已完成**：macOS 实施、审查收尾和 Ubuntu 专项验收全部通过；内置 wcwidth 0.9.6（Unicode 18.0.0）完整分发、无系统 utf8proc 依赖、测试与真实终端结果见上文。步骤 2 检查点为 `341f0bf`、`c92531c`、`06716a4`、`6e870ed`。
 3. **步骤 3 已完成，等待人工审核**：macOS 实施、轻量探针、惰性候选选择、性能对比与隔离验收，以及 Ubuntu 专项验收（必需契约 27/27、python-runtime 23/23、完整 11 套件 11/11、安装后入口/符号链接/真实解释器路径、Auto/Explicit/`RENORM_PYTHON`/维护替代、清单字段与部署制品源码校验）全部通过；详见“步骤 3：Python 薄入口与解释器选择”章节。本次验收未修改产品代码，未进入步骤 4。
-4. **尚未进入步骤 4 / 合并 / 部署**：不开始独立活动证据、不修改旧活动模型，不合并到 `dev`/`main`，不部署至正式环境，不修改正式安装、用户配置或项目数据。
-5. **后续各步骤只启用自己负责的契约集合并补真实断言**，不自动 ignore/跳过；不得在步骤 3 提前实现步骤 4 或更高步骤。
-6. **非强制优化候选（已评估，未实施）**：非显示命令不必要的 `wcwidth` 导入开销仍存在（修复后 `renorm --help` 兼容解释器首位约 164ms，其中相对步骤 2 的启动验证增量仅约 6ms）；避免它需要延迟多处显示模块导入并影响步骤 2 已验收导入检查，未在步骤 3 改动；不作为步骤 4 或任何后续步骤的强制前置。
+4. **步骤 4 macOS 实现与专项验收已完成，等待 Ubuntu 专项验收与人工审核**：独立活动证据、四条步骤 4 契约探针、`activity` 聚焦套件、完整 12 套件回归、真实 CLI 活动阻止、隔离本地制品验证和正式环境 0 changed 均已通过；详见“步骤 4：独立活动证据”章节。Linux 真实 `/proc`/scope 的 Ubuntu 专项验收留待后续，因此不把步骤 4 记为完整完成。
+5. **尚未进入步骤 5 / 合并 / 部署**：不开始启动与维护共同锁协调、不实现步骤 5 执行计划或故障注入，不合并到 `dev`/`main`，不部署至正式环境，不修改正式安装、用户配置或项目数据。
+6. **后续各步骤只启用自己负责的契约集合并补真实断言**，不自动 ignore/跳过；不得在步骤 4 提前实现步骤 5 或更高步骤。
+7. **非强制优化候选（已评估，未实施）**：非显示命令不必要的 `wcwidth` 导入开销仍存在（修复后 `renorm --help` 兼容解释器首位约 164ms，其中相对步骤 2 的启动验证增量仅约 6ms）；避免它需要延迟多处显示模块导入并影响步骤 2 已验收导入检查，未在步骤 3 改动；不作为步骤 4 或任何后续步骤的强制前置。
 
 ## Ubuntu 重构前基线验收步骤与预期（已执行，留作原始记录）
 
