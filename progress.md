@@ -1,6 +1,6 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-26（先独立修复步骤 12 遗留的两个 Clean 问题：`_quarantine()` 复用 `_open_clean_directory()` 安全重命名避免符号链接父目录移动外部文件；Clean 活动检查提前到安装事务/Clean journal 恢复之前并消除重复检查，实现提交 `853d474`；随后按用户授权在本 Session 依次执行步骤 13、14，分别验收、提交和推送，各步骤保留独立完成条件与 checkpoint；不部署、不合并、不进入步骤 15）
+最后更新：2026-12-26（先独立修复步骤 12 遗留的两个 Clean 问题 `853d474`；随后按用户授权在本 Session 依次执行步骤 13、14，分别验收、提交和推送，各步骤保留独立完成条件与 checkpoint。步骤 13 独立入口/查看/配置已完成并通过 macOS 与 Ubuntu 定向验收，实现提交 `bcab7a6`、平台无关测试修正 `612156a`；继续步骤 14；不部署、不合并、不进入步骤 15）
 
 ## 当前状态
 
@@ -21,6 +21,7 @@
 - **步骤 11 遗留 Mason refresh 修正 — 完成（2026-12-26，独立提交 `6cb42f7`）。** `renorm_install._prepare_upgrade_transaction` 对升级计划中需要重新制备的 Mason 包，在调用 Mason 制备前逐个复用既有 `_remove_stage_package()` 清除事务暂存 runtime 中的旧包目录、Mason bin 链接和 staging；仅处理计划的 `installations`，不触碰健康且无需 refresh 的包，不直接修改正式 runtime，不新增状态或机制。新增 `tests/upgrade.py::test_upgrade_reinstalls_corrupt_recorded_mason_with_same_pin`：同 pin 损坏的已记录 Mason 包在暂存制备前被移除，模拟 Mason 在 receipt 仍匹配 pin 时会跳过安装，验证其真正重新安装、损坏残留消失、同 pin 健康且无需 refresh 的 Mason 记录保持不变；`tests/upgrade.py` 15/15 通过（修正前该用例按预期失败）。按用户要求未重复步骤 11 完整验收或 Ubuntu 验收。
 - **步骤 12：Clean — 完成（2026-12-26，等待人工审核）。** 实现提交 `b3b45ed`。恢复 CLI `renorm manage clean --dry-run/--select` 与 Manager Clean Up 共用计划；复用维护锁和 `locked()` 安装事务恢复，Clean 非 dry-run 在锁内执行，活动或未知证据在写入前拒绝，`apply_clean` 在锁内重验选择和残留路径。删除旧 `_package_clean_items`、`_drop_mason_selection`、`_drop_runtime_records`、按 Provider/Feature/用法清理 Private 包和 `--remove-mason` 旧入口。新规则仅包括缓存/结束 preview 缓存/旧锁外插件、`.candidate-*` 不完整暂存、轮转日志、已验证旧应用制品，以及 `runtime/tools/<name>`、`runtime/mason/packages/<name>` 中无 Private 记录且非隐藏的直接残留目录（显式选择，整目录边界含 Mason bin 链接与非符号链接 staging）。任何有记录安装（健康/缺失/损坏/pending/不安全路径）均不列入也不删除，Clean 不读取配置、Provider、Feature 或计划，不改记录和配置；外部 Shared、专属目录外用户文件、符号链接目标和未识别隔离目录保留。中断 Clean 通过既有 Clean journal 恢复/完成隔离删除，权限失败保留 journal/quarantine 待重试；新增 `tests/clean.py` 8 用例、`upgrade` 15 用例（含 Mason 同 pin 损坏包回归），启用步骤 12 契约并新增恢复与审阅重验契约，必需契约 98/98。macOS 与 Ubuntu 定向验收通过（详见“步骤 12”章节），未部署、未合并、未进入步骤 13。
 - **步骤 12 遗留 Clean 修正 — 完成（2026-12-26，独立提交 `853d474`）。** `_quarantine()` 不再直接 `Path.rename()`，改为复用 `_open_clean_directory()` 以 `O_NOFOLLOW` 打开父目录并通过 `dir_fd` 检查目标/隔离名后 `os.rename`，符号链接父目录被拒绝且外部文件不移动；`clean()` 使用 `locked(..., recover=False)` 在维护锁内先执行活动/未知检查，确认空闲后才恢复安装事务与 Clean journal；Manager `apply_request` 的 Clean 同样延后恢复；`apply_clean`/`clean` 共用 `_require_clean_idle()` 与 `_apply_clean_idle()` 消除重复活动检查。新增 `tests/clean.py` 两条回归（活动时 journal/安装恢复不执行且文件不变、符号链接父目录隔离不移动外部文件），`tests/refactor_contracts.py` 的 Clean 契约探针纳入新用例；`tests/clean.py` 10/10 通过，必需契约 98/98 通过。按用户要求未重复步骤 12 完整验收或 Ubuntu 验收，也未单独验证旧提交上的红灯（代码审查确认旧实现会恢复 journal/移动外部文件）。
+- **步骤 13：独立入口、查看和配置 — 完成（2026-12-26，等待人工审核）。** 实现提交 `bcab7a6`（测试平台无关修正 `612156a`）。Manager 唯一入口为独立终端 `renorm manage`，删除 `--direct`、Space `m`/featured 快捷键、`_manager`/`_manager-open`、Manager pane/聚焦/关闭/恢复/当前工作区查询、pane 记录/会话/实例锁、工作区主题/验证状态依赖及旧 5000+ 行 UI 重算逻辑；Settings 保留自身独立 pane 实现。新 `renorm_manager.py` 提供服务：`overview()` 只用实际验证的 resolver 事实派生 Overview 切换提醒（仅当前 Provider 不可用且另一个实际兼容时提醒，双方可用/均不可用/另一未验证均不提醒），`config_plan()`/`apply_config_plan()` 保存完整配置快照/摘要并派生 Provider 目标警告（Core 红色 error、Optional 黄色 warning、均不可用仍说明目标、确认后可只保存配置），`status_report`/`availability`/`inventory` 给 UI 展示真实兼容性与功能可用性，所有 Manager 只读探测使用 ephemeral 探测不写验证缓存；`renorm_manager_ui.py` 重写为仅呈现/交互：Overview、Features（特性/语言/组件独立开关）、Packages（搜索整簇编辑、Provider 暂存、详情/Python 选择）、Maintenance 部署与事务证据，保留 `a` 审核应用与 `r` 刷新，无任何工作区/实例依赖。`renorm_maintenance.status/inventory` 增加可选 `probe=True` 供 Manager 使用实际验证（默认行为不变）。`tests/manager.py` 重写为 13 个服务/并发/真实 PTY 用例（双 Manager 同开暂存与共同锁并发提交仅一成功另一 `ConfigChanged` re-review、四类 Overview 提醒矩阵、三类 Provider 审核警告及确认保存、无 Core 且显式 Python 失效时经维护替代真实 curses 打开退出、快捷键/pane 面删除、Unicode 搜索簇删除）；删除旧 `tests/manager-zellij.py`；`tests/refactor_contracts.py` 启用步骤 13 并给 7 条 WARN + `LOCK-MANAGER-SAME-PROTOCOL` + `ACT-MANAGER-NOT-ACTIVE` 增加可执行探针，必需契约 107/107。macOS 定向 10 套件 10/10（manager 13、configuration-v3 12、execution-plan 7、private-maintenance 13、clean 10、activity 19、project-unit 103、settings 35、python-runtime 23、unicode-display 15，共 250 无 skip）及本地文档/快捷键一致检查；Ubuntu 定向 `tests/manager.py` 13/13、契约 107/107、project-unit 103、settings 35、unicode-display 15、configuration-v3 12 通过，正式路径快照 25763 项 diff 为空。修正 `tests/python-runtime.py` 既有用例在 active 时重复设置相同 `auto` 与 no-op 契约矛盾，改为 active 下切换到显式解释器验证阻止；未新增安装操作（留步骤 14），未部署、未合并、未进入步骤 15。
 - 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 4 新增/修改的代码、测试、`scripts/release-files.txt`、`docs/development.md` 与三份文档一起提交。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
 - 其余较早的基线、测试设施和正式环境核对记录保留在下方作为历史记录。
 
@@ -660,6 +661,31 @@ cd ~/Projects/RenormTerm
 - 与步骤 10/11 相同，未重新运行旧 `distribution`/`maintenance`/`manager` 套件中已废止的旧 Clean/升级夹具及完整 GUI/PDF 平台矩阵，不将它们计入通过；步骤 12 的普通资源规则、权限、符号链接和中断恢复已由 `tests/clean.py`、契约探针与真实 Ubuntu 文件系统验证。Manager 安装操作页面（含 Clean 的完整审核/结果页面交互）仍属步骤 13/14 范围，本步骤只恢复并共享 CLI/现有 Clean Up 的计划与执行核心。未进行完整双平台最终验收、未部署、未合并分支、未进入步骤 13。
 
 
+## 步骤 13：独立入口、查看和配置（macOS 与 Ubuntu 定向验收完成）
+
+### 实现范围（提交 `bcab7a6`，测试修正 `612156a`）
+
+- **单一独立入口**：`renorm_manager.run_manage()` 仅要求终端并直接运行独立 UI；删除 `--direct`、`_manager`、`_manager-open`、workspace shortcut `m`/featured 入口、Manager pane 生命周期与当前工作区查询、Manager 会话/记录/单实例锁、工作区主题和启动验证依赖。`_manager-run` 保留为内部审核执行子进程（不算受保护活动）。`renorm_manage.dependency_preflight`、`renorm_python` 维护入口和文档同步为 `renorm manage`。
+- **服务与 UI 边界**：`renorm_manager.py` 提供 Overview/config 审核计划、真实 resolver 状态/可用性/清单与共享操作计划摘要；`renorm_manager_ui.py` 重写为展示、输入与草稿状态，直接调用这些服务，不重新解析依赖、检查健康、规划安装或执行事务。Settings 的独立窗格逻辑移入 `renorm_settings_ui.py`，不再依赖旧 Manager。
+- **核查与文档**：`tests/manager.py` 重写为 13 用例；`tests/refactor_contracts.py` 启用步骤 13（107 条必需契约）；`tests/project-unit.py` 更新内部窗格边界用例；`README.md`、`docs/user-guide.md`、`docs/architecture.md`、`docs/development.md` 更新独立 Manager 入口/页面/警告/移除快捷键说明；删除 `tests/manager-zellij.py`。
+
+### macOS 定向验收（2026-12-26，隔离 uv CPython 3.12.16 + `-B`）
+
+- `tests/refactor_contracts.py`：exit 0，`OK: 107 required contract(s) passed at steps [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]`；步骤 13 的 Overview 四条、Provider 审核三条、`LOCK-MANAGER-SAME-PROTOCOL`、`ACT-MANAGER-NOT-ACTIVE` 全部 PASS。
+- `tests/refactor_baseline.py --timeout 300 --suite manager --suite configuration-v3 --suite execution-plan --suite private-maintenance --suite clean --suite activity --suite project-unit --suite settings --suite python-runtime --suite unicode-display`：**10/10 passed，Ran 250，无 skip/failure/error/timeout**（manager 13、configuration-v3 12、execution-plan 7、private-maintenance 13、clean 10、activity 19、project-unit 103、settings 35、python-runtime 23、unicode-display 15）。报告目录 `/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step13-mac/`。
+- 真实 PTY 用例 `test_manager_opens_without_core_or_explicit_python` 通过：PATH 仅隔离 python 链接、无任何 Core 工具、显式 Python `/nonexistent/python3` 经兼容维护解释器进入真实 curses Manager，显示 Overview/Python 维护替代/不可用信息并 `q` 正常退出，配置字节不变、无 Manager 记录。
+
+### Ubuntu 定向验收（2026-12-26，实际执行，报告 `/var/tmp/rt-step13-ubuntu.YA43lV/`）
+
+- `ssh xx-ubuntu` 在 `~/Projects/RenormTerm` 快进到 `bcab7a6`（后续测试修正 `612156a` 再快进）；Ubuntu 26.04.1 LTS / Linux 7.0.0-56-generic x86_64，`/usr/bin/python3` 3.14.4；所有测试使用隔离临时 HOME/XDG/TMPDIR，未修改正式安装/用户数据，未读取或传输 SSH 私钥内容。
+- 首次运行 `tests/manager.py` 发现 `test_overview_no_reminder_when_both_usable` 的 UI 断言未注入受控 overview 报告，Ubuntu 宿主存在 fd/gh/lazygit/rg 导致误报；确认是测试夹具平台依赖而非产品逻辑，修正为注入同一 overview 报告（`612156a`）后复跑通过，未放宽产品提醒断言。
+- 复跑结果：`tests/manager.py` **13/13 OK**（含真实 curses/PTY 无 Core + 显式 Python 失效维护替代、双 Manager 并发锁、Unicode 搜索簇）、`tests/refactor_contracts.py` **107/107 PASS**（步骤 1–13，`failures=[]`）、`tests/project-unit.py` 103、`tests/settings.py` 35、`tests/unicode-display.py` 15、`tests/configuration-v3.py` 12 全部通过；正式路径元数据快照 `formal-before.txt`/`formal-after.txt` 各 **25763** 行，`diff` 为空 **0 changed**。
+
+### 限制与下一步
+
+- 本步骤仅完成独立 Manager 入口、查看和配置；安装/修复/卸载/升级/Clean 的 Manager 审核/执行/结果交互留待步骤 14。旧大型 `maintenance`/`distribution`/`manager` 历史套件中的已废止夹具不重复运行，不计为通过；未部署、未合并，未进入步骤 15。
+
+
 ## macOS 工具链与重构前事实
 
 - 机器：Darwin 27.2.0 / macOS 27.2.1 / arm64。
@@ -855,6 +881,7 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 10. **步骤 10 已完成，等待人工审核**：已有安装的 Install/Repair/Uninstall 已迁移到步骤 9 共享计划/持久事务，旧依赖规划/运行时制备/包日志/repair/redeploy 逻辑已删除；实现提交 `8334b30`；macOS 与 Ubuntu 必需契约 82/82、聚焦 11 套件 11/11、macOS 本地制品 build/verify、Ubuntu 新制品真实 Repair 失败回滚/成功替换、Install 覆盖残留、Uninstall 不级联、并发审阅重验和最终健康复验通过；详见“步骤 10：Install、Repair、Uninstall 迁移”章节。未部署、未合并分支。
 11. **步骤 11 已完成，等待人工审核**：步骤 10 遗留 Mason 制备修正已独立提交 `b516e57`（进度 `4615d33`）。Upgrade 已恢复并重构为复用共享计划/持久事务的独立事务，Catalog 新增/删除、全部 Private 记录维护、缺失/新增 Core 保证、Optional 不自动安装、共享不受修改、目录边界与格式预检均完成；实现提交 `d3f11fa`、测试 fixture 私有模式修正 `e1aa808`；macOS 与 Ubuntu 契约 93/93、聚焦 12 套件 12/12（Ran 273）、macOS 本地制品 build/verify（`57031113…`）、Ubuntu 真实三制品（A/B/C）升级/中断恢复/格式预检零写入和正式路径核对 25762 项 0 changed 全部通过；详见“步骤 11：Upgrade、Catalog 变化和格式边界”章节。未部署、未合并、未进入步骤 12。
 12. **步骤 12 已完成，等待人工审核**：Clean 已按最终资源边界模型恢复并重构，macOS 与 Ubuntu 定向验收全部通过；实现提交 `b3b45ed`，Mason refresh 修正 `6cb42f7`（进度 `da74bb6`）。未部署、未合并，未进入步骤 13，不宣称完成步骤 13 的 Manager 安装操作 UI 或完整平台矩阵。后续进度/回填提交自身 hash 以 `git log -1` 为准。
+13. **步骤 13 已完成，等待人工审核**：独立 Manager 单入口、Overview/配置派生警告、双 Manager 并发提交与无 Core/显式 Python 替代真实 curses 验收通过；实现提交 `bcab7a6`，平台无关测试修正 `612156a`，详见“步骤 13”章节。下一步步骤 14（Manager 安装操作交互）。
 8. **非强制优化候选（已评估，未实施）**：非显示命令不必要的 `wcwidth` 导入开销仍存在（修复后 `renorm --help` 兼容解释器首位约 164ms，其中相对步骤 2 的启动验证增量仅约 6ms）；避免它需要延迟多处显示模块导入并影响步骤 2 已验收导入检查，未在步骤 3 改动；不作为后续步骤的强制前置。
 
 ## Ubuntu 重构前基线验收步骤与预期（已执行，留作原始记录）
