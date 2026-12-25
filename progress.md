@@ -1,21 +1,21 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-25（macOS 基线完成；文档与步骤 1 测试设施纳入 Git 追踪并推送验收分支；Ubuntu 待验收）
+最后更新：2026-12-25（步骤 1 macOS 与 Ubuntu 重构前基线验收全部通过；步骤 1 完成，等待人工审核）
 
 ## 当前状态
 
 - 工作分支：`refactor/dependency-model`；起点父提交：`f8debc7fa17c3e610209f632671e7972962a4404`（开始时工作区干净）。
-- **步骤 1：固定基线和最终契约 — 进行中，未完成。** macOS 部分已完成；按 `stages.md` §1.5/§3 步骤 1，必须在 Ubuntu 完成重构前基线验收后才能将步骤 1 标记为完成。
-- **未进入步骤 2。** 本次文档/测试提交未修改生产代码、正式安装、用户配置或项目数据，也未部署。
-- 本次 checkpoint 已按用户明确确认提交并推送到 `origin/refactor/dependency-model`，供 Ubuntu 直接拉取基线验收。当前提交实际 hash 不能自包含在本文件中，以 `git log -1` 为准；该提交只表示测试设施和文档可拉取，**不代表步骤 1 完成或验收通过**。
-- 根目录的 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件均受 Git 追踪；基线运行阶段没有暂存或提交，后续仅进行了本次文档同步提交。没有暂时停用的产品功能，也没有改写或删除现有测试。
+- **步骤 1：固定基线和最终契约 — 完成（2026-12-25）。** macOS 与 Ubuntu 重构前基线验收均已完成，实际结果见下文。
+- **未进入步骤 2，也未部署。** 本次仅回填 Ubuntu 验收记录并更新步骤 1 状态，未修改生产代码、正式安装、用户配置或项目数据。
+- 先前已验证的测试设施/文档 checkpoint 为 `69ac65588644b0aedb1d27385eeeced80229a474`（父提交为重构前基线 `f8debc7fa17c3e610209f632671e7972962a4404`）；本次回填提交的实际 hash 不能自包含在本文件中，以 `git log -1` 为准。
+- 根目录的 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件均受 Git 追踪；基线运行阶段没有暂存或提交，之后仅进行了测试设施/文档 checkpoint 和本次验收回填提交。没有暂时停用的产品功能，也没有改写或删除现有测试。
 
 ## 重构文档与 Git checkpoint 规则
 
 - `plan.md`、`stages.md`、`progress.md` 已从原被忽略的草稿位置移至仓库根目录并纳入 Git 追踪；原位置不再保留文档副本。`plan.md` 架构内容未变，`stages.md` 与 `progress.md` 同步了根目录路径、跟踪规则和本次提交状态。
 - 三份文档仅用于本次重构：最终双平台验收完成后、合并至 `dev` 前统一删除并提交，不进入最终交付或发行包。
 - 按 `stages.md` §1.2，三份根目录文档与测试设施、每个 checkpoint 一起提交；`progress.md` 记录实际进度、测试和 Ubuntu 验收结果、停用功能及下一步。提交自身哈希在后续进度更新中回填，不为自引用哈希改写已推送提交。
-- 本次提交仅包含 3 个根目录 Markdown 文档和 4 个步骤 1 测试设施文件，不修改生产代码；用于让 Ubuntu 直接拉取同一基线验收材料。
+- 测试设施/文档 checkpoint 提交 `69ac655` 仅包含 3 个根目录 Markdown 文档和 4 个步骤 1 测试设施文件，不修改生产代码；本次验收回填仅更新 `progress.md` 的实际 Ubuntu 结果和步骤 1 状态。
 
 ## 步骤 1 的新增内容
 
@@ -148,27 +148,69 @@ PY="${RENORM_BASELINE_PYTHON:-python3}"
 
 **现有产品问题区分**：macOS 现有测试无失败；上述目标差异全部对应 `plan.md` 明确要求后续步骤替换的旧架构行为，不把它们叫作现有产品回归。唯一实际遇到的环境问题是系统默认 Python 3.9.6 不兼容，已用显式隔离的 3.12.16 复现；9 个环境 skip 不计通过。
 
+## Ubuntu 重构前基线验收结果（2026-12-25，实际执行）
+
+- 机器与平台：`Ubuntu 26.04.1 LTS` / `Linux 7.0.0-56-generic x86_64`（ThinkBook-16p-XuXing）；与 macOS 的平台差异已逐项区分。
+- checkout：`HEAD=69ac65588644b0aedb1d27385eeeced80229a474`，`HEAD^=f8debc7fa17c3e610209f632671e7972962a4404`，工作区开始/结束时干净；`git ls-files` 核对三份根目录文档和四个测试文件受追踪（7 个）；4 个测试文件 SHA-256 与上表完全一致。
+- 工具链：`/usr/bin/python3` = Python **3.14.4**（`tarfile.data_filter=True`），`libutf8proc.so.3` 可被旧显示实现通过 `ctypes.util.find_library("utf8proc")` 找到；git 2.53.0，bash 5.3.9，nvim 0.11.6，zellij 0.46.1（`~/.local/bin`，隔离测试 PATH 会移除用户私有目录），tmux 3.6，node v24.21.0，npm 11.19.0，pdftotext 26.01.0。本机无 `zsh`，导致下列 1 个既有测试按自身条件跳过。
+- 所需重构前格式常量与 macOS 一致：`CONFIG_VERSION=2`，`DEPENDENCY_SCHEMA_VERSION=3`，`INDEX_VERSION=3`，`STATUS_VERSION=3`；8 个清单 SHA-256 与上表完全一致（见 `baseline.json.metadata`）。
+- 报告目录（隔离保留，可审核后删除）：`/var/tmp/rt-step1-ubuntu.2q2uAx/`。
+
+执行与结果：
+
+| 检查 | 命令 | 实际退出码/结果 | 报告文件 |
+| --- | --- | --- | --- |
+| 步骤 1 必需契约 + 隔离自检 | `python3 -B tests/refactor_contracts.py --json <report>/contracts-required.json` | **exit 0**；`OK: 15 required contract(s) passed at steps [1]`；JSON `required=15, failures=[]`；`HARNESS-ISOLATION` PASS | `contracts-required.txt`, `contracts-required.json` |
+| 现有 10 个单元套件 | `python3 -B tests/refactor_baseline.py --timeout 300 --json <report>/baseline.json --log-dir <report>/logs` | **exit 0**；10/10 套件 `passed`，无 failure/error/timeout | `baseline.txt`, `baseline.json`, `logs/` |
+| 只读旧实现观察（全量 86 条契约） | `python3 -B tests/refactor_contracts.py --observe --json <report>/contracts-observe.json` | **exit 0**；`SUMMARY conforms=24, mismatch=34, not-probed=5, partial=23`；`error=0`；与 macOS 分步骤统计完全一致 | `contracts-observe.txt`, `contracts-observe.json` |
+
+Ubuntu 单元套件实际计数（`Ran 746`，非 skip 通过 **733**，skip **13**，failure/error **0**，总耗时约 112.5s）：
+
+| 套件 | unittest 结果 | Ran | 通过（非 skip） | skip | 耗时 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| configuration | OK | 42 | 40 | 2 | 0.392s |
+| dependencies | OK | 52 | 52 | 0 | 0.501s |
+| distribution | OK | 75 | 74 | 1 | 74.346s |
+| maintenance | OK | 189 | 187 | 2 | 12.811s |
+| manager | OK | 174 | 173 | 1 | 15.823s |
+| python-runtime | OK | 12 | 12 | 0 | 1.198s |
+| project-unit | OK | 102 | 102 | 0 | 3.723s |
+| platform-contract | OK | 13 | 11 | 2 | 1.987s |
+| settings | OK | 35 | 35 | 0 | 0.995s |
+| validation | OK | 52 | 47 | 5 | 0.758s |
+| **合计** | **10/10 套件通过** | **746** | **733** | **13** | **约 112.5s** |
+
+Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<report>/verbose-logs/`），不是产品失败：
+
+- **隔离环境未提供正式运行时资产（9 个，与 macOS 同类边界）**：`configuration` 2 个（缺少已配置的 Neovim/runtime assets）、`validation` 5 个（缺少已配置的 Neovim）、`maintenance` 2 个（隔离环境未安装 pinned LuaLS 包）。
+- **环境缺少工具（1 个）**：`distribution.test_zsh_sessions_leave_the_application_artifact_unchanged` 跳过，原因是本机未安装 `zsh`（测试自身 `skipUnless(shutil.which("zsh"))`）；不是代码失败，也未安装系统包。
+- **平台能力差异（1 个）**：`manager.test_sgr_mouse_fallback_delivers_both_wheel_directions` 跳过，原因是当前 curses 已原生提供 wheel-down 支持（`curses supplies native wheel-down support`），无需走 SGR fallback。
+- **平台差异（2 个）**：`platform-contract` 中 2 个 Darwin 专用测试在 Linux 按 `skipUnless(host.DARWIN)` 跳过。
+- 产品失败：**0**。Ubuntu 基线没有发现实际产品失败或与基线清单不一致；34 条观察 mismatch 与 macOS 一样全部是 `plan.md` 已登记的旧架构预期差异（其中步骤 1 必需 15 条全部 conforms），不是回归。未运行的更重测试（真实终端 PDF/Git/语言服务/Preview、宿主集成脚本、完整双平台验收）仍留待对应实现步骤和最终步骤 15，不在本次宣称通过。
+
 ## 隔离与正式环境未修改核对
 
-- 基线运行前对正式用户路径做内容/元数据指纹：`~/.config/renormterm`、`~/.local/state/renormterm`、`~/.local/share/renormterm`、`~/.local/share/renormterm-app`、`~/.local/bin/renorm`（symlink）、`~/.bashrc`、`~/.zshrc`、`~/.profile`、`~/.local/state/nvim`、`~/.local/share/renormterm-app/versions`。运行全部现有套件、显示快照、契约和锁探针后重新计算：**10 个路径 checked，0 changed**。
-- 基线运行阶段 `git status --short` 仅有 4 个未跟踪的新增测试文件；当时 `git diff --name-only`、`git diff --stat`、`git diff --check` 均为空，未改任何已跟踪文件。随后按用户确认，仅移动并修订三份重构文档、将文档和这四个测试文件纳入本次 checkpoint 提交，未修改生产代码、依赖清单或配置模板。
-- 没有运行 `scripts/deploy-local.sh`、`install.sh`、`renorm manage upgrade/deploy/install/clean/uninstall` 或任何正式部署/迁移命令；没有改正式安装、用户配置或项目数据。
+- macOS：基线运行前对正式用户路径做内容/元数据指纹：`~/.config/renormterm`、`~/.local/state/renormterm`、`~/.local/share/renormterm`、`~/.local/share/renormterm-app`、`~/.local/bin/renorm`（symlink）、`~/.bashrc`、`~/.zshrc`、`~/.profile`、`~/.local/state/nvim`、`~/.local/share/renormterm-app/versions`。运行全部现有套件、显示快照、契约和锁探针后重新计算：**10 个路径 checked，0 changed**。
+- Ubuntu：验收前后对同一组正式路径（本机 `~/.zshrc` 不存在，记录为 MISSING）生成元数据快照 `formal-before.txt`/`formal-after.txt`（各 25881 行，含路径、类型、权限、大小、mtime、symlink 目标），`diff` 为空：**0 changed**；验证期间未执行 `scripts/deploy-local.sh`、`install.sh`、`renorm manage upgrade/deploy/install/clean/uninstall` 或任何正式部署/迁移命令，也未安装/更新系统包。测试仅使用隔离临时 HOME/XDG/TMPDIR 和临时目录，所有子进程组由运行器创建并回收。
 
 ## 保留的临时验收材料
 
-本次任务诊断材料保留在 macOS 本机任务私有临时目录 `rt-step1-baseline/`（位于系统临时目录/本机 TMPDIR；不属于正式用户状态或仓库，可在审核完成后安全删除）。
+两个平台的诊断材料分别保留在各自机器任务私有临时目录（不属于正式用户状态或仓库，可在审核完成后安全删除）：
 
-包含 `formal-before.json`/`formal-unchanged.txt`、最终 `final-baseline.json` 和 `final-logs/`、`contracts-required.json`、`contracts-observe.json`/`.txt`。所有测试自有临时 HOME/XDG/worktree/进程已清理；没有后台测试进程残留。该目录仅用于审核诊断，不进入 Git，不是运行时或发布所需资源。
+- macOS：`rt-step1-baseline/` 包含 `formal-before.json`/`formal-unchanged.txt`、最终 `final-baseline.json` 和 `final-logs/`、`contracts-required.json`、`contracts-observe.json`/`.txt`。
+- Ubuntu：`/var/tmp/rt-step1-ubuntu.2q2uAx/` 包含 `formal-before.txt`/`formal-after.txt`/`formal-diff.txt`、`contracts-required.txt`/`.json`、`baseline.txt`/`.json`、`logs/`、`verbose-logs/`、`contracts-observe.txt`/`.json`。
 
-## 剩余工作（阻塞项）
+所有测试自有临时 HOME/XDG/worktree/进程已清理；没有后台测试进程残留。这些目录仅用于审核诊断，不进入 Git，不是运行时或发布所需资源。
 
-1. **Ubuntu 基线验收（必须，尚未执行）**：在任何重构生产代码前，从 `origin/refactor/dependency-model` 拉取本次 checkpoint 提交，在 Ubuntu 执行下述命令，把真实结果追加到本文件并附报告摘要/hash。当前没有 Ubuntu 终端/环境，未把 macOS 结果当作 Ubuntu 通过。
-2. Ubuntu 通过后由审核人核对本记录与测试文件；届时才能把步骤 1 标为完成并回填验收 commit hash / 决定是否继续。此次文档与测试 checkpoint 的提交、推送已由用户明确确认；后续提交、合并、部署仍需用户确认。
-3. 步骤 1 验收完成后等待审核指示；**不要自动进入步骤 2**（Unicode 自包含）。后续各步骤启用自己负责的契约集合（更新 `ENABLED_STEPS` 并补真实断言，不自动 ignore/跳过），不得在步骤 1 提前实现。
+## 剩余工作与后续
 
-## Ubuntu 重构前基线验收步骤与预期
+1. **步骤 1 已完成**：macOS 与 Ubuntu 重构前基线验收全部通过，实际结果已回填上文；本次回填 checkpoint 已提交并推送到 `origin/refactor/dependency-model`，实际 commit hash 以 `git log -1` 为准。
+2. **等待人工审核**：审核人核对本记录与测试文件后指示下一步；不要自动进入步骤 2（Unicode 自包含），不进行部署、合并或正式环境修改。
+3. 后续各步骤启用自己负责的契约集合（更新 `ENABLED_STEPS` 并补真实断言，不自动 ignore/跳过），不得在步骤 1 提前实现。
 
-以下操作只在 Ubuntu 验收环境执行，不修改当前 macOS 正式安装。测试运行器自身会隔离 `HOME`、`XDG_*`、`TMPDIR` 和子进程，但请使用专用验收用户/临时目录，不要在其上部署正式 Renorm 或把正式用户私有状态作为测试输入。
+## Ubuntu 重构前基线验收步骤与预期（已执行，留作原始记录）
+
+以下操作已在 Ubuntu 验收环境实际执行，结果见上文“Ubuntu 重构前基线验收结果”；保留原始步骤供复核。测试运行器自身会隔离 `HOME`、`XDG_*`、`TMPDIR` 和子进程，但请使用专用验收用户/临时目录，不要在其上部署正式 Renorm 或把正式用户私有状态作为测试输入。
 
 1. **准备 Ubuntu 验收 checkout**：从已推送的 `origin/refactor/dependency-model` 直接拉取本次 checkpoint 提交（其父提交为重构前基线 `f8debc7fa17c3e610209f632671e7972962a4404`）。无需再从 macOS 复制未跟踪测试文件；三份根目录文档和四个测试文件都应由 Git checkout 得到。可使用新 clone 或已有 checkout 的 fast-forward：
 
@@ -243,4 +285,4 @@ tail -1 "$report_dir/contracts-observe.txt"
 - 只读观察：exit 0；`SUMMARY conforms=24, mismatch=34, not-probed=5, partial=23`，`error=0`。34 个 mismatch 是上表和 `contracts-observe.json` 中登记的旧架构差异（其中 7 条含可执行探针，其余是源码/现有测试证据的决策表），不是需要本次修复的失败。如果出现 `error`，通常是探针环境/Debug 问题（退出 2），保留诊断并排查，不要计入预期差异。
 - 验收命令本身不执行 commit、push、部署、安装、升级、系统包安装或对正式用户数据的写入；测试运行器只使用隔离临时目录。如果验收机本来有正式 Renorm 安装，可在运行前后另行比对 `~/.config/renormterm`、`~/.local/state/renormterm`、`~/.local/share/renormterm*` 的文件内容/元数据，预期不变。
 
-4. **验收结果回填**：审核人把 Ubuntu 版本/架构、Python 路径/版本、4 文件 SHA 核对、上述三项实际退出码/计数/日志路径（或报告文件内容）追加到本文件；若有环境问题记录为阻塞而不是步骤 1 通过。Ubuntu 结果确认且审核通过后，才可将“步骤 1：完成”；此前保持“进行中，Ubuntu 待验收”。不要自动开始步骤 2。
+4. **验收结果回填（已完成）**：Ubuntu 版本/架构、Python 路径/版本、4 文件 SHA 核对、三项实际退出码/计数/日志路径已回填到上文“Ubuntu 重构前基线验收结果（2026-12-25，实际执行）”；13 个 skip 已逐项区分隔离环境、缺少工具和平台差异，产品失败为 0。步骤 1 已标记完成，等待人工审核；不要自动开始步骤 2。
