@@ -1,14 +1,14 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-25（步骤 4 审查收尾修复完成并复验：损坏启动身份与无效 boot UUID 判 Unknown、自有记录缺失/不可读/异常类型区分；等待人工审核与后续 Ubuntu 专项验收）
+最后更新：2026-12-25（步骤 4 Ubuntu 专项验收完成，并按 macOS 实机验收发现修复过期终端记录与 Zellij 会话名/socket 识别；等待人工审核）
 
 ## 当前状态
 
-- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 初始实施提交为 `341f0bf`，审查收尾修正提交为 `c92531c`，审查记录提交为 `06716a4`，Ubuntu 验收提交为 `6e870ed`。步骤 3 初次 macOS 实现提交为 `65ccd0c`，进度回填提交为 `a236ea5`；启动性能修正与修订文档提交为 `b97ce78`（`b97ce78c70f968e6523143b5b8a85d467902379e`），单探针模式统一整理提交为 `831f74d`（`831f74db5880b046196dc6c011371a496f3f3e23`），最终性能结果记录提交为 `d5d6d22`。步骤 4 初次 macOS 实现与测试提交为 `b8aa3f5`（`b8aa3f5e5ce62a6d0f8a624abe4c0ae33f2fd994`），初次进度回填为 `5b01205`；审查后简化修正提交为 `fe97647`（`fe9764729bf4980b6ba79c7a80e152a233a2c7de`），进度回填为 `6553887`；步骤 4 审查收尾修复提交为 `6e113df`（`6e113df1e9531a2e48b5925ded7aa8665c017d65`），进度回填为 `f985e8e`；boot UUID 校验收尾提交为 `440a6fc`（`440a6fc49078eb659abb71cb394d04b3871d65f1`）；本次进度回填提交自身 hash 以 `git log -1` 为准。
+- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 初始实施提交为 `341f0bf`，审查收尾修正提交为 `c92531c`，审查记录提交为 `06716a4`，Ubuntu 验收提交为 `6e870ed`。步骤 3 初次 macOS 实现提交为 `65ccd0c`，进度回填提交为 `a236ea5`；启动性能修正与修订文档提交为 `b97ce78`（`b97ce78c70f968e6523143b5b8a85d467902379e`），单探针模式统一整理提交为 `831f74d`（`831f74db5880b046196dc6c011371a496f3f3e23`），最终性能结果记录提交为 `d5d6d22`。步骤 4 初次 macOS 实现与测试提交为 `b8aa3f5`（`b8aa3f5e5ce62a6d0f8a624abe4c0ae33f2fd994`），初次进度回填为 `5b01205`；审查后简化修正提交为 `fe97647`（`fe9764729bf4980b6ba79c7a80e152a233a2c7de`），进度回填为 `6553887`；步骤 4 审查收尾修复提交为 `6e113df`（`6e113df1e9531a2e48b5925ded7aa8665c017d65`），进度回填为 `f985e8e`；boot UUID 校验收尾提交为 `440a6fc`（`440a6fc49078eb659abb71cb394d04b3871d65f1`），进度记录为 `86456f7`；本次步骤 4 实机问题最小修复与 Ubuntu 专项验收进度回填提交自身 hash 以 `git log -1` 为准。
 - **步骤 1：固定基线和最终契约 — 完成（2026-12-25，已通过人工审核）。** macOS 与 Ubuntu 重构前基线验收均已完成，实际结果见下文历史记录。
 - **步骤 2：Unicode 自包含 — 完成（2026-12-25）。** macOS 实施、审查收尾、相关测试及最后轻量审查完成；Ubuntu 专项验收已执行并通过：必需契约 19/19、Unicode 套件 15/15、完整 11 套件通过、本地构建制品 verify 成功且不访问系统 utf8proc，内置 wcwidth 0.9.6（Unicode 18.0.0）源码、数据、README 与许可证完整分发；详细结果见“步骤 2：Unicode 自包含”章节。
 - **步骤 3：Python 薄入口与解释器选择 — 完成（2026-12-25，等待人工审核）。** `bin/renorm` 旧语法薄入口先选择并验证兼容解释器，再加载 `bin/renorm_app.py` 完整应用；运行时采用重构前的轻量能力探测，源码语法兼容性由开发测试和发行构建校验；Auto 普通启动按优先级惰性探测候选，Manager/状态保留完整枚举；Auto、Explicit、`RENORM_PYTHON`、维护替代边界、工作区子进程解释器和部署清单移除均完成；macOS 必需契约 27/27、11 套件 11/11、只读观察 `error=0`；Ubuntu 必需契约 27/27、python-runtime 23/23、完整 11 套件 11/11（Ran 774，非 skip 761，skip 13）、只读观察 `error=0`，并完成本地制品隔离构建/校验、安装后入口/符号链接、真实解释器路径、Auto/Explicit/`RENORM_PYTHON`、维护替代及清单字段验证，详见下文步骤 3 章节及保留报告。
-- **步骤 4：独立活动证据 — 审查收尾修复与 macOS 复验完成（2026-12-25，等待人工审核与后续 Ubuntu 专项验收）。** `renorm_activity.activity` 直接从拥有的会话 socket、客户端记录与真实进程启动身份、Private 持久终端 socket / `tmux-owner.json` / 生产者进程、Linux `/proc` 作用域、项目索引与后端证据分类为 `active` / `inactive` / `unknown`；`renorm ls` 与维护共享同一判断，不依赖 Core/Manager；Preview 作为工作区 Zellij pane 已被工作区/持久终端证据覆盖，不再做独立 PID/mtime 判断；索引 `operations` 与过期记录不阻止；只有确实无法验证的自有资源（损坏/不可读身份、权限错误、异常文件类型等）才 Unknown 并报告具体原因；合法但 PID 启动身份不同判旧记录 Inactive，损坏的启动身份格式判 Unknown；boot ID 校验规范 UUID 格式，无效格式判 Unknown，仅合法但不同的 UUID 判旧启动记录 Inactive。删除旧 Manager 活动代理、`Manager.client_snapshot`、`_settle_terminals`、Manager mixin `activity_scopes`、`renorm_platform.preview_ended`、`renorm_process.start_epoch`；`Manager.locked` 复用共享索引校验，维护调用方使用新 `blocks`/状态。macOS 必需契约 31/31、`activity` 套件 16/16、完整 12 套件 12/12（Ran 790，非 skip 781，skip 9）、只读观察 `error=0` 且步骤 4 四条全部 conforms；真实 CLI `renorm ls` 无 Core 正常共享证据、活动时修改被拒绝；隔离本地制品构建/verify 及解包无 Core `renorm ls` 检查通过；正式环境快照 0 changed。Ubuntu 真实 `/proc`/scope 专项验收尚未执行，留待后续；未进入步骤 5，未部署至正式环境，未合并分支。
+- **步骤 4：独立活动证据 — Ubuntu 专项验收与 macOS 实机发现问题的最小修复完成（2026-12-25，等待人工审核）。** `renorm_activity.activity` 直接从拥有的会话 socket、客户端记录与真实进程启动身份、Private 持久终端 socket / `tmux-owner.json` / 生产者进程、Linux `/proc` 作用域、项目索引与后端证据分类为 `active` / `inactive` / `unknown`；`renorm ls` 与维护共享同一判断，不依赖 Core/Manager；Preview 作为工作区 Zellij pane 已被工作区/持久终端证据覆盖，不再做独立 PID/mtime 判断；索引 `operations` 与过期记录不阻止；只有确实无法验证的自有资源（损坏/不可读身份、权限错误、异常文件类型等）才 Unknown 并报告具体原因；合法但 PID 启动身份不同判旧记录 Inactive，损坏的启动身份格式判 Unknown；boot ID 校验规范 UUID 格式，无效格式判 Unknown，仅合法但不同的 UUID 判旧启动记录 Inactive。删除旧 Manager 活动代理、`Manager.client_snapshot`、`_settle_terminals`、Manager mixin `activity_scopes`、`renorm_platform.preview_ended`、`renorm_process.start_epoch`；`Manager.locked` 复用共享索引校验，维护调用方使用新 `blocks`/状态。macOS 实机验收发现两项问题并已最小修复：tmux backend 存活时不再把索引中的过期终端记录当作存活终端；Zellij 只扫描 `contract_version_*` 会话 socket 并通过真实 server 进程 `--server`/`ZELLIJ_SESSION_NAME` 映射会话名，忽略 Neovim RPC 与 `api`/`web_server_bus` 等内部 socket。Ubuntu 必需契约 31/31、`activity` 套件 19（skip 1）、完整 12 套件 12/12（Ran 793，非 skip 779，skip 14）、只读观察 `error=0` 且步骤 4 四条全部 conforms；真实隔离安装制品验证真实 `/proc` 启动身份、Zellij 工作区、持久终端、socket、workspace/terminal/backend cgroup scope、过期终端记录与 `renorm ls`/维护共享活动判断；正式环境快照 0 changed。未进入步骤 5，未部署至正式环境，未合并分支。
 - 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 4 新增/修改的代码、测试、`scripts/release-files.txt`、`docs/development.md` 与三份文档一起提交。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
 - 其余较早的基线、测试设施和正式环境核对记录保留在下方作为历史记录。
 
@@ -223,7 +223,7 @@ PY=/usr/bin/python3
 - 本机未运行依赖真实工作区/Neovim/PDF 的 `project-darwin.py` 等重测试（留待完整双平台验收步骤 15），本次只执行步骤 3 相关单元/契约、真实安装入口、发行构建与隔离性能验收。
 - 步骤 3 的 `RENORM_PYTHON` 维护替代标记仅存在于当前进程及其子进程；没有新增持久状态、服务、缓存或兼容层。Windows 不支持；未进入步骤 4。
 
-## 步骤 4：独立活动证据（审查后简化修正、macOS 复验记录；Ubuntu 专项验收待后续）
+## 步骤 4：独立活动证据（审查后简化修正、macOS 复验、Ubuntu 专项验收与实机问题最小修复）
 
 ### 审查后简化修正范围（基于 `b8aa3f5` / `fe97647`）
 
@@ -274,65 +274,28 @@ PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/pyth
 - **真实 macOS 平台/Core 缺失与制品**：`tests/activity.py`、契约探针实际使用真实 Unix socket、子进程启动身份、Darwin `/usr/sbin/sysctl` boot UUID 与 `/bin/ps`、真实 `chmod 0` 不可读文件/目录（非 root）及 FIFO/directory/symlink 异常类型；无 Core 子进程阻断模块导入与 `renorm ls` 共享只读检查保持通过；隔离本地制品 `scripts/package_release.py build --local` + `verify` 均 exit **0**（`renormterm-local-59185357560d5de9143c42ae2233cfb91ec0f2542223405b32935039fa3b5351.tar.gz`，artifact_id `59185357560d5de9143c42ae2233cfb91ec0f2542223405b32935039fa3b5351`，SHA-256 `9be009e498a4596921ef8820f0aa9e1a35880bd7b196bbda0ff30f8c5097d2ec`，152 成员 / 151 发行文件，含 `bin/renorm_activity.py`）。
 - **正式环境未修改**：10 个正式路径及子树元数据/内容/symlink 快照（各 6,672 行）验收前后 `diff` 为空：**0 changed**；未部署、未升级/安装、未修改正式配置或系统软件。测试自有临时目录/子进程已清理；最新报告目录可审核后删除。
 
+### 实机验收最小修复与 Ubuntu 专项验收（2026-12-25，实际执行）
+
+- **真实 macOS 验收发现两项问题的最小修复**：
+  - **tmux backend 存活时不再把过期终端记录计为存活终端**：`renorm_activity._terminal_evidence()` 删除“backend 活着就把索引中所有终端记录逐个列为存活终端”的分支；仅 Linux `/proc` 中真实 `renorm-<tag>-terminal-<id>.scope` 成员对应的记录会以名称/工作区报告，否则 backend 仅报告 `private backend`，不把索引里的过期记录提升为存活终端，也不改写索引。参考旧 `Manager._settle_terminals`/`live` 以真实 tmux 会话清理过期记录的行为，适配为直接证据读取且只读；Unknown 判定与 Darwin owner/backend 活性语义不变。
+  - **Zellij socket 识别与会话名映射**：`_zellij_activity()` 只扫描 `socket_root/contract_version_*` 目录下的候选 socket，不再扫描 socket root 自身（忽略 `nvim-<suffix>.sock` 等 Neovim RPC socket），继续跳过 `tmux`、`api`、`web_server_bus`、点文件和非 socket；对真实存活 socket 通过 server 进程 `--server <socket>` 加进程环境 `ZELLIJ_SESSION_NAME` 映射真实会话名（Linux 读取 `/proc/<pid>/cmdline`+`/proc/<pid>/environ`，Darwin 通过 `/bin/ps` 与 `ps eww` 读取同一进程证据），绝不执行 `zellij` 等受管命令。12 位十六进制会话 socket 如无匹配 server 进程或映射冲突/不可读判 Unknown 并报告具体路径；无进程映射的非会话内部 socket 忽略。旧式非哈希命名若存在匹配 server 进程仍按映射名称报告，保持重构前 `zellij list-sessions` 的真实会话语义；`renorm ls` 只读与维护共享 `renorm_activity.activity()` 不变。
+- **测试更新**：`tests/activity.py` 增至 **19** 个用例（Linux 跳过 1 个 Darwin owner 用例）：新增 hash socket 文件名到 server 进程会话名映射、`nvim-*.sock`/`api`/`web_server_bus`/内部 socket 忽略、未映射 12 位 socket 判 Unknown 不冒充工作区、Darwin `ps` 输出解析单测；终端用例验证 tmux backend 存活但无 terminal scope 时仅报告 `private backend` 且不列出过期记录，有真实 terminal scope 时仍报告记录名与工作区活动。`tests/project-unit.py`/`tests/maintenance.py`/`tests/distribution.py`/`tests/refactor_contracts.py` 的合成 live socket 夹具改为创建带 `ZELLIJ_SESSION_NAME` 的假 Zellij server 进程或使用真实 scope 分类，避免 socket 文件名伪造会话名；契约探针保持无 Core 阻断、无状态写入和关闭 UI 存活终端语义。
+- **聚焦检查与完整回归**：`tests/refactor_contracts.py --json ...` exit **0**，`OK: 31 required contract(s) passed at steps [1, 2, 3, 4]`；`tests/activity.py -v` exit **0**，`Ran 19 tests ... OK (skipped=1)`（Darwin owner 用例在 Linux 跳过）；完整 12 套件回归 exit **0**，**12/12 passed**，`Ran 793`，非 skip 通过 **779**，skip **14**（既有隔离资产/工具/平台边界 13 个 + activity Darwin owner 1 个，不计通过），总耗时约 **177.7s**；只读观察 exit **0**，`SUMMARY conforms=40, mismatch=33, not-probed=5, partial=20`，`error=0`，步骤 4 四条全部 conforms。
+- **Ubuntu 隔离本地制品**：checkout `86456f7` + 本次最小修复；在隔离 HOME/XDG/TMPDIR 下 `scripts/package_release.py build --local` 与 `verify` 均 exit **0**；制品 `renormterm-local-069b06d21b64ea4236e305067325e399fee69c24cc46eab34c334e6c6d0f76b1.tar.gz`，artifact_id `069b06d21b64ea4236e305067325e399fee69c24cc46eab34c334e6c6d0f76b1`，SHA-256 `d90d502bb1b364070258c1e6fa5c50c0126bca575fde22e9c07f8467b935dba0`，152 个成员（151 项发行文件 + `artifact.json`）。使用 `install.sh --archive ... --yes --local --pilot` 隔离安装成功；`install.sh --local` 的 Core 编辑器检查仅使用临时无操作 `nvim` 占位程序（Shared nvim 0.11.6 低于支持的 0.13.0+ 基线），随后将既有 Private Neovim 0.13.0 所在 Private runtime 只读复制到隔离部署的独立 XDG data runtime 供真实工作区使用，正式环境源未修改，隔离副本在验收后清理。
+- **Ubuntu 真实验收结果**（Ubuntu 26.04.1 LTS / Linux 7.0.0-56-generic x86_64，`/usr/bin/python3` 3.14.4，Zellij 0.46.1，tmux 3.6，Private Neovim 0.13.0；报告 `/var/tmp/rt-s4-ubuntu.IXb2jQ/`）：
+  - **真实 Zellij 工作区与 socket/会话映射**：真实 session 文件为 `run/renormterm/contract_version_1/9a26f36fee5a`（12 位 hash，非会话名），同时 socket root 存在真实 Neovim RPC socket `nvim-c58513c1fa5e.sock`；真实 Zellij server PID `238968`、`/proc` start `18144721`、environ `ZELLIJ_SESSION_NAME=renormterm-c58513c1fa5e`、cgroup 为 `renorm-d7d7e14326-workspace-renormterm-c58513c1fa5e.scope`。活动判断 `sessions` 仅 `[renormterm-c58513c1fa5e]`，未报告 hash 文件名、`nvim-*.sock` 或内部 socket；`renorm ls --format tsv` 只显示该项目的 `Detached` 行，索引字节未变化。
+  - **真实持久终端、tmux socket 与 cgroup scope**：真实持久终端 `fbf412400e304503978f57d17b7a614e`（`Terminal 1`）的 `/proc/<pid>/cgroup` 落在 `renorm-d7d7e14326-terminal-<id>.scope`（PID 239189），tmux backend 落在 `renorm-d7d7e14326-backend.scope`（PID 239188），真实 `run/renormterm/tmux` Unix socket 可连接；活动判断同时报告工作区与 `Terminal 1`，`renorm ls` 输出 `Detached` + `1 persistent terminal`；`renorm manage python --set auto` exit **1** 并共享报告 `workspaces: <project>; terminals: Terminal 1`，配置/索引不变；PATH 首位为会写标记并失败的假 `zellij`/`tmux`/`systemctl` 时 `renorm ls` 仍 exit **0** 且未执行任何受管命令。
+  - **真实 `/proc` 客户端进程身份**：真实子进程 PID `239245`、start `18145034`，写入 `clients/<token>/client.json` 后 `renorm ls` 为 `Attached`；改为合法不匹配 start 为 `Detached`；真实终止进程后为 `Detached`；对记录 `chmod 0` 后为 `Unknown`，活动读取与维护阻塞均报告记录路径。
+  - **实机问题回归（过期终端记录）**：停止真实 terminal scope 但保持 tmux backend 存活（额外未登记 tmux 会话），活动 `terminals` 仅 `["private backend"]`，不包含过期 `Terminal 1`；`renorm ls` 为 `Detached` + `persistent terminals unavailable`，维护阻塞仅报告 `terminals: private backend`，索引未改写。
+  - **关闭 UI 后持久终端、恢复 Inactive 与真实 scope**：停止过期终端记录并新建真实持久终端后，通过真实 `renorm close <project>` 关闭工作区，Zellij 会话/workspace scope 消失而 terminal scope 保持；活动 `sessions=[]`、`terminals=["Terminal 1"]`，`renorm ls` 为 `Closed` + `1 persistent terminal`，维护阻塞仅报告终端；停止 terminal/backend 后活动 `inactive`、`renorm ls` 无活动行，`renorm manage python --set auto` exit **0**。另用真实 `systemd-run --user --scope` 创建无 socket 的 `renorm-d7d7e14326-workspace-renormterm-scopeprobe.scope`，活动通过真实 `/proc` cgroup 报告 `renormterm-scopeprobe` 并阻止维护，停止 scope 后恢复 inactive；最终无残留 scope/进程。
+- **隔离核对**：验收前后 10 个正式路径元数据快照各 25,763 行，`diff` 为空：**0 changed**；未部署、未升级/安装、未修改正式配置或系统软件；测试自有隔离目录/进程已清理，重副本已删除，仅保留日志/报告/制品用于审核（可删除）。
+
 ### 限制与待办
 
+- 本次已完成步骤 4 Ubuntu 专项验收与 macOS 实机发现的两项最小修复回归；macOS 本轮未重新执行真实 GUI/工作区交互全量测试（留待步骤 15 完整双平台验收），修复保持跨平台直接证据路径且 Darwin 解析有单测覆盖。
 - Shared nvim 0.11.6 不满足当前文档支持的 Neovim 0.13.0+ 基线，不能作为步骤 15 最终真实验收的 Core 运行时；但本机已有符合版本要求的 Private Neovim，步骤 15 可使用该 Private Neovim 完成真实 Core 和工作区验收，无需升级 Shared Neovim。本次步骤 3 未执行真实 Neovim 交互验收，仅在隔离安装验证中用临时无操作 `nvim` 占位程序绕过无关 Core 编辑器检查，未修改实现，也不宣称完整 Neovim/Core/工作区交互已验收。
-- 本机未运行依赖真实工作区/Neovim/PDF 的 `project-darwin.py` 等重测试（留待完整双平台验收步骤 15），本次只执行步骤 3 相关单元/契约、真实安装入口、发行构建与隔离性能验收。
-- 步骤 3 的 `RENORM_PYTHON` 维护替代标记仅存在于当前进程及其子进程；没有新增持久状态、服务、缓存或兼容层。Windows 不支持；未进入步骤 4。
-
-## 步骤 4：独立活动证据（审查后简化修正、macOS 复验记录；Ubuntu 专项验收待后续）
-
-### 审查后简化修正范围（基于 `b8aa3f5` / `fe97647`）
-
-- **核心语义与 `renorm ls` 一致**：只要存在未关闭/存活的 RenormTerm 工作区（拥有的 Zellij 会话 socket、工作区 `/proc` scope、启动身份匹配的存活客户端或存活会话）或存活的持久终端（拥有的 tmux socket、Darwin owner 记录与匹配 boot/启动身份的生产者进程、Linux terminal/backend scope），即判 `active` 并阻止维护；全部关闭且无存活终端判 `inactive` 并允许维护。索引中的 `operation` 字段、过期终端记录、旧 PID 记录、Preview 资源目录本身不再阻止维护（Manager 操作不属于受保护运行时；工作区真正未关闭时仍有直接活动证据）。
-- **显式三态**：`renorm_activity.activity()` 结果新增 `status`（`active` / `inactive` / `unknown`），并保留 `sessions`、`terminals`、`workspaces`、`unknown`、`evidence` 供消息/UI；`status_of()` / `blocks()` 统一判定（Active 或 Unknown 阻止，只有 Inactive 放行）。若同时存在已确认活动与不可验证的自有证据，状态为 Active，同时 `unknown=true` 并在 `evidence` 保留原因。
-- **`renorm ls` 与维护共享底层判断**：`renorm_activity.py` 为唯一直接证据读取器。`Manager.workspaces()` 改为调用它，不再执行 `zellij`/`tmux` 命令、`discover()`、`live()`、`panes()`、`client_count()`，也不再通过 `locked(write=True)` 写入/初始化索引；它仅把共享结果的 `workspace_states` / 记录映射为 `Attached` / `Detached` / `Closed` / `Unknown` 行、`active`（非 Inactive，含 Unknown）和 Tasks 文案（存活终端数 / `persistent terminal state unverified` / `persistent terminals unavailable`）。`Manager.locked()` 复用 `renorm_activity.validate_index()`，删除重复索引校验与无调用者的 `_settle_terminals`；`renorm_maintenance` 的 `_active = renorm_activity.blocks`，活动读取只保留一份实现。
-- **Preview 覆盖结论与删除**：源码核对 `config/nvim/lua/renorm/preview.lua` / `workspace.lua` 确认所有 Preview（PDF/Typst/Markdown/图片等）都通过 `workspace.open` 在所属工作区 Zellij 会话内创建 pane，不存在独立于工作区会话的 Preview 后端；工作区关闭后没有独立受管 Preview 运行时。因此删除 `renorm_activity` 中 Preview 全局/工作区目录扫描、`preview_state`、PID/mtime 比较及 `start_epoch`；Preview 目录（含存活子进程 PID 目录、旧 mtime、symlink）本身不再产生 Active/Unknown。Clean 的 `_stale_previews` 仅保留保守的进程存在性检查（进程退出才列为可清理缓存，PID 复用/无法验证则保留），不属于活动判断。
-- **Unknown 边界收紧**：只有 RenormTerm 自有资源确实无法验证时才判 Unknown 并带具体路径/原因：不安全或不可读的 runtime socket root、不可读/损坏/不安全的自有项目索引、损坏/缺失/symlink/权限拒绝的 client 记录、损坏/不可读的 `tmux-owner.json` 或 pending 所有权、不可验证的 tmux socket、不可读的 Zellij socket/目录、Linux `/proc` scope 读取失败。损坏身份或权限错误不会被当作已退出：已用 `chmod 0` 文件/目录真实权限测试覆盖（非 root 环境）；`FileNotFound` 的并发消失视为正常退出，不判 Unknown。启动身份不匹配（复用 PID）、已退出 PID/Z/X 状态、旧 boot 的 owner 记录、连接被拒的 stale socket 均为 Inactive 证据而非 Unknown；无关 tmux/进程、缺失或损坏的 `zellij`/`tmux`/`systemctl`、Manager 记录/进程不构成活动或 Unknown。
-- **低层逻辑合并**：进程身份/启动身份与平台接口仍集中在 `renorm_process.py`（Darwin `/bin/ps`/`sysctl`，Linux `/proc`）与 `renorm_linux.activity_scopes(tag)`；`renorm_activity.backend_owner` 同时供活动判断与 `DarwinManager.backend_owner`；socket 探测、索引校验、终端标签映射只保留一份。未引入新的持久状态、服务、配置项、复杂进程追踪或额外抽象层；步骤 5 的启动与维护共同锁仍未实现。
-- **测试与文档修正**：`tests/activity.py` 重写为 **15** 个用例，覆盖真实 Unix socket/子进程、正常关闭/退出、复用 PID、损坏/缺失/权限拒绝证据、显式 Active/Inactive/Unknown、`renorm ls` 与维护共享的直接列表（`Manager.workspaces` 在 `tool_command` 抛错下仍工作）、关闭 UI 存活终端、Preview 资源不作为独立活动而 Clean 仍按进程退出清理、Linux `/proc` scope 合成集成、无修改只读。`tests/project-unit.py` 更新 workspace 列表测试为直接证据（不再 mock zellij/tmux/panes），`tests/maintenance.py`/`tests/distribution.py`/`tests/python-runtime.py` 清理旧 `previews`/`operations` 补丁形状并显式使用新状态；`tests/refactor_contracts.py` 重写步骤 4 四条探针（含在阻断 Core/Manager 模块且受管命令损坏的子进程中独立检查、`renorm ls` 无 Core 共享检查、权限/损坏身份 Unknown、Preview 覆盖与 scope 分类、活动时只读查询/列表不写状态）；`docs/architecture.md` 同步 `renorm ls` 直接证据与 Preview 覆盖说明。
-
-### macOS 最终验证命令与结果（2026-12-25，审查修正后复验）
-
-隔离 Python 仍为 uv CPython **3.12.16**（`/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12`），所有命令带 `-B`。最终报告目录（隔离保留，可审核后删除）：`/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step4-review-final.neEPjP/`。
-
-```bash
-PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12
-"$PY" -B tests/refactor_contracts.py --json "$REPORT/contracts-required.json"
-"$PY" -B tests/activity.py -v
-"$PY" -B tests/refactor_baseline.py --timeout 300 \
-  --json "$REPORT/baseline.json" --log-dir "$REPORT/logs"
-"$PY" -B tests/refactor_contracts.py --observe --json "$REPORT/contracts-observe.json"
-```
-
-- **必需契约（步骤 1–4）**：`OK: 31 required contract(s) passed at steps [1, 2, 3, 4]`，exit **0**；JSON `required=31, failures=[]`；步骤 4 四条全部 PASS（`ACT-READ-AND-MANAGER-ALLOWED`、`ACT-INDEPENDENT-OF-CORE-AND-MANAGER`、`ACT-UNKNOWN-EVIDENCE-BLOCKS-WITH-REASON`、`ACT-CLOSED-UI-LIVE-TERMINAL`）。
-- **聚焦活动套件**：`Ran 15 tests ... OK`，exit **0**（0 skip）。
-- **完整 12 套件回归**：exit **0**，**12/12 passed**，无 failure/error/timeout；`Ran 789`，非 skip 通过 **780**，skip **9**（与步骤 1–3 相同的隔离环境资产边界，不计为通过），总耗时约 **182.6s**：
-  - activity OK，Ran 15，0.203s
-  - configuration OK，Ran 42（通过 40，skip 2），0.752s
-  - dependencies OK，Ran 52，25.167s
-  - distribution OK，Ran 76，92.804s
-  - maintenance OK，Ran 189（通过 187，skip 2），22.533s
-  - manager OK，Ran 175，20.498s
-  - python-runtime OK，Ran 23，3.085s
-  - project-unit OK，Ran 102，5.734s
-  - platform-contract OK，Ran 13，4.102s
-  - settings OK，Ran 35，0.858s
-  - unicode-display OK，Ran 15，0.249s
-  - validation OK，Ran 52（通过 47，skip 5），6.630s
-- **只读全量观察**：exit **0**，`SUMMARY conforms=40, mismatch=33, not-probed=5, partial=20`，`error=0`；登记总数 **98**（另含 HARNESS，观察记录共 99 条），步骤 4 四条全部 `conforms`；其余 33 mismatch / 20 partial / 5 not-probed 仍为已登记未实施步骤的预期旧架构差异。
-- **真实 macOS 平台与 CLI 专项**：
-  - Darwin 27.2.0 / macOS 27.2.1 / arm64；真实 `/usr/sbin/sysctl -n kern.bootsessionuuid` 与 `/bin/ps` 启动身份输出见报告 `platform-facts.txt`；`tests/activity.py` 与契约探针实际使用真实 Unix socket、子进程启动身份、Darwin boot/owner 记录及非 root 权限错误场景。
-  - 隔离环境真实入口检查（`real-cli-check.txt`）：活动工作区 socket 存在时 `renorm ls --format tsv` exit **0** 输出 `Detached` 行且不执行 Core/不写状态；`renorm manage python --set auto` exit **1** 并拒绝修改（stderr `Close running RenormTerm work before changing Python selection: workspaces: ~/project`），配置未创建；契约探针内还验证关闭/退出后列表和活动状态转为 Inactive/Closed。
-- **本地打包制品验证（隔离临时目录，仅本地验证，不部署）**：`scripts/package_release.py build --local --output-dir "$REPORT/dist"` 与 `verify` 均 exit **0**；本地制品 `renormterm-local-c85097e866014fdaeefd618caed11dce6be5c2310f6459106656971f1120aeda.tar.gz`，artifact_id `c85097e866014fdaeefd618caed11dce6be5c2310f6459106656971f1120aeda`，归档 SHA-256 `8e96bc1363ad47e32441617e7e0689332403000400cf1133adcf5e1ff6282698`，152 个成员（151 项发行文件 + `artifact.json`），含 `renormterm/bin/renorm_activity.py`。解包到隔离目录后在 PATH 仅含会失败并留标记的假 `zellij`/`tmux`/`systemctl` 条件下运行 `bin/renorm ls --format tsv`，exit **0** 正确输出活动工作区的 `Detached` 行、无工具执行标记；结果见 `artifact-acceptance.txt`。
-- **正式环境未修改**：验收前后对 10 个正式路径及子树生成元数据/内容/symlink 快照（各 6,672 行），`formal-before.txt`/`formal-after.txt` `diff` 为空：**0 changed**；未部署、未安装/升级、未修改系统软件或正式配置。测试自有临时目录与子进程已清理；保留报告目录仅用于审核，可安全删除。
-
-### 限制与待办
-
-- **Ubuntu 专项验收待后续执行**：本次只完成 macOS 实现与复验；Linux 真实 `/proc`/cgroup scope、真实进程启动身份、socket/权限验收未在 Ubuntu 隔离环境实跑，当前仅以 `tests/project-unit.py`、`tests/activity.py` 及契约探针中的合成 `/proc` 集成用例覆盖分类逻辑。`tests/activity.py` 的 Darwin owner 用例在 Linux 按 `skipUnless(renorm_platform.DARWIN)` 跳过（预期 Ubuntu 专项验收时新增 1 个平台 skip，需如实记录，不计为通过）。
-- **`renorm ls` 行为边界**：为共享直接证据并保持只读且不依赖 Core，`renorm ls` 不再执行旧 `discover()`/索引写回/tmux 逐终端查询；未登记但存活的会话 socket/scope 仍会阻止维护并通过 `sessions` 报告，但不会凭空生成索引项目行。正常打开的工作区都在索引中，项目行状态与维护活动判断共享同一三态分类；Manager UI 独立入口与完整打开语义仍属步骤 13。
-- **未开始步骤 5**：启动与维护共同锁协调、`renorm_maintenance.locked` 覆盖空闲到活动入口、崩溃前登记故障注入均未实现；本次不宣称解决并发启动/维护竞态，不将步骤 4 记为完整完成。
-- 本地制品仅为开发验证，不是发行版本或部署包；未执行步骤 6–15、未合并 `dev`/`main`、未部署。
+- 本机未运行依赖真实工作区/Neovim/PDF 的 `project-darwin.py` 等重测试（留待完整双平台验收步骤 15），本次只执行步骤 4 真实 Ubuntu 活动证据/scope/终端/CLI 验收、相关单元/契约和完整回归。
+- `renorm ls` 保持只读、不依赖 Core；未登记但存活的会话 socket/scope 仍会阻止维护并通过 `sessions` 报告，但不会凭空生成索引项目行；Manager UI 独立入口与完整打开语义仍属步骤 13。未开始步骤 5（启动与维护共同锁/故障注入未实现）；未部署、未合并分支。
 
 ## macOS 工具链与重构前事实
 
@@ -507,6 +470,7 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 - Ubuntu（步骤 1）：`/var/tmp/rt-step1-ubuntu.2q2uAx/` 包含 `formal-before.txt`/`formal-after.txt`/`formal-diff.txt`、`contracts-required.txt`/`.json`、`baseline.txt`/`.json`、`logs/`、`verbose-logs/`、`contracts-observe.txt`/`.json`。
 - Ubuntu（步骤 2）：`/var/tmp/rt-step2-ubuntu.dmNQIV/` 包含 `formal-before.txt`/`formal-after.txt`/`formal-diff.txt`、`contracts-required.txt`/`.json`、`unicode-display.txt`、`unicode-display-after-fix.txt`、`baseline.txt`/`.json`（修正前失败记录）、`logs/`、`baseline-after-fix.txt`/`.json`、`logs-after-fix/`、`contracts-observe.txt`/`.json`、`dist/`（本地制品及 `.sha256`）、`extract-check.txt`、`artifact-import.txt`、`terminal-check.txt`、`terminal-micro.txt`。
 - Ubuntu（步骤 3）：`/var/tmp/rt-step3-ubuntu.Bv3qXl/` 包含 `environment.txt`、`formal-before.txt`/`formal-after.txt`/`formal-diff.txt`、`contracts-required.txt`/`.json`、`python-runtime.txt`、`baseline.txt`/`.json`、`logs/`、`contracts-observe.txt`/`.json`、`build.txt`/`build.err`、`verify.txt`/`verify.err`、`archive.sha256`、`archive-path.txt`、`dist/`、`install.txt`/`install.err`、`installed-check.py`/`.json`/`.err`（含隔离 HOME/XDG、安装链接、安装后入口与解释器状态检查）。
+- Ubuntu（步骤 4）：`/var/tmp/rt-s4-ubuntu.IXb2jQ/` 包含 `environment.txt`、`formal-before.txt`/`formal-after.txt`/`formal-diff.txt`、`contracts-required*.txt`/`.json`、`baseline*.txt`/`.json`、`logs*/`、`contracts-observe-after-fix.txt`/`.json`、`activity-after-fix.txt`、`final-build/`（隔离构建输出、日志与本地制品归档/sha256）、`final-install*.txt`/`.err`、`final-real.py`/`.json`/`.err`（真实验收脚本与完整证据）、`explore-baseline.*`（修复前问题复现）；重型隔离 runtime/安装副本已清理，仅保留日志/报告/1.4MB 本地制品供审核。
 
 所有测试自有临时 HOME/XDG/worktree/进程已清理；没有后台测试进程残留。这些目录仅用于审核诊断，不进入 Git，不是运行时或发布所需资源。
 
@@ -515,7 +479,7 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 1. **步骤 1 已完成并通过人工审核**：macOS 与 Ubuntu 重构前基线验收全部通过，实际结果见上文历史记录；回填 checkpoint 已提交并推送到 `origin/refactor/dependency-model`（`f740618`）。
 2. **步骤 2 已完成**：macOS 实施、审查收尾和 Ubuntu 专项验收全部通过；内置 wcwidth 0.9.6（Unicode 18.0.0）完整分发、无系统 utf8proc 依赖、测试与真实终端结果见上文。步骤 2 检查点为 `341f0bf`、`c92531c`、`06716a4`、`6e870ed`。
 3. **步骤 3 已完成，等待人工审核**：macOS 实施、轻量探针、惰性候选选择、性能对比与隔离验收，以及 Ubuntu 专项验收（必需契约 27/27、python-runtime 23/23、完整 11 套件 11/11、安装后入口/符号链接/真实解释器路径、Auto/Explicit/`RENORM_PYTHON`/维护替代、清单字段与部署制品源码校验）全部通过；详见“步骤 3：Python 薄入口与解释器选择”章节。本次验收未修改产品代码，未进入步骤 4。
-4. **步骤 4 审查收尾修复与 macOS 复验已完成，等待人工审核与后续 Ubuntu 专项验收**：损坏 PID 启动身份与无效 boot UUID 判 Unknown、合法不匹配 PID/boot UUID 判 Inactive；自有记录读取区分缺失/权限错误/异常文件类型（索引/客户端/owner 记录、FIFO/目录/symlink 拒绝）；`renorm_activity` 三态直接证据与 `renorm ls` 共享、Preview 覆盖结论/独立判断删除、四条步骤 4 契约探针、`activity` 套件 16/16、完整 12 套件 12/12（Ran 790，非 skip 781，skip 9）、真实 CLI/制品验证和正式环境 0 changed 均已通过；详见“步骤 4：独立活动证据”章节。Linux 真实 `/proc`/scope 的 Ubuntu 专项验收留待后续，因此不把步骤 4 记为完整完成。
+4. **步骤 4 已完成，等待人工审核**：macOS 复验与 Ubuntu 专项验收均通过；真实 macOS 验收发现的两项问题已最小修复（tmux backend 存活不提升过期终端记录；Zellij 仅识别 `contract_version_*` 会话 socket，按 server 进程 `--server`/`ZELLIJ_SESSION_NAME` 映射会话名并忽略 Neovim RPC/内部 socket）。必需契约 31/31、`activity` 19（skip 1）、完整 12 套件 12/12（Ran 793，非 skip 779，skip 14）、只读观察 `error=0`；Ubuntu 真实 Zellij 工作区/持久终端/Neovim RPC/`/proc` 启动身份/workspace+terminal+backend cgroup scope/`renorm ls` 与维护共享活动状态验证通过，正式环境 0 changed；详见“步骤 4：独立活动证据”章节。未进入步骤 5，不宣称解决启动/维护竞态。
 5. **尚未进入步骤 5 / 合并 / 部署**：不开始启动与维护共同锁协调、不实现步骤 5 执行计划或故障注入，不合并到 `dev`/`main`，不部署至正式环境，不修改正式安装、用户配置或项目数据。
 6. **后续各步骤只启用自己负责的契约集合并补真实断言**，不自动 ignore/跳过；不得在步骤 4 提前实现步骤 5 或更高步骤。
 7. **非强制优化候选（已评估，未实施）**：非显示命令不必要的 `wcwidth` 导入开销仍存在（修复后 `renorm --help` 兼容解释器首位约 164ms，其中相对步骤 2 的启动验证增量仅约 6ms）；避免它需要延迟多处显示模块导入并影响步骤 2 已验收导入检查，未在步骤 3 改动；不作为步骤 4 或任何后续步骤的强制前置。
