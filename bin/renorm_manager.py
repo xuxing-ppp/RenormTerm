@@ -520,8 +520,21 @@ APPLY_STAGING = "Staging and verifying the runtime…"
 APPLY_MILESTONES = frozenset((APPLY_CHECKING, APPLY_INSTALLING, APPLY_STAGING))
 
 
+
+def save_configuration(app, config, *, dry_run=False):
+    """Unified CLI/Manager pure configuration save using the reviewed core."""
+    catalog = renorm_config.Catalog(app.ROOT)
+    normalized = catalog.normalized(config)
+    plan = config_plan(app, normalized)
+    plan.update({
+        "config": normalized,
+        "base": snapshot_digest(renorm_config.snapshot(app)),
+    })
+    return apply_config_plan(app, plan, dry_run)
+
 def apply_config_plan(app, plan, dry_run=False, *, progress=False):
     """Validate and save complete v3 configuration only, under the lock."""
+    renorm_deps.require_current_schema(app)
     catalog = renorm_config.Catalog(app.ROOT)
     config = catalog.normalized(plan.get("config"))
     expected_base = plan.get("base")
@@ -531,16 +544,16 @@ def apply_config_plan(app, plan, dry_run=False, *, progress=False):
         current = renorm_config.snapshot(app)
         if snapshot_digest(current) != expected_base:
             raise ConfigChanged("Configuration changed in another session.")
-        running = renorm_maintenance.activity(app)
-        if renorm_maintenance._active(running):
-            raise RuntimeError(
-                "Close running RenormTerm work before changing configuration: "
-                + renorm_maintenance._activity_message(running))
         old_config = renorm_config.load(app, catalog)
         if old_config == config:
             if dry_run:
                 print("No configuration changes.")
             return 0
+        running = renorm_maintenance.activity(app)
+        if renorm_maintenance._active(running):
+            raise RuntimeError(
+                "Close running RenormTerm work before changing configuration: "
+                + renorm_maintenance._activity_message(running))
         reviewed_digest = plan.get("digest")
         if not reviewed_digest:
             raise RuntimeError("Missing reviewed configuration plan")

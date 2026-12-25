@@ -23,7 +23,7 @@ import renorm_platform as host
 from renorm_config import Catalog
 from renorm_test import Frontend
 
-DEPENDENCY_SCHEMA_VERSION = 5
+DEPENDENCY_SCHEMA_VERSION = 6
 
 
 def platform_tools(names):
@@ -31,30 +31,14 @@ def platform_tools(names):
     return set(names) - ({"gio", "systemctl", "systemd-run", "timg"} if host.DARWIN else set())
 
 
-def read_runtime_selection(app):
-    """Read the execution-only runtime selection, rejecting old formats."""
+def reject_legacy_runtime_selection(app):
+    """Old runtime selection metadata is removed; reject it read-only."""
     path = Path(app.RUNTIME_DATA) / "dependencies.json"
-    try:
-        if path.is_symlink() or not path.is_file():
-            if os.path.lexists(path):
-                raise RuntimeError(
-                    "Execution metadata is unsafe; preserve it and perform a clean reinstall")
-            return {}
-        data = json.loads(path.read_text())
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as error:
+    if os.path.lexists(path):
         raise RuntimeError(
-            "Execution metadata is unreadable; preserve it and perform a clean "
-            "reinstall of RenormTerm") from error
-    if (not isinstance(data, dict)
-            or data.get("schema") != DEPENDENCY_SCHEMA_VERSION
-            or set(data) != {"schema", "selected"}
-            or not isinstance(data.get("selected"), dict)):
-        raise RuntimeError(
-            "This installation uses incompatible dependency metadata. Clean reinstall "
-            "RenormTerm; historical metadata conversion is no longer supported.")
-    return data
+            "This installation uses removed runtime selection metadata. Preserve it and "
+            "clean reinstall RenormTerm; the global execution plan replaces it and "
+            "historical metadata conversion is not supported.")
 
 
 def require_current_schema(app):
@@ -70,7 +54,7 @@ def require_current_schema(app):
                 or "retain" in config
                 or (isinstance(dependencies, dict) and "default" in dependencies)):
             raise RuntimeError(renorm_config.legacy_error())
-    read_runtime_selection(app)
+    reject_legacy_runtime_selection(app)
     try:
         renorm_private.load(app)
     except renorm_private.FormatError as error:
@@ -283,10 +267,6 @@ class Dependencies:
             private.append(Path(inherited).resolve())
         return [p for p in paths if p.is_absolute() and not any(
             p.resolve().is_relative_to(root) for root in private)]
-
-    def saved(self):
-        return self._observe(("selection", self.app.RUNTIME_DATA / "dependencies.json"),
-                             read_runtime_selection, self.app)
 
     def store(self):
         self.app.Manager.write_file(self.receipt, json.dumps(self.records, indent=2) + "\n")
@@ -705,50 +685,6 @@ class Dependencies:
             raise RuntimeError(f"Unknown Provider for {name}: {policy!r}")
         return policy
 
-    def previous_target(self, name):
-        """Return evidence for the wrapper's current execution target, if any."""
-        parsed = command_target(self.app.RUNTIME_DATA, name)
-        if parsed is not None:
-            return parsed
-        saved = (self.saved().get("selected") or {}).get(name)
-        if not saved:
-            return None
-        path = Path(saved)
-        if not path.is_absolute():
-            path = self.app.RUNTIME_DATA / path
-        try:
-            return path if path.is_file() and os.access(path, os.X_OK) else None
-        except OSError:
-            return None
-
-    def ensure_command(self, name, target):
-        """Write one explicit wrapper target during a reviewed operation."""
-        commands = self.app.RUNTIME_DATA / "commands"
-        if commands.is_symlink():
-            raise RuntimeError(f"Unsafe commands directory: {commands}")
-        commands.mkdir(parents=True, exist_ok=True)
-        path = commands / name
-        if path.is_symlink():
-            raise RuntimeError(f"Unsafe command wrapper: {path}")
-        target = Path(target)
-        if not target.is_file() or not os.access(target, os.X_OK):
-            raise RuntimeError(f"{name} is unavailable; run renorm manage install to repair")
-        if command_matches(self.app.RUNTIME_DATA, name, str(target)):
-            return path
-        content = command_script(name, str(target))
-        with tempfile.NamedTemporaryFile(mode="w", dir=commands, prefix=".renorm-command-",
-                                         delete=False) as staged:
-            temporary = Path(staged.name)
-            try:
-                staged.write(content)
-                os.fchmod(staged.fileno(), 0o755)
-                staged.flush()
-                os.fsync(staged.fileno())
-                os.replace(temporary, path)
-            finally:
-                temporary.unlink(missing_ok=True)
-        return path
-
     def policy_capabilities(self, name):
         """Return the ownership choices that are actually possible.
 
@@ -1163,13 +1099,11 @@ class Dependencies:
 
     def inventory(self, names, *, probe=False):
         """Observe both providers for each name without judging configuration."""
-        selected = self.saved().get("selected") or {}
         result = {}
         for name in names:
             result[name] = {
                 "mason": self.mason_presence(name) if name in self.mason else None,
-                "candidates": self._inventory_candidates(
-                    name, selected.get(name), probe=probe),
+                "candidates": self._inventory_candidates(name, None, probe=probe),
             }
         return result
 
@@ -1206,7 +1140,7 @@ class Dependencies:
                 "compatible": bool(evidence.get("ok") and not evidence.get("unverified")),
                 "unverified": bool(evidence.get("unverified")),
                 "error": evidence.get("error") or "",
-                "selected": selected,
+                "selected": bool(selected),
             })
 
         if name in self.mason:
@@ -1236,12 +1170,6 @@ class Dependencies:
         for path in self.provider_paths(name, "shared"):
             add(path, "shared")
 
-        if isinstance(saved, str):
-            path = Path(saved)
-            if not path.is_absolute():
-                path = self.app.RUNTIME_DATA / path
-            add(path, "private" if self._private_selection(name, saved) else "shared",
-                selected=True)
         return rows
 
     def _same_selection(self, name, saved, path):
@@ -1623,29 +1551,3 @@ def wrapper_entries(choices, aliases=None):
         if alias and target:
             entries[alias] = target
     return entries
-
-
-def write_selection(stage, choices, policy=None, metadata=None, aliases=None, *, affected=None):
-    """Write execution-only runtime bindings; installation intent lives in records."""
-    commands = stage / "commands"
-    if commands.is_symlink():
-        raise RuntimeError(f"Unsafe commands directory: {commands}")
-    if affected is not None and commands.is_dir():
-        for name in sorted(affected):
-            (commands / name).unlink(missing_ok=True)
-    else:
-        if commands.exists():
-            shutil.rmtree(commands)
-        commands.mkdir()
-        affected = None
-    entries = wrapper_entries(choices, aliases)
-    for name, target in entries.items():
-        if affected is not None and name not in affected:
-            continue
-        script = commands / name
-        script.write_text(command_script(name, target))
-        script.chmod(0o755)
-    (stage / "dependencies.json").write_text(json.dumps({
-        "schema": DEPENDENCY_SCHEMA_VERSION,
-        "selected": choices,
-    }, indent=2) + "\n")

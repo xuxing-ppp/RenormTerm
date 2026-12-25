@@ -95,8 +95,8 @@ class Context:
         else:
             self.config, self.config_source = config, "staged"
         self.usage = self.catalog.tool_usage(self.config, self.platform)
-        self.saved = self.deps.saved()
-        self.choices = dict(self.saved.get("selected", {}) or {})
+        self.saved = {}
+        self.choices = {}
         self.required = self.catalog.runtime_tools(self.config, self.platform)
         self.required_names = {name for name in self.required if name in self.deps.names}
         self.required_mason = {name for name in self.required if name in self.deps.mason}
@@ -243,6 +243,8 @@ def set_python(app, value, dry_run=False):
         info = renorm_python.set_python(value)
         choice = {"mode": "explicit", "path": info["path"]}
     if not dry_run:
+        if (config.get("python") or {"mode": "auto", "path": None}) == choice:
+            return {"choice": choice, "interpreter": info, "dry_run": dry_run}
         running = activity(app)
         if _active(running):
             raise RuntimeError("Close running RenormTerm work before changing Python selection: "
@@ -385,11 +387,9 @@ def _inventory(context, base_config, *, names=None):
     private_tools = deps.private_tools(with_size=True)
     mason_packages = deps.mason_receipts(with_size=True)
     unknown_mason = set(deps.mason_unknown())
-    choices = dict(deps.saved().get("selected") or {})
     mason_selected = set(deps.mason_selection() or ())
-    refresh_names = {name for name in deps.release_refresh_names(choices)
+    refresh_names = {name for name in deps.release_refresh_names()
                      if name in context.required_names}
-    commands = runtime / "commands"
 
     def shared_bundle(name):
         bundle = (deps.records.get("files") or {}).get(name) or {}
@@ -460,7 +460,7 @@ def _inventory(context, base_config, *, names=None):
     if names is not None:
         catalog_names &= names
     observed_names = (set(private_tools) | set(mason_packages) | unknown_mason
-                      | set(shared_records) | set(choices))
+                      | set(shared_records))
     if names is not None:
         observed_names &= names
     observation = deps.inventory(sorted(catalog_names | observed_names), probe=False)
@@ -578,41 +578,13 @@ def _inventory(context, base_config, *, names=None):
 
         binding_error = ""
         binding_ok = False
-        configured_target = resolution.get("target")
-        binding_provider = None
         binding_path = None
-        if selected_candidate is not None:
-            record["selected"] = True
-            binding_path = Path(selected_candidate["path"])
-            binding_provider = ("private" if selected_candidate["source"] == "private"
-                                else "shared")
-        if configured_target is not None:
-            aliases = None
-            if name in deps.mason:
-                aliases = renorm_deps.mason_wrapper_aliases(
-                    deps, {name: deps.encode(Path(configured_target))}, runtime)
-            binding_ok, applied, binding_error = renorm_validation.binding_state(
-                deps, name, configured_target, aliases=aliases,
-                primary=name not in deps.mason)
-            if applied:
-                binding_path = Path(applied)
-                binding_provider = ("private" if (
-                    binding_path.is_relative_to(app.RUNTIME_DATA)
-                    or deps.managed_resolved(binding_path)) else "shared")
-        elif selected_candidate is not None:
-            binding_error = "configured provider is not installed"
+        binding_provider = None
         record["binding"] = {
-            "provider": binding_provider,
-            "path": str(binding_path) if binding_path is not None else None,
-            "ok": binding_ok,
-            "error": binding_error,
+            "provider": None, "path": None, "ok": False, "error": "",
         }
-        record["mismatch"] = bool(
-            configured_target is not None and not binding_ok
-            and selected_candidate is not None
-            and binding_provider != provider)
-        record["activation_pending"] = bool(
-            provider_status == "compatible" and not binding_ok)
+        record["mismatch"] = False
+        record["activation_pending"] = False
         record["policy_incompatible"] = bool(
             resolution["explicit"] and provider in ("shared", "private")
             and not resolution["capabilities"].get(provider))
@@ -745,28 +717,7 @@ def status(app, config=None, context=None):
 
 def _status_with_duplicates(context, *, include_python=True):
     report = _status(context, include_python=include_python)
-    validation = None
-    if context.config_source != "staged":
-        validation = renorm_validation.load_status(
-            context.app, context=os.environ.get("RENORM_VALIDATION_CONTEXT"),
-            deps=context.deps)
-    require_binding = context.config_source != "staged"
-    if not require_binding:
-        try:
-            base_config = renorm_config.load(context.app, context.catalog)
-        except (OSError, RuntimeError, ValueError):
-            base_config = None
-        # Activation-only proposals leave existing wrappers untouched, so a
-        # compatible but unbound installation is not usable after Apply.
-        require_binding = renorm_config.activation_only(base_config, context.config)
-    if validation is None:
-        try:
-            validation = renorm_validation.evaluate(
-                context.app, context.config, platform=context.platform,
-                require_binding=require_binding)
-        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-            report["validation_error"] = str(error)
-    report["validation"] = validation
+    report["validation"] = None
     duplicates = _inventory(context, context.config)["duplicates"]
     report["duplicates"] = duplicates
     names = {item["name"] for item in duplicates}
@@ -1066,9 +1017,6 @@ def prune_plan(deps, required, required_mason, config=None, selected=None):
         return is_private_path(decision.get("target"))
 
     applied = {}
-    for name in required | required_mason:
-        value = (deps.saved().get("selected") or {}).get(name)
-        applied[name] = is_private_path(value) if isinstance(value, str) else False
     chosen_private = {name for name, value in chosen.items()
                       if value is not None and is_private_path(value)}
     install_tools = set(getattr(getattr(deps, "catalog", None), "install", ()))
@@ -1245,21 +1193,14 @@ def _decision_label(decision):
 
 
 def _availability_results(app, deps, report):
-    status = renorm_validation.load_status(
-        app, context=os.environ.get("RENORM_VALIDATION_CONTEXT"), deps=deps)
     results = {}
-    if status:
-        for tool, value in (status.get("tools") or {}).items():
-            results[tool] = {"ok": bool(value.get("ok")),
-                             "error": value.get("error") or ""}
-    if not results:
-        for item in report.get("packages", []):
-            if item.get("kind") == "python":
-                continue
-            results[item["name"]] = {
-                "ok": bool(item.get("installed") and not item.get("damaged")),
-                "error": item.get("error") or "",
-            }
+    for item in report.get("packages", []):
+        if item.get("kind") == "python":
+            continue
+        results[item["name"]] = {
+            "ok": bool(item.get("installed") and not item.get("damaged")),
+            "error": item.get("error") or "",
+        }
     return results
 
 
@@ -1617,14 +1558,9 @@ def _safe_package_original(app, item, path, link_source=None, check_link=True):
     name = item["name"]
     if kind == "private":
         tools = runtime / "tools" / name
-        command = runtime / "commands" / name
         if path == tools:
             if _lexists(path) and (path.is_symlink() or not path.is_dir()):
                 raise RuntimeError(f"Unsafe private package path: {path}")
-            return path
-        if path == command:
-            if _lexists(path) and path.is_dir() and not path.is_symlink():
-                raise RuntimeError(f"Unsafe command wrapper path: {path}")
             return path
     elif kind == "mason":
         package = runtime / "mason/packages" / name
@@ -1647,25 +1583,7 @@ def _safe_package_original(app, item, path, link_source=None, check_link=True):
 
 def _package_removal_paths(app, item, deps):
     if item["kind"] == "private":
-        root = app.RUNTIME_DATA / "tools" / item["name"]
-        paths = [root]
-        commands = app.RUNTIME_DATA / "commands"
-        if commands.is_symlink():
-            raise RuntimeError("command wrapper directory is a symlink or unsafe")
-        command = commands / item["name"]
-        if _lexists(command):
-            if command.is_symlink() or not command.is_file():
-                paths.append(command)
-                return paths
-            parsed = renorm_deps.command_target(app.RUNTIME_DATA, item["name"])
-            try:
-                owned = bool(parsed and (parsed.is_relative_to(root)
-                                         or parsed.resolve().is_relative_to(root.resolve())))
-            except (OSError, RuntimeError):
-                owned = False
-            if owned:
-                paths.append(command)
-        return paths
+        return [app.RUNTIME_DATA / "tools" / item["name"]]
     if item["kind"] == "mason":
         package = app.RUNTIME_DATA / "mason/packages" / item["name"]
         paths = list(deps._mason_bin_links(app.RUNTIME_DATA / "mason/bin", package, package))
@@ -2392,22 +2310,9 @@ def plan_package_repair(app, names, config=None, *, install_missing=False, activ
             errors.append(f"{name}: installation cannot be verified right now; recheck later")
             continue
         if activate:
-            decision = deps.resolve(name, context.config, probe=True, recheck=True)
-            if decision["status"] != "compatible":
-                errors.append(f"{name}: configured provider is not compatible: "
-                              + decision["error"])
-            else:
-                aliases = (renorm_deps.mason_wrapper_aliases(
-                    deps, {name: deps.encode(decision["target"])}, app.RUNTIME_DATA)
-                    if name in deps.mason else None)
-                bound, _applied, binding_error = renorm_validation.binding_state(
-                    deps, name, decision["target"], aliases=aliases,
-                    primary=name not in deps.mason)
-                if bound:
-                    errors.append(f"{name}: execution binding is already active")
-                else:
-                    items.append({"name": name, "action": "activate",
-                                  "reason": binding_error or "execution binding needs activation"})
+            errors.append(
+                f"{name}: separate activation was removed; close all workspaces and "
+                "reopen to generate the global execution plan")
             continue
         if name in deps.mason:
             if not recorded:

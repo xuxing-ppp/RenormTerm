@@ -12,6 +12,7 @@ python3 -B tests/activity.py
 python3 -B tests/configuration.py
 python3 -B tests/configuration-v3.py
 python3 -B tests/dependencies.py
+python3 -B tests/execution-plan.py
 python3 -B tests/distribution.py
 python3 -B tests/maintenance.py
 python3 -B tests/manager.py
@@ -380,6 +381,7 @@ systemd user session and run the regression from the candidate checkout.
     export RENORM_ORIGINAL_XDG_RUNTIME_DIR="$tmp/run"
     export RENORM_DATA="$XDG_DATA_HOME/renormterm/runtime"
     python3 -B tests/dependencies.py
+python3 -B tests/execution-plan.py
     python3 -B tests/project-unit.py
     python3 -B tests/platform-contract.py
     bash tests/workspace-ui.sh

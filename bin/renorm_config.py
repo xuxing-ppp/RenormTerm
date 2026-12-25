@@ -411,19 +411,6 @@ class Catalog:
         return usage
 
 
-def activation_only(base, config):
-    """Return True when only feature or component activation changed."""
-    if not isinstance(base, dict) or not isinstance(config, dict):
-        return False
-    if base.get("version") != config.get("version"):
-        return False
-    if (base.get("features") == config.get("features")
-            and base.get("languages") == config.get("languages")):
-        return False
-    return all(base.get(key) == config.get(key)
-               for key in ("version", "dependencies", "python"))
-
-
 def config_path(app):
     return app.CONFIG / "config.json"
 

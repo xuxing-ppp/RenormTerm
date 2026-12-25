@@ -325,87 +325,50 @@ def _behavioral_probe(deps, name, path):
 
 
 def execution_target_error(deps, name, target, *, require_established=True):
-    """Check that the applied wrapper executes the validated target."""
-    import renorm_deps
-    commands = deps.app.RUNTIME_DATA / "commands"
+    """Report whether the active global execution plan supplies this target."""
+    import renorm_plan
     try:
-        if commands.is_symlink():
-            return "command wrapper directory is unsafe"
-        if not commands.is_dir():
-            return ("activation is pending; apply the reviewed installation in Manager"
-                    if require_established else "")
-        script = commands / name
-        if not os.path.lexists(script):
-            return ("activation is pending; apply the reviewed installation in Manager"
-                    if require_established else "")
-        if script.is_symlink() or not script.is_file():
-            return "command wrapper is unsafe or unverifiable"
-        parsed = renorm_deps.command_target(deps.app.RUNTIME_DATA, name)
-        if parsed is None:
-            return "command wrapper is unverifiable; apply the reviewed installation in Manager"
-        try:
-            text = script.read_text()
-        except (OSError, UnicodeError):
-            return "command wrapper is unverifiable; apply the reviewed installation in Manager"
-        candidates = [str(parsed)]
-        try:
-            if parsed.is_relative_to(deps.app.RUNTIME_DATA):
-                candidates.append(str(parsed.relative_to(deps.app.RUNTIME_DATA)))
-        except (OSError, ValueError):
-            pass
-        if not any(text == renorm_deps.command_script(name, value)
-                   for value in candidates):
-            return "command wrapper is unverifiable; apply the reviewed installation in Manager"
-        try:
-            same = parsed.resolve() == Path(target).resolve()
-        except OSError:
-            same = False
-        if not same:
-            return ("activation is pending for the configured provider; "
-                    "apply the reviewed installation in Manager")
-        return ""
-    except OSError as error:
-        return f"execution binding could not be verified: {error}"
+        plan = renorm_plan.load_plan(deps.app)
+    except renorm_plan.PlanError as error:
+        return str(error)
+    if plan is None:
+        return ("execution plan is unavailable; open a workspace to generate it"
+                if require_established else "")
+    tool = plan["tools"].get(name)
+    if not tool or not tool["available"]:
+        return tool["error"] if tool else "tool is absent from the execution plan"
+    if Path(tool["target"]) != Path(target).absolute():
+        return "execution plan targets a different installation"
+    entry = Path(tool["command"])
+    if entry.is_symlink() or not entry.is_file() or not os.access(entry, os.X_OK):
+        return "execution plan command entry is unavailable or unsafe"
+    return ""
 
 
 def binding_state(deps, name, target, *, aliases=None, primary=True):
-    """Return (ok, applied_path, error) for the applied execution binding.
-
-    Compatibility is already established by the resolver.  This function only
-    reports whether the recorded selection and wrappers execute that target.
-    Logical Mason names use their executable aliases as the binding.
-    """
+    """Return (ok, applied_path, error) using only the active global plan."""
     if target is None:
         return False, None, ""
-    recorded = (deps.saved().get("selected") or {}).get(name)
-    if not isinstance(recorded, str):
-        return False, None, "activation is pending; apply the reviewed installation in Manager"
-    path = Path(recorded)
-    if not path.is_absolute():
-        path = deps.app.RUNTIME_DATA / path
+    import renorm_plan
     try:
-        same = path.resolve() == Path(target).resolve()
+        plan = renorm_plan.load_plan(deps.app)
+    except renorm_plan.PlanError as error:
+        return False, None, str(error)
+    if plan is None:
+        return False, None, "execution plan is unavailable; open a workspace to generate it"
+    tool = plan["tools"].get(name)
+    if not tool or not tool["available"]:
+        return False, None, (tool["error"] if tool else "tool is absent from the execution plan")
+    try:
+        same = Path(tool["target"]) == Path(target).absolute()
     except OSError:
         same = False
     if not same:
-        return (False, str(path),
-                "activation is pending for the configured provider; "
-                "apply the reviewed installation in Manager")
-    if not path.is_file() or not os.access(path, os.X_OK):
-        return (False, str(path),
-                "the applied executable is unavailable; apply the reviewed installation in Manager")
-    if primary:
-        error = execution_target_error(deps, name, target)
-        if error:
-            return False, str(path), error
-    for alias, alias_target in (aliases or {}).items():
-        alias_path = Path(alias_target)
-        if not alias_path.is_absolute():
-            alias_path = deps.app.RUNTIME_DATA / alias_path
-        error = execution_target_error(deps, alias, alias_path)
-        if error:
-            return False, str(path), f"{alias}: {error}"
-    return True, str(path), ""
+        return False, tool["target"], "execution plan targets a different installation"
+    error = execution_target_error(deps, name, target)
+    if error:
+        return False, tool["command"], error
+    return True, tool["command"], ""
 
 
 def _mason_private_candidate(deps, path):
@@ -856,39 +819,11 @@ def evaluate(app, config, *, command=None, recheck=False,
 
 def validate_startup(app, config=None, *, command=None, recheck=False,
                      platform=None, names=None, require_binding=True):
-    """Validate the dependencies needed by the current execution path."""
-    import renorm_config
+    """Return the single global execution plan, generating it only when idle."""
     import renorm_deps
-
+    import renorm_plan
     renorm_deps.require_current_schema(app)
-    catalog = renorm_config.Catalog(app.ROOT)
-    if config is None:
-        config = renorm_config.load(app, catalog)
-        if config is None and renorm_config.legacy_evidence(app):
-            raise RuntimeError(
-                "The RenormTerm configuration is missing but installation state remains. "
-                "Restore config.json before opening a workspace.")
-    if config is not None and renorm_config.legacy_evidence(app):
-        raise RuntimeError(renorm_config.legacy_error())
-    if config is None:
-        config = catalog.default_config()
-    snapshot = renorm_config.snapshot(app)
-    value = evaluate(app, config, command=command, recheck=recheck,
-                     platform=platform, names=names,
-                     require_binding=require_binding)
-    if snapshot is not None and renorm_config.snapshot(app) != snapshot:
-        raise RuntimeError("Configuration changed during validation; retry")
-    try:
-        write_status(app, value)
-    except OSError:
-        pass
-    else:
-        os.environ["RENORM_VALIDATION_CONTEXT"] = value["context"]
-    if value["core_errors"]:
-        raise RuntimeError("Required RenormTerm dependencies are unavailable: "
-                           + "; ".join(value["core_errors"])
-                           + ". Run renorm manage --direct to repair them.")
-    return value
+    return renorm_plan.ensure(app, command=command, recheck=recheck)
 
 
 def unavailable_reason(catalog, config, status, name):

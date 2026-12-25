@@ -156,11 +156,12 @@ class PrivateInstallerTests(unittest.TestCase):
         self.assertIn("content", record)
         self.assertNotIn("files", record)
         self.assertFalse((self.app.RUNTIME_DATA / "tools/typst/.renorm-managed.json").exists())
-        selection = json.loads((self.app.RUNTIME_DATA / "dependencies.json").read_text())
-        self.assertEqual(set(selection), {"schema", "selected"})
-        self.assertEqual(selection["schema"], renorm_deps.DEPENDENCY_SCHEMA_VERSION)
+        self.assertFalse((self.app.RUNTIME_DATA / "dependencies.json").exists())
+        self.assertFalse((self.app.RUNTIME_DATA / "commands").exists())
         self.assertFalse((self.app.RUNTIME_DATA / "mason-selected.txt").exists())
         self.assertFalse((self.app.STATE / "dependencies.json").exists())
+        self.assertFalse((self.app.STATE / "execution-plan.json").exists())
+        self.assertFalse((self.app.STATE / "validation").exists())
 
     def test_record_health_survives_provider_switch_to_shared(self):
         self.run_install(self.config)

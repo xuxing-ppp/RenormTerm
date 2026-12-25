@@ -836,7 +836,7 @@ def dependency_names(root):
     return set(catalog.tool_names()) | set(catalog.mason)
 
 
-def private_release_owned(app, deps, name, saved):
+def private_release_owned(app, deps, name, saved=None):
     """Require matching release pin, applied target and current content signature."""
     import renorm_deps
 
@@ -898,7 +898,7 @@ def obsolete_dependency_state(app, old_root, removed):
         return result
     with using_root(app, old_root):
         deps = renorm_deps.Dependencies(app)
-        saved = deps.saved()
+        saved = {}
         packages = deps.mason_receipts()
         for name in removed:
             if name in deps.releases and private_release_owned(app, deps, name, saved):

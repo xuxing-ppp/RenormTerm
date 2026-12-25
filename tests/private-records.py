@@ -112,9 +112,6 @@ class PrivateRecordTests(unittest.TestCase):
         config["features"]["pdf_preview"] = False
         config["dependencies"]["providers"]["typst"] = "shared"
         (self.app.CONFIG / "config.json").write_text(json.dumps(config))
-        (self.app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
-            "schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
-            "selected": {"typst": "/somewhere/shared/typst"}}))
         self.assertEqual(private.health(self.app, "typst"), before)
         self.assertStatus("typst", private.HEALTHY, "valid")
 

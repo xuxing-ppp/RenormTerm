@@ -79,12 +79,24 @@ These records answer different questions and are deliberately separate:
   consulting records or health, while external Shared software, projects,
   user configuration and files outside dedicated directories remain outside
   the boundary. Path-boundary and symlink safety checks are preserved.
-- **Runtime execution selection** (`runtime/dependencies.json`) records only
-  the applied execution targets (`schema` and `selected`) needed by the
-  current runtime model. It never supplies installation intent, pins or
-  health. The separate `mason-selected.txt` intent file and old
-  `verified`/`releases` runtime fields are deleted. Old dependency metadata
-  and old record formats are rejected read-only and never converted.
+- **Global execution plan** (`execution-plan.json` under the XDG state
+  directory, `DEPENDENCY_SCHEMA_VERSION` 6) is the single disposable runtime
+  artifact for all active workspaces. The first protected runtime generates it
+  under the maintenance lock from current configuration, Private records and
+  Shared observations; later workspaces join the same plan without
+  re-resolving. It records selected installation identities, validated
+  absolute targets, command and alias entries, tool availability and
+  Feature/component availability plus configured flags. Runtime consumers
+  (editor/Lua, language services, terminals, Preview, background entries and
+  command wrappers) read only this plan and never re-read configuration or
+  re-probe Providers. External target disappearance fails the fixed command
+  without switching or rewriting the plan. After all protected runtimes exit
+  the leftover plan is overwritable runtime residue and the next idle startup
+  rebuilds it. Active runtimes with missing, corrupt or unverifiable plans
+  refuse new startup without overwriting them. The old
+  `runtime/dependencies.json` selection, installer-generated
+  `runtime/commands` bindings and config-level validation status files are
+  removed; old runtime selection metadata is rejected read-only.
 - **Shared and system ownership records** (`dependencies.json` under the XDG
   state directory) retain file bundles, system package and transaction
   evidence for objects outside the Private record model. Legacy Private
@@ -129,14 +141,15 @@ These records answer different questions and are deliberately separate:
 ### Review, apply, transactions and recovery
 
 Configuration changes are staged and reviewed as pure configuration v3 edits.
-Apply takes the maintenance lock, requires no active protected runtime,
-rechecks the file snapshot and Python candidate validation, then atomically
-saves the complete configuration only; it never installs, repairs, removes or
-changes execution bindings. A changed snapshot or review digest requires new
-review. Package operations keep the same lock/recheck boundary and their
-reviewed plan digest. Files outside dedicated Private directories, external
-Shared installations, user projects and user configuration follow their own
-ownership boundaries.
+CLI and Manager share the same pure configuration save core: Apply takes the
+maintenance lock, requires no active protected runtime, rechecks the file
+snapshot and Python candidate validation, then atomically saves the complete
+configuration only; it never installs, repairs, removes or changes execution
+bindings. Repeating the same values is a no-op. A changed snapshot or review
+digest requires new review. Package operations keep the same lock/recheck
+boundary and their reviewed plan digest. Files outside dedicated Private
+directories, external Shared installations, user projects and user
+configuration follow their own ownership boundaries.
 
 Package removal uses a journal and a token. Original paths are renamed into a
 backup area before installation or removal continues. Recovery runs at the

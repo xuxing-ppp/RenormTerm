@@ -20,6 +20,7 @@ bin/renorm_manage.py
 bin/renorm_managed.py
 bin/renorm_manager.py
 bin/renorm_manager_ui.py
+bin/renorm_plan.py
 bin/renorm_platform.py
 bin/renorm_private.py
 bin/renorm_process.py

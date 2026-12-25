@@ -32,6 +32,7 @@ SUITES = (
     "configuration-v3",
     "dependencies",
     "distribution",
+    "execution-plan",
     "maintenance",
     "manager",
     "private-maintenance",

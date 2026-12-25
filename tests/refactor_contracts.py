@@ -26,7 +26,7 @@ import refactor_isolation as isolation
 
 ROOT = isolation.ROOT
 sys.path.insert(0, str(ROOT / "bin"))
-ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6, 7})
+ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6, 7, 8})
 
 
 @dataclass(frozen=True)
@@ -707,12 +707,14 @@ def _config_activity_probe():
                 assert "Close running" in str(error), error
             else:
                 raise AssertionError("active runtime allowed configuration apply")
-            try:
-                renorm_maintenance.set_python(app, "auto")
-            except RuntimeError as error:
-                assert "Close running" in str(error), error
-            else:
-                raise AssertionError("active runtime allowed Python configuration write")
+            with patch.object(renorm_maintenance.renorm_python, "set_python",
+                              return_value={"path": "/opt/python/bin/python3"}):
+                try:
+                    renorm_maintenance.set_python(app, "/opt/python/bin/python3")
+                except RuntimeError as error:
+                    assert "Close running" in str(error), error
+                else:
+                    raise AssertionError("active runtime allowed Python configuration write")
         assert renorm_config.snapshot(app) == before
         return True, "active runtime blocks Feature, Provider and Python writes before saving"
 
@@ -764,18 +766,7 @@ def _config_provider_probe():
         base["dependencies"]["providers"]["typst"] = "private"
         renorm_config.save(app, base)
         renorm_private.save(app, renorm_private.empty())
-        runtime_selection = app.RUNTIME_DATA / "dependencies.json"
-        runtime_selection.write_text(json.dumps({
-            "schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
-            "selected": {"typst": "tools/typst/typst"}}))
-        commands = app.RUNTIME_DATA / "commands"
-        commands.mkdir(parents=True, exist_ok=True)
-        wrapper = commands / "typst"
-        wrapper.write_text("#!/bin/sh\nexit 0\n")
-        wrapper.chmod(0o755)
         record_before = renorm_private.record_path(app).read_bytes()
-        selection_before = runtime_selection.read_bytes()
-        wrapper_before = wrapper.read_bytes()
         changed = json.loads(json.dumps(base))
         changed["dependencies"]["providers"]["typst"] = "shared"
         changed["features"][next(iter(changed["features"]))] = False
@@ -795,9 +786,10 @@ def _config_provider_probe():
         assert saved["features"] == changed["features"]
         assert saved["python"] == base["python"]
         assert renorm_private.record_path(app).read_bytes() == record_before
-        assert runtime_selection.read_bytes() == selection_before
-        assert wrapper.read_bytes() == wrapper_before
-        return True, "Provider/Feature change saved complete v3 configuration only; install, records and bindings untouched"
+        assert not (app.RUNTIME_DATA / "dependencies.json").exists()
+        assert not (app.RUNTIME_DATA / "commands").exists()
+        assert not (app.STATE / "execution-plan.json").exists()
+        return True, "Provider/Feature change saved complete v3 configuration only; install, records and runtime state untouched"
 
 
 def _lock_exclusive_probe():
@@ -2222,13 +2214,13 @@ def _private_record_probe(case):
             runtime.write_text(json.dumps({"schema": 3, "selected": {}, "verified": {}, "releases": {}}))
             runtime_before = runtime.read_bytes()
             try:
-                renorm_deps.read_runtime_selection(app)
+                renorm_deps.reject_legacy_runtime_selection(app)
             except RuntimeError:
                 pass
             else:
-                raise AssertionError("old execution metadata schema accepted")
+                raise AssertionError("removed runtime selection metadata accepted")
             assert runtime.read_bytes() == runtime_before
-            return True, "DEPENDENCY_SCHEMA_VERSION raised; old record/execution formats rejected read-only"
+            return True, "DEPENDENCY_SCHEMA_VERSION raised; old record and removed runtime selection formats rejected read-only"
         raise AssertionError(f"unknown private record probe case: {case}")
 
 
@@ -3159,6 +3151,197 @@ def _register_contracts():
         "editor_env and terminal_env expose the selected sys.executable as RENORM_PYTHON",
         check=_python_child_env_probe,
     )
+
+
+    add(
+        "PLAN-SINGLE-GLOBAL-ACTIVE-JOIN",
+        "§3.2, §7.4, §16.4",
+        8,
+        "One global execution plan is generated when idle and joined while active",
+        "First protected runtime starts from idle; a later workspace starts while activity exists",
+        "Idle startup generates one plan under the maintenance lock; active startup joins the same plan without regenerating or re-resolving",
+        check=lambda: _plan_probe("join"),
+    )
+    add(
+        "PLAN-REFUSE-BAD-ACTIVE",
+        "§3.2, §16.4",
+        8,
+        "Active runtime with missing, corrupt or unverifiable plan refuses new startup",
+        "Protected activity exists while plan is missing/corrupt, or activity evidence is unknown",
+        "Refuse without overwriting or regenerating; only confirmed idle startup may rebuild a leftover artifact",
+        check=lambda: _plan_probe("bad-active"),
+    )
+    add(
+        "PLAN-CONSUMERS-FIXED-NO-REPROBE",
+        "§3.2, §3.3, §7.4, §16.4",
+        8,
+        "Runtime consumers use fixed plan targets without re-reading configuration or re-probing",
+        "Configuration changes and external target disappears after plan generation",
+        "Command entry remains the plan entry; missing target fails; plan and old runtime selection/commands/validation status stay absent",
+        check=lambda: _plan_probe("consumer"),
+    )
+    add(
+        "CONFIG-PURE-SAVE-UNIFIED-NOOP",
+        "§4, §5.4, §8",
+        8,
+        "CLI and Manager pure configuration edits share one idle-gated save core",
+        "Existing installation configuration changes; same values are applied again; work is active",
+        "Save complete configuration only without installer/activation; same values are a no-op; active runtime blocks real changes before saving",
+        check=lambda: _plan_probe("config-save"),
+    )
+
+
+def _plan_probe(case):
+    import subprocess
+    import renorm_activity
+    import renorm_config
+    import renorm_deps
+    import renorm_maintenance
+    import renorm_manager
+    import renorm_plan
+
+    with TemporaryDirectory(prefix="rt-contract-plan-") as folder:
+        base = Path(folder)
+        app = fake_app(base / "app")
+        app.RUNTIME = base / "run"
+        app.RUNTIME.mkdir(parents=True)
+        app.host = SimpleNamespace(DARWIN=False, LINUX=True)
+        catalog = renorm_config.Catalog(ROOT)
+        config = catalog.default_config()
+        config["features"] = {name: False for name in config["features"]}
+        config["languages"] = {name: {role: False for role in roles}
+                               for name, roles in config["languages"].items()}
+        renorm_config.save(app, config)
+        shared = _tool(base / "shared/rg", compatible=True)
+        rg = _tool(app.RUNTIME_DATA / "tools/rg/rg", compatible=True)
+        inactive = {"status": "inactive", "sessions": [], "terminals": [],
+                    "workspaces": [], "unknown": False}
+        active = {"status": "active", "sessions": ["rt-active"], "terminals": [],
+                  "workspaces": [{"session": "rt-active", "path": "/tmp/rt-active"}],
+                  "unknown": False}
+        unknown = {"status": "unknown", "sessions": [], "terminals": [],
+                   "workspaces": [], "unknown": True, "evidence": ["unreadable socket"]}
+
+        def resolve(deps, name, config=None, policy=None, probe=True,
+                    recheck=False, exclude=None):
+            provider = policy or deps.configured_policy(config, name)
+            if name == "rg":
+                target = rg if provider == "private" else shared
+                return {"name": name, "provider": provider, "target": target,
+                        "result": {"ok": True, "version": "ripgrep 16.0.0"},
+                        "status": "compatible", "error": "", "installable": False,
+                        "candidates": [{"source": provider, "path": target, "ok": True,
+                                        "version": "ripgrep 16.0.0"}],
+                        "alternative": None}
+            return {"name": name, "provider": provider, "target": None,
+                    "result": None, "status": "uninstalled",
+                    "error": f"{name} is not installed", "installable": False,
+                    "candidates": [], "alternative": None}
+
+        if case == "join":
+            with patch.object(renorm_activity, "activity", return_value=inactive), \
+                    patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                                 side_effect=resolve) as resolver:
+                plan = renorm_plan.ensure(app)
+                assert resolver.call_count == len(catalog.tool_names())
+            assert renorm_plan.load_plan(app) == plan
+            before = renorm_plan.plan_path(app).read_bytes()
+            with patch.object(renorm_activity, "activity", return_value=active), \
+                    patch.object(renorm_plan, "generate",
+                                 side_effect=AssertionError("active join regenerated plan")):
+                assert renorm_plan.ensure(app) == plan
+            assert renorm_plan.plan_path(app).read_bytes() == before
+            return True, "idle startup generated one plan; active workspace joined same plan without regeneration"
+        if case == "bad-active":
+            with patch.object(renorm_activity, "activity", return_value=inactive), \
+                    patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                                 side_effect=resolve):
+                renorm_plan.ensure(app)
+            path = renorm_plan.plan_path(app)
+            path.unlink()
+            with patch.object(renorm_activity, "activity", return_value=active):
+                try:
+                    renorm_plan.ensure(app)
+                except renorm_plan.PlanError:
+                    pass
+                else:
+                    raise AssertionError("active runtime with missing plan was allowed")
+            assert not path.exists()
+            corrupt = b"{broken"
+            path.write_bytes(corrupt)
+            with patch.object(renorm_activity, "activity", return_value=active):
+                try:
+                    renorm_plan.ensure(app)
+                except renorm_plan.PlanError:
+                    pass
+                else:
+                    raise AssertionError("active runtime with corrupt plan was allowed")
+            assert path.read_bytes() == corrupt
+            with patch.object(renorm_activity, "activity", return_value=unknown):
+                try:
+                    renorm_plan.ensure(app)
+                except renorm_plan.PlanError:
+                    pass
+                else:
+                    raise AssertionError("unknown activity allowed plan regeneration")
+            assert path.read_bytes() == corrupt
+            with patch.object(renorm_activity, "activity", return_value=inactive), \
+                    patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                                 side_effect=resolve):
+                rebuilt = renorm_plan.ensure(app)
+            assert renorm_plan.load_plan(app) == rebuilt
+            return True, "active missing/corrupt plan and unknown activity refused without overwrite; confirmed idle rebuilt"
+        if case == "consumer":
+            with patch.object(renorm_activity, "activity", return_value=inactive), \
+                    patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                                 side_effect=resolve):
+                plan = renorm_plan.ensure(app)
+            entry = renorm_plan.command(app, "rg")
+            assert Path(entry) == renorm_plan.commands_dir(app) / "rg"
+            assert subprocess.run([entry], capture_output=True, text=True).returncode == 0
+            before = renorm_plan.plan_path(app).read_bytes()
+            changed = json.loads(json.dumps(config))
+            changed["dependencies"]["providers"]["rg"] = "private"
+            renorm_config.save(app, changed)
+            with patch.object(renorm_deps.Dependencies, "resolve",
+                              side_effect=AssertionError("consumer re-resolved")):
+                assert renorm_plan.command(app, "rg") == entry
+            assert renorm_plan.plan_path(app).read_bytes() == before
+            rg.unlink()
+            failed = subprocess.run([entry], capture_output=True, text=True)
+            assert failed.returncode == 127, failed
+            assert renorm_plan.plan_path(app).read_bytes() == before
+            assert not (app.RUNTIME_DATA / "dependencies.json").exists()
+            assert not (app.RUNTIME_DATA / "commands").exists()
+            assert not (app.STATE / "validation").exists()
+            return True, "consumer used fixed plan entry without config re-read or re-probe; missing target failed and plan stayed unchanged"
+        if case == "config-save":
+            changed = json.loads(json.dumps(config))
+            changed["features"][next(iter(changed["features"]))] = True
+            with patch.object(renorm_maintenance, "activity", return_value=inactive), \
+                    patch.object(renorm_maintenance, "install",
+                                 side_effect=AssertionError("pure config entered installer")):
+                assert renorm_manager.save_configuration(app, changed) == 0
+            assert renorm_config.load(app, catalog) == catalog.normalized(changed)
+            before = renorm_config.snapshot(app)
+            with patch.object(renorm_maintenance, "activity", return_value=active):
+                assert renorm_manager.save_configuration(app, changed) == 0
+            assert renorm_config.snapshot(app) == before
+            other = json.loads(json.dumps(changed))
+            other["features"][next(iter(other["features"]))] = False
+            with patch.object(renorm_maintenance, "activity", return_value=active):
+                try:
+                    renorm_manager.save_configuration(app, other)
+                except RuntimeError as error:
+                    assert "Close running" in str(error)
+                else:
+                    raise AssertionError("active runtime allowed configuration write")
+            assert renorm_config.snapshot(app) == before
+            assert not renorm_plan.plan_path(app).exists()
+            assert not (app.RUNTIME_DATA / "dependencies.json").exists()
+            return True, "CLI/Manager pure config save core is config-only, idle-gated and same-value no-op"
+        raise AssertionError(case)
+
 
 
 def observe(contract):

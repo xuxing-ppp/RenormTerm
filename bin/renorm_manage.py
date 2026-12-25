@@ -33,13 +33,16 @@ import renorm_process as process_state
 
 SSH_KEYS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "SSH_AUTH_SOCK")
 
-def dependency_preflight(app, command="workspace", *, recover=True):
-    """Validate one execution path and optionally open interactive recovery."""
+def dependency_preflight(app, command="workspace", *, recover=True, prepare=True):
+    """Check the execution plan (or configuration preflight) with recovery."""
     validate = getattr(app, "startup_validation", None)
     if validate is None:
         return None
     try:
-        return validate(command)
+        try:
+            return validate(command, prepare=prepare)
+        except TypeError:
+            return validate(command)
     except (OSError, RuntimeError, sp.SubprocessError) as error:
         if not recover:
             raise
@@ -132,20 +135,7 @@ class Manager:
         self.created = False
 
     def print_startup_summary(self):
-        import renorm_config
-        import renorm_validation
-        if self.validation is None:
-            return
-        try:
-            catalog = renorm_config.Catalog(self.app.ROOT)
-            config = renorm_config.load(self.app, catalog)
-        except (OSError, ValueError, RuntimeError):
-            return
-        if config is None:
-            config = catalog.default_config()
-        text = renorm_validation.unavailable_summary(catalog, config, self.validation)
-        if text:
-            print(text, file=sys.stderr)
+        return
 
     @staticmethod
     def private(path):
@@ -372,6 +362,7 @@ class Manager:
 
     def new_terminal(self, workspace, venv=None, shell=None):
         with renorm_managed.workspace_start(self.app):
+            dependency_preflight(self.app, "workspace", recover=False)
             return self._new_terminal(workspace, venv, shell)
 
     def _new_terminal(self, workspace, venv=None, shell=None):
@@ -723,7 +714,7 @@ class Manager:
         while True:
             with renorm_managed.workspace_start(self.app):
                 try:
-                    dependency_preflight(self.app, "workspace", recover=False)
+                    dependency_preflight(self.app, "workspace", recover=False, prepare=False)
                 except (OSError, RuntimeError, sp.SubprocessError):
                     pass
                 else:
