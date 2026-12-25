@@ -46,16 +46,22 @@ info = {
 }
 """
 
-_METADATA_PROBE = _CANDIDATE_INFO + r"""
-print(json.dumps(info))
-"""
-
-# Lightweight runtime capability probe.  Keep this snippet parseable by old
-# Python versions: it is the only code they execute here.
+# Single lightweight probe definition; Keep this snippet parseable by old
+# Python versions: it is the only code they execute here.  The third argument
+# selects capability checking ("1") or lightweight identity metadata ("0").
 _PROBE = _CANDIDATE_INFO + r"""
 modules = json.loads(sys.argv[1])
 minimum = tuple(json.loads(sys.argv[2]))
+capabilities = len(sys.argv) > 3 and sys.argv[3] == "1"
 if tuple(sys.version_info[:3]) < minimum:
+    info["imports"] = False
+    info["import_error"] = ""
+    info["data_filter"] = False
+    info["missing"] = []
+    info["error"] = ""
+    print(json.dumps(info))
+    sys.exit(0)
+if not capabilities:
     info["imports"] = False
     info["import_error"] = ""
     info["data_filter"] = False
@@ -193,50 +199,10 @@ def _run_candidate(candidate, script, arguments=()):
 
 def probe_metadata(path):
     """Return lightweight identity/version metadata without capability imports."""
-    candidate = Path(path)
-    result = _result_template(candidate)
-    if (not candidate.is_absolute() or not candidate.is_file()
-            or not os.access(str(candidate), os.X_OK)):
-        result["error"] = "not an executable absolute path"
-        return result
-    stdout, failure = _run_candidate(candidate, _METADATA_PROBE)
-    if failure:
-        result["error"] = failure
-        return result
-    try:
-        info = json.loads(stdout)
-        if not isinstance(info, dict):
-            raise ValueError("probe result is not an object")
-    except ValueError:
-        result["error"] = "interpreter probe returned invalid data"
-        return result
-    version = info.get("version") or ()
-    try:
-        version = tuple(int(part) for part in version)
-    except (TypeError, ValueError):
-        result["error"] = "interpreter probe returned an invalid version"
-        return result
-    result.update({
-        "version": version,
-        "version_text": info.get("version_text") or "unavailable",
-        "prefix": info.get("prefix"),
-        "base_prefix": info.get("base_prefix"),
-        "executable": info.get("executable"),
-        "venv": bool(info.get("venv")),
-        "conda": bool(info.get("conda")),
-    })
-    if version < MINIMUM:
-        message = "requires Python {}.{}+ (found {})".format(
-            MINIMUM[0], MINIMUM[1], ".".join(map(str, version)) or "unknown")
-        result["missing"] = [message]
-        result["error"] = message
-        return result
-    parts = {part.lower() for part in Path(result["resolved"]).parts}
-    result["potential_stable"] = not result["venv"] and "envs" not in parts
-    return result
+    return probe_python(path, capabilities=False)
 
 
-def probe_python(path):
+def probe_python(path, capabilities=True):
     """Return version, stability and capability evidence for one candidate."""
     candidate = Path(path)
     result = _result_template(candidate)
@@ -247,7 +213,8 @@ def probe_python(path):
         return result
     stdout, failure = _run_candidate(
         candidate, _PROBE,
-        (json.dumps(list(PROBE_MODULES)), json.dumps(list(MINIMUM))))
+        (json.dumps(list(PROBE_MODULES)), json.dumps(list(MINIMUM)),
+         "1" if capabilities else "0"))
     if failure:
         result["error"] = failure
         result["missing"] = ["probe execution: " + failure]
@@ -298,6 +265,11 @@ def probe_python(path):
             missing.append("tarfile extraction filters are unavailable")
     result["missing"] = missing
     result["error"] = "; ".join(missing)
+    if not capabilities:
+        parts = {part.lower() for part in Path(result["resolved"]).parts}
+        result["potential_stable"] = (
+            not missing and not result["venv"] and "envs" not in parts)
+        return result
     result["compatible"] = not missing and result["imports"] and result["data_filter"]
     if result["compatible"]:
         parts = {part.lower() for part in Path(result["resolved"]).parts}

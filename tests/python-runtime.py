@@ -97,9 +97,10 @@ class PythonRuntimeTests(unittest.TestCase):
                          ("curses", "_curses", "ctypes", "fcntl",
                           "gzip", "hashlib", "tarfile", "zipfile"))
         self.assertNotIn("compile(", renorm_python._PROBE)
-        self.assertNotIn("importlib", renorm_python._METADATA_PROBE)
         metadata = renorm_python.probe_metadata(sys.executable)
         self.assertTrue(metadata["potential_stable"])
+        self.assertFalse(metadata["compatible"])
+        self.assertFalse(metadata["imports"])
         self.assertEqual(metadata["version"], tuple(sys.version_info[:3]))
 
     def test_old_or_incomplete_interpreter_is_rejected(self):
