@@ -91,15 +91,20 @@ class ActivityTests(unittest.TestCase):
         self.addCleanup(listener.close)
         return listener
 
-    def zellij_socket(self, name):
+    def zellij_socket(self, name, *, session=None, filename=None):
         contract = self.sockets / "contract_version_1"
         contract.mkdir(mode=0o700, exist_ok=True)
-        return self.bind_socket(contract / name)
+        path = contract / (filename or name)
+        listener = self.bind_socket(path)
+        self.sleeper(
+            "--server", str(path),
+            env=dict(os.environ, ZELLIJ_SESSION_NAME=session or name))
+        return listener
 
-    def sleeper(self, *extra):
+    def sleeper(self, *extra, env=None):
         child = subprocess.Popen(
             [sys.executable, "-B", "-c", "import time; time.sleep(60)", *extra],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         def stop():
             if child.poll() is None:
@@ -152,6 +157,59 @@ class ActivityTests(unittest.TestCase):
         self.assertFalse(report["unknown"], report)
         self.assertFalse(renorm_activity.blocks(report))
         self.assertEqual(renorm_activity.activity_message(report), "")
+
+    def test_zellij_uses_server_session_name_and_ignores_non_session_sockets(self):
+        app = self.app()
+        name, path = self.workspace("mapped")
+        self.write_index({name: {"path": str(path)}})
+        self.bind_socket(self.sockets / f"nvim-{name.removeprefix('renormterm-')}.sock")
+        self.bind_socket(self.sockets / "api")
+        contract = self.sockets / "contract_version_1"
+        contract.mkdir(mode=0o700, exist_ok=True)
+        self.bind_socket(contract / "web_server_bus")
+        self.bind_socket(contract / "internal-session-id")
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.INACTIVE, report)
+        self.assertEqual(report["sessions"], [])
+        self.assertFalse(report["unknown"], report)
+        self.assertFalse(renorm_activity.blocks(report))
+
+        live = self.zellij_socket(name, session=name, filename="0123456789ab")
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.ACTIVE, report)
+        self.assertEqual(report["sessions"], [name])
+        self.assertFalse(report["unknown"], report)
+        self.assertEqual(report["workspace_states"][name]["state"], renorm_activity.ACTIVE)
+        self.assertTrue(renorm_activity.blocks(report))
+        live.close()
+
+    def test_unmapped_live_zellij_socket_is_unknown_not_a_workspace(self):
+        app = self.app()
+        contract = self.sockets / "contract_version_1"
+        contract.mkdir(mode=0o700, exist_ok=True)
+        path = contract / "0123456789ab"
+        listener = self.bind_socket(path)
+        report = renorm_activity.activity(app)
+        self.assertEqual(report["status"], renorm_activity.UNKNOWN, report)
+        self.assertEqual(report["sessions"], [])
+        self.assertTrue(report["unknown"])
+        self.assertTrue(any(str(path) in item for item in report["evidence"]), report)
+        self.assertTrue(renorm_activity.blocks(report))
+        listener.close()
+
+    def test_darwin_zellij_session_name_is_read_from_server_process(self):
+        root = Path("/tmp/renormterm-zellij")
+        path = root / "contract_version_1" / "0123456789ab"
+        listing = SimpleNamespace(
+            returncode=0, stderr="",
+            stdout=f"123 /bin/zellij --server {path}\n")
+        environment = SimpleNamespace(
+            returncode=0, stderr="",
+            stdout=f"/bin/zellij --server {path} ZELLIJ_SESSION_NAME=renormterm-abcdef012345\n")
+        with patch.object(renorm_activity.sp, "run", side_effect=[listing, environment]):
+            names, errors = renorm_activity._darwin_zellij_server_names(root)
+        self.assertEqual(names, {str(path): "renormterm-abcdef012345"})
+        self.assertEqual(errors, {})
 
     def test_live_client_is_attached_and_valid_start_mismatch_or_dead_pid_is_ignored(self):
         app = self.app()
@@ -336,7 +394,7 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(index.read_text(), legacy)
 
     def test_live_terminal_blocks_with_closed_ui_and_exited_or_unrelated_tmux_does_not(self):
-        app = self.app()
+        app = self.app(MANAGED=True)
         name, path = self.workspace("closed")
         identifier = "d" * 32
         self.write_index({name: {"path": str(path), "closed": True}},
@@ -344,12 +402,20 @@ class ActivityTests(unittest.TestCase):
         tmux = self.bind_socket(self.sockets / "tmux")
         unrelated = self.bind_socket(self.base / "other-tmux/tmux")
         self.assertTrue(unrelated)
-        report = renorm_activity.activity(app)
+        with patch.object(renorm_activity, "_linux_scopes",
+                          return_value=(set(), set(), True, False)):
+            report = renorm_activity.activity(app)
         self.assertEqual(report["status"], renorm_activity.ACTIVE, report)
         self.assertEqual(report["sessions"], [])
-        self.assertEqual(report["terminals"], ["term"])
+        self.assertEqual(report["terminals"], ["private backend"])
         self.assertFalse(report["unknown"], report)
-        self.assertIn("terminals: term", renorm_activity.activity_message(report))
+        self.assertIn("terminals: private backend", renorm_activity.activity_message(report))
+        self.assertEqual(report["workspace_states"][name]["state"], renorm_activity.INACTIVE)
+        self.assertFalse(report["workspace_states"][name]["terminals"])
+        with patch.object(renorm_activity, "_linux_scopes",
+                          return_value=(set(), {identifier}, False, False)):
+            report = renorm_activity.activity(app)
+        self.assertEqual(report["terminals"], ["term"])
         self.assertEqual(report["workspace_states"][name]["state"], renorm_activity.ACTIVE)
         self.assertTrue(report["workspace_states"][name]["terminals"])
         tmux.close()
@@ -594,7 +660,7 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual((row["status"], row["active"]), ("Closed", False))
 
     def test_workspace_listing_tracks_live_dead_and_unknown_persistent_terminals(self):
-        app = self.app()
+        app = self.app(MANAGED=True)
         app.zellij_env = lambda make=True: {"ZELLIJ_SOCKET_DIR": str(self.sockets)}
         app.tool_command = lambda name: (_ for _ in ()).throw(AssertionError(name))
         name, path = self.workspace("closed-terminal")
@@ -602,16 +668,27 @@ class ActivityTests(unittest.TestCase):
         self.write_index({name: {"path": str(path), "closed": True}},
                          {identifier: self.terminal_record(name)})
         manager = renorm_manage.Manager(app)
-        row = {item["id"]: item for item in manager.workspaces(all=True)}[name]
+        with patch.object(renorm_activity, "_linux_scopes",
+                          return_value=(set(), set(), False, False)):
+            row = {item["id"]: item for item in manager.workspaces(all=True)}[name]
         self.assertEqual((row["status"], row["active"], row["tasks"]),
                          ("Closed", False, "persistent terminals unavailable"))
         tmux = self.bind_socket(self.sockets / "tmux")
-        row = {item["id"]: item for item in manager.workspaces(all=True)}[name]
+        with patch.object(renorm_activity, "_linux_scopes",
+                          return_value=(set(), set(), True, False)):
+            row = {item["id"]: item for item in manager.workspaces(all=True)}[name]
+        self.assertEqual((row["status"], row["active"], row["tasks"]),
+                         ("Closed", False, "persistent terminals unavailable"))
+        with patch.object(renorm_activity, "_linux_scopes",
+                          return_value=(set(), {identifier}, True, False)):
+            row = {item["id"]: item for item in manager.workspaces(all=True)}[name]
         self.assertEqual((row["status"], row["active"], row["tasks"]),
                          ("Closed", True, "1 persistent terminal"))
         tmux.close()
         (self.sockets / "tmux").unlink()
-        row = {item["id"]: item for item in manager.workspaces(all=True)}[name]
+        with patch.object(renorm_activity, "_linux_scopes",
+                          return_value=(set(), set(), False, False)):
+            row = {item["id"]: item for item in manager.workspaces(all=True)}[name]
         self.assertEqual((row["status"], row["active"], row["tasks"]),
                          ("Closed", False, "persistent terminals unavailable"))
 

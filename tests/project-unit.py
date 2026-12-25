@@ -34,6 +34,26 @@ import renorm_title
 from renorm_client import TitleFilter
 
 
+def serve_zellij(test, path, session):
+    child = subprocess.Popen(
+        [sys.executable, "-B", "-c", "import time; time.sleep(60)",
+         "--server", str(path)],
+        env=dict(os.environ, ZELLIJ_SESSION_NAME=session),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def stop():
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+
+    test.addCleanup(stop)
+    return child
+
+
 class ShortcutTests(unittest.TestCase):
     def setUp(self):
         self.data = renorm_keys.registry(ROOT)
@@ -469,8 +489,12 @@ class WorkspaceRuntimeTests(unittest.TestCase):
         names = self.names
         contract = self.sockets / "contract_version_1"
         contract.mkdir(mode=0o700)
-        detached = self.socket(contract / names["detached"])
-        attached = self.socket(contract / names["attached"])
+        detached_path = contract / names["detached"]
+        attached_path = contract / names["attached"]
+        detached = self.socket(detached_path)
+        attached = self.socket(attached_path)
+        serve_zellij(self, detached_path, names["detached"])
+        serve_zellij(self, attached_path, names["attached"])
         client = self.sockets / "clients" / ("a" * 32)
         client.mkdir(parents=True, mode=0o700)
         identity = process_state.process(os.getpid())
@@ -498,7 +522,9 @@ class WorkspaceRuntimeTests(unittest.TestCase):
         name = self.names["unknown"]
         contract = self.sockets / "contract_version_1"
         contract.mkdir(mode=0o700)
-        live = self.socket(contract / name)
+        path = contract / name
+        live = self.socket(path)
+        serve_zellij(self, path, name)
         client = self.sockets / "clients" / ("b" * 32)
         client.mkdir(mode=0o700, parents=True)
         (client / "client.json").write_text("{broken")
@@ -522,12 +548,24 @@ class WorkspaceRuntimeTests(unittest.TestCase):
             data["terminals"][identifier] = {"workspace": name, "name": "term",
                                              "default_name": "term", "name_auto": True, "created": 1}
         live = self.socket(self.sockets / "tmux")
-        rows = {row["id"]: row for row in self.manager.workspaces(all=True)}
+        with patch.object(self.manager.app.host, "MANAGED", True), \
+                patch("renorm_activity._linux_scopes",
+                      return_value=(set(), set(), True, False)):
+            rows = {row["id"]: row for row in self.manager.workspaces(all=True)}
+        self.assertEqual((rows[name]["status"], rows[name]["active"], rows[name]["tasks"]),
+                         ("Closed", False, "persistent terminals unavailable"))
+        with patch.object(self.manager.app.host, "MANAGED", True), \
+                patch("renorm_activity._linux_scopes",
+                      return_value=(set(), {identifier}, True, False)):
+            rows = {row["id"]: row for row in self.manager.workspaces(all=True)}
         self.assertEqual((rows[name]["status"], rows[name]["active"], rows[name]["tasks"]),
                          ("Closed", True, "1 persistent terminal"))
         live.close()
         (self.sockets / "tmux").unlink()
-        rows = {row["id"]: row for row in self.manager.workspaces(all=True)}
+        with patch.object(self.manager.app.host, "MANAGED", True), \
+                patch("renorm_activity._linux_scopes",
+                      return_value=(set(), set(), False, False)):
+            rows = {row["id"]: row for row in self.manager.workspaces(all=True)}
         self.assertEqual((rows[name]["status"], rows[name]["active"], rows[name]["tasks"]),
                          ("Closed", False, "persistent terminals unavailable"))
 
@@ -1247,6 +1285,7 @@ class ProjectTests(unittest.TestCase):
         listener.bind(str(path))
         listener.listen(8)
         self.addCleanup(listener.close)
+        serve_zellij(self, path, name)
         return path
 
     def sleep_child(self):

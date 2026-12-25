@@ -48,6 +48,26 @@ def load_app():
     return module
 
 
+def serve_zellij(test, path, session):
+    child = subprocess.Popen(
+        [sys.executable, "-B", "-c", "import time; time.sleep(60)",
+         "--server", str(path)],
+        env=dict(os.environ, ZELLIJ_SESSION_NAME=session),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def stop():
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+
+    test.addCleanup(stop)
+    return child
+
+
 class FakeManager:
     def __init__(self, base):
         self.socket = base / "run/zellij/tmux"
@@ -1063,6 +1083,7 @@ class MaintenanceTests(unittest.TestCase):
             listener.bind(str(path))
             listener.listen(8)
             listeners.append(listener)
+            serve_zellij(self, path, name)
         self.addCleanup(lambda: [listener.close() for listener in listeners])
         self.manager.store.mkdir(parents=True, mode=0o700, exist_ok=True)
         (self.manager.store / "index.json").write_text(json.dumps({
@@ -1499,10 +1520,22 @@ class MaintenanceTests(unittest.TestCase):
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(root / name))
         listener.listen(32)
+        child = subprocess.Popen(
+            [sys.executable, "-B", "-c", "import time; time.sleep(60)",
+             "--server", str(root / name)],
+            env=dict(os.environ, ZELLIJ_SESSION_NAME=name),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.app.zellij_env = lambda make=True: {"ZELLIJ_SOCKET_DIR": str(socket_root)}
         try:
             yield
         finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
             listener.close()
             self.app.RUNTIME = original_runtime
             self.app.zellij_env = original_env

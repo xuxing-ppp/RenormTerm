@@ -1120,6 +1120,11 @@ def _activity_independent_probe():
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(contract / workspace))
         listener.listen(8)
+        server = subprocess.Popen(
+            [sys.executable, "-B", "-c", "import time; time.sleep(60)",
+             "--server", str(contract / workspace)],
+            env=dict(os.environ, ZELLIJ_SESSION_NAME=workspace),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         tools = Path(folder) / "tools"
         tools.mkdir()
         marker = Path(folder) / "tool-executed"
@@ -1193,6 +1198,13 @@ print(json.dumps({"status": report["status"], "sessions": report["sessions"],
                                   layout.cache, layout.home) if path.exists()}
         finally:
             listener.close()
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
         if listing.returncode != 0:
             return False, f"renorm ls failed without Core tools: {listing.stderr[:240]}"
         lines = [line.split("\t") for line in listing.stdout.splitlines()]
@@ -1457,13 +1469,15 @@ def _activity_closed_ui_terminal_probe():
             unrelated.bind(str(unrelated_dir / "tmux"))
             unrelated.listen(8)
             try:
-                report = renorm_activity.activity(app)
-                if (report["status"] != "active" or report["sessions"]
-                        or "term" not in report["terminals"]
-                        or report["unknown"] or not renorm_activity.blocks(report)):
-                    return False, f"live private terminal with closed UI not classified: {report}"
-                manager = renorm_manage.Manager(app)
-                rows = {row["id"]: row for row in manager.workspaces(all=True)}
+                with patch("renorm_activity._linux_scopes",
+                           return_value=(set(), {identifier}, True, False)):
+                    report = renorm_activity.activity(app)
+                    if (report["status"] != "active" or report["sessions"]
+                            or "term" not in report["terminals"]
+                            or report["unknown"] or not renorm_activity.blocks(report)):
+                        return False, f"live private terminal with closed UI not classified: {report}"
+                    manager = renorm_manage.Manager(app)
+                    rows = {row["id"]: row for row in manager.workspaces(all=True)}
                 if ((rows[workspace]["status"], rows[workspace]["active"], rows[workspace]["tasks"])
                         != ("Closed", True, "1 persistent terminal")):
                     return False, f"renorm ls did not share terminal activity: {rows[workspace]}"
@@ -1471,11 +1485,13 @@ def _activity_closed_ui_terminal_probe():
                 (sockets / "tmux").unlink()
                 if owner is not None:
                     owner.unlink()
-                report = renorm_activity.activity(app)
-                if (report["status"] != "inactive" or report["terminals"]
-                        or report["unknown"] or renorm_activity.blocks(report)):
-                    return False, f"exited owned terminal or unrelated tmux blocked: {report}"
-                rows = {row["id"]: row for row in manager.workspaces(all=True)}
+                with patch("renorm_activity._linux_scopes",
+                           return_value=(set(), set(), False, False)):
+                    report = renorm_activity.activity(app)
+                    if (report["status"] != "inactive" or report["terminals"]
+                            or report["unknown"] or renorm_activity.blocks(report)):
+                        return False, f"exited owned terminal or unrelated tmux blocked: {report}"
+                    rows = {row["id"]: row for row in manager.workspaces(all=True)}
                 if ((rows[workspace]["status"], rows[workspace]["active"],
                      rows[workspace]["tasks"])
                         != ("Closed", False, "persistent terminals unavailable")):
@@ -1553,6 +1569,11 @@ def _activity_readonly_manager_probe():
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(contract / workspace))
         listener.listen(8)
+        server = subprocess.Popen(
+            [sys.executable, "-B", "-c", "import time; time.sleep(60)",
+             "--server", str(contract / workspace)],
+            env=dict(os.environ, ZELLIJ_SESSION_NAME=workspace),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         identity = renorm_process.process(os.getpid())
         (store / "manager.json").write_text(json.dumps({
             "version": 1, "pid": os.getpid(), "started": time.time(),
@@ -1581,6 +1602,13 @@ def _activity_readonly_manager_probe():
             after = {str(path): isolation.tree_snapshot(path) for path in roots if path.exists()}
         finally:
             listener.close()
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
         if status_query.returncode != 0:
             return False, f"read-only query failed while work was active: {status_query.stderr[:240]}"
         if list_query.returncode != 0:

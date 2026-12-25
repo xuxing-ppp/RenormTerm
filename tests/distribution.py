@@ -2523,12 +2523,26 @@ esac
         listener.bind(str(socket_path))
         listener.listen(4)
         self.addCleanup(listener.close)
+        server = subprocess.Popen(
+            [sys.executable, "-B", "-c", "import time; time.sleep(60)",
+             "--server", str(socket_path)],
+            env=dict(os.environ, ZELLIJ_SESSION_NAME="renormterm-active"),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         before = self.persistent_snapshot(env)
-        active = self.run_active_cli(
-            env, "manage", "upgrade", "--archive", str(candidate_archive), "--dry-run")
-        self.assertNotEqual(active.returncode, 0)
-        self.assertIn("sessions: renormterm-active", active.stdout + active.stderr)
-        self.assertEqual(self.persistent_snapshot(env), before)
+        try:
+            active = self.run_active_cli(
+                env, "manage", "upgrade", "--archive", str(candidate_archive), "--dry-run")
+            self.assertNotEqual(active.returncode, 0)
+            self.assertIn("sessions: renormterm-active", active.stdout + active.stderr)
+            self.assertEqual(self.persistent_snapshot(env), before)
+        finally:
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
 
         listener.close()
         socket_path.unlink()

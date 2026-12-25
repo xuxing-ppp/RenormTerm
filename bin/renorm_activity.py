@@ -245,6 +245,123 @@ def _session_endpoint_live(path):
         return None
 
 
+def _zellij_server_names(socket_root):
+    """Return socket-path -> session-name mappings from live server processes."""
+    if getattr(renorm_platform, "DARWIN", False):
+        return _darwin_zellij_server_names(socket_root)
+    return _linux_zellij_server_names(socket_root)
+
+
+def _linux_zellij_server_names(socket_root):
+    names, errors = {}, {}
+    root = os.path.normpath(str(socket_root))
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError as error:
+        return None, f"zellij server processes are unreadable: /proc: {error}"
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            arguments = (entry / "cmdline").read_bytes().split(b"\0")
+        except (FileNotFoundError, ProcessLookupError, NotADirectoryError):
+            continue
+        except OSError:
+            continue
+        paths = []
+        for index, value in enumerate(arguments[:-1]):
+            if value != b"--server":
+                continue
+            path = os.path.normpath(os.fsdecode(arguments[index + 1]))
+            if path.startswith(root + os.sep):
+                paths.append(path)
+        if not paths:
+            continue
+        try:
+            environ = (entry / "environ").read_bytes().split(b"\0")
+        except (FileNotFoundError, ProcessLookupError, NotADirectoryError):
+            continue
+        except OSError as error:
+            for path in paths:
+                errors.setdefault(
+                    path, f"zellij server environment is unreadable: "
+                          f"/proc/{entry.name}/environ: {error}")
+            continue
+        session = None
+        for item in environ:
+            if item.startswith(b"ZELLIJ_SESSION_NAME="):
+                try:
+                    session = item.split(b"=", 1)[1].decode("utf-8")
+                except UnicodeError:
+                    session = None
+                break
+        if not session or any(char in session for char in ("\0", "\n", "\r")):
+            for path in paths:
+                errors.setdefault(
+                    path, f"zellij server session name is unavailable: "
+                          f"/proc/{entry.name}/environ")
+            continue
+        for path in paths:
+            previous = names.get(path)
+            if previous is None:
+                names[path] = session
+            elif previous != session:
+                errors.setdefault(
+                    path, f"conflicting Zellij session names for {path}: "
+                          f"{previous}, {session}")
+    return names, errors
+
+
+def _darwin_zellij_server_names(socket_root):
+    names, errors = {}, {}
+    root = os.path.normpath(str(socket_root))
+    try:
+        listing = sp.run(
+            ["/bin/ps", "-axww", "-o", "pid=,command="],
+            capture_output=True, text=True, timeout=15, env=dict(os.environ, LC_ALL="C"))
+    except (OSError, sp.SubprocessError) as error:
+        return None, f"zellij server processes are unreadable: /bin/ps: {error}"
+    if listing.returncode:
+        return None, f"zellij server processes are unreadable: /bin/ps: {listing.stderr.strip()}"
+    matches = []
+    for line in listing.stdout.splitlines():
+        pid, separator, command = line.strip().partition(" ")
+        if not separator or not pid.isdigit():
+            continue
+        arguments = command.split()
+        for index, value in enumerate(arguments[:-1]):
+            if value != "--server":
+                continue
+            path = os.path.normpath(arguments[index + 1])
+            if path.startswith(root + os.sep):
+                matches.append((pid, path))
+    for pid, path in matches:
+        try:
+            result = sp.run(
+                ["/bin/ps", "eww", "-p", pid, "-o", "command="],
+                capture_output=True, text=True, timeout=15, env=dict(os.environ, LC_ALL="C"))
+        except (OSError, sp.SubprocessError) as error:
+            errors.setdefault(path, f"zellij server environment is unreadable: /bin/ps: {error}")
+            continue
+        if result.returncode:
+            errors.setdefault(
+                path, f"zellij server environment is unreadable: "
+                      f"/bin/ps -p {pid}: {result.stderr.strip()}")
+            continue
+        match = re.search(r"(?:^|\s)ZELLIJ_SESSION_NAME=([^\s]+)", result.stdout)
+        if not match:
+            errors.setdefault(path, f"zellij server session name is unavailable: /bin/ps -p {pid}")
+            continue
+        session = match.group(1)
+        previous = names.get(path)
+        if previous is None:
+            names[path] = session
+        elif previous != session:
+            errors.setdefault(
+                path, f"conflicting Zellij session names for {path}: {previous}, {session}")
+    return names, errors
+
+
 def _zellij_activity(socket_root, reasons):
     """Return (session states, unverifiable) from direct Zellij sockets."""
     if socket_root is None:
@@ -264,7 +381,7 @@ def _zellij_activity(socket_root, reasons):
     except OSError as error:
         reasons.append(f"zellij socket directory is unreadable: {socket_root}: {error}")
         return {}, True
-    directories, unverifiable = [socket_root], False
+    directories, unverifiable = [], False
     for entry in entries:
         if not entry.name.startswith("contract_version_"):
             continue
@@ -281,8 +398,7 @@ def _zellij_activity(socket_root, reasons):
             unverifiable = True
             continue
         directories.append(entry)
-    states = {}
-    exclude = socket_root / "tmux"
+    live = []
     for directory in directories:
         try:
             children = list(directory.iterdir())
@@ -293,8 +409,6 @@ def _zellij_activity(socket_root, reasons):
             unverifiable = True
             continue
         for path in children:
-            if path == exclude:
-                continue
             if path.name in _ZELLIJ_INFRASTRUCTURE or path.name.startswith("."):
                 continue
             try:
@@ -307,15 +421,31 @@ def _zellij_activity(socket_root, reasons):
                 continue
             if not stat.S_ISSOCK(info.st_mode):
                 continue
-            live = _session_endpoint_live(path)
-            if live is None:
+            state = _session_endpoint_live(path)
+            if state is None:
                 reasons.append(f"zellij session socket cannot be verified: {path}")
-                if states.get(path.name) != ACTIVE:
-                    states[path.name] = UNKNOWN
-            elif live:
-                states[path.name] = ACTIVE
-            else:
-                states.setdefault(path.name, INACTIVE)
+                unverifiable = True
+            elif state:
+                live.append(path)
+    if not live:
+        return {}, unverifiable
+    names, errors = _zellij_server_names(socket_root)
+    if names is None:
+        reasons.append(errors)
+        return {}, True
+    states = {}
+    for path in live:
+        key = os.path.normpath(str(path))
+        if key in errors:
+            reasons.append(errors[key])
+            unverifiable = True
+            continue
+        session = names.get(key)
+        if session:
+            states[session] = ACTIVE
+        elif re.fullmatch(r"[0-9a-f]{12}", path.name):
+            reasons.append(f"zellij session name cannot be verified for socket: {path}")
+            unverifiable = True
     return states, unverifiable
 
 
@@ -455,12 +585,7 @@ def _terminal_evidence(index, socket_root, host, scope_terminals,
             record = records.get(identifier)
             add(_terminal_label(records, identifier), record.get("workspace") if record else None)
     elif backend_active:
-        if records:
-            for identifier in sorted(records):
-                record = records[identifier]
-                add(_terminal_label(records, identifier), record.get("workspace"))
-        else:
-            add("private backend")
+        add("private backend")
     return {"active": backend_active or bool(live_ids), "labels": labels,
             "by_workspace": by_workspace, "unknown": unknown}
 
