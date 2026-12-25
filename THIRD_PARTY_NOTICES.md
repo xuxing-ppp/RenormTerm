@@ -19,20 +19,19 @@ its starter, kickstart.nvim, and Zellij examples. The Neovim configuration
 uses lazy.nvim's public setup API. The popup uses `zellij-tile`, which is
 compiled into the WASM and credited in its notices.
 
-## Vendored Unicode libraries
+## Vendored Unicode library
 
-Terminal Unicode grapheme segmentation and display widths are vendored as
-pure-Python source and embedded data under `bin/vendor/`, with fixed upstream
-artifacts and licenses recorded in [the vendor notices](bin/vendor/README.md).
-The files ship in release archives; nothing is downloaded or installed at build
-or run time.
+Terminal Unicode grapheme segmentation and display widths are provided by the
+pure-Python `wcwidth` library vendored with its embedded data under
+`bin/vendor/`, with the fixed upstream artifact and license recorded in
+[the vendor notices](bin/vendor/README.md). Its files ship in release archives;
+nothing is downloaded or installed at build or run time.
 
 | Library | Version | Unicode data | Main upstream terms and source |
 | --- | --- | --- | --- |
-| uniseg | 0.10.1 | 16.0.0 | MIT, copyright (c) 2013-2024 Masaaki Shibata. [Source distribution](https://pypi.org/project/uniseg/0.10.1/) |
 | wcwidth | 0.9.6 | 18.0.0 | MIT, copyright (c) 2014 Jeff Quast; includes the Markus Kuhn permissive notice. [Pure-Python wheel](https://pypi.org/project/wcwidth/0.9.6/) |
 
-Their license files are retained beside the source. The Unicode data tables are
+Its license file is retained beside the source. The Unicode data tables are
 derived from the Unicode Character Database and distributed under the
 [Unicode License V3](bin/vendor/UNICODE-LICENSE.txt), copyright © 1991-2026
 Unicode, Inc., with the full notice in the vendor directory.

@@ -44,7 +44,8 @@ SAMPLES = {
         [2],
     ),
     "keycap": ("1\ufe0f\u20e3", ["1\ufe0f\u20e3"], [2]),
-    "keycap_no_vs": ("1\u20e3", ["1\u20e3"], [2]),
+    "keycap_no_vs": ("1\u20e3", ["1\u20e3"], [1]),
+    "variation15_wide": ("\u231a\ufe0e", ["\u231a\ufe0e"], [1]),
     "flag": ("\U0001f1e8\U0001f1f3", ["\U0001f1e8\U0001f1f3"], [2]),
     "two_flags": (
         "\U0001f1e8\U0001f1f3\U0001f1fa\U0001f1f8",
@@ -56,8 +57,8 @@ SAMPLES = {
         ["\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"],
         [2],
     ),
-    "devanagari_conjunct": ("\u0915\u094d\u0937", ["\u0915\u094d\u0937"], [1]),
-    "thai": ("\u0e01\u0e33", ["\u0e01\u0e33"], [1]),
+    "devanagari_conjunct": ("\u0915\u094d\u0937", ["\u0915\u094d\u0937"], [2]),
+    "thai": ("\u0e01\u0e33", ["\u0e01\u0e33"], [2]),
     "hangul_jamo": ("\u1100\u1161", ["\u1100\u1161"], [2]),
     "controls": ("A\tB\nC\x7f", ["A", "\t", "B", "\n", "C", "\x7f"], [1, 0, 1, 0, 1, 0]),
     "zero_width": ("a\u200bb", ["a", "\u200b", "b"], [1, 0, 1]),
@@ -86,6 +87,19 @@ def _suffixes(clusters):
 
 
 class GraphemeAndWidthTests(unittest.TestCase):
+    @staticmethod
+    def expected_record():
+        record = json.loads((ROOT / "tests/refactor-display-baseline.json").read_text())
+        corrections = json.loads(
+            (ROOT / "tests/refactor-display-corrections.json").read_text()
+        )["corrections"]
+        for name, fields in corrections.get("samples", {}).items():
+            record["samples"][name].update(fields)
+        for name, widths in corrections.get("clip_wrap", {}).items():
+            for width_text, expected in widths.items():
+                record["clip_wrap"][name][width_text] = expected
+        return record
+
     def test_expected_graphemes_and_widths(self):
         for name, (text, expected_clusters, expected_widths) in SAMPLES.items():
             with self.subTest(name=name):
@@ -100,8 +114,15 @@ class GraphemeAndWidthTests(unittest.TestCase):
         self.assertEqual(list(graphemes("")), [])
         self.assertEqual(display_width(""), 0)
 
-    def test_frozen_display_baseline_matches(self):
-        record = json.loads((ROOT / "tests/refactor-display-baseline.json").read_text())
+    def test_wcwidth_cluster_rules_replace_manual_overrides(self):
+        self.assertEqual(cluster_width("\ufe0f"), 0)
+        self.assertEqual(cluster_width("\u20e3"), 0)
+        self.assertEqual(display_width("a\ufe0f"), 1)
+        self.assertEqual(display_width("a\u20e3"), 1)
+        self.assertEqual(display_width("\u231a\ufe0e"), 1)
+
+    def test_historical_display_baseline_with_step2_corrections(self):
+        record = self.expected_record()
         for name, expected in record["samples"].items():
             text = expected["text"]
             clusters = list(graphemes(text))
@@ -292,23 +313,22 @@ class EditingTests(unittest.TestCase):
 
 class SelfContainedTests(unittest.TestCase):
     def test_licenses_versions_and_release_manifest(self):
-        import uniseg
         import wcwidth
 
-        self.assertEqual(uniseg.unidata_version, "16.0.0")
         self.assertEqual(wcwidth.__version__, "0.9.6")
-        for module in (uniseg, wcwidth):
-            path = Path(module.__file__).resolve()
-            self.assertTrue(path.is_relative_to(ROOT / "bin/vendor"), path)
+        self.assertTrue(hasattr(wcwidth, "iter_graphemes"))
+        self.assertTrue(hasattr(wcwidth, "width"))
+        path = Path(wcwidth.__file__).resolve()
+        self.assertTrue(path.is_relative_to(ROOT / "bin/vendor"), path)
         vendor = ROOT / "bin/vendor"
-        self.assertIn("Masaaki Shibata", (vendor / "uniseg/LICENSE").read_text())
+        self.assertFalse((vendor / "uniseg").exists())
         wcwidth_license = (vendor / "wcwidth/LICENSE").read_text()
         self.assertIn("Jeff Quast", wcwidth_license)
         self.assertIn("Markus Kuhn", wcwidth_license)
         self.assertIn("UNICODE LICENSE V3", (vendor / "UNICODE-LICENSE.txt").read_text())
         readme = (vendor / "README.md").read_text()
-        self.assertIn("uniseg-0.10.1.tar.gz", readme)
         self.assertIn("wcwidth-0.9.6-py3-none-any.whl", readme)
+        self.assertNotIn("uniseg", readme.lower())
         listed = set((ROOT / "scripts/release-files.txt").read_text().splitlines())
         for path in vendor.rglob("*"):
             if not path.is_file() or path.name == ".DS_Store" or "__pycache__" in path.parts:
@@ -316,8 +336,9 @@ class SelfContainedTests(unittest.TestCase):
             relative = path.relative_to(ROOT).as_posix()
             self.assertIn(relative, listed)
         for required in ("bin/vendor/README.md", "bin/vendor/UNICODE-LICENSE.txt",
-                         "bin/vendor/uniseg/LICENSE", "bin/vendor/wcwidth/LICENSE"):
+                         "bin/vendor/wcwidth/LICENSE"):
             self.assertIn(required, listed)
+        self.assertFalse(any("uniseg" in entry for entry in listed))
 
     def test_display_imports_only_stdlib_and_vendored_data(self):
         script = r"""
@@ -341,10 +362,9 @@ socket.socket = no_network
 sys.path.insert(0, str(root / "bin"))
 import renorm_display as display
 assert Path(display.__file__).resolve().is_relative_to(root)
-for name in ("uniseg", "wcwidth"):
-    path = Path(sys.modules[name].__file__).resolve()
-    assert path.is_relative_to(root / "bin/vendor"), (name, path)
-assert sys.modules["uniseg"].unidata_version == "16.0.0"
+path = Path(sys.modules["wcwidth"].__file__).resolve()
+assert path.is_relative_to(root / "bin/vendor"), path
+assert "uniseg" not in sys.modules
 assert sys.modules["wcwidth"].__version__ == "0.9.6"
 assert "ctypes" not in sys.modules
 assert display.display_width("中文e\u0301👩🏽‍💻1️⃣🇨🇳") == 11
@@ -368,21 +388,28 @@ print("SELF-CONTAINED OK")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("SELF-CONTAINED OK", result.stdout)
 
-    def test_system_utf8proc_dependency_is_removed(self):
+    def test_removed_display_dependencies_are_absent(self):
         self.assertFalse(hasattr(renorm_platform, "utf8proc"))
-        for relative in (
-            "bin/renorm_display.py",
-            "bin/renorm_platform.py",
-            "bin/renorm_deps.py",
-            "deps/apt.txt",
-            "docs/development.md",
-            "docs/installation.md",
-            ".github/workflows/platform.yml",
-            ".github/workflows/release.yml",
-            "THIRD_PARTY_NOTICES.md",
-        ):
-            self.assertNotIn("utf8proc", (ROOT / relative).read_text().lower(), relative)
-        self.assertNotIn("utf8proc", (ROOT / "scripts/release-files.txt").read_text())
+        for removed in ("utf8proc", "uniseg"):
+            for relative in (
+                "bin/renorm_display.py",
+                "bin/renorm_prompt.py",
+                "bin/renorm_platform.py",
+                "bin/renorm_deps.py",
+                "deps/apt.txt",
+                "docs/development.md",
+                "docs/installation.md",
+                ".github/workflows/platform.yml",
+                ".github/workflows/release.yml",
+                "THIRD_PARTY_NOTICES.md",
+                "bin/vendor/README.md",
+            ):
+                self.assertNotIn(
+                    removed, (ROOT / relative).read_text().lower(), relative
+                )
+            self.assertNotIn(
+                removed, (ROOT / "scripts/release-files.txt").read_text().lower()
+            )
 
     def test_dependencies_do_not_declare_display_system_library(self):
         app = SimpleNamespace(

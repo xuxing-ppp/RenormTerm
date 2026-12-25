@@ -118,12 +118,25 @@ esac
     return path
 
 
+def _display_expectations():
+    record = json.loads((ROOT / "tests/refactor-display-baseline.json").read_text())
+    corrections = json.loads(
+        (ROOT / "tests/refactor-display-corrections.json").read_text()
+    )["corrections"]
+    for name, fields in corrections.get("samples", {}).items():
+        record["samples"][name].update(fields)
+    for name, widths in corrections.get("clip_wrap", {}).items():
+        for width_text, expected in widths.items():
+            record["clip_wrap"][name][width_text] = expected
+    return record
+
+
 def _display_probe():
     import contextlib
 
     import renorm_display as display
 
-    record = json.loads((ROOT / "tests/refactor-display-baseline.json").read_text())
+    record = _display_expectations()
     problems = []
     for name, expected in record["samples"].items():
         text = expected["text"]
@@ -186,10 +199,15 @@ def _display_probe():
             problems.append(f"table[{width}] differs")
     if problems:
         return False, f"{len(problems)} display differences; first: {problems[0]}"
+    corrections = json.loads(
+        (ROOT / "tests/refactor-display-corrections.json").read_text()
+    )["corrections"]
     return True, (
         f"{len(record['samples'])} grapheme/width samples, "
         f"{len(record['clip_wrap'])} clip/wrap cases, "
-        f"{len(record['tables'])} tables match frozen baseline"
+        f"{len(record['tables'])} tables match historical baseline "
+        f"with {len(corrections.get('samples', {}))} sample and "
+        f"{len(corrections.get('clip_wrap', {}))} clip/wrap correction groups"
     )
 
 
@@ -207,14 +225,15 @@ def _unicode_grapheme_probe():
         "family": ("\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466",
                    ["\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466"], [2]),
         "keycap": ("1\ufe0f\u20e3", ["1\ufe0f\u20e3"], [2]),
-        "keycap_no_vs": ("1\u20e3", ["1\u20e3"], [2]),
+        "keycap_no_vs": ("1\u20e3", ["1\u20e3"], [1]),
         "flags": ("\U0001f1e8\U0001f1f3\U0001f1fa\U0001f1f8",
                   ["\U0001f1e8\U0001f1f3", "\U0001f1fa\U0001f1f8"], [2, 2]),
         "subdivision_flag": (
             "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f",
             ["\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"], [2],
         ),
-        "indic_conjunct": ("\u0915\u094d\u0937", ["\u0915\u094d\u0937"], [1]),
+        "indic_conjunct": ("\u0915\u094d\u0937", ["\u0915\u094d\u0937"], [2]),
+        "thai": ("\u0e01\u0e33", ["\u0e01\u0e33"], [2]),
         "hangul": ("\u1100\u1161", ["\u1100\u1161"], [2]),
         "controls": ("A\tB\nC\x7f", ["A", "\t", "B", "\n", "C", "\x7f"],
                      [1, 0, 1, 0, 1, 0]),
@@ -388,10 +407,9 @@ def no_network(*_args, **_kwargs):
 socket.socket = no_network
 sys.path.insert(0, str(root / "bin"))
 import renorm_display as display
-for name in ("uniseg", "wcwidth"):
-    path = Path(sys.modules[name].__file__).resolve()
-    assert path.is_relative_to(root / "bin/vendor"), (name, path)
-assert sys.modules["uniseg"].unidata_version == "16.0.0"
+path = Path(sys.modules["wcwidth"].__file__).resolve()
+assert path.is_relative_to(root / "bin/vendor"), path
+assert "uniseg" not in sys.modules
 assert sys.modules["wcwidth"].__version__ == "0.9.6"
 assert "ctypes" not in sys.modules
 assert display.display_width("中文e\u0301👩🏽‍💻1️⃣🇨🇳") == 11
@@ -419,16 +437,21 @@ print("OK")
         if relative not in listed:
             return False, f"release manifest is missing {relative}"
     for relative in ("bin/vendor/README.md", "bin/vendor/UNICODE-LICENSE.txt",
-                     "bin/vendor/uniseg/LICENSE", "bin/vendor/wcwidth/LICENSE"):
+                     "bin/vendor/wcwidth/LICENSE"):
         if relative not in listed:
             return False, f"release manifest is missing {relative}"
-    for relative in ("bin/renorm_display.py", "bin/renorm_platform.py", "bin/renorm_deps.py",
-                     "deps/apt.txt", "docs/development.md", "docs/installation.md",
-                     ".github/workflows/platform.yml", ".github/workflows/release.yml",
-                     "THIRD_PARTY_NOTICES.md"):
-        if "utf8proc" in (ROOT / relative).read_text().lower():
-            return False, f"system utf8proc reference remains in {relative}"
-    return True, "vendored Unicode imports, data, licenses and release manifest verified without ctypes or network"
+    if any("uniseg" in entry for entry in listed):
+        return False, "removed uniseg file remains in release manifest"
+    for relative in ("bin/renorm_display.py", "bin/renorm_prompt.py", "bin/renorm_platform.py",
+                     "bin/renorm_deps.py", "deps/apt.txt", "docs/development.md",
+                     "docs/installation.md", ".github/workflows/platform.yml",
+                     ".github/workflows/release.yml", "THIRD_PARTY_NOTICES.md",
+                     "bin/vendor/README.md"):
+        text = (ROOT / relative).read_text().lower()
+        for removed in ("utf8proc", "uniseg"):
+            if removed in text:
+                return False, f"removed {removed} reference remains in {relative}"
+    return True, "vendored wcwidth imports, data, licenses and release manifest verified without ctypes or network"
 
 
 def _provider_probe(selected, shared_compatible, private_healthy):
@@ -739,9 +762,10 @@ def _register_contracts():
         "BASE-DISPLAY-GOLDEN",
         "§10, §15 stage 1, §16.6",
         1,
-        "Accepted grapheme, width, clip, wrap and table behavior is frozen",
-        "The pre-refactor display baseline corpus and widths in tests/refactor-display-baseline.json",
-        "Same grapheme boundaries, cluster widths, widths, clip/tail_clip/wrap outputs and table lines",
+        "Historical display baseline is preserved with documented step-2 defect corrections",
+        "Pre-refactor display output in tests/refactor-display-baseline.json plus the confirmed corrections in tests/refactor-display-corrections.json",
+        "Unchanged grapheme/width/clip/wrap/table baseline lines still match; corrected legacy widths are recorded instead of preserved as errors",
+        evidence="Step 2 confirmed old max(charwidth) and forced keycap rules were defects: Devanagari conjunct and Thai SARA AM width 2, keycap without VS16 width 1; the historical baseline file remains untouched.",
         check=_display_probe,
     )
     add(
@@ -749,8 +773,8 @@ def _register_contracts():
         "§10, §16.6",
         2,
         "Self-contained Unicode grapheme boundaries and widths cover accepted scripts",
-        "Chinese, combining marks, variation selectors, emoji modifiers, ZWJ sequences, keycaps, flags, Indic conjuncts, Hangul and controls",
-        "Vendored segmentation and widths split clusters correctly, preserve widths, and retain every frozen display sample",
+        "Chinese, combining marks, variation selectors, emoji modifiers, ZWJ sequences, keycaps, flags, Indic conjuncts, Thai, Hangul and controls",
+        "Vendored wcwidth segmentation and cluster widths preserve common Unicode behavior and every corrected historical sample",
         check=_unicode_grapheme_probe,
     )
     add(
@@ -777,7 +801,7 @@ def _register_contracts():
         2,
         "Unicode implementation and data ship with the application without system library loading",
         "Fresh isolated import with ctypes and network blocked; frozen versions and release manifest checked",
-        "Vendored uniseg/wcwidth files, Unicode data, licenses and notices are present; no utf8proc loading or dependency remains",
+        "Vendored wcwidth files, Unicode data, licenses and notices are present; no utf8proc or uniseg loading or dependency remains",
         check=_unicode_vendor_probe,
     )
     for selected in ("shared", "private"):

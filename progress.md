@@ -1,13 +1,13 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-25（步骤 2 Unicode 自包含 macOS 实施与相关测试完成；等待 Ubuntu 专项验收）
+最后更新：2026-12-25（步骤 2 Unicode 自包含 macOS 实施、审查收尾与相关测试完成；等待 Ubuntu 专项验收）
 
 ## 当前状态
 
-- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。本次步骤 2 checkpoint 的父提交为 `f740618`，本次提交自身 hash 以 `git log -1` 为准。
-- **步骤 1：固定基线和最终契约 — 完成（2026-12-25，已通过人工审核）。** macOS 与 Ubuntu 重构前基线验收均已完成，实际结果见下文。
-- **步骤 2：Unicode 自包含 — macOS 实施与相关测试完成（2026-12-25）；等待 Ubuntu 专项验收，尚未标记完成。** `libutf8proc` 加载、探测和依赖声明已移除，Unicode 分段与宽度实现及数据随应用文件分发。
-- **未进入步骤 3，未部署至正式环境，未合并分支。** 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 2 新增的 vendor 文件、测试和文档均在本次 checkpoint 内。没有暂时停用的产品功能，也没有改写或删除步骤 1 契约；`tests/manager.py` 仅增加 Unicode 删除用例并解除对已移除系统库的测试假设。
+- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。上一条步骤 2 checkpoint 为 `341f0bf`，本次审查收尾 checkpoint 的父提交为 `341f0bf`，本次提交自身 hash 以 `git log -1` 为准。
+- **步骤 1：固定基线和最终契约 — 完成（2026-12-25，已通过人工审核）。** macOS 与 Ubuntu 重构前基线验收均已完成，实际结果见下文历史记录。
+- **步骤 2：Unicode 自包含 — macOS 实施、审查收尾与相关测试完成（2026-12-25）；等待 Ubuntu 专项验收，尚未标记完成。** `libutf8proc` 与 uniseg 已移除，仅保留随应用分发的 wcwidth 0.9.6（Unicode 18.0.0），显示分段和宽度统一使用其成熟 grapheme/宽度接口。
+- **未进入步骤 3，未部署至正式环境，未合并分支。** 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 2 的新增/删除 vendor 文件、测试和文档均在本次 checkpoint 内。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
 - 其余较早的基线、测试设施和正式环境核对记录保留在下方作为历史记录。
 
 ## 重构文档与 Git checkpoint 规则
@@ -28,66 +28,86 @@
 
 未新增依赖、未改 `scripts/release-files.txt`（测试文件不进入发行包）、未新增运行时配置或模式。
 
-## 步骤 2：Unicode 自包含（macOS 实施与测试记录，等待 Ubuntu 专项验收）
+## 步骤 2：Unicode 自包含（macOS 实施、审查收尾与验证记录，等待 Ubuntu 专项验收）
 
-### 实现范围
+### 实现范围（当前）
 
-- **随应用分发固定的纯 Python Unicode 实现及数据**：`bin/vendor/uniseg` 为 uniseg **0.10.1**（MIT，Unicode **16.0.0**，UAX #29 grapheme 分段）；`bin/vendor/wcwidth` 为 wcwidth **0.9.6** 纯 Python wheel（MIT，Unicode **18.0.0** 宽度表）。源文件未改动，保留 `uniseg/LICENSE`、`wcwidth/LICENSE`（含 Markus Kuhn 声明）；`bin/vendor/UNICODE-LICENSE.txt` 保存 Unicode License V3；`bin/vendor/README.md` 固定来源 URL、版本、Unicode 数据版本及上游制品 SHA-256。全部 71 个 vendor 文件（含 `README.md`、Unicode 许可证与两个上游 `LICENSE`，不含忽略的 `.DS_Store`）已列入 `scripts/release-files.txt`，当前清单共 163 项。
-- **显示实现**：`bin/renorm_display.py` 删除 `ctypes`、`renorm_platform.utf8proc` 和内部 `unicode_width()`，使用应用内 `uniseg.graphemecluster.grapheme_clusters` 与 `wcwidth.wcwidth`；保留 `graphemes`、`cluster_width`、`display_width`、`clip`、`tail_clip`、`wrap`、`table`、`compact` 等现有展示接口。保留 VS16/keycap/区域指示符的 2 列规则，控制字符宽度钳为 0；修复 `clip`/`wrap` 在宽度 ≤0 时可能输出宽于目标的问题（返回空串）。
-- **可编辑 Unicode 输入**：`renorm_prompt.printable_input` 允许可打印字符及粘贴/输入中的 ZWJ、变体选择、emoji tag、组合/前置扩展字符，拒绝控制字符；`Search` 继续按 grapheme 删除、移动光标和定位命中；`renorm_manager_ui` 包搜索退格改为删除完整 grapheme cluster，并接受这些簇内字符。`renorm_prompt.read_paste` 不再丢失 ZWJ/tag 字符。
-- **移除系统依赖残留**：删除 `renorm_platform.utf8proc()`；`renorm_deps.Dependencies` 不再声明 `utf8proc` 库或 Homebrew 映射；`deps/apt.txt` 删除 `libutf8proc3`；`platform.yml`、`release.yml` 删除安装测试显示库步骤；`docs/development.md`、`docs/installation.md` 和 `THIRD_PARTY_NOTICES.md` 更新为随制品分发说明和 vendored 许可证声明。系统上已有的 Homebrew/apt utf8proc 未修改（用户管理的 Shared 软件）。
-- **步骤 2 契约与测试**：`tests/refactor_contracts.py` 的 `ENABLED_STEPS` 更新为 `{1, 2}`，新增 4 条可执行步骤 2 契约（共 19 条必需、90 条登记）：`UNI-GRAPHEME-WIDTH`、`UNI-CLIP-WRAP-CONTAINMENT`、`UNI-INPUT-CLUSTER-EDITING`、`UNI-SELF-CONTAINED-VENDOR`。新增 `tests/unicode-display.py`（14 个测试，覆盖中文/组合/emoji/ZWJ/变体选择/keycap/旗帜/控制字符/Indic conjunct/边界属性、全宽度 clip/tail_clip/wrap/表格宽度约束、grapheme 搜索编辑与光标、粘贴保留、隔离无 ctypes/网络导入、许可证和发行清单、真实 PTY+curses 终端渲染和输入）；`tests/manager.py` 新增包搜索按 grapheme 退格用例，并把诊断测试对已移除 `libraries` 的隐含依赖改为测试自身注入的 fixture library；`tests/refactor_baseline.py` 的 `SUITES` 纳入 `unicode-display`（现为 11 套件）。
+- **唯一随应用分发的 Unicode 实现**：`bin/vendor/wcwidth` 为 **wcwidth 0.9.6** 纯 Python wheel（Unicode **18.0.0**，MIT，含 Markus Kuhn 声明）。源文件未改动，保留 `bin/vendor/wcwidth/LICENSE`、`bin/vendor/UNICODE-LICENSE.txt` 和 `bin/vendor/README.md`（固定来源 URL、版本、Unicode 数据版本与 wheel SHA-256）。它同时提供 grapheme segmentation（`iter_graphemes` 等）和整簇宽度接口（`wcswidth`、`width` 等）。全部 **57** 个 vendor 文件（含三份说明/许可证，不含忽略的 `.DS_Store`）均列入 `scripts/release-files.txt`，当前清单共 **149** 项。
+- **移除 uniseg 及版本混用**：删除 `uniseg 0.10.1`（Unicode 16.0.0）的全部源码、许可证、README 声明和发行清单条目，生产代码只从 wcwidth 18.0.0 获取分段与宽度，不再存在 16/18 两套 grapheme 数据。上一条步骤 2 checkpoint `341f0bf` 的混用问题已由本次收尾修正消除，已确认的旧实现缺陷及修正记录见下。
+- **显示实现**：`bin/renorm_display.py` 的 `graphemes()` 直接调用 `wcwidth.iter_graphemes()`；`cluster_width()` 直接调用 `wcwidth.width(cluster, control_codes="ignore")`；`display_width()` 按同一分段求各簇宽度和。删除 VS16/keycap/regional indicator/`max(charwidth)` 的手写规则和单字符 `wcwidth` 调用；删除 `ctypes`/`system utf8proc` 加载。保留现有展示接口（`graphemes`、`cluster_width`、`display_width`、`clip`、`tail_clip`、`wrap`、`table`、`compact` 等）以及宽度 ≤0 的裁剪/换行保护。采用 wcwidth 默认中性策略（`ambiguous_width=1`、`term_program=False`、控制字符按 0 宽忽略），不针对特定终端增加补丁或自动切换终端修正表。
+- **可编辑 Unicode 输入**：`renorm_prompt.printable_input` 不再依赖 uniseg，允许可打印字符及 emoji 簇内 ZWJ/ZWNJ/tag 字符（U+E0020–U+E007F），拒绝控制字符；`Search` 按 wcwidth grapheme 删除、移动光标、定位命中，`read_paste` 保留簇连接字符；`renorm_manager_ui` 包搜索退格删除完整 grapheme cluster。
+- **系统依赖移除**：`renorm_platform.utf8proc()` 已删除；`renorm_deps.Dependencies` 不再声明 `utf8proc` 库或 Homebrew 映射；`deps/apt.txt` 删除 `libutf8proc3`；`platform.yml`、`release.yml` 删除安装测试显示库步骤；`docs/development.md`、`docs/installation.md`、`THIRD_PARTY_NOTICES.md` 更新为 vendored wcwidth 说明和许可证声明。未修改系统已有的 Homebrew/apt 软件。
 
-### macOS 实际测试命令与结果（2026-12-25）
+### 已确认的旧实现缺陷修正（步骤 2 收尾）
 
-Python 环境沿用隔离的 uv CPython **3.12.16**（`/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12`），所有测试加 `-B`，不访问正式用户配置/安装。
+步骤 1 的历史输出文件 `tests/refactor-display-baseline.json` **保持字节不变**（SHA-256 `35a7b549bde1805e8f1b49bf255089cee602719fce48e0ff8779d2613b34cba4`），作为历史记录保留；新增 `tests/refactor-display-corrections.json` 记录已确认的旧实现缺陷修正，步骤 2 契约和测试在历史文件之上应用该修正叠加层。确认的修正如下：
+
+| 冻结样本/场景 | 旧冻结值（旧实现缺陷） | 修正值（wcwidth 中性策略） | 原因 |
+|---|---:|---:|---|
+| `devanagari` `क्ष` | 宽度 1 | **2** | 旧 `max(charwidth)` 忽略 virama conjunct 簇；wcwidth 的整簇宽度为 2，tmux 3.8a 实测同为 2 |
+| `thai` `กำ` | 宽度 1 | **2** | 旧 `max(charwidth)` 忽略 Thai SARA AM/SpacingMark 簇；wcwidth 与 tmux 实测均为 2 |
+| `keycap_no_vs` `1⃣`（无 VS16） | 宽度 2 | **1** | 旧手写规则对任意 `\u20e3` 强制 2 过宽；wcwidth 与 tmux 实测为 1；合法 `1️⃣`（带 VS16）仍为 2 |
+| `devanagari@1` 裁剪/尾裁剪/换行 | `क्ष`（宽 1） | `…`（宽 1） | 修正为宽 2 后，目标宽度 1 无法容纳整簇，输出省略号；所有宽度下的 Devanagari clip/tail/wrap 宽度记录同步为 2 |
+
+其余冻结样本、clip/tail/wrap 输出和全部 6 组表格输出保持一致；`keycap`（带 VS16）、`variation15`/`variation16`、emoji/ZWJ、旗帜、组合字符、中文、Hangul、控制字符等常见基线继续通过。旧手写规则的错误边界同时消除：独立 `\ufe0f`/`\u20e3` 及非法 `a️`/`a⃣` 宽度为 0/1，`⌚︎` 等 VS15 宽符号按 wcwidth 文本次宽为 1；不再手工枚举 Unicode 规则。wcwidth 的默认中性结果与特定终端对非法/罕见序列的实际渲染可能存在差异（例如 tmux 对非法 `a️` 仍可能给 2 列），按计划不追求终端特定的完美排版，也不将此类差异固化进应用。
+
+### 步骤 2 契约与测试调整
+
+- `tests/refactor_contracts.py`：`ENABLED_STEPS = {1, 2}`；`BASE-DISPLAY-GOLDEN` 读取历史基线并叠加 `refactor-display-corrections.json`，验证历史输出与已记录修正；步骤 2 四条契约全部启用并可执行。`UNI-GRAPHEME-WIDTH` 更新为 17 个扩展样本（含修正后的 Devanagari/Thai/keycap no-VS 与 VS15 wide），`UNI-CLIP-WRAP-CONTAINMENT`、`UNI-INPUT-CLUSTER-EDITING`、`UNI-SELF-CONTAINED-VENDOR` 同步检查仅存在 wcwidth、无 uniseg、无 utf8proc。
+- `tests/unicode-display.py`：**15** 个测试；新增 wcwidth 规则回归（独立 VS16/keycap、非法组合、VS15 wide）和历史基线+修正叠加验证；全套覆盖常见 Unicode、grapheme 输入删除、宽度边界裁剪/换行、表格约束、隔离无 ctypes/网络导入、许可证/发行清单和真实 PTY+curses 渲染输入。
+- `tests/manager.py` 的包搜索 Unicode 删除测试与 `tests/refactor_baseline.py` 的 11 套件列表保持有效；没有暂时停用的产品功能。
+
+### macOS 实际验证命令与结果（2026-12-25，收尾修正后）
+
+Python 环境沿用隔离的 uv CPython **3.12.16**（`/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12`），所有命令加 `-B`，不访问正式用户状态。
 
 ```bash
 PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12
 "$PY" -B tests/refactor_contracts.py
 "$PY" -B tests/unicode-display.py
 "$PY" -B tests/refactor_baseline.py --timeout 300 \
-  --json <temp>/step2-full-baseline.json --log-dir <temp>/step2-full-logs
+  --json <temp>/rt-step2-final-baseline.json --log-dir <temp>/rt-step2-final-logs
 "$PY" -B tests/refactor_contracts.py --observe \
-  --json <temp>/step2-observe.json > <temp>/step2-observe.txt
+  --json <temp>/rt-step2-final-observe.json > <temp>/rt-step2-final-observe.txt
 ```
 
-- **必需契约**：`OK: 19 required contract(s) passed at steps [1, 2]`，exit **0**（步骤 1 的 15 条全部通过；步骤 2 的 4 条全部通过；`HARNESS-ISOLATION` 通过）。
-- **新 Unicode 套件**：`Ran 14 tests ... OK`，exit **0**（含真实 PTY+curses 用例，无 skip）。真实终端中向 curses `Prompt.choose` 输入的序列包含 `👩🏽‍💻`、退格、`中` 和 Enter，返回预期项目，验证了渲染/输入/簇删除链路。
-- **现有及新增 11 套件完整复跑**：`11/11 passed`，exit **0**，产品失败/错误 **0**，总耗时约 **166s**；`Ran 761`，非 skip 通过 **752**，skip **9**（与步骤 1 相同的运行时资产/环境边界，未把 skip 计为通过）：
+- **必需契约**：`OK: 19 required contract(s) passed at steps [1, 2]`，exit **0**。`BASE-DISPLAY-GOLDEN` 报告 25 个样本、10 组裁剪/换行、6 个表格匹配历史基线并应用 3 个样本与 1 组裁剪修正；4 条步骤 2 契约全部通过。
+- **新 Unicode 套件**：`Ran 15 tests ... OK`，exit **0**（无 skip；含真实 PTY+curses 渲染和 `👩🏽‍💻`+退格+中文+Enter 输入用例）。
+- **完整 11 套件回归复跑**：`11/11 passed`，exit **0**，产品失败/错误 **0**，总耗时约 **165s**；`Ran 762`，非 skip 通过 **753**，skip **9**（与步骤 1 相同的运行时资产/环境边界，未计为通过）：
   - configuration OK，Ran 42（通过 40，skip 2）
   - dependencies OK，Ran 52（通过 52）
   - distribution OK，Ran 75（通过 75）
   - maintenance OK，Ran 189（通过 187，skip 2）
-  - manager OK，Ran 175（通过 175；新增 1 个 Unicode 退格测试）
+  - manager OK，Ran 175（通过 175）
   - python-runtime OK，Ran 12（通过 12）
   - project-unit OK，Ran 102（通过 102）
   - platform-contract OK，Ran 13（通过 13）
   - settings OK，Ran 35（通过 35）
-  - unicode-display OK，Ran 14（通过 14）
+  - unicode-display OK，Ran 15（通过 15）
   - validation OK，Ran 52（通过 47，skip 5）
-- **只读观察**：exit **0**，`SUMMARY conforms=28, mismatch=34, not-probed=5, partial=23`，`error=0`；步骤 2 四条均 `conforms`，步骤 1 计数保持原样（登记总数从 86 增至 90）。
-- **真实终端检查（tmux 3.8a，隔离 socket，非字符串宽度替代）**：在真实 80×24 tmux pane 中输出样本后读取终端自身 `#{cursor_x}`：`中文 é`、`👩🏽‍💻`、`1️⃣`、`🇨🇳`、`❤️`、`❤︎`、细分旗帜 tag 序列以及组合样本 `中文 é 👩🏽‍💻 1️⃣ 🇨🇳` 共 **8/8** 与显示宽度一致；`capture-pane` 完整保留各 grapheme。结果保留于 macOS 临时目录 `step2-terminal-check.txt`。
-  - 另测 `क्ष`：tmux 终端把两个辅音基础字形计为 2 列，而步骤 1 冻结的 `utf8proc` 接受基线及当前 `uniseg`+`wcwidth` 的 grapheme 最大宽度为 1 列；为遵守“不退化已接受基线”保留 1，记录为终端对复杂 Indic 字形的实现差异，不声称所有终端对所有脚本渲染一致。
-- **本地打包制品验证（macOS，临时目录，不部署）**：在提交前暂存快照上执行 `scripts/package_release.py build --local --output-dir <temp>/rt-step2-artifact.ZRWp0k` 和 `verify`（artifact id `601c6fbfd655386f210edf23a173585061dfc7db5ab0937fd72ec1ac0f60a4c6`）；解包后确认 71 个 vendor 文件及四份说明/许可证均在归档中；在临时解包目录用 `python -B` 导入 `renorm_display`，确认加载的是解包目录内的 `bin/vendor/uniseg`（`unidata_version=16.0.0`）和 `bin/vendor/wcwidth`（`__version__=0.9.6`），显示宽度/分段/截断结果正确，且 `ctypes` 与网络均未被调用。该制品是本地开发验证制品，不是发行版本，也不是部署包。
+- **只读观察**：exit **0**，`SUMMARY conforms=28, mismatch=34, not-probed=5, partial=23`，`error=0`；步骤 2 四条均 `conforms`，登记总数 90。
+- **真实终端检查（tmux 3.8a，隔离 socket）**：在真实 80×24 pane 中检查 8 个代表性样本（`中文 é`、`👩🏽‍💻`、`1️⃣`、`1⃣`、`🇨🇳`、细分旗帜 tag 序列、`क्ष`、`กำ`），终端 `#{cursor_x}` 全部与 `display_width` 一致（**8/8**），`capture-pane` 保留完整 grapheme；修正后的 `क्ष`/`กำ`=2、`1⃣`=1 与 tmux 一致。记录保留在 `rt-step2-final-terminal-check.txt`。
+- **本地打包制品验证（macOS，临时目录，不部署）**：构建并 `verify` 本地制品 `rt-step2-final-artifact.CerD6J/renormterm-local-cfad85e989c6864977844a5b44f0f067b4deb5fe835cf40779ed63d73273eb91.tar.gz`（artifact id `cfad85e989c6864977844a5b44f0f067b4deb5fe835cf40779ed63d73273eb91`）；解包后确认归档含全部 57 个 vendor 文件和三份说明/许可证，且无 `uniseg` 成员；在解包目录隔离导入 `renorm_display`，仅加载归档内 `bin/vendor/wcwidth` 0.9.6（无 ctypes/网络、无 uniseg），`中文 é 👩🏽‍💻 1️⃣ 🇨🇳`=15，`क्ष`=2、`กำ`=2、`1⃣`=1，`clip('क्ष',1)='…'`，grapheme 分段正确。该制品为本地开发验证制品，不是发行版本或部署包。
+- **现有显示接口检查**：`graphemes`、`cluster_width`、`display_width`、`clip`、`tail_clip`、`wrap`、`table`、`compact` 均通过回归；24/36/48/80 宽表格无行超宽、无拆簇。
 
 ### 隔离、环境与临时材料
 
-- 未运行正式部署/安装/升级，未修改用户配置、项目数据、系统包或 Homebrew；测试运行器继续隔离 `HOME`/`XDG`/`TMPDIR`。没有新增系统包或 Python 依赖；vendored 源文件和许可证随 Git 跟踪，构建/运行不下载数据。
-- 步骤 2 诊断材料保留在 macOS 任务临时目录（可删除）：`/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step2-src.7UBhQu/`（上游 sdist/wheel 与校验源）、`rt-step2-artifact.ZRWp0k/`（本地临时制品）、`step2-full-baseline.json`、`step2-full-logs/`、`step2-observe.json`/`step2-observe.txt`、`step2-terminal-check.txt`。未修改正式 `~/.local/state/renormterm` 等运行路径。
-- 限制/风险：当前仅完成 macOS 实施与验证；Ubuntu 制品分发/无系统 utf8proc 验收尚未执行；真实 Windows 不支持不在范围。tmux 对 Devanagari conjunct 的 2 列计数是外部终端实现差异，已记录但不改变冻结基线。
+- 未运行正式部署/安装/升级，未修改用户配置、项目数据、系统包或 Homebrew；测试运行器继续隔离 `HOME`/`XDG`/`TMPDIR`。没有新增系统包或 Python 运行时依赖；vendored wcwidth 源文件、数据、README 与许可证随 Git 跟踪，构建/运行不下载数据。
+- 诊断材料保留在 macOS 临时目录（可删除）：`/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step2-src.7UBhQu/`（上游校验源）、`rt-step2-artifact.ZRWp0k/`（上一阶段本地制品）、`rt-step2-final-artifact.CerD6J/`（本次本地制品）、`rt-step2-final-baseline.json`、`rt-step2-final-logs/`、`rt-step2-final-observe.json`/`.txt`、`rt-step2-final-terminal-check.txt`、`step2-*` 旧诊断记录。未修改正式 `~/.local/state/renormterm` 等运行路径。
+- 限制/风险：当前仅完成 macOS 收尾实施与验证；Ubuntu 专项验收尚未执行。采用 wcwidth 默认中性策略，不保证所有终端对非法/罕见组合的渲染完全一致，也不针对某个终端打补丁；真实终端已检查常见中英文、组合、emoji/ZWJ、旗帜、keycap 与修正后的 Indic/Thai 样本。
 
 ### Ubuntu 专项验收（待执行）
 
-1. 拉取本 checkpoint 的 `origin/refactor/dependency-model`，确认工作区干净、当前提交父提交为上一条 `f740618`（实际 hash 以远端分支为准）。
-2. 执行必需契约与新增 Unicode 套件：
+1. 拉取本 checkpoint 的 `origin/refactor/dependency-model`，确认工作区干净；当前提交父提交为上一条步骤 2 checkpoint `341f0bf`（实际 hash 以远端分支为准）。
+2. 执行必需契约、新增 Unicode 套件及（可选）完整 11 套件回归：
    ```bash
    PY=python3  # 需 >=3.11 且 tarfile.data_filter 可用
    "$PY" -B tests/refactor_contracts.py
    "$PY" -B tests/unicode-display.py
+   "$PY" -B tests/refactor_baseline.py --timeout 300
    ```
-   预期 19 条必需契约通过、14 个 Unicode 测试通过（含 PTY/curses；若 Ubuntu 环境缺少可用 UTF-8 locale 或 PTY 能力，记录为环境失败并保留输出，不伪报通过）。
-3. 从提交后的工作树构建并验证本地制品，在临时 HOME/XDG 下解包检查所有 `bin/vendor` 文件、许可证/README、`uniseg`/`wcwidth` 版本以及 `ctypes`/网络禁用的隔离导入；并运行相关现有套件（至少 `tests/project-unit.py`、`tests/manager.py`、`tests/dependencies.py` 或完整 `tests/refactor_baseline.py`），确认没有依赖系统 `libutf8proc` 的回归。把实际命令、退出码、计数和制品路径回填到本节；Ubuntu 通过并经人工审核后，才将步骤 2 标记完成并进入步骤 3。
+   预期 19 条必需契约通过、15 个 Unicode 测试通过、11 套件全部通过（若 Ubuntu 环境缺少可用 UTF-8 locale/PTY 能力，记录为环境失败并保留输出，不伪报通过）。
+3. 从提交后的工作树构建并 `verify` 本地制品，在临时 HOME/XDG 解包检查：归档只含 wcwidth 0.9.6 相关 vendor 文件（57 个，无 uniseg）、包含 README/Unicode 许可证/wcwidth LICENSE；解包目录隔离导入后 `क्ष`/`กำ` 宽度 2、`1⃣` 宽度 1、`clip('क्ष',1)='…'`，`ctypes`/网络禁用且无系统 libutf8proc 依赖；把实际命令、退出码、计数、制品路径与任何平台差异回填到本节。Ubuntu 通过并经人工审核后，才将步骤 2 标记完成并继续后续步骤（当前不进入步骤 3，不部署）。
 
 ## macOS 工具链与重构前事实
 
@@ -266,7 +286,7 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 ## 后续工作与阶段边界
 
 1. **步骤 1 已完成并通过人工审核**：macOS 与 Ubuntu 重构前基线验收全部通过，实际结果见上文历史记录；回填 checkpoint 已提交并推送到 `origin/refactor/dependency-model`（`f740618`）。
-2. **步骤 2 macOS 实施与测试已完成**：代码、vendor 文件、许可证、测试、文档和本记录已在本 checkpoint 提交并推送；详细实现和 macOS 结果见“步骤 2：Unicode 自包含（macOS 实施与测试记录）”。
+2. **步骤 2 macOS 实施、审查收尾与测试已完成**：统一为随应用分发的 wcwidth 0.9.6，删除旧手写宽度规则并记录修正旧实现缺陷；代码、vendor 文件、许可证、测试、文档和本记录已在本 checkpoint 提交并推送（上一条步骤 2 checkpoint 为 `341f0bf`，本次实际 hash 以 `git log -1` 为准）。详细实现和 macOS 结果见“步骤 2：Unicode 自包含（macOS 实施、审查收尾与验证记录，等待 Ubuntu 专项验收）”。
 3. **等待 Ubuntu 专项验收与人工审核**：按步骤 2 章节的 Ubuntu 验收清单在隔离环境复核打包制品、vendored Unicode 数据和测试；完成前不将步骤 2 标记完成，不进入步骤 3（Python 薄入口和解释器选择），不合并到 `dev`/`main`，不部署至正式环境。
 4. 后续各步骤只启用自己负责的契约集合并补真实断言，不自动 ignore/跳过；不得在步骤 2 提前实现步骤 3 或更高步骤。
 

@@ -9,13 +9,12 @@ import re
 import sys
 import textwrap
 
-# Ship the Unicode algorithms and tables with the application. Both packages
-# are pure Python and loaded from this file's vendor directory.
+# Ship the Unicode algorithms and tables with the application. The vendored
+# wcwidth package is pure Python and covers both segmentation and widths.
 _VENDOR = Path(__file__).resolve().parent / "vendor"
 if str(_VENDOR) not in sys.path:
     sys.path.insert(0, str(_VENDOR))
-from uniseg.graphemecluster import grapheme_clusters
-from wcwidth import wcwidth
+from wcwidth import iter_graphemes, width as wcwidth_width
 
 # CSI, OSC (including hyperlinks), other terminal strings, and single escapes.
 ANSI = re.compile(
@@ -35,15 +34,12 @@ STATUS = {"Attached": 23, "Detached": 24, "Closed": 238, MISSING: 238}
 def graphemes(value):
     if not value:
         return
-    yield from grapheme_clusters(value)
+    yield from iter_graphemes(value)
 
 
 @lru_cache(maxsize=1024)
 def cluster_width(cluster):
-    # Joined emoji and decomposed characters occupy a single glyph's cells.
-    if "\ufe0f" in cluster or "\u20e3" in cluster or 0x1F1E6 <= ord(cluster[0]) <= 0x1F1FF:
-        return 2
-    return max(max(0, wcwidth(char)) for char in cluster)
+    return wcwidth_width(cluster, control_codes="ignore")
 
 
 def display_width(value):

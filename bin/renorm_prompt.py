@@ -7,7 +7,6 @@ import os
 import sys
 
 from renorm_display import ANSI, CONTROLS, clip, display_width, graphemes, tail_clip, wrap
-from uniseg.graphemecluster import GCB, grapheme_cluster_break
 
 
 PALETTES = {
@@ -165,13 +164,13 @@ class MouseInput:
 
 
 def printable_input(key):
-    """Accept printable text plus joiners and extenders inside pasted clusters."""
+    """Accept printable text plus emoji joiners/tags inside pasted clusters."""
     if not isinstance(key, str) or not key:
         return False
     if key.isprintable():
         return True
-    return all(grapheme_cluster_break(char) in (GCB.EXTEND, GCB.ZWJ, GCB.PACINGMARK,
-                                                 GCB.PREPEND)
+    return all(char in ("\u200c", "\u200d") or
+               "\U000e0020" <= char <= "\U000e007f"
                for char in key)
 
 
