@@ -58,13 +58,6 @@ local actions = {
   end,
   python = function() vim.cmd.VenvSelect() end,
   diagnostics = vim.diagnostic.setloclist,
-  manager = function()
-    if not vim.env.RENORM_ENTRY then
-      vim.notify("RenormTerm Manager is unavailable outside RenormTerm", vim.log.levels.WARN)
-      return
-    end
-    vim.fn.jobstart({ vim.env.RENORM_ENTRY, "_manager-open" }, { detach = true })
-  end,
   settings = function()
     if not vim.env.RENORM_ENTRY then
       vim.notify("RenormTerm Settings is unavailable outside RenormTerm", vim.log.levels.WARN)
@@ -193,7 +186,7 @@ function M.setup()
         end
         vim.keymap.set("n", lhs, run, { desc = description(entry), silent = true })
       end
-      if vim.tbl_contains({ "find", "grep", "terminal", "help", "manager" }, id)
+      if vim.tbl_contains({ "find", "grep", "terminal", "help" }, id)
         or (vim.env.RENORM_WORKSPACE and (id == "switch_tab" or id == "detach")) then
         featured[#featured + 1] = { label = function() return "Space / Ctrl-r  " .. entry[1] end,
           desc = entry[3], run = run }

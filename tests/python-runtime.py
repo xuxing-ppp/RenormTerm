@@ -438,7 +438,7 @@ JSON""", name="python3-nocurses")
                         "status": "active", "sessions": ["live-workspace"],
                         "terminals": [], "workspaces": [], "unknown": False}):
                     with self.assertRaisesRegex(RuntimeError, "Close running"):
-                        renorm_maintenance.set_python(app, "auto")
+                        renorm_maintenance.set_python(app, sys.executable)
                 self.assertEqual(renorm_config.config_path(app).read_bytes(), before)
 
     def test_bootstrap_configuration_does_not_require_loaded_config(self):

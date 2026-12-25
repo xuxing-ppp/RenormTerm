@@ -71,9 +71,10 @@ def locked(app, *, deploying=False, expected_root=None, recover=True):
 
 
 class Context:
-    def __init__(self, app, config=None, *, deps=None):
+    def __init__(self, app, config=None, *, deps=None, probe=False):
         self.app = app
         self.deps = deps if deps is not None else renorm_deps.Dependencies(app)
+        self.probe = probe
         self.catalog = self.deps.catalog
         self.platform = "darwin" if app.host.DARWIN else "linux"
         if config is None:
@@ -94,19 +95,19 @@ class Context:
     def observation(self):
         if self._observation is None:
             names = sorted(set(self.required_names) | set(self.required_mason))
-            self._observation = self.deps.inventory(names, probe=False)
+            self._observation = self.deps.inventory(names, probe=self.probe)
         return self._observation
 
     def observed(self, name):
         inventory = self.observation()
         if name in inventory:
             return inventory[name]
-        return self.deps.inventory([name], probe=False)[name]
+        return self.deps.inventory([name], probe=self.probe)[name]
 
     def policy(self, name):
         """Return the configured provider decision for inventory presentation."""
         if name not in self._policies:
-            decision = self.deps.resolve(name, self.config, probe=False)
+            decision = self.deps.resolve(name, self.config, probe=self.probe)
             capabilities = self.deps.policy_capabilities(name)
             providers = ((self.config.get("dependencies") or {})
                          .get("providers") or {})
@@ -331,7 +332,8 @@ def _installation_path(runtime, name, backend, path):
     return str(path)
 
 
-def inventory(app, config=None, base_config=None, context=None, *, observe=False):
+def inventory(app, config=None, base_config=None, context=None, *, observe=False,
+              probe=False):
     """Return one logical record per supported, installed or retained package.
 
     Actual installation, provider, version and ownership are observed from the
@@ -339,10 +341,10 @@ def inventory(app, config=None, base_config=None, context=None, *, observe=False
     only decide usage and the target provider; they never rewrite observation.
     """
     if context is not None or not observe:
-        return _inventory(context or Context(app, config), base_config)
+        return _inventory(context or Context(app, config, probe=probe), base_config)
     deps = renorm_deps.Dependencies(app)
     with deps.observation():
-        return _inventory(Context(app, config, deps=deps), base_config)
+        return _inventory(Context(app, config, deps=deps, probe=probe), base_config)
 
 
 def _inventory(context, base_config, *, names=None):
@@ -450,7 +452,7 @@ def _inventory(context, base_config, *, names=None):
                       | set(shared_records))
     if names is not None:
         observed_names &= names
-    observation = deps.inventory(sorted(catalog_names | observed_names), probe=False)
+    observation = deps.inventory(sorted(catalog_names | observed_names), probe=context.probe)
 
     def add_candidate(record, item, *, size=None, installation=None):
         path = Path(item["path"])
@@ -688,7 +690,7 @@ def _inventory(context, base_config, *, names=None):
     }
 
 
-def status(app, config=None, context=None):
+def status(app, config=None, context=None, *, probe=False):
     """Return the dependency inventory shared by ``renorm manage deps`` and the Manager.
 
     ``config`` may be a staged target configuration. Runtime installation and
@@ -699,7 +701,7 @@ def status(app, config=None, context=None):
         return _status_with_duplicates(context)
     deps = renorm_deps.Dependencies(app)
     with deps.observation():
-        return _status_with_duplicates(Context(app, config, deps=deps))
+        return _status_with_duplicates(Context(app, config, deps=deps, probe=probe))
 
 
 def _status_with_duplicates(context, *, include_python=True):
@@ -715,7 +717,7 @@ def _status_with_duplicates(context, *, include_python=True):
 
 def _status(context, *, include_python=True):
     app = context.app
-    installed, mason = context.installed()
+    installed, mason = context.installed(probe=context.probe)
     tools = []
     for name in sorted(context.required_names):
         resolution = context.policy(name)

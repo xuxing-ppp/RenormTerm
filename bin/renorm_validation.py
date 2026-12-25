@@ -954,4 +954,4 @@ def unavailable_summary(catalog, config, status):
     if not lines:
         return ""
     return ("Unavailable now: " + "; ".join(lines)
-            + ". Install or enable them in RenormTerm Manager (renorm manage --direct).")
+            + ". Install or enable them in RenormTerm Manager (renorm manage).")

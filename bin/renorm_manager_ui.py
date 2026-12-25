@@ -1,35 +1,27 @@
-"""RenormTerm Manager curses interface.
+"""Standalone RenormTerm Manager curses interface.
 
-Only presentation and input handling live here.  Configuration, dependency,
-ownership and cleanup decisions are delegated to the same modules used by
-the CLI.
+Only presentation, input handling and temporary draft state live here.
+Dependency resolution, health checks, warnings, operation planning and
+transactions are provided by ``renorm_manager`` and the shared maintenance,
+install and clean cores.
 """
 
-from concurrent.futures import Future
 import curses
 import json
 import os
-from pathlib import Path
-import queue
-import re
 import signal
 import subprocess as sp
 import sys
-import time
-from threading import Thread
-import traceback
 
 import renorm_config
-import renorm_deployment
-import renorm_deps
-import renorm_install
-import renorm_maintenance
 import renorm_manager
-import renorm_validation
 from renorm_display import clip, display_width, graphemes, wrap
-from renorm_prompt import (ESCAPE, PALETTES, MouseInput, Prompt, clean, printable_input,
-                           terminal_ui, wheel_delta)
+from renorm_prompt import (ESCAPE, PALETTES, MouseInput, Prompt, clean,
+                           printable_input, terminal_ui, wheel_delta)
 
+
+PAGES = (("overview", "Overview"), ("features", "Features"),
+         ("packages", "Packages"), ("maintenance", "Maintenance"))
 
 
 def human_size(value):
@@ -44,123 +36,88 @@ def human_size(value):
     return f"{value} B"
 
 
-def join(*values):
-    return "  ·  ".join(str(value) for value in values if value not in (None, ""))
-
-
-def page_of(section):
-    return section[0]
-
-
-class QueryPending(Exception):
-    pass
-
-
-class QueryTimedOut(RuntimeError):
-    pass
-
-
 class ManagerUI:
-    QUERY_TIMEOUT = 10.0
-    VALIDATE_RUNTIME = "Validate configured dependencies and execution bindings."
-    VALIDATE_ALL = ("Validate all discovered installations, including inactive "
-                    "and optional packages.")
-
     def __init__(self, app):
         self.app = app
         self.catalog = renorm_config.Catalog(app.ROOT)
         self.platform = "darwin" if app.host.DARWIN else "linux"
-        config, self.config_source = renorm_config.load_or_default(
-            app, self.catalog, self.platform)
-        self.base_config = config
-        self.stage = json.loads(json.dumps(config))
-        self.base_snapshot = renorm_config.snapshot(app)
-        self.config_conflict = False
-        self.section = ("overview", None)
+        self.config_error = None
+        self.base_config = None
+        self.stage = None
+        self.config_source = None
+        self._load_initial_config()
+        self.page = "overview"
         self.detail = None
-        self.focus = "nav"
-        self.nav_index = 0
-        self.views = {}
+        self.mode = "main"
         self.notice = ""
         self.notice_role = "hint"
-        self.status = None
-        self.status_error = None
-        self._staged_status = {}
-        self._python_status = None
-        self.sizes = None
-        self.plan_cache = {}
-        self._capability_cache = {}
-        self._dependencies = None
-        self.last_output = None
-        self.deployment = renorm_deployment.inspect(app)
-        self.source = renorm_deployment.revision_info(app, self.deployment)
-        self.revision = self.source["summary"]
-        self.branch = self.source["branch"]
-        self.session = self._session()
-        self.ascii = os.environ.get("RENORM_ASCII") == "1"
-        self.instance_lock = None
+        self.config_conflict = False
         self._screen = None
         self._mouse_input = None
-        self._query = None
-        self._query_started = 0.0
-        self._abandoned_query = None
-        self._query_wake = False
-        self._query_timeout_key = None
-        self._query_generation = 0
-        self._query_after = 0.0
-        self._async_reads = False
-        self._render_read = False
-        self._validation_ready = False
-        self.validation = None
-        self.validation_error = None
         self._prompt = None
-        self._theme = "dark"
-        self._rows_cache = {}
-        self._row_positions = {}
-        self._nav_positions = {}
-        self._primary_hits = {}
-        self._tab_hits = {}
-        self._search_hit = None
-        self._status_hit = None
+        self.styles = {}
+        self.ascii = os.environ.get("RENORM_ASCII") == "1"
         self._package_search = ""
-        self._package_status = "all"
         self._package_editing = False
-        self._inventory_cache = None
-        self._inventory_key = None
-        self._inventory_pending = False
-        self._page_pending = False
-        self.expanded_languages = set()
-        self.nav_last = {}
-        self._review_action_hit = None
-        self._duplicate_results = {}
-        self._duplicate_pending = False
-        self._duplicate_request = 0
-        self._duplicate_candidates = []
-        self._duplicate_kind = None
-        self._validate_all_requested = False
-        self._duplicate_events = queue.SimpleQueue()
+        self._rows_cache = []
+        self.selection = {}
+        self.scroll = {}
+        self._status_cache = {}
+        self._availability_cache = {}
+        self._inventory_cache = {}
+        self._overview_cache = None
+        self._plan_cache = {}
+        self.review = None
+        self.text = None
+        self.text_parent = "main"
+        self._clean_selected = None
+        self._clean_plan = None
+        self._upgrade_input = ""
+        self._upgrade_editing = False
+        self._operation_selection = None
 
-    # -- lifecycle ---------------------------------------------------------
+    # -- lifecycle and configuration --------------------------------------
 
-    def _session(self):
+    def _load_initial_config(self):
         try:
-            return self.app.manager().origin()
-        except (OSError, RuntimeError, sp.SubprocessError):
-            return None
+            config, self.config_source = renorm_config.load_or_default(
+                self.app, self.catalog, self.platform)
+            self.base_config = config
+            self.stage = json.loads(json.dumps(config))
+            self.config_error = None
+        except (OSError, RuntimeError, ValueError) as error:
+            self.base_config = None
+            self.stage = None
+            self.config_source = None
+            self.config_error = str(error)
 
-    def _theme_name(self):
-        try:
-            return self.app.manager().menu_theme()
-        except (OSError, RuntimeError, AttributeError):
-            return "dark"
+    def _reload_config(self, keep_stage=False):
+        staged = (json.loads(json.dumps(self.stage))
+                  if keep_stage and self.stage is not None else None)
+        self._load_initial_config()
+        if self.config_error is None and staged is not None:
+            self.stage = staged
+        self.config_conflict = False
+        self._invalidate()
+
+    def _invalidate(self):
+        self._status_cache.clear()
+        self._availability_cache.clear()
+        self._inventory_cache.clear()
+        self._overview_cache = None
+        self._plan_cache.clear()
+        self._clean_plan = None
+        self._rows_cache.clear()
+
+    def _after_edit(self):
+        self._invalidate()
+        self.config_conflict = False
+
+    def _dirty(self):
+        return (self.config_error is None and self.stage is not None
+                and self.stage != self.base_config)
 
     def run(self):
-        self._theme = self._theme_name()
-        try:
-            self._enter_instance()
-        except RuntimeError as error:
-            print(str(error), file=sys.stderr)
-            return 1
         previous = {}
 
         def stop(signum, _frame):
@@ -179,72 +136,6 @@ class ManagerUI:
                     signal.signal(signum, handler)
                 except (OSError, ValueError):
                     pass
-            self._leave_instance()
-
-    def _validate_context(self, recheck=False):
-        validate = getattr(self.app, "startup_validation", None)
-        if validate is None:
-            return None
-        return validate("workspace", recheck=recheck)
-
-    def _renew_validation(self, recheck=False):
-        self._validation_ready = False
-        self.validation = None
-        self.validation_error = None
-        try:
-            self.validation = self._validate_context(recheck=recheck)
-        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-            self.validation_error = str(error)
-        else:
-            self._validation_ready = self.validation is not None
-        return self.validation
-
-    def _recheck_validation(self):
-        status = self._renew_validation(recheck=True)
-        self.status = None
-        self.status_error = None
-        if not self._query or self._query[2].done():
-            self._query = None
-        self._query_timeout_key = None
-        self._query_generation += 1
-        self._inventory_cache = None
-        self._inventory_key = None
-        self._rows_cache.clear()
-        if status is None:
-            self._set_notice("Dependency validation failed; see Diagnostics", "warning")
-        else:
-            self._set_notice("Dependency validation refreshed", "ok")
-
-    def _enter_instance(self):
-        key = self.session or "standalone"
-        path = renorm_manager.manager_store(self.app) / f"manager-instance-{key}.lock"
-        try:
-            self.instance_lock = renorm_manager.file_lock(path, blocking=False)
-            self.instance_lock.__enter__()
-        except RuntimeError:
-            self.instance_lock = None
-            record = (renorm_manager.read_record(self.app, self.session)
-                      if self.session else None)
-            if record and renorm_manager.process_live(record.get("pid")):
-                raise RuntimeError(
-                    "RenormTerm Manager is already open in this workspace "
-                    f"(PID {record['pid']}). If it is unresponsive, terminate "
-                    "that process and retry.") from None
-            raise
-        if self.session:
-            renorm_manager.write_record(
-                self.app, self.session,
-                f"terminal_{os.environ.get('ZELLIJ_PANE_ID', '')}")
-
-    def _leave_instance(self):
-        if self.session:
-            renorm_manager.clear_record(self.app, os.getpid(), self.session)
-        if self.instance_lock is not None:
-            try:
-                self.instance_lock.__exit__(None, None, None)
-            except Exception:
-                pass
-            self.instance_lock = None
 
     def _main(self, screen):
         self._screen = screen
@@ -255,270 +146,551 @@ class ManagerUI:
         except curses.error:
             pass
         self._mouse_input = MouseInput(screen)
-        self._prompt = Prompt(screen, self._theme, mouse=self._mouse_input)
-        self._async_reads = True
-        self._refresh(initial=True)
+        self._mouse_input.enable(True)
+        self._prompt = Prompt(screen, "dark", mouse=self._mouse_input)
         try:
-            self._mouse_input.enable(True)
-            self._event_loop(screen)
+            while True:
+                self._draw()
+                try:
+                    key = self._get_key()
+                except (KeyboardInterrupt, EOFError):
+                    break
+                if key == curses.KEY_RESIZE:
+                    self._draw()
+                    continue
+                try:
+                    if self._handle(key):
+                        break
+                except Exception as error:  # noqa: BLE001 - keep the TUI usable
+                    self._set_notice(error.__class__.__name__ + ": " + str(error),
+                                     "warning")
         finally:
             self._mouse_input.enable(False)
-
-    def _event_loop(self, screen):
-        redraw = True
-        while True:
-            if self._drain_duplicate_events():
-                redraw = True
-            if self._schedule_duplicate_validation():
-                redraw = True
-            if self._query_wake:
-                self._query_wake = False
-                redraw = True
-            if redraw:
-                try:
-                    self._paint(screen)
-                except Exception as error:
-                    # A rendering fault must not turn into a redraw storm.
-                    self._report_exception(error)
-                    self._draw_failure(error)
-                    redraw = False
-                    continue
-            try:
-                try:
-                    if self._query_after:
-                        timeout = max(1, int((self._query_after - time.monotonic()) * 1000))
-                    else:
-                        timeout = 50 if (self._query or self._abandoned_query
-                                         or self._query_wake) else -1
-                    key = self._mouse_input.read(timeout)
-                except curses.error:
-                    redraw = self._input_idle()
-                    continue
-                if key == -1:
-                    redraw = self._input_idle()
-                    continue
-                redraw = True
-                previous_view = self._view_key()
-                if self._handle(key):
-                    break
-                if previous_view != self._view_key():
-                    self._query_after = time.monotonic() + 0.015
-            except KeyboardInterrupt:
-                redraw = True
-                if self._quit_flow():
-                    break
-            except (OSError, RuntimeError, ValueError, KeyError, sp.SubprocessError) as error:
-                redraw = True
-                self._set_notice(str(error) or error.__class__.__name__, "warning")
-            except Exception as error:
-                redraw = True
-                self._report_exception(error)
-
-    def _paint(self, screen):
-        finished = self._query if self._query and self._query[2].done() else None
-        self._draw()
-        if finished is not None and self._query is finished:
-            if self._is_duplicate_query(finished) and self._duplicate_pending:
-                # Its completion is queued; wake the loop to consume it.
-                self._query_wake = True
-            self._query = None
-        screen.refresh()
-
-    def _report_exception(self, error):
-        self.last_output = {"title": "Manager error", "code": 1,
-                            "lines": traceback.format_exc().splitlines()}
-        self._set_notice(f"{error.__class__.__name__}: {error}", "warning")
-
-    def _draw_failure(self, error):
-        """Render a static error frame so the loop can wait for input."""
-        if self._screen is None:
-            return
-        try:
-            height, width = self._screen.getmaxyx()
-            self._screen.bkgdset(" ", self.styles["body"])
-            self._screen.erase()
-            self._put(0, 1, "RenormTerm Manager error", "error")
-            lines = [f"{error.__class__.__name__}: {error}", "",
-                     "Press o for details; Esc to continue."]
-            for row, line in enumerate(lines[:max(0, height - 2)], start=2):
-                self._put(row, 2, line, "body")
-            self._screen.refresh()
-        except curses.error:
-            pass
-
-    def _input_idle(self):
-        """Handle a read timeout the same way for -1 and curses.error."""
-        redraw = self._query_expired()
-        if not redraw and self._query and self._query[2].done():
-            redraw = True
-            if self._query[0] != self._query_generation:
-                self._query = None
-        if self._query_after and time.monotonic() >= self._query_after:
-            self._query_after = 0
-            redraw = True
-        if not self._query and not self._query_after:
-            time.sleep(0.05)
-        return redraw
-
-    def _query_expired(self):
-        if not self._query:
-            return False
-        generation, key, future = self._query
-        if future.done():
-            return False
-        deadline = self._query_deadline(key)
-        if deadline is None or time.monotonic() - self._query_started <= deadline:
-            return False
-        self._query = None
-        self._query_started = 0.0
-        self._abandoned_query = future
-        future.add_done_callback(self._query_finished)
-        self._query_timeout_key = key
-        self._query_after = time.monotonic() + 2
-        self._set_notice("Manager operation timed out; press r to retry", "warning")
-        return True
-
-    @staticmethod
-    def _is_duplicate_query(query):
-        return bool(query and isinstance(query[1], tuple)
-                    and query[1][0] == "duplicates-validation")
-
-    def _query_deadline(self, key):
-        if isinstance(key, tuple) and key and key[0] == "duplicates-validation":
-            # Individual probes have their own subprocess timeouts; progress is
-            # reported while the full sequence runs, so do not cap it at 10s.
-            return None
-        return self.QUERY_TIMEOUT
-
-    def _read_query(self, key, read, *, background=False):
-        if not self._render_read and not background:
-            return read()
-        self._drain_duplicate_events()
-        if (isinstance(key, tuple) and key and key[0] == "duplicates-validation"
-                and not self._duplicate_pending):
-            # The final event may have completed between scheduling and here.
-            return None
-        if self._is_duplicate_query(self._query) and self._query[2].done():
-            query = self._query
-            self._query = None
-            if query[1] == key:
-                return None
-        if key == self._query_timeout_key:
-            raise QueryTimedOut("Manager operation timed out; press r to retry")
-        if self._abandoned_query is not None:
-            if not self._abandoned_query.done():
-                raise QueryPending
-            self._abandoned_query = None
-        if self._query:
-            generation, active_key, future = self._query
-            if not future.done():
-                if self._query_expired():
-                    raise QueryTimedOut("Manager operation timed out; press r to retry")
-                raise QueryPending
-            self._query = None
-            if generation == self._query_generation and active_key == key:
-                return future.result()
-        if self._query_after > time.monotonic():
-            raise QueryPending
-        self._query_after = 0
-        future = Future()
-
-        def run():
-            try:
-                future.set_result(read())
-            except Exception as error:
-                future.set_exception(error)
-
-        self._query = self._query_generation, key, future
-        self._query_started = time.monotonic()
-        Thread(target=run, name="manager-query", daemon=True).start()
-        raise QueryPending
-
-    def _schedule_duplicate_validation(self):
-        """Start one validation worker for the current request, from any page."""
-        if not self._duplicate_pending:
-            return False
-        key = ("duplicates-validation", self._duplicate_request)
-        if self._query:
-            # A different query owns the single Manager worker slot. The loop
-            # retries after it finishes.
-            if not self._is_duplicate_query(self._query):
-                return False
-            if self._query[1] != key or self._query[2].done():
-                return False
-        try:
-            self._read_query(key, self._validate_duplicate_candidates,
-                             background=True)
-        except QueryPending:
-            return bool(self._query and self._is_duplicate_query(self._query)
-                        and self._query[1] == key)
-        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-            self._duplicate_pending = False
-            self._set_notice("Candidate validation failed: " + str(error), "warning")
-            self._drain_duplicate_events()
-            return False
-        return True
-
-    def _cancel_duplicate_validation(self):
-        self._duplicate_request += 1
-        self._duplicate_pending = False
-        if self._is_duplicate_query(self._query):
-            # The current probe may still finish, but its events belong to an
-            # older request and are ignored. Release the UI query slot now.
-            self._query = None
-            self._query_started = 0.0
-            self._query_timeout_key = None
-            self._query_after = 0.0
-            self._query_wake = True
-        self._invalidate_duplicates()
-
-    def _invalidate_duplicates(self):
-        self._rows_cache.clear()
-        self.status = None
-        self.status_error = None
-        self._staged_status.clear()
-        self._inventory_cache = None
-        self._inventory_key = None
-        self._inventory_pending = False
-
-    def _drain_duplicate_events(self):
-        changed = False
-        while True:
-            try:
-                request, key, result = self._duplicate_events.get_nowait()
-            except queue.Empty:
-                break
-            if request != self._duplicate_request:
-                continue
-            if key is None:
-                self._finish_duplicate_validation(result)
-                if self._is_duplicate_query(self._query):
-                    # The final event arrives just before the worker future
-                    # completes; release the query now so no stale future
-                    # survives the page transition.
-                    self._query = None
-                changed = True
-                continue
-            self._duplicate_results[key] = result
-            changed = True
-        if changed:
-            self._invalidate_duplicates()
-        return changed
-
-    def _query_finished(self, future):
-        if self._abandoned_query is future:
-            # Wake the loop without starting another worker automatically.
-            self._query_wake = True
-            self._abandoned_query = None
 
     def _get_key(self):
         return self._mouse_input.read() if self._mouse_input else self._screen.get_wch()
 
-    def _get_mouse(self):
-        return self._mouse_input.getmouse() if self._mouse_input else curses.getmouse()
+    def _set_notice(self, text, role="hint"):
+        self.notice = text or ""
+        self.notice_role = role
+
+    def _glyph(self, unicode_value, ascii_value):
+        return ascii_value if self.ascii else unicode_value
+
+    # -- services and caches ----------------------------------------------
+
+    def _status_for(self, config=None):
+        key = ("base" if config == self.base_config else renorm_manager.canonical(config))
+        if key not in self._status_cache:
+            try:
+                self._status_cache[key] = (renorm_manager.status_report(self.app, config), None)
+            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+                self._status_cache[key] = (None, str(error))
+        return self._status_cache[key]
+
+    def _overview(self):
+        if self._overview_cache is None:
+            try:
+                self._overview_cache = (renorm_manager.overview(self.app), None)
+            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+                self._overview_cache = (None, str(error))
+        return self._overview_cache
+
+    def _availability(self, config=None):
+        config = self.stage if config is None else config
+        key = renorm_manager.canonical(config)
+        if key not in self._availability_cache:
+            report, error = self._status_for(config)
+            if error is not None:
+                self._availability_cache[key] = (None, error)
+            else:
+                try:
+                    self._availability_cache[key] = (
+                        renorm_manager.availability(self.app, config, report=report), None)
+                except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+                    self._availability_cache[key] = (None, str(error))
+        return self._availability_cache[key]
+
+    def _inventory(self):
+        key = (renorm_manager.canonical(self.stage),
+               renorm_manager.canonical(self.base_config))
+        if key not in self._inventory_cache:
+            try:
+                self._inventory_cache[key] = (
+                    renorm_manager.inventory(self.app, self.stage, self.base_config), None)
+            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+                self._inventory_cache[key] = (None, str(error))
+        return self._inventory_cache[key]
+
+    def _config_plan(self):
+        key = renorm_manager.canonical(self.stage)
+        if key not in self._plan_cache:
+            try:
+                self._plan_cache[key] = (renorm_manager.config_plan(self.app, self.stage), None)
+            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+                self._plan_cache[key] = (None, str(error))
+        return self._plan_cache[key]
+
+    # -- configuration staging --------------------------------------------
+
+    def _toggle_feature(self, identifier):
+        if self.config_error is not None:
+            return
+        current = bool(self.stage["features"].get(identifier))
+        self.stage["features"][identifier] = not current
+        self._after_edit()
+        name = self.catalog.features[identifier]["name"]
+        self._set_notice(f"{name}: {'disabled' if current else 'enabled'} (staged)")
+
+    def _set_feature(self, identifier, enabled):
+        if self.config_error is not None:
+            return
+        self.stage["features"][identifier] = bool(enabled)
+        self._after_edit()
+
+    def _toggle_language(self, identifier):
+        if self.config_error is not None:
+            return
+        language = self.catalog.languages[identifier]
+        roles = list(language.get("components", {}))
+        enabled = [bool(self.stage["languages"].get(identifier, {}).get(role)) for role in roles]
+        target = not all(enabled)
+        for role in roles:
+            self.stage["languages"][identifier][role] = target
+        self._after_edit()
+        self._set_notice(f"{language['name']}: {'enabled' if target else 'disabled'} (staged)")
+
+    def _toggle_component(self, identifier, role):
+        if self.config_error is not None:
+            return
+        current = bool(self.stage["languages"].get(identifier, {}).get(role))
+        self.stage["languages"][identifier][role] = not current
+        self._after_edit()
+        self._set_notice(
+            f"{self.catalog.languages[identifier]['name']} {role.upper()}: "
+            f"{'disabled' if current else 'enabled'} (staged)")
+
+    def _stage_policy(self, name, policy):
+        if self.config_error is not None:
+            return
+        providers = self.stage["dependencies"]["providers"]
+        if providers.get(name) == policy:
+            self._set_notice(f"{name}: {policy} (unchanged)", "hint")
+            return
+        if policy not in renorm_manager.provider_options(self.app, name):
+            self._set_notice(f"{name}: {policy} is not supported", "warning")
+            return
+        providers[name] = policy
+        self._after_edit()
+        self._set_notice(f"{name}: {policy} (staged)")
+
+    def _cycle_policy(self, name):
+        options = renorm_manager.provider_options(self.app, name)
+        current = self.stage["dependencies"]["providers"].get(name)
+        if not options:
+            self._set_notice("No supported Provider is available for " + name, "warning")
+            return
+        target = options[(options.index(current) + 1) % len(options)] if current in options else options[0]
+        self._stage_policy(name, target)
+
+    def _python_picker(self):
+        report, _error = self._status_for(self.base_config)
+        python = (report or {}).get("python") or {}
+        effective = python.get("effective") or {}
+        items = [("auto", "Auto  ·  " + "  ·  ".join(filter(None, (
+            effective.get("version"), effective.get("source")))))]
+        for candidate in python.get("candidates") or ():
+            items.append((candidate["path"], "  ·  ".join(filter(None, (
+                candidate.get("path"), candidate.get("version_text"),
+                candidate.get("source"),
+                "compatible" if candidate.get("compatible") else "incompatible",
+                "stable" if candidate.get("stable") else "unstable")))))
+        value = self._prompt.choose("Python Runtime", items)
+        if value is None:
+            return
+        if value == "auto":
+            self.stage["python"] = {"mode": "auto", "path": None}
+            self._set_notice("Python Runtime: Auto (staged)")
+        else:
+            self.stage["python"] = {"mode": "explicit", "path": value}
+            self._set_notice("Python Runtime: " + value + " (staged)")
+        self._after_edit()
+
+    # -- models -----------------------------------------------------------
+
+    def _top_page(self):
+        return self.page
+
+    def _view_key(self):
+        if self.mode == "detail" and self.detail:
+            return ("detail", self.detail.get("kind"), self.detail.get("name") or self.detail.get("id"))
+        if self.mode == "clean":
+            return ("clean",)
+        if self.mode == "upgrade":
+            return ("upgrade",)
+        return ("main", self.page)
+
+    def _overview_entries(self):
+        report, error = self._overview()
+        if error is not None:
+            return [{"kind": "text", "role": "error",
+                     "text": "Overview unavailable: " + error}]
+        status = report["status"]
+        source = report["source"]
+        deployment = report["deployment"]
+        python = status.get("python") or {}
+        effective = python.get("effective") or {}
+        configured = python.get("configuration") or {}
+        entries = []
+        overall_role = "error" if any(item["severity"] == "error"
+                                      for item in report["warnings"]) else (
+            "warning" if report["warnings"] else "success")
+        overall = ("Runtime incomplete" if overall_role == "error" else
+                   "Runtime ready with attention" if overall_role == "warning" else
+                   "Runtime ready")
+        entries.append({"kind": "heading", "text": "Status"})
+        entries.append({"kind": "text", "role": overall_role, "text": overall})
+        if report["warnings"]:
+            entries.append({"kind": "heading", "text": "Attention"})
+            for warning in report["warnings"]:
+                entries.append({"kind": "text",
+                                "role": "error" if warning["severity"] == "error" else
+                                        "warning" if warning["severity"] == "warning" else "hint",
+                                "text": warning["message"]})
+        else:
+            entries.append({"kind": "text", "role": "hint", "text": "No attention items"})
+        entries.append({"kind": "heading", "text": "Installation"})
+        entries.append({"kind": "text", "text": "Version  " + str(source.get("version") or "Unknown")})
+        entries.append({"kind": "text", "text": "Revision  " + str(source.get("summary") or "Unknown")})
+        entries.append({"kind": "text", "text": "Ownership  " + str(deployment.get("owner") or "unknown")})
+        entries.append({"kind": "text", "text": "Root  " + str(deployment.get("root") or "Unknown")})
+        entries.append({"kind": "text", "text": "Platform  " + self.platform})
+        entries.append({"kind": "text", "text": "Configuration  "
+                        + str(status.get("configuration", {}).get("path") or "")})
+        entries.append({"kind": "heading", "text": "Python Runtime"})
+        if effective:
+            entries.append({"kind": "text", "role": "success" if effective.get("compatible") else "warning",
+                            "text": "Effective  " + "  ·  ".join(filter(None, (
+                                effective.get("version"), effective.get("path"),
+                                effective.get("source"),
+                                "maintenance fallback" if effective.get("fallback") else None)))})
+        else:
+            entries.append({"kind": "text", "role": "error", "text": "Effective  Unavailable"
+                            + ("  " + str(python.get("error")) if python.get("error") else "")})
+        entries.append({"kind": "text", "text": "Policy  " + str(configured.get("mode", "auto")).title()
+                        + (("  " + str(configured.get("selected"))) if configured.get("selected") else "")})
+        if python.get("configured_error"):
+            entries.append({"kind": "text", "role": "warning",
+                            "text": "Maintenance fallback  " + str(python["configured_error"])})
+        if python.get("environment"):
+            entries.append({"kind": "text", "role": "warning",
+                            "text": "RENORM_PYTHON override  " + str(python["environment"])})
+        evidence = report.get("evidence")
+        if evidence:
+            entries.append({"kind": "heading", "text": "Preserved Evidence"})
+            entries.append({"kind": "text", "role": "error",
+                            "text": "Unfinished installation transaction  "
+                                    + str(evidence.get("state") or "unreadable")})
+            entries.append({"kind": "text", "text": "Journal  " + str(evidence.get("journal"))})
+            if evidence.get("root"):
+                entries.append({"kind": "text", "text": "Staging/backups  " + str(evidence.get("root"))})
+        if self._dirty():
+            entries.append({"kind": "text", "role": "warning",
+                            "text": "Configuration edits are staged; press a to review and apply."})
+        if self.config_conflict:
+            entries.append({"kind": "text", "role": "warning",
+                            "text": "Configuration changed in another session; press r to reload."})
+        return entries
+
+    def _feature_entries(self):
+        if self.config_error is not None:
+            return [{"kind": "text", "role": "error",
+                     "text": "Configuration unavailable: " + self.config_error}]
+        availability, error = self._availability(self.stage)
+        if error is not None:
+            availability = None
+        entries = [{"kind": "heading", "text": "Language Support"}]
+        for identifier, language in self.catalog.languages.items():
+            roles = list(language.get("components", {}))
+            enabled = [bool(self.stage["languages"].get(identifier, {}).get(role))
+                       for role in roles]
+            state = ("on" if roles and all(enabled) else
+                     "off" if not any(enabled) else "mixed")
+            detail = f"{sum(enabled)}/{len(roles)} on"
+            entries.append({"kind": "row", "id": "language:" + identifier,
+                            "payload": {"kind": "language", "id": identifier},
+                            "state": state, "label": language["name"], "detail": detail})
+            for role in roles:
+                tools = list(language.get("components", {}).get(role, []))
+                value = bool(self.stage["languages"].get(identifier, {}).get(role))
+                if value and availability is not None:
+                    available = bool((availability["components"].get(identifier) or {}).get(role))
+                    right = "Available" if available else "Unavailable"
+                else:
+                    right = "Available" if value else "Off"
+                entries.append({
+                    "kind": "row", "id": f"component:{identifier}:{role}",
+                    "payload": {"kind": "component", "id": identifier, "role": role},
+                    "state": "on" if value else "off",
+                    "indent": 2,
+                    "label": role.upper(),
+                    "detail": ", ".join(tools) + "  ·  " + right,
+                    "role": "warning" if value and right == "Unavailable" else "body",
+                })
+        for group_id, title in (("preview", "Preview & Docs"),
+                                ("integrations", "Integrations")):
+            entries.append({"kind": "heading", "text": title})
+            for identifier, feature in self.catalog.features.items():
+                if (feature.get("group") != group_id
+                        or not self.catalog.feature_applies(feature, self.platform)):
+                    continue
+                value = bool(self.stage["features"].get(identifier))
+                if value and availability is not None:
+                    available = bool(availability["features"].get(identifier))
+                    right = "Available" if available else "Unavailable"
+                else:
+                    right = "Available" if value else "Off"
+                entries.append({
+                    "kind": "row", "id": "feature:" + identifier,
+                    "payload": {"kind": "feature", "id": identifier},
+                    "state": "on" if value else "off",
+                    "label": feature["name"],
+                    "detail": ", ".join(feature.get("tools", [])) + "  ·  " + right,
+                    "role": "warning" if value and right == "Unavailable" else "body",
+                })
+        return entries
+
+    def _python_record(self):
+        report, _error = self._status_for(self.base_config)
+        python = (report or {}).get("python") or {}
+        effective = python.get("effective") or {}
+        configured = ((self.base_config or {}).get("python")
+                      or {"mode": "auto", "path": None})
+        installed = bool(effective and effective.get("compatible"))
+        return {
+            "name": "python-runtime", "label": "Python Runtime", "kind": "python",
+            "provider": str(configured.get("mode", "auto")).title(),
+            "status_label": "Available" if installed else "Unavailable",
+            "status": "compatible" if installed else "unavailable",
+            "installed": installed,
+            "version": effective.get("version"),
+            "path": effective.get("path"),
+            "search_text": "python runtime " + " ".join(str(value or "") for value in (
+                effective.get("version"), effective.get("source"), effective.get("path"))).lower(),
+        }
+
+    def _filtered_packages(self):
+        inventory, error = self._inventory()
+        if error is not None:
+            return [], error
+        records = list(inventory.get("packages") or []) + [self._python_record()]
+        query = self._package_search.strip().lower().split()
+        if query:
+            records = [record for record in records
+                       if all(token in (record.get("search_text") or "").lower()
+                              for token in query)]
+        return records, None
+
+    def _package_entries(self):
+        if self.config_error is not None:
+            return [{"kind": "text", "role": "error",
+                     "text": "Configuration unavailable: " + self.config_error}]
+        records, error = self._filtered_packages()
+        if error is not None:
+            return [{"kind": "text", "role": "error", "text": "Package inventory unavailable: " + error}]
+        entries = []
+        if self._package_search:
+            entries.append({"kind": "text", "role": "hint",
+                            "text": "Filter: " + self._package_search})
+        if not records:
+            return entries + [{"kind": "text", "role": "hint",
+                               "text": "No packages match the current filter."}]
+        for record in records:
+            if record.get("kind") == "python":
+                detail = "  ·  ".join(filter(None, (
+                    record["provider"], record["status_label"],
+                    record.get("version"))))
+                entries.append({"kind": "row", "id": "package:python-runtime",
+                                "payload": {"kind": "python"},
+                                "label": record["label"], "detail": detail,
+                                "role": "warning" if not record["installed"] else "body"})
+                continue
+            name = record["name"]
+            provider = str(record.get("provider") or "").title()
+            detail = "  ·  ".join(filter(None, (
+                provider, record.get("status_label"), record.get("version"))))
+            status = record.get("status")
+            role = "warning" if status in ("uninstalled", "incompatible", "unsupported",
+                                           "not-checked", "activation") else "body"
+            entries.append({"kind": "row", "id": "package:" + name,
+                            "payload": {"kind": "package", "name": name},
+                            "label": record.get("label") or name,
+                            "detail": detail, "role": role})
+        return entries
+
+    def _maintenance_entries(self):
+        report, error = self._overview()
+        if error is not None:
+            return [{"kind": "text", "role": "error", "text": "Installation details unavailable: " + error}]
+        source = report["source"]
+        deployment = report["deployment"]
+        entries = [
+            {"kind": "heading", "text": "Deployment"},
+            {"kind": "text", "text": "Version  " + str(source.get("version") or "Unknown")},
+            {"kind": "text", "text": "Revision  " + str(source.get("summary") or "Unknown")},
+            {"kind": "text", "text": "Ownership  " + str(deployment.get("owner") or "unknown")},
+            {"kind": "text", "text": "Root  " + str(deployment.get("root") or "Unknown")},
+        ]
+        evidence = report.get("evidence")
+        if evidence:
+            entries.append({"kind": "heading", "text": "Preserved Installation Evidence"})
+            entries.append({"kind": "text", "role": "error",
+                            "text": "State  " + str(evidence.get("state") or "unreadable")})
+            entries.append({"kind": "text", "text": "Journal  " + str(evidence.get("journal"))})
+            entries.append({"kind": "text", "role": "hint",
+                            "text": "Manager keeps this evidence and does not run unverified recovery."})
+        entries.append({"kind": "heading", "text": "Maintenance"})
+        entries.append({"kind": "text", "role": "hint",
+                        "text": "Close running RenormTerm work before maintenance operations."})
+        return entries
+
+    def _python_detail_entries(self):
+        report, error = self._status_for(self.base_config)
+        python = (report or {}).get("python") or {}
+        effective = python.get("effective") or {}
+        configured = (self.base_config or {}).get("python") or {"mode": "auto", "path": None}
+        pending = self.stage.get("python") or {"mode": "auto", "path": None}
+        entries = [
+            {"kind": "text", "role": "success" if effective.get("compatible") else "error",
+             "text": "Available" if effective.get("compatible") else "Unavailable"},
+            {"kind": "heading", "text": "Selection"},
+            {"kind": "text", "text": "Configured  " + str(configured.get("mode", "auto")).title()},
+            {"kind": "text", "text": "Effective  " + str(effective.get("path") or "Unavailable")},
+            {"kind": "text", "text": "Version  " + str(effective.get("version") or "Unavailable")},
+            {"kind": "text", "text": "Provider  " + str(effective.get("source") or "Unavailable")},
+            {"kind": "text", "text": "Compatibility  "
+             + ("Compatible" if effective.get("compatible") else "Unavailable")},
+        ]
+        if pending != configured:
+            entries.append({"kind": "text", "role": "warning",
+                            "text": "Pending selection  "
+                                    + (str(pending.get("path")) if pending.get("path") else "Auto")})
+        if python.get("environment"):
+            entries.append({"kind": "text", "role": "warning",
+                            "text": "RENORM_PYTHON override  " + str(python["environment"])})
+        if python.get("configured_error"):
+            entries.append({"kind": "text", "role": "warning",
+                            "text": "Maintenance fallback  " + str(python["configured_error"])})
+        entries.append({"kind": "action", "id": "action:select-python",
+                        "label": "Select Interpreter", "payload": {"kind": "action", "action": "select-python"}})
+        entries.append({"kind": "action", "id": "action:back",
+                        "label": "Back", "payload": {"kind": "action", "action": "back"}})
+        return entries
+
+    def _package_detail_entries(self, name):
+        inventory, error = self._inventory()
+        record = ((inventory or {}).get("by_name") or {}).get(name)
+        if error is not None:
+            return [{"kind": "text", "role": "error", "text": "Inventory unavailable: " + error}]
+        if record is None:
+            return [{"kind": "text", "role": "warning", "text": "This package is no longer in the inventory."}]
+        status = record.get("status")
+        role = {"incompatible": "error", "unsupported": "warning",
+                "uninstalled": "hint", "not-checked": "warning",
+                "compatible": "success"}.get(status, "hint")
+        entries = [
+            {"kind": "text", "role": role, "text": record.get("status_label") or status or "Unknown"},
+            {"kind": "heading", "text": "Provider"},
+            {"kind": "text", "text": "Configured  " + str(record.get("provider") or "").title()},
+            {"kind": "text", "text": "Evidence  " + str(record.get("status_label") or "")},
+        ]
+        if record.get("error"):
+            entries.append({"kind": "text", "role": "warning", "text": "Detail  " + str(record["error"])})
+        entries.append({"kind": "heading", "text": "Configured Provider"})
+        before = (self.base_config or {}).get("dependencies", {}).get("providers", {}).get(name)
+        staged = self.stage["dependencies"]["providers"].get(name)
+        for policy in renorm_manager.provider_options(self.app, name):
+            label = "Mason (Private)" if policy == "private" and name in self.catalog.mason else policy.title()
+            marker = ("Configured" if policy == before else "") + (
+                "  Staged" if policy == staged and staged != before else "")
+            entries.append({"kind": "action", "id": "provider:" + policy,
+                            "label": label, "detail": marker,
+                            "payload": {"kind": "action", "action": "select-provider",
+                                        "name": name, "policy": policy}})
+        candidates = record.get("candidates") or []
+        if candidates:
+            entries.append({"kind": "heading", "text": "Installed Providers"})
+            for candidate in candidates:
+                source = "Private" if candidate.get("source") == "private" else "Shared"
+                entries.append({"kind": "text", "role": "title",
+                                "text": f"{source} ({candidate.get('backend') or 'Provider'})"})
+                entries.append({"kind": "text", "text": "  " + "  ·  ".join(filter(None, (
+                    str(candidate.get("version") or "Unknown"),
+                    "Owner " + (candidate.get("ownership") or "unknown"),
+                    str(candidate.get("path") or ""))))})
+                if candidate.get("error"):
+                    entries.append({"kind": "text", "role": "hint", "text": "  " + str(candidate["error"])})
+        else:
+            entries.append({"kind": "text", "role": "hint", "text": "No installation is present"})
+        used_by = record.get("used_by") or []
+        entries.append({"kind": "heading", "text": "Used By"})
+        if used_by:
+            for label in used_by:
+                entries.append({"kind": "text", "text": "  " + str(label)})
+        else:
+            entries.append({"kind": "text", "role": "hint", "text": "  Not referenced by the Catalog."})
+        if record.get("runtime_dependencies"):
+            entries.append({"kind": "heading", "text": "Dependencies"})
+            entries.append({"kind": "text", "text": "  " + ", ".join(record["runtime_dependencies"])})
+        if record.get("dependents"):
+            entries.append({"kind": "heading", "text": "Required By"})
+            entries.append({"kind": "text", "text": "  " + ", ".join(record["dependents"])})
+        entries.extend(self._package_operation_entries(name, record))
+        entries.append({"kind": "action", "id": "action:back",
+                        "label": "Back", "payload": {"kind": "action", "action": "back"}})
+        return entries
+
+    def _package_operation_entries(self, name, record):
+        # Installation operations are added by step 14.
+        return []
+
+    def _detail_entries(self):
+        detail = self.detail or {}
+        if detail.get("kind") == "python":
+            return self._python_detail_entries()
+        return self._package_detail_entries(detail.get("name"))
+
+    def _entries(self):
+        if self.mode == "detail":
+            return self._detail_entries()
+        if self.mode == "clean":
+            return self._clean_entries()
+        if self.mode == "upgrade":
+            return self._upgrade_entries()
+        if self.page == "overview":
+            return self._overview_entries()
+        if self.page == "features":
+            return self._feature_entries()
+        if self.page == "packages":
+            return self._package_entries()
+        return self._maintenance_entries()
+
+    def _clean_entries(self):
+        # Clean Up interaction is added by step 14.
+        return [{"kind": "text", "role": "hint", "text": "Clean Up is available in the next step."},
+                {"kind": "action", "id": "action:back", "label": "Back",
+                 "payload": {"kind": "action", "action": "back"}}]
+
+    def _upgrade_entries(self):
+        # Upgrade review is added by step 14.
+        return [{"kind": "text", "role": "hint", "text": "Application Upgrade is available in the next step."},
+                {"kind": "action", "id": "action:back", "label": "Back",
+                 "payload": {"kind": "action", "action": "back"}}]
+
+    # -- drawing ----------------------------------------------------------
 
     def _init_styles(self, screen):
-        palette = PALETTES.get(self._theme, PALETTES["dark"])
+        palette = PALETTES.get("dark", PALETTES["dark"])
         self.styles = {}
         for index, (name, pair) in enumerate(palette.items(), 1):
             try:
@@ -527,7 +699,6 @@ class ManagerUI:
             except curses.error:
                 self.styles[name] = {
                     "selected": curses.A_REVERSE,
-                    "selected_title": curses.A_REVERSE | curses.A_BOLD,
                     "title": curses.A_BOLD,
                     "warning": curses.A_BOLD,
                     "selected_warning": curses.A_REVERSE | curses.A_BOLD,
@@ -539,7 +710,7 @@ class ManagerUI:
         self.styles["button"] = self.styles["selected"]
         self.styles["button_warning"] = self.styles["selected_warning"]
         self.styles["button_disabled"] = self.styles["selected"] | curses.A_DIM
-        self.styles["configured"] = self.styles["button"]
+        self.styles["section"] = self.styles["title"]
         background = palette["body"][1]
         colors = getattr(curses, "COLORS", 0)
         if getattr(curses, "has_colors", lambda: False)():
@@ -559,1505 +730,17 @@ class ManagerUI:
             except curses.error:
                 self.styles["selected_title"] = self.styles["selected"]
             for offset, (name, foreground) in enumerate((
-                    ("configured", success), ("button_disabled", palette["hint"][0])), 4):
-                try:
-                    curses.init_pair(len(palette) + offset, foreground,
-                                     palette["selected"][1])
-                    self.styles[name] = curses.color_pair(len(palette) + offset)
-                except curses.error:
-                    self.styles[name] = self.styles["button"]
-            for offset, (name, foreground) in enumerate((
+                    ("button_disabled", palette["hint"][0]),
                     ("selected_success", success), ("selected_error", error),
-                    ("selected_hint", palette["hint"][0])), 6):
+                    ("selected_hint", palette["hint"][0])), 4):
                 try:
-                    curses.init_pair(len(palette) + offset, foreground,
-                                     palette["selected"][1])
+                    curses.init_pair(len(palette) + offset, foreground, palette["selected"][1])
                     self.styles[name] = curses.color_pair(len(palette) + offset)
                 except curses.error:
-                    self.styles[name] = self.styles["selected"]
-        for name in ("selected_success", "selected_error", "selected_hint"):
+                    self.styles[name] = self.styles["button" if name == "button_disabled"
+                                                     else "selected"]
+        for name in ("selected_success", "selected_error", "selected_hint", "selected_title"):
             self.styles.setdefault(name, self.styles["selected"])
-
-    # -- notifications and data -------------------------------------------
-
-    def _set_notice(self, text, role="hint"):
-        self.notice = text or ""
-        self.notice_role = role
-
-    def _refresh(self, initial=False):
-        self._dependencies = None
-        if self.session:
-            self.session = self._session() or self.session
-        self._query_generation += 1
-        self._query_timeout_key = None
-        self.status = None
-        self.status_error = None
-        self._staged_status.clear()
-        self._python_status = None
-        self.sizes = None
-        self.plan_cache.clear()
-        self._capability_cache.clear()
-        self._rows_cache.clear()
-        self._inventory_cache = None
-        self._inventory_key = None
-        self._inventory_pending = False
-        if self._screen is not None:
-            self._renew_validation()
-        if not initial:
-            self._set_notice("Reloaded configuration and dependency state")
-
-    def _status(self, config=None):
-        if config is None or config == self.base_config:
-            if self.status is None and self.status_error is None:
-                try:
-                    self.status = self._read_query("status", lambda: renorm_maintenance.status(self.app))
-                except QueryTimedOut:
-                    raise
-                except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-                    self.status_error = str(error)
-            return self.status
-        key = renorm_manager.canonical(config)
-        if key not in self._staged_status:
-            try:
-                snapshot = json.loads(key)
-                self._staged_status[key] = (self._read_query(("status", key),
-                    lambda: renorm_maintenance.status(self.app, snapshot)), None)
-            except QueryTimedOut:
-                raise
-            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-                self._staged_status[key] = (None, str(error))
-        return self._staged_status[key][0]
-
-    def _deps(self):
-        if self._dependencies is None:
-            self._dependencies = renorm_deps.Dependencies(self.app)
-        return self._dependencies
-
-    def _policy_capabilities(self, name):
-        if name not in self._capability_cache:
-            self._capability_cache[name] = self._deps().policy_capabilities(name)
-        return self._capability_cache[name]
-
-    def _policy_options(self, name):
-        capabilities = self._policy_capabilities(name)
-        return [value for value in ("private", "shared") if capabilities.get(value)]
-
-    def _policy_suggestions(self, config=None):
-        config = config or self.stage
-        deps = self._deps()
-        result = {"providers": {}, "items": []}
-        if not hasattr(deps, "policy_capabilities"):
-            return result
-        names = getattr(deps, "names", set())
-        mason = getattr(deps, "mason", {})
-        providers = (config.get("dependencies") or {}).get("providers") or {}
-        for name in sorted(self._required(config)):
-            if name not in names and name not in mason:
-                continue
-            policy = providers.get(name)
-            if policy not in ("shared", "private"):
-                continue
-            if self._policy_capabilities(name)[policy]:
-                continue
-            result["items"].append((name, policy, None))
-            result["providers"][name] = "shared"
-        return result
-
-    def _required(self, config):
-        return self.catalog.runtime_tools(config, self.platform)
-
-    def _disk_sizes(self):
-        if self.sizes is not None:
-            return self.sizes
-
-        status = self._status() or {}
-        self.sizes = self._read_query("sizes", lambda: self._measure_sizes(status))
-        return self.sizes
-
-    def _measure_sizes(self, status):
-        def size(path):
-            try:
-                return renorm_deps.path_size(path)
-            except OSError:
-                return 0
-
-        runtime = Path(self.app.RUNTIME_DATA)
-        lazy = runtime / "lazy"
-        mason = runtime / "mason"
-        tools = runtime / "tools"
-        optional = 0
-        for directory in sorted(tools.glob("*")):
-            if directory.name in set(self.catalog.core) or directory.is_symlink():
-                continue
-            optional += size(directory)
-        plugins_size = size(lazy)
-        mason_size = size(mason)
-        core = max(0, size(runtime) - plugins_size - mason_size - optional)
-        shared = 0
-        seen = set()
-        for item in status.get("shared", []):
-            directory = item.get("directory")
-            if not directory or directory in seen:
-                continue
-            seen.add(directory)
-            shared += item["size"] if "size" in item else size(Path(directory))
-        cache = size(self.app.CACHE)
-        totals = {
-            "core": core,
-            "plugins": plugins_size,
-            "mason": mason_size,
-            "optional": optional,
-            "shared": shared,
-            "cache": cache,
-        }
-        totals["total"] = sum(totals.values())
-        return totals
-
-    # -- configuration staging --------------------------------------------
-
-    def _dirty(self):
-        return self.stage != self.base_config
-
-    def _pending_changes(self):
-        diff = self._config_diff()
-        return (len(diff["features"]) + len(diff["components"])
-                + len(diff["policies"]) + (1 if diff["python"] else 0))
-
-    def _config_digest(self):
-        return renorm_manager.snapshot_digest(self.base_snapshot)
-
-    def _reload_config(self, keep_stage=False):
-        config, source = renorm_config.load_or_default(
-            self.app, self.catalog, self.platform)
-        self._query_generation += 1
-        self.base_config = config
-        self.config_source = source
-        self.base_snapshot = renorm_config.snapshot(self.app)
-        if not keep_stage:
-            self.stage = json.loads(json.dumps(config))
-        self.config_conflict = False
-        self._rows_cache.clear()
-        self.plan_cache.clear()
-        self._inventory_cache = None
-        self._inventory_key = None
-
-    def _after_edit(self):
-        self._query_generation += 1
-        self._rows_cache.clear()
-        self.plan_cache.clear()
-        self._staged_status.clear()
-        self._inventory_pending = False
-        self._page_pending = False
-
-    def _set_feature(self, identifier, enabled):
-        self.stage["features"][identifier] = enabled
-        self._after_edit()
-
-    def _toggle_feature(self, identifier):
-        current = bool(self.stage["features"].get(identifier))
-        self._set_feature(identifier, not current)
-        name = self.catalog.features[identifier]["name"]
-        self._set_notice(f"{name}: {'disabled' if current else 'enabled'} (staged)")
-
-    def _toggle_language(self, identifier):
-        language = self.catalog.languages[identifier]
-        roles = list(language.get("components", {}))
-        enabled = [bool(self.stage["languages"].get(identifier, {}).get(role)) for role in roles]
-        target = not all(enabled)
-        for role in roles:
-            self.stage["languages"][identifier][role] = target
-        self._after_edit()
-        self._set_notice(f"{language['name']}: {'enabled' if target else 'disabled'} (staged)")
-
-    def _toggle_component(self, identifier, role):
-        current = bool(self.stage["languages"].get(identifier, {}).get(role))
-        self.stage["languages"][identifier][role] = not current
-        self._after_edit()
-        self._set_notice(
-            f"{self.catalog.languages[identifier]['name']} {role.upper()}: "
-            f"{'disabled' if current else 'enabled'} (staged)")
-
-    def _cycle_policy(self, name):
-        options = self._policy_options(name)
-        current = self._deps().configured_policy(self.stage, name)
-        if not options:
-            self._set_notice("No supported policy is available for " + name, "warning")
-            return
-        if current not in options:
-            target = options[0]
-        else:
-            target = options[(options.index(current) + 1) % len(options)]
-        self._stage_policy(name, target)
-
-    def _stage_policy(self, name, policy):
-        providers = self.stage["dependencies"]["providers"]
-        if providers.get(name) == policy:
-            self._set_notice(f"{name}: {policy} (unchanged)", "hint")
-            return
-        if policy == "private" and not self._deps().policy_supported(name, "private"):
-            self._set_notice(f"{name}: Private is not provided by RenormTerm", "warning")
-            return
-        providers[name] = policy
-        self._after_edit()
-        self._set_notice(f"{name}: {policy} (staged)")
-
-    def _fix_policies(self):
-        suggestions = self._policy_suggestions(self.stage)
-        if not suggestions["items"]:
-            self._set_notice("All configured Providers have a supported backend", "hint")
-            return
-        providers = self.stage["dependencies"]["providers"]
-        for name, target in suggestions["providers"].items():
-            providers[name] = target
-        self._after_edit()
-        self._capability_cache.clear()
-        self._set_notice(f"{len(suggestions['items'])} incompatible Provider(s) "
-                         "set to Shared (staged)", "warning")
-
-    def _config_diff(self):
-        result = {"features": [], "components": [], "policies": [],
-                  "python": None}
-        for identifier, feature in self.catalog.features.items():
-            before = bool(self.base_config["features"].get(identifier))
-            after = bool(self.stage["features"].get(identifier))
-            if before != after:
-                result["features"].append((feature["name"], after))
-        for identifier, language in self.catalog.languages.items():
-            for role in language.get("components", {}):
-                before = bool(self.base_config["languages"].get(identifier, {}).get(role))
-                after = bool(self.stage["languages"].get(identifier, {}).get(role))
-                if before != after:
-                    result["components"].append((f"{language['name']} {role.upper()}", after))
-        base_providers = self.base_config["dependencies"].get("providers", {})
-        staged_providers = self.stage["dependencies"].get("providers", {})
-        for name in sorted(base_providers.keys() | staged_providers.keys()):
-            before = base_providers.get(name)
-            after = staged_providers.get(name)
-            if before == after:
-                continue
-            result["policies"].append((name, before, after))
-        if self.base_config.get("python") != self.stage.get("python"):
-            before = self.base_config.get("python") or {"mode": "auto", "path": None}
-            after = self.stage.get("python") or {"mode": "auto", "path": None}
-            result["python"] = (before, after)
-        return result
-
-    def _nav_staged(self, section):
-        page, sub = section
-        diff = self._config_diff()
-        if page == "features":
-            if sub == "language":
-                return bool(diff["components"])
-            names = {feature["name"] for feature in self.catalog.features.values()
-                     if feature.get("group") == sub
-                     and feature["name"] in {name for name, _enabled in diff["features"]}}
-            return bool(names)
-        if page == "packages":
-            policy_names = {name for name, _before, _after in diff["policies"]}
-            if sub == "all":
-                return bool(diff["policies"] or diff["python"])
-            if sub == "core":
-                return bool(diff["python"] or (policy_names & set(self.catalog.core)))
-            if sub == "optional":
-                return any(self._package_category(name) == "optional"
-                           for name in policy_names)
-            if sub == "language-tools":
-                return any(self._package_category(name) == "language-tools"
-                           for name in policy_names)
-        return False
-
-    def _package_category(self, name):
-        if name in self.catalog.core:
-            return "core"
-        if name in self.catalog.mason:
-            return "language-tools"
-        for language in self.catalog.languages.values():
-            for tools in language.get("components", {}).values():
-                if name in tools:
-                    return "language-tools"
-        return "optional"
-
-    def _page_staged(self, page):
-        return any(self._nav_staged((page, sub))
-                   for sub, _label in self._secondary_tabs(page))
-
-    # -- layout ------------------------------------------------------------
-
-    def _secondary_tabs(self, page):
-        if page == "features":
-            return [("language", "Language Support"), ("preview", "Preview & Docs"),
-                    ("integrations", "Integrations")]
-        if page == "packages":
-            return [("all", "All"), ("core", "Core"), ("optional", "Optional"),
-                    ("language-tools", "Language Tools")]
-        if page == "maintenance":
-            return [("diagnostics", "Diagnostics"),
-                    ("duplicates", "Find Duplicates"),
-                    ("clean", "Clean Up"), ("application", "Installation")]
-        return []
-
-    def _nav(self):
-        return [
-            {"label": "Overview", "page": "overview", "section": ("overview", None)},
-            {"label": "Features", "page": "features", "section": ("features", self._nav_sub("features"))},
-            {"label": "Packages", "page": "packages", "section": ("packages", self._nav_sub("packages"))},
-            {"label": "Maintenance", "page": "maintenance",
-             "section": ("maintenance", self._nav_sub("maintenance"))},
-        ]
-
-    def _nav_section_index(self, section):
-        page = page_of(section)
-        for index, item in enumerate(self._nav()):
-            if item["page"] == page:
-                return index
-        return 0
-
-    def _nav_width(self):
-        return max(18, min(26, 6 + max(
-            (display_width(item["label"]) for item in self._nav()), default=0)))
-
-    def _default_sub(self, page):
-        return {"features": "language", "packages": "all",
-                "maintenance": "diagnostics"}.get(page)
-
-    def _nav_sub(self, page):
-        children = {identifier for identifier, _label in self._secondary_tabs(page)}
-        sub = self.nav_last.get(page) or self._default_sub(page)
-        return sub if sub in children else (self._default_sub(page) or None)
-
-    def _remember_section(self, section):
-        page, sub = section
-        if sub is not None and self._secondary_tabs(page):
-            self.nav_last[page] = sub
-
-    def _narrow_layout(self):
-        if self._screen is None:
-            return False
-        try:
-            return not self._wide(self._screen.getmaxyx()[1])
-        except curses.error:
-            return False
-
-    def _open_page(self, page, narrow=False):
-        sub = None if page == "overview" else self._nav_sub(page)
-        self.section = (page, sub)
-        self._remember_section(self.section)
-        self.nav_index = self._nav_section_index(self.section)
-        self.detail = None
-        self.focus = "content"
-
-    def _top_page(self):
-        return page_of(self.section)
-
-    def _wide(self, width):
-        return width >= 100
-
-    def _tab_label(self, page, sub):
-        return dict(self._secondary_tabs(page)).get(sub)
-
-    def _section_title(self):
-        page, sub = self.section
-        if self.detail is not None:
-            return self._detail_title()
-        if page == "overview":
-            return "Overview"
-        return self._tab_label(page, sub) or page.title()
-
-    def _section_description(self):
-        page, sub = self.section
-        if self.detail is not None:
-            return self._detail_description()
-        if page == "overview":
-            return "Manage your RenormTerm installation."
-        if page == "features":
-            return {"language": "Choose language servers, formatters and linters.",
-                    "preview": "Choose document and media previews.",
-                    "integrations": "Choose Git and GitHub integration."}.get(sub, "")
-        if page == "packages":
-            return {"all": "All supported and retained packages.",
-                    "core": "Required for the RenormTerm runtime.",
-                    "optional": "Optional tools and language runtime dependencies.",
-                    "language-tools": "Language servers, formatters and linters."}.get(sub, "")
-        if page == "maintenance":
-            return {
-                "diagnostics": "Check the health of your installation.",
-                "duplicates": "Review tools with multiple installations.",
-                "clean": "Reclaim unused storage.",
-                "application": "Inspect the installation and review upgrade or uninstall commands.",
-            }.get(sub, "")
-        return ""
-
-    def _breadcrumb(self):
-        page, sub = self.section
-        names = {"overview": "Overview", "features": "Features",
-                 "packages": "Packages", "maintenance": "Maintenance"}
-        title = names.get(page, page.title())
-        if self.detail is not None:
-            if page == "packages" and self._tab_label(page, sub):
-                return (title + " " + self._glyph("›", ">") + " "
-                        + self._tab_label(page, sub) + " "
-                        + self._glyph("›", ">") + " " + self._detail_title())
-            return title + " " + self._glyph("›", ">") + " " + self._detail_title()
-        if sub and self._tab_label(page, sub):
-            return title + " " + self._glyph("›", ">") + " " + self._tab_label(page, sub)
-        return title
-
-
-    def _block_id(self, block):
-        payload = block.get("payload") or {}
-        kind = payload.get("kind")
-        if kind == "feature":
-            return ("feature", payload.get("id"))
-        if kind == "language":
-            return ("language", payload.get("id"))
-        if kind == "component":
-            return ("component", payload.get("id"), payload.get("role"))
-        if kind == "tool":
-            return ("tool", payload.get("name"))
-        if kind == "mason":
-            return ("mason", payload.get("name"))
-        if kind == "package":
-            ident = payload.get("id")
-            return ("package", payload.get("name")) if ident is None else (
-                "package", payload.get("name"), ident)
-        if kind == "python":
-            return ("python",)
-        if kind == "clean":
-            return (kind, (payload.get("item") or {}).get("path")
-                    or payload.get("name"))
-        if kind == "action":
-            return ("action", payload.get("action"), payload.get("sub"),
-                    payload.get("name"), payload.get("id"), payload.get("role"),
-                    (payload.get("installation") or {}).get("installation"))
-        return None
-
-    def _nearest_selectable(self, selectable, index):
-        if not selectable:
-            return index
-        if index in selectable:
-            return index
-        before = [item for item in selectable if item < index]
-        after = [item for item in selectable if item > index]
-        if before:
-            return before[-1]
-        return after[0]
-
-    def _view_key(self):
-        if self.detail is not None:
-            return ("detail", self.detail.get("kind"), self.detail.get("name"),
-                    self.detail.get("id"))
-        return self.section
-
-    # -- blocks ------------------------------------------------------------
-
-    @staticmethod
-    def _block(kind, **values):
-        result = {"type": kind}
-        result.update(values)
-        if kind == "action" and "action" in values and "payload" not in values:
-            payload = {"kind": "action"}
-            for key in ("action", "sub", "name", "id", "role", "installation"):
-                if key in values:
-                    payload[key] = values[key]
-            result["payload"] = payload
-        return result
-
-    def _table_blocks(self, columns, rows):
-        blocks = [self._block("table_header", columns=columns)]
-        blocks.extend(rows)
-        return blocks
-
-    def _status_block(self, text, status="ok"):
-        return self._block("status", text=text, status=status)
-
-    def _glyph(self, unicode, ascii_value):
-        return ascii_value if getattr(self, "ascii", False) else unicode
-
-    def _checkbox(self, state):
-        on = "[x]" if getattr(self, "ascii", False) else "[✓]"
-        return {"on": on, "off": "[ ]", "mixed": "[-]"}.get(state, "[ ]")
-
-    @staticmethod
-    def _role_name(role):
-        return {"lsp": "Language Server", "formatter": "Formatter",
-                "linter": "Linter", "debugger": "Debugger",
-                "compiler": "Compiler"}.get(role, role.title())
-
-
-    def _short_version(self, value):
-        text = str(value or "").strip()
-        if not text or text.lower() in ("unavailable", "unknown", "not installed", "unverified"):
-            return "Unknown"
-        match = re.search(r"(?<![\d.])(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)", text)
-        return match.group(1) if match else text.splitlines()[0][:24]
-
-    def _storage_blocks(self):
-        sizes = self._disk_sizes()
-        total = max(1, sizes["total"])
-        blocks = [self._block("section", text="Storage",
-                              note=f"Total {human_size(sizes['total'])}")]
-        for label, key in (("Language tools", "mason"), ("Optional tools", "optional"),
-                           ("Plugins", "plugins"), ("Core runtime", "core"),
-                           ("Caches", "cache"), ("Shared releases", "shared")):
-            if key == "shared" and not sizes[key]:
-                continue
-            blocks.append(self._block("bar", label=label, value=sizes[key], total=total))
-        return blocks
-
-    def _attention_items(self):
-        status = self._status()
-        items = []
-        if self.config_conflict:
-            items.append(("warning", "Configuration changed in another session; reload with r"))
-        if status:
-            missing = set(status.get("missing", []))
-            core_missing = sorted(missing & set(self.catalog.core))
-            if core_missing:
-                items.append(("warning", "Missing core tools: " + ", ".join(core_missing)))
-            if status.get("duplicates"):
-                duplicates = [
-                    item["name"] for item in status["duplicates"]
-                    if sum(1 for candidate in item.get("candidates") or ()
-                           if candidate.get("ready") and not candidate.get("unverified")) >= 2
-                ]
-                if duplicates:
-                    items.append(("warning", "Duplicate installations: "
-                                  + ", ".join(duplicates)))
-            validation = status.get("validation")
-            if validation:
-                if validation.get("status") == "error":
-                    items.append(("error", "Dependency validation failed: " + ", ".join(
-                        validation.get("core_errors") or [])))
-                unavailable = renorm_validation.startup_unavailable_items(
-                    self.catalog, self.base_config, validation)
-                if unavailable:
-                    items.append(("warning", "Unavailable features/components: " + ", ".join(
-                        unavailable)))
-            elif (self.base_config.get("version") or 0) >= 2:
-                items.append(("warning", "Dependency validation has not run; reopen a workspace"))
-            if status.get("unused_private"):
-                items.append(("note", "Unused private tools: " + ", ".join(
-                    item["name"] for item in status["unused_private"])))
-            if status.get("mason", {}).get("manual"):
-                manual = [item["name"] for item in status["mason"]["manual"]]
-                items.append(("note", f"{len(manual)} retained manual/unknown Mason package(s): "
-                                      + ", ".join(manual[:3])
-                                      + (" …" if len(manual) > 3 else "")))
-            python = status.get("python", {})
-            if python.get("configured_error"):
-                items.append(("warning", "Maintenance Python fallback: " + python["configured_error"]))
-            if python.get("environment"):
-                items.append(("note", "RENORM_PYTHON override is active"))
-            for item in status.get("shared", []):
-                if item.get("legacy"):
-                    items.append(("note", f"Legacy shared release: {item['name']}"))
-        elif self.status_error:
-            items.append(("error", "Dependency status unavailable: " + self.status_error))
-        if self.validation_error:
-            items.append(("error", "Dependency validation failed: " + self.validation_error))
-        evidence = renorm_install.transaction_evidence(self.app)
-        if evidence:
-            state = evidence.get("state") or "unreadable"
-            items.append(("error", f"Unfinished installation transaction ({state}); "
-                                  "maintenance is blocked until it is resolved"))
-        return items
-
-    def _attention_blocks(self):
-        items = self._attention_items() or [("ok", "No attention items")]
-        return [self._block("section", text="Attention")] + [
-            self._block("status", text=text, status=role) for role, text in items]
-
-    def _overview_blocks(self):
-        if self._render_read and self.status is None and self.status_error is None:
-            def read():
-                status = renorm_maintenance.status(self.app)
-                return status, self._measure_sizes(status)
-            try:
-                self.status, self.sizes = self._read_query("overview", read)
-            except QueryTimedOut:
-                raise
-            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-                self.status_error = str(error)
-        status = self._status()
-        python = (status or {}).get("python", {})
-        effective = python.get("effective") or {}
-        core = set(self.catalog.core)
-        missing = set((status or {}).get("missing", []))
-        missing_core = sorted(missing & core)
-        if self.status_error or missing_core:
-            overall = ("error", "Runtime incomplete")
-        elif not effective and python.get("error"):
-            overall = ("error", "Runtime status unavailable")
-        elif any(role in ("warning", "error") for role, _text in self._attention_items()):
-            overall = ("warning", "Runtime ready with attention")
-        else:
-            overall = ("ok", "Runtime ready")
-        blocks = [self._status_block(overall[1], overall[0]), self._block("blank")]
-        config = self.base_config
-        config_version = config.get("version")
-        platform = self.platform
-        machine = os.uname().machine
-        if self.platform == "darwin":
-            platform = "macOS " + ("ARM64" if machine == "arm64" else machine)
-        else:
-            platform = "Linux " + machine
-        policy = (self.stage.get("python") or {"mode": "auto"}).get("mode", "auto").title()
-        groups = [
-            {"title": "Installation", "pairs": [
-                ("Version", self.source["version"]),
-                ("Revision", self.revision),
-                ("Platform", platform),
-                ("Configuration", f"v{config_version}"),
-                ("Dependency validation",
-                 "Validated" if ((status or {}).get("validation") or {}).get("status") == "ok"
-                 else "Unverified"),
-            ]},
-            {"title": "Python Runtime", "pairs": [
-                ("Version", effective.get("version") or "Unknown"),
-                ("Provider", effective.get("source") or "Unavailable"),
-                ("Policy", policy.title()),
-                ("Compatibility", "Compatible" if effective.get("compatible") else "Unavailable"),
-            ]},
-        ]
-        blocks.append(self._block("kv_grid", groups=groups))
-        blocks.append(self._block("blank"))
-        blocks.extend(self._storage_blocks())
-        blocks.append(self._block("blank"))
-        blocks.extend(self._attention_blocks())
-        blocks.append(self._block("blank"))
-        blocks.append(self._block("action", label="View installation details",
-                                  detail="Full paths, revision and configuration source.",
-                                  action="overview-details"))
-        return blocks
-
-    def _feature_state(self, identifier):
-        return bool(self.stage["features"].get(identifier))
-
-    def _validation_results(self, config=None):
-        config = self.base_config if config is None else config
-        if config == self.base_config:
-            if self.validation is not None:
-                return self.validation.get("tools") or {}
-            status = self._status() or {}
-        else:
-            base_providers = (self.base_config.get("dependencies") or {}).get("providers") or {}
-            providers = (config.get("dependencies") or {}).get("providers") or {}
-            base_tools = self.catalog.runtime_tools(self.base_config, self.platform)
-            tools = self.catalog.runtime_tools(config, self.platform)
-            # Staged evidence is only needed when the proposal needs tools that
-            # were outside the previously validated scope.
-            if providers == base_providers and tools <= base_tools:
-                if self.validation is not None:
-                    return self.validation.get("tools") or {}
-                status = self._status() or {}
-            else:
-                status = self._status(config) or {}
-        return ((status.get("validation") or {}).get("tools") or {})
-
-    def _validation_evidence(self, config=None):
-        """Return reusable tool evidence and the tools still being checked."""
-        config = self.base_config if config is None else config
-        base = self._validation_results(self.base_config)
-        if config == self.base_config:
-            return base, set()
-        base_providers = (self.base_config.get("dependencies") or {}).get("providers") or {}
-        providers = (config.get("dependencies") or {}).get("providers") or {}
-        base_tools = self.catalog.runtime_tools(self.base_config, self.platform)
-        tools = self.catalog.runtime_tools(config, self.platform)
-        if providers == base_providers and tools <= base_tools:
-            return base, set()
-        changed = {name for name in set(base_providers) | set(providers)
-                   if base_providers.get(name) != providers.get(name)}
-        affected = changed | (tools - base_tools)
-        try:
-            return self._validation_results(config), set()
-        except QueryPending:
-            self._page_pending = True
-            return base, affected
-
-    def _availability(self, config=None, evidence=None):
-        config = self.stage if config is None else config
-        results, _pending = (self._validation_evidence(config)
-                             if evidence is None else evidence)
-        if not results:
-            return None
-        return renorm_validation.feature_status(
-            self.catalog, config, results, self.platform)
-
-    def _availability_status(self, available, enabled, tools, required=(),
-                             config=None, pending=()):
-        config = self.stage if config is None else config
-        if not enabled:
-            return "Off", "", "hint"
-        if set(tools) & set(pending):
-            return "Checking", "", "hint"
-        if available is None:
-            reason = ("Required: " + ", ".join(required) + " is Off") if required else ""
-            return "Not checked", reason, "hint"
-        if available is True:
-            return "Available", "", "success"
-        results = self._validation_results(config)
-        missing, incompatible, unchecked, activation, alternatives = [], [], [], [], []
-        for tool in tools:
-            result = results.get(tool)
-            if result is None:
-                if tool not in unchecked:
-                    unchecked.append(tool)
-                continue
-            if result.get("ok"):
-                continue
-            alternative = result.get("alternative") or {}
-            if (alternative.get("ok") and not alternative.get("unverified")
-                    and alternative.get("source") != result.get("provider")):
-                label = str(alternative["source"]).title()
-                guidance = f"{tool}: {label} is compatible — switch in Packages"
-                if guidance not in alternatives:
-                    alternatives.append(guidance)
-            status = result.get("status")
-            if status == "activation":
-                bucket = activation
-            elif result.get("unverified") or status in ("not-checked", "not_checked",
-                                                        "unverified"):
-                bucket = unchecked
-            elif status in ("missing", "not-installed", "uninstalled"):
-                bucket = missing
-            else:
-                bucket = incompatible
-            if tool not in bucket:
-                bucket.append(tool)
-        if incompatible:
-            label = "Unavailable (incompatible)"
-        elif missing:
-            label = "Unavailable (not installed)"
-        elif activation:
-            label = "Unavailable (activation pending)"
-        elif unchecked:
-            label = "Not checked"
-        else:
-            label = "Unavailable"
-        reasons = []
-        if required:
-            reasons.append("Required: " + ", ".join(required) + " is Off")
-        if missing:
-            reasons.append("Missing: " + ", ".join(missing))
-        if incompatible:
-            reasons.append("Incompatible: " + ", ".join(incompatible))
-        if activation:
-            reasons.append("Activation pending: " + ", ".join(activation))
-        if unchecked:
-            reasons.append("Not checked: " + ", ".join(unchecked))
-        reasons.extend(alternatives)
-        return label, "; ".join(reasons), "hint"
-
-    def _feature_blocks(self):
-        sub = self.section[1]
-        results, pending = self._validation_evidence(self.stage)
-        availability = self._availability(self.stage, (results, pending))
-        staged_features = {name for name, _enabled in self._config_diff()["features"]}
-        staged_components = {name for name, _enabled in self._config_diff()["components"]}
-        blocks = []
-        if sub == "language":
-            for identifier, language in self.catalog.languages.items():
-                roles = language.get("components", {})
-                enabled = [bool(self.stage["languages"].get(identifier, {}).get(role))
-                           for role in roles]
-                state = ("on" if roles and all(enabled) else
-                         "off" if not any(enabled) else "mixed")
-                expanded = identifier in self.expanded_languages
-                count = sum(1 for value in enabled if value)
-                available_count = 0
-                unchecked = 0
-                checking = False
-                if availability is not None:
-                    for role, value in zip(roles, enabled):
-                        if not value:
-                            continue
-                        tools = language.get("components", {}).get(role, [])
-                        if set(tools) & pending:
-                            unchecked += 1
-                            checking = True
-                        elif any(tool not in results for tool in tools):
-                            unchecked += 1
-                        elif availability[1].get(identifier, {}).get(role):
-                            available_count += 1
-                    if unchecked == count:
-                        right = (f"{count}/{len(roles)} on · "
-                                 + ("checking" if checking else "not checked"))
-                    else:
-                        right = (f"{count}/{len(roles)} on · {available_count}/{count} available"
-                                 + (f" · {unchecked} " + ("checking" if checking else "not checked")
-                                    if unchecked else ""))
-                    right_role = "success" if count and available_count == count else "hint"
-                else:
-                    right = f"{count}/{len(roles)} on · not checked"
-                    right_role = "hint"
-                blocks.append(self._block(
-                    "check", state=state, label=language["name"],
-                    prefix=self._glyph("▾", "v") if expanded else self._glyph("▸", ">"),
-                    right=right, right_role=right_role,
-                    payload={"kind": "language", "id": identifier},
-                    staged=any(name.startswith(language["name"] + " ")
-                               for name in staged_components)))
-                if expanded:
-                    for role in roles:
-                        tools = language["components"][role]
-                        value = bool(self.stage["languages"].get(identifier, {}).get(role))
-                        detail = ", ".join(tools)
-                        if role == "formatter":
-                            backend = self.catalog.component_backend(identifier, role)
-                            detail += " (LSP)" if backend == "lsp" else " (CLI)"
-                        available = (None if availability is None else
-                                     bool((availability[1].get(identifier) or {}).get(role)))
-                        required = [
-                            language["name"] + " " + self._role_name(required_role)
-                            for required_role in self.catalog.component_requires(identifier, role)
-                            if not bool(self.stage["languages"].get(identifier, {}).get(required_role, True))
-                        ]
-                        right, reason, right_role = self._availability_status(
-                            available, value, tools, required, pending=pending)
-                        if value and reason:
-                            detail += " — " + reason
-                        blocks.append(self._block(
-                            "check", state="on" if value else "off",
-                            label=self._role_name(role), detail=detail, right=right,
-                            right_role=right_role, indent=2,
-                            payload={"kind": "component", "id": identifier, "role": role},
-                            staged=f"{language['name']} {role.upper()}" in staged_components))
-        else:
-            for identifier, feature in self.catalog.features.items():
-                if (feature.get("group") != sub
-                        or not self.catalog.feature_applies(feature, self.platform)):
-                    continue
-                enabled = self._feature_state(identifier)
-                detail = ", ".join(feature.get("tools", []))
-                available = (None if availability is None
-                             else bool(availability[0].get(identifier)))
-                required = [
-                    self.catalog.features[required_id]["name"]
-                    for required_id in feature.get("requires", [])
-                    if not self._feature_state(required_id)
-                ]
-                right, reason, right_role = self._availability_status(
-                    available, enabled, feature.get("tools", []), required,
-                    pending=pending)
-                if enabled and reason:
-                    detail += " — " + reason
-                blocks.append(self._block(
-                    "check", state="on" if enabled else "off",
-                    label=feature["name"], detail=detail, right=right,
-                    right_role=right_role,
-                    payload={"kind": "feature", "id": identifier},
-                    staged=feature["name"] in staged_features))
-        return blocks
-
-    def _inventory(self):
-        key = (renorm_manager.canonical(self.stage),
-               renorm_manager.canonical(self.base_config))
-        self._inventory_pending = False
-        if self._inventory_key != key:
-            try:
-                stage, base = map(json.loads, key)
-                self._inventory_cache = self._read_query(("inventory", key),
-                    lambda: renorm_maintenance.inventory(self.app, stage, base, observe=True))
-                self._inventory_error = None
-            except QueryPending:
-                if self._inventory_cache is None:
-                    raise
-                # Keep the last complete inventory visible while the proposed
-                # configuration is checked.
-                self._inventory_pending = True
-                self._page_pending = True
-                return self._inventory_cache
-            except QueryTimedOut:
-                raise
-            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-                self._inventory_cache = None
-                self._inventory_error = str(error)
-            self._inventory_key = key
-        return self._inventory_cache
-
-    def _python_package_record(self):
-        if self.status is not None:
-            report = self.status.get("python") or {}
-        else:
-            if self._python_status is None:
-                config = self.base_config
-                self._python_status = self._read_query("python",
-                    lambda: renorm_maintenance.python_status(self.app, config))
-            report = self._python_status
-        effective = report.get("effective") or {}
-        configured_selection = self.base_config.get("python") or {}
-        staged_selection = self.stage.get("python") or {}
-        configured = configured_selection.get("mode", "auto")
-        pending = staged_selection.get("mode", "auto")
-        installed = bool(effective and effective.get("compatible"))
-        policy = "Explicit" if pending == "explicit" else "Auto"
-        status_name = "installed" if installed else "missing"
-        return {
-            "name": "python-runtime", "label": "Python Runtime", "kind": "python",
-            "category": "core", "supported": True,
-            "applied_required": True, "staged_required": True,
-            "installed": installed, "compatible": installed, "evidence": installed,
-            "source": effective.get("source"), "backend": effective.get("backend"),
-            "ownership": effective.get("ownership"), "path": effective.get("path"),
-            "version": effective.get("version"), "size": None,
-            "policy": {"configured": policy, "effective": policy, "explicit": False,
-                       "exception": None, "options": ["private", "shared"], "capabilities": {}},
-            "candidates": report.get("candidates", []),
-            "runtime_dependencies": [], "dependents": [],
-            "used_by": ["RenormTerm launcher"],
-            "missing": not installed, "unused": False, "damaged": False,
-            "policy_incompatible": False, "needs_update": False, "duplicate": False,
-            "needs_attention": not installed,
-            "status": status_name, "status_label": "Installed" if installed else "Unavailable",
-            "retained_manual": False,
-            "search_text": " ".join(["python", "runtime", "python runtime",
-                                     str(effective.get("source") or ""),
-                                     str(effective.get("version") or ""),
-                                     configured, pending]).lower(),
-            "staged_python": staged_selection != configured_selection,
-        }
-
-    def _package_records(self):
-        data = self._inventory()
-        if data is None:
-            return []
-        return list(data["packages"]) + [self._python_package_record()]
-
-    @staticmethod
-    def _package_status_options():
-        return [("all", "All"), ("installed", "Installed"),
-                ("not-installed", "Not Installed"), ("unused", "Unused"),
-                ("attention", "Needs Attention")]
-
-    def _package_status_label(self):
-        return dict(self._package_status_options()).get(self._package_status, "All")
-
-    def _cycle_package_status(self, delta=1):
-        options = [value for value, _label in self._package_status_options()]
-        try:
-            index = options.index(self._package_status)
-        except ValueError:
-            index = 0
-        self._package_status = options[(index + delta) % len(options)]
-        self._rows_cache.clear()
-        self._set_notice("Package status filter: " + self._package_status_label())
-
-    def _filtered_packages(self):
-        records = self._package_records()
-        category = self.section[1]
-        if category in ("core", "optional", "language-tools"):
-            records = [record for record in records if record["category"] == category]
-        query = self._package_search.strip().lower().split()
-        if query:
-            records = [record for record in records
-                       if all(token in record.get("search_text", "").lower() for token in query)]
-        status = self._package_status
-        if status == "installed":
-            records = [record for record in records if record["installed"]]
-        elif status == "not-installed":
-            records = [record for record in records if record["status"] == "uninstalled"]
-        elif status == "unused":
-            records = [record for record in records if record["unused"]]
-        elif status == "attention":
-            records = [record for record in records if record["needs_attention"]]
-        return records
-
-    def _package_policy_label(self, record):
-        if record.get("kind") == "python":
-            return record["policy"]["effective"]
-        return str(record.get("provider") or record["policy"].get("configured", "")).title()
-
-    def _package_columns(self):
-        return [("Package", 22, 5), ("Provider", 12, 5), ("Status", 18, 4),
-                ("Version", 12, 3)]
-
-    def _package_row(self, record):
-        name = record["name"]
-        staged = False
-        staged_field = 1
-        if record.get("kind") == "python":
-            staged = bool(record.get("staged_python"))
-        else:
-            staged = (self.base_config["dependencies"]["providers"].get(name)
-                      != self.stage["dependencies"]["providers"].get(name))
-            if record["applied_required"] != record["staged_required"]:
-                staged = True
-                staged_field = 0
-        status = record["status"]
-        role = ("warning" if status in ("uninstalled", "incompatible", "unsupported",
-                                        "not-checked", "activation")
-                else "hint" if status == "uninstalled"
-                else "body")
-        version = (self._short_version(record.get("version"))
-                   if record.get("installed") else "—")
-        cells = [record["label"], self._package_policy_label(record),
-                 record["status_label"], version]
-        payload = ({"kind": "python"} if record.get("kind") == "python"
-                   else {"kind": "package", "name": name})
-        return self._block("table_row", columns=self._package_columns(), aligned=True,
-                           cells=cells, role=role, payload=payload,
-                           staged=staged, staged_field=staged_field)
-
-    def _package_blocks(self):
-        data = self._inventory()
-        if data is None:
-            return [self._status_block(
-                "Package inventory unavailable: "
-                + (getattr(self, "_inventory_error", None) or "unknown"), "error")]
-        records = self._filtered_packages()
-        blocks = []
-        if self._inventory_pending:
-            blocks.append(self._status_block("Checking package state…", "note"))
-        blocks.append(self._block("table_header", columns=self._package_columns(), sticky=True))
-        incompatible = sum(bool(record.get("policy_incompatible") and
-                                record.get("staged_required")) for record in data["packages"])
-        if incompatible:
-            blocks.append(self._block(
-                "action", label="Fix incompatible policies",
-                detail="Set unsupported Providers to Shared.",
-                action="fix-policies", right=f"{incompatible} item(s)"))
-        for record in records:
-            blocks.append(self._package_row(record))
-        if not records:
-            if self._package_search:
-                blocks.append(self._block(
-                    "note", text=f"No packages match “{self._package_search}” with "
-                                 f"status {self._package_status_label()}."))
-            else:
-                blocks.append(self._block(
-                    "note", text="No packages match the current category and status filter."))
-        return blocks
-
-    def _maintenance_blocks(self):
-        sub = self.section[1] or "diagnostics"
-        return getattr(self, "_maintenance_" + sub + "_blocks")()
-
-    def _maintenance_diagnostics_blocks(self):
-        if not hasattr(self, "_diagnostics"):
-            return [self._status_block("Diagnostics have not been run.", "warning"),
-                    self._block("blank"),
-                    self._block("action", label="Run Diagnostics",
-                                action="diagnostics-run", button=True),
-                    self._block("action", label="Validate Runtime",
-                                action="diagnostics-recheck", button=True),
-                    self._block("note", text=self.VALIDATE_RUNTIME),
-                    *self._validate_all_blocks()]
-        code, output = self._diagnostics
-        status = self._status() or {}
-        python = status.get("python", {})
-        effective = python.get("effective") or {}
-        configuration = status.get("configuration", {})
-        derived = configuration.get("source") in ("migrated", "default")
-        missing = set(status.get("missing") or ())
-        missing.update(status.get("missing_mason") or ())
-        libraries = self._deps().libraries
-        core_missing = sorted(name for name in missing
-                              if name in self.catalog.core or name in libraries)
-        provider_issues = []
-        provider_records = list(status.get("tools") or ())
-        provider_records.extend((status.get("mason") or {}).get("required_detail") or ())
-        for item in provider_records:
-            if item.get("status") not in ("incompatible", "not-checked"):
-                continue
-            name = item.get("name")
-            if not name or name in core_missing:
-                continue
-            detail = f"{name}: {item.get('error') or item.get('status')}"
-            if detail not in provider_issues:
-                provider_issues.append(detail)
-        checks = [
-            ("Core dependencies", "error" if core_missing else "ok",
-             ", ".join(core_missing) or "All present"),
-            ("Python Runtime", "ok" if effective and effective.get("compatible") else "error",
-             (effective.get("version") or "Unavailable") if effective else "Unavailable"),
-            ("Configuration", "hint" if derived else "ok",
-             "Derived / Not saved" if derived else "Saved"),
-        ]
-        if provider_issues:
-            checks.append(("Package providers", "warning", "; ".join(provider_issues)))
-        if "Runtime lock: differs from application" in output:
-            checks.append(("Runtime lock", "warning",
-                           "Run renorm manage install to synchronize"))
-        if code != 0:
-            checks.append(("Doctor exit", "warning", f"exit {code}"))
-        blocks = []
-        critical = any(item[1] == "error" for item in checks)
-        warned = any(item[1] == "warning" for item in checks)
-        if critical:
-            overall = ("error", "Critical errors detected")
-        elif output.startswith("Doctor failed:"):
-            overall = ("error", f"Diagnostics failed (exit {code})")
-        elif code != 0:
-            overall = ("warning", f"Diagnostics reported problems (exit {code})")
-        elif warned:
-            overall = ("warning", "Diagnostics passed with warnings")
-        else:
-            overall = ("ok", "Diagnostics passed")
-        blocks.append(self._status_block(overall[1], overall[0]))
-        blocks.append(self._block("blank"))
-        columns = [("Check", 24, 5), ("Status", 14, 4), ("Detail", 44, 2)]
-        blocks.append(self._block("table_header", columns=columns))
-        for label, role, detail in checks:
-            symbol = {"ok": self._glyph("✓", "+"), "warning": "!",
-                      "error": self._glyph("×", "x"), "hint": "i"}.get(role, ".")
-            blocks.append(self._block("table_row", columns=columns,
-                                      cells=[label, symbol + " " + {
-                                          "ok": "Passed", "warning": "Attention",
-                                          "error": "Failed", "hint": "Info"}.get(role, "Unknown"),
-                                             detail],
-                                      role="success" if role == "ok" else role if role in
-                                      ("warning", "error", "hint") else "body"))
-        blocks.append(self._block("blank"))
-        blocks.extend(self._attention_blocks())
-        evidence = renorm_install.transaction_evidence(self.app)
-        if evidence:
-            blocks.append(self._block("blank"))
-            blocks.append(self._status_block(
-                "Unfinished installation transaction: "
-                + (evidence.get("state") or "unreadable"), "error"))
-            for label, key in (("Journal", "journal"), ("Staging/backups", "root")):
-                if evidence.get(key):
-                    blocks.append(self._block("text", text=f"{label}: {evidence[key]}"))
-            if evidence.get("error"):
-                blocks.append(self._block("text", text="Error: " + evidence["error"]))
-            blocks.append(self._block(
-                "note", text="Inspect the preserved evidence before retrying. "
-                             "Manager does not offer an unverified automatic recovery."))
-        blocks.append(self._block("blank"))
-        blocks.append(self._block(
-            "note", text="Use Packages to inspect providers, choose Private or Shared, "
-                         "and review supported repair actions."))
-        blocks.append(self._block("blank"))
-        blocks.append(self._block("action", label="View Full Output",
-                                  action="diagnostics-output", button=True))
-        blocks.append(self._block("action", label="Run Again",
-                                  action="diagnostics-run", button=True))
-        blocks.append(self._block("action", label="Validate Runtime",
-                                  action="diagnostics-recheck", button=True))
-        blocks.append(self._block("note", text=self.VALIDATE_RUNTIME))
-        blocks.extend(self._validate_all_blocks())
-        return blocks
-
-    def _validate_all_blocks(self):
-        if self._validate_all_requested and not self._duplicate_pending:
-            try:
-                self._start_validate_all()
-            except QueryPending:
-                return [
-                    self._status_block("Loading package inventory…", "note"),
-                    self._block("note", text=self.VALIDATE_ALL),
-                ]
-        if self._duplicate_pending:
-            if self._duplicate_kind == "all":
-                progress = (f"Validating {len(self._duplicate_results)}/"
-                            f"{len(self._duplicate_candidates)} installations…")
-            else:
-                progress = "Another candidate validation is running…"
-            return [
-                self._status_block(progress, "note"),
-                self._block("action", label="Cancel validation",
-                            action="maintenance-action", sub="duplicates-cancel",
-                            button=True, right="Stops after the current candidate"),
-                self._block("note", text=self.VALIDATE_ALL),
-            ]
-        return [
-            self._block("action", label="Validate All Installations",
-                        action="maintenance-action", sub="validate-all", button=True),
-            self._block("note", text=self.VALIDATE_ALL),
-        ]
-
-    def _duplicate_candidate_key(self, deps, name, path):
-        identity = renorm_validation.identity(deps, name, Path(path))
-        return (name, str(path), json.dumps(identity, sort_keys=True) if identity else None)
-
-    def _duplicate_candidate_status(self, deps, name, candidate):
-        path = candidate.get("path")
-        if not path:
-            return "Not checked", "candidate executable is unavailable"
-        key = self._duplicate_candidate_key(deps, name, path)
-        result = self._duplicate_results.get(key)
-        if result is None:
-            result = renorm_validation.cached_candidate(deps, name, Path(path))
-        if candidate.get("unverified") and (result is None or result.get("missing")):
-            return "Not checked", candidate.get("error") or "complete validation evidence is unavailable"
-        if result is not None:
-            if result.get("ok"):
-                return "Compatible", ""
-            if result.get("invalid_private"):
-                return "Invalid", result.get("error") or "Private installation evidence failed"
-            if result.get("unverified"):
-                return "Not checked", result.get("error") or "complete validation evidence is unavailable"
-            if result.get("missing"):
-                return "Missing", result.get("error") or "installation is missing"
-            return "Incompatible", result.get("error") or "behavioral validation failed"
-        error = candidate.get("error") or ""
-        if candidate.get("unverified") or "unverified" in error.lower():
-            return "Not checked", error or "complete validation evidence is unavailable"
-        if error:
-            return "Incompatible", error
-        return "Not checked", "validation evidence is unavailable"
-
-    def _validate_duplicate_candidates(self):
-        request = self._duplicate_request
-        candidates = list(self._duplicate_candidates)
-        results = {}
-        try:
-            deps = renorm_deps.Dependencies(self.app)
-            for name, path in candidates:
-                if self._duplicate_request != request:
-                    break
-                key = self._duplicate_candidate_key(deps, name, path)
-                if Path(path).is_file():
-                    try:
-                        result = renorm_validation.probe_candidate(
-                            deps, name, Path(path), recheck=True)
-                    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-                        result = {"ok": False, "error": str(error), "cached": False}
-                else:
-                    result = {"ok": False,
-                              "error": "candidate executable is missing or not executable",
-                              "cached": False}
-                results[key] = result
-                self._duplicate_events.put((request, key, result))
-            summary = {"checked": len(results), "total": len(candidates),
-                       "canceled": self._duplicate_request != request}
-        except Exception as error:
-            self._duplicate_events.put((request, None, {
-                "checked": len(results), "total": len(candidates),
-                "error": f"{error.__class__.__name__}: {error}"}))
-            raise
-        self._duplicate_events.put((request, None, summary))
-        return summary
-
-    def _finish_duplicate_validation(self, summary):
-        self._duplicate_pending = False
-        self._rows_cache.clear()
-        summary = summary or {}
-        if summary.get("error"):
-            self._set_notice("Candidate validation failed: " + summary["error"], "warning")
-        else:
-            self._set_notice(
-                f"Candidate validation finished: "
-                f"{summary.get('checked', len(self._duplicate_results))}"
-                f"/{summary.get('total', len(self._duplicate_candidates))} checked", "ok")
-
-    def _begin_candidate_validation(self, candidates, notice, *, kind, clear_results):
-        self._duplicate_request += 1
-        self._duplicate_kind = kind
-        self._validate_all_requested = False
-        if clear_results:
-            self._duplicate_results.clear()
-        else:
-            deps = self._deps()
-            for name, path in candidates:
-                self._duplicate_results.pop(
-                    self._duplicate_candidate_key(deps, name, path), None)
-        self._duplicate_candidates = candidates
-        self._query_timeout_key = None
-        self._duplicate_pending = bool(candidates)
-        self._invalidate_duplicates()
-        self._set_notice(notice if candidates
-                         else "No candidate installations to validate")
-        self._schedule_duplicate_validation()
-
-    def _candidate_validation_busy(self):
-        if not self._duplicate_pending:
-            return False
-        self._set_notice(
-            "Candidate validation is already running; cancel it before starting another",
-            "warning")
-        return True
-
-    def _start_validate_all(self):
-        inventory = self._inventory()
-        if inventory is None:
-            self._validate_all_requested = False
-            self._set_notice("Package inventory unavailable", "warning")
-            return False
-        candidates = [(record["name"], candidate.get("path"))
-                      for record in inventory.get("packages", ())
-                      if record.get("supported")
-                      for candidate in record.get("candidates") or ()
-                      if candidate.get("path")]
-        self._begin_candidate_validation(
-            candidates, "Validating all discovered installations…",
-            kind="all", clear_results=True)
-        return True
-
-    def _validate_package_providers(self, name):
-        if self._candidate_validation_busy():
-            return
-        data = self._inventory() or {}
-        record = (data.get("by_name") or {}).get(name) or {}
-        candidates = [(name, candidate.get("path"))
-                      for candidate in record.get("candidates") or ()
-                      if candidate.get("path")]
-        if not candidates:
-            self._set_notice("No installed providers to validate for " + name, "warning")
-            return
-        self._begin_candidate_validation(
-            candidates, f"Validating providers for {name}…",
-            kind="package", clear_results=False)
-
-    def _maintenance_duplicates_blocks(self):
-        inventory = self._inventory()
-        if inventory is None:
-            return [self._status_block("Package inventory unavailable", "error")]
-        matches = inventory["duplicates"]
-        if not matches:
-            return [self._status_block("No duplicate installations detected.", "ok")]
-        if self._duplicate_pending:
-            self._schedule_duplicate_validation()
-        deps = renorm_deps.Dependencies(self.app)
-        columns = [("Tool", 16, 5), ("Source", 10, 4), ("Version", 12, 3),
-                   ("State", 9, 3), ("Compatibility", 26, 2)]
-        rows = []
-        for index, item in enumerate(matches):
-            for candidate_index, candidate in enumerate(item["candidates"]):
-                status, _reason = self._duplicate_candidate_status(deps, item["name"], candidate)
-                rows.append(self._block(
-                    "table_row", columns=columns,
-                    cells=[item["name"] if candidate_index == 0 else "",
-                           str(candidate.get("source") or "unknown").title(),
-                           self._short_version(candidate.get("version")),
-                           "Active" if candidate.get("active") else "Inactive", status],
-                    payload={"kind": "package", "name": item["name"]}
-                            if candidate_index == 0 else None,
-                    role="warning" if status == "Incompatible" else
-                         "hint" if status == "Not checked" else "body"))
-            if index + 1 < len(matches):
-                rows.append(self._block("blank"))
-        blocks = self._table_blocks(columns, rows)
-        if self._duplicate_pending:
-            if self._duplicate_kind == "duplicates":
-                progress = (f"Validating {len(self._duplicate_results)}/"
-                            f"{len(self._duplicate_candidates)} candidates…")
-            else:
-                progress = "Another candidate validation is running…"
-            blocks.append(self._status_block(progress, "note"))
-            blocks.append(self._block("action", label="Cancel validation",
-                                      action="maintenance-action", sub="duplicates-cancel",
-                                      button=True,
-                                      right="Stops after the current candidate"))
-        else:
-            blocks.append(self._block("action", label="Validate candidates",
-                                      action="maintenance-action", sub="duplicates-validate",
-                                      button=True, right="Rechecks every discovered copy"))
-        blocks.append(self._block(
-            "note", text="Compatible means the version and required behavior checks passed. "
-                         "Not checked means complete evidence is unavailable or stale."))
-        return blocks
-
-    def _maintenance_clean_blocks(self):
-        plan, error = self._maintenance_plan("clean", lambda: renorm_maintenance.plan_clean(self.app))
-        if error:
-            return [self._status_block("Clean plan unavailable: " + error, "error")]
-        if not hasattr(self, "_clean_selected"):
-            self._clean_selected = set(plan.get("default_selection", []))
-        selected = getattr(self, "_clean_selected", set())
-        available = {item["path"] for item in plan["items"] if not item.get("blocked")}
-        self._clean_selected = {path for path in selected if path in available}
-        columns = [("Item", 28, 5), ("Category", 15, 4), ("Size", 10, 4),
-                   ("State", 14, 3), ("Details", 36, 2)]
-        blocks = [self._block("action", label="Review selected cleanup",
-                              action="maintenance-action", sub="clean", button=True,
-                              right=f"{len(self._clean_selected)} selected"),
-                  self._block("table_header", columns=columns)]
-        for item in plan["items"]:
-            blocked = item.get("blocked")
-            chosen = item["path"] in self._clean_selected and not blocked
-            state = "Blocked" if blocked else ("Selected" if chosen else "Available")
-            name = item.get("name") or Path(item["path"]).name
-            if "/commands/" in item["path"]:
-                name += " (wrapper)"
-            detail = item.get("description") or ""
-            blocks.append(self._block(
-                "table_row", columns=columns,
-                cells=[self._checkbox("on" if chosen else "off") + " " + name,
-                       renorm_maintenance.clean_category_label(item),
-                       human_size(item["size"]), state, detail],
-                payload={"kind": "clean", "item": item},
-                role="warning" if blocked else "body"))
-        blocks.append(self._block(
-            "note", text="Disposable resources start selected. Unrecorded Private residual "
-                         "directories are never selected automatically; recorded installations "
-                         "are never removed by Clean."))
-        for notice in plan.get("notices", []):
-            blocks.append(self._block("note", text=notice))
-        if plan.get("blocked"):
-            running = plan.get("running") or {}
-            workspaces = running.get("workspaces") or []
-            if workspaces:
-                blocks.append(self._status_block(
-                    "Cleanup blocked by active workspaces", "warning"))
-                for workspace in workspaces:
-                    path = workspace.get("path")
-                    if not path:
-                        continue
-                    label = renorm_maintenance._display_project_path(self.app, path)
-                    if workspace.get("current"):
-                        label += " (Current)"
-                    blocks.append(self._block("text", text="  " + label))
-                blocks.append(self._block(
-                    "note", text="Close the affected workspaces before proceeding."))
-            else:
-                blocks.append(self._status_block(
-                    "Close running RenormTerm work before cleaning: "
-                    + plan["blocked"], "warning"))
-        if not plan["items"]:
-            blocks.append(self._block("note", text="Nothing cleanable was found."))
-        return blocks
-
-    def _maintenance_application_blocks(self):
-        deployment = self.deployment or {}
-        owner = deployment.get("owner")
-        pairs = [
-            ("Version", self.source.get("version") or "Unknown"),
-            ("Revision", self.revision),
-            ("Ownership", str(owner or "unknown").title()),
-            ("Root", str(deployment.get("root") or "Unknown")),
-        ]
-        blocks = [
-            self._block("kv_grid", groups=[{"title": "Deployment", "pairs": pairs}]),
-            self._block("blank"),
-            self._block("section", text="Application Lifecycle"),
-            self._block("note", text="Close all RenormTerm workspaces and persistent "
-                                     "terminals first; active work blocks these operations. "
-                                     "Review and run the commands from an external terminal."),
-            self._block("blank"),
-            self._block("text", text="Upgrade", role="title"),
-        ]
-        if owner == "renormterm":
-            blocks.extend([
-                self._block("note", text="Switch between compatible managed versions, "
-                                         "including upgrades and downgrades. Supports --dry-run."),
-                self._block("text", text="  renorm manage upgrade"),
-                self._block("text", text="  renorm manage upgrade --version VERSION"),
-                self._block("text", text="  renorm manage upgrade --archive PATH"),
-            ])
-        else:
-            blocks.append(self._block(
-                "note", text="Application Upgrade requires a managed RenormTerm deployment. "
-                             "A checkout deployment updates through Git and "
-                             "scripts/deploy-local.sh."))
-        blocks.extend([
-            self._block("blank"),
-            self._block("text", text="Uninstall", role="title"),
-            self._block("note", text="Default uninstall removes the application, private "
-                                     "runtime, cache, state, recovery data, RenormTerm-managed "
-                                     "configuration, deployment links and shell hooks; unknown "
-                                     "user files are retained. --keep-config preserves user "
-                                     "configuration."),
-            self._block("text", text="  renorm manage uninstall"),
-            self._block("text", text="  renorm manage uninstall --keep-config"),
-            self._block("note", text="Both commands support --dry-run. Remove individual "
-                                     "packages in Packages; Clean Up keeps routine storage "
-                                     "maintenance inside Manager."),
-        ])
-        return blocks
-
-    # -- drawing -----------------------------------------------------------
 
     def _put(self, y, x, text, role="body"):
         if self._screen is None:
@@ -2071,612 +754,196 @@ class ManagerUI:
         except curses.error:
             pass
 
-    def _selected_role(self, role):
-        mapped = {"button": "selected_title", "button_warning": "selected_warning",
-                  "button_disabled": "button_disabled",
-                  "configured": "selected_title"}.get(role)
-        if mapped is not None:
-            return mapped
-        candidate = "selected_" + role
-        return candidate if candidate in self.styles else "selected"
-
-    def _put_line(self, y, x, line, role, width, active=False):
-        if isinstance(line, str):
-            self._put(y, x, clip(line, width),
-                      self._selected_role(role) if active else role)
-            return
-        column = 0
-        for text, segment_role in line:
-            if column >= width:
-                break
-            shown = clip(str(text), width - column)
-            if active:
-                segment_role = self._selected_role(segment_role)
-            self._put(y, x + column, shown, segment_role)
-            column += display_width(shown)
-
-    def _fill(self, y, x, width, role):
-        if width > 0:
-            self._put(y, x, " " * width, role)
-
     def _line(self, y, x, width, role="border"):
         if width > 0:
             self._put(y, x, self._glyph("─", "-") * width, role)
 
-    def _pad(self, text, width):
-        text = clip(str(text), width)
-        return text + " " * max(0, width - display_width(text))
-
     def _word_wrap(self, text, width):
-        words = clean(text).split()
-        if not words:
-            return [""]
-        lines = []
-        current = ""
-        for word in words:
-            if display_width(word) > width:
-                if current:
-                    lines.append(current)
-                    current = ""
-                lines.extend(wrap(word, width))
-                continue
-            candidate = word if not current else current + " " + word
-            if display_width(candidate) <= width:
-                current = candidate
-            else:
-                lines.append(current)
-                current = word
-        if current:
-            lines.append(current)
-        return lines
+        lines = list(wrap(clean(str(text)), max(1, width)))
+        return lines or [""]
 
-    def _table_layout(self, columns, width):
-        active = list(columns)
-        while len(active) > 1:
-            total = sum(size for _title, size, _priority in active) + 2 * (len(active) - 1)
-            if total <= width:
-                break
-            drop = min(range(1, len(active)), key=lambda index: (active[index][2], -index))
-            active.pop(drop)
-        starts = []
-        used = 0
-        for _title, size, _priority in active:
-            starts.append(used)
-            used += size + 2
-        return active, starts
+    def _selected_role(self, role):
+        candidate = "selected_" + role
+        return candidate if candidate in self.styles else "selected"
 
-    def _display_block(self, block, width, narrow):
-        kind = block.get("type")
-        role = block.get("role", "body")
-        if kind == "blank":
-            return [("", "body")]
-        if kind == "section":
-            title = block.get("text", "")
-            if block.get("right"):
-                title += "  ·  " + str(block["right"])
-            rule = self._glyph("─", "-") * max(0, min(width, 48))
-            lines = [(rule, "border"), (title, "title")]
-            if block.get("note"):
-                lines.extend((line, "hint")
-                             for line in self._word_wrap(block["note"], max(1, width)))
-            return lines
-        if kind == "status":
-            symbol = {"ok": self._glyph("●", "+"), "warning": "!",
-                      "error": self._glyph("×", "x"), "note": self._glyph("·", ".")}.get(
-                block.get("status"), ".")
-            status_role = {"ok": "success", "warning": "warning", "error": "error"}.get(
-                block.get("status"), "hint")
-            text = block.get("text", "")
-            wrapped = self._word_wrap(text, max(1, width - 2))
-            lines = [(symbol + " " + wrapped[0], status_role)]
-            lines.extend(("  " + line, status_role) for line in wrapped[1:])
-            return lines
-        if kind == "table_header":
-            if narrow and not block.get("sticky"):
-                return []
-            active, starts = self._table_layout(block.get("columns", []), width)
-            if not active:
-                return []
-            header = "  ".join(self._pad(title, size) for title, size, _ in active).rstrip()
-            return [(header, "hint"), (self._glyph("─", "-") * min(width, sum(
-                size for _title, size, _priority in active) + 2 * (len(active) - 1)), "border")]
-        if kind == "table_row":
-            columns = block.get("columns", [])
-            cells = list(block.get("cells", []))
-            staged = bool(block.get("staged"))
-            field = block.get("staged_field", 0)
-            if not isinstance(field, int) or field >= len(cells):
-                field = 0
-            marker = " " + self._glyph("●", "*")
-            if narrow and not block.get("aligned"):
-                title = str(cells[0]) if cells else ""
-                line = [(title, role)]
-                if staged:
-                    line.append((marker, "warning"))
-                lines = [(line, role)]
-                detail = []
-                for index, cell in enumerate(cells[1:], 1):
-                    if cell in ("", None):
-                        continue
-                    if detail:
-                        detail.append(("  ·  ", "hint"))
-                    if staged and index == field:
-                        detail.append((str(cell) + marker, "warning"))
-                    else:
-                        detail.append((str(cell), "hint"))
-                if detail:
-                    lines.append((detail, "hint"))
-                return lines
-            active, _starts = self._table_layout(columns, width)
-            parts = []
-            for index, (_title, size, _priority) in enumerate(active):
-                cell = str(cells[index]) if index < len(cells) else ""
-                if staged and index == field:
-                    content = clip(cell, max(0, size - display_width(marker)))
-                    parts.append((content, role))
-                    parts.append((marker, "warning"))
-                    parts.append((" " * max(0, size - display_width(content)
-                                             - display_width(marker)), role))
-                else:
-                    parts.append((self._pad(cell, size), role))
-                if index < len(active) - 1:
-                    parts.append(("  ", "body"))
-            return [(parts, role)]
-        if kind == "check":
-            prefix = block.get("prefix")
-            state = block.get("state", "off")
-            mark = self._checkbox(state)
-            label = block.get("label", "")
-            line = " " * block.get("indent", 0)
-            if prefix:
-                line += prefix + " "
-            line += mark + " " + label
-            right = block.get("right") or ""
-            right_role = block.get("right_role", "hint")
-            staged = bool(block.get("staged"))
-            target = min(width, 80)
-            if staged:
-                segments = [(line, role), (" " + self._glyph("●", "*"), "warning")]
-                used = display_width(line) + 2
-                if right and used + display_width(right) + 2 <= target:
-                    segments.append((" " * (target - used - display_width(right)), role))
-                    segments.append((right, right_role))
-                elif right:
-                    segments = [(line, role), (" " + self._glyph("●", "*"), "warning")]
-                lines = [(segments, role)]
-                if right and used + display_width(right) + 2 > target:
-                    lines.append(([(" " * (block.get("indent", 0) + 6), "body"),
-                                   (right, right_role)], right_role))
-            else:
-                lines = [(line, role)]
-                if right:
-                    if display_width(line) + display_width(right) + 2 <= target:
-                        lines[0] = ([(line + " " * (target - display_width(line)
-                                                    - display_width(right)), role),
-                                     (right, right_role)], role)
-                    else:
-                        lines.append(([(" " * (block.get("indent", 0) + 6), "body"),
-                                       (right, right_role)], right_role))
-            if block.get("detail"):
-                prefix = " " * (block.get("indent", 0) + 6)
-                lines.extend((prefix + detail_line, "hint") for detail_line in
-                             self._word_wrap(block["detail"], max(1, width - len(prefix))))
-            return lines
-        if kind == "action":
-            label = block.get("label", "")
-            right = block.get("right") or ""
-            indent = " " * block.get("indent", 0)
-            lines = []
-            if block.get("button") or block.get("action"):
-                text = indent + "  " + label + "  "
-                segment_role = "button_disabled" if block.get("disabled") else "button"
-                if block.get("configured"):
-                    text = indent + "  " + self._glyph("✓", "*") + " " + label + "  "
-                    segment_role = "configured"
-                if right and (display_width(text) + 2 + display_width(right) > width):
-                    lines.append(([(text, segment_role)], segment_role))
-                    lines.append((indent + "  " + right, "hint"))
-                else:
-                    segments = [(text, segment_role)]
-                    if right:
-                        segments.append(("  " + right, "hint"))
-                    lines.append((segments, segment_role))
-            else:
-                lines.append(("  " + label, "hint" if block.get("disabled") else role))
-            if block.get("detail"):
-                lines.extend(("    " + line, "hint") for line in
-                             self._word_wrap(block["detail"], max(1, width - 4)))
-            return lines
-        if kind == "kv_grid":
-            return self._kv_lines(block.get("groups", []), width, narrow)
-        if kind == "bar":
-            label = block.get("label", "")
-            total = max(1, block.get("total", 1))
-            value = block.get("value", 0)
-            width_bar = max(8, min(24, width - 34))
-            filled = int(round(width_bar * value / total)) if total else 0
-            bar = self._glyph("█", "#") * filled + self._glyph("░", "-") * (width_bar - filled)
-            text = f"{label:<18} {bar} {human_size(value):>9}"
-            return [(text, "body")]
-        if kind == "note":
-            return [(line, "hint") for line in self._word_wrap(block.get("text", ""), max(1, width))]
-        if kind == "text":
-            return [(line, role) for line in self._word_wrap(block.get("text", ""), max(1, width))]
-        return []
+    def _visual_lines(self, entries, width):
+        visual = []
+        content_width = max(1, width - 4)
+        for entry in entries:
+            kind = entry.get("kind")
+            if kind == "heading":
+                if visual:
+                    visual.append(("", "body", None))
+                for line in self._word_wrap(entry["text"], content_width):
+                    visual.append((line, "section", None))
+            elif kind == "text":
+                for line in self._word_wrap(entry.get("text", ""), content_width):
+                    visual.append(("  " + line, entry.get("role", "body"), None))
+            elif kind == "row":
+                mark = {"on": "[x]", "off": "[ ]", "mixed": "[-]"}.get(entry.get("state"))
+                prefix = (mark + " ") if mark else ""
+                indent = " " * int(entry.get("indent", 0))
+                text = indent + prefix + entry.get("label", "")
+                if entry.get("detail"):
+                    text += "  " + str(entry["detail"])
+                lines = self._word_wrap(text, content_width)
+                for index, line in enumerate(lines):
+                    visual.append(("  " + ("  " if index else "") + line,
+                                   entry.get("role", "body"), entry["id"]))
+            elif kind == "action":
+                text = self._glyph("▸ ", "> ") + entry.get("label", "")
+                if entry.get("detail"):
+                    text += "  " + str(entry["detail"])
+                lines = self._word_wrap(text, content_width)
+                for index, line in enumerate(lines):
+                    visual.append(("  " + ("  " if index else "") + line,
+                                   entry.get("role", "button"), entry["id"]))
+        return visual
 
-    def _kv_lines(self, groups, width, narrow):
-        if not groups:
-            return []
-        prepared = []
-        for group in groups:
-            pairs = group.get("pairs", [])
-            key_width = max((display_width(key) for key, _value in pairs), default=0)
-            group_width = key_width + 2 + max(
-                (display_width(str(value)) for _key, value in pairs), default=0)
-            prepared.append((group, pairs, key_width, group_width))
-        lines = []
-        two_columns = (not narrow and len(prepared) > 1
-                       and sum(item[3] + 4 for item in prepared[:2]) <= width)
-        if two_columns:
-            left, right = prepared[:2]
-            lines.append((left[0].get("title", ""), "title"))
-            lines.append((" " * (left[3] + 4) + right[0].get("title", ""), "title"))
-            for index in range(max(len(left[1]), len(right[1]))):
-                row = ""
-                for group, pairs, key_width, group_width in (left, right):
-                    if index < len(pairs):
-                        key, value = pairs[index]
-                        cell = self._pad(key, key_width) + "  " + str(value)
-                        row += self._pad(cell, group_width) + "    "
-                lines.append((row.rstrip(), "body"))
-        else:
-            for group, pairs, key_width, _group_width in prepared:
-                lines.append((group.get("title", ""), "title"))
-                for key, value in pairs:
-                    lines.append((self._pad(key, key_width) + "  " + str(value), "body"))
-                lines.append(("", "body"))
-        return lines
+    def _selectable_ids(self, entries):
+        return [entry["id"] for entry in entries if entry.get("id")]
 
-    def _draw(self, loading=None):
-        screen = self._screen
-        if screen is None:
+    def _current_index(self, selectable):
+        if not selectable:
+            return None
+        key = self._view_key()
+        selected = self.selection.get(key)
+        if selected not in selectable:
+            selected = selectable[0]
+            self.selection[key] = selected
+        return selectable.index(selected)
+
+    def _move(self, delta, entries=None, page=None):
+        entries = self._entries() if entries is None else entries
+        selectable = self._selectable_ids(entries)
+        if not selectable:
             return
-        height, width = screen.getmaxyx()
-        screen.bkgdset(" ", self.styles["body"])
-        screen.erase()
-        self._row_positions = {}
-        self._nav_positions = {}
-        self._primary_hits = {}
-        self._tab_hits = {}
-        self._search_hit = None
-        self._status_hit = None
-        if height < 5 or width < 20:
+        index = self._current_index(selectable)
+        if page is not None:
+            index += page
+        else:
+            index += delta
+        index = max(0, min(len(selectable) - 1, index))
+        self.selection[self._view_key()] = selectable[index]
+
+    def _selected_entry(self, entries=None):
+        entries = self._entries() if entries is None else entries
+        selectable = self._selectable_ids(entries)
+        index = self._current_index(selectable)
+        if index is None:
+            return None
+        wanted = selectable[index]
+        return next(entry for entry in entries if entry.get("id") == wanted)
+
+    def _draw(self):
+        if self._screen is None:
             return
-        title = "RenormTerm Manager"
-        self._put(0, 1, title, "title")
-        breadcrumb = "  " + self._breadcrumb()
-        if 2 + display_width(title) + display_width(breadcrumb) < width - 18:
-            self._put(0, 2 + display_width(title), clip(breadcrumb, width - 4), "hint")
-        self._line(1, 0, width)
-        self._review_action_hit = None
-        if loading:
-            self._put(max(3, height // 2), 2, loading, "hint")
-            self._put(height - 1, 2, "q Close", "hint")
+        self._screen.bkgdset(" ", self.styles.get("body", curses.A_NORMAL))
+        self._screen.erase()
+        height, width = self._screen.getmaxyx()
+        if self.mode in ("review", "text"):
+            self._draw_overlay(height, width)
+            self._screen.refresh()
             return
-        wide = self._wide(width)
-        if not wide:
-            self._draw_primary_tabs(2, width)
-            action_y = 3
-            body_top = 5
-        else:
-            action_y = 2
-            body_top = 4
-        self._draw_review_action(action_y, width)
-        body_bottom = height - 2
-        self.nav_index = self._nav_section_index(self.section)
-        if wide:
-            nav_width = self._nav_width()
-            nav_x = 1
-            self._draw_nav(body_top, nav_x, nav_width, body_bottom - body_top)
-            for y in range(body_top, body_bottom):
-                self._put(y, nav_x + nav_width + 1, self._glyph("│", "|"), "border")
-            content_x = nav_x + nav_width + 4
-            content_width = width - content_x - 2
-        else:
-            content_x = 2
-            content_width = width - 4
-        page = self._top_page()
-        cursor = body_top
-        if self.detail is None and self._secondary_tabs(page):
-            cursor += self._draw_secondary_tabs(cursor, content_x, content_width, page)
-        if self.detail is not None:
-            self._put(cursor, content_x, clip(self._detail_title(), content_width), "title")
-            cursor += 2
-        elif page == "overview":
-            self._put(cursor, content_x, self._section_title(), "title")
-            cursor += 1
-            description = self._word_wrap(self._section_description(), content_width)[:2]
-            for line in description:
-                self._put(cursor, content_x, line, "hint")
-                cursor += 1
-            cursor += 1
-        if page == "packages" and self.detail is None:
-            cursor = self._draw_package_filters(cursor, content_x, content_width)
-        blocks = self._rows()
-        self._draw_blocks(cursor, content_x, content_width, body_bottom, blocks)
-        if self.notice:
-            self._put(height - 2, 2, clip(self.notice, width - 4),
-                      self.notice_role if self.notice_role != "hint" else "hint")
-        else:
-            self._line(height - 2, 0, width)
-        self._draw_footer(height - 1, width, blocks)
-
-    def _draw_review_action(self, y, width):
-        if self._top_page() == "maintenance" and self.section[1] == "application":
-            return
-        pending = self._pending_changes()
-        derived = self.base_snapshot is None
-        if pending:
-            label = f"Review & Apply · {pending} change(s)"
-            role = "button_warning"
-        elif derived:
-            label = "Review & Apply · Save configuration"
-            role = "button_warning"
-        else:
-            label = self._review_label()
-            role = "button"
-        text = "  " + label + "  "
-        self._put(y, 2, clip(text, width - 4), role)
-        self._review_action_hit = (2, 2 + display_width(text), y)
-
-    def _draw_primary_tabs(self, y, width):
-        page = self._top_page()
-        labels = [("overview", "1 Overview"), ("features", "2 Features"),
-                  ("packages", "3 Packages"), ("maintenance", "4 Maintenance")]
-        if width < 56:
-            labels = [("overview", "1 Ov"), ("features", "2 Fe"),
-                      ("packages", "3 Pa"), ("maintenance", "4 Ma")]
-        x = 2
-        hits = []
-        for identifier, label in labels:
-            if x + display_width(label) + 2 > width:
-                break
-            role = ("selected_title" if self.focus == "nav" and page == identifier
-                    else "title" if page == identifier else "hint")
-            self._put(y, x, " " + label + " ", role)
-            hits.append((x, x + display_width(label) + 2, identifier))
-            x += display_width(label) + 3
-        self._primary_hits[y] = hits
-
-    def _draw_secondary_tabs(self, y, x, width, page):
-        tabs = self._secondary_tabs(page)
-        active = next((i for i, (sub, _) in enumerate(tabs) if sub == self.section[1]), 0)
-        labels = [" " + label + " " for _, label in tabs]
-        lengths = [display_width(label) for label in labels]
-
-        def span(start, stop):
-            return sum(lengths[start:stop]) + stop - start - 1
-
-        if span(0, len(tabs)) <= width:
-            start, stop = 0, len(tabs)
-        else:
-            start, stop = active, active + 1
-            while stop < len(tabs) and span(start, stop + 1) + 2 * (
-                    (start > 0) + (stop + 1 < len(tabs))) <= width:
-                stop += 1
-            while start > 0 and span(start - 1, stop) + 2 * (
-                    (start > 1) + (stop < len(tabs))) <= width:
-                start -= 1
-
-        hits = []
-        position = x
-        if start > 0:
-            self._put(y, x, self._glyph("‹", "<"), "title")
-            hits.append((x, x + 2, tabs[start - 1][0]))
-            position += 2
-        end = x + width - (2 if stop < len(tabs) else 0)
-        for index in range(start, stop):
-            shown = clip(labels[index], max(0, end - position))
-            cells = display_width(shown)
-            self._put(y, position, shown, "title" if index == active else "hint")
-            if index == active:
-                self._put(y + 1, position, self._glyph("─", "-") * cells, "title")
-            hits.append((position, position + cells, tabs[index][0]))
-            position += cells + 1
-        if stop < len(tabs):
-            self._put(y, x + width - 1, self._glyph("›", ">"), "title")
-            hits.append((end, x + width, tabs[stop][0]))
-        self._tab_hits[y] = hits
-        return 2
-
-    def _draw_package_filters(self, y, x, width):
-        status_label = "Status: " + self._package_status_label()
-        prefix = "Search: "
-        box_width = max(12, min(28, width - display_width(prefix)
-                                - display_width(status_label) - 4))
-        inner_width = max(1, box_width - 2)
-        query = clip(self._package_search, max(1, inner_width - 1)
-                     if self._package_editing else inner_width)
-        cursor = "_" if self._package_editing else ""
-        inner = query + cursor + " " * max(0, inner_width - display_width(query) - len(cursor))
-        content = "[" + clip(inner, inner_width) + "]"
-        self._put(y, x, prefix, "hint")
-        role = "selected" if self._package_editing else ("body" if self._package_search else "hint")
-        self._put(y, x + display_width(prefix), content, role)
-        search_end = x + display_width(prefix) + display_width(content)
-        self._search_hit = (x, min(search_end, x + width), y)
-        status_x = search_end + 4
-        shown_status = clip(status_label, max(1, x + width - status_x))
-        self._put(y, status_x, shown_status, "hint")
-        self._status_hit = (status_x, status_x + display_width(shown_status), y)
-        self._line(y + 1, x, width, "border")
-        return y + 2
-
-    def _draw_nav(self, top, x, width, height):
-        items = self._nav()
-        page = self._top_page()
-        selected = self.nav_index
-        offset = 0
-        if len(items) > height:
-            offset = max(0, min(selected - height // 2, len(items) - height))
-        for line, index in enumerate(range(offset, min(len(items), offset + height))):
-            item = items[index]
-            y = top + line
-            active = item["page"] == page
-            focused = active and self.focus == "nav"
-            if focused:
-                self._fill(y, x, width, "selected")
-            role = "selected_title" if focused else ("title" if active else "body")
-            self._put(y, x, " ", role)
-            self._put(y, x + 1, self._glyph("▌", ">") if active else " ", role)
-            label = clip(item["label"], max(1, width - 3))
-            self._put(y, x + 3, label, role)
-            if self._page_staged(item["page"]):
-                dot_role = "selected_warning" if focused else "warning"
-                self._put(y, x + 3 + display_width(label), " " + self._glyph("●", "*"),
-                          dot_role)
-            self._nav_positions[y] = index
-
-    def _draw_blocks(self, top, x, width, bottom, blocks):
-        state = self.views.setdefault(self._view_key(), {"index": 0, "offset": 0})
-        selectable = [index for index, block in enumerate(blocks) if block.get("payload")]
-        previous_id = state.get("id")
-        if previous_id is not None:
-            match = next((index for index, block in enumerate(blocks)
-                          if self._block_id(block) == previous_id), None)
-            if match is not None:
-                state["index"] = match
-            else:
-                state.pop("id", None)
-        if selectable and self.detail is None:
-            state["index"] = min(state.get("index", 0), len(blocks) - 1)
-            if state["index"] not in selectable:
-                state["index"] = self._nearest_selectable(selectable, state["index"])
-        narrow = not self._wide(self._screen.getmaxyx()[1])
-        rendered = [self._display_block(block, width, narrow) for block in blocks]
-        for index in range(len(rendered) - 1):
-            if (blocks[index].get("type") == "action"
-                    and blocks[index + 1].get("type") == "action"):
-                rendered[index].append(("", "body"))
-        sticky = next((index for index, block in enumerate(blocks) if block.get("sticky")), None)
-        if sticky is not None and top + len(rendered[sticky]) < bottom:
-            for line, role in rendered[sticky]:
-                self._put_line(top, x, line, role, width)
-                top += 1
-            rendered[sticky] = []
-        elif sticky is not None:
-            sticky = None
-        heights = list(map(len, rendered))
-        available = bottom - top
-        if available <= 0 or not blocks:
-            return
-        if (self.detail is None and state.get("index", 0) == 0
-                and 0 not in selectable and sum(heights) <= available and selectable):
-            state["index"] = selectable[0]
-        selected = state.get("index", 0)
-        if selected in selectable:
-            state["id"] = self._block_id(blocks[selected])
-        if selected in selectable:
-            while state["offset"] > selected:
-                state["offset"] = max(0, state["offset"] - 1)
-            used = sum(heights[state["offset"]:selected + 1])
-            while used > available and state["offset"] < selected:
-                used -= heights[state["offset"]]
-                state["offset"] += 1
-        else:
-            state["offset"] = max(0, min(state.get("offset", 0), len(blocks) - 1))
-        y = top
-        index = state["offset"]
-        while index < len(blocks) and y < bottom:
-            block = blocks[index]
-            active = self.focus == "content" and index == state.get("index") and block.get("payload")
-            lines = rendered[index]
-            active_lines = (1 if active and block.get("type") == "action"
-                            else len(lines))
-            if active:
-                if block.get("type") != "action":
-                    for offset in range(min(active_lines, bottom - y)):
-                        self._fill(y + offset, x, width, "selected")
-                if x >= 2:
-                    self._put(y, x - 2, self._glyph("›", ">"), "title")
-            for offset, (line, role) in enumerate(lines):
-                if y + offset >= bottom:
+        self._put(0, 2, clip(renorm_manager.MANAGER_TITLE, max(1, width - 4)), "title")
+        if self.mode == "main":
+            x = 2
+            for index, (page, label) in enumerate(PAGES, 1):
+                active = page == self.page
+                text = ("[" + str(index) + " " + label + "]") if active else (" " + str(index) + " " + label + " ")
+                role = "selected" if active else "body"
+                if x + display_width(text) >= width - 1:
                     break
-                self._put_line(y + offset, x, line, role, width,
-                               active and offset < active_lines)
-                self._row_positions[y + offset] = index
-            y += len(lines)
-            index += 1
-
-    def _draw_footer(self, y, width, blocks):
-        page = self._top_page()
-        if self._package_editing:
-            hints = "Type to filter   Backspace Delete   Enter/Esc Done"
-        elif self.focus == "nav":
-            hints = "↑↓ Move   Enter Open   q Close"
-        elif self.detail is not None:
-            hints = "↑↓ Move   Enter Select   Esc Back   q Close"
-        elif page == "overview":
-            hints = "↑↓ Move   Enter Details   Esc Nav   / Search   q Close"
-        elif page == "features":
-            hints = ("↑↓ Move   Enter Expand   Space Toggle   Tab/Shift-Tab Section   "
-                     "Esc Nav   q Close")
-        elif page == "packages":
-            hints = ("↑↓ Move   Enter Details   Tab/Shift-Tab Section   / Search   "
-                     "s Status   Space Policy   Esc Nav   q Close")
-        elif self.section[1] == "diagnostics":
-            hints = ("↑↓ Move   Enter Select   Tab/Shift-Tab Section   r Run Again   "
-                     "Esc Nav   q Close")
-        elif self.section[1] == "application":
-            hints = "↑↓ Scroll   Tab/Shift-Tab Section   Esc Nav   q Close"
+                self._put(1, x, text, role)
+                x += display_width(text) + 2
         else:
-            hints = ("↑↓ Move   Space Select   Enter Review   Tab/Shift-Tab Section   "
-                     "Esc Nav   q Close")
-        if (self.focus == "content"
-                and self.section != ("maintenance", "application")
-                and not any(row.get("payload") for row in blocks)):
-            hints = "↑↓ Scroll   " + ("Esc Back   " if self.detail is not None else "Esc Nav   ") + "q Close"
-        if not self._wide(width):
-            short = {
-                "overview": "↑↓ Move  Enter  Esc Nav  q",
-                "features": "↑↓ Space  Tab  Esc  q",
-                "packages": "↑↓ Enter  Tab  / Search  s Status  Esc  q",
-                "maintenance": "↑↓ Space  Enter  Tab  Esc  q",
-            }.get(page, "↑↓ Move  Enter  Tab  Esc  q")
-            if self._package_editing:
-                short = "Type to filter  Enter/Esc"
-            elif self.focus == "nav":
-                short = "↑↓ Move  Enter Open  q"
-            elif self.detail is not None:
-                short = "↑↓ Move  Enter  Esc  q"
-            elif self.section[1] == "application":
-                short = "↑↓ Scroll  Tab  Esc Nav  q"
-            hints = short
-        if (not self._package_editing
-                and self.section != ("maintenance", "application")):
-            label = self._review_label()
-            if width < 100:
-                label = "Review" if label == "Review Maintenance" else "Apply"
-            hints = f"a {label}   " + hints
-        self._put(y, 2, clip(hints, width - 4), "hint")
+            title = {"detail": (self.detail or {}).get("name") or self.detail.get("kind")
+                     if self.detail else "", "clean": "Clean Up", "upgrade": "Application Upgrade"}.get(
+                self.mode, self.mode.title())
+            self._put(1, 2, clip(self._glyph("› ", "> ") + str(title), max(1, width - 4)), "title")
+        self._put(2, 2, clip(self.notice, max(1, width - 4)),
+                  self.notice_role if self.notice_role in self.styles else "hint")
+        self._line(3, 0, width)
+        entries = self._entries()
+        visual = self._visual_lines(entries, width)
+        selectable = self._selectable_ids(entries)
+        selected_id = None
+        if selectable:
+            index = self._current_index(selectable)
+            selected_id = selectable[index]
+        selected_visual = next((i for i, (text, role, key) in enumerate(visual)
+                                if selected_id is not None and key == selected_id), None)
+        body_start = 4
+        room = max(1, height - 7)
+        key = self._view_key()
+        scroll = self.scroll.get(key, 0)
+        if selected_visual is not None:
+            if selected_visual < scroll:
+                scroll = selected_visual
+            elif selected_visual >= scroll + room:
+                scroll = selected_visual - room + 1
+        scroll = max(0, min(scroll, max(0, len(visual) - room)))
+        self.scroll[key] = scroll
+        for row, index in enumerate(range(scroll, min(len(visual), scroll + room)), body_start):
+            text, role, entry_key = visual[index]
+            active = selected_id is not None and entry_key == selected_id
+            self._put(row, 2, clip(text, max(1, width - 4)),
+                      self._selected_role(role) if active else role)
+        self._line(height - 3, 0, width)
+        if self.mode == "detail":
+            hints = "↑↓ Move  Enter Activate  Esc Back  r Reload  q Quit"
+        elif self.mode == "clean":
+            hints = "↑↓ Move  Space Select  Enter Review  Esc Back"
+        elif self.mode == "upgrade":
+            hints = "↑↓ Move  Enter Activate  Esc Back"
+        elif self.page == "packages":
+            hints = "↑↓ Move  Enter Open  Space Provider  / Search  a Review  r Reload  q Quit"
+        elif self.page == "features":
+            hints = "↑↓ Move  Enter/Space Toggle  a Review  r Reload  q Quit"
+        else:
+            hints = "1-4 Pages  a Review  r Reload  ? Help  q Quit"
+        if self._dirty():
+            hints = "Staged changes  " + hints
+        self._put(height - 2, 2, clip(hints, max(1, width - 4)), "hint")
+        if height >= 20:
+            self._put(height - 1, 2, clip("Standalone Manager: viewing and maintenance do not require a workspace",
+                                          max(1, width - 4)), "hint")
 
-    # -- navigation and input ---------------------------------------------
+    def _draw_overlay(self, height, width):
+        if self.mode == "review":
+            data = self.review or {}
+            lines = data.get("lines") or []
+        else:
+            data = self.text or {}
+            lines = data.get("lines") or []
+        self._put(0, 2, clip(data.get("title") or "", max(1, width - 4)), "title")
+        self._put(1, 2, clip(data.get("subtitle") or "", max(1, width - 4)), "hint")
+        self._line(2, 0, width)
+        visual = []
+        for role, text in lines:
+            role = role if role in self.styles else "body"
+            for line in self._word_wrap(text, max(1, width - 6)):
+                visual.append((line, role))
+        room = max(1, height - 6)
+        scroll = max(0, min(data.get("scroll", 0), max(0, len(visual) - room)))
+        data["scroll"] = scroll
+        for index, (line, role) in enumerate(visual[scroll:scroll + room]):
+            self._put(3 + index, 2, line, role)
+        self._line(height - 3, 0, width)
+        if self.mode == "review":
+            can_apply = data.get("can_apply")
+            hints = ("↑↓ PgUp PgDn Scroll   Enter/y Apply   Esc Cancel"
+                     if can_apply else "↑↓ PgUp PgDn Scroll   Blocked: Esc Close")
+        else:
+            hints = "↑↓ PgUp PgDn Scroll   Esc/Enter Close"
+        self._put(height - 2, 2, clip(hints, max(1, width - 4)), "hint")
+
+    # -- input ------------------------------------------------------------
 
     def _handle(self, key):
-        if key != curses.KEY_RESIZE and self.notice:
-            self.notice = ""
-        if key == curses.KEY_RESIZE:
-            self._rows_cache.clear()
-            return False
-        width = self._screen.getmaxyx()[1]
-        page = self._top_page()
-        if key == curses.KEY_MOUSE:
-            self._mouse()
-            return False
-        if self._package_editing and page == "packages":
+        if getattr(self, "_package_editing", False) and self._top_page() == "packages":
             if key in ("\x1b", ESCAPE, "\n", "\r", curses.KEY_ENTER):
                 self._package_editing = False
-                self.focus = "content"
                 return False
             if key in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
                 self._package_search = "".join(list(graphemes(self._package_search))[:-1])
@@ -2686,242 +953,213 @@ class ManagerUI:
                 self._package_search += key
                 self._rows_cache.clear()
             return False
-        if isinstance(key, str) and key in ("1", "2", "3", "4"):
-            pages = {"1": "overview", "2": "features", "3": "packages",
-                     "4": "maintenance"}
-            self._open_page(pages[key])
-            self._set_notice("")
+        if key != curses.KEY_RESIZE and self.notice:
+            self.notice = ""
+        if key == curses.KEY_RESIZE:
+            self._rows_cache.clear()
             return False
+        if self.mode == "review":
+            return self._handle_review(key)
+        if self.mode == "text":
+            return self._handle_text(key)
         if key in ("q", "Q"):
             return self._quit_flow()
         if key in ("\x1b", ESCAPE):
-            if self.detail is not None:
+            if self.mode in ("detail", "clean", "upgrade"):
+                self.mode = "main"
                 self.detail = None
-                self.focus = "content"
-                return False
-            if self.focus == "content":
-                self.focus = "nav"
                 return False
             return False
-        if key == "\t":
-            if self.detail is None and self.focus == "content":
-                self._switch_tab(1)
-            return False
-        if key == curses.KEY_BTAB:
-            if self.detail is None and self.focus == "content":
-                self._switch_tab(-1)
-            return False
+        if self.mode == "main":
+            if isinstance(key, str) and key in ("1", "2", "3", "4"):
+                self.page = PAGES[int(key) - 1][0]
+                self.detail = None
+                self._rows_cache.clear()
+                self._set_notice("")
+                return False
+            if key == "?":
+                self._show_help()
+                return False
         if key == "a":
-            return self._apply_key()
-        if key == "i":
-            self._info_current()
+            self._start_config_review()
             return False
         if key == "r":
-            if self.config_conflict:
-                choice = self._confirm(
-                    "Configuration changed",
-                    ["The authoritative configuration changed in another session.",
-                     "Reload it and discard the staged changes?"],
-                    "Reload", dangerous=True)
-                if choice == "reload":
-                    self._reload_config()
-                    self._refresh(initial=True)
-                    self._set_notice("Reloaded configuration from disk")
+            self._reload_action()
+            return False
+        if key == "/" and self.mode == "main" and self.page == "packages":
+            self._package_editing = True
+            self._set_notice("")
+            return False
+        if self.mode == "upgrade" and self._upgrade_editing:
+            if key in ("\x1b", ESCAPE, "\n", "\r", curses.KEY_ENTER):
+                self._upgrade_editing = False
                 return False
-            if page == "maintenance" and self.section[1] == "diagnostics":
-                self._draw("Running diagnostics…")
-                self._screen.refresh()
-                self._run_diagnostics()
-                self._refresh(initial=True)
-                self._set_notice("Diagnostics rerun")
-            else:
-                self._refresh()
-                self._rows_cache.clear()
-                self._set_notice("Reloaded")
+            if key in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
+                self._upgrade_input = "".join(list(graphemes(self._upgrade_input))[:-1])
+                return False
+            if printable_input(key) and key not in ("\t",):
+                self._upgrade_input += key
             return False
-        if key == "o":
-            self._show_last_output()
-            return False
-        if key == "?":
-            self._help()
-            return False
-        if key == "/":
-            if page == "packages" and self.detail is None:
-                self.focus = "content"
-                self._package_editing = True
-                self._set_notice("")
-            else:
-                self._search()
-            return False
-        if key == "s" and page == "packages" and self.detail is None:
-            self._cycle_package_status()
-            return False
-        # On the Packages page "k" is the documented retention action, so it
-        # must reach the package key handler instead of acting as vim-up.
-        if key == curses.KEY_UP or (key == "k"
-                                    and not (page == "packages" and self.focus == "content")):
+        if key in (curses.KEY_UP, "k"):
             self._move(-1)
             return False
         if key in (curses.KEY_DOWN, "j"):
             self._move(1)
             return False
-        if key in (curses.KEY_PPAGE,):
-            self._move(-self._page())
+        if key == curses.KEY_PPAGE:
+            self._move(0, page=-max(1, self._screen.getmaxyx()[0] - 7 if self._screen else 10))
             return False
-        if key in (curses.KEY_NPAGE,):
-            self._move(self._page())
+        if key == curses.KEY_NPAGE:
+            self._move(0, page=max(1, self._screen.getmaxyx()[0] - 7 if self._screen else 10))
             return False
-        if key in (curses.KEY_HOME,):
-            self._move_to(0)
+        if key == curses.KEY_HOME:
+            entries = self._entries()
+            selectable = self._selectable_ids(entries)
+            if selectable:
+                self.selection[self._view_key()] = selectable[0]
             return False
-        if key in (curses.KEY_END,):
-            self._move_to(10 ** 6)
+        if key == curses.KEY_END:
+            entries = self._entries()
+            selectable = self._selectable_ids(entries)
+            if selectable:
+                self.selection[self._view_key()] = selectable[-1]
             return False
         if key in ("\n", "\r", curses.KEY_ENTER):
-            self._activate_current()
+            entry = self._selected_entry()
+            if entry:
+                self._activate_entry(entry)
             return False
         if key == " ":
-            self._toggle_current()
+            entry = self._selected_entry()
+            if entry:
+                self._toggle_entry(entry)
             return False
-        if page == "packages" and self.focus == "content":
-            self._handle_package_key(key)
+        if key == curses.KEY_MOUSE:
+            self._mouse()
+            return False
         return False
 
-    def _switch_tab(self, delta):
-        if self.detail is not None:
-            return
-        tabs = [sub for sub, _label in self._secondary_tabs(self._top_page())]
-        if not tabs:
-            return
-        current = self.section[1]
-        index = tabs.index(current) if current in tabs else 0
-        self.section = (self._top_page(), tabs[(index + delta) % len(tabs)])
-        self._remember_section(self.section)
-        self.focus = "content"
-        self._rows_cache.clear()
-        self._set_notice("")
+    def _handle_overlay_scroll(self, data, key, room):
+        if key in (curses.KEY_UP, "k"):
+            data["scroll"] = max(0, data.get("scroll", 0) - 1)
+        elif key in (curses.KEY_DOWN, "j"):
+            data["scroll"] = data.get("scroll", 0) + 1
+        elif key == curses.KEY_PPAGE:
+            data["scroll"] = max(0, data.get("scroll", 0) - room)
+        elif key == curses.KEY_NPAGE:
+            data["scroll"] = data.get("scroll", 0) + room
+        elif key == curses.KEY_HOME:
+            data["scroll"] = 0
+        elif key == curses.KEY_END:
+            data["scroll"] = 10 ** 6
+        elif key == curses.KEY_MOUSE:
+            try:
+                _, _x, _y, _, event = self._get_mouse()
+            except curses.error:
+                return
+            data["scroll"] = max(0, data.get("scroll", 0) + wheel_delta(event))
 
-    def _page(self):
-        height, _ = self._screen.getmaxyx()
-        return max(1, height - 7)
-
-    def _current_state(self):
-        return self.views.setdefault(self._view_key(), {"index": 0, "offset": 0})
-
-    def _rows(self):
-        return self._section_rows()
-
-    def _section_rows(self):
-        key = (self._view_key() + (self._dirty(), self.config_conflict)
-               + (self._package_search, self._package_status))
-        if key in self._rows_cache:
-            return self._rows_cache[key]
-        self._render_read = self._async_reads
-        self._page_pending = False
-        try:
-            if self.detail is not None:
-                blocks = self._detail_blocks()
-            elif self._top_page() == "overview":
-                blocks = self._overview_blocks()
-            elif self._top_page() == "features":
-                blocks = self._feature_blocks()
-            elif self._top_page() == "packages":
-                blocks = self._package_blocks()
+    def _handle_review(self, key):
+        data = self.review or {}
+        height = self._screen.getmaxyx()[0] if self._screen else 24
+        room = max(1, height - 6)
+        if key in ("\x1b", ESCAPE, "\x03", "q", "n"):
+            self.review = None
+            self.mode = data.get("parent_mode", "main")
+            return False
+        if key in ("\n", "\r", curses.KEY_ENTER, "y", "Y"):
+            if data.get("can_apply"):
+                self._apply_review()
             else:
-                blocks = self._maintenance_blocks()
-        except QueryPending:
-            return [self._status_block("Loading…", "note")]
-        except QueryTimedOut:
-            # Never cache the timeout notice as a completed page.
-            return [self._status_block(
-                "Manager operation timed out; press r to retry", "warning")]
-        finally:
-            self._render_read = False
-        if self._page_pending:
-            return blocks
-        self._rows_cache[key] = blocks
-        return blocks
+                self._set_notice("This plan is blocked and cannot be applied", "warning")
+            return False
+        self._handle_overlay_scroll(data, key, room)
+        return False
 
-    def _move(self, delta):
-        if self.focus == "nav":
-            self.nav_index = max(0, min(len(self._nav()) - 1, self.nav_index + delta))
-            self.section = self._nav()[self.nav_index]["section"]
-            self._remember_section(self.section)
-            self.detail = None
-            return
-        rows = self._rows()
-        state = self._current_state()
-        selectable = [index for index, row in enumerate(rows) if row.get("payload")]
-        if not selectable:
-            state["offset"] = max(0, min(len(rows) - 1, state.get("offset", 0) + delta))
-            return
-        index = state.get("index", 0)
-        if index not in selectable:
-            state["index"] = selectable[0] if delta >= 0 else selectable[-1]
-            return
-        position = selectable.index(index)
-        position = max(0, min(len(selectable) - 1, position + delta))
-        state["index"] = selectable[position]
-        state["id"] = self._block_id(rows[state["index"]])
+    def _handle_text(self, key):
+        data = self.text or {}
+        height = self._screen.getmaxyx()[0] if self._screen else 24
+        room = max(1, height - 6)
+        if key in ("\x1b", ESCAPE, "\x03", "q", "\n", "\r", curses.KEY_ENTER):
+            self.text = None
+            self.mode = self.text_parent
+            if self.mode == "detail" and not self.detail:
+                self.mode = "main"
+            self._set_notice("")
+            return False
+        self._handle_overlay_scroll(data, key, room)
+        return False
 
-    def _move_to(self, position):
-        rows = self._rows()
-        selectable = [index for index, row in enumerate(rows) if row.get("payload")]
-        if not selectable:
+    def _mouse(self):
+        try:
+            _, x, y, _, event = self._get_mouse()
+        except curses.error:
             return
-        state = self._current_state()
-        state["index"] = selectable[0] if position == 0 else selectable[-1]
-        state["id"] = self._block_id(rows[state["index"]])
+        height, width = self._screen.getmaxyx()
+        if event & curses.BUTTON1_CLICKED and self.mode == "main" and y == 1:
+            cursor = 2
+            for index, (page, label) in enumerate(PAGES, 1):
+                text = ("[" + str(index) + " " + label + "]") if page == self.page else (
+                    " " + str(index) + " " + label + " ")
+                width_text = display_width(text)
+                if cursor <= x < cursor + width_text:
+                    self.page = page
+                    self.detail = None
+                    self._set_notice("")
+                    return
+                cursor += width_text + 2
+        if delta := wheel_delta(event):
+            self._move(delta)
 
-    def _activate_current(self):
-        if self.focus == "nav":
-            item = self._nav()[self.nav_index]
-            self.section = item["section"]
-            self._remember_section(self.section)
-            self.detail = None
-            self.focus = "content"
+    def _get_mouse(self):
+        return self._mouse_input.getmouse() if self._mouse_input else curses.getmouse()
+
+    def _reload_action(self):
+        if self.config_conflict and self._dirty():
+            self._reload_config()
+            self._set_notice("Reloaded configuration from disk; staged changes discarded")
             return
-        rows = self._rows()
-        state = self._current_state()
-        if not rows or state.get("index", 0) >= len(rows):
-            return
-        block = rows[state["index"]]
-        payload = block.get("payload") or {}
-        if not payload:
-            if self.detail is None and self._top_page() == "overview":
-                self._run_action({"action": "overview-details"})
-            return
+        self._invalidate()
+        self._reload_config(keep_stage=True)
+        self._set_notice("Reloaded configuration and dependency state")
+
+    def _quit_flow(self):
+        if self._dirty():
+            choice = self._prompt.confirm(
+                "Discard staged configuration changes?", [("cancel", "Cancel"), ("discard", "Discard")],
+                default="cancel", dangerous=True)
+            if choice != "discard":
+                return False
+        return True
+
+    # -- actions ----------------------------------------------------------
+
+    def _activate_entry(self, entry):
+        payload = entry.get("payload") or {}
         kind = payload.get("kind")
-        if kind == "language":
-            self._toggle_expansion(payload["id"])
-            return
-        if kind in ("feature", "component", "package", "python"):
-            self._open_detail(payload)
-            return
-        if kind == "maintenance":
-            self.section = ("maintenance", payload["sub"])
-            self.detail = None
-            self.focus = "content"
-            return
-        if kind == "action":
+        if kind == "feature":
+            self._toggle_feature(payload["id"])
+        elif kind == "language":
+            self._toggle_language(payload["id"])
+        elif kind == "component":
+            self._toggle_component(payload["id"], payload["role"])
+        elif kind == "package":
+            self.detail = {"kind": "package", "name": payload["name"]}
+            self.mode = "detail"
+            self._set_notice("")
+        elif kind == "python":
+            self.detail = {"kind": "python"}
+            self.mode = "detail"
+            self._set_notice("")
+        elif kind == "action":
             self._run_action(payload)
-            return
-        if kind == "clean":
-            self._toggle_selection(payload)
-            return
-        if kind == "detail-action":
-            self._detail_action(payload)
-            return
+        elif kind == "package-operation":
+            self._start_operation_review(payload.get("request"), payload.get("title"))
+        elif kind == "clean-item":
+            pass
 
-    def _toggle_current(self):
-        if self.focus == "nav":
-            return
-        rows = self._rows()
-        state = self._current_state()
-        if not rows or state.get("index", 0) >= len(rows):
-            return
-        block = rows[state["index"]]
-        payload = block.get("payload") or {}
+    def _toggle_entry(self, entry):
+        payload = entry.get("payload") or {}
         kind = payload.get("kind")
         if kind == "feature":
             self._toggle_feature(payload["id"])
@@ -2931,1098 +1169,216 @@ class ManagerUI:
             self._toggle_component(payload["id"], payload["role"])
         elif kind == "package":
             self._cycle_policy(payload["name"])
-            self._rows_cache.clear()
-        elif kind == "clean":
-            self._toggle_selection(payload)
+        elif kind == "python":
+            self.detail = {"kind": "python"}
+            self.mode = "detail"
         elif kind == "action":
-            return
-        else:
-            self._activate_current()
-
-    def _toggle_selection(self, payload):
-        if payload.get("kind") == "clean":
-            item = payload["item"]
-            if item.get("blocked"):
-                self._set_notice("This item is blocked by running work", "warning")
-                return
-            selected = set(getattr(self, "_clean_selected", set()))
-            selected.symmetric_difference_update({item["path"]})
-            self._clean_selected = selected
-        self._rows_cache.clear()
-
-    def _toggle_expansion(self, identifier):
-        if identifier in self.expanded_languages:
-            self.expanded_languages.remove(identifier)
-        else:
-            self.expanded_languages.add(identifier)
-        self._rows_cache.clear()
+            self._activate_entry(entry)
 
     def _run_action(self, payload):
         action = payload.get("action")
-        if action == "open-section":
-            self.section = (payload.get("sub"), payload.get("name"))
-            self._remember_section(self.section)
-            self.nav_index = self._nav_section_index(self.section)
-            self.detail = None
-            self.focus = "content"
-            self._rows_cache.clear()
-        elif action == "open-package":
-            self._open_detail({"kind": "package", "name": payload["name"]})
-        elif action == "overview-details":
-            status = self._status() or {}
-            python = status.get("python", {})
-            effective = python.get("effective") or {}
-            self._text_view("Installation details", [
-                ("title", "Installation details"),
-                ("body", "Revision: " + self.revision),
-                ("body", "Full revision: " + (self.source["revision"] or "unavailable")),
-                ("body", "Application root: " + self.deployment["root"]),
-                ("body", "Application ownership: " + self.deployment["owner"]),
-                ("body", "Deployment: " + ("registered" if self.deployment["registered"] else "unregistered")),
-                *([("body", "Artifact: " + self.deployment["artifact_id"]),
-                   ("body", "Build: " + self.source["provenance"]
-                    + (" | dirty" if self.source["dirty"] else " | clean"))]
-                  if self.deployment["artifact_id"] else []),
-                ("body", "Branch: " + (self.branch or "unknown")),
-                ("body", "Configuration: " + str(renorm_config.config_path(self.app))),
-                ("body", "Configuration source: " + self.config_source),
-                ("body", "Python Runtime: " + str(effective.get("path") or "unavailable")),
-                ("body", "Python Provider: " + str(effective.get("source") or "unknown")),
-                ("body", "Python Policy: " + str(
-                    python.get("configuration", {}).get("mode", "auto"))),
-            ])
-        elif action == "maintenance":
-            self.section = ("maintenance", payload["sub"])
-            self.detail = None
-            self.focus = "content"
-            if payload.get("sub") == "diagnostics" and not hasattr(self, "_diagnostics"):
-                self._draw("Running diagnostics…")
-                self._screen.refresh()
-                self._run_diagnostics()
-        elif action == "maintenance-action":
-            self._maintenance_action(payload["sub"])
-        elif action == "diagnostics-output":
-            self._show_diagnostics_output()
-        elif action == "diagnostics-recheck":
-            self._recheck_validation()
-        elif action == "diagnostics-run":
-            self._draw("Running diagnostics…")
-            self._screen.refresh()
-            self._run_diagnostics()
-            self._rows_cache.clear()
-            self._set_notice("Diagnostics rerun")
-        elif action == "fix-policies":
-            self._fix_policies()
-        elif action == "select-provider":
-            self._stage_policy(payload["name"], payload["id"])
-        elif action == "validate-providers":
-            self._validate_package_providers(payload["name"])
-        elif action == "remove-package":
-            self._remove_package(payload["name"], payload.get("installation"))
-        elif action == "install-package":
-            self._install_package(payload["name"])
-        elif action == "repair-package":
-            self._repair_package(payload["name"])
-        elif action == "select-python":
-            self._python_picker()
-        elif action == "back":
-            self.detail = None
-            self.focus = "content"
-        elif action == "toggle-feature":
-            self._toggle_feature(payload["id"])
-        elif action == "toggle-component":
-            self._toggle_component(payload["id"], payload["role"])
-        elif action == "toggle-language":
-            self._toggle_language(payload["id"])
-        elif action == "review-clean":
-            self._maintenance_action("clean")
-
-    def _info_current(self):
-        rows = self._rows()
-        state = self._current_state()
-        if not rows or state.get("index", 0) >= len(rows):
-            return
-        payload = rows[state["index"]].get("payload") or {}
-        if payload.get("kind") in ("feature", "component", "language", "package", "python"):
-            self._open_detail(payload)
-        elif payload.get("kind") == "clean":
-            item = payload["item"]
-            self._text_view("Clean item", [
-                ("title", item.get("name") or item["path"]),
-                ("body", "Category: " + item["category"]),
-                ("body", "Path: " + item["path"]),
-                ("body", "Size: " + human_size(item["size"])),
-                ("body", "Description: " + item["description"]),
-                ("warning", "Blocked: " + item["blocked"]) if item.get("blocked") else ("hint", ""),
-            ])
-        else:
-            self._activate_current()
-
-    def _search(self):
-        rows = self._rows()
-        items = []
-        for index, row in enumerate(rows):
-            if not row.get("payload"):
-                continue
-            if row.get("type") == "table_row":
-                label = "  ".join(str(cell) for cell in row.get("cells", []))
-            else:
-                label = row.get("label") or row.get("text") or ""
-            items.append((index, label))
-        if not items:
-            return
-        value = self._prompt.choose("Search", items)
-        if value is None:
-            return
-        self.focus = "content"
-        state = self._current_state()
-        state["index"] = value
-        state["offset"] = value
-        state["id"] = self._block_id(rows[value])
-
-    def _mouse(self):
-        try:
-            _, x, y, _, event = self._get_mouse()
-        except curses.error:
-            return
-        height, width = self._screen.getmaxyx()
-        wide = self._wide(width)
-        delta = wheel_delta(event)
-        if delta:
-            if wide and x < self._nav_width() + 2:
-                self.focus = "nav"
-                self._move(delta)
-            else:
-                self.focus = "content"
-                self._move(delta)
-            return
-        if not (event & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED)):
-            return
-        def inside(hit):
-            return bool(hit and y == hit[2] and hit[0] <= x < hit[1])
-
-        if inside(self._search_hit):
-            self.focus = "content"
-            self._package_editing = True
-            return
-        hit = self._review_action_hit
-        if (hit and y == hit[2] and hit[0] <= x < hit[1]
-                and event & curses.BUTTON1_CLICKED):
-            self._package_editing = False
-            self._apply_key()
-            return
-        if wide and x < self._nav_width() + 2:
-            index = self._nav_positions.get(y)
-            if index is None:
-                return
-            self._package_editing = False
-            item = self._nav()[index]
-            self.nav_index = index
-            self.section = item["section"]
-            self._remember_section(self.section)
-            self.detail = None
-            self.focus = "content"
-            self._rows_cache.clear()
-            return
-        for start, end, identifier in self._primary_hits.get(y, []):
-            if start <= x < end:
-                self._package_editing = False
-                self._open_page(identifier)
-                return
-        for start, end, sub in self._tab_hits.get(y, []):
-            if start <= x < end:
-                self._package_editing = False
-                self.detail = None
-                self.focus = "content"
-                self.section = (self._top_page(), sub)
-                self._remember_section(self.section)
-                self._rows_cache.clear()
-                return
-        if inside(self._status_hit):
-            self._package_editing = False
-            self._cycle_package_status()
-            return
-        index = self._row_positions.get(y)
-        if index is None:
-            return
-        rows = self._rows()
-        if index >= len(rows) or not rows[index].get("payload"):
-            return
-        self._package_editing = False
-        state = self._current_state()
-        action = rows[index]["payload"].get("action")
-        if event & curses.BUTTON1_CLICKED and (
-                state.get("index") == index or action == "select-provider"):
-            state["index"] = index
-            state["id"] = self._block_id(rows[index])
-            self.focus = "content"
-            self._activate_current()
-        else:
-            self.focus = "content"
-            state["index"] = index
-            state["id"] = self._block_id(rows[index])
-
-    def _quit_flow(self):
-        if not self._dirty():
-            return True
-        choice = self._confirm(
-            "Unsaved changes",
-            ["Apply changes before closing Manager?"],
-            "Cancel", dangerous=True,
-            extra_options=[("apply", "Apply"), ("discard", "Discard"),
-                           ("cancel", "Cancel")], default="cancel")
-        if choice == "apply":
-            self._config_review()
-            return not self._dirty()
-        if choice == "discard":
-            self._reload_config()
-            return True
-        return False
-
-    # -- detail pages ------------------------------------------------------
-
-    def _detail_title(self):
-        if not self.detail:
-            return ""
-        kind = self.detail.get("kind")
-        if kind == "package":
-            name = self.detail.get("name")
-            record = (self._inventory_cache or {}).get("by_name", {}).get(name, {})
-            return record.get("label") or self.catalog.mason.get(name, {}).get("label") or name or "Package"
-        if kind == "python":
-            return "Python Runtime"
-        if kind == "feature":
-            return self.catalog.features[self.detail["id"]]["name"]
-        if kind == "component":
-            language = self.catalog.languages[self.detail["id"]]
-            return f"{language['name']} {self._role_name(self.detail['role'])}"
-        if kind == "language":
-            return self.catalog.languages[self.detail["id"]]["name"]
-        return "Details"
-
-    def _detail_description(self):
-        return ""
-
-    def _open_detail(self, payload):
-        kind = payload.get("kind")
-        if kind == "package":
-            self.detail = {"kind": "package", "name": payload["name"]}
-        elif kind == "python":
-            self.detail = {"kind": "python"}
-        elif kind == "feature":
-            self.detail = {"kind": "feature", "id": payload["id"]}
-        elif kind == "component":
-            self.detail = {"kind": "component", "id": payload["id"],
-                           "role": payload["role"]}
-        elif kind == "language":
-            self.detail = {"kind": "language", "id": payload["id"]}
-        if self.detail is not None:
-            self.views[self._view_key()] = {"index": 0, "offset": 0}
-        self.focus = "content"
-
-    def _detail_blocks(self):
-        detail = self.detail or {}
-        kind = detail.get("kind")
-        if kind == "python":
-            return self._python_detail_blocks()
-        if kind == "feature":
-            return self._feature_detail_blocks(detail["id"])
-        if kind == "component":
-            return self._component_detail_blocks(detail["id"], detail["role"])
-        if kind == "language":
-            return self._language_detail_blocks(detail["id"])
-        return self._package_detail_blocks(detail.get("name"))
-
-    def _display_path(self, value):
-        try:
-            path = Path(value).expanduser()
-            home = Path(self.app.HOME).expanduser()
-        except (OSError, RuntimeError, TypeError):
-            return str(value)
-        if path == home:
-            return "~"
-        if path.is_relative_to(home):
-            return "~/" + str(path.relative_to(home))
-        return str(path)
-
-    def _install_package(self, name):
-        if self._dirty():
-            self._set_notice("Apply or discard staged changes before installing a package",
-                             "warning")
-            return
-        self._operation_review({"kind": "install", "names": [name]},
-                               "Install " + name)
-
-    def _remove_package(self, name, installation=None):
-        if self._dirty():
-            self._set_notice("Apply or discard staged changes before removing a package",
-                             "warning")
-            return
-        request = {"kind": "package-uninstall", "name": name}
-        if installation is not None:
-            request["installation"] = installation
-        self._operation_review(request, "Uninstall " + name)
-
-    def _repair_package(self, name):
-        if self._dirty():
-            self._set_notice("Apply or discard staged changes before repairing a package",
-                             "warning")
-            return
-        self._operation_review({"kind": "repair", "names": [name]},
-                               "Repair " + name)
-
-    def _package_detail_blocks(self, name):
-        data = self._inventory()
-        record = ((data or {}).get("by_name") or {}).get(name)
-        if record is None:
-            return [self._status_block("This package is no longer in the inventory.", "warning")]
-        if record.get("kind") == "python":
-            return self._python_detail_blocks()
-        status = record["status"]
-        role = {"incompatible": "error", "unsupported": "warning",
-                "activation": "note", "uninstalled": "hint",
-                "not-checked": "warning", "compatible": "ok"}.get(status, "hint")
-        text = record["status_label"]
-        blocks = [self._status_block(text, role)]
-        policy = record["policy"]
-        configured = str(policy.get("provider") or policy.get("configured")).title()
-        provider_status = str(policy.get("status") or "uninstalled").replace("-", " ").title()
-        candidates = record.get("candidates") or []
-        core = name in self.catalog.core
-        active = record.get("active_candidate") or {}
-        damaged = bool(record.get("damaged"))
-        owned = record.get("ownership") == "renormterm"
-        repair_blocks = []
-        if damaged:
-            if owned:
-                repair_blocks.append(self._block(
-                    "action", label="Repair", button=True,
-                    action="repair-package", name=name))
-            elif record.get("backend") == "Mason":
-                repair_blocks.append(self._block(
-                    "note", text="Not RenormTerm-owned; repair it outside RenormTerm."))
-        if record.get("supported", True):
-            blocks.append(self._block("section", text="Provider"))
-            blocks.append(self._block(
-                "text", text=f"  {configured} — {provider_status}", role="title"))
-            alternative = policy.get("alternative")
-            alternative_source = str(alternative.get("source")) if alternative else None
-            alternative_usable = bool(
-                alternative and alternative.get("ok")
-                and not alternative.get("unverified")
-                and alternative_source != policy.get("provider"))
-            options = policy.get("options") or ()
-            configured_options = options if len(options) > 1 else ()
-            if alternative_usable and alternative_source not in configured_options:
-                blocks.append(self._block(
-                    "action", label=f"Switch to {alternative_source.title()}",
-                    button=True, action="select-provider", name=name,
-                    id=alternative_source, right="Compatible"))
-            if (policy.get("installable")
-                    and (provider_status != "Compatible" or not record.get("installed"))):
-                blocks.append(self._block(
-                    "action", label="Install Private", button=True,
-                    action="install-package", name=name,
-                    right="Configured provider"))
-            elif (provider_status != "Compatible" and not alternative_usable
-                    and policy.get("provider") == "shared"):
-                blocks.append(self._block(
-                    "note", text="Install, update, downgrade, or reorder a compatible "
-                                 "Shared installation in PATH, then recheck."))
-            if (record.get("installed")
-                    and active.get("source") == "private"
-                    and active.get("ownership") == "renormterm"):
-                blocks.append(self._block(
-                    "action", label="Uninstall Private", button=True,
-                    action="remove-package", name=name))
-            blocks.extend(repair_blocks)
-            base_providers = self.base_config["dependencies"]["providers"]
-            staged_providers = self.stage["dependencies"]["providers"]
-            applied = base_providers.get(name)
-            staged_provider = staged_providers.get(name)
-            policy_changed = applied != staged_provider
-            if configured_options:
-                blocks.append(self._block("section", text="Configured Provider"))
-                for value in configured_options:
-                    label = ("Mason (Private)" if value == "private" and name in self.catalog.mason
-                             else value.title())
-                    current = value == applied
-                    staged = policy_changed and value == staged_provider
-                    if staged:
-                        state = "Staged"
-                    elif current:
-                        state = "Configured"
-                    else:
-                        state = ""
-                    blocks.append(self._block(
-                        "action", label=label, button=True,
-                        configured=bool(current), action="select-provider",
-                        name=name, id=value, right=state))
-        else:
-            blocks.extend(repair_blocks)
-        if candidates:
-            blocks.append(self._block("section", text="Installed Providers"))
-            for index, candidate in enumerate(sorted(candidates, key=lambda item: not item.get("active"))):
-                if index:
-                    blocks.append(self._block("blank"))
-                backend = candidate.get("backend") or "Provider"
-                source = "Private" if str(candidate.get("source")) == "private" else "Shared"
-                deps = self._deps()
-                status, reason = self._duplicate_candidate_status(deps, name, candidate)
-                title = join(f"{source} ({backend})",
-                             "Active" if candidate.get("active") else "",
-                             status)
-                blocks.append(self._block("text", text=title, role="title"))
-                owner = candidate.get("ownership") or "unknown"
-                blocks.append(self._block("text", text="  " + join(
-                    self._short_version(candidate.get("version")),
-                    "Owner " + ("RenormTerm" if owner == "renormterm" else owner.title())), role="hint"))
-                if candidate.get("path"):
-                    blocks.append(self._block(
-                        "text", text="  " + self._display_path(candidate["path"]),
-                        role="hint"))
-                if (not candidate.get("active")
-                        and candidate.get("source") == "private"
-                        and candidate.get("ownership") == "renormterm"
-                        and candidate.get("ready") and not candidate.get("unverified")):
-                    blocks.append(self._block(
-                        "action", label="Remove Copy", button=True,
-                        action="remove-package", name=name,
-                        installation=renorm_maintenance.package_installation(candidate),
-                        right="Inactive Private"))
-                if reason:
-                    blocks.append(self._block("text", text="  " + reason, role="hint"))
-            blocks.append(self._block("section", text="Provider Validation"))
-            if self._duplicate_pending:
-                selected = [(candidate_name, path) for candidate_name, path
-                            in self._duplicate_candidates if candidate_name == name]
-                if selected:
-                    deps = self._deps()
-                    done = sum(1 for candidate_name, path in selected
-                               if self._duplicate_candidate_key(
-                                   deps, candidate_name, path) in self._duplicate_results)
-                    blocks.append(self._status_block(
-                        f"Validating {done}/{len(selected)} providers…", "note"))
-                    blocks.append(self._block(
-                        "action", label="Cancel validation", button=True,
-                        action="maintenance-action", sub="duplicates-cancel"))
-                else:
-                    blocks.append(self._status_block(
-                        "Another candidate validation is running…", "note"))
-            else:
-                blocks.append(self._block(
-                    "action", label="Validate providers", button=True,
-                    action="validate-providers", name=name,
-                    detail="Checks every installed provider for this package."))
-        else:
-            blocks.append(self._block("note", text="No installation is present"))
-        if record.get("policy_incompatible"):
-            blocks.append(self._status_block(
-                "The configured provider has no supported backend. Use Fix incompatible "
-                "providers or change this package's provider.", "warning"))
-        elif record.get("activation_pending"):
-            binding = record.get("binding") or {}
-            if binding.get("path") and binding.get("provider") != record.get("provider"):
-                blocks.append(self._status_block(
-                    f"The applied binding is {str(binding['provider']).title()} "
-                    f"({self._display_path(binding['path'])}) but the configured provider is "
-                    f"{configured}. Activate the configured provider in Manager.", "warning"))
-            else:
-                blocks.append(self._status_block(
-                    "The configured provider is compatible but its execution binding "
-                    "needs activation. Use Review and Apply.", "note"))
-        if record.get("damaged") and record.get("error"):
-            blocks.append(self._status_block(record["error"], "warning"))
-        if record.get("unverified"):
-            blocks.append(self._status_block(
-                "This Mason package has no verifiable Catalog entry or receipt. "
-                "Its installation evidence is shown, but its entry point is unverified.",
-                "note"))
-        used_by = record.get("used_by") or []
-        blocks.append(self._block("section", text="Used By"))
-        if used_by:
-            for label in used_by:
-                blocks.append(self._block("text", text="  " + label))
-        else:
-            blocks.append(self._block("text", text="  Not referenced by the Catalog."))
-        dependencies = record.get("runtime_dependencies") or []
-        if dependencies:
-            blocks.append(self._block("section", text="Dependencies"))
-            blocks.append(self._block("text", text="  " + ", ".join(dependencies)))
-        dependents = record.get("dependents") or []
-        if dependents:
-            blocks.append(self._block("section", text="Required By"))
-            blocks.append(self._block("text", text="  " + ", ".join(dependents)))
-        external = (record.get("ownership") not in ("renormterm",)
-                    and record.get("source") in ("shared", "system"))
-        if external:
-            blocks.append(self._block(
-                "note", text="Managed outside RenormTerm. Change its policy instead of "
-                             "removing it here."))
-        if core:
-            blocks.append(self._block(
-                "note", text="The configured runtime-core provider is protected. Inactive "
-                             "Private copies can be removed without changing the target."))
-        blocks.append(self._block("action", label="Back", button=True, action="back"))
-        return blocks
-
-    def _python_detail_blocks(self):
-        report = (self._status() or {}).get("python") or {}
-        effective = report.get("effective") or {}
-        selection = report.get("configuration") or {}
-        configured = self.base_config.get("python") or {"mode": "auto", "path": None}
-        pending = self.stage.get("python") or {"mode": "auto", "path": None}
-        status = "ok" if effective and effective.get("compatible") else "error"
-        blocks = [self._status_block(
-            "Available" if status == "ok" else "Unavailable", status),
-            self._block("blank")]
-        groups = [{"title": "Selection", "pairs": [
-            ("Configured", str(configured.get("mode", "auto")).title()),
-            ("Pending", str(pending.get("mode", "auto")).title()
-             if pending != configured else "None"),
-            ("Version", str(effective.get("version") or "Unavailable")),
-            ("Provider", str(effective.get("source") or "Unavailable")),
-            ("Compatibility", "Compatible" if effective.get("compatible") else "Unavailable"),
-            ("Stability", "Stable" if effective.get("stable") else "Unstable"),
-        ]}]
-        blocks.append(self._block("kv_grid", groups=groups))
-        blocks.append(self._block("section", text="Effective Path"))
-        blocks.append(self._block("text", text=str(effective.get("path") or "Unavailable")))
-        blocks.append(self._block("section", text="Configured Selection"))
-        blocks.append(self._block("text", text=(
-            str(configured.get("path")) if configured.get("path") else "Auto")))
-        if pending != configured:
-            blocks.append(self._block("status", text="Pending selection: "
-                                                     + (str(pending.get("path"))
-                                                        if pending.get("path") else "Auto"),
-                                      status="warning"))
-        if report.get("environment"):
-            blocks.append(self._block("status", text="RENORM_PYTHON override: "
-                                                     + report["environment"], status="warning"))
-        if report.get("configured_error"):
-            blocks.append(self._block("status", text="Maintenance Python fallback: "
-                                                     + report["configured_error"], status="warning"))
-        blocks.append(self._block("note", text="This runtime launches RenormTerm. Python Language "
-                                               "Support is configured under Features."))
-        blocks.append(self._block("blank"))
-        blocks.append(self._block("action", label="Select Interpreter", button=True,
-                                  action="select-python"))
-        blocks.append(self._block("action", label="Back", button=True, action="back"))
-        return blocks
-
-    def _feature_detail_blocks(self, identifier):
-        feature = self.catalog.features[identifier]
-        tools = feature.get("tools", [])
-        enabled = self._feature_state(identifier)
-        evidence = self._validation_evidence(self.stage)
-        availability = self._availability(self.stage, evidence)
-        available = (None if availability is None
-                     else bool(availability[0].get(identifier)))
-        required = [
-            self.catalog.features[required_id]["name"]
-            for required_id in feature.get("requires", [])
-            if not self._feature_state(required_id)
-        ]
-        state, reason, role = self._availability_status(
-            available, enabled, tools, required, pending=evidence[1])
-        blocks = [self._status_block(state, role), self._block("blank")]
-        blocks.append(self._block("text", text=feature.get("description", "")))
-        if tools:
-            blocks.append(self._block("kv_grid", groups=[{"title": "Details", "pairs": [
-                ("Tools", ", ".join(tools)),
-            ]}]))
-        if enabled and reason:
-            blocks.append(self._block("text", text=reason, role="hint"))
-        if enabled:
-            results = self._validation_results(self.stage)
-            for tool in tools:
-                if (results.get(tool) or {}).get("ok"):
-                    continue
-                blocks.append(self._block(
-                    "action", label=f"Inspect {tool}", button=True,
-                    action="open-package", name=tool))
-        blocks.append(self._block("blank"))
-        blocks.append(self._block("action", label="Turn Off" if enabled else "Turn On",
-                                  button=True, action="toggle-feature", id=identifier))
-        blocks.append(self._block("action", label="Back", button=True, action="back"))
-        return blocks
-
-    def _component_detail_blocks(self, identifier, role):
-        language = self.catalog.languages[identifier]
-        tools = language.get("components", {}).get(role, [])
-        enabled = bool(self.stage["languages"].get(identifier, {}).get(role))
-        evidence = self._validation_evidence(self.stage)
-        availability = self._availability(self.stage, evidence)
-        available = (None if availability is None else
-                     bool((availability[1].get(identifier) or {}).get(role)))
-        required = [
-            language["name"] + " " + self._role_name(required_role)
-            for required_role in self.catalog.component_requires(identifier, role)
-            if not bool(self.stage["languages"].get(identifier, {}).get(required_role, True))
-        ]
-        state, reason, style = self._availability_status(
-            available, enabled, tools, required, pending=evidence[1])
-        blocks = [self._status_block(state, style), self._block("blank")]
-        if tools:
-            blocks.append(self._block("kv_grid", groups=[{"title": "Details", "pairs": [
-                ("Tools", ", ".join(tools)),
-            ]}]))
-        if enabled and reason:
-            blocks.append(self._block("text", text=reason, role="hint"))
-        if enabled:
-            results = self._validation_results(self.stage)
-            for tool in tools:
-                if (results.get(tool) or {}).get("ok"):
-                    continue
-                blocks.append(self._block(
-                    "action", label=f"Inspect {tool}", button=True,
-                    action="open-package", name=tool))
-        blocks.append(self._block("blank"))
-        blocks.append(self._block("action", label="Turn Off" if enabled else "Turn On",
-                                  button=True, action="toggle-component",
-                                  id=identifier, role=role))
-        blocks.append(self._block("action", label="Back", button=True, action="back"))
-        return blocks
-
-    def _language_detail_blocks(self, identifier):
-        language = self.catalog.languages[identifier]
-        evidence = self._validation_evidence(self.stage)
-        availability = self._availability(self.stage, evidence)
-        blocks = [self._block("text", text="Filetypes: " + ", ".join(
-            language.get("filetypes", [])))]
-        blocks.append(self._block("blank"))
-        for role, tools in language.get("components", {}).items():
-            enabled = bool(self.stage["languages"].get(identifier, {}).get(role))
-            available = (None if availability is None else
-                         bool((availability[1].get(identifier) or {}).get(role)))
-            detail = ", ".join(tools)
-            required = [
-                language["name"] + " " + self._role_name(required_role)
-                for required_role in self.catalog.component_requires(identifier, role)
-                if not bool(self.stage["languages"].get(identifier, {}).get(required_role, True))
-            ]
-            right, reason, right_role = self._availability_status(
-                available, enabled, tools, required, pending=evidence[1])
-            if enabled and reason:
-                detail += " — " + reason
-            blocks.append(self._block(
-                "check", state="on" if enabled else "off",
-                label=self._role_name(role), detail=detail, right=right,
-                right_role=right_role,
-                payload={"kind": "component", "id": identifier, "role": role}))
-        blocks.append(self._block("blank"))
-        blocks.append(self._block("action", label="Back", button=True, action="back"))
-        return blocks
-
-    def _detail_action(self, payload):
-        action = payload.get("action")
         if action == "back":
             self.detail = None
-            self.focus = "content"
-        else:
-            self._run_action(payload)
-    # -- actions -----------------------------------------------------------
+            self.mode = "main"
+            self._set_notice("")
+        elif action == "select-provider":
+            self._stage_policy(payload["name"], payload["policy"])
+        elif action == "select-python":
+            self._python_picker()
+        elif action in ("open-clean", "open-upgrade"):
+            self.mode = "clean" if action == "open-clean" else "upgrade"
+            self._set_notice("")
+        elif action == "clean-toggle":
+            path = payload.get("path")
+            selected = set(self._clean_selected or ())
+            if path in selected:
+                selected.remove(path)
+            else:
+                selected.add(path)
+            self._clean_selected = selected
+        elif action == "clean-review":
+            self._start_operation_review(
+                {"kind": "clean", "paths": sorted(self._clean_selected or ())}, "Clean up")
+        elif action == "upgrade-review":
+            self._start_upgrade_review()
+        elif action == "package-install":
+            self._start_operation_review(
+                {"kind": "install", "names": [payload["name"]]}, "Install " + payload["name"])
+        elif action == "package-repair":
+            self._start_operation_review(
+                {"kind": "repair", "names": [payload["name"]]}, "Repair " + payload["name"])
+        elif action == "package-uninstall":
+            self._start_operation_review(
+                {"kind": "package-uninstall", "name": payload["name"]},
+                "Uninstall " + payload["name"])
 
-    def _maintenance_plan(self, key, builder):
-        if key not in self.plan_cache:
-            try:
-                self.plan_cache[key] = (self._read_query(("maintenance", key), builder), None)
-            except QueryTimedOut:
-                raise
-            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-                self.plan_cache[key] = (None, str(error))
-        return self.plan_cache[key]
+    # -- reviewed configuration and operations ----------------------------
 
-    def _run_diagnostics(self):
-        import contextlib
-        import io
-        buffer = io.StringIO()
-        code = 1
-        try:
-            with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
-                code = self.app.doctor(False)
-        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-            print(f"Doctor failed: {error}", file=buffer)
-            code = 1
-        self._diagnostics = (code, buffer.getvalue())
-
-    def _show_diagnostics_output(self):
-        if not hasattr(self, "_diagnostics"):
-            self._run_diagnostics()
-        code, output = self._diagnostics
-        self._text_view("Diagnostics output",
-                        [("title", f"Doctor exit status: {code}")]
-                        + [("body", line) for line in output.splitlines()])
-
-    def _handle_package_key(self, key):
-        rows = self._rows()
-        state = self._current_state()
-        if not rows or state.get("index", 0) >= len(rows):
+    def _start_config_review(self):
+        if self.config_error is not None:
+            self._set_notice("Configuration is read-only: " + self.config_error, "warning")
             return
-        payload = rows[state["index"]].get("payload") or {}
-        name = payload.get("name") if payload.get("kind") == "package" else None
-        if key == "p" and name:
-            self._open_detail(payload)
-            rows = self._rows()
-            index = next((i for i, row in enumerate(rows)
-                          if (row.get("payload") or {}).get("action") == "select-provider"), None)
-            if index is not None:
-                self._current_state().update(index=index, id=self._block_id(rows[index]))
+        if not self._dirty():
+            self._set_notice("No pending changes")
+            return
+        plan, error = self._config_plan()
+        if error is not None:
+            self._show_text("Configuration plan unavailable",
+                            [("warning", error)], parent="main")
+            return
+        lines = []
+        changes = plan.get("changes") or {}
+        lines.append(("section", "Configuration changes"))
+        for item in changes.get("features") or []:
+            lines.append(("success" if item["enabled"] else "warning",
+                          ("+ " if item["enabled"] else "- ") + item["name"]))
+        for item in changes.get("components") or []:
+            lines.append(("success" if item["enabled"] else "warning",
+                          ("+ " if item["enabled"] else "- ") + item["name"]))
+        for item in changes.get("providers") or []:
+            lines.append(("body",
+                          f"{item['name']}: {str(item['before']).title()} -> "
+                          f"{str(item['after']).title()}"))
+        python_change = changes.get("python")
+        if python_change:
+            before, after = python_change["before"], python_change["after"]
+            lines.append(("body", "Python: " + str(before.get("mode", "auto")).title()
+                          + " -> " + str(after.get("mode", "auto")).title()
+                          + ((" " + str(after.get("path"))) if after.get("path") else "")))
+        if not any((changes.get("features"), changes.get("components"),
+                    changes.get("providers"), python_change)):
+            lines.append(("hint", "No configuration changes are staged."))
+        warnings = plan.get("warnings") or []
+        if warnings:
+            lines.append(("section", "Provider Warnings"))
+            for warning in warnings:
+                lines.append(("error" if warning["severity"] == "error" else "warning",
+                              warning["message"]))
+        lines.append(("section", "Apply"))
+        lines.append(("body", plan.get("output") or ""))
+        for blocker in plan.get("blockers") or []:
+            lines.append(("warning", "Blocked: " + str(blocker)))
+        value = {
+            "version": renorm_manager.PLAN_VERSION,
+            "kind": "config",
+            "base": plan.get("base"),
+            "config": json.loads(json.dumps(self.stage)),
+            "output": plan.get("output"),
+            "digest": plan.get("digest"),
+        }
+        self.review = {
+            "title": "Review & Apply Configuration",
+            "subtitle": "Review the complete configuration change before saving. "
+                        "No packages are installed or activated.",
+            "lines": lines,
+            "can_apply": not plan.get("blockers"),
+            "kind": "config",
+            "value": value,
+            "parent_mode": "main",
+            "scroll": 0,
+        }
+        self.mode = "review"
 
-    def _python_picker(self):
-        report = (self._status() or {}).get("python") or {}
-        items = [("auto", "Auto · " + join(
-            (report.get("effective") or {}).get("version"),
-            (report.get("effective") or {}).get("source")))]
-        for candidate in report.get("candidates", []):
-            items.append((candidate["path"], join(
-                candidate.get("path"), candidate.get("version_text"),
-                candidate.get("source"),
-                "compatible" if candidate.get("compatible") else "incompatible",
-                "stable" if candidate.get("stable") else "unstable")))
-        value = self._prompt.choose("Python Runtime", items)
+    def _start_operation_review(self, request, title):
+        if request is None:
+            return
+        if self._dirty():
+            self._set_notice("Apply or discard staged configuration changes before package operations",
+                             "warning")
+            return
+        try:
+            plan = renorm_manager.build_operation_plan(self.app, request)
+        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+            self._show_text(title, [("warning", "Plan unavailable: " + str(error))], parent="main")
+            return
+        lines = renorm_manager.operation_review_lines(plan)
+        problems = renorm_manager.operation_problems(plan)
+        value = {
+            "version": renorm_manager.PLAN_VERSION,
+            "kind": request.get("kind"),
+            "request": request,
+            "expect": renorm_manager.plan_digest(plan),
+        }
+        self.review = {
+            "title": title,
+            "subtitle": "Review the complete plan and Additional Installations before applying.",
+            "lines": lines,
+            "can_apply": not problems,
+            "kind": "operation",
+            "value": value,
+            "request": request,
+            "plan": plan,
+            "dangerous": request.get("kind") == "package-uninstall",
+            "parent_mode": "main",
+            "scroll": 0,
+        }
+        self.mode = "review"
+
+    def _start_upgrade_review(self):
+        # Upgrade review uses the shared service; added by step 14.
+        self._set_notice("Application Upgrade is not available in this step", "warning")
+
+    def _apply_review(self):
+        data = self.review or {}
+        value = data.get("value")
+        title = data.get("title") or "Apply"
         if value is None:
             return
-        if value == "auto":
-            self.stage["python"] = {"mode": "auto", "path": None}
-            self._set_notice("Python Runtime: Auto (staged)")
-            self._rows_cache.clear()
-            return
-        candidate = next((item for item in report.get("candidates", [])
-                          if item.get("path") == value), None)
-        if candidate is None or not candidate.get("compatible"):
-            self._set_notice("The selected interpreter is unavailable or incompatible", "warning")
-            return
-        if not candidate.get("stable"):
-            choice = self._confirm(
-                "Unstable Interpreter",
-                ["This interpreter is a virtual environment or temporary runtime.",
-                 "Use it explicitly for RenormTerm?"],
-                "Cancel", dangerous=True,
-                extra_options=[("use", "Use"), ("cancel", "Cancel")], default="cancel")
-            if choice != "use":
-                return
-        self.stage["python"] = {"mode": "explicit", "path": candidate["path"]}
-        self._set_notice("Python Runtime: " + candidate["path"] + " (staged)")
-        self._rows_cache.clear()
-
-    def _maintenance_action(self, action):
-        if action == "clean":
-            selected = sorted(getattr(self, "_clean_selected", set()))
-            if not selected:
-                self._set_notice("Select at least one cleanable item", "warning")
-                return
-            self._operation_review({"kind": "clean", "paths": selected}, "Clean up")
-        elif action == "duplicates-validate":
-            if self._candidate_validation_busy():
-                return
-            inventory = self._inventory() or {}
-            candidates = [(item["name"], candidate.get("path"))
-                          for item in inventory.get("duplicates", [])
-                          for candidate in item["candidates"]
-                          if candidate.get("path")]
-            self._begin_candidate_validation(
-                candidates, "Validating candidate installations…",
-                kind="duplicates", clear_results=True)
-        elif action == "validate-all":
-            if self._candidate_validation_busy():
-                return
-            self._validate_all_requested = True
-            try:
-                self._start_validate_all()
-            except QueryPending:
-                self._set_notice("Loading package inventory…", "note")
-        elif action == "duplicates-cancel":
-            self._cancel_duplicate_validation()
-            self._set_notice("Cancellation requested; the current candidate may still finish",
-                             "warning")
-
-    # -- apply flows -------------------------------------------------------
-
-    def _review_label(self):
-        if (self._pending_changes() == 0 and self.base_snapshot is not None
-                and self.detail is None
-                and self.section == ("maintenance", "clean")):
-            return "Review Maintenance"
-        return "Review & Apply"
-
-    def _apply_key(self):
-        if self._review_label() == "Review Maintenance":
-            self._maintenance_action(self.section[1])
-        else:
-            self._config_review()
-        return False
-
-    def _config_plan(self):
-        key = ("config", renorm_manager.canonical(self.stage))
-        if key not in self.plan_cache:
-            try:
-                self.plan_cache[key] = (renorm_manager.config_plan(
-                    self.app, self.stage), None)
-            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-                self.plan_cache[key] = (None, str(error))
-        return self.plan_cache[key]
-
-    def _config_review(self):
-        if self.base_snapshot is not None and self._pending_changes() == 0:
-            self._set_notice("No pending changes", "hint")
-            return
-
-        def applicable(_state):
-            if self._pending_changes() == 0 and self.base_snapshot is not None:
-                return False
-            plan, error = self._config_plan()
-            return error is None and not (plan or {}).get("blockers")
-
-        while True:
-            result = self._review(
-                "Review & Apply",
-                lambda state, width: self._config_review_lines(width),
-                apply=applicable,
-                full_plan=lambda state: (self._config_plan()[0] or {}).get("output", ""))
-            if result is None:
-                return
-            plan, error = self._config_plan()
-            if error:
-                self._set_notice("Install plan unavailable: " + error, "warning")
-                return
-            # LSP, formatter and linter activation is bound when the workspace
-            # editor starts. Preview feature gates are read on demand, so only
-            # language component changes require a fresh workspace.
-            restart_required = self.stage["languages"] != self.base_config["languages"]
-            value = {
-                "version": renorm_manager.PLAN_VERSION,
-                "kind": "config",
-                "base": self._config_digest(),
-                "config": json.loads(json.dumps(self.stage)),
-                "output": plan["output"],
-                "digest": plan["digest"],
-                "clangd": plan.get("clangd"),
-            }
-            code, _output = self._run_plan(value, "Applying configuration")
+        before = (self.base_config, self.stage, self.config_source)
+        code, output = self._run_plan(value, title, concise=data.get("kind") == "config")
+        self.review = None
+        if data.get("kind") == "config":
             if code == renorm_manager.PLAN_CHANGED:
-                self._set_notice("The install plan changed; review the new plan", "warning")
-                self.plan_cache.pop(("config", renorm_manager.canonical(self.stage)), None)
-                self._refresh(initial=True)
-                continue
+                self._reload_config()
+                self.mode = "main"
+                self._set_notice("The plan changed; review the configuration again", "warning")
+                return
             if code == renorm_manager.CONFIG_CHANGED:
                 self.config_conflict = True
+                self._reload_config()
+                self.mode = "main"
                 self._set_notice("Configuration changed in another session; press r to reload", "warning")
                 return
             if code == 0:
                 self._reload_config()
-                self._refresh(initial=True)
-                self._set_notice("Configuration applied"
-                                 + (". Restart required: close and reopen existing workspaces to reload "
-                                    "language tooling; detach and reconnect is not enough."
-                                    if restart_required else ""), "title")
+                self.mode = "main"
+                self._set_notice("Configuration applied", "title")
                 return
-            self._set_notice(f"Configuration apply failed (exit {code})", "warning")
-            self._show_last_output()
+            self._invalidate()
+            self._show_text(title + " failed",
+                            [("warning", f"Exit status {code}")]
+                            + [("body", line) for line in output.splitlines()],
+                            parent="main")
             return
-
-    def _plain_table(self, columns, rows, width):
-        active, _starts = self._table_layout(columns, width)
-        lines = ["  ".join(self._pad(title, size) for title, size, _ in active).rstrip(),
-                 self._glyph("─", "-") * min(width, sum(size for _title, size, _ in active)
-                                              + 2 * (len(active) - 1))]
-        for cells in rows:
-            lines.append("  ".join(
-                self._pad(cells[index] if index < len(cells) else "", size)
-                for index, (_title, size, _) in enumerate(active)).rstrip())
-        return lines
-
-    def _parse_install_plan(self, output):
-        installs, reuse, remove, keep, notes = [], [], [], [], []
-        for line in (output or "").splitlines():
-            line = line.strip()
-            if line.startswith("Plan ") and ":" in line:
-                name, detail = line[5:].split(":", 1)
-                installs.append((name.strip(), detail.strip()))
-            elif line.startswith("Reuse:"):
-                reuse = [item.strip() for item in line[6:].split(",") if item.strip()]
-            elif line.startswith("Remove unrecorded private tools:"):
-                remove.append(("Private", line.split(":", 1)[1].strip()))
-            elif line.startswith("Remove unrecorded managed Mason packages:"):
-                remove.append(("Mason", line.split(":", 1)[1].strip()))
-            elif line.startswith("Retained unrecorded private tools:"):
-                keep.append(("Private", line.split(":", 1)[1].strip()))
-            elif line.startswith("Retained unrecorded managed Mason packages:"):
-                keep.append(("Mason", line.split(":", 1)[1].strip()))
-            elif line.startswith("Keep manually installed Mason packages:"):
-                keep.append(("Manual", line.split(":", 1)[1].strip()))
-            elif line.startswith(("Not installed:", "Core dependencies", "Blocked:")):
-                notes.append(line)
-        return installs, reuse, remove, keep, notes
-
-    def _config_review_lines(self, width):
-        diff = self._config_diff()
-        table_width = max(24, width - 8)
-        pending = self._pending_changes()
-        lines = [("warning", f"{pending} pending change(s)")] if pending else []
-        if diff["features"]:
-            lines.append(("section", "Enable / Disable Features"))
-            for name, enabled in diff["features"]:
-                lines.append((("success" if enabled else "warning"),
-                              ("+ " if enabled else "- ") + name))
-        if diff["components"]:
-            lines.append(("section", "Language Components"))
-            for name, enabled in diff["components"]:
-                lines.append((("success" if enabled else "warning"),
-                              ("+ " if enabled else "- ") + name))
-        if diff["policies"]:
-            lines.append(("section", "Installation Policy Changes"))
-            table = self._plain_table(
-                [("Tool", 22, 5), ("From", 12, 4), ("To", 12, 4)],
-                [[name, str(before).title(), str(after).title()]
-                 for name, before, after in diff["policies"]], table_width)
-            lines.extend(("pre", line) for line in table)
-        suggestions = self._policy_suggestions(self.stage)
-        if suggestions["items"]:
-            lines.append(("section", "Policy Compatibility"))
-            lines.append(("warning", "Configured policies without a supported backend: "
-                                     + ", ".join(f"{name}={policy}" for name, policy, _suggest
-                                                 in suggestions["items"])))
-            lines.append(("body", "Open Packages, choose Fix incompatible policies at the "
-                                  "top (or select the package and press Space), remove the "
-                                  "incompatible override, then review again."))
-        if diff["python"]:
-            before, after = diff["python"]
-            lines.append(("section", "Python Runtime"))
-            lines.append(("body", "Selection: " + str(before.get("mode", "auto")).title()
-                                  + " -> " + str(after.get("mode", "auto")).title()))
-            if after.get("path"):
-                lines.append(("body", "Path: " + after["path"]))
-        plan, error = self._config_plan()
-        blockers = list((plan or {}).get("blockers") or [])
-        installs, _reuse, remove, _keep, notes = self._parse_install_plan(
-            plan["output"] if plan else "")
-        paths = (plan or {}).get("paths", {})
-        changed_tools = {name for name, _before, _after in diff["policies"]}
-        expected = sorted(changed_tools & paths.keys())
-        if expected:
-            lines.append(("section", "Expected Provider Paths"))
-            lines.extend(("body", f"{name}  {self.app.RUNTIME_DATA / paths[name]}")
-                         for name in expected)
-        if installs:
-            lines.append(("section", "Install Dependencies"))
-            table = self._plain_table(
-                [("Tool", 20, 5), ("Plan", 54, 3)],
-                [[name, detail] for name, detail in installs], table_width)
-            lines.extend(("pre", line) for line in table)
-        if remove:
-            lines.append(("section", "Remove"))
-            lines.extend(("warning", f"{category}: {detail}")
-                         for category, detail in remove)
-        if error:
-            lines.append(("warning", "Plan unavailable: " + error))
-        if blockers:
-            lines.append(("section", "Apply Blocked"))
-            for blocker in blockers:
-                lines.append(("warning", blocker))
-        for note in notes:
-            lines.append(("warning", note))
-        if not any((diff["features"], diff["components"],
-                    diff["policies"], diff["python"])):
-            lines.append(("hint", "No configuration changes are staged."))
-        return lines
-
-    def _package_provider_label(self, name, method=None, provider=None):
-        if provider is None:
-            if method in ("private", "mason"):
-                provider = "private"
-            elif method in ("shared", "shared-refresh"):
-                provider = "shared"
-        if provider == "private":
-            return "Private (Mason)" if name in self._deps().mason else "Private"
-        if provider == "shared":
-            return "Shared"
-        return "Unknown"
-
-    def _operation_full_plan(self, plan):
-        output = plan.get("output") or plan.get("plan_output")
-        return output or json.dumps(plan, indent=2, sort_keys=True)
-
-    def _operation_review(self, request, title):
-        while True:
-            try:
-                plan = renorm_manager.build_operation_plan(self.app, request)
-            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-                self._text_view(title, [("warning", "Plan unavailable: " + str(error))])
-                return
-            lines = lambda state, width: self._operation_lines(request, plan, width)
-            blocked = (plan.get("errors") or plan.get("blockers")
-                       or plan.get("blocked") or plan.get("conflicts"))
-            result = self._review(title, lines, apply=not bool(blocked),
-                                  full_plan=lambda _state: self._operation_full_plan(plan),
-                                  dangerous=request["kind"] == "package-uninstall")
-            if result is None:
-                return
-            value = {
-                "version": renorm_manager.PLAN_VERSION,
-                "kind": request["kind"],
-                "request": request,
-                "expect": renorm_manager.plan_digest(plan),
-            }
-            before = renorm_config.snapshot(self.app)
-            try:
-                code, _output = self._run_plan(value, title)
-            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-                code, _output = 1, str(error)
-            # Configuration-changing operations may have committed even when the
-            # wrapper exits non-zero. Reload the actual disk state instead of
-            # reusing a now-stale base/stage snapshot.
-            try:
-                if renorm_config.snapshot(self.app) != before:
-                    self._reload_config()
-            except (OSError, RuntimeError, ValueError) as error:
-                self._set_notice("Configuration reload failed: " + str(error), "warning")
-            if code == renorm_manager.PLAN_CHANGED:
-                self._set_notice("The operation plan changed; review it again", "warning")
-                continue
-            if code == 0:
-                self._refresh(initial=True)
-                self._set_notice("Completed: " + title, "title")
-                return
-            self._refresh(initial=True)
-            self._set_notice(f"{title} failed (exit {code})", "warning")
-            self._show_last_output()
+        if code == renorm_manager.PLAN_CHANGED:
+            self._invalidate()
+            self.mode = "main"
+            self._set_notice("The operation plan changed; review it again", "warning")
             return
-
-    def _operation_lines(self, request, plan, width):
-        kind = request["kind"]
-        if kind in ("install", "repair", "package-uninstall"):
-            lines = []
-            for role, text in renorm_install.plan_review_lines(plan):
-                if role == "title":
-                    role = "section"
-                lines.append((role, text))
-            return lines
-        table_width = max(24, width - 8)
-        lines = []
-        if kind == "clean":
-            lines.append(("section", "Selected cleanup"))
-            table = self._plain_table(
-                [("Item", 30, 5), ("Category", 15, 4), ("Size", 10, 3)],
-                [[Path(item["path"]).name,
-                  renorm_maintenance.clean_category_label(item),
-                  human_size(item["size"])]
-                 for item in plan.get("items", [])], table_width)
-            lines.extend(("pre", line) for line in table)
-            for item in plan.get("items", []):
-                if item.get("description"):
-                    lines.append(("hint", f"{Path(item['path']).name}: {item['description']}"))
-            for notice in plan.get("notices", []):
-                lines.append(("hint", notice))
-            if plan.get("blocked"):
-                lines.append(("warning", "Blocked: " + plan["blocked"]))
-        return lines
-
-    def _run_plan(self, value, title):
-        path = renorm_manager.write_plan(self.app, value)
+        self._invalidate()
         try:
-            argv = renorm_manager.renorm_argv(self.app, "_manager-run", str(path))
-            return self._system(argv, title, concise=value["kind"] == "config")
+            self._reload_config()
+        except (OSError, RuntimeError, ValueError) as error:
+            self._set_notice("Configuration reload failed: " + str(error), "warning")
+        if code == 0:
+            self._show_text(title + " completed",
+                            [("success", "Completed")]
+                            + [("body", line) for line in output.splitlines()],
+                            parent="main")
+            self._set_notice("Completed: " + title, "title")
+        else:
+            self._show_text(title + " failed",
+                            [("warning", f"Exit status {code}"),
+                             ("body", "State was reloaded from the real records.")]
+                            + [("body", line) for line in output.splitlines()],
+                            parent="main")
+            self._set_notice(f"{title} failed (exit {code})", "warning")
+
+    def _run_plan(self, value, title, concise=False):
+        path = renorm_manager.write_plan(self.app, value)
+        argv = renorm_manager.renorm_argv(self.app, "_manager-run", str(path))
+        try:
+            return self._system(argv, title, concise=concise)
         finally:
             try:
                 path.unlink()
@@ -4058,13 +1414,6 @@ class ManagerUI:
                 print(f"\n{error}")
                 output.append(str(error) + "\n")
             print(f"\nRenormTerm Manager: exit {code}")
-            if not concise and sys.stdin.isatty():
-                try:
-                    input("Press Enter to return to RenormTerm Manager…")
-                except (EOFError, KeyboardInterrupt):
-                    pass
-            self.last_output = {"title": title, "code": code,
-                                "lines": "".join(output).splitlines()}
             return code, "".join(output)
         finally:
             curses.reset_prog_mode()
@@ -4073,284 +1422,24 @@ class ManagerUI:
             if self._mouse_input:
                 self._mouse_input.enable(True)
 
-    def _show_last_output(self):
-        if not self.last_output:
-            self._set_notice("No operation output is available", "hint")
-            return
-        value = self.last_output
-        self._text_view(value["title"],
-                        [("title", f"Exit status: {value['code']}")]
-                        + [("body", line) for line in value["lines"]])
-    # -- dialogs -----------------------------------------------------------
+    def _show_text(self, title, lines, parent="main"):
+        self.text = {"title": title, "subtitle": "", "lines": list(lines), "scroll": 0}
+        self.text_parent = parent
+        self.mode = "text"
 
-    def _confirm(self, title, body, label, dangerous=False, cancel_label="Cancel",
-                 extra_options=None, default=None):
-        options = list(extra_options or [])
-        if not options:
-            value = label.lower().replace(" ", "-")
-            options = [(value, label)]
-        if not any(value == "cancel" for value, _label in options):
-            options.append(("cancel", cancel_label))
-        return self._modal(title, body, options,
-                           default=default or ("cancel" if dangerous else options[0][0]),
-                           dangerous=dangerous)
-
-    def _modal(self, title, body, options, default=None, dangerous=False):
-        options = list(options)
-        if not options:
-            return None
-        selected = next((index for index, (value, _label) in enumerate(options)
-                         if value == default), len(options) - 1)
-        while True:
-            height, width = self._screen.getmaxyx()
-            max_width = max(20, width - 4)
-            max_body = max(20, max_width - 6)
-            body_lines = []
-            for paragraph in body:
-                body_lines.extend(self._word_wrap(paragraph, max_body))
-            labels = [label for _value, label in options]
-            option_width = sum(display_width(label) + 4 for label in labels) + 2 * (len(labels) - 1)
-            horizontal = option_width <= max_width - 4
-            option_rows = 1 if horizontal else len(options)
-            box_width = min(max_width, max(
-                44, display_width(title) + 6,
-                max((display_width(line) for line in body_lines), default=0) + 6,
-                (option_width + 4) if horizontal else
-                max((display_width(label) + 6 for label in labels), default=0)))
-            box_height = len(body_lines) + 5 + option_rows
-            box_height = min(box_height, max(5, height - 2))
-            top = max(0, (height - box_height) // 2)
-            left = max(0, (width - box_width) // 2)
-            self._screen.bkgdset(" ", self.styles["body"])
-            self._screen.erase()
-            border = "warning" if dangerous else "border"
-            tl, tr, bl, br, horizontal, vertical = (
-                ("+", "+", "+", "+", "-", "|") if getattr(self, "ascii", False)
-                else ("┌", "┐", "└", "┘", "─", "│"))
-            self._put(top, left, tl + horizontal * (box_width - 2) + tr, border)
-            for y in range(top + 1, top + box_height - 1):
-                self._put(y, left, vertical, border)
-                self._put(y, left + box_width - 1, vertical, border)
-            self._put(top + box_height - 1, left, bl + horizontal * (box_width - 2) + br, border)
-            self._put(top + 1, left + 2, clip(title, box_width - 4),
-                      "warning" if dangerous else "title")
-            for index, line in enumerate(body_lines[:max(0, box_height - 6 - option_rows + 1)]):
-                self._put(top + 3 + index, left + 2, line, "body")
-            hitboxes = []
-            if horizontal:
-                total = sum(display_width(label) + 4 for label in labels) + 2 * (len(labels) - 1)
-                x = left + max(2, (box_width - total) // 2)
-                y = top + box_height - 2
-                for index, label in enumerate(labels):
-                    text = ("[" + label + "]") if index == selected else (" " + label + " ")
-                    role = "selected_warning" if index == selected and dangerous else (
-                        "selected" if index == selected else
-                        ("warning" if dangerous else "body"))
-                    self._put(y, x, text, role)
-                    hitboxes.append((x, x + display_width(text), y, index))
-                    x += display_width(text) + 2
-            else:
-                y = top + box_height - 1 - option_rows
-                for index, label in enumerate(labels):
-                    text = ("[" + label + "]") if index == selected else (" " + label + " ")
-                    role = "selected_warning" if index == selected and dangerous else (
-                        "selected" if index == selected else
-                        ("warning" if dangerous else "body"))
-                    self._put(y + index, left + 2, text, role)
-                    hitboxes.append((left + 2, left + 2 + display_width(text), y + index, index))
-            self._screen.refresh()
-            key = self._get_key()
-            if key in ("\x1b", ESCAPE, "\x03", "q"):
-                return None
-            if key in ("\n", "\r", curses.KEY_ENTER):
-                return options[selected][0]
-            if key == curses.KEY_RESIZE:
-                continue
-            if key in (curses.KEY_LEFT, curses.KEY_UP, "\t", curses.KEY_BTAB, "k", "h"):
-                selected = (selected - 1) % len(options)
-            elif key in (curses.KEY_RIGHT, curses.KEY_DOWN, "j", "l"):
-                selected = (selected + 1) % len(options)
-            elif key == curses.KEY_MOUSE:
-                try:
-                    _, mx, my, _, event = self._get_mouse()
-                except curses.error:
-                    continue
-                if event & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
-                    for x1, x2, y, index in hitboxes:
-                        if y == my and x1 <= mx <= x2:
-                            selected = index
-                            if event & curses.BUTTON1_CLICKED:
-                                return options[selected][0]
-                            break
-
-    def _review(self, title, lines, apply=True,
-                full_plan=None, dangerous=False):
-        state = False
-        scroll = 0
-        selected = 0 if not apply else 1
-        while True:
-            applicable = apply(state) if callable(apply) else apply
-            if not applicable:
-                selected = 0
-            height, width = self._screen.getmaxyx()
-            self._screen.bkgdset(" ", self.styles["body"])
-            self._screen.erase()
-            self._put(0, 2, clip(title, width - 12), "title")
-            if full_plan:
-                self._put(0, max(2, width - 9), "v Plan", "hint")
-            self._line(1, 0, width)
-            body_start = 4 if height >= 15 else 3
-            if height >= 15:
-                self._put(2, 2, "Review changes before applying.", "hint")
-            body = []
-            for role, text in (lines(state, width) if callable(lines) else lines):
-                if role == "section":
-                    if body:
-                        body.append(("", "body"))
-                    body.append((text, "title"))
-                    continue
-                if role == "pre":
-                    body.append((clip(clean(text), max(1, width - 6)), "body"))
-                    continue
-                for line in self._word_wrap(text, max(1, width - 6)):
-                    body.append((line, role if role in self.styles else "body"))
-            rule_y = height - 2
-            room = max(1, rule_y - body_start)
-            scroll = max(0, min(scroll, max(0, len(body) - room)))
-            for index, (line, role) in enumerate(body[scroll:scroll + room]):
-                self._put(body_start + index, 2, line, role)
-            self._line(rule_y, 0, width)
-            labels = ([("apply", "Apply"), ("cancel", "Cancel")] if applicable
-                      else [("cancel", "Close")])
-            x = 2
-            hitboxes = []
-            for index, (value, label) in enumerate(labels):
-                text = ("[" + label + "]") if index == selected else (" " + label + " ")
-                role = ("selected_warning" if index == selected else "error") if (
-                    dangerous and value == "apply") else ("selected" if index == selected else "body")
-                self._put(height - 1, x, text, role)
-                hitboxes.append((x, x + display_width(text), height - 1, index))
-                x += display_width(text) + 2
-            hints = "←→ Select   Enter Confirm   Esc Cancel"
-            if full_plan:
-                hints += "   v Full plan"
-            self._put(height - 1, min(width - display_width(hints) - 2, max(x + 2, 30)),
-                      clip(hints, width - 3), "hint")
-            self._screen.refresh()
-            key = self._get_key()
-            if key in ("\x1b", ESCAPE, "\x03", "q"):
-                return None
-            if key in ("\n", "\r", curses.KEY_ENTER):
-                if labels[selected][0] == "apply":
-                    return True
-                return None
-            if key == "v" and full_plan:
-                text = full_plan(state) if callable(full_plan) else full_plan
-                self._text_view("Full execution plan",
-                                [("body", line) for line in str(text).splitlines()])
-            elif key in (curses.KEY_LEFT, "h", curses.KEY_BTAB):
-                selected = (selected - 1) % len(labels)
-            elif key in (curses.KEY_RIGHT, "l", "\t"):
-                selected = (selected + 1) % len(labels)
-            elif key in (curses.KEY_UP, "k"):
-                scroll -= 1
-            elif key in (curses.KEY_DOWN, "j"):
-                scroll += 1
-            elif key == curses.KEY_PPAGE:
-                scroll -= room
-            elif key == curses.KEY_NPAGE:
-                scroll += room
-            elif key == curses.KEY_HOME:
-                scroll = 0
-            elif key == curses.KEY_END:
-                scroll = max(0, len(body) - room)
-            elif key == curses.KEY_MOUSE:
-                try:
-                    _, mx, my, _, event = self._get_mouse()
-                except curses.error:
-                    continue
-                if delta := wheel_delta(event):
-                    scroll += delta
-                elif event & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
-                    for x1, x2, y, index in hitboxes:
-                        if y == my and x1 <= mx <= x2:
-                            selected = index
-                            if event & curses.BUTTON1_CLICKED:
-                                if labels[selected][0] == "apply":
-                                    return True
-                                return None
-                            break
-
-    def _text_view(self, title, lines, on_refresh=None):
-        values = list(lines)
-        scroll = 0
-        while True:
-            height, width = self._screen.getmaxyx()
-            self._screen.bkgdset(" ", self.styles["body"])
-            self._screen.erase()
-            self._put(0, 2, clip(title, width - 4), "title")
-            self._line(1, 0, width)
-            body = []
-            for role, text in values:
-                for line in wrap(clean(text), max(1, width - 6)):
-                    body.append((line, role if role in self.styles else "body"))
-            room = max(1, height - 4)
-            scroll = max(0, min(scroll, max(0, len(body) - room)))
-            for index, (line, role) in enumerate(body[scroll:scroll + room]):
-                self._put(3 + index, 2, line, role)
-            self._line(height - 2, 0, width)
-            footer = "↑↓/PgUp/PgDn Scroll   Esc/q Close"
-            if on_refresh:
-                footer = "r Run Again   " + footer
-            self._put(height - 1, 2, clip(footer, width - 4), "hint")
-            self._screen.refresh()
-            key = self._get_key()
-            if key in ("\x1b", ESCAPE, "\x03", "q"):
-                return
-            if key in ("r",) and on_refresh:
-                values = on_refresh()
-                scroll = 0
-            elif key in (curses.KEY_UP, "k"):
-                scroll -= 1
-            elif key in (curses.KEY_DOWN, "j"):
-                scroll += 1
-            elif key == curses.KEY_PPAGE:
-                scroll -= room
-            elif key == curses.KEY_NPAGE:
-                scroll += room
-            elif key == curses.KEY_HOME:
-                scroll = 0
-            elif key == curses.KEY_END:
-                scroll = max(0, len(body) - room)
-            elif key == curses.KEY_MOUSE:
-                try:
-                    _, _mx, _my, _, event = self._get_mouse()
-                except curses.error:
-                    continue
-                scroll += wheel_delta(event)
-
-    def _help(self):
-        lines = [
-            ("title", "RenormTerm Manager keys"),
-            ("body", "1–4       switch primary page"),
-            ("body", "↑↓ / jk   move selection"),
-            ("body", "Enter     enter content, or activate the selected item"),
-            ("body", "Space     toggle selection or staged feature"),
-            ("body", "a         review staged changes or selected maintenance work"),
-            ("body", "i         show details for the selected item"),
+    def _show_help(self):
+        self._show_text("RenormTerm Manager keys", [
+            ("section", "Navigation"),
+            ("body", "1–4       switch primary page: Overview, Features, Packages, Maintenance"),
+            ("body", "↑↓ / j k  move selection; PgUp/PgDn scroll; Home/End jump"),
+            ("body", "Enter     activate or open the selected row"),
+            ("body", "Space     toggle feature/component or cycle staged Provider"),
+            ("body", "Esc       return from details or cancel an operation"),
+            ("body", "/         filter Packages by name, Provider or status"),
+            ("body", "a         review and apply staged configuration changes"),
             ("body", "r         reload configuration and dependency state"),
-            ("body", "Tab       next secondary tab (content only)"),
-            ("body", "Shift-Tab previous secondary tab (content only)"),
-            ("body", "/         search packages or the current list"),
-            ("body", "s         cycle the package status filter"),
-            ("body", "o         show output from the last operation"),
-            ("body", "Esc       back one level; content returns to primary navigation"),
-            ("body", "q         close Manager"),
-            ("section", "Packages"),
-            ("body", "p         change Shared / Private policy"),
-            ("body", "u / d     review an explicit package uninstall"),
-            ("hint", "Outside the Packages content area, j and k keep their normal "
-                     "navigation meaning. Targets, ownership, paths and running state are "
-                     "rechecked before execution."),
-        ]
-        self._text_view("Help", lines)
+            ("body", "?         show this help; q quits"),
+            ("section", "Standalone Manager"),
+            ("body", "Manager runs only from `renorm manage`. It does not require a workspace, "
+                     "Neovim, Zellij, tmux, Git, Node or any optional dependency."),
+        ], parent="main")

@@ -50,12 +50,12 @@ def dependency_preflight(app, command="workspace", *, recover=True, prepare=True
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise RuntimeError(
                 "Workspace dependencies are unavailable: " + message
-                + ". Run 'renorm manage --direct' from an interactive terminal.") from error
+                + ". Run 'renorm manage' from an interactive terminal.") from error
         print("Workspace dependencies require attention: " + message, file=sys.stderr)
         print("Opening the standalone RenormTerm Manager for review and repair actions.",
               file=sys.stderr)
         try:
-            result = sp.run([app.ENTRY, "manage", "--direct"], env=dict(os.environ),
+            result = sp.run([app.ENTRY, "manage"], env=dict(os.environ),
                             cwd=os.getcwd(), check=False)
         except OSError as failure:
             raise RuntimeError(
@@ -1059,10 +1059,6 @@ class Manager:
     def is_renorm_internal(self, row):
         """Identify panes whose command is an internal RenormTerm entry point."""
         return self.internal_command(row) is not None
-
-    def manager_panes(self, panes):
-        return [row for row in panes if not row.get("exited")
-                and self.internal_command(row) in ("_manager", "_manage")]
 
     def legacy_panes(self, panes):
         return [row for row in panes if not row.get("is_plugin") and not row.get("exited")

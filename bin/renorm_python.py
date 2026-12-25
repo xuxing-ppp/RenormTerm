@@ -639,7 +639,7 @@ def maintenance_invocation(arguments):
                   "deps", "python", "doctor", "settings"):
         return True
     # Internal entry points used by Manager, Settings and reviewed operations.
-    if action in ("_manager", "_manager-open", "_manager-run",
+    if action in ("_manager-run",
                   "_settings", "_settings-open", "_apply-upgrade",
                   "_manage", "_commit", "_terminal_list", "_terminal_cwd",
                   "_terminal_history", "_terminal_rename", "_terminal_close"):

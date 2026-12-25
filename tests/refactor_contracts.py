@@ -27,7 +27,7 @@ import refactor_isolation as isolation
 
 ROOT = isolation.ROOT
 sys.path.insert(0, str(ROOT / "bin"))
-ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
+ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13})
 
 
 @dataclass(frozen=True)
@@ -3334,6 +3334,7 @@ def _register_contracts():
         "No Overview reminder about switching provider",
         evidence="Legacy _attention_items warns Duplicate installations when both candidates are compatible; tests/manager.py::test_overview_duplicate_attention_requires_two_compatible_candidates passed that legacy behavior.",
         legacy="mismatch",
+        check=lambda: _manager_contract_probe("overview-both-usable"),
     )
     add(
         "WARN-OV-ONLY-OTHER-USABLE",
@@ -3344,6 +3345,7 @@ def _register_contracts():
         "Derived reminder recommending the other provider; never an automatic switch",
         evidence="Legacy _attention_items derives warnings from missing/duplicates/unavailable features; feature detail can show alternatives, but Overview has no selected-vs-other verified reminder rule.",
         legacy="partial",
+        check=lambda: _manager_contract_probe("overview-only-other"),
     )
     add(
         "WARN-OV-BOTH-UNUSABLE",
@@ -3354,6 +3356,7 @@ def _register_contracts():
         "No reminder claiming a usable alternative",
         evidence="Legacy can warn Missing core tools or Unavailable features irrespective of alternative availability; target reminder is absent. A broader old warning may still appear for a different fact.",
         legacy="partial",
+        check=lambda: _manager_contract_probe("overview-both-unusable"),
     )
     add(
         "WARN-OV-OTHER-UNVERIFIED",
@@ -3364,6 +3367,7 @@ def _register_contracts():
         "No Overview reminder based on unverified alternative",
         evidence="Legacy feature availability tracks unchecked candidates separately, but Overview/provider alternatives are not derived by this rule before step 13.",
         legacy="not-probed",
+        check=lambda: _manager_contract_probe("overview-other-unverified"),
     )
     add(
         "WARN-REVIEW-OPTIONAL-YELLOW",
@@ -3374,6 +3378,7 @@ def _register_contracts():
         "Review explains the unavailable target with yellow warning severity; apply may proceed after confirmation",
         evidence="Legacy config review lists policy changes and real install plan blockers; it has no target-role yellow/red severity derived from resulting availability.",
         legacy="mismatch",
+        check=lambda: _manager_contract_probe("review-optional"),
     )
     add(
         "WARN-REVIEW-CORE-RED",
@@ -3384,6 +3389,7 @@ def _register_contracts():
         "Review explains potential inability to start new workspaces with red severity; explicit confirmation still allows saving",
         evidence="Legacy review table has no Core/Optional warning severity; unavailable Shared switches are rejected during install planning rather than saved with warning.",
         legacy="mismatch",
+        check=lambda: _manager_contract_probe("review-core"),
     )
     add(
         "WARN-REVIEW-BOTH-UNAVAILABLE",
@@ -3394,6 +3400,7 @@ def _register_contracts():
         "Display target-specific warning even though no alternative works; confirmation permits saving without runnable plan",
         evidence="Legacy dependency_plan raises when a newly selected Shared provider has no compatible installation, preventing a confirmed save with a warning.",
         legacy="mismatch",
+        check=lambda: _manager_contract_probe("review-both"),
     )
     add(
         "WARN-UNINSTALL-CORE-STILL-AVAILABLE",
@@ -3726,6 +3733,7 @@ def _register_contracts():
         "Read/draft without holding lock; writes serialize in common lock; stale config snapshot/plan rejects and requires review again; only one conflicting apply succeeds",
         evidence="Legacy Manager config apply already takes renorm_maintenance.locked and rejects snapshot/plan drift, but it writes legacy config/activations through install plan; standalone multi-Manager no-instance-lock behavior arrives in step 13/14.",
         legacy="partial",
+        check=lambda: _manager_contract_probe("lock-manager"),
     )
 
     add(
@@ -3770,6 +3778,7 @@ def _register_contracts():
         "Activity result empty; modification can proceed; Manager stays open for viewing; no single-instance lock",
         evidence="Legacy Manager is embedded as a workspace pane and records manager instances/session; standalone Manager semantics arrive in step 13.",
         legacy="mismatch",
+        check=lambda: _manager_contract_probe("manager-not-active"),
     )
     add(
         "FMT-DEPENDENCY-FORMAT-DECLARATION",
@@ -4127,6 +4136,35 @@ def _upgrade_contract_probe(case):
                 detail.append(trace.splitlines()[-1])
             raise AssertionError(f"{method}: " + "; ".join(detail))
     return True, "upgrade contract probe passed: " + ", ".join(methods)
+
+
+def _manager_contract_probe(case):
+    import unittest
+    import manager as manager_tests
+
+    methods = {
+        "overview-both-usable": ("test_overview_no_reminder_when_both_usable",),
+        "overview-only-other": ("test_overview_reminder_only_when_other_verified",),
+        "overview-both-unusable": ("test_overview_no_reminder_when_both_unusable",),
+        "overview-other-unverified": ("test_overview_no_reminder_for_unverified_alternative",),
+        "review-optional": ("test_provider_review_optional_yellow_warning",),
+        "review-core": ("test_provider_review_core_red_warning",),
+        "review-both": ("test_provider_review_both_unavailable_still_warns_and_saves",),
+        "lock-manager": ("test_two_managers_concurrent_apply_one_succeeds_other_reconfigures",),
+        "manager-not-active": (
+            "test_manager_is_not_activity_and_has_no_instance_lock",
+            "test_standalone_entry_and_removed_pane_surface",
+        ),
+    }[case]
+    for method in methods:
+        result = unittest.TestResult()
+        unittest.TestSuite([manager_tests.ManagerTests(method)]).run(result)
+        if not result.wasSuccessful():
+            detail = []
+            for _test, trace in result.failures + result.errors:
+                detail.append(trace.splitlines()[-1])
+            raise AssertionError(f"{method}: " + "; ".join(detail))
+    return True, "manager contract probe passed: " + ", ".join(methods)
 
 
 def _clean_contract_probe(case):

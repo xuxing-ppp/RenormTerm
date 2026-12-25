@@ -54,7 +54,16 @@ what is installed.
 | Configuration | `config.json` under the XDG config directory is complete version 3 JSON: every Feature and component is an explicit boolean, `dependencies.providers` maps every applicable Catalog dependency to an explicit `private` or `shared` Provider, and Python selection is `auto` or `explicit`. Preset is only an invocation argument for first-install range and is never persisted. Missing/unknown fields, missing Providers, unsupported backends, invalid values and malformed JSON are rejected read-only and atomically written only when valid. Historical version 2 is rejected without modification. |
 | Catalog | `deps/catalog.json` declares runtime-core, install/build prerequisites, feature and language tools, Mason packages and presets. Initial provisioning uses a preset's prerequisites; ordinary installs use core plus recorded selections, while startup validation uses only runtime requirements. Presets do not control ongoing feature activation. |
 | Provider | Resolves only the explicit `private` or `shared` value in `dependencies.providers`. There is no static default, inheritance or cross-provider fallback. Only the first-install/upgrade initializer fills missing entries: explicit choices are preserved; remaining entries use Auto (compatible Shared preferred, otherwise supported Private, otherwise explicit Shared reported unavailable) without installing software. Feature, Provider, Python and installation edits are independent; changing a Provider only saves configuration, even when the target is unavailable. |
-| Inventory | Joins catalog requirements, one operation-scoped observation of both providers, package records and saved selections into the package list shown in the Manager. Requirements determine usage and the configured provider; cached evidence is used for listings and never rewrites what was observed on disk. Compatibility status and applied execution binding are reported separately; a compatible configured provider without an appropriate binding is `Activation pending`. |
+| Inventory | Joins catalog requirements, an operation-scoped observation of both providers and Private installation records into the package list shown by the Manager. Requirements determine usage and the configured Provider; compatibility evidence is recomputed from the configured target without rewriting what was observed on disk. |
+
+The Manager is a standalone terminal maintenance tool with the single entry
+`renorm manage`. It has no workspace pane, shortcut, session, current-workspace
+query or single-instance lock. `renorm_manager_ui` only presents services and
+collects input; `renorm_manager` derives Overview and Provider-review warnings
+from resolver facts, stages reviewed plans against configuration snapshots and
+submits them through the common maintenance lock. A missing Core or optional
+dependency only marks corresponding status unavailable. Manager/read-only
+queries and Manager execution subprocesses are not protected runtime activity.
 
 These records answer different questions and are deliberately separate:
 

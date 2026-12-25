@@ -42,7 +42,7 @@ locally or on a remote machine over SSH.
 | **Document previews** | Markdown, PDF, images, static and live Typst previews, and Pandoc document conversion with optional tools. |
 | **Language tools** | Optional language servers, formatters, linters and Typst compilation. |
 | **Git and GitHub** | Lazygit integration and optional GitHub workflows. |
-| **Manager and Settings** | Configure features and providers, manage packages, validate installations and tune appearance, editor and preview preferences. |
+| **Manager and Settings** | Configure features and providers, inspect package status, review maintenance operations and tune appearance, editor and preview preferences. |
 
 ## Installation
 
@@ -100,7 +100,7 @@ workspace pane, followed by a shortcut:
 | `t T` | Open a persistent terminal tab (requires tmux) |
 | `l r` / `l b` | Split right / below |
 | `p p` / `p m` / `p l` | PDF / Markdown / live Typst preview |
-| `m` / `,` | Manager / Settings |
+| `,` | Settings |
 | `?` | Show all shortcuts |
 
 ### Workspaces and terminals
@@ -154,19 +154,16 @@ preview settings and controls.
 
 ## Manager and Settings
 
-<p align="center">
-  <img src="assets/manager.png" width="800" alt="RenormTerm Manager Packages inventory after validating all installations">
-</p>
+Manager is a standalone terminal maintenance tool. Open it in any terminal with
+`renorm manage`; it does not require a workspace, Zellij, tmux, Neovim, Git,
+Node or any optional Core dependency.
 
-After **Validate All Installations**, Packages reports the refreshed
-compatibility, configured Provider and version evidence for Shared tools,
-Private packages and Python Runtime.
-
-Open Manager with `renorm manage` or the workspace shortcut `m`. Its Overview,
-Features, Packages and Maintenance pages show installation status, configure
-optional components, manage tools and provide diagnostics, including
-**Validate Runtime** and **Validate All Installations**. Maintenance tabs are
-Diagnostics (default), Find Duplicates, Clean Up and Installation guidance.
+Its Overview, Features, Packages and Maintenance pages show installation
+status, configure features, language components and explicit Providers, and
+review maintenance operations. Missing optional tools only mark the affected
+feature or package unavailable. Configuration changes are staged and reviewed
+before saving; Maintenance provides Install, Repair, Uninstall, Clean Up and
+Application Upgrade with the shared CLI plans and confirmation.
 
 Each managed package has exactly one configured provider:
 
@@ -215,7 +212,6 @@ reference.
 | `c f` | Format File | File buffer |
 | `c v` | Select Python Interpreter | Python buffer |
 | `c d` | Show Diagnostics | File buffer |
-| `m` | Manage |  |
 | `,` | Settings |  |
 | `?` | Keyboard Shortcuts |  |
 | `t t` | New Terminal Tab | Editor workspace |

@@ -1440,12 +1440,6 @@ def main():
         if args[0] in ("-h", "--help", "help"):
             print(MANAGE_HELP)
             return 0
-        if args[0] == "--direct":
-            parser = argparse.ArgumentParser(prog="renorm manage")
-            parser.add_argument("--direct", action="store_true",
-                                help="run the Manager in this terminal instead of a floating pane")
-            return renorm_manager.run_manage(sys.modules[__name__],
-                                             parser.parse_args(args).direct)
         if args[0] not in MANAGE_COMMANDS:
             raise RuntimeError(f"Unknown management command: {args[0]}. See renorm manage --help.")
         action, args = args[0], args[1:]
@@ -1516,10 +1510,6 @@ def main():
         return renorm_settings_ui.run_ui(sys.modules[__name__])
     if action == "_settings-open":
         return renorm_settings_ui.open_settings(sys.modules[__name__])
-    if action == "_manager":
-        return renorm_manager.run_ui(sys.modules[__name__])
-    if action == "_manager-open":
-        return renorm_manager.open_workspace(sys.modules[__name__])
     if action == "_manager-run":
         if len(args) != 1:
             raise RuntimeError("Usage: renorm _manager-run PLAN")

@@ -41,24 +41,17 @@ read-only public external tool settings filter and startup warning aggregation.
 validation state and checks `--no-globs` diagnostic safety, workspace-root-only
 configuration, and manual formatting behavior.
 
-`tests/manager.py` includes a PTY smoke test for the curses entry, page
-switching and terminal resize. The launcher checks Python 3.11+ and critical
-runtime capabilities including curses, `ctypes`, `fcntl`, archive/hash and
-`tarfile` extraction filters, so run it with the same interpreter used for the
-other tests. `bin/renorm` is the thin old-syntax entry; it resolves and
-re-executes a compatible interpreter before loading `bin/renorm_app.py` and the
-rest of the application. Development tests and `scripts/package_release.py`
-validate shipped Python sources against the minimum supported grammar. Run it
-once with `umask 022` and once with `umask 077` when
-changing installed paths or file permissions. `tests/manager-zellij.py` starts
-an isolated real Zellij session, reuses the established Private or Shared
-Zellij target through a temporary runtime path, and checks Manager creation,
-duplicate focus, rendering and focus restoration. It also checks the Settings
-pane. It is optional because it requires an installed Zellij:
-
-```bash
-python3 -B tests/manager-zellij.py
-```
+`tests/manager.py` covers the standalone Manager services, derived Overview and
+Provider-review warnings, concurrent Managers, removed workspace-pane surface
+and a real PTY no-Core/explicit-Python-fallback curses launch. The launcher
+checks Python 3.11+ and critical runtime capabilities including curses,
+`ctypes`, `fcntl`, archive/hash and `tarfile` extraction filters, so run it with
+the same interpreter used for the other tests. `bin/renorm` is the thin
+old-syntax entry; it resolves and re-executes a compatible interpreter before
+loading `bin/renorm_app.py` and the rest of the application. Development tests
+and `scripts/package_release.py` validate shipped Python sources against the
+minimum supported grammar. Run it once with `umask 022` and once with `umask
+077` when changing installed paths or file permissions.
 
 Unicode grapheme segmentation and display widths are provided by the pure-Python
 libraries vendored under `bin/vendor/`; their source, data and licenses ship with

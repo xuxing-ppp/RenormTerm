@@ -6,11 +6,19 @@ an already-running editor can apply a setting immediately.
 """
 
 import curses
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
 import subprocess as sp
 import sys
+import time
 
 import renorm_display
-import renorm_manager
 import renorm_prompt
 import renorm_settings
 import renorm_title
@@ -563,6 +571,185 @@ def run(app):
     return run_ui(app)
 
 
+def _terminal_parts(pane):
+    command = pane.get("terminal_command") or ""
+    if not command:
+        return []
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return command.split()
+
+
+def _pane_id(pane):
+    value = pane.get("pane_id")
+    if value:
+        return str(value)
+    identifier = pane.get("id")
+    if identifier is None:
+        return None
+    return f"plugin_{identifier}" if pane.get("is_plugin") else f"terminal_{identifier}"
+
+
+def _internal_settings_pane(pane):
+    if pane.get("is_plugin") or pane.get("exited"):
+        return False
+    parts = _terminal_parts(pane)
+    if SETTINGS_ARGUMENT not in parts:
+        return False
+    return any(Path(part).name == "renorm" or part.endswith("/bin/renorm") for part in parts)
+
+
+def _parse_clients(output):
+    clients = []
+    lines = (output or "").strip().splitlines()
+    for line in lines[1:] if lines and "CLIENT_ID" in lines[0].upper() else lines:
+        match = re.match(r"^\s*\*?\s*(\d+)\*?\s+(terminal_\d+|plugin_\d+)\b", line)
+        if match:
+            clients.append({"client": match[1], "pane": match[2]})
+    return clients
+
+
+def _origin_pane():
+    return (os.environ.get("ZELLIJ_ORIGIN_PANE_ID")
+            or (f"terminal_{os.environ['ZELLIJ_PANE_ID']}"
+                if os.environ.get("ZELLIJ_PANE_ID") else None))
+
+
+def _run_zellij(manager, session, *arguments):
+    if session:
+        arguments = ("--session", session) + arguments
+    return manager.zellij(*arguments)
+
+
+def _focus_settings(manager, session, pane):
+    try:
+        _run_zellij(manager, session, "action", "show-floating-panes")
+    except (OSError, RuntimeError, sp.SubprocessError):
+        pass
+    target = _pane_id(pane)
+    if not target:
+        return False
+    origin = _origin_pane()
+    clients = []
+    try:
+        result = _run_zellij(manager, session, "action", "list-clients")
+        if result.returncode == 0:
+            clients = _parse_clients(result.stdout)
+    except (OSError, RuntimeError, sp.SubprocessError):
+        clients = []
+    selected = [entry for entry in clients if origin and entry["pane"] == origin]
+    if not selected and len(clients) == 1:
+        selected = clients
+    if selected:
+        for entry in selected:
+            try:
+                _run_zellij(manager, session, "pipe", "--name", "renorm-focus-pane",
+                            "--args", "client=" + entry["client"], "--", target)
+            except (OSError, RuntimeError, sp.SubprocessError):
+                pass
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            try:
+                result = _run_zellij(manager, session, "action", "list-clients")
+                current = _parse_clients(result.stdout) if result.returncode == 0 else []
+            except (OSError, RuntimeError, sp.SubprocessError):
+                current = []
+            if selected and all(any(row["client"] == entry["client"] and row["pane"] == target
+                                    for row in current) for entry in selected):
+                return True
+            time.sleep(0.05)
+    try:
+        result = _run_zellij(manager, session, "action", "focus-pane-id", target)
+        focused = result.returncode == 0
+    except (OSError, RuntimeError, sp.SubprocessError):
+        focused = False
+    if not focused:
+        return False
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        panes = manager.panes(session) or []
+        existing = next((row for row in panes if _pane_id(row) == target), None)
+        if existing is not None:
+            if existing.get("is_focused"):
+                return True
+            try:
+                listed = _run_zellij(manager, session, "action", "list-clients")
+                current = _parse_clients(listed.stdout) if listed.returncode == 0 else []
+            except (OSError, RuntimeError, sp.SubprocessError):
+                current = []
+            if any(row["pane"] == target for row in current):
+                return True
+        time.sleep(0.05)
+    return False
+
+
+@contextmanager
+def _pane_lock(path):
+    path = Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise RuntimeError(f"Unsafe Settings pane lock: {path}")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def open_settings(app):
-    return renorm_manager.open_workspace(
-        app, argument=SETTINGS_ARGUMENT, title=SETTINGS_TITLE, namespace="settings")
+    """Open one floating Settings pane for the originating workspace client."""
+    manager = app.manager()
+    session = manager.origin()
+    if not session:
+        raise RuntimeError("RenormTerm Settings can only open inside a workspace")
+    manager.private(manager.store)
+    with _pane_lock(manager.store / "settings-open.lock"):
+        panes = manager.panes(session)
+        if panes is None:
+            raise RuntimeError(f"Could not query workspace: {session}")
+        existing = next((pane for pane in panes if _internal_settings_pane(pane)), None)
+        if existing is not None:
+            if _focus_settings(manager, session, existing):
+                return 0
+            raise RuntimeError("The existing RenormTerm Settings pane could not be focused")
+        with manager.locked() as data:
+            record = data["workspaces"].get(session)
+            if not record:
+                raise RuntimeError(f"Unknown workspace: {session}")
+            cwd = Path(record["path"])
+        try:
+            result = _run_zellij(
+                manager, session, "action", "new-pane", "--floating",
+                "--width", "100%", "--height", "100%", "--close-on-exit",
+                "--name", SETTINGS_TITLE, "--no-focus", "--cwd", str(cwd),
+                "--", str(Path(app.ROOT) / "bin/renorm"), SETTINGS_ARGUMENT)
+        except (OSError, sp.SubprocessError) as error:
+            raise RuntimeError(f"Could not open {SETTINGS_TITLE}: {error}") from error
+        if result.returncode:
+            raise RuntimeError(result.stderr.strip() or f"Could not open {SETTINGS_TITLE}")
+        created = None
+        for token in result.stdout.split():
+            if re.fullmatch(r"terminal_\d+", token):
+                created = token
+                break
+        deadline = time.monotonic() + 3
+        existing = None
+        while time.monotonic() < deadline:
+            panes = manager.panes(session) or []
+            candidates = [pane for pane in panes if _internal_settings_pane(pane)]
+            if created:
+                existing = next((pane for pane in candidates if _pane_id(pane) == created), None)
+            if existing is None and candidates:
+                existing = candidates[0]
+            if existing is not None:
+                break
+            time.sleep(0.05)
+        if existing is None:
+            raise RuntimeError(f"The {SETTINGS_TITLE} pane was not created")
+        if not _focus_settings(manager, session, existing):
+            raise RuntimeError(f"{SETTINGS_TITLE} opened, but its pane could not be focused")
+        return 0
