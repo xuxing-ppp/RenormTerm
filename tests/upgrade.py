@@ -262,6 +262,7 @@ class UpgradeBase(unittest.TestCase):
             "activation": "initial", "shell_hooks": [],
         }
         self.app.MANIFEST.write_text(json.dumps(manifest, indent=2) + "\n")
+        os.chmod(self.app.MANIFEST, 0o600)
         catalog = renorm_config.Catalog(root)
         if config is None:
             config = catalog.default_config()
