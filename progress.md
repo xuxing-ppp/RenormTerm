@@ -1,6 +1,6 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-25（步骤 8 全局执行计划与运行消费者切换完成：活动期唯一 execution-plan.json（schema 6）记录目标/命令别名/功能可用性，所有运行时消费者只读计划；删除旧 runtime selection、安装器命令激活和配置级验证状态；CLI/Manager 统一纯配置保存核心与 no-op；macOS 聚焦回归、Ubuntu 隔离定向及真实工作区/持久终端/Preview 验收通过，等待人工审核）
+最后更新：2026-12-26（步骤 8 首次启动顺序修复：Manager.open 在维护锁内先生成/加入全局执行计划，再执行 project_for/discover 等 Zellij/Core 查询和首次 UI 启动；真实 CLI `renorm <新项目>` 无计划隔离验收通过；步骤 8 其余验收不重复，等待人工审核）
 
 ## 当前状态
 
@@ -495,6 +495,13 @@ cd ~/Projects/RenormTerm
   - 清理真实 Zellij/tmux 后活动状态恢复 `inactive`，无残留测试进程/scope；结果保存在 `<report>/real-step8.json`/`real-step8.txt`。
 - 未重跑完整 15 套件、重型 GUI/Neovim/PDF 或双平台完整验收（步骤 15）。
 
+### 首次启动调用顺序修复（2026-12-26，提交 `bec1d2e`）
+
+- **问题确认**：步骤 8 实现中 `Manager.open()` 使用 `dependency_preflight(..., prepare=False)` 先做纯配置预检，随后在无全局执行计划时调用 `project_for()`/`discover()` 查询 Zellij，`tool_command`/计划包装器因计划缺失无法执行；计划实际在更后面的 `ensure_ui()` 才生成。
+- **最小顺序修复**：`Manager.open()` 在与维护独占锁相同的 `workspace_start` 临界区内先调用计划 ensure（`dependency_preflight(..., recover=False)`，默认 `prepare=True`），确认生成/加入全局执行计划后，才执行 `project_for()`/`discover()` 和后续依赖计划的 Core 查询；新项目首次 UI 在同一个锁内通过 `_prepare_ui(name, prepared=True)` 启动（不重复生成计划），随后 `frontend()` 的 `ensure_ui()` 在活动计划下加入同一计划。`Manager._prepare_ui` 与 `DarwinManager._prepare_ui` 新增 `prepared` 内部标志避免已确保计划后重复解析；未新增状态、默认计划或启动机制。`tests/execution-plan.py` 新增 `test_open_generates_plan_before_project_discovery_and_first_ui_start` 固化调用顺序；现有计划生成/拒绝/格式/统一配置测试继续通过。
+- **针对性验证（macOS）**：`tests/execution-plan.py` 7/7 通过；`tests/refactor_contracts.py` 61/61（步骤 1–8）通过；`tests/startup-lock.py` 7/7 通过。
+- **真实 CLI 隔离验收（Ubuntu，`xx-ubuntu` 仓库快进到 `bec1d2e`，报告 `/var/tmp/rt-step8-followup.QAf3Xs/`）**：在无 `execution-plan.json` 的隔离 HOME/XDG、只读复制既有 Private Neovim/TermPDF/TermPDF runtime 并建立隔离记录的环境中，直接启动真实 CLI `bin/renorm <new-project>`（真实 PTY、真实 Zellij 0.46.1、真实 Neovim 0.13.0）。轮询证据确认 `plan_existed_before_project_record=true`（执行计划在 `project_for()` 写入项目记录/Zellij 查询之前已存在），CLI 保持存活，真实工作区会话 `renormterm-1ad009a3ddfc` 启动且活动 `active`；计划 schema 6、nvim/termpdf 可用，隔离 runtime 无 `dependencies.json`/`commands`/`mason-selected.txt`，无配置级 validation status；清理后活动恢复 `inactive` 且无残留测试进程/scope（`<report>/cli-first-start.json`、`.txt`）。未重复步骤 8 的完整矩阵验收，未部署、未进入步骤 9。
+
 ### 限制与下一步
 
 - 步骤 8 未实现步骤 9 共享制备设施/首次安装事务；Upgrade/Clean 仍撤下等待步骤 11/12；旧回归中仍直接构造旧 runtime selection/commands/validation 状态或已撤下入口的用例未计入通过，后续对应步骤更新。未部署、未合并分支、未进入步骤 9。
@@ -690,7 +697,7 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 5. **步骤 5 已完成，等待人工审核**：启动与持久终端创建复用既有维护独占锁，工作区启动/终端创建在锁内完成验证、进程创建、证据可见与登记，维护在锁内重查活动；macOS 必需契约 37/37、完整 13 套件 13/13（Ran 802，非 skip 793，skip 9）、观察 `error=0`；Ubuntu 必需契约 37/37、`startup-lock` 7/7（真实 flock 竞争、SIGKILL、故障注入与残留 socket 分类）、`activity` 19、`project-unit` 104、`maintenance` 189、`manager` 175、观察 `error=0`，正式路径快照未变化。实现提交 `d0bb1c0`，详见“步骤 5：启动与维护共同锁”章节；未部署、未合并分支、未进入步骤 6。
 6. **步骤 6 已完成（等待人工审核）；步骤 7 同步架构简化**：实现提交 `ecd6221`、进度 `6f55952`；步骤 7 提交 `a4c1a47` 同步把步骤 6 记录扩展为专属安装目录边界所有权（schema 5）并更新 `plan.md`/`stages.md`/契约/测试，不重新开启步骤 6 验收。
 7. **步骤 7 已完成，等待人工审核**：完整配置 v3、严格只读拒绝、显式 Provider 与初始化器、独立配置写入、目录边界所有权与整体卸载简化均已完成；实现提交 `a4c1a47`。临时撤下 Upgrade/Clean 等旧入口与未迁移旧回归用例说明见“步骤 7”章节。
-8. **步骤 8 已完成，等待人工审核**：唯一全局执行计划、运行时消费者切换、旧 runtime selection/commands/validation 状态删除、CLI/Manager 纯配置保存统一与 no-op 已完成；实现提交 `e34bb9b`，详见“步骤 8：全局执行计划与运行消费者切换”章节。未部署、未合并分支、未进入步骤 9。
+8. **步骤 8 已完成，等待人工审核**：唯一全局执行计划、运行时消费者切换、旧 runtime selection/commands/validation 状态删除、CLI/Manager 纯配置保存统一与 no-op 已完成；实现提交 `e34bb9b`，首次启动顺序修复提交 `bec1d2e`，详见“步骤 8：全局执行计划与运行消费者切换”章节。未部署、未合并分支、未进入步骤 9。
 9. **尚未进入步骤 9 / 合并 / 部署**：不实现共享制备设施/首次安装事务，不恢复步骤 11/12 入口；后续各步骤只启用自己负责的契约集合并补真实断言，不自动 ignore/跳过。
 8. **非强制优化候选（已评估，未实施）**：非显示命令不必要的 `wcwidth` 导入开销仍存在（修复后 `renorm --help` 兼容解释器首位约 164ms，其中相对步骤 2 的启动验证增量仅约 6ms）；避免它需要延迟多处显示模块导入并影响步骤 2 已验收导入检查，未在步骤 3 改动；不作为后续步骤的强制前置。
 
