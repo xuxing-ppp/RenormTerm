@@ -1,6 +1,6 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-25（步骤 6 Private 记录、健康和所有权完成：`renorm_private.py` 成为 Private 安装意愿/所有权/内容证明的唯一记录来源，依赖元数据 schema 升至 4 并只读拒绝旧格式；保留安装/修复/卸载切到记录，Upgrade/Clean 等旧入口暂时撤下；macOS 聚焦验收、本地制品 verify 与 Ubuntu 定向验收通过，等待人工审核）
+最后更新：2026-12-25（步骤 7 配置 v3 与显式 Provider 完成：完整严格 v3 配置、Auto 仅首次/升级缺失初始化、删除 preset/overrides/隐式默认与旧格式读写；同步按架构简化把 Private 所有权统一为专属安装目录边界（schema 5）并移除整体卸载的 Mason 阻断；macOS 聚焦回归、Ubuntu 隔离定向与真实共享发现/只读拒绝/CLI 检查通过，等待人工审核）
 
 ## 当前状态
 
@@ -11,6 +11,7 @@
 - **步骤 4：独立活动证据 — 最终收尾完成（2026-12-25，等待人工审核）。** `renorm_activity.activity` 直接从拥有的会话 socket、客户端记录与真实进程启动身份、Private 持久终端 socket / `tmux-owner.json` / 生产者进程、Linux `/proc` 作用域、项目索引与后端证据分类为 `active` / `inactive` / `unknown`，维护阻止不依赖 Core/Manager、不执行受管工具；`renorm ls` 正常路径恢复复用 Zellij/tmux 只读查询，持久终端数量按真实存活会话过滤过期索引记录（不写索引），仅在工具不可用时回退到直接证据作保守判断。Preview 作为工作区 Zellij pane 已被工作区/持久终端证据覆盖，不再做独立 PID/mtime 判断；索引 `operations` 与过期记录不阻止；只有确实无法验证的自有资源（损坏/不可读身份、权限错误、异常文件类型等）才 Unknown 并报告具体原因；合法但 PID 启动身份不同判旧记录 Inactive，损坏的启动身份格式判 Unknown；boot ID 校验规范 UUID 格式，无效格式判 Unknown，仅合法但不同的 UUID 判旧启动记录 Inactive。删除旧 Manager 活动代理、`Manager.client_snapshot`、`_settle_terminals`、Manager mixin `activity_scopes`、`renorm_platform.preview_ended`、`renorm_process.start_epoch`；`Manager.locked` 复用共享索引校验，维护调用方使用新 `blocks`/状态。macOS 实机验收发现两项问题并已最小修复：tmux backend 存活时不再把索引中的过期终端记录当作存活终端；Zellij 只扫描 `contract_version_*` 会话 socket 并通过真实 server 进程 `--server`/`ZELLIJ_SESSION_NAME` 映射会话名，忽略 Neovim RPC 与 `api`/`web_server_bus` 等内部 socket。最终收尾恢复 `renorm ls` 正常只读工具查询并保留工具不可用时的直接证据回退；macOS 必需契约 31/31、`activity` 19、`project-unit` 104、完整 12 套件 12/12（Ran 795，非 skip 786，skip 9）、只读观察 `conforms=41, mismatch=33, not-probed=5, partial=20` 且 `error=0`，真实隔离制品三阶段验收与 Ubuntu 31/31、`activity` 19（skip 1）、`project-unit` 104、`maintenance` 189 及真实 tmux/scope 复验通过；未进入步骤 5，未部署至正式环境，未合并分支。
 - **步骤 5：启动与维护共同锁 — 完成（2026-12-25，等待人工审核）。** 复用既有维护独占锁：`renorm_maintenance.exclusive` 是 `locked()` 与启动共用的唯一独占 state 目录锁，`renorm_managed.workspace_start` 由共享锁改为同一独占锁（保留中断激活/包事务检查且不触发维护恢复）；`Manager.ensure_ui`（含 macOS 覆盖路径）通过 `_prepare_ui` 在锁内完成依赖验证、UI 启动、等待可独立观察的活动证据与索引登记；`Manager.open` 在锁内执行预检与项目发现后才进入 UI 启动；`Manager.new_terminal` 统一经 `_new_terminal` 在锁内启动/登记持久终端；长时间交互客户端不持锁。不保存“启动中”标记、不以超时推定安全、不新增另一套锁服务、不改步骤 4 活动检测、不提前实现步骤 8 执行计划。macOS 必需契约 37/37、新增 `startup-lock` 7/7、完整 13 套件 13/13（Ran 802，非 skip 793，skip 9）、只读观察 `conforms=46, mismatch=30, not-probed=3, partial=19` 且 `error=0`；Ubuntu 必需契约 37/37、`startup-lock` 7/7（真实跨进程 flock 竞争、SIGKILL 终止进程、创建后登记前故障注入 `exit 91/92`、残留 socket 不构成活动、真实 `/proc` 扫描）、`activity` 19、`project-unit` 104、`maintenance` 189、`manager` 175 及观察 `error=0` 均通过，正式路径 10 项前后快照 diff 为空；详见“步骤 5：启动与维护共同锁”章节。未进入步骤 6，未部署，未合并分支。
 - **步骤 6：Private 记录、健康和所有权 — 完成（2026-12-25，等待人工审核）。** 新增唯一权威 `bin/renorm_private.py`（`private-installations.json`，schema 4）保存安装意愿、后端/位置、受管文件内容摘要/权限/符号链接、版本、发布 pin 和 Mason 收据证明；健康按记录、真实文件与当前规格分类为未安装/健康/缺失/损坏/不完整/pin 或收据异常/所有权不明/待确认/无记录残留，完全不读取 Provider/Feature/执行引用。`DEPENDENCY_SCHEMA_VERSION` 升至 4；`runtime/dependencies.json` 只保留执行用 `schema`+`selected`，删除 `mason-selected.txt` 与旧 `verified/releases` 字段，bootstrap 从记录派生 Mason 安装意愿；旧 runtime schema 3、旧 Private 记录 schema/损坏/符号链接/未知字段以及 `state/dependencies.json` 旧 Private 字段只读拒绝且不覆盖。保留安装、Manager 配置 Apply、显式 Private 修复/卸载使用记录并在 managed activation 中原子写入；Provider 配成 Shared 时显式 Private 维护仍可用，待确认和残留不会被自动修复或认领。`manage upgrade`/`_apply-upgrade`、不同版本 `manage deploy` 以及 `manage clean`/Manager Clean 入口因尚未迁移到记录格式已撤下；恢复步骤为步骤 11（Upgrade/Catalog/格式）和步骤 12（Clean）。macOS 必需契约 44/44（步骤 1–6）、聚焦 11 套件 11/11（336 Ran，非 skip 334，skip 2）、只读观察 `conforms=53, mismatch=25, not-probed=2, partial=18` 且 `error=0`，本地制品 build/verify 通过；Ubuntu 必需契约 44/44、`private-records` 20、`private-maintenance` 6、`dependencies` 52、`configuration` 42（skip 1）、`project-unit` 104、观察 `error=0`，详见“步骤 6：Private 记录、健康和所有权”章节。未部署、未进入步骤 7，未修改步骤 4/5。
+- **步骤 7：配置 v3 和显式 Provider — 完成（2026-12-25，等待人工审核）。** `CONFIG_VERSION=3`：配置顶层仅 `version/features/languages/dependencies/python`，Feature/组件/每个适用 Catalog 依赖的 `dependencies.providers` 必须完整显式，值仅 `private/shared` 且 Private 须有发布或 Mason 后端；缺失/未知字段、缺失 Provider、不支持后端、损坏 JSON、符号链接、旧 v2 均只读拒绝不覆盖。删除持久 `preset/overrides/custom/inherited`、`Catalog.normalized` 默认补齐与静态运行时 Provider 回退；`initialize_providers` 仅首次安装/升级新增项填缺失（明确值保留；其余 Auto：兼容 Shared 优先→支持 Private→显式 Shared 不可用，不安装软件）。Feature、Provider、Python 修改仅保存完整配置；Manager Apply 取维护锁、要求无活动并按快照/摘要重审，不触发安装/修复/记录或绑定改写；CLI `--dep`/Feature 配置变更走同一配置 only 路径；`manage python` 保留独立写入。同步完成用户补充的架构简化：`plan.md`/`stages.md`/实现/契约统一为“独占专属安装目录边界即 Private 所有权”，记录 schema 升至 5、保存健康摘要而非逐文件所有权证明；Install/Repair 可覆盖专属目录（含无记录残留/内容不匹配），单包 Uninstall 删除完整专属目录含额外文件及记录/入口，整体卸载删除全部 Private 目录含无记录 Mason 包且不依赖记录/健康/Mason 所有权，移除 `_unowned_uninstall_mason`、阻断字段/提示/预检及文件级所有权保护；保留路径边界、符号链接/越界检查与活动保护。macOS 必需契约 57/57（步骤 1–7）、聚焦 9 套件 9/9（233 Ran，无 skip）、观察 `conforms=61, mismatch=17, not-probed=2, partial=18` 且 `error=0`，本地制品 build/verify 通过；Ubuntu 必需契约 57/57、聚焦 4 套件 4/4（144 Ran）、真实共享发现/Auto 不安装、v3 CLI 状态只读、旧 v2 CLI 拒绝且文件不变通过。未部署、未进入步骤 8，未重新开启步骤 6 验收。
 - 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 4 新增/修改的代码、测试、`scripts/release-files.txt`、`docs/development.md` 与三份文档一起提交。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
 - 其余较早的基线、测试设施和正式环境核对记录保留在下方作为历史记录。
 
@@ -425,6 +426,44 @@ cd ~/Projects/RenormTerm
 - 步骤 6 未实现完整配置 v3（步骤 7）、全局执行计划/运行消费者（步骤 8）或新的 Install/Repair/Uninstall 统一操作体验（步骤 9/10）；已撤下的 Upgrade/Clean 尚未恢复，等待对应步骤。
 - 旧回归中未迁移的用例与重型 GUI/全量平台矩阵未作为本步骤通过；完整双平台验收留到步骤 15。未部署、未合并分支、未进入步骤 7。
 
+## 步骤 7：配置 v3 和显式 Provider（含专属目录所有权简化，macOS 与 Ubuntu 定向验收完成）
+
+### 实现范围（提交 `a4c1a47`）
+
+- **严格配置 v3**：`bin/renorm_config.py` 的 `CONFIG_VERSION=3`。`Catalog.normalized` 不再补齐缺失项：顶层必须仅含 `version/features/languages/dependencies/python`；每个 Feature 和语言组件必须存在且为布尔；`dependencies` 仅含 `providers`，键必须恰好覆盖 `Catalog.tool_names()`，值仅 `private/shared` 且 `private` 必须由当前主机 release manifest 或 Mason Catalog 支持；Python 仅 `auto/path=null` 或 `explicit` 绝对路径。未知顶层/嵌套字段、未知依赖/语言/组件、缺少 Provider、非法值、不支持后端、损坏 JSON、符号链接、未知类型均只读报错；`save` 遇到损坏/旧版本文件拒绝覆盖；旧 v2 配置由启动/读取/`save` 只读拒绝且文件字节不变。
+- **Preset 与隐式默认删除**：配置不再保存 `preset/overrides/custom/inherited/retain`；`preset_config` 只返回完整 v3 默认对象，`preset` 只是首次调用的范围参数（现有配置上传 preset 拒绝）。删除 `Dependencies.default_policy`、`normalized_config` override 合并、`dependency_auto_policy`/交互式旧模式规划和 CLI `--dependency-mode`。`Dependencies.configured_policy`/`scan` 只读显式 `dependencies.providers`，缺失即报错，无默认推导、无跨 Provider 回退。
+- **唯一初始化器**：`initialize_providers(app, data, explicit=...)` 仅填缺失项并保留已有值；明确 `--dep` 优先，其余 Auto 通过真实 Shared 候选兼容性观察决定（兼容 Shared 优先，否则支持 Private 时 Private，否则显式 Shared 且保留不可用事实），只探测不安装/不写安装记录/执行状态。`from_options` 首次构建完整 v3；已有配置只应用独立 Feature/组件/Provider 编辑（不自动连带安装）；`load_or_default` 缺配置使用完整显式默认对象。
+- **配置写入与安装解耦**：Manager 配置计划只展示完整 v3 配置保存，`apply_config_plan` 在维护锁内重验文件快照、要求无活动运行时、按摘要重审并只保存配置；不调用安装器、不改依赖记录/执行选择/命令。CLI/installer 对已有配置的纯 Feature/Provider/Python 修改走 `config_only` 保存路径，不安装/修复；`set_python` 仍只改 Python 并验证候选；Lua `features.lua` 使用 `activation.providers` 与 v3 配置比较。新增 `tests/configuration-v3.py`（12 用例）覆盖完整接受、严格拒绝只读、初始化器 Auto/显式/不支持 Private、preset 非持久、Feature/Provider/Python 独立、无活动锁门与 stale review、缺失 Provider 不推导；契约步骤 7 十三条（含可选 executable 探针）全部启用并通过。
+- **用户补充：Private 专属安装目录所有权简化**：同步修订 `plan.md` §2.3/§3.1/§4.1/§7.2/§7.3/§7.5/§13/§16 与 `stages.md` 步骤 6/10/11/12：所有权只以包独占的专属安装目录为边界，不保存逐文件所有权/内容证明；`bin/renorm_private.py` schema/`DEPENDENCY_SCHEMA_VERSION` 升至 `5`，记录字段改为健康内容摘要 `content`，删除 `.renorm-managed.json` 标记、`OWNERSHIP_UNKNOWN` 分类及所有权证明语汇。健康摘要仅判断 `healthy/broken(missing,incomplete,corrupt,pin-mismatch,receipt-invalid,unsafe-path)/pending/residual`，不阻止覆盖/删除；无记录专属目录为残留而非已安装。`plan_package_repair`/app 修复入口允许 Install/Repair 覆盖无记录残留及不匹配目录，仅健康记录不 Repair、待确认不自动修复、不安全路径拒绝；单包 Uninstall 删除完整专属目录（含额外文件和残留）与记录/入口；路径/符号链接边界检查保留。删除 `renorm_maintenance._unowned_uninstall_mason`、整体卸载的 `manual_mason`/`private` 字段、阻断提示、预检/重复检查及相关健康依赖；`plan_uninstall`/`apply_uninstall` 不再加载依赖记录，整体卸载直接删除运行时和全部 Private/Mason 专属目录（含无记录 Mason 包），外部 Shared、用户项目/配置与目录外文件不动。`tests/private-records.py` 20 用例与 `tests/private-maintenance.py` 8 用例更新并新增目录覆盖、单包删除完整目录含额外内容、整体卸载无记录 Mason 不阻断用例；相关步骤 6/10/11 契约同步为目录边界语义。
+
+### 暂时撤下/未迁移与旧回归说明
+
+- 步骤 6 已撤下的应用 Upgrade、不同版本 deploy、Clean/Manager Clean 仍保持撤下，不提前恢复；恢复步骤仍为步骤 11/12。
+- 现有 `tests/configuration.py`、`tests/dependencies.py`、`tests/maintenance.py`、`tests/manager.py`、`tests/validation.py`、`tests/distribution.py`、`tests/python-runtime.py` 等仍有直接构造旧 v2 配置（`overrides/preset/version 2`）、旧 schema/旧状态来源或步骤 6 已撤下入口的用例，未作为步骤 7 通过计入；本轮不扩大迁移旧用例范围，只更新新模型聚焦套件与契约。后续对应步骤恢复/替换入口时须一并更新并从真实入口验证。
+
+### macOS 聚焦验证与制品（2026-12-25，实际执行）
+
+- 隔离 uv CPython 3.12.16 + `-B`；报告 `/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step7-mac/`。
+  - `tests/refactor_contracts.py --json ...` → exit **0**：`OK: 57 required contract(s) passed at steps [1, 2, 3, 4, 5, 6, 7]`；步骤 7 十三条全部通过（完整 v3、缺失/未知/非法 Provider、不支持 Private、preset 不持久、默认 Feature 全开、完整初始化器、显式 false、Python 独立、旧 v2 拒绝、活动门禁、Provider 配置 only、Feature 配置 only）。
+  - `tests/refactor_baseline.py --timeout 300` 聚焦 **9/9 passed**，共 **Ran 233**、无 skip/failure/error/timeout：configuration-v3 12、private-records 20、private-maintenance 8、activity 19、project-unit 104、startup-lock 7、settings 35、platform-contract 13、unicode-display 15。
+  - `--observe` → exit **0**：`SUMMARY conforms=61, mismatch=17, not-probed=2, partial=18`，`error=0`。
+  - `scripts/package_release.py build --local --output-dir <report>/dist` exit **0**，`verify <archive>` exit **0**，artifact_id `3e2778786967e0829b9385c9800a27afb0b37335b1ea056762c5cf494793cc55`；未部署。
+
+### Ubuntu 定向验收结果（2026-12-25，实际执行，报告 `/var/tmp/rt-step7-ubuntu.X25QrK/`）
+
+- 通过 `ssh xx-ubuntu` 在 `~/Projects/RenormTerm` 快进到提交 `a4c1a472b6cf69c164f01a34b2f4d2279a7d9352`（开始/结束仓库干净），Ubuntu 26.04.1 LTS / Linux 7.0.0-56-generic x86_64，`/usr/bin/python3` Python 3.14.4；全部使用测试隔离临时 HOME/XDG/TMPDIR 或独立 `real-base` 临时目录，未部署、未修改正式安装/配置/项目数据，未读取或传输 SSH 私钥。
+- **隔离基线聚焦 4/4 passed**（`tests/refactor_baseline.py` 独立环境）：configuration-v3 12、private-records 20（含真实 Linux 权限待确认、子目录/符号链接路径安全、目录覆盖/删除及 schema 4→5 只读拒绝）、private-maintenance 8（含目录覆盖、单包目录删除含额外内容、整体卸载无记录 Mason 不阻断）、project-unit 104；共 **Ran 144**，无失败/错误/超时。必需契约 **57/57 PASS**（exit 0）。
+- **真实 Linux 共享发现/只读拒绝/CLI 检查（隔离 `real-base`，`/usr/bin/python3 -B`，`PATH=/usr/bin:/bin`）**：`real-step7.py` exit **0**：
+  - 真实仓库 `Dependencies` 观察 `/usr/bin/git`：`initialize_providers` Auto 将 `git` 填为 `shared`、无 Shared 的 `typst` 填为 `private`，共 37 项显式 Provider；未创建 `private-installations.json`、runtime `dependencies.json` 或 `commands`，未安装软件。
+  - 写入完整 v3 配置后执行 `bin/renorm manage deps --json`（`RENORM_PYTHON=/usr/bin/python3`、隔离 XDG）：exit **0**，输出 `configuration.version=3` 与 37 项 providers，配置文件字节未变化（仅隔离目录内自然产生验证探测缓存/日志）。
+  - 将隔离配置改为旧 v2 后执行同一 CLI：exit **1**，stderr 含 incompatible 只读拒绝信息，配置字节保持不变。
+- 未重跑完整 14 套件、重型 GUI/Neovim/PDF 或双平台完整验收（步骤 15）。
+
+### 限制与下一步
+
+- 步骤 7 未实现步骤 8 全局执行计划/运行消费者切换；Upgrade/Clean 仍撤下等待步骤 11/12；未部署、未合并分支、未进入步骤 8。
+
+
 ## macOS 工具链与重构前事实
 
 - 机器：Darwin 27.2.0 / macOS 27.2.1 / arm64。
@@ -613,8 +652,9 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 3. **步骤 3 已完成，等待人工审核**：macOS 实施、轻量探针、惰性候选选择、性能对比与隔离验收，以及 Ubuntu 专项验收（必需契约 27/27、python-runtime 23/23、完整 11 套件 11/11、安装后入口/符号链接/真实解释器路径、Auto/Explicit/`RENORM_PYTHON`/维护替代、清单字段与部署制品源码校验）全部通过；详见“步骤 3：Python 薄入口与解释器选择”章节。本次验收未修改产品代码，未进入步骤 4。
 4. **步骤 4 已完成最终收尾**：维护安全由独立直接证据判定，`renorm ls` 恢复正常 Zellij/tmux 只读查询并只读过滤过期终端，仅在工具不可用时回退直接证据保守判断；macOS 与 Ubuntu 的真实活动/终端验收、契约与回归已通过。最终实现提交 `4adbfd4`，详见“步骤 4：独立活动证据”章节。
 5. **步骤 5 已完成，等待人工审核**：启动与持久终端创建复用既有维护独占锁，工作区启动/终端创建在锁内完成验证、进程创建、证据可见与登记，维护在锁内重查活动；macOS 必需契约 37/37、完整 13 套件 13/13（Ran 802，非 skip 793，skip 9）、观察 `error=0`；Ubuntu 必需契约 37/37、`startup-lock` 7/7（真实 flock 竞争、SIGKILL、故障注入与残留 socket 分类）、`activity` 19、`project-unit` 104、`maintenance` 189、`manager` 175、观察 `error=0`，正式路径快照未变化。实现提交 `d0bb1c0`，详见“步骤 5：启动与维护共同锁”章节；未部署、未合并分支、未进入步骤 6。
-6. **步骤 6 已完成，等待人工审核**：唯一 Private 记录/健康/所有权、schema 4 只读拒绝、保留安装/修复/卸载切换和 Ubuntu 定向验收已完成；实现提交 `ecd6221`，详见“步骤 6：Private 记录、健康和所有权”章节。临时撤下 Upgrade/Clean 等旧入口及受影响测试已在下文列明。未部署、未合并分支、未进入步骤 7。
-7. **尚未进入步骤 7 / 合并 / 部署**：不实现完整配置 v3、默认 Provider 删除或步骤 8 执行计划；后续各步骤只启用自己负责的契约集合并补真实断言，不自动 ignore/跳过。
+6. **步骤 6 已完成（等待人工审核）；步骤 7 同步架构简化**：实现提交 `ecd6221`、进度 `6f55952`；步骤 7 提交 `a4c1a47` 同步把步骤 6 记录扩展为专属安装目录边界所有权（schema 5）并更新 `plan.md`/`stages.md`/契约/测试，不重新开启步骤 6 验收。
+7. **步骤 7 已完成，等待人工审核**：完整配置 v3、严格只读拒绝、显式 Provider 与初始化器、独立配置写入、目录边界所有权与整体卸载简化均已完成；实现提交 `a4c1a47`。临时撤下 Upgrade/Clean 等旧入口与未迁移旧回归用例说明见“步骤 7”章节。
+8. **尚未进入步骤 8 / 合并 / 部署**：不实现全局执行计划/运行消费者切换，不恢复步骤 11/12 入口；后续各步骤只启用自己负责的契约集合并补真实断言，不自动 ignore/跳过。
 8. **非强制优化候选（已评估，未实施）**：非显示命令不必要的 `wcwidth` 导入开销仍存在（修复后 `renorm --help` 兼容解释器首位约 164ms，其中相对步骤 2 的启动验证增量仅约 6ms）；避免它需要延迟多处显示模块导入并影响步骤 2 已验收导入检查，未在步骤 3 改动；不作为后续步骤的强制前置。
 
 ## Ubuntu 重构前基线验收步骤与预期（已执行，留作原始记录）
