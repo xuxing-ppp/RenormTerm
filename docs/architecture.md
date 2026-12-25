@@ -66,10 +66,12 @@ These records answer different questions and are deliberately separate:
   record which files, packages, libraries, transactions and Mason packages
   RenormTerm installed. They are evidence for safe removal, not a selection.
 - **Deployment manifest** (`deployment.json` under the XDG state directory)
-  records the installed RenormTerm root, revision, linked entry points,
-  Python runtime and shell hook ownership. A link is owned only while it still
-  points at the recorded target. Shell hook records cover Bash and Zsh startup
-  files and remain compatible with legacy Bash-only hook records.
+  records the installed RenormTerm root, revision, linked entry points and
+  shell hook ownership. It records deployment facts only; the Python selection
+  lives in configuration and is resolved by the launcher at each launch. A link
+  is owned only while it still points at the recorded target. Shell hook
+  records cover Bash and Zsh startup files and remain compatible with legacy
+  Bash-only hook records.
 - **Managed application store** (`renormterm-app/versions/<artifact-id>`
   under the XDG data directory) holds immutable verified application trees.
   The deployment manifest selects the active version. Application upgrades

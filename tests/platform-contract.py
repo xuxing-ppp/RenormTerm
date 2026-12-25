@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / "bin"))
 
 import renorm_image
 import renorm_platform as host
-from renorm_python import select_python
+import renorm_python
 from renorm_test import Frontend
 from runtime_copy import copy_runtime
 
@@ -114,9 +114,18 @@ assert termios.tcgetattr(0) == previous
         self.assertIn(marker, zellij["url"])
         self.assertTrue(all(len(item["sha256"]) == 64 for item in release))
 
-    def test_invalid_record_falls_back_to_running_python(self):
-        with patch.dict(os.environ, {"RENORM_PYTHON": ""}):
-            self.assertEqual(select_python("/nonexistent/python"), sys.executable)
+    def test_invalid_explicit_selection_uses_maintenance_fallback_without_rewriting(self):
+        with TemporaryDirectory(prefix="rt-python-contract-") as folder:
+            path = Path(folder) / "config.json"
+            path.write_text(json.dumps({"python": {
+                "mode": "explicit", "path": "/nonexistent/python"}}))
+            before = path.read_bytes()
+            with patch.dict(os.environ, {"RENORM_PYTHON": ""}):
+                resolved = renorm_python.resolve_python(config_path=path)
+            self.assertTrue(resolved["fallback"])
+            self.assertIn("/nonexistent/python", resolved["configured_error"])
+            self.assertTrue(resolved["path"])
+            self.assertEqual(path.read_bytes(), before)
 
     def test_socket_root_rejects_symlinks_and_long_darwin_paths(self):
         with TemporaryDirectory(dir="/private/tmp" if host.DARWIN else "/tmp") as folder:

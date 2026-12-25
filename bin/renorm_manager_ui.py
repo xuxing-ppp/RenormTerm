@@ -1163,7 +1163,7 @@ class ManagerUI:
                                       + (" …" if len(manual) > 3 else "")))
             python = status.get("python", {})
             if python.get("configured_error"):
-                items.append(("warning", "Python selection fallback: " + python["configured_error"]))
+                items.append(("warning", "Maintenance Python fallback: " + python["configured_error"]))
             if python.get("environment"):
                 items.append(("note", "RENORM_PYTHON override is active"))
             for item in status.get("shared", []):
@@ -3562,7 +3562,7 @@ class ManagerUI:
             blocks.append(self._block("status", text="RENORM_PYTHON override: "
                                                      + report["environment"], status="warning"))
         if report.get("configured_error"):
-            blocks.append(self._block("status", text="Configured path fallback: "
+            blocks.append(self._block("status", text="Maintenance Python fallback: "
                                                      + report["configured_error"], status="warning"))
         blocks.append(self._block("note", text="This runtime launches RenormTerm. Python Language "
                                                "Support is configured under Features."))

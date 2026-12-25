@@ -816,7 +816,7 @@ class TermpdfLaunchTests(unittest.TestCase):
     def setUpClass(cls):
         import importlib.machinery
         import importlib.util
-        loader = importlib.machinery.SourceFileLoader("renorm_entry", str(ROOT / "bin/renorm"))
+        loader = importlib.machinery.SourceFileLoader("renorm_entry", str(ROOT / "bin/renorm_app.py"))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         cls.app = importlib.util.module_from_spec(spec)
         loader.exec_module(cls.app)

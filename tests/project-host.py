@@ -35,7 +35,7 @@ from renorm_display import ANSI, display_width
 from preview_session import preview_shortcuts
 
 
-def load_app(name, entry=ENTRY):
+def load_app(name, entry=ROOT / "bin/renorm_app.py"):
     spec = spec_from_loader(name, SourceFileLoader(name, str(entry)))
     app = module_from_spec(spec)
     sys.modules[name] = app

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Python runtime compatibility, discovery and selection contracts."""
+"""Python runtime compatibility, discovery, selection and thin-entry contracts."""
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ from renorm_config import Catalog
 
 
 def load_app():
-    loader = SourceFileLoader("renorm_python_fixture", str(ROOT / "bin/renorm"))
+    loader = SourceFileLoader("renorm_python_fixture", str(ROOT / "bin/renorm_app.py"))
     spec = spec_from_loader(loader.name, loader)
     module = module_from_spec(spec)
     sys.modules[loader.name] = module
@@ -33,19 +34,67 @@ def load_app():
     return module
 
 
-def fake_python(base, body):
-    path = base / "python3"
+def fake_python(base, body, name="python3"):
+    path = base / name
     path.write_text("#!/bin/sh\n" + body + "\n")
     path.chmod(0o755)
     return path
+
+
+def isolated_environment(base):
+    for name in ("home", "config", "data", "state", "cache", "run", "tmp", "bin"):
+        (base / name).mkdir(mode=0o700, parents=True)
+    python = base / "bin/python3"
+    python.symlink_to(Path(sys.executable).resolve())
+    env = {
+        "HOME": str(base / "home"),
+        "USER": os.environ.get("USER", "renormtest"),
+        "LOGNAME": os.environ.get("LOGNAME", os.environ.get("USER", "renormtest")),
+        "XDG_CONFIG_HOME": str(base / "config"),
+        "XDG_DATA_HOME": str(base / "data"),
+        "XDG_STATE_HOME": str(base / "state"),
+        "XDG_CACHE_HOME": str(base / "cache"),
+        "XDG_RUNTIME_DIR": str(base / "run"),
+        "TMPDIR": str(base / "tmp"),
+        "PATH": str(base / "bin") + os.pathsep + os.defpath,
+        # Keep discovery away from a developer's real uv cache in entry tests.
+        "UV_PYTHON_INSTALL_DIR": str(base / "no-uv-python"),
+        "TERM": "xterm-256color",
+        "LC_ALL": "C",
+        "LANG": "C",
+        "TZ": "UTC",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+    }
+    return env
+
+
+def write_config(env, python):
+    config = Catalog(ROOT).default_config()
+    config["python"] = python
+    path = Path(env["XDG_CONFIG_HOME"]) / "renormterm/config.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config, indent=2) + "\n")
+    return path
+
+
+def run_entry(env, *arguments, executable=sys.executable):
+    return subprocess.run(
+        [str(executable), "-B", str(ROOT / "bin/renorm"), *map(str, arguments)],
+        env=env, cwd=env.get("HOME", str(ROOT)), text=True,
+        capture_output=True, timeout=60,
+    )
 
 
 class PythonRuntimeTests(unittest.TestCase):
     def test_minimum_version_and_standard_library_probe(self):
         info = renorm_python.probe_python(sys.executable)
         self.assertTrue(info["compatible"], info["error"])
+        self.assertEqual(info["missing"], [])
         self.assertGreaterEqual(tuple(info["version"]), (3, 11))
         self.assertTrue(info["data_filter"])
+        for required in ("curses", "_curses", "ctypes", "fcntl", "tarfile", "typing"):
+            self.assertIn(required, renorm_python.REQUIRED_STDLIB)
 
     def test_old_or_incomplete_interpreter_is_rejected(self):
         with TemporaryDirectory() as folder:
@@ -62,15 +111,69 @@ JSON""")
             info = renorm_python.probe_python(missing)
             self.assertFalse(info["compatible"])
             self.assertIn("tarfile", info["error"])
+            no_curses = fake_python(base, """cat <<'JSON'
+{"version": [3, 12, 0], "version_text": "3.12.0", "prefix": "/x", "base_prefix": "/x", "venv": false, "imports": false, "import_error": "No module named '_curses'", "data_filter": true}
+JSON""", name="python3-nocurses")
+            info = renorm_python.probe_python(no_curses)
+            self.assertFalse(info["compatible"])
+            self.assertIn("_curses", info["error"])
+
+    def test_probe_checks_full_application_syntax_and_resolution_continues(self):
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            broken = base / "broken_application.py"
+            broken.write_text("def broken(:\n    pass\n")
+            with patch.object(renorm_python, "_application_sources", return_value=[str(broken)]):
+                info = renorm_python.probe_python(sys.executable)
+            self.assertFalse(info["compatible"])
+            self.assertIn("cannot parse", info["error"])
+            self.assertIn(str(broken), info["error"])
+
+            first, second = "/fake/first/python3", "/fake/second/python3"
+
+            def probe(path):
+                if path == first:
+                    return {"path": path, "resolved": path, "version": (3, 12, 0),
+                            "version_text": "3.12.0", "compatible": False, "stable": False,
+                            "missing": ["cannot parse application"],
+                            "error": "cannot parse application", "venv": False}
+                if path == second:
+                    return {"path": path, "resolved": path, "version": (3, 12, 0),
+                            "version_text": "3.12.0", "compatible": True, "stable": True,
+                            "missing": [], "error": "", "venv": False}
+                return {"path": path, "resolved": path, "version": (3, 11, 0),
+                        "version_text": "3.11.0", "compatible": False, "stable": False,
+                        "missing": ["probe-helper"], "error": "probe-helper", "venv": False}
+
+            with patch.object(renorm_python, "_candidate_paths",
+                              return_value=[(first, "path"), (second, "path")]), \
+                    patch.dict(os.environ, {"RENORM_PYTHON": ""}):
+                resolved = renorm_python.resolve_python(config_path=base / "none.json", probe=probe)
+            self.assertEqual(resolved["path"], second)
+            self.assertFalse(resolved["fallback"])
+
+    def test_path_candidates_enumerate_all_entries_in_order(self):
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            first, second = base / "first", base / "second"
+            first.mkdir()
+            second.mkdir()
+            for directory in (first, second):
+                (directory / "python3").write_text("#!/bin/sh\nexit 1\n")
+                (directory / "python3").chmod(0o755)
+            entries = renorm_python._path_candidates({"PATH": f"{first}:{second}"})
+            self.assertEqual([path for path, _source in entries],
+                             [str(first / "python3"), str(second / "python3")])
 
     def test_discovery_deduplicates_and_marks_current(self):
-        entries = renorm_python.discover()
+        entries = renorm_python.discover(environ={"PATH": os.defpath})
         keys = [entry["resolved"] for entry in entries]
         self.assertEqual(len(keys), len(set(keys)))
         current = next(entry for entry in entries if entry["current"])
         self.assertTrue(current["compatible"])
         self.assertIn(current["source"], ("uv", "system", "homebrew", "conda", "path",
                                           "current", "environment"))
+        self.assertNotIn("recorded", current)
 
     def test_status_reuses_exact_probes_and_keeps_equivalent_aliases_collapsed(self):
         with TemporaryDirectory() as folder:
@@ -78,7 +181,7 @@ JSON""")
             interpreter = getattr(sys, "_base_executable", sys.executable)
             alias = base / "python3"
             alias.symlink_to(interpreter)
-            app = SimpleNamespace(CONFIG=base, manifest=lambda: {"python": interpreter})
+            app = SimpleNamespace(CONFIG=base)
             config = Catalog(ROOT).default_config()
             paths = [(interpreter, "uv"), (interpreter, "current"), (str(alias), "path")]
             with patch.object(sys, "executable", interpreter), \
@@ -90,6 +193,7 @@ JSON""")
                              [interpreter, str(alias)])
             self.assertEqual([entry["path"] for entry in report["candidates"]], [interpreter])
             self.assertEqual(report["effective"]["path"], interpreter)
+            self.assertFalse(report["fallback"])
 
     def test_status_reports_effective_venv_evidence_from_the_selected_entry(self):
         with TemporaryDirectory() as folder:
@@ -99,7 +203,7 @@ JSON""")
                 venv.EnvBuilder(symlinks=True, with_pip=False).create(path.parent.parent)
             self.assertEqual(first.resolve(), second.resolve())
 
-            app = SimpleNamespace(CONFIG=base, manifest=lambda: {"python": sys.executable})
+            app = SimpleNamespace(CONFIG=base)
             config = Catalog(ROOT).default_config()
             config["python"] = {"mode": "explicit", "path": str(second)}
             renorm_config.config_path(app).write_text(json.dumps(config))
@@ -124,6 +228,7 @@ JSON""")
         resolved = renorm_python.resolve_python(environ=env)
         self.assertEqual(Path(resolved["path"]).resolve(), Path(sys.executable).resolve())
         self.assertEqual(resolved["source"], "environment")
+        self.assertFalse(resolved["fallback"])
         with self.assertRaisesRegex(RuntimeError, "RENORM_PYTHON"):
             renorm_python.resolve_python(environ=dict(env, RENORM_PYTHON="/nonexistent/python"))
         selected = renorm_python.auto_python(environ=dict(env, RENORM_PYTHON="/nonexistent/python"))
@@ -138,15 +243,19 @@ JSON""")
             resolved = renorm_python.resolve_python(config_path=config)
             self.assertEqual(resolved["source"], "config")
             self.assertEqual(Path(resolved["path"]).resolve(), Path(sys.executable).resolve())
+            self.assertFalse(resolved["fallback"])
 
             config.write_text(json.dumps({"python": {
                 "mode": "explicit", "path": str(base / "missing-python")}}))
+            before = config.read_bytes()
             resolved = renorm_python.resolve_python(config_path=config)
+            self.assertTrue(resolved["fallback"])
             self.assertIsNotNone(resolved["configured_error"])
             self.assertIn("missing-python", resolved["configured_error"])
             self.assertTrue(resolved["path"])
+            self.assertEqual(config.read_bytes(), before)
 
-    def test_auto_prefers_python_312_when_no_recorded_or_current(self):
+    def test_auto_prefers_python_312_when_no_current(self):
         def entry(path, version):
             return {"path": path, "version": tuple(version), "version_text": ".".join(map(str, version)),
                     "compatible": True, "stable": True, "recorded": False, "current": False,
@@ -157,15 +266,22 @@ JSON""")
         ])
         self.assertEqual(selected["path"], "/uv/3.12/python3")
 
-    def test_no_candidates_without_any_installation(self):
+    def test_no_candidates_gives_capability_candidate_and_recovery_details(self):
         rejected = {"compatible": False, "stable": False, "version": (3, 9, 0),
-                    "version_text": "3.9.0", "error": "requires 3.11", "path": "/system/python3",
+                    "version_text": "3.9.0", "error": "requires Python 3.11+",
+                    "missing": ["requires Python 3.11+"], "path": "/system/python3",
                     "resolved": "/system/python3", "source": "system"}
         with patch.dict(os.environ, {"RENORM_PYTHON": ""}), \
-                patch.object(renorm_python, "_candidate_paths", return_value=[]), \
+                patch.object(renorm_python, "_candidate_paths",
+                             return_value=[(sys.executable, "current"),
+                                           ("/system/python3", "path")]), \
                 patch.object(renorm_python, "probe_python", return_value=rejected):
-            with self.assertRaisesRegex(RuntimeError, "3.11"):
+            with self.assertRaises(RuntimeError) as caught:
                 renorm_python.resolve_python()
+        message = str(caught.exception)
+        for expected in ("3.11", "/system/python3", "requires Python 3.11+",
+                         "Probed candidates", "RENORM_PYTHON", "renorm manage python --set"):
+            self.assertIn(expected, message)
 
     def test_configuration_normalizes_python_selection(self):
         catalog = Catalog(ROOT)
@@ -179,7 +295,7 @@ JSON""")
         with self.assertRaisesRegex(RuntimeError, "mode"):
             catalog.normalized(dict(config, python={"mode": "unknown"}))
 
-    def test_maintenance_selection_saves_only_validated_values(self):
+    def test_maintenance_selection_saves_only_config_and_rejects_active(self):
         with TemporaryDirectory() as folder:
             base = Path(folder)
             app = load_app()
@@ -194,33 +310,162 @@ JSON""")
                     RUNTIME_DATA=base / "data/renormterm/runtime",
                     MANIFEST=base / "state/renormterm/deployment.json",
                     ENTRY=base / "home/.local/bin/renorm",
-                    host=SimpleNamespace(DARWIN=False, LINUX=True, MANAGED=False)):
-                (base / "state/renormterm").mkdir(parents=True)
+                    host=SimpleNamespace(DARWIN=False, LINUX=True, MANAGED=False)), \
+                    patch.object(renorm_maintenance, "activity", return_value={
+                        "sessions": [], "terminals": [], "previews": [],
+                        "workspaces": [], "unknown": False}):
+                config_path = base / "config/renormterm/config.json"
+                config_path.parent.mkdir(parents=True)
+                config_path.write_text(json.dumps(Catalog(ROOT).default_config(), indent=2) + "\n")
+                manifest = base / "state/renormterm/deployment.json"
+                manifest.parent.mkdir(parents=True)
+                original_manifest = json.dumps({"root": str(base), "links": {}, "python": "/old/python"}) + "\n"
+                manifest.write_text(original_manifest)
                 result = renorm_maintenance.set_python(app, sys.executable)
                 self.assertEqual(result["choice"]["mode"], "explicit")
                 saved = renorm_config.load(app, Catalog(ROOT))
                 self.assertEqual(saved["python"],
                                  {"mode": "explicit", "path": str(Path(sys.executable).absolute())})
+                self.assertEqual(manifest.read_text(), original_manifest)
                 before = renorm_config.config_path(app).read_bytes()
                 with self.assertRaisesRegex(RuntimeError, "not usable"):
                     renorm_maintenance.set_python(app, str(base / "missing-python"))
                 self.assertEqual(renorm_config.config_path(app).read_bytes(), before)
                 renorm_maintenance.set_python(app, "auto")
                 self.assertEqual(renorm_config.load(app, Catalog(ROOT))["python"]["mode"], "auto")
+                self.assertEqual(manifest.read_text(), original_manifest)
+                before = renorm_config.config_path(app).read_bytes()
+                with patch.object(renorm_maintenance, "activity", return_value={
+                        "sessions": ["live-workspace"], "terminals": [], "previews": [],
+                        "workspaces": [], "unknown": False}):
+                    with self.assertRaisesRegex(RuntimeError, "Close running"):
+                        renorm_maintenance.set_python(app, "auto")
+                self.assertEqual(renorm_config.config_path(app).read_bytes(), before)
 
     def test_bootstrap_configuration_does_not_require_loaded_config(self):
         with TemporaryDirectory() as folder:
             base = Path(folder)
-            env = dict(os.environ, HOME=str(base / "home"), RENORM_PYTHON=sys.executable,
-                       PATH=f"{Path(sys.executable).parent}:/usr/bin:/bin",
-                       **{f"XDG_{key}_HOME": str(base / key.lower())
-                          for key in ("CONFIG", "DATA", "STATE", "CACHE")})
-            result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", "manage", "python", "--json"],
-                                    env=env, text=True, capture_output=True)
+            env = isolated_environment(base)
+            env["RENORM_PYTHON"] = sys.executable
+            result = run_entry(env, "manage", "python", "--json")
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(result.stdout)
             self.assertEqual(report["effective"]["source"], "environment")
             self.assertTrue(report["effective"]["compatible"])
+            self.assertNotIn("recorded", report)
+            self.assertFalse(renorm_config.config_path(
+                SimpleNamespace(CONFIG=base / "config/renormterm")).exists())
+
+    def test_thin_entry_is_old_python_syntax_and_reexecs_selected(self):
+        for name in ("renorm", "renorm_python.py"):
+            source = (ROOT / "bin" / name).read_text()
+            ast.parse(source, filename=name, feature_version=(3, 8))
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            env = isolated_environment(base)
+            env["RENORM_PYTHON"] = sys.executable
+            system_python = Path("/usr/bin/python3")
+            executable = system_python if system_python.is_file() else Path(sys.executable)
+            result = run_entry(env, "--help", executable=executable)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("RenormTerm", result.stdout)
+            self.assertFalse((base / "config/renormterm/config.json").exists())
+            self.assertFalse((base / "state/renormterm/deployment.json").exists())
+
+    def test_thin_entry_selects_before_loading_application(self):
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            env = isolated_environment(base)
+            env["RENORM_PYTHON"] = "/nonexistent/python"
+            result = run_entry(env, "--help")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("RENORM_PYTHON", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertNotIn("Usage: renorm", result.stdout)
+            self.assertFalse((base / "state/renormterm").exists())
+
+    def test_manifest_python_is_not_a_selection_source(self):
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            env = isolated_environment(base)
+            manifest = base / "state/renormterm/deployment.json"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(json.dumps({
+                "root": str(ROOT), "links": {},
+                "python": "/nonexistent/legacy-python",
+            }) + "\n")
+            result = run_entry(env, "--help")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("RenormTerm", result.stdout)
+
+            app = SimpleNamespace(CONFIG=base / "config/renormterm")
+            config = Catalog(ROOT).default_config()
+            report = renorm_maintenance.python_status(app, config)
+            self.assertTrue(report["effective"]["compatible"])
+            self.assertNotIn("legacy-python", json.dumps(report))
+
+    def test_explicit_invalid_uses_maintenance_fallback_only(self):
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            env = isolated_environment(base)
+            project = base / "project"
+            project.mkdir()
+            missing = str(base / "missing-python")
+            config = write_config(env, {"mode": "explicit", "path": missing})
+            before = config.read_bytes()
+
+            allowed = run_entry(env, "manage", "python", "--json")
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+            self.assertIn("maintenance interpreter only", allowed.stderr)
+            self.assertIn(missing, allowed.stderr)
+            report = json.loads(allowed.stdout)
+            self.assertTrue(report["fallback"])
+            self.assertEqual(report["configuration"]["mode"], "explicit")
+            self.assertEqual(report["configuration"]["selected"], missing)
+            self.assertEqual(config.read_bytes(), before)
+
+            blocked = run_entry(env, project)
+            self.assertEqual(blocked.returncode, 1)
+            self.assertIn("configured Python", blocked.stderr)
+            self.assertIn("workspace", blocked.stderr)
+            self.assertEqual(config.read_bytes(), before)
+            self.assertFalse((base / "state/renormterm/deployment.json").exists())
+
+            fixed = run_entry(env, "manage", "python", "--set", sys.executable)
+            self.assertEqual(fixed.returncode, 0, fixed.stderr)
+            saved = json.loads(config.read_text())
+            self.assertEqual(saved["python"]["mode"], "explicit")
+            self.assertEqual(saved["python"]["path"], str(Path(sys.executable).absolute()))
+            self.assertEqual(saved["dependencies"], Catalog(ROOT).default_config()["dependencies"])
+            checked = run_entry(env, "manage", "python", "--json")
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertNotIn("maintenance interpreter only", checked.stderr)
+            self.assertFalse(json.loads(checked.stdout)["fallback"])
+            self.assertEqual(json.loads(checked.stdout)["effective"]["source"], "config")
+
+    def test_environment_override_is_validated_and_not_persisted(self):
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            env = isolated_environment(base)
+            env["RENORM_PYTHON"] = sys.executable
+            result = run_entry(env, "--help")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((base / "config/renormterm/config.json").exists())
+            env["RENORM_PYTHON"] = "/nonexistent/python"
+            result = run_entry(env, "--help")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("RENORM_PYTHON", result.stderr)
+            self.assertIn("Python 3.11+", result.stderr)
+            self.assertFalse((base / "config/renormterm/config.json").exists())
+
+    def test_workspace_children_inherit_the_selected_interpreter(self):
+        app = load_app()
+        self.addCleanup(lambda: sys.modules.pop("renorm_python_fixture", None))
+        with patch.dict(os.environ, {"RENORM_PYTHON": "/stale/override"}):
+            editor = app.editor_env()
+            terminal = app.terminal_env()
+        self.assertEqual(editor["RENORM_PYTHON"], sys.executable)
+        self.assertEqual(terminal["RENORM_PYTHON"], sys.executable)
 
 
 if __name__ == "__main__":

@@ -206,7 +206,7 @@ class DistributionTests(unittest.TestCase):
         self.assertNotIn("Traceback", doctor.stderr)
 
     def load_app(self, env, root=None, name="distribution_fixture"):
-        path = str((Path(root) if root is not None else self.root) / "bin/renorm")
+        path = str((Path(root) if root is not None else self.root) / "bin/renorm_app.py")
         loader = importlib.machinery.SourceFileLoader(name, path)
         spec = importlib.util.spec_from_loader(loader.name, loader)
         app = importlib.util.module_from_spec(spec)
@@ -816,7 +816,7 @@ class DistributionTests(unittest.TestCase):
             managed.deploy(app, self.managed_options())
             self.assertNotEqual(app.ENTRY.readlink(), previous[app.ENTRY])
             self.assertTrue(self.checkout.is_dir())
-            self.assertEqual(app.manifest()["python"], sys.executable)
+            self.assertNotIn("python", app.manifest())
             for path in paths:
                 self.assertEqual(path.read_bytes(), original[path])
 

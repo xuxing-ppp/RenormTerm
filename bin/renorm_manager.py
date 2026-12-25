@@ -545,10 +545,16 @@ def apply_config_plan(app, plan, dry_run=False, *, progress=False):
         if dry_run:
             print(actual)
             return 0
-        python_record = python["interpreter"]["path"] if python else None
+        old_other = {key: value for key, value in old_config.items() if key != "python"}
+        new_other = {key: value for key, value in config.items() if key != "python"}
+        if old_other == new_other:
+            selection = config.get("python") or {"mode": "auto", "path": None}
+            value = ("auto" if selection.get("mode", "auto") == "auto"
+                     else selection.get("path"))
+            renorm_maintenance.set_python(app, value)
+            return 0
         options = config_install_options(app, config, False)
         options.expected_config = current
-        options.python_record = python_record
         options.reviewed_clangd = clangd
         options.reviewed_signature = execution
         options.manager_progress = progress

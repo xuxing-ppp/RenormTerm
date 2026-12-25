@@ -31,7 +31,7 @@ from preview_session import preview_rapid, preview_recovery, preview_shortcuts, 
 
 
 def load_app():
-    loader = importlib.machinery.SourceFileLoader("renorm_fixture", str(ROOT / "bin/renorm"))
+    loader = importlib.machinery.SourceFileLoader("renorm_fixture", str(ROOT / "bin/renorm_app.py"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     app = importlib.util.module_from_spec(spec)
     sys.modules[loader.name] = app

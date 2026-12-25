@@ -21,7 +21,7 @@ import zipfile
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
-spec = spec_from_loader("renorm", SourceFileLoader("renorm", str(ROOT / "bin/renorm")))
+spec = spec_from_loader("renorm", SourceFileLoader("renorm", str(ROOT / "bin/renorm_app.py")))
 app = module_from_spec(spec)
 sys.modules["renorm"] = app
 spec.loader.exec_module(app)

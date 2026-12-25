@@ -6,8 +6,10 @@ Install RenormTerm on the machine that will run the workspace. Normal use
 installs a verified GitHub Release. Use a Git checkout when you develop
 RenormTerm itself or verify unreleased changes.
 
-The launcher requires Python 3.11.4 or later with `tarfile` extraction
-filters. The release bootstrap also needs `curl` and a POSIX shell.
+The launcher is a thin old-syntax entry that verifies a compatible Python 3.11+
+with the required standard library and `tarfile` extraction filters before
+loading the application. The release bootstrap also needs `curl` and a POSIX
+shell.
 
 ## Upgrading from v0.1.0
 
@@ -152,9 +154,9 @@ launcher.
 
 Managed application files live under
 `${XDG_DATA_HOME:-$HOME/.local/share}/renormterm-app/versions/<artifact-id>/`.
-The existing `deployment.json` records the active application, links and Python
-runtime. A checkout installation that was not migrated keeps its application
-files under the checkout.
+The existing `deployment.json` records the active application, links and
+deployment ownership; Python is not stored there. A checkout installation that
+was not migrated keeps its application files under the checkout.
 
 ### Minimal preset and provider defaults
 
@@ -423,10 +425,13 @@ shortcut was not installed.
 ### macOS
 
 Use Apple Silicon with the Xcode Command Line Tools for native builds. The
-launcher discovers system, PATH, Homebrew, uv and Conda/Miniforge interpreters.
-Auto reuses a stable compatible interpreter and avoids project virtual
-environments. Set `RENORM_PYTHON` to an absolute path for a one-run override, or
-choose a persistent interpreter with:
+thin launcher discovers system, PATH, Homebrew, uv and Conda/Miniforge
+interpreters and validates their standard library, curses, unpacking and
+application syntax before loading the rest of the application. Auto chooses a
+compatible stable interpreter at each launch and avoids project virtual
+environments; it never writes the choice back. Set `RENORM_PYTHON` to an
+absolute path for a validated one-run override, or choose a persistent
+interpreter with:
 
 ```zsh
 renorm manage python
@@ -434,9 +439,14 @@ renorm manage python --set auto
 renorm manage python --set /absolute/path/to/python3
 ```
 
-Changing the selection validates the target first and keeps the previous
-configuration if validation or writing fails. RenormTerm never installs or
-removes Python, uv, Homebrew or Conda environments.
+Changing the selection requires no active workspace, validates the target
+first and keeps the previous configuration if validation or writing fails.
+When an Explicit interpreter is unavailable, the configured value is preserved
+and a compatible alternative may run only Manager, read-only queries and
+maintenance commands with a clear warning; normal workspace launches remain
+blocked until the path is repaired or the selection is changed. Workspace and
+terminal child processes use the interpreter selected for that run. RenormTerm
+never installs or removes Python, uv, Homebrew or Conda environments.
 
 ```zsh
 ./bin/renorm manage install --dry-run

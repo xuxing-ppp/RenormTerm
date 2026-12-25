@@ -19,7 +19,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 spec = spec_from_loader("renorm_validation_fixture", SourceFileLoader(
-    "renorm_validation_fixture", str(ROOT / "bin/renorm")))
+    "renorm_validation_fixture", str(ROOT / "bin/renorm_app.py")))
 app_module = module_from_spec(spec)
 sys.modules["renorm_validation_fixture"] = app_module
 spec.loader.exec_module(app_module)

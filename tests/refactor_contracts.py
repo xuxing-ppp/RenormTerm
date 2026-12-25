@@ -26,7 +26,7 @@ import refactor_isolation as isolation
 
 ROOT = isolation.ROOT
 sys.path.insert(0, str(ROOT / "bin"))
-ENABLED_STEPS = frozenset({1, 2})
+ENABLED_STEPS = frozenset({1, 2, 3})
 
 
 @dataclass(frozen=True)
@@ -755,6 +755,248 @@ def _install_active_probe():
             f"activity reported live-workspace; install wrapper still called {result}",
         )
     return False, f"no active-runtime rejection; result={result}"
+
+
+def _thin_entry_probe():
+    import ast
+    import subprocess
+    import sys
+
+    source = (ROOT / "bin/renorm").read_text()
+    ast.parse(source, filename="bin/renorm", feature_version=(3, 8))
+    ast.parse((ROOT / "bin/renorm_python.py").read_text(),
+              filename="bin/renorm_python.py", feature_version=(3, 8))
+    tree = ast.parse(source)
+    top_imports = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            top_imports.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top_imports.add(node.module.split(".")[0])
+    unexpected = top_imports - {"os", "pathlib", "sys", "renorm_python"}
+    if unexpected:
+        return False, f"thin entry imports application modules before selection: {sorted(unexpected)}"
+    with isolation.isolated_environment(prefix="rt-contract-python-entry-") as layout:
+        env = dict(layout.env, RENORM_PYTHON=sys.executable)
+        system_python = Path("/usr/bin/python3")
+        executable = str(system_python if system_python.is_file() else sys.executable)
+        result = subprocess.run(
+            [executable, "-B", str(ROOT / "bin/renorm"), "--help"],
+            env=env, cwd=str(layout.home), capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode != 0 or "RenormTerm" not in result.stdout:
+            return False, f"entry failed under {executable}: {result.stderr[:200]}"
+        writes = [path for root in (layout.config, layout.state, layout.home / ".local")
+                  if root.exists() for path in root.rglob("*")]
+        if writes:
+            return False, f"read-only help wrote user paths: {[str(p) for p in writes[:3]]}"
+    return True, "old-syntax thin entry selects an interpreter before loading the split application"
+
+
+def _python_capability_probe():
+    import os
+    import sys
+
+    import renorm_python
+
+    info = renorm_python.probe_python(sys.executable)
+    if not info["compatible"] or info["missing"]:
+        return False, f"supported interpreter rejected: {info['error']}"
+    required = {"curses", "_curses", "ctypes", "fcntl", "tarfile", "typing", "zipfile"}
+    if not required <= set(renorm_python.REQUIRED_STDLIB):
+        return False, "single compatibility definition lacks required standard-library capabilities"
+    with TemporaryDirectory(prefix="rt-contract-python-cap-") as folder:
+        broken = Path(folder) / "broken_app.py"
+        broken.write_text("def broken(:\n    pass\n")
+        with patch.object(renorm_python, "_application_sources", return_value=[str(broken)]):
+            syntax = renorm_python.probe_python(sys.executable)
+        if syntax["compatible"] or "cannot parse" not in syntax["error"]:
+            return False, "candidate that cannot parse application sources was accepted"
+    rejected = {
+        "path": "/probe/python3", "resolved": "/probe/python3", "version": (3, 10, 0),
+        "version_text": "3.10.0", "compatible": False, "stable": False, "venv": False,
+        "missing": ["requires Python 3.11+", "standard library _curses: missing"],
+        "error": "requires Python 3.11+; standard library _curses: missing",
+    }
+    with patch.dict(os.environ, {"RENORM_PYTHON": ""}), \
+            patch.object(renorm_python, "_candidate_paths",
+                         return_value=[("/probe/python3", "path")]), \
+            patch.object(renorm_python, "probe_python", return_value=rejected):
+        try:
+            renorm_python.resolve_python()
+        except RuntimeError as error:
+            message = str(error)
+        else:
+            return False, "incompatible-only candidates were accepted"
+    for expected in ("/probe/python3", "_curses", "3.11", "Probed candidates",
+                     "RENORM_PYTHON", "renorm manage python --set"):
+        if expected not in message:
+            return False, f"no-candidate error lacks {expected!r}: {message}"
+    return True, "actual startup, stdlib/curses, syntax and no-candidate diagnostics verified"
+
+
+def _python_auto_probe():
+    import subprocess
+    import sys
+
+    with isolation.isolated_environment(prefix="rt-contract-python-auto-") as layout:
+        env = dict(layout.env)
+        env.pop("RENORM_PYTHON", None)
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "bin/renorm"), "--help"],
+            env=env, cwd=str(layout.home), capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode != 0 or "Usage: renorm" not in result.stdout:
+            return False, f"Auto launch failed: {result.stderr[:200]}"
+        writes = [path for root in (layout.config, layout.state, layout.home / ".local")
+                  if root.exists() for path in root.rglob("*")]
+        if writes:
+            return False, f"Auto selection wrote config or deployment data: {[str(p) for p in writes[:3]]}"
+    return True, "Auto selected the compatible stable interpreter without writing configuration or manifest"
+
+
+def _python_override_probe():
+    import subprocess
+    import sys
+
+    with isolation.isolated_environment(prefix="rt-contract-python-env-") as layout:
+        env = dict(layout.env, RENORM_PYTHON=sys.executable)
+        accepted = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "bin/renorm"), "--help"],
+            env=env, cwd=str(layout.home), capture_output=True, text=True, timeout=30,
+        )
+        if accepted.returncode != 0 or "Usage: renorm" not in accepted.stdout:
+            return False, f"valid override failed: {accepted.stderr[:200]}"
+        if (layout.config / "renormterm/config.json").exists():
+            return False, "RENORM_PYTHON override was persisted"
+        env["RENORM_PYTHON"] = "/nonexistent/override-python"
+        rejected = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "bin/renorm"), "--help"],
+            env=env, cwd=str(layout.home), capture_output=True, text=True, timeout=30,
+        )
+        if (rejected.returncode == 0 or "RENORM_PYTHON" not in rejected.stderr
+                or "3.11" not in rejected.stderr or "Traceback" in rejected.stderr
+                or "Usage: renorm" in rejected.stdout):
+            return False, f"invalid override did not fail before app load: {rejected.stderr[:200]}"
+        if (layout.config / "renormterm/config.json").exists():
+            return False, "invalid RENORM_PYTHON override wrote configuration"
+    return True, "one-run override validated through the same compatibility rules and never persisted"
+
+
+def _python_explicit_fallback_probe():
+    import json
+    import subprocess
+    import sys
+
+    import renorm_config
+
+    with isolation.isolated_environment(prefix="rt-contract-python-explicit-") as layout:
+        env = dict(layout.env)
+        env.pop("RENORM_PYTHON", None)
+        missing = str(layout.root / "missing-python")
+        config = renorm_config.Catalog(ROOT).default_config()
+        config["python"] = {"mode": "explicit", "path": missing}
+        config_path = layout.config / "renormterm/config.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(config, indent=2) + "\n")
+        before = config_path.read_bytes()
+        allowed = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "bin/renorm"), "manage", "python", "--json"],
+            env=env, cwd=str(layout.home), capture_output=True, text=True, timeout=30,
+        )
+        if allowed.returncode != 0:
+            return False, f"maintenance fallback command failed: {allowed.stderr[:240]}"
+        if "maintenance interpreter only" not in allowed.stderr or missing not in allowed.stderr:
+            return False, f"maintenance fallback warning is missing: {allowed.stderr[:240]}"
+        try:
+            report = json.loads(allowed.stdout)
+        except ValueError:
+            return False, "maintenance fallback status was not JSON"
+        if not report.get("fallback") or report["configuration"].get("selected") != missing:
+            return False, "Explicit selection was not preserved/reported as maintenance fallback"
+        if config_path.read_bytes() != before:
+            return False, "Explicit fallback rewrote configuration"
+        project = layout.root / "project"
+        project.mkdir()
+        blocked = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "bin/renorm"), str(project)],
+            env=env, cwd=str(layout.home), capture_output=True, text=True, timeout=30,
+        )
+        if (blocked.returncode == 0 or "configured Python" not in blocked.stderr
+                or "workspace" not in blocked.stderr):
+            return False, f"normal workspace launch was not refused under fallback: {blocked.stderr[:240]}"
+        if config_path.read_bytes() != before or (layout.state / "renormterm/deployment.json").exists():
+            return False, "refused workspace launch mutated configuration or deployment data"
+    return True, "Explicit failure kept its value; maintenance commands warned; normal workspace launch refused"
+
+
+def _python_manifest_probe():
+    import json
+    import subprocess
+    import sys
+
+    import renorm_python
+
+    for relative in ("bin/renorm_app.py", "bin/renorm_maintenance.py", "bin/renorm_managed.py"):
+        text = (ROOT / relative).read_text()
+        for forbidden in ('info["python"]', 'manifest["python"]', 'manifest()["python"]',
+                          'manifest.get("python")'):
+            if forbidden in text:
+                return False, f"deployment manifest still stores Python selection: {relative} {forbidden}"
+    with isolation.isolated_environment(prefix="rt-contract-python-manifest-") as layout:
+        manifest = layout.state / "renormterm/deployment.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps({
+            "root": str(ROOT), "links": {},
+            "python": "/nonexistent/legacy-recorded-python",
+        }) + "\n")
+        env = dict(layout.env)
+        env.pop("RENORM_PYTHON", None)
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "bin/renorm"), "--help"],
+            env=env, cwd=str(layout.home), capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode != 0:
+            return False, f"legacy manifest python was still used as a selection source: {result.stderr[:240]}"
+        resolved = renorm_python.resolve_python(
+            config_path=layout.config / "renormterm/config.json", environ=env,
+        )
+        if "legacy-recorded-python" in str(resolved.get("path")) or resolved.get("source") == "recorded":
+            return False, "legacy manifest Python path influenced selection"
+    return True, "deployment manifest records deployment facts only; legacy python fields are ignored"
+
+
+def _python_child_env_probe():
+    import subprocess
+    import sys
+
+    with isolation.isolated_environment(prefix="rt-contract-python-child-") as layout:
+        code = """
+import importlib.machinery, importlib.util, os, sys
+from unittest.mock import patch
+path = sys.argv[1]
+sys.path.insert(0, os.path.dirname(path))
+loader = importlib.machinery.SourceFileLoader("contract_child_app", path)
+spec = importlib.util.spec_from_loader(loader.name, loader)
+app = importlib.util.module_from_spec(spec)
+sys.modules[loader.name] = app
+loader.exec_module(app)
+with patch.dict(os.environ, {"RENORM_PYTHON": "/stale/override"}):
+    print(app.editor_env()["RENORM_PYTHON"])
+    print(app.terminal_env()["RENORM_PYTHON"])
+"""
+        env = dict(layout.env)
+        env.pop("RENORM_PYTHON", None)
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", code, str(ROOT / "bin/renorm_app.py")],
+            env=env, cwd=str(layout.home), capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode != 0:
+            return False, f"child environment probe failed: {result.stderr[:240]}"
+        lines = result.stdout.splitlines()
+        if lines != [sys.executable, sys.executable]:
+            return False, f"workspace/terminal children did not inherit selected interpreter: {lines}"
+    return True, "editor/workspace and terminal environments derive RENORM_PYTHON from the selected interpreter"
 
 
 def _register_contracts():
@@ -1591,6 +1833,69 @@ def _register_contracts():
         "Download/unpack only in temporary verification; reject target code/migration before app, links, config, installations or project data changes; existing v0.1.0 uninstaller boundary preserved",
         evidence="Legacy distribution tests verify target declaration rejection before switch and legacy v0.1.0 rejection; extending this across new v3 config and new install record is verified in steps 6-11 and final step 15.",
         legacy="partial",
+    )
+    add(
+        "PY-THIN-ENTRY-OLD-INTERPRETER",
+        "§9.1, §9.4, §16.6",
+        3,
+        "Thin entry runs on old Python and loads the application only after selection",
+        "System Python older than the application runs the installed entry; application modules are split out",
+        "Old-syntax entry imports only standard library/minimal selection code and re-executes a compatible interpreter before loading the full application",
+        check=_thin_entry_probe,
+    )
+    add(
+        "PY-SINGLE-CAPABILITY-PROBE",
+        "§9.2, §16.6",
+        3,
+        "One compatibility definition probes actual startup, stdlib/curses and full application syntax",
+        "Supported interpreter, candidate failing application parse, and a field of incompatible candidates",
+        "Only candidates that start and satisfy required capabilities pass; failure lists probed candidates, missing capabilities and recovery guidance before loading the app",
+        check=_python_capability_probe,
+    )
+    add(
+        "PY-AUTO-NO-PERSISTENT-SELECTION",
+        "§9.3, §16.6",
+        3,
+        "Auto selects a current compatible stable interpreter each launch without writing configuration",
+        "Isolated environment with no configuration or deployment manifest",
+        "Entry launches successfully and creates no config, state or deployment record",
+        check=_python_auto_probe,
+    )
+    add(
+        "PY-RENORM-PYTHON-OVERRIDE",
+        "§9.3, §16.6",
+        3,
+        "RENORM_PYTHON is a validated one-run override, not persisted state",
+        "Valid override launches; invalid override points to a missing path",
+        "Valid override runs without writing config; invalid override fails before app load with compatibility error",
+        check=_python_override_probe,
+    )
+    add(
+        "PY-EXPLICIT-MAINTENANCE-FALLBACK-ONLY",
+        "§9.3, §9.4, §16.6",
+        3,
+        "Unavailable Explicit interpreter preserves config and uses another interpreter only for maintenance",
+        "Explicit path missing; maintenance query versus normal workspace launch",
+        "Maintenance/read-only entry works with clear warning; normal workspace launch is refused before app load; config and deployment remain unchanged",
+        check=_python_explicit_fallback_probe,
+    )
+    add(
+        "PY-MANIFEST-NO-PYTHON-SELECTION",
+        "§9.4, §16.6",
+        3,
+        "Deployment manifest records deployment facts only and never supplies a second Python selection",
+        "Legacy manifest contains a python path that does not exist",
+        "Manifest path is ignored by selection and production code does not write Python selection into deployment records",
+        check=_python_manifest_probe,
+    )
+    add(
+        "PY-WORKSPACE-TERMINAL-SELECTED-INTERPRETER",
+        "§9.4, §16.6",
+        3,
+        "Workspace and terminal child environments derive from the selected interpreter",
+        "Application runs under its selected interpreter with a stale override in the parent environment",
+        "editor_env and terminal_env expose the selected sys.executable as RENORM_PYTHON",
+        check=_python_child_env_probe,
     )
 
 

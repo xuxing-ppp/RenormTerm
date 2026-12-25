@@ -723,6 +723,7 @@ def deploy_locked(app, source, metadata, options, maintenance):
                         index_version=INDEX_VERSION,
                         links={str(path): str(target) for path, target in targets.items()})
             info.pop("previous_artifact_id", None)
+            info.pop("python", None)
             files = {}
             with app.RollbackStack() as rollback:
                 activate(app, current, targets, (json.dumps(info, indent=2) + "\n").encode(),
@@ -1260,6 +1261,7 @@ def change_version(app, current, source, metadata, options, maintenance):
                     index_version=INDEX_VERSION,
                     links={str(path): str(target) for path, target in targets.items()})
         info.pop("previous_artifact_id", None)
+        info.pop("python", None)
         with renorm_config.locked(app):
             if renorm_config.snapshot(app) != snapshot:
                 raise RuntimeError("Configuration changed during staging; review the application switch again")

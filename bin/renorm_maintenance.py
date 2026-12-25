@@ -164,14 +164,6 @@ class Context:
 
 def python_status(app, config=None):
     """Return discovery and selection evidence for the Python runtime entry."""
-    try:
-        if getattr(app, "MANIFEST", None) is not None and app.MANIFEST.is_symlink():
-            manifest = {}
-        else:
-            manifest = app.manifest()
-    except (OSError, ValueError, RuntimeError, AttributeError):
-        manifest = {}
-    recorded = manifest.get("python") if isinstance(manifest, dict) else None
     config_path = renorm_config.config_path(app)
     if config is None:
         try:
@@ -189,13 +181,13 @@ def python_status(app, config=None):
             probes[key] = renorm_python.probe_python(path)
         return dict(probes[key])
 
-    candidates = renorm_python.discover(recorded, probe=probe, distinct_venvs=True)
+    candidates = renorm_python.discover(probe=probe, distinct_venvs=True)
     try:
-        resolved = renorm_python.resolve_python(recorded, config_path, probe=probe)
+        resolved = renorm_python.resolve_python(config_path, probe=probe)
         error = None
     except (OSError, RuntimeError) as failure:
         resolved = {"path": None, "source": None, "configured_error": None,
-                    "override": bool(os.environ.get("RENORM_PYTHON"))}
+                    "fallback": False, "override": bool(os.environ.get("RENORM_PYTHON"))}
         error = str(failure)
     effective = None
     if resolved["path"]:
@@ -211,6 +203,7 @@ def python_status(app, config=None):
             "version": detail.get("version_text"),
             "compatible": bool(detail.get("compatible")),
             "stable": bool(detail.get("stable")),
+            "fallback": bool(resolved.get("fallback")),
             "policy": "managed",
             "used_by": ["RenormTerm launcher"],
             "size": None,
@@ -223,7 +216,7 @@ def python_status(app, config=None):
             "selected": selection.get("path"),
         },
         "environment": os.environ.get("RENORM_PYTHON"),
-        "recorded": recorded,
+        "fallback": bool(resolved.get("fallback")),
         "effective": effective,
         "configured_error": resolved.get("configured_error"),
         "error": error,
@@ -235,29 +228,19 @@ def set_python(app, value, dry_run=False):
     """Validate and persist Auto or an explicit interpreter path."""
     catalog = renorm_config.Catalog(app.ROOT)
     config, _ = renorm_config.load_or_default(app, catalog)
-    recorded = None
-    try:
-        recorded = app.manifest().get("python")
-    except (OSError, ValueError, RuntimeError, AttributeError):
-        pass
     if value == "auto":
-        selected = renorm_python.auto_python(recorded)
-        info = selected
+        info = renorm_python.auto_python()
         choice = {"mode": "auto", "path": None}
     else:
         info = renorm_python.set_python(value)
         choice = {"mode": "explicit", "path": info["path"]}
     if not dry_run:
+        running = activity(app)
+        if _active(running):
+            raise RuntimeError("Close running RenormTerm work before changing Python selection: "
+                               + _activity_message(running))
         config["python"] = choice
         renorm_config.save(app, config)
-        try:
-            if (app.MANIFEST.is_file() and not app.MANIFEST.is_symlink()
-                    and renorm_deployment.inspect(app)["registered"]):
-                manifest = app.manifest()
-                manifest["python"] = info["path"]
-                app.Manager.write_file(app.MANIFEST, json.dumps(manifest, indent=2) + "\n")
-        except (OSError, ValueError, RuntimeError):
-            pass
     return {"choice": choice, "interpreter": info, "dry_run": dry_run}
 
 
@@ -270,18 +253,17 @@ def print_python(report):
         print(f"Effective: {effective['path']} | {effective['version']}"
               f" | {effective['source']} | backend {effective['backend']}"
               f" | {'compatible' if effective['compatible'] else 'incompatible'}"
-              f" | {'stable' if effective['stable'] else 'unstable'}")
+              f" | {'stable' if effective['stable'] else 'unstable'}"
+              + (" | maintenance fallback" if effective.get("fallback") else ""))
     else:
         print("Effective: unavailable" + (f" | {report['error']}" if report.get("error") else ""))
-    if report.get("recorded"):
-        print("Deployment record:", report["recorded"])
     if report.get("environment"):
         print("RENORM_PYTHON override:", report["environment"])
     if report.get("configured_error"):
-        print("Configured selection fallback:", report["configured_error"])
+        print("Maintenance Python fallback:", report["configured_error"])
     for candidate in report["candidates"]:
         flags = []
-        for key in ("current", "recorded", "environment"):
+        for key in ("current", "environment"):
             if candidate.get(key):
                 flags.append(key)
         print(f"  {candidate['path']} | {candidate['version_text']} | {candidate['source']}"

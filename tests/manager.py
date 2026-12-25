@@ -40,7 +40,7 @@ import fixture_host
 
 
 def load_app():
-    loader = SourceFileLoader("renorm_manager_fixture", str(ROOT / "bin/renorm"))
+    loader = SourceFileLoader("renorm_manager_fixture", str(ROOT / "bin/renorm_app.py"))
     spec = spec_from_loader(loader.name, loader)
     module = module_from_spec(spec)
     sys.modules[loader.name] = module
@@ -698,21 +698,19 @@ class ManagerTests(unittest.TestCase):
                 "config": config, "prune_unused_private": False,
                 "output": "reviewed",
                 "digest": None}
-        captured = {}
         validation = {"interpreter": {"path": sys.executable}}
-
-        def install(options):
-            captured["options"] = options
 
         with patch.object(renorm_manager, "capture_install", return_value="reviewed"), \
                 patch.object(renorm_maintenance, "set_python",
                              return_value=validation) as set_python, \
-                patch.object(self.app, "install", side_effect=install):
+                patch.object(self.app, "install") as install:
             plan.update(renorm_manager.config_plan(self.app, config))
             renorm_manager.apply_config_plan(self.app, plan)
-        self.assertEqual(captured["options"].python_record, sys.executable)
-        self.assertEqual(set_python.call_count, 2)
-        self.assertTrue(set_python.call_args.kwargs.get("dry_run"))
+        install.assert_not_called()
+        self.assertEqual([call.kwargs.get("dry_run", False)
+                          for call in set_python.call_args_list],
+                         [True, True, False])
+        self.assertEqual(set_python.call_args.args[1], sys.executable)
 
 
     def test_config_noop_skips_installer(self):

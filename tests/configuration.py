@@ -29,7 +29,7 @@ from renorm_manage import Manager
 
 
 def load_app():
-    loader = SourceFileLoader("renorm_config_fixture", str(ROOT / "bin/renorm"))
+    loader = SourceFileLoader("renorm_config_fixture", str(ROOT / "bin/renorm_app.py"))
     spec = spec_from_loader(loader.name, loader)
     module = module_from_spec(spec)
     sys.modules[loader.name] = module
