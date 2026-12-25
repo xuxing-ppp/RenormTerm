@@ -1,14 +1,14 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-25（步骤 4 审查收尾修复：损坏启动身份 Unknown、自有记录缺失/不可读/异常类型区分完成并复验；等待人工审核与后续 Ubuntu 专项验收）
+最后更新：2026-12-25（步骤 4 审查收尾修复完成并复验：损坏启动身份与无效 boot UUID 判 Unknown、自有记录缺失/不可读/异常类型区分；等待人工审核与后续 Ubuntu 专项验收）
 
 ## 当前状态
 
-- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 初始实施提交为 `341f0bf`，审查收尾修正提交为 `c92531c`，审查记录提交为 `06716a4`，Ubuntu 验收提交为 `6e870ed`。步骤 3 初次 macOS 实现提交为 `65ccd0c`，进度回填提交为 `a236ea5`；启动性能修正与修订文档提交为 `b97ce78`（`b97ce78c70f968e6523143b5b8a85d467902379e`），单探针模式统一整理提交为 `831f74d`（`831f74db5880b046196dc6c011371a496f3f3e23`），最终性能结果记录提交为 `d5d6d22`。步骤 4 初次 macOS 实现与测试提交为 `b8aa3f5`（`b8aa3f5e5ce62a6d0f8a624abe4c0ae33f2fd994`），初次进度回填为 `5b01205`；审查后简化修正提交为 `fe97647`（`fe9764729bf4980b6ba79c7a80e152a233a2c7de`），进度回填为 `6553887`；步骤 4 审查收尾修复提交为 `6e113df`（`6e113df1e9531a2e48b5925ded7aa8665c017d65`）；本次进度回填提交自身 hash 以 `git log -1` 为准。
+- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 初始实施提交为 `341f0bf`，审查收尾修正提交为 `c92531c`，审查记录提交为 `06716a4`，Ubuntu 验收提交为 `6e870ed`。步骤 3 初次 macOS 实现提交为 `65ccd0c`，进度回填提交为 `a236ea5`；启动性能修正与修订文档提交为 `b97ce78`（`b97ce78c70f968e6523143b5b8a85d467902379e`），单探针模式统一整理提交为 `831f74d`（`831f74db5880b046196dc6c011371a496f3f3e23`），最终性能结果记录提交为 `d5d6d22`。步骤 4 初次 macOS 实现与测试提交为 `b8aa3f5`（`b8aa3f5e5ce62a6d0f8a624abe4c0ae33f2fd994`），初次进度回填为 `5b01205`；审查后简化修正提交为 `fe97647`（`fe9764729bf4980b6ba79c7a80e152a233a2c7de`），进度回填为 `6553887`；步骤 4 审查收尾修复提交为 `6e113df`（`6e113df1e9531a2e48b5925ded7aa8665c017d65`），进度回填为 `f985e8e`；boot UUID 校验收尾提交为 `440a6fc`（`440a6fc49078eb659abb71cb394d04b3871d65f1`）；本次进度回填提交自身 hash 以 `git log -1` 为准。
 - **步骤 1：固定基线和最终契约 — 完成（2026-12-25，已通过人工审核）。** macOS 与 Ubuntu 重构前基线验收均已完成，实际结果见下文历史记录。
 - **步骤 2：Unicode 自包含 — 完成（2026-12-25）。** macOS 实施、审查收尾、相关测试及最后轻量审查完成；Ubuntu 专项验收已执行并通过：必需契约 19/19、Unicode 套件 15/15、完整 11 套件通过、本地构建制品 verify 成功且不访问系统 utf8proc，内置 wcwidth 0.9.6（Unicode 18.0.0）源码、数据、README 与许可证完整分发；详细结果见“步骤 2：Unicode 自包含”章节。
 - **步骤 3：Python 薄入口与解释器选择 — 完成（2026-12-25，等待人工审核）。** `bin/renorm` 旧语法薄入口先选择并验证兼容解释器，再加载 `bin/renorm_app.py` 完整应用；运行时采用重构前的轻量能力探测，源码语法兼容性由开发测试和发行构建校验；Auto 普通启动按优先级惰性探测候选，Manager/状态保留完整枚举；Auto、Explicit、`RENORM_PYTHON`、维护替代边界、工作区子进程解释器和部署清单移除均完成；macOS 必需契约 27/27、11 套件 11/11、只读观察 `error=0`；Ubuntu 必需契约 27/27、python-runtime 23/23、完整 11 套件 11/11（Ran 774，非 skip 761，skip 13）、只读观察 `error=0`，并完成本地制品隔离构建/校验、安装后入口/符号链接、真实解释器路径、Auto/Explicit/`RENORM_PYTHON`、维护替代及清单字段验证，详见下文步骤 3 章节及保留报告。
-- **步骤 4：独立活动证据 — 审查收尾修复与 macOS 复验完成（2026-12-25，等待人工审核与后续 Ubuntu 专项验收）。** `renorm_activity.activity` 直接从拥有的会话 socket、客户端记录与真实进程启动身份、Private 持久终端 socket / `tmux-owner.json` / 生产者进程、Linux `/proc` 作用域、项目索引与后端证据分类为 `active` / `inactive` / `unknown`；`renorm ls` 与维护共享同一判断，不依赖 Core/Manager；Preview 作为工作区 Zellij pane 已被工作区/持久终端证据覆盖，不再做独立 PID/mtime 判断；索引 `operations` 与过期记录不阻止；只有确实无法验证的自有资源（损坏/不可读身份、权限错误、异常文件类型等）才 Unknown 并报告具体原因；合法但 PID 启动身份不同判旧记录 Inactive，损坏的启动身份格式判 Unknown。删除旧 Manager 活动代理、`Manager.client_snapshot`、`_settle_terminals`、Manager mixin `activity_scopes`、`renorm_platform.preview_ended`、`renorm_process.start_epoch`；`Manager.locked` 复用共享索引校验，维护调用方使用新 `blocks`/状态。macOS 必需契约 31/31、`activity` 套件 16/16、完整 12 套件 12/12（Ran 790，非 skip 781，skip 9）、只读观察 `error=0` 且步骤 4 四条全部 conforms；真实 CLI `renorm ls` 无 Core 正常共享证据、活动时修改被拒绝；隔离本地制品构建/verify 及解包无 Core `renorm ls` 检查通过；正式环境快照 0 changed。Ubuntu 真实 `/proc`/scope 专项验收尚未执行，留待后续；未进入步骤 5，未部署至正式环境，未合并分支。
+- **步骤 4：独立活动证据 — 审查收尾修复与 macOS 复验完成（2026-12-25，等待人工审核与后续 Ubuntu 专项验收）。** `renorm_activity.activity` 直接从拥有的会话 socket、客户端记录与真实进程启动身份、Private 持久终端 socket / `tmux-owner.json` / 生产者进程、Linux `/proc` 作用域、项目索引与后端证据分类为 `active` / `inactive` / `unknown`；`renorm ls` 与维护共享同一判断，不依赖 Core/Manager；Preview 作为工作区 Zellij pane 已被工作区/持久终端证据覆盖，不再做独立 PID/mtime 判断；索引 `operations` 与过期记录不阻止；只有确实无法验证的自有资源（损坏/不可读身份、权限错误、异常文件类型等）才 Unknown 并报告具体原因；合法但 PID 启动身份不同判旧记录 Inactive，损坏的启动身份格式判 Unknown；boot ID 校验规范 UUID 格式，无效格式判 Unknown，仅合法但不同的 UUID 判旧启动记录 Inactive。删除旧 Manager 活动代理、`Manager.client_snapshot`、`_settle_terminals`、Manager mixin `activity_scopes`、`renorm_platform.preview_ended`、`renorm_process.start_epoch`；`Manager.locked` 复用共享索引校验，维护调用方使用新 `blocks`/状态。macOS 必需契约 31/31、`activity` 套件 16/16、完整 12 套件 12/12（Ran 790，非 skip 781，skip 9）、只读观察 `error=0` 且步骤 4 四条全部 conforms；真实 CLI `renorm ls` 无 Core 正常共享证据、活动时修改被拒绝；隔离本地制品构建/verify 及解包无 Core `renorm ls` 检查通过；正式环境快照 0 changed。Ubuntu 真实 `/proc`/scope 专项验收尚未执行，留待后续；未进入步骤 5，未部署至正式环境，未合并分支。
 - 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 4 新增/修改的代码、测试、`scripts/release-files.txt`、`docs/development.md` 与三份文档一起提交。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
 - 其余较早的基线、测试设施和正式环境核对记录保留在下方作为历史记录。
 
@@ -239,11 +239,12 @@ PY=/usr/bin/python3
 
 - **启动身份校验**：`renorm_process.valid_start(value)` 统一验证记录中的 PID 启动身份格式（Darwin `lstart` 的 `%a %b %d %H:%M:%S %Y`，Linux `/proc/<pid>/stat` 十进制 starttime ticks）。`renorm_activity` 在读 client/owner 记录时先验证格式，`_live_process` 也拒绝异常格式；格式合法但不等于当前进程 `identity.start` 才判为 PID 复用/旧记录（Inactive），格式损坏（如 `start="reused"`、非格式字符串）判为 Unknown 并报告记录路径，不再当作进程已退出。
 - **自有记录读取**：新增 `_read_record()`（`lstat` 区分缺失/权限错误/异常类型，`O_NOFOLLOW|O_NONBLOCK` 打开并 `fstat` 确认为普通文件后读取），用于 `client.json` 与 `tmux-owner.json`；`_read_clients` 与 `backend_owner` 对不存在记录跳过/按缺失处理（stale token 记录不阻塞），对权限/IO 读取失败判 Unknown（不误判缺失而放行），对 symlink、目录、FIFO、socket/设备等异常类型拒绝并判 Unknown（不阻塞读取）。`renorm_managed.read_project_index` 同样改为 `lstat`+安全打开+普通文件校验，索引缺失返回空/Inactive、权限错误 Unknown、symlink/目录/FIFO 等拒绝，`Manager.locked` 与活动读取共用；`_read_index` 移除会吞掉权限错误的 `lexists` 前置判断。无 Preview 追踪、新持久状态或抽象层变化。
+- **Boot UUID 格式校验（2026-12-25 补充）**：`renorm_process.valid_boot_id(value)` 校验规范 UUID 格式（8-4-4-4-12 十六进制，大小写均可）；`boot_id()` 对平台返回值也做格式校验，格式无效抛出错误。`renorm_activity.backend_owner` 先校验 `tmux-owner.json` 中 `boot` 的 UUID 格式并校验当前 `boot_id()` 返回值：任一无效格式判 Unknown 并报告 owner 记录路径；只有两边都是合法 UUID 且大小写无关比较不相等时，才判旧启动记录（Inactive，不阻止）。`tests/activity.py` Darwin owner 用例新增无效格式 `"different"`/`not-a-boot-uuid` → Unknown、合法不同 UUID → Inactive、合法同值不同大小写 → Active；`tests/project-unit.py` 更新 owner 用例为合法 UUID 并新增无效格式 Unknown 断言；`tests/refactor_contracts.py` 未知证据探针新增无效 boot UUID → Unknown 与合法不同 boot UUID → Inactive。
 - **测试更新**：`tests/activity.py` 增至 **16** 个用例：合法不同启动格式判 Inactive，`start="reused"/"not-a-start"` 判 Unknown（client 与 Darwin owner 均覆盖）；缺失 `client.json` 不阻止、损坏/权限拒绝/`start` 非法/directory/FIFO/symlink 类型判 Unknown（非 root 真实 chmod 0）；索引缺失 Inactive，symlink/directory/FIFO/权限拒绝分别判 Unknown 并有具体路径/类型原因；保留 Preview 覆盖、共享 `renorm ls`、scope 等既有用例。`tests/project-unit.py` owner 用例改用合法不同 start 验证复用，另增损坏 start 断言 Unknown；`tests/refactor_contracts.py` 的 `ACT-UNKNOWN-EVIDENCE-BLOCKS-WITH-REASON` 探针覆盖合法 PID mismatch、损坏 start、缺失记录、权限拒绝、目录/symlink 异常类型与索引损坏。
 
 ### macOS 最终验证命令与结果（2026-12-25，审查收尾修复后）
 
-隔离 Python 仍为 uv CPython **3.12.16**（`/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12`），所有命令带 `-B`。最新报告目录（隔离保留，可审核后删除）：`/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step4-final-fixes.zvaaRp/`（前一次简化验收报告 `rt-step4-review-final.neEPjP/` 保留作历史记录）。
+隔离 Python 仍为 uv CPython **3.12.16**（`/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12`），所有命令带 `-B`。最新报告目录（隔离保留，可审核后删除）：`/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step4-bootuuid.AEJsBl/`（此前报告目录保留作历史记录）。
 
 ```bash
 PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12
@@ -254,23 +255,23 @@ PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/pyth
 "$PY" -B tests/refactor_contracts.py --observe --json "$REPORT/contracts-observe.json"
 ```
 
-- **必需契约（步骤 1–4）**：`OK: 31 required contract(s) passed at steps [1, 2, 3, 4]`，exit **0**；JSON `required=31, failures=[]`；步骤 4 四条全部 PASS（`ACT-READ-AND-MANAGER-ALLOWED`、`ACT-INDEPENDENT-OF-CORE-AND-MANAGER`、`ACT-UNKNOWN-EVIDENCE-BLOCKS-WITH-REASON`、`ACT-CLOSED-UI-LIVE-TERMINAL`），其中未知证据探针报告合法 PID mismatch 与 Preview/operation/缺失记录不阻止，损坏 start/权限拒绝/异常类型自有证据判 Unknown。
+- **必需契约（步骤 1–4）**：`OK: 31 required contract(s) passed at steps [1, 2, 3, 4]`，exit **0**；JSON `required=31, failures=[]`；步骤 4 四条全部 PASS（`ACT-READ-AND-MANAGER-ALLOWED`、`ACT-INDEPENDENT-OF-CORE-AND-MANAGER`、`ACT-UNKNOWN-EVIDENCE-BLOCKS-WITH-REASON`、`ACT-CLOSED-UI-LIVE-TERMINAL`），其中未知证据探针报告合法 PID/boot UUID mismatch 与 Preview/operation/缺失记录不阻止，损坏 start/boot UUID、权限拒绝与异常类型自有证据判 Unknown。
 - **聚焦活动套件**：`Ran 16 tests ... OK`，exit **0**（0 skip）。
-- **完整 12 套件回归**：exit **0**，**12/12 passed**，无 failure/error/timeout；`Ran 790`，非 skip 通过 **781**，skip **9**（既有隔离环境资产边界，不计为通过），总耗时约 **174.0s**：
-  - activity OK，Ran 16，0.210s
-  - configuration OK，Ran 42（通过 40，skip 2），0.474s
-  - dependencies OK，Ran 52，25.788s
-  - distribution OK，Ran 76，91.293s
-  - maintenance OK，Ran 189（通过 187，skip 2），14.931s
-  - manager OK，Ran 175，20.378s
-  - python-runtime OK，Ran 23，3.136s
-  - project-unit OK，Ran 102，5.779s
-  - platform-contract OK，Ran 13，3.759s
-  - settings OK，Ran 35，0.849s
-  - unicode-display OK，Ran 15，0.248s
-  - validation OK，Ran 52（通过 47，skip 5），7.171s
+- **完整 12 套件回归**：exit **0**，**12/12 passed**，无 failure/error/timeout；`Ran 790`，非 skip 通过 **781**，skip **9**（既有隔离环境资产边界，不计为通过），总耗时约 **182.9s**：
+  - activity OK，Ran 16，0.215s
+  - configuration OK，Ran 42（通过 40，skip 2），0.700s
+  - dependencies OK，Ran 52，24.895s
+  - distribution OK，Ran 76，94.049s
+  - maintenance OK，Ran 189（通过 187，skip 2），22.165s
+  - manager OK，Ran 175，20.400s
+  - python-runtime OK，Ran 23，3.164s
+  - project-unit OK，Ran 102，5.546s
+  - platform-contract OK，Ran 13，4.007s
+  - settings OK，Ran 35，0.848s
+  - unicode-display OK，Ran 15，0.232s
+  - validation OK，Ran 52（通过 47，skip 5），6.664s
 - **只读全量观察**：exit **0**，`SUMMARY conforms=40, mismatch=33, not-probed=5, partial=20`，`error=0`；登记总数 **98**（另含 HARNESS，记录 99 条），步骤 4 四条全部 `conforms`；其余 33 mismatch / 20 partial / 5 not-probed 仍为未实施步骤的预期旧架构差异。
-- **真实 macOS 平台/Core 缺失与制品**：`tests/activity.py`、契约探针实际使用真实 Unix socket、子进程启动身份、Darwin `/usr/sbin/sysctl` boot UUID 与 `/bin/ps`、真实 `chmod 0` 不可读文件/目录（非 root）及 FIFO/directory/symlink 异常类型；无 Core 子进程阻断模块导入与 `renorm ls` 共享只读检查保持通过；隔离本地制品 `scripts/package_release.py build --local` + `verify` 均 exit **0**（`renormterm-local-49aa45d2698f2c8809236a75886a28139e7905e7b7bae30cad729b131971ec34.tar.gz`，artifact_id `49aa45d2698f2c8809236a75886a28139e7905e7b7bae30cad729b131971ec34`，SHA-256 `22bcc406ed7ed1255e999df2ad5c2c6813cba7f44e5c39a665e2f9ebc3163197`，152 成员 / 151 发行文件，含 `bin/renorm_activity.py`）。
+- **真实 macOS 平台/Core 缺失与制品**：`tests/activity.py`、契约探针实际使用真实 Unix socket、子进程启动身份、Darwin `/usr/sbin/sysctl` boot UUID 与 `/bin/ps`、真实 `chmod 0` 不可读文件/目录（非 root）及 FIFO/directory/symlink 异常类型；无 Core 子进程阻断模块导入与 `renorm ls` 共享只读检查保持通过；隔离本地制品 `scripts/package_release.py build --local` + `verify` 均 exit **0**（`renormterm-local-59185357560d5de9143c42ae2233cfb91ec0f2542223405b32935039fa3b5351.tar.gz`，artifact_id `59185357560d5de9143c42ae2233cfb91ec0f2542223405b32935039fa3b5351`，SHA-256 `9be009e498a4596921ef8820f0aa9e1a35880bd7b196bbda0ff30f8c5097d2ec`，152 成员 / 151 发行文件，含 `bin/renorm_activity.py`）。
 - **正式环境未修改**：10 个正式路径及子树元数据/内容/symlink 快照（各 6,672 行）验收前后 `diff` 为空：**0 changed**；未部署、未升级/安装、未修改正式配置或系统软件。测试自有临时目录/子进程已清理；最新报告目录可审核后删除。
 
 ### 限制与待办
@@ -514,7 +515,7 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 1. **步骤 1 已完成并通过人工审核**：macOS 与 Ubuntu 重构前基线验收全部通过，实际结果见上文历史记录；回填 checkpoint 已提交并推送到 `origin/refactor/dependency-model`（`f740618`）。
 2. **步骤 2 已完成**：macOS 实施、审查收尾和 Ubuntu 专项验收全部通过；内置 wcwidth 0.9.6（Unicode 18.0.0）完整分发、无系统 utf8proc 依赖、测试与真实终端结果见上文。步骤 2 检查点为 `341f0bf`、`c92531c`、`06716a4`、`6e870ed`。
 3. **步骤 3 已完成，等待人工审核**：macOS 实施、轻量探针、惰性候选选择、性能对比与隔离验收，以及 Ubuntu 专项验收（必需契约 27/27、python-runtime 23/23、完整 11 套件 11/11、安装后入口/符号链接/真实解释器路径、Auto/Explicit/`RENORM_PYTHON`/维护替代、清单字段与部署制品源码校验）全部通过；详见“步骤 3：Python 薄入口与解释器选择”章节。本次验收未修改产品代码，未进入步骤 4。
-4. **步骤 4 审查收尾修复与 macOS 复验已完成，等待人工审核与后续 Ubuntu 专项验收**：损坏 PID 启动身份判 Unknown、合法不匹配 PID 判 Inactive；自有记录读取区分缺失/权限错误/异常文件类型（索引/客户端/owner 记录、FIFO/目录/symlink 拒绝）；`renorm_activity` 三态直接证据与 `renorm ls` 共享、Preview 覆盖结论/独立判断删除、四条步骤 4 契约探针、`activity` 套件 16/16、完整 12 套件 12/12（Ran 790，非 skip 781，skip 9）、真实 CLI/制品验证和正式环境 0 changed 均已通过；详见“步骤 4：独立活动证据”章节。Linux 真实 `/proc`/scope 的 Ubuntu 专项验收留待后续，因此不把步骤 4 记为完整完成。
+4. **步骤 4 审查收尾修复与 macOS 复验已完成，等待人工审核与后续 Ubuntu 专项验收**：损坏 PID 启动身份与无效 boot UUID 判 Unknown、合法不匹配 PID/boot UUID 判 Inactive；自有记录读取区分缺失/权限错误/异常文件类型（索引/客户端/owner 记录、FIFO/目录/symlink 拒绝）；`renorm_activity` 三态直接证据与 `renorm ls` 共享、Preview 覆盖结论/独立判断删除、四条步骤 4 契约探针、`activity` 套件 16/16、完整 12 套件 12/12（Ran 790，非 skip 781，skip 9）、真实 CLI/制品验证和正式环境 0 changed 均已通过；详见“步骤 4：独立活动证据”章节。Linux 真实 `/proc`/scope 的 Ubuntu 专项验收留待后续，因此不把步骤 4 记为完整完成。
 5. **尚未进入步骤 5 / 合并 / 部署**：不开始启动与维护共同锁协调、不实现步骤 5 执行计划或故障注入，不合并到 `dev`/`main`，不部署至正式环境，不修改正式安装、用户配置或项目数据。
 6. **后续各步骤只启用自己负责的契约集合并补真实断言**，不自动 ignore/跳过；不得在步骤 4 提前实现步骤 5 或更高步骤。
 7. **非强制优化候选（已评估，未实施）**：非显示命令不必要的 `wcwidth` 导入开销仍存在（修复后 `renorm --help` 兼容解释器首位约 164ms，其中相对步骤 2 的启动验证增量仅约 6ms）；避免它需要延迟多处显示模块导入并影响步骤 2 已验收导入检查，未在步骤 3 改动；不作为步骤 4 或任何后续步骤的强制前置。
