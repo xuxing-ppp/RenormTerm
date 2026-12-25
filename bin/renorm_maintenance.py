@@ -46,7 +46,7 @@ def exclusive(app):
 
 
 @contextmanager
-def locked(app, *, deploying=False, expected_root=None):
+def locked(app, *, deploying=False, expected_root=None, recover=True):
     """Serialize every operation that can change a deployment."""
     with exclusive(app):
         if expected_root is not None:
@@ -65,7 +65,8 @@ def locked(app, *, deploying=False, expected_root=None):
         # A killed package removal must be resolved before any other writer
         # continues.  Recovery is deliberately conservative: if it cannot
         # prove that a path was restored, it keeps the backups and journal.
-        renorm_install.recover(app)
+        if recover:
+            renorm_install.recover(app)
         yield
 
 
@@ -1617,11 +1618,13 @@ def _quarantine(app, paths):
     try:
         for entry in entries:
             path, quarantine = Path(entry["path"]), Path(entry["quarantine"])
-            if not os.path.lexists(path):
-                continue
-            if os.path.lexists(quarantine):
-                raise RuntimeError(f"Clean quarantine already exists: {quarantine}")
-            path.rename(quarantine)
+            with _open_clean_directory(path.parent) as directory:
+                if _clean_recovery_mode(directory, path, True) is None:
+                    continue
+                if _clean_recovery_mode(directory, quarantine, True) is not None:
+                    raise RuntimeError(f"Clean quarantine already exists: {quarantine}")
+                os.rename(path.name, quarantine.name,
+                          src_dir_fd=directory, dst_dir_fd=directory)
         write("deleting")
     except BaseException:
         # The journal is authoritative even if the phase write succeeded just
@@ -1631,14 +1634,16 @@ def _quarantine(app, paths):
     _recover_clean(app)
 
 
-def apply_clean(app, plan):
-    """Apply one reviewed Clean selection under the maintenance lock."""
-    if not isinstance(plan, dict) or plan.get("kind") != "clean":
-        raise RuntimeError("Unknown Clean plan")
+def _require_clean_idle(app):
     running = activity(app)
     if _active(running):
         raise RuntimeError("Close running RenormTerm work before cleaning: "
                            + _activity_message(running))
+    return running
+
+
+def _apply_clean_idle(app, plan, running):
+    renorm_install.recover(app)
     _recover_clean(app)
     fresh = _build_clean_plan(app, running)
     problems = list(fresh.get("errors") or []) + list(fresh.get("blockers") or [])
@@ -1696,6 +1701,14 @@ def apply_clean(app, plan):
     return plan
 
 
+def apply_clean(app, plan):
+    """Apply one reviewed Clean selection under the maintenance lock."""
+    if not isinstance(plan, dict) or plan.get("kind") != "clean":
+        raise RuntimeError("Unknown Clean plan")
+    running = _require_clean_idle(app)
+    return _apply_clean_idle(app, plan, running)
+
+
 def _selected_clean(plan, select):
     chosen = list(select) if select else plan.get("default_selection", [])
     if chosen:
@@ -1712,11 +1725,13 @@ def clean(app, dry_run, select=()):
             selected = dict(plan, selection=list(plan["default_selection"]))
         print_clean(selected)
         return selected
-    with locked(app):
+    with locked(app, recover=False):
+        running = _require_clean_idle(app)
+        renorm_install.recover(app)
         _recover_clean(app)
-        plan = plan_clean(app)
+        plan = _build_clean_plan(app, running)
         selected = _selected_clean(plan, select)
-        return apply_clean(app, selected)
+        return _apply_clean_idle(app, selected, running)
 
 
 def print_clean(plan):

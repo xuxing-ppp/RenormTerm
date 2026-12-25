@@ -572,7 +572,7 @@ def apply_request(app, value):
     problems = _operation_problems(plan)
     if problems:
         raise RuntimeError("; ".join(problems))
-    with renorm_maintenance.locked(app):
+    with renorm_maintenance.locked(app, recover=request.get("kind") != "clean"):
         locked_plan = build_operation_plan(app, request)
         if plan_digest(locked_plan) != actual:
             raise PlanChanged("The operation plan changed. Review it again before applying.")

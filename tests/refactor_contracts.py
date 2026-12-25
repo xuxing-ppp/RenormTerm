@@ -4143,11 +4143,13 @@ def _clean_contract_probe(case):
         ),
         "blocked": (
             "test_clean_blocks_active_or_unknown_work_before_touching_resources",
+            "test_clean_blocks_active_before_journal_and_install_recovery",
         ),
         "recovery": (
             "test_clean_recovers_interrupted_quarantine_and_preserves_unrecognized_isolation",
             "test_clean_recovery_refuses_symlinked_parent_and_keeps_journal",
             "test_clean_permission_failure_keeps_quarantine_for_recovery_retry",
+            "test_quarantine_refuses_symlinked_parent_without_moving_outside_files",
         ),
         "review": (
             "test_reviewed_residual_selection_is_revalidated_before_commit",

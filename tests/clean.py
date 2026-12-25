@@ -338,6 +338,55 @@ class CleanTests(unittest.TestCase):
                 self.assertTrue(cache.is_dir())
                 self.assertTrue(residual.is_dir())
 
+    def test_clean_blocks_active_before_journal_and_install_recovery(self):
+        original = write_file(self.app.CACHE / "nvim/file", "interrupted").parent
+        quarantine = original.with_name(f".renorm-clean-{uuid.uuid4().hex}-nvim")
+        original.rename(quarantine)
+        journal = self.app.STATE / "clean-journal.json"
+        saved = json.dumps({"phase": "staging", "entries": [{
+            "path": str(original), "quarantine": str(quarantine)}]})
+        journal.write_text(saved)
+        disposable = write_file(self.app.CACHE / "npm/cache", "cache").parent
+        for result in (active(), unknown()):
+            with self.subTest(result=result["status"]):
+                with patch.object(maintenance, "activity", return_value=result), \
+                        patch.object(maintenance.renorm_install, "recover",
+                                     side_effect=AssertionError("install recovery ran")):
+                    with self.assertRaisesRegex(RuntimeError, "Close running RenormTerm work"):
+                        maintenance.clean(self.app, False)
+                self.assertFalse(original.exists())
+                self.assertTrue((quarantine / "file").is_file())
+                self.assertEqual(journal.read_text(), saved)
+                self.assertTrue(disposable.is_dir())
+
+        request = {"kind": "clean", "paths": [str(disposable)]}
+        with patch.object(maintenance, "activity", return_value=inactive()):
+            plan = renorm_manager.build_operation_plan(self.app, request)
+        with patch.object(maintenance, "activity",
+                          side_effect=[inactive(), inactive(), active()]), \
+                patch.object(maintenance.renorm_install, "recover",
+                             side_effect=AssertionError("install recovery ran")):
+            with self.assertRaisesRegex(RuntimeError, "Close running RenormTerm work"):
+                renorm_manager.apply_request(self.app, {
+                    "request": request, "expect": renorm_manager.plan_digest(plan)})
+        self.assertFalse(original.exists())
+        self.assertTrue((quarantine / "file").is_file())
+        self.assertEqual(journal.read_text(), saved)
+        self.assertTrue(disposable.is_dir())
+
+    def test_quarantine_refuses_symlinked_parent_without_moving_outside_files(self):
+        outside = self.base / "outside"
+        victim = write_file(outside / "nvim/file", "preserve")
+        backup = self.app.CACHE.with_name("previous-cache")
+        self.app.CACHE.rename(backup)
+        self.app.CACHE.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, "unsafe or unreadable Clean parent"):
+            maintenance._quarantine(self.app, [self.app.CACHE / "nvim"])
+        self.assertEqual(victim.read_text(), "preserve")
+        self.assertEqual(sorted(path.name for path in outside.iterdir()), ["nvim"])
+        journal = self.app.STATE / "clean-journal.json"
+        self.assertTrue(journal.is_file())
+
     def test_clean_keeps_unrecorded_symlinks_and_preserves_outside_targets(self):
         outside = self.base / "outside"
         marker = write_file(outside / "keep.txt", "preserve")
