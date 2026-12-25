@@ -703,7 +703,7 @@ def verify_lua_cache_path(runtime):
 
 
 def editor_check(runtime, sync=False, mason_update_only=False, mason_names=None,
-                 reconcile=False, mason_selection=None):
+                 reconcile=False, mason_selection=None, nvim=None):
     verify_lua_cache_path(runtime)
     env = nvim_env(runtime)
     if host.DARWIN:
@@ -733,11 +733,12 @@ def editor_check(runtime, sync=False, mason_update_only=False, mason_names=None,
         + tasks + " end, debug.traceback); "
         + "if not ok then io.stderr:write(err .. '\\n'); vim.cmd('cquit') end"
     )
-    run("nvim", "-i", "NONE", "--headless", "-u", config, "-c", cmd, "-c", "qa", env=env)
+    run(str(nvim or "nvim"), "-i", "NONE", "--headless", "-u", config,
+        "-c", cmd, "-c", "qa", env=env)
     if sync:
         lock.unlink()
         repair_lua_launcher(runtime)
-        editor_check(runtime)
+        editor_check(runtime, nvim=nvim)
     elif (not mason_names or "lua-language-server" in mason_names) and (
             runtime / "mason/bin/lua-language-server").is_file():
         if mason_names:

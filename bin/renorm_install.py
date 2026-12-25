@@ -1005,9 +1005,15 @@ def _prepare_runtime(app, plan, root, options, deps):
         deps.unpack(name, destination, archive)
     if host.DARWIN:
         _compile_macos_helper(app, root, stage)
+    nvim = None
+    for item in release_items:
+        if item["name"] == "nvim":
+            candidate = stage / "tools/nvim" / deps.release_entry("nvim")
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                nvim = str(candidate)
     app.install_lazy(stage)
     mason_names = sorted(item["name"] for item in mason_items)
-    app.editor_check(stage, sync=True, mason_selection=mason_names)
+    app.editor_check(stage, sync=True, mason_selection=mason_names, nvim=nvim)
     app.relocate_links(stage)
 
     installs = {}
