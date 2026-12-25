@@ -19,6 +19,7 @@ import renorm_activity
 import renorm_config
 import renorm_deps
 import renorm_maintenance
+import renorm_manage
 import renorm_manager
 import renorm_plan
 import renorm_private
@@ -367,6 +368,41 @@ class ExecutionPlanTests(unittest.TestCase):
             env=env, capture_output=True, text=True, timeout=60, check=False)
         self.assertEqual(python.returncode, 0, python.stderr)
         self.assertEqual(renorm_config.snapshot(self.app), snapshot)
+
+
+    def test_open_generates_plan_before_project_discovery_and_first_ui_start(self):
+        manager = renorm_manage.Manager(SimpleNamespace(
+            STATE=self.app.STATE, ROOT=ROOT,
+            zellij_env=lambda make=False: {"ZELLIJ_SOCKET_DIR": str(self.base / "sockets")}))
+        calls = []
+        plan_path = renorm_plan.plan_path(self.app)
+
+        def preflight(app, command="workspace", recover=True, prepare=True):
+            calls.append(("preflight", prepare, plan_path.exists()))
+            if prepare:
+                renorm_plan.materialize(self.app, self.generate())
+            return renorm_plan.load_plan(self.app)
+
+        manager.project_for = lambda directory, opening=False: (
+            calls.append(("project_for", opening, plan_path.exists())), "workspace")[1]
+        manager.origin = lambda: ""
+        manager._prepare_ui = lambda name, prepared=False: (
+            calls.append(("prepare_ui", name, prepared, plan_path.exists())), None)[1]
+        manager.frontend = lambda name: (
+            calls.append(("frontend", name, plan_path.exists())), 0)[1]
+        env = {key: value for key, value in os.environ.items()
+               if key not in ("ZELLIJ", "TMUX")}
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(renorm_manage, "dependency_preflight", side_effect=preflight):
+            self.assertEqual(manager.open(self.base / "new-project"), 0)
+        self.assertEqual(calls, [
+            ("preflight", True, False),
+            ("project_for", True, True),
+            ("prepare_ui", "workspace", True, True),
+            ("frontend", "workspace", True),
+        ])
+        self.assertIsNotNone(renorm_plan.load_plan(self.app))
+
 
 
 if __name__ == "__main__":

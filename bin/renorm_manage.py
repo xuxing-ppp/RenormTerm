@@ -566,14 +566,19 @@ class Manager:
             return None
         return result.stdout.strip()
 
-    def _prepare_ui(self, name):
-        """Start or verify a workspace UI while the startup lock is held."""
+    def _prepare_ui(self, name, prepared=False):
+        """Start or verify a workspace UI while the startup lock is held.
+
+        ``prepared`` means the same outer lock already ensured the global
+        execution plan before any Core query; do not regenerate it here.
+        """
         self.created = False
-        try:
-            self.validation = dependency_preflight(self.app, "workspace",
-                                                   recover=False)
-        except (OSError, RuntimeError, sp.SubprocessError) as error:
-            return error
+        if not prepared:
+            try:
+                self.validation = dependency_preflight(self.app, "workspace",
+                                                       recover=False)
+            except (OSError, RuntimeError, sp.SubprocessError) as error:
+                return error
         with self.locked() as data:
             record = data["workspaces"].get(name)
             if not record:
@@ -710,11 +715,12 @@ class Manager:
         raise RuntimeError("Cannot identify the originating client. Use Ctrl-r w b or Ctrl-r w p to switch, or Ctrl-r w c to close.")
 
     def open(self, directory):
-        # Validate before Zellij discovery uses the configured multiplexer.
+        # Ensure the global execution plan before any Core/Zellij query. The
+        # same maintenance lock also covers project discovery and first UI start.
         while True:
             with renorm_managed.workspace_start(self.app):
                 try:
-                    dependency_preflight(self.app, "workspace", recover=False, prepare=False)
+                    dependency_preflight(self.app, "workspace", recover=False)
                 except (OSError, RuntimeError, sp.SubprocessError):
                     pass
                 else:
@@ -726,7 +732,8 @@ class Manager:
                         return 0
                     if os.environ.get("ZELLIJ") or os.environ.get("TMUX"):
                         raise RuntimeError("Open the project from the SSH shell outside this terminal multiplexer")
-                    break
+                    if self._prepare_ui(name, prepared=True) is None:
+                        break
             dependency_preflight(self.app, "workspace", recover=True)
         return self.frontend(name)
 

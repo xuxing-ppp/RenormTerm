@@ -101,14 +101,15 @@ class DarwinManager(Manager):
         finally:
             os.close(fd)
 
-    def _prepare_ui(self, name):
+    def _prepare_ui(self, name, prepared=False):
         self.created = False
         with self.startup_lock(name):
-            try:
-                self.validation = dependency_preflight(self.app, "workspace",
-                                                       recover=False)
-            except (OSError, RuntimeError, sp.SubprocessError) as error:
-                return error
+            if not prepared:
+                try:
+                    self.validation = dependency_preflight(self.app, "workspace",
+                                                           recover=False)
+                except (OSError, RuntimeError, sp.SubprocessError) as error:
+                    return error
             with self.locked() as data:
                 record = data["workspaces"][name]
                 if record.get("operation"):
