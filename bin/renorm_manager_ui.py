@@ -644,25 +644,22 @@ class ManagerUI:
     def _policy_suggestions(self, config=None):
         config = config or self.stage
         deps = self._deps()
-        result = {"overrides": {}, "items": []}
+        result = {"providers": {}, "items": []}
         if not hasattr(deps, "policy_capabilities"):
             return result
         names = getattr(deps, "names", set())
         mason = getattr(deps, "mason", {})
-        overrides = (config.get("dependencies") or {}).get("overrides") or {}
+        providers = (config.get("dependencies") or {}).get("providers") or {}
         for name in sorted(self._required(config)):
             if name not in names and name not in mason:
                 continue
-            # Only explicit per-tool policies are preserved and repaired here.
-            if name not in overrides:
-                continue
-            policy = overrides[name]
+            policy = providers.get(name)
             if policy not in ("shared", "private"):
                 continue
             if self._policy_capabilities(name)[policy]:
                 continue
             result["items"].append((name, policy, None))
-            result["overrides"][name] = None
+            result["providers"][name] = "shared"
         return result
 
     def _required(self, config):
@@ -792,41 +789,29 @@ class ManagerUI:
         self._stage_policy(name, target)
 
     def _stage_policy(self, name, policy):
-        overrides = self.stage["dependencies"]["overrides"]
-        if overrides.get(name) == policy:
+        providers = self.stage["dependencies"]["providers"]
+        if providers.get(name) == policy:
             self._set_notice(f"{name}: {policy} (unchanged)", "hint")
             return
-        default = self._deps().default_policy(name)
-        base_overrides = self.base_config["dependencies"]["overrides"]
-        base = base_overrides.get(name) or default
         if policy == "private" and not self._deps().policy_supported(name, "private"):
             self._set_notice(f"{name}: Private is not provided by RenormTerm", "warning")
             return
-        if policy == "shared" and base != "shared":
-            decision = self._deps().resolve(name, policy="shared", probe=True)
-            if decision["status"] != "compatible":
-                self._set_notice(
-                    f"{name}: no compatible Shared installation is available; "
-                    + decision["error"], "warning")
-                return
-        # An explicit user choice is always stored, including when it equals
-        # the static default or only changes inherited to explicit semantics.
-        overrides[name] = policy
+        providers[name] = policy
         self._after_edit()
         self._set_notice(f"{name}: {policy} (staged)")
 
     def _fix_policies(self):
         suggestions = self._policy_suggestions(self.stage)
         if not suggestions["items"]:
-            self._set_notice("All configured policies have a supported backend", "hint")
+            self._set_notice("All configured Providers have a supported backend", "hint")
             return
-        overrides = self.stage.setdefault("dependencies", {}).setdefault("overrides", {})
-        for name in suggestions["overrides"]:
-            overrides.pop(name, None)
+        providers = self.stage["dependencies"]["providers"]
+        for name, target in suggestions["providers"].items():
+            providers[name] = target
         self._after_edit()
         self._capability_cache.clear()
-        self._set_notice(f"{len(suggestions['items'])} incompatible policy override(s) "
-                         "removed to use the default (staged)", "warning")
+        self._set_notice(f"{len(suggestions['items'])} incompatible Provider(s) "
+                         "set to Shared (staged)", "warning")
 
     def _config_diff(self):
         result = {"features": [], "components": [], "policies": [],
@@ -842,17 +827,13 @@ class ManagerUI:
                 after = bool(self.stage["languages"].get(identifier, {}).get(role))
                 if before != after:
                     result["components"].append((f"{language['name']} {role.upper()}", after))
-        base_overrides = self.base_config["dependencies"].get("overrides", {})
-        staged_overrides = self.stage["dependencies"].get("overrides", {})
-        default_policy = self._deps().default_policy
-        for name in sorted(base_overrides.keys() | staged_overrides.keys()):
-            before_override = base_overrides.get(name)
-            after_override = staged_overrides.get(name)
-            if before_override == after_override:
+        base_providers = self.base_config["dependencies"].get("providers", {})
+        staged_providers = self.stage["dependencies"].get("providers", {})
+        for name in sorted(base_providers.keys() | staged_providers.keys()):
+            before = base_providers.get(name)
+            after = staged_providers.get(name)
+            if before == after:
                 continue
-            default = default_policy(name)
-            before = before_override or f"inherited ({default})"
-            after = after_override or f"inherited ({default})"
             result["policies"].append((name, before, after))
         if self.base_config.get("python") != self.stage.get("python"):
             before = self.base_config.get("python") or {"mode": "auto", "path": None}
@@ -1212,7 +1193,7 @@ class ManagerUI:
             overall = ("ok", "Runtime ready")
         blocks = [self._status_block(overall[1], overall[0]), self._block("blank")]
         config = self.base_config
-        preset = config.get("preset", "custom")
+        config_version = config.get("version")
         platform = self.platform
         machine = os.uname().machine
         if self.platform == "darwin":
@@ -1225,7 +1206,7 @@ class ManagerUI:
                 ("Version", self.source["version"]),
                 ("Revision", self.revision),
                 ("Platform", platform),
-                ("Profile", preset.title()),
+                ("Configuration", f"v{config_version}"),
                 ("Dependency validation",
                  "Validated" if ((status or {}).get("validation") or {}).get("status") == "ok"
                  else "Unverified"),
@@ -1258,13 +1239,13 @@ class ManagerUI:
                 return self.validation.get("tools") or {}
             status = self._status() or {}
         else:
-            base_overrides = (self.base_config.get("dependencies") or {}).get("overrides") or {}
-            overrides = (config.get("dependencies") or {}).get("overrides") or {}
+            base_providers = (self.base_config.get("dependencies") or {}).get("providers") or {}
+            providers = (config.get("dependencies") or {}).get("providers") or {}
             base_tools = self.catalog.runtime_tools(self.base_config, self.platform)
             tools = self.catalog.runtime_tools(config, self.platform)
             # Staged evidence is only needed when the proposal needs tools that
             # were outside the previously validated scope.
-            if overrides == base_overrides and tools <= base_tools:
+            if providers == base_providers and tools <= base_tools:
                 if self.validation is not None:
                     return self.validation.get("tools") or {}
                 status = self._status() or {}
@@ -1278,15 +1259,14 @@ class ManagerUI:
         base = self._validation_results(self.base_config)
         if config == self.base_config:
             return base, set()
-        base_overrides = (self.base_config.get("dependencies") or {}).get("overrides") or {}
-        overrides = (config.get("dependencies") or {}).get("overrides") or {}
+        base_providers = (self.base_config.get("dependencies") or {}).get("providers") or {}
+        providers = (config.get("dependencies") or {}).get("providers") or {}
         base_tools = self.catalog.runtime_tools(self.base_config, self.platform)
         tools = self.catalog.runtime_tools(config, self.platform)
-        if overrides == base_overrides and tools <= base_tools:
+        if providers == base_providers and tools <= base_tools:
             return base, set()
-        changed = {name for name in set(base_overrides) | set(overrides)
-                   if (base_overrides.get(name) or self._deps().default_policy(name))
-                   != (overrides.get(name) or self._deps().default_policy(name))}
+        changed = {name for name in set(base_providers) | set(providers)
+                   if base_providers.get(name) != providers.get(name)}
         affected = changed | (tools - base_tools)
         try:
             return self._validation_results(config), set()
@@ -1598,8 +1578,8 @@ class ManagerUI:
         if record.get("kind") == "python":
             staged = bool(record.get("staged_python"))
         else:
-            staged = (self.base_config["dependencies"]["overrides"].get(name)
-                      != self.stage["dependencies"]["overrides"].get(name))
+            staged = (self.base_config["dependencies"]["providers"].get(name)
+                      != self.stage["dependencies"]["providers"].get(name))
             if record["applied_required"] != record["staged_required"]:
                 staged = True
                 staged_field = 0
@@ -1634,7 +1614,7 @@ class ManagerUI:
         if incompatible:
             blocks.append(self._block(
                 "action", label="Fix incompatible policies",
-                detail="Reset unsupported overrides to the supported default.",
+                detail="Set unsupported Providers to Shared.",
                 action="fix-policies", right=f"{incompatible} item(s)"))
         for record in records:
             blocks.append(self._package_row(record))
@@ -3383,14 +3363,11 @@ class ManagerUI:
                     "action", label="Activate", button=True,
                     action="activate-package", name=name,
                     right="Apply binding"))
-            base_overrides = self.base_config["dependencies"]["overrides"]
-            staged_overrides = self.stage["dependencies"]["overrides"]
-            applied_override = base_overrides.get(name)
-            staged_override = staged_overrides.get(name)
-            default = self._deps().default_policy(name)
-            applied = applied_override or default
-            staged_provider = staged_override or default
-            policy_changed = applied_override != staged_override
+            base_providers = self.base_config["dependencies"]["providers"]
+            staged_providers = self.stage["dependencies"]["providers"]
+            applied = base_providers.get(name)
+            staged_provider = staged_providers.get(name)
+            policy_changed = applied != staged_provider
             if configured_options:
                 blocks.append(self._block("section", text="Configured Provider"))
                 for value in configured_options:
@@ -3399,9 +3376,9 @@ class ManagerUI:
                     current = value == applied
                     staged = policy_changed and value == staged_provider
                     if staged:
-                        state = "Default" if staged_override is None else "Staged"
+                        state = "Staged"
                     elif current:
-                        state = "Inherited" if applied_override is None else "Configured"
+                        state = "Configured"
                     else:
                         state = ""
                     blocks.append(self._block(

@@ -51,25 +51,34 @@ what is installed.
 
 | Layer | Responsibility |
 | --- | --- |
-| Configuration | `config.json` under the XDG config directory records the provisioning preset, enabled features and languages, Private/Shared provider overrides, and Python selection. It is validated and written atomically under a lock. Incompatible historical formats are rejected without modification. |
+| Configuration | `config.json` under the XDG config directory is complete version 3 JSON: every Feature and component is an explicit boolean, `dependencies.providers` maps every applicable Catalog dependency to an explicit `private` or `shared` Provider, and Python selection is `auto` or `explicit`. Preset is only an invocation argument for first-install range and is never persisted. Missing/unknown fields, missing Providers, unsupported backends, invalid values and malformed JSON are rejected read-only and atomically written only when valid. Historical version 2 is rejected without modification. |
 | Catalog | `deps/catalog.json` declares runtime-core, install/build prerequisites, feature and language tools, Mason packages and presets. Initial provisioning uses a preset's prerequisites; ordinary installs use core plus recorded selections, while startup validation uses only runtime requirements. Presets do not control ongoing feature activation. |
-| Provider | Resolves the configured `private` or `shared` provider per tool from explicit overrides or, when no override exists, the static default. User-selected Private and Shared values are always stored explicitly, even when equal to the default; removing an override deliberately returns to inheritance. Only the configured provider is eligible; there is no cross-provider fallback. The static default is Private for tools with a RenormTerm release or Mason backend and Shared otherwise. First-install Auto planning is provisioning only: without an explicit user choice, it records only concrete non-default choices needed to keep the selected provider and never creates runtime fallback. Installation capabilities are observed separately from the configured provider. |
+| Provider | Resolves only the explicit `private` or `shared` value in `dependencies.providers`. There is no static default, inheritance or cross-provider fallback. Only the first-install/upgrade initializer fills missing entries: explicit choices are preserved; remaining entries use Auto (compatible Shared preferred, otherwise supported Private, otherwise explicit Shared reported unavailable) without installing software. Feature, Provider, Python and installation edits are independent; changing a Provider only saves configuration, even when the target is unavailable. |
 | Inventory | Joins catalog requirements, one operation-scoped observation of both providers, package records and saved selections into the package list shown in the Manager. Requirements determine usage and the configured provider; cached evidence is used for listings and never rewrites what was observed on disk. Compatibility status and applied execution binding are reported separately; a compatible configured provider without an appropriate binding is `Activation pending`. |
 
 These records answer different questions and are deliberately separate:
 
 - **Private installation records** (`private-installations.json` under the
-  XDG state directory, `DEPENDENCY_SCHEMA_VERSION` 4) are the single
-  authority for Private installation intent, backend, location, owned files,
-  content digests, release pins and Mason receipt proof. Record existence is
-  the user's intent to keep one installation; Provider, Feature, plan usage
-  and runtime health are not stored. Health is recomputed from the record,
-  current files and the current application specification as not installed,
-  healthy, broken (missing, incomplete, corrupt, pin/receipt invalid or
-  ownership unknown), pending when temporarily uninspectable, or residual when
-  RenormTerm-owned files exist without a record. Pending never turns into
-  broken automatically; residual and ownership-unknown files are not claimed
-  or deleted automatically.
+  XDG state directory, `DEPENDENCY_SCHEMA_VERSION` 5) are the single
+  authority for Private installation intent, backend, dedicated installation
+  location, version, release pins, Mason receipt and health-only content
+  digests. Ownership is the exclusive dedicated installation directory
+  boundary, not per-file proofs: everything inside belongs to that package,
+  and nothing outside does. Record existence is the user's intent to keep one
+  installation; Provider, Feature, plan usage and runtime health are not
+  stored. Health is recomputed from the record, content digests and current
+  specification as not installed, healthy, broken (missing, incomplete,
+  corrupt, pin/receipt invalid or unsafe path), pending when temporarily
+  uninspectable, or residual when a dedicated directory exists without a
+  record. Digests only judge health; they never gate overwriting or deleting
+  the dedicated directory. Install/Repair may overwrite missing-record,
+  residual or mismatched dedicated directories; single Uninstall deletes the
+  complete dedicated directory (including extra files and unrecorded residue)
+  plus its record and entry. Overall uninstall deletes all Private software
+  directories (including unrecorded Mason packages and residue) without
+  consulting records or health, while external Shared software, projects,
+  user configuration and files outside dedicated directories remain outside
+  the boundary. Path-boundary and symlink safety checks are preserved.
 - **Runtime execution selection** (`runtime/dependencies.json`) records only
   the applied execution targets (`schema` and `selected`) needed by the
   current runtime model. It never supplies installation intent, pins or
@@ -119,13 +128,15 @@ These records answer different questions and are deliberately separate:
 
 ### Review, apply, transactions and recovery
 
-A configuration change is staged, then reviewed. Review builds the real
-dry-run install plan and a digest of that plan. Apply takes the maintenance
-lock, rechecks the configuration snapshot and rebuilds the plan. If either
-the configuration or the plan digest changed, it stops and asks for another
-review instead of applying a different change. Package operations follow the
-same rule: the reviewed plan carries a digest that is checked again under the
-lock before the operation runs.
+Configuration changes are staged and reviewed as pure configuration v3 edits.
+Apply takes the maintenance lock, requires no active protected runtime,
+rechecks the file snapshot and Python candidate validation, then atomically
+saves the complete configuration only; it never installs, repairs, removes or
+changes execution bindings. A changed snapshot or review digest requires new
+review. Package operations keep the same lock/recheck boundary and their
+reviewed plan digest. Files outside dedicated Private directories, external
+Shared installations, user projects and user configuration follow their own
+ownership boundaries.
 
 Package removal uses a journal and a token. Original paths are renamed into a
 backup area before installation or removal continues. Recovery runs at the

@@ -424,19 +424,32 @@ def _config_python(app, base, config):
 
 
 def config_plan(app, config):
-    """Return the real dry-run plan for display in Review."""
-    options = config_install_options(app, config, True)
-    options.review_observation = True
-    base = renorm_config.load(app, renorm_config.Catalog(app.ROOT))
-    noop = base == config
-    output = "No configuration changes." if noop else capture_install(app, options)
-    reviewed = renorm_maintenance._install_signature(options)
-    python = None if noop else _config_python(app, base, config)
-    return {"kind": "config", "output": output,
-            "digest": signature(dict(reviewed, noop=noop, python=python)),
-            "python": (python or {}).get("interpreter"),
-            "providers": reviewed["providers"], "paths": reviewed["paths"],
-            "blockers": reviewed["blockers"], "clangd": reviewed.get("clangd")}
+    """Return the pure configuration review plan; never installs software."""
+    catalog = renorm_config.Catalog(app.ROOT)
+    normalized = catalog.normalized(config)
+    base = renorm_config.load(app, catalog)
+    snapshot = renorm_config.snapshot(app)
+    base_digest = snapshot_digest(snapshot)
+    python = _config_python(app, base, normalized)
+    digest = signature({"config": normalized, "base": base_digest, "python": python})
+    if base == normalized:
+        output = "No configuration changes."
+    else:
+        output = (f"Save configuration version {normalized['version']} with "
+                  f"{len(normalized['dependencies']['providers'])} explicit Providers.\n"
+                  "Feature, Provider and Python changes update configuration only; "
+                  "no packages are installed, repaired or removed.")
+    return {
+        "kind": "config",
+        "output": output,
+        "digest": digest,
+        "python": (python or {}).get("interpreter"),
+        "providers": dict(normalized["dependencies"]["providers"]),
+        "paths": {},
+        "blockers": [],
+        "clangd": None,
+    }
+
 
 def build_operation_plan(app, request):
     kind = request.get("kind")
@@ -508,7 +521,7 @@ APPLY_MILESTONES = frozenset((APPLY_CHECKING, APPLY_INSTALLING, APPLY_STAGING))
 
 
 def apply_config_plan(app, plan, dry_run=False, *, progress=False):
-    """Validate and apply a staged configuration with plan comparison."""
+    """Validate and save complete v3 configuration only, under the lock."""
     catalog = renorm_config.Catalog(app.ROOT)
     config = catalog.normalized(plan.get("config"))
     expected_base = plan.get("base")
@@ -518,50 +531,30 @@ def apply_config_plan(app, plan, dry_run=False, *, progress=False):
         current = renorm_config.snapshot(app)
         if snapshot_digest(current) != expected_base:
             raise ConfigChanged("Configuration changed in another session.")
-        reviewed = plan.get("output")
-        reviewed_digest = plan.get("digest")
-        if not reviewed_digest:
-            raise RuntimeError("Missing reviewed install plan")
-        options = config_install_options(app, config, True)
+        running = renorm_maintenance.activity(app)
+        if renorm_maintenance._active(running):
+            raise RuntimeError(
+                "Close running RenormTerm work before changing configuration: "
+                + renorm_maintenance._activity_message(running))
         old_config = renorm_config.load(app, catalog)
-        noop = old_config == config
-        if noop:
+        if old_config == config:
             if dry_run:
                 print("No configuration changes.")
             return 0
-        if progress and not dry_run:
-            print(APPLY_CHECKING, flush=True)
-        actual = capture_install(app, options)
-        execution = renorm_maintenance._install_signature(options)
+        reviewed_digest = plan.get("digest")
+        if not reviewed_digest:
+            raise RuntimeError("Missing reviewed configuration plan")
         python = _config_python(app, old_config, config)
-        if reviewed_digest != signature(dict(execution, noop=False, python=python)):
-            raise PlanChanged(changed_output(reviewed or "", actual))
-        clangd = execution.get("clangd")
-        if plan.get("clangd") != clangd:
-            raise PlanChanged("The reviewed clangd executable changed. Review it again before applying.")
-        blockers = execution["blockers"]
-        if blockers:
-            raise RuntimeError("Dependencies need attention: " + "; ".join(blockers))
+        actual = signature({"config": config, "base": expected_base, "python": python})
+        if reviewed_digest != actual:
+            raise PlanChanged(
+                "The configuration or its Python validation changed. "
+                "Review it again before applying.")
         if dry_run:
-            print(actual)
+            print("No configuration changes." if old_config == config else
+                  "Save complete configuration only; no package changes.")
             return 0
-        old_other = {key: value for key, value in old_config.items() if key != "python"}
-        new_other = {key: value for key, value in config.items() if key != "python"}
-        if old_other == new_other:
-            selection = config.get("python") or {"mode": "auto", "path": None}
-            value = ("auto" if selection.get("mode", "auto") == "auto"
-                     else selection.get("path"))
-            renorm_maintenance.set_python(app, value)
-            return 0
-        options = config_install_options(app, config, False)
-        options.expected_config = current
-        options.reviewed_clangd = clangd
-        options.reviewed_signature = execution
-        options.manager_progress = progress
-        # Review already approved exactly this plan. The installer re-plans and
-        # compares reviewed_signature before executing any action.
-        options.yes = True
-        renorm_maintenance.install(app, options)
+        renorm_config.save(app, config)
         return 0
 
 

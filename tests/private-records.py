@@ -13,6 +13,7 @@ import unittest
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
+import renorm_deps
 import renorm_private as private
 
 
@@ -46,7 +47,6 @@ class PrivateRecordTests(unittest.TestCase):
         root.mkdir(parents=True, exist_ok=True)
         for member in members:
             tool(root / member, version if member == name else "helper")
-        private.mark_owned(root, name, private.BACKEND_RELEASE)
         return root
 
     def save_release(self, name="typst", version="typst 0.15.1", members=("typst",)):
@@ -62,7 +62,6 @@ class PrivateRecordTests(unittest.TestCase):
         tool(root / "pyright-langserver", "1.1.414")
         (root / "mason-receipt.json").write_text(json.dumps({
             "source": {"id": f"pkg:github/example/{name}@{receipt_version or version}"}}))
-        private.mark_owned(root, name, private.BACKEND_MASON)
         records = private.load(self.app)
         record = private.capture(self.app, name, private.BACKEND_MASON, root,
                                  version=version)
@@ -82,17 +81,17 @@ class PrivateRecordTests(unittest.TestCase):
 
     def test_owned_files_without_record_are_residual_not_installed(self):
         root = self.release()
-        state = self.assertStatus("typst", private.RESIDUAL, "residual-owned")
+        state = self.assertStatus("typst", private.RESIDUAL, "unrecorded-directory")
         self.assertFalse(state["installed"])
         self.assertIn(str(root), state["detail"])
         self.assertFalse(private.has_record(self.app, "typst"))
 
-    def test_unrecorded_foreign_files_are_ownership_unknown(self):
+    def test_unrecorded_mason_directory_is_directory_owned_residual(self):
         root = private.expected_location(self.app, "pyright", private.BACKEND_MASON)
         tool(root / "pyright-langserver")
         (root / "mason-receipt.json").write_text('{"source":{"id":"manual@1"}}')
-        state = self.assertStatus("pyright", private.OWNERSHIP_UNKNOWN,
-                                  "ownership-unknown")
+        state = self.assertStatus("pyright", private.RESIDUAL,
+                                  "unrecorded-directory")
         self.assertFalse(state["installed"])
         self.assertTrue(root.is_dir())
 
@@ -107,11 +106,15 @@ class PrivateRecordTests(unittest.TestCase):
         before = private.health(self.app, "typst")
         # Configuration, feature state, execution selection and plan are
         # deliberately outside this module and cannot alter the record health.
-        (self.app.CONFIG / "config.json").write_text(json.dumps({
-            "version": 2, "features": {"pdf_preview": False},
-            "dependencies": {"overrides": {"typst": "shared"}}}))
+        import renorm_config
+        catalog = renorm_config.Catalog(ROOT)
+        config = catalog.default_config()
+        config["features"]["pdf_preview"] = False
+        config["dependencies"]["providers"]["typst"] = "shared"
+        (self.app.CONFIG / "config.json").write_text(json.dumps(config))
         (self.app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
-            "schema": 4, "selected": {"typst": "/somewhere/shared/typst"}}))
+            "schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
+            "selected": {"typst": "/somewhere/shared/typst"}}))
         self.assertEqual(private.health(self.app, "typst"), before)
         self.assertStatus("typst", private.HEALTHY, "valid")
 
@@ -143,20 +146,20 @@ class PrivateRecordTests(unittest.TestCase):
         private.save(self.app, private.set_record(records, "typst", record))
         self.assertStatus("typst", private.BROKEN, "pin-mismatch")
 
-    def test_symlink_replacement_is_broken_ownership_unknown(self):
+    def test_symlink_replacement_is_broken_unsafe_path(self):
         self.save_release()
         entry = (private.expected_location(self.app, "typst", private.BACKEND_RELEASE)
                  / "typst")
         entry.unlink()
         entry.symlink_to("/bin/sh")
-        self.assertStatus("typst", private.BROKEN, "ownership-unknown")
+        self.assertStatus("typst", private.BROKEN, "unsafe-path")
 
-    def test_unexpected_extra_file_is_broken_ownership_unknown(self):
+    def test_unexpected_extra_file_affects_health_but_not_directory_ownership(self):
         self.save_release()
         root = private.expected_location(self.app, "typst", private.BACKEND_RELEASE)
-        (root / "user-file").write_text("preserve")
-        self.assertStatus("typst", private.BROKEN, "ownership-unknown")
-        self.assertTrue((root / "user-file").is_file())
+        (root / "extra").write_text("extra content")
+        self.assertStatus("typst", private.BROKEN, "corrupt")
+        self.assertTrue((root / "extra").is_file())
 
     def test_mason_receipt_proves_health_and_invalid_receipt_is_broken(self):
         self.save_mason()
@@ -199,8 +202,9 @@ class PrivateRecordTests(unittest.TestCase):
         path = private.record_path(self.app)
         for content in (
             json.dumps({"schema": 3, "installations": {}}),
+            json.dumps({"schema": 4, "installations": {}}),
             "{not json",
-            json.dumps({"schema": 4, "installations": {}, "selected": {}}),
+            json.dumps({"schema": 5, "installations": {}, "selected": {}}),
         ):
             path.write_text(content)
             before = path.read_bytes()
@@ -231,17 +235,18 @@ class PrivateRecordTests(unittest.TestCase):
         records = private.load(self.app)
         updated = private.drop_record(records, "typst")
         private.save(self.app, updated)
-        state = self.assertStatus("typst", private.RESIDUAL, "residual-owned")
+        state = self.assertStatus("typst", private.RESIDUAL, "unrecorded-directory")
         self.assertFalse(state["installed"])
 
     def test_startup_schema_check_rejects_old_record_and_legacy_state_read_only(self):
         import renorm_deps
         record = private.record_path(self.app)
-        record.write_text(json.dumps({"schema": 3, "installations": {}}))
-        before = record.read_bytes()
-        with self.assertRaises(RuntimeError):
-            renorm_deps.require_current_schema(self.app)
-        self.assertEqual(record.read_bytes(), before)
+        for old_schema in (3, 4):
+            record.write_text(json.dumps({"schema": old_schema, "installations": {}}))
+            before = record.read_bytes()
+            with self.assertRaises(RuntimeError):
+                renorm_deps.require_current_schema(self.app)
+            self.assertEqual(record.read_bytes(), before)
         record.unlink()
         state = self.app.STATE / "dependencies.json"
         state.write_text(json.dumps({"apt": {}, "files": {}, "mason": {"ruff": {}}}))

@@ -22,6 +22,7 @@ from importlib.util import module_from_spec, spec_from_loader
 import renorm_config
 import renorm_deps
 import renorm_maintenance as maintenance
+import renorm_managed
 import renorm_private
 import renorm_platform
 import fixture_host
@@ -90,7 +91,7 @@ class PrivateInstallerTests(unittest.TestCase):
         config["features"] = {name: False for name in config["features"]}
         config["languages"] = {name: {role: False for role in roles}
                                for name, roles in config["languages"].items()}
-        config["dependencies"]["overrides"] = {"typst": "private"}
+        config["dependencies"]["providers"]["typst"] = "private"
         renorm_config.save(self.app, config)
         self.config = config
 
@@ -124,7 +125,7 @@ class PrivateInstallerTests(unittest.TestCase):
             options.plan_deployment = {}
             options.plan_clangd = None
             options.plan_execution = None
-            return deps, selected if actions else {}, actions, {"overrides": {"typst": "private"}}
+            return deps, selected if actions else {}, actions, {"providers": {"typst": "private"}}
 
         with patch.object(self.app, "manifest", return_value={}), \
                 patch.object(self.app, "dependency_plan", side_effect=plan), \
@@ -152,6 +153,9 @@ class PrivateInstallerTests(unittest.TestCase):
         self.assertNotIn("provider", record)
         self.assertNotIn("features", record)
         self.assertNotIn("plan", record)
+        self.assertIn("content", record)
+        self.assertNotIn("files", record)
+        self.assertFalse((self.app.RUNTIME_DATA / "tools/typst/.renorm-managed.json").exists())
         selection = json.loads((self.app.RUNTIME_DATA / "dependencies.json").read_text())
         self.assertEqual(set(selection), {"schema", "selected"})
         self.assertEqual(selection["schema"], renorm_deps.DEPENDENCY_SCHEMA_VERSION)
@@ -161,7 +165,7 @@ class PrivateInstallerTests(unittest.TestCase):
     def test_record_health_survives_provider_switch_to_shared(self):
         self.run_install(self.config)
         before = renorm_private.health(self.app, "typst")
-        self.config["dependencies"]["overrides"]["typst"] = "shared"
+        self.config["dependencies"]["providers"]["typst"] = "shared"
         renorm_config.save(self.app, self.config)
         self.assertEqual(renorm_private.health(self.app, "typst"), before)
         # Running the installer without a private action does not rewrite or
@@ -180,7 +184,7 @@ class PrivateInstallerTests(unittest.TestCase):
             removed_private_names=["typst"])
         with patch.object(self.app, "manifest", return_value={}), \
                 patch.object(self.app, "dependency_plan", return_value=(
-                    deps, {}, {}, {"overrides": {"typst": "shared"}})), \
+                    deps, {}, {}, {"providers": {"typst": "shared"}})), \
                 patch("renorm_deployment.inspect", return_value={
                     "root": str(ROOT), "owner": "checkout", "artifact": None,
                     "artifact_id": None, "registered": False}), \
@@ -198,7 +202,7 @@ class PrivateInstallerTests(unittest.TestCase):
     def test_repair_plan_is_independent_of_shared_provider(self):
         self.run_install(self.config)
         config = json.loads(json.dumps(self.config))
-        config["dependencies"]["overrides"]["typst"] = "shared"
+        config["dependencies"]["providers"]["typst"] = "shared"
         renorm_config.save(self.app, config)
         entry = self.app.RUNTIME_DATA / "tools/typst/typst"
         entry.write_text("#!/bin/sh\nprintf '%s\\n' 'changed'\n")
@@ -214,7 +218,7 @@ class PrivateInstallerTests(unittest.TestCase):
             options.plan_binding_changes = []
             options.plan_providers = {"typst": "private"}
             options.plan_clangd = None
-            return deps, selected, {"typst": ("private", None)}, {"overrides": {"typst": "shared"}}
+            return deps, selected, {"typst": ("private", None)}, {"providers": {"typst": "shared"}}
 
         with patch.object(self.app, "dependency_plan", side_effect=plan), \
                 patch.object(maintenance, "activity", return_value={
@@ -227,15 +231,15 @@ class PrivateInstallerTests(unittest.TestCase):
         self.assertEqual([item["action"] for item in plan_result["items"]],
                          ["private-redeploy"])
         self.assertEqual(plan_result["refresh_private"], [])
-        self.assertEqual(renorm_config.load(self.app, self.catalog)["dependencies"]["overrides"],
-                         {"typst": "shared"})
+        self.assertEqual(renorm_config.load(self.app, self.catalog)["dependencies"]["providers"]["typst"],
+                         "shared")
         self.assertEqual(renorm_private.health(self.app, "typst")["reason"], "corrupt")
 
 
     def test_uninstall_plan_targets_recorded_private_copy_with_shared_provider(self):
         self.run_install(self.config)
         config = json.loads(json.dumps(self.config))
-        config["dependencies"]["overrides"]["typst"] = "shared"
+        config["dependencies"]["providers"]["typst"] = "shared"
         renorm_config.save(self.app, config)
         report = maintenance.inventory(self.app, config)
         record = report["by_name"]["typst"]
@@ -254,20 +258,36 @@ class PrivateInstallerTests(unittest.TestCase):
             options.plan_binding_changes = []
             options.plan_providers = {}
             options.plan_clangd = None
-            return deps, selected, {}, {"overrides": {"typst": "shared"}}
+            return deps, selected, {}, {"providers": {"typst": "shared"}}
 
+        extra = self.app.RUNTIME_DATA / "tools/typst/extra-user-file"
+        extra.write_text("inside dedicated directory")
+        record_before = renorm_private.record_path(self.app).read_bytes()
         with patch.object(self.app, "dependency_plan", side_effect=plan), \
                 patch.object(maintenance, "activity", return_value={
                     "status": "inactive", "sessions": [], "terminals": [],
                     "workspaces": [], "unknown": False}), \
+                patch.object(self.app, "manifest", return_value={
+                    "application_owner": "checkout", "links": {}}), \
+                patch("renorm_deployment.inspect", return_value={
+                    "root": str(ROOT), "owner": "checkout", "artifact": None,
+                    "artifact_id": None, "registered": False}), \
+                patch("renorm_deployment.check_install"), \
+                patch("renorm_deployment.revision_info", return_value={
+                    "revision": "test", "version": "test", "summary": "test",
+                    "dirty": False, "provenance": "checkout"}), \
                 patch.object(self.app, "install_shell_hooks", lambda rollback, current=None: []):
             plan_result = maintenance.plan_package_uninstall(
                 self.app, "typst", config=config, installation=installation)
-        self.assertFalse(plan_result["errors"], plan_result)
-        self.assertEqual(plan_result["action"], "remove-installation")
-        self.assertEqual([item["kind"] for item in plan_result["remove"]], ["private"])
-        self.assertTrue((self.app.RUNTIME_DATA / "tools/typst/typst").is_file())
-        self.assertTrue(renorm_private.has_record(self.app, "typst"))
+            self.assertFalse(plan_result["errors"], plan_result)
+            self.assertEqual(plan_result["action"], "remove-installation")
+            self.assertEqual([item["kind"] for item in plan_result["remove"]], ["private"])
+            self.assertEqual(renorm_private.health(self.app, "typst")["reason"], "corrupt")
+            maintenance.apply_package_uninstall(self.app, plan_result)
+        self.assertFalse((self.app.RUNTIME_DATA / "tools/typst").exists())
+        self.assertFalse((self.app.RUNTIME_DATA / "tools/typst/extra-user-file").exists())
+        self.assertFalse(renorm_private.has_record(self.app, "typst"))
+        self.assertNotEqual(renorm_private.record_path(self.app).read_bytes(), record_before)
 
 
     def test_pending_record_is_never_automatically_repaired(self):
@@ -289,6 +309,62 @@ class PrivateInstallerTests(unittest.TestCase):
         self.assertEqual(renorm_private.record_path(self.app).read_bytes(), record_before)
         self.assertEqual(renorm_private.health(self.app, "typst")["status"],
                          renorm_private.PENDING)
+
+
+    def test_install_and_repair_overwrite_dedicated_directory_residual_and_mismatch(self):
+        root = renorm_private.expected_location(
+            self.app, "typst", renorm_private.BACKEND_RELEASE)
+        root.mkdir(parents=True)
+        (root / "residual-extra").write_text("unrecorded residue")
+        (root / "typst").write_text("#!/bin/sh\nexit 1\n")
+        (root / "typst").chmod(0o755)
+        self.assertEqual(renorm_private.health(self.app, "typst")["status"],
+                         renorm_private.RESIDUAL)
+        self.run_install(self.config)
+        self.assertEqual(renorm_private.health(self.app, "typst")["status"],
+                         renorm_private.HEALTHY)
+        self.assertFalse((root / "residual-extra").exists())
+        self.assertTrue(renorm_private.has_record(self.app, "typst"))
+        # A recorded but content-mismatched directory is also replaceable.
+        (root / "extra-after-record").write_text("changed content")
+        self.assertEqual(renorm_private.health(self.app, "typst")["reason"], "corrupt")
+        self.run_install(self.config)
+        self.assertEqual(renorm_private.health(self.app, "typst")["status"],
+                         renorm_private.HEALTHY)
+        self.assertFalse((root / "extra-after-record").exists())
+        self.assertTrue(renorm_private.has_record(self.app, "typst"))
+
+    def test_overall_uninstall_removes_unrecorded_private_mason_without_blocking(self):
+        import renorm_deployment
+        packages = self.app.RUNTIME_DATA / "mason/packages"
+        manual = packages / "manual-mason"
+        manual.mkdir(parents=True)
+        (manual / "manual").write_text("#!/bin/sh\nexit 0\n")
+        (manual / "manual").chmod(0o755)
+        self.app.DATA.mkdir(parents=True, exist_ok=True)
+        sockets = self.base / "run/sockets"
+        sockets.mkdir(parents=True)
+        with patch.object(maintenance, "_check_uninstall_roots", return_value=sockets), \
+                patch.object(self.app, "manifest", return_value={}), \
+                patch.object(self.app, "paths", return_value={}), \
+                patch.object(self.app, "owned_link", return_value=False), \
+                patch("renorm_deployment.inspect", return_value={
+                    "root": str(ROOT), "owner": "checkout", "artifact": None,
+                    "artifact_id": None, "registered": False}), \
+                patch.object(renorm_managed, "application_cleanup_report", return_value=[]), \
+                patch.object(maintenance, "_clean_recovery_allows_directory",
+                             return_value=True), \
+                patch.object(maintenance, "activity", return_value={
+                    "status": "inactive", "sessions": [], "terminals": [],
+                    "workspaces": [], "unknown": False}):
+            plan = maintenance.plan_uninstall(self.app)
+            self.assertEqual(plan["blockers"], [])
+            self.assertNotIn("manual_mason", plan)
+            self.assertNotIn("private", plan)
+            self.assertIn(str(self.app.DATA), {item["path"] for item in plan["items"]})
+            maintenance.apply_uninstall(self.app, plan)
+        self.assertFalse(manual.exists())
+        self.assertFalse(self.app.RUNTIME_DATA.exists())
 
 
 

@@ -664,7 +664,7 @@ def _activation(catalog, config):
                          for role in language.get("components", {})}
             for identifier, language in catalog.languages.items()
         },
-        "overrides": dict((config.get("dependencies") or {}).get("overrides") or {}),
+        "providers": dict((config.get("dependencies") or {}).get("providers") or {}),
     }
 
 

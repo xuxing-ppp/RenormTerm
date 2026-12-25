@@ -19,16 +19,14 @@ import re
 import stat
 import tempfile
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 RECORD_FILE = "private-installations.json"
-OWNER_MARKER = ".renorm-managed.json"
 BACKEND_RELEASE = "Official Release"
 BACKEND_MASON = "Mason"
 BACKENDS = (BACKEND_RELEASE, BACKEND_MASON)
 
 NOT_INSTALLED = "not-installed"
 RESIDUAL = "residual"
-OWNERSHIP_UNKNOWN = "ownership-unknown"
 HEALTHY = "healthy"
 BROKEN = "broken"
 PENDING = "pending"
@@ -62,9 +60,9 @@ def _valid_relative(value):
     return all(part not in ("", ".", "..") for part in Path(value).parts) or value == "."
 
 
-def _validate_files(files, path, name):
+def _validate_content(files, path, name):
     if not isinstance(files, dict) or not files:
-        raise _incompatible(path, f"{name} has no owned file evidence")
+        raise _incompatible(path, f"{name} has no health content evidence")
     for relative, entry in files.items():
         if not _valid_relative(relative) or not isinstance(entry, dict):
             raise _incompatible(path, f"{name} contains an invalid file entry")
@@ -89,7 +87,7 @@ def _validate_files(files, path, name):
 
 
 def _validate_record(key, record, path):
-    fields = {"dependency", "backend", "location", "version", "pin", "files", "receipt"}
+    fields = {"dependency", "backend", "location", "version", "pin", "content", "receipt"}
     if not isinstance(record, dict) or set(record) != fields:
         raise _incompatible(path, f"{key} has an invalid record shape")
     if record["dependency"] != key or record["backend"] not in BACKENDS:
@@ -100,7 +98,7 @@ def _validate_record(key, record, path):
         raise _incompatible(path, f"{key} has an invalid version")
     if not isinstance(record["pin"], str) or not record["pin"]:
         raise _incompatible(path, f"{key} has an invalid pin")
-    _validate_files(record["files"], path, key)
+    _validate_content(record["content"], path, key)
     receipt = record["receipt"]
     if record["backend"] == BACKEND_RELEASE:
         if receipt is not None:
@@ -273,19 +271,6 @@ def expected_location(app, name, backend):
     return runtime / "mason/packages" / name
 
 
-def _marker_content(name, backend):
-    return (json.dumps({"dependency": name, "backend": backend}, sort_keys=True) + "\n").encode()
-
-
-def mark_owned(root, name, backend):
-    root = Path(root)
-    marker = root / OWNER_MARKER
-    if marker.is_symlink():
-        raise RuntimeError(f"Unsafe ownership marker: {marker}")
-    marker.write_bytes(_marker_content(name, backend))
-    os.chmod(marker, 0o600)
-
-
 def _entry_for(path):
     info = path.lstat()
     mode = stat.S_IMODE(info.st_mode)
@@ -352,7 +337,7 @@ def capture(app, name, backend, source, *, version, location=None):
         "location": str(location),
         "version": str(version or "unknown"),
         "pin": pin,
-        "files": files,
+        "content": files,
         "receipt": receipt,
     }
 
@@ -380,7 +365,7 @@ def _walk_actual(root, files):
         return None, ("pending", f"cannot inspect installation root: {error}")
     mode = stat.S_IMODE(info.st_mode)
     if stat.S_ISLNK(info.st_mode):
-        return None, "ownership-unknown"
+        return None, "unsafe-path"
     if not stat.S_ISDIR(info.st_mode):
         return None, "invalid-root"
     actual["."] = {"kind": "directory", "mode": mode}
@@ -414,17 +399,6 @@ def _walk_actual(root, files):
     return actual, None
 
 
-def _marker_proves(root, name, backend):
-    marker = root / OWNER_MARKER
-    try:
-        if root.is_symlink() or not root.is_dir() or marker.is_symlink() or not marker.is_file():
-            return False
-        data = json.loads(marker.read_text())
-    except (OSError, ValueError):
-        return False
-    return isinstance(data, dict) and data.get("dependency") == name and data.get("backend") == backend
-
-
 def _classify_without_record(app, name):
     locations = []
     release, mason = _pins(app)
@@ -436,26 +410,29 @@ def _classify_without_record(app, name):
         try:
             if not os.path.lexists(location):
                 continue
-            if _marker_proves(location, name, backend):
-                return {"name": name, "status": RESIDUAL, "reason": "residual-owned",
-                        "detail": f"RenormTerm-owned {backend} files exist without a record: {location}",
-                        "installed": False, "backend": backend, "location": str(location),
-                        "version": None}
-            return {"name": name, "status": OWNERSHIP_UNKNOWN, "reason": "ownership-unknown",
-                    "detail": f"Unrecorded files exist at a Private location: {location}",
-                    "installed": False, "backend": backend, "location": str(location),
-                    "version": None}
+            unsafe = location.is_symlink() or not location.is_dir()
+            reason = "unsafe-path" if unsafe else "unrecorded-directory"
+            detail = (f"dedicated Private installation path is unsafe: {location}"
+                      if unsafe else
+                      f"unrecorded Private installation directory: {location}")
+            return {"name": name, "status": RESIDUAL, "reason": reason,
+                    "detail": detail, "installed": False, "backend": backend,
+                    "location": str(location), "version": None}
         except OSError as error:
             return {"name": name, "status": PENDING, "reason": "uninspectable",
                     "detail": f"cannot inspect {location}: {error}", "installed": False,
                     "backend": backend, "location": str(location), "version": None}
     return {"name": name, "status": NOT_INSTALLED, "reason": "no-record",
-            "detail": "no Private record and no managed files", "installed": False,
-            "backend": None, "location": None, "version": None}
+            "detail": "no Private record and no dedicated installation directory",
+            "installed": False, "backend": None, "location": None, "version": None}
 
 
 def classify(app, name, records=None):
-    """Classify one dependency from records, files and current specification."""
+    """Classify health from the record, content digests and current spec.
+
+    Ownership is the dedicated installation directory boundary. Content
+    digests are health evidence only and never gate overwrite or deletion.
+    """
     if records is None:
         records = load(app)
     record = records["installations"].get(name)
@@ -464,16 +441,20 @@ def classify(app, name, records=None):
     backend = record["backend"]
     location = Path(record["location"])
     if location != expected_location(app, name, backend):
-        return _broken(name, "ownership-unknown",
-                       f"record location is outside the managed Private location: {location}",
+        return _broken(name, "unsafe-path",
+                       f"record location is outside the dedicated Private location: {location}",
                        record)
-    actual, error = _walk_actual(location, record["files"])
+    if location.is_symlink():
+        return _broken(name, "unsafe-path",
+                       f"dedicated Private installation directory is a symlink: {location}",
+                       record)
+    actual, error = _walk_actual(location, record["content"])
     if error is not None:
         if isinstance(error, tuple) and error[0] == "pending":
             return _pending(name, error[1], record)
-        reason = "ownership-unknown" if error in ("ownership-unknown", "invalid-root") else "missing"
+        reason = "unsafe-path" if error in ("unsafe-path", "invalid-root") else "missing"
         return _broken(name, reason, f"{reason.replace('-', ' ')}: {location}", record)
-    expected = record["files"]
+    expected = record["content"]
     for relative, entry in expected.items():
         receipt_file = backend == BACKEND_MASON and relative == "mason-receipt.json"
         if relative not in actual:
@@ -481,27 +462,28 @@ def classify(app, name, records=None):
                 return _broken(name, "receipt-invalid",
                                "Mason receipt is missing", record)
             return _broken(name, "missing" if relative == "." else "incomplete",
-                           f"recorded managed file is missing: {relative}", record)
+                           f"recorded content is missing: {relative}", record)
         observed = actual[relative]
         if observed["kind"] != entry["kind"]:
-            return _broken(name, "receipt-invalid" if receipt_file else "ownership-unknown",
-                           f"managed entry changed type: {relative}", record)
+            return _broken(name, "unsafe-path" if observed["kind"] == "symlink" else "corrupt",
+                           f"installation entry changed type: {relative}", record)
         if entry["kind"] == "symlink":
             if observed.get("link") != entry.get("link"):
                 return _broken(name, "receipt-invalid" if receipt_file else "corrupt",
-                               f"managed symlink target changed: {relative}", record)
+                               f"installation symlink target changed: {relative}", record)
         elif entry["kind"] == "file":
             if (observed.get("size") != entry.get("size")
                     or observed.get("sha256") != entry.get("sha256")):
                 return _broken(name, "receipt-invalid" if receipt_file else "corrupt",
-                               f"managed file content changed: {relative}", record)
+                               f"installation content changed: {relative}", record)
         if observed.get("mode") != entry.get("mode"):
-            return _broken(name, "corrupt",
-                           f"managed entry mode changed: {relative}", record)
+            return _broken(name, "receipt-invalid" if receipt_file else "corrupt",
+                           f"installation entry mode changed: {relative}", record)
     extra = sorted(set(actual) - set(expected))
     if extra:
-        return _broken(name, "ownership-unknown",
-                       "unexpected files in Private installation: " + ", ".join(extra), record)
+        return _broken(name, "corrupt",
+                       "unexpected content in dedicated installation directory: "
+                       + ", ".join(extra), record)
     pin = current_pin(app, name, backend)
     if pin is None or record["pin"] != pin:
         return _broken(name, "pin-mismatch",
@@ -521,10 +503,10 @@ def classify(app, name, records=None):
                 or version != pin or record["pin"] != pin):
             return _broken(name, "receipt-invalid",
                            "Mason receipt source or version does not match record/spec", record)
-        if record["files"].get("mason-receipt.json", {}).get("sha256") != receipt.get("sha256"):
+        if record["content"].get("mason-receipt.json", {}).get("sha256") != receipt.get("sha256"):
             return _broken(name, "receipt-invalid", "Mason receipt digest mismatch", record)
     return {"name": name, "status": HEALTHY, "reason": "valid",
-            "detail": f"{backend} installation matches record and current specification",
+            "detail": f"{backend} installation content matches record and current specification",
             "installed": True, "backend": backend, "location": str(location),
             "version": record["version"]}
 
@@ -587,7 +569,6 @@ def records_with_changes(app, current, stage, installs=(), removed=()):
     for name in sorted(installs):
         backend, version = installs[name]
         root = Path(stage) / ("tools" if backend == BACKEND_RELEASE else "mason/packages") / name
-        mark_owned(root, name, backend)
         value = capture(app, name, backend, root, version=version)
         updated = set_record(updated, name, value)
     serialize(updated)

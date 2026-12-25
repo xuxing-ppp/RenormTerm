@@ -128,13 +128,13 @@ local function validated(kind, identifier, role)
   local value, state = config()
   if state == "missing" then return true end
   if state == "invalid" then return false end
-  if type(value.version) ~= "number" or value.version < 2 then return true end
+  if type(value.version) ~= "number" or value.version ~= 3 then return false end
   local data = validation()
   if not data then return false end
   local activation = data.activation
   if type(activation) ~= "table" then return false end
-  local overrides = (value.dependencies or {}).overrides or {}
-  if not vim.deep_equal(overrides, activation.overrides or {}) then return false end
+  local providers = (value.dependencies or {}).providers or {}
+  if not vim.deep_equal(providers, activation.providers or {}) then return false end
   if kind == "feature" then
     local applied = (activation.features or {})[identifier]
     local configured = (value.features or {})[identifier]

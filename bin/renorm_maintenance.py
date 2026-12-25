@@ -121,16 +121,16 @@ class Context:
         if name not in self._policies:
             decision = self.deps.resolve(name, self.config, probe=False)
             capabilities = self.deps.policy_capabilities(name)
-            overrides = ((self.config.get("dependencies") or {})
-                         .get("overrides") or {})
-            configured = decision["provider"]
+            providers = ((self.config.get("dependencies") or {})
+                         .get("providers") or {})
+            configured = self.deps.configured_policy(self.config, name)
             self._policies[name] = {
                 "name": name,
                 "configured": configured,
                 "provider": configured,
                 "target": (str(decision["target"])
                            if decision["target"] is not None else None),
-                "explicit": name in overrides,
+                "explicit": name in providers,
                 "supported": bool(capabilities.get(configured)),
                 "options": [value for value in ("private", "shared")
                             if capabilities.get(value)],
@@ -914,7 +914,7 @@ def _status(context, *, include_python=True):
         "configuration": {
             "path": str(renorm_config.config_path(app)),
             "source": context.config_source,
-            "preset": context.config.get("preset", "custom"),
+            "version": context.config.get("version"),
             "features": sorted(context.catalog.enabled_features(context.config)),
             "components": [f"{language}.{role}" for language, roles in sorted(
                 context.catalog.enabled_components(context.config).items())
@@ -1167,11 +1167,11 @@ def _config_changes(base, staged):
             if before != bool(after):
                 components.append({"language": identifier, "role": role,
                                    "before": before, "after": bool(after)})
-    base_overrides = (base.get("dependencies") or {}).get("overrides") or {}
-    staged_overrides = (staged.get("dependencies") or {}).get("overrides") or {}
-    for name in sorted(set(base_overrides) | set(staged_overrides)):
-        before = base_overrides.get(name)
-        after = staged_overrides.get(name)
+    base_providers = (base.get("dependencies") or {}).get("providers") or {}
+    staged_providers = (staged.get("dependencies") or {}).get("providers") or {}
+    for name in sorted(set(base_providers) | set(staged_providers)):
+        before = base_providers.get(name)
+        after = staged_providers.get(name)
         if before != after:
             policies.append({"name": name, "before": before, "after": after})
     return {"features": features, "components": components,
@@ -1679,8 +1679,6 @@ def _package_removal_paths(app, item, deps):
 
 def _validate_package_removals(app, items):
     deps = renorm_deps.Dependencies(app)
-    packages = deps.mason_receipts()
-    unknown = set(deps.mason_unknown())
     runtime = Path(app.RUNTIME_DATA)
     for item in items:
         _safe_package_name(item.get("name"))
@@ -1689,40 +1687,19 @@ def _validate_package_removals(app, items):
         for path in _package_removal_paths(app, item, deps):
             _safe_package_original(app, item, path)
         if item["kind"] == "private":
-            import renorm_private
-            state = renorm_private.health(app, item["name"])
-            if (state.get("backend") != renorm_private.BACKEND_RELEASE
-                    or state["status"] not in (renorm_private.HEALTHY,)):
-                if not (state["status"] == renorm_private.BROKEN
-                        and state["reason"] == "missing"):
-                    raise RuntimeError(
-                        f"Private installation ownership changed or is unverified: {item['name']}")
             directory = runtime / "tools" / item["name"]
-            if not directory.is_dir() or directory.is_symlink():
+            if directory.is_symlink():
                 raise RuntimeError(f"Unsafe package path: {directory}")
         elif item["kind"] == "mason":
-            import renorm_private
-            state = renorm_private.health(app, item["name"])
-            if (state.get("backend") != renorm_private.BACKEND_MASON
-                    or state["status"] not in (renorm_private.HEALTHY,)):
-                if not (state["status"] == renorm_private.BROKEN
-                        and state["reason"] == "missing"):
-                    raise RuntimeError(
-                        f"Mason package ownership changed or is unverified: {item['name']}")
             package = runtime / "mason/packages" / item["name"]
             try:
-                unsafe = (package.is_symlink() or not package.is_dir()
-                          or package.stat().st_uid != os.getuid())
+                unsafe = (package.is_symlink() or (
+                    os.path.lexists(package) and
+                    (not package.is_dir() or package.stat().st_uid != os.getuid())))
             except OSError as error:
                 raise RuntimeError(f"Unsafe Mason package path: {package}: {error}") from error
             if unsafe:
                 raise RuntimeError(f"Unsafe Mason package path: {package}")
-            current = packages.get(item["name"])
-            if item.get("receipt_sha256") is not None:
-                if current is None or current["receipt_sha256"] != item["receipt_sha256"]:
-                    raise RuntimeError(f"Mason package changed after review: {item['name']}")
-            elif item["name"] not in unknown:
-                raise RuntimeError(f"Mason package changed after review: {item['name']}")
     return deps
 
 
@@ -2414,9 +2391,6 @@ def plan_package_repair(app, names, config=None, *, install_missing=False, activ
         if pending:
             errors.append(f"{name}: installation cannot be verified right now; recheck later")
             continue
-        if state["status"] in (renorm_private.RESIDUAL, renorm_private.OWNERSHIP_UNKNOWN):
-            errors.append(f"{name}: unrecorded files are preserved; review or clean them explicitly")
-            continue
         if activate:
             decision = deps.resolve(name, context.config, probe=True, recheck=True)
             if decision["status"] != "compatible":
@@ -2437,17 +2411,14 @@ def plan_package_repair(app, names, config=None, *, install_missing=False, activ
             continue
         if name in deps.mason:
             if not recorded:
-                if state["status"] != renorm_private.NOT_INSTALLED:
-                    errors.append(f"{name}: installation ownership is unverified")
-                    continue
-                if not install_missing:
-                    errors.append(f"{name}: not installed; explicit Install is required")
-                    continue
                 if not deps.policy_supported(name, "private"):
                     errors.append(f"{name}: no Private installation backend is available")
                     continue
-                items.append({"name": name, "action": "mason-install",
-                              "reason": "not installed"})
+                items.append({"name": name,
+                              "action": "mason-reinstall" if state["status"] == renorm_private.RESIDUAL else "mason-install",
+                              "reason": ("replace unrecorded dedicated directory"
+                                         if state["status"] == renorm_private.RESIDUAL
+                                         else "not installed")})
                 continue
             if backend != renorm_private.BACKEND_MASON:
                 errors.append(f"{name}: recorded installation is not a Mason package")
@@ -2461,24 +2432,21 @@ def plan_package_repair(app, names, config=None, *, install_missing=False, activ
             if not broken:
                 errors.append(f"{name}: installation cannot be verified right now; recheck later")
                 continue
-            if install_missing:
-                errors.append(f"{name}: the package already has a record; use Repair")
+            if state["reason"] == "unsafe-path":
+                errors.append(f"{name}: unsafe dedicated installation path: {state['detail']}")
                 continue
             items.append({"name": name, "action": "mason-reinstall",
                           "reason": state["detail"]})
         elif name in deps.releases:
             if not recorded:
-                if state["status"] != renorm_private.NOT_INSTALLED:
-                    errors.append(f"{name}: installation ownership is unverified")
-                    continue
-                if not install_missing:
-                    errors.append(f"{name}: not installed; explicit Install is required")
-                    continue
                 if not deps.policy_supported(name, "private"):
                     errors.append(f"{name}: no Private installation backend is available")
                     continue
-                items.append({"name": name, "action": "private-install",
-                              "reason": "not installed"})
+                items.append({"name": name,
+                              "action": "private-redeploy" if state["status"] == renorm_private.RESIDUAL else "private-install",
+                              "reason": ("replace unrecorded dedicated directory"
+                                         if state["status"] == renorm_private.RESIDUAL
+                                         else "not installed")})
                 continue
             if backend != renorm_private.BACKEND_RELEASE:
                 errors.append(f"{name}: recorded installation is not an Official Release")
@@ -2492,12 +2460,10 @@ def plan_package_repair(app, names, config=None, *, install_missing=False, activ
             if not broken:
                 errors.append(f"{name}: installation cannot be verified right now; recheck later")
                 continue
-            if install_missing:
-                errors.append(f"{name}: the package already has a record; use Repair")
+            if state["reason"] == "unsafe-path":
+                errors.append(f"{name}: unsafe dedicated installation path: {state['detail']}")
                 continue
             if state["reason"] == "missing":
-                # A recorded missing release is repaired by the same
-                # transaction; intent stays recorded throughout preparation.
                 refresh_private.append(name)
             items.append({"name": name, "action": "private-redeploy",
                           "reason": state["detail"]})
@@ -2609,7 +2575,7 @@ def print_package_repair(plan):
 
 def print_status(report):
     configuration = report["configuration"]
-    print(f"Configuration: {configuration['path']} | preset {configuration['preset']}"
+    print(f"Configuration: {configuration['path']} | version {configuration.get('version')}"
           f" | {configuration['source']}")
     print("Features:", ", ".join(configuration["features"]) or "none")
     if configuration["components"]:
@@ -3403,16 +3369,6 @@ USER_CONFIG_NAMES = {
 GENERATED_CONFIG_NAMES = {"settings.lock"}
 
 
-def _unowned_uninstall_mason(deps):
-    directory = deps.app.RUNTIME_DATA / "mason/packages"
-    try:
-        names = sorted(entry.name for entry in directory.iterdir())
-    except FileNotFoundError:
-        return []
-    packages = deps.mason_receipts()
-    return [name for name in names if not deps.mason_owned(name, packages)]
-
-
 def _prune_application_store(app):
     """Remove only empty, user-owned application directories left by uninstall."""
     versions = renorm_managed.store(app) / "versions"
@@ -3489,7 +3445,6 @@ def _check_uninstall_roots(app):
 
 def plan_uninstall(app, keep_config=False):
     sockets = _check_uninstall_roots(app)
-    deps = renorm_deps.Dependencies(app)
     current = app.manifest() if hasattr(app, "manifest") else {}
     deployment = renorm_deployment.inspect(app, current)
     if current and not deployment["registered"]:
@@ -3525,22 +3480,14 @@ def plan_uninstall(app, keep_config=False):
         for item in items
     ):
         raise RuntimeError("Uninstall paths overlap the application directory")
-    removing_runtime = any(item["category"] == "runtime" for item in items)
-    private = sorted(deps.private_tools()) if removing_runtime else []
-    manual_mason = _unowned_uninstall_mason(deps) if removing_runtime else []
     blockers = _uninstall_blockers(app) if current or items else []
-    if manual_mason:
-        blockers.append(
-            "Manual or unverified Mason packages would be removed with the runtime: "
-            + ", ".join(manual_mason) + ". Remove them outside RenormTerm first")
     hooks = app.shell_hook_records(current) if hasattr(app, "shell_hook_records") else []
     hook_actions = (app.shell_hook_removal_plan(hooks)
                     if hasattr(app, "shell_hook_removal_plan") else [])
     return _json({
         "kind": "uninstall", "registered": bool(current),
         "keep_config": bool(keep_config), "items": items,
-        "blockers": blockers, "private": private,
-        "manual_mason": manual_mason, "shell_hooks": hooks,
+        "blockers": blockers, "shell_hooks": hooks,
         "shell_hook_actions": hook_actions,
     })
 
@@ -3562,33 +3509,19 @@ def print_uninstall(plan, dry_run=True):
             print(f"Remove {label}")
         else:
             print(f"Keep {label} ({action['reason']})")
-    if plan.get("private"):
-        print("Private releases removed with the runtime: "
-              + ", ".join(plan["private"]))
-    if plan.get("manual_mason"):
-        print("Manual or unverified Mason packages block runtime removal: "
-              + ", ".join(plan["manual_mason"])
-              + " (remove them outside RenormTerm first)")
     if plan.get("blockers"):
         print("Uninstall blocked: " + "; ".join(plan["blockers"]))
 
 
 def apply_uninstall(app, plan, dry_run=False):
     _check_uninstall_roots(app)
-    deps = renorm_deps.Dependencies(app)
     if plan["blockers"]:
         raise RuntimeError("; ".join(plan["blockers"]))
     if renorm_managed.pending(app):
         raise RuntimeError("Recover the interrupted application activation before uninstalling")
-    removing_runtime = any(item["category"] == "runtime" for item in plan["items"])
 
     def verify():
         messages = _uninstall_blockers(app)
-        if removing_runtime:
-            manual_mason = _unowned_uninstall_mason(deps)
-            if manual_mason:
-                messages.append("Manual or unverified Mason packages changed after review: "
-                                + ", ".join(manual_mason))
         if messages:
             raise RuntimeError("; ".join(messages))
 

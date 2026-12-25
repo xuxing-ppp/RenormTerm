@@ -23,7 +23,7 @@ import renorm_platform as host
 from renorm_config import Catalog
 from renorm_test import Frontend
 
-DEPENDENCY_SCHEMA_VERSION = 4
+DEPENDENCY_SCHEMA_VERSION = 5
 
 
 def platform_tools(names):
@@ -696,9 +696,14 @@ class Dependencies:
                 f"{detail}; fix, update, or remove that installation")
 
     def configured_policy(self, config, name):
-        """Return the configured policy without probing installation state."""
-        overrides = ((config or {}).get("dependencies", {}) or {}).get("overrides", {}) or {}
-        return overrides.get(name) or self.default_policy(name)
+        """Return the explicit configured Provider; never derive a default."""
+        providers = ((config or {}).get("dependencies", {}) or {}).get("providers")
+        if not isinstance(providers, dict) or name not in providers:
+            raise RuntimeError(f"Configuration has no explicit Provider for {name}")
+        policy = providers[name]
+        if policy not in ("shared", "private"):
+            raise RuntimeError(f"Unknown Provider for {name}: {policy!r}")
+        return policy
 
     def previous_target(self, name):
         """Return evidence for the wrapper's current execution target, if any."""
@@ -762,11 +767,6 @@ class Dependencies:
             "mason": mason,
         }
 
-    def default_policy(self, name):
-        if name in self.releases or name in self.mason:
-            return "private"
-        return "shared"
-
     def policy_supported(self, name, policy):
         """Return whether the platform/backend allows a policy, installed or not."""
         if policy == "private":
@@ -776,16 +776,7 @@ class Dependencies:
         return False
 
     def normalized_config(self, config):
-        """Validate overrides, including explicit policies equal to the default."""
-        overrides = (config.get("dependencies") or {}).get("overrides") or {}
-        result = {}
-        for name, policy in overrides.items():
-            if not self.policy_supported(name, policy):
-                raise RuntimeError(f"{name}: the {policy} policy is not supported")
-            result[name] = policy
-        normalized = dict(config)
-        normalized["dependencies"] = {"overrides": result}
-        return normalized
+        return self.catalog.normalized(config)
 
     def mason_provider(self, name, policy):
         """Plan one Mason tool using its configured provider.
@@ -1268,7 +1259,9 @@ class Dependencies:
         policies = policies or {}
         selected = {}
         for name in (self.names if names is None else names):
-            policy = policies.get(name) or self.default_policy(name)
+            if name not in policies:
+                raise RuntimeError(f"Configuration has no explicit Provider for {name}")
+            policy = policies[name]
             decision = self.resolve(name, policy=policy, probe=True,
                                     recheck=full, exclude=exclude)
             if not quiet:

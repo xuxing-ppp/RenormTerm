@@ -819,11 +819,10 @@ def config_dependency_scope(deps, config, saved, mason_selection, extra=()):
     if base is None:
         return None
     scope = set(extra)
-    old_overrides = base["dependencies"]["overrides"]
-    new_overrides = config["dependencies"]["overrides"]
-    scope.update(name for name in old_overrides.keys() | new_overrides.keys() if
-                 (old_overrides.get(name) or deps.default_policy(name))
-                 != (new_overrides.get(name) or deps.default_policy(name)))
+    old_providers = base["dependencies"]["providers"]
+    new_providers = config["dependencies"]["providers"]
+    scope.update(name for name in old_providers.keys() | new_providers.keys()
+                 if old_providers.get(name) != new_providers.get(name))
     universe = set(getattr(deps, "names", ())) | set(getattr(deps, "mason", {}))
     backends = deps.brew if host.DARWIN else deps.packages
     runtime = {name: set(values.get("runtime", ())) for name, values in deps.mason.items()}
@@ -839,61 +838,6 @@ def config_dependency_scope(deps, config, saved, mason_selection, extra=()):
         if affected == scope:
             return scope
         scope = affected
-
-
-def dependency_auto_policy(deps, name):
-    """Choose a first-installation provider from observed compatibility."""
-    if deps.policy_supported(name, "shared") and deps.resolve(
-            name, policy="shared", probe=True)["status"] == "compatible":
-        return "shared"
-    if deps.policy_supported(name, "private"):
-        return "private"
-    return "shared"
-
-
-def interactive_dependency_mode():
-    print("Dependency installation mode:")
-    print("  1. Auto (Recommended)")
-    print("  2. Private")
-    print("  3. Advanced")
-    while True:
-        choice = input("Mode [1]: ").strip().lower() or "1"
-        if choice in ("1", "a", "auto"):
-            return "auto"
-        if choice in ("2", "p", "private"):
-            return "private"
-        if choice in ("3", "advanced"):
-            return "advanced"
-        print("Enter 1, 2, or 3.")
-
-
-def interactive_dependency_choices(deps, names):
-    print("Advanced: press Enter to keep the Auto recommendation, or enter p/s.")
-    overrides = {}
-    for name in names:
-        recommendation = dependency_auto_policy(deps, name)
-        if name in deps.mason:
-            private = True
-            shared = deps.mason_provider(name, "shared")["provider"] == "shared"
-        else:
-            private = deps.policy_supported(name, "private")
-            shared = (deps.policy_supported(name, "shared")
-                      and deps.resolve(name, policy="shared", probe=True)["status"]
-                      == "compatible")
-        if not (private and shared):
-            continue
-        while True:
-            answer = input(f"  {name} [auto: {recommendation}]: ").strip().lower()
-            if answer in ("", "a", "auto"):
-                break
-            if answer in ("p", "private") and private:
-                overrides[name] = "private"
-                break
-            if answer in ("s", "shared") and shared:
-                overrides[name] = "shared"
-                break
-            print("  Enter p, s, or leave blank for Auto.")
-    return overrides
 
 
 def dependency_install_hint(deps, name, package, release):
@@ -912,6 +856,7 @@ def _dependency_plan(deps, options, refresh):
     if config is None:
         config = renorm_config.from_options(sys.modules[__name__], options)
         options.config_data = config
+    config = renorm_config.Catalog(sys.modules[__name__].ROOT).normalized(config)
     catalog = deps.catalog
     platform = "darwin" if host.DARWIN else "linux"
     repair_names = set(getattr(options, "repair", None) or ())
@@ -935,18 +880,19 @@ def _dependency_plan(deps, options, refresh):
             base_config = renorm_config.load(base_app, deps.catalog)
         except RuntimeError:
             base_config = None
+    install_intent = any((getattr(options, "update", False),
+                          getattr(options, "local", False),
+                          getattr(options, "repair", None),
+                          getattr(options, "preset", None),
+                          getattr(options, "runtime_only", False),
+                          getattr(options, "installation_to_remove", None),
+                          getattr(options, "prune_unused_private", False),
+                          getattr(options, "archives", None),
+                          getattr(options, "application_upgrade", False)))
     config_only = bool(
         base_config is not None
-        and renorm_config.activation_only(base_config, config)
-        and not any((getattr(options, "update", False),
-                     getattr(options, "local", False),
-                     getattr(options, "repair", None),
-                     getattr(options, "preset", None),
-                     getattr(options, "runtime_only", False),
-                     getattr(options, "installation_to_remove", None),
-                     getattr(options, "prune_unused_private", False),
-                     getattr(options, "archives", None),
-                     getattr(options, "application_upgrade", False)))
+        and config != base_config
+        and not install_intent
     )
     if config_only:
         options.config_only = True
@@ -961,30 +907,22 @@ def _dependency_plan(deps, options, refresh):
         options.plan_blockers = []
         options.plan_clangd = None
         if getattr(options, "dry_run", False):
-            print("Feature and language component changes apply to newly opened workspaces.")
-        return None, {}, {}, {"overrides": dict(
-            (config.get("dependencies") or {}).get("overrides") or {})}
-    initial = base_config is None and not saved_selected
+            print("Configuration saved; dependency changes apply to newly opened workspaces.")
+        return None, {}, {}, {"providers": dict(
+            (config.get("dependencies") or {}).get("providers") or {})}
+    initial = base_config is None
     preset = getattr(options, "preset", None)
     if preset is None and initial:
-        preset = config.get("preset", "minimal")
-        if preset not in catalog.presets:
-            preset = "minimal"
+        preset = "minimal"
+    if preset is not None and preset not in catalog.presets:
+        raise RuntimeError(f"Unknown installation preset: {preset}")
     if getattr(options, "runtime_only", False):
         required = set(catalog.runtime_tools(config, platform))
     elif preset:
         required = set(catalog.preset_tools(preset, platform))
     else:
         required = set(catalog.core)
-    old_overrides = ((base_config or {}).get("dependencies") or {}).get("overrides", {})
-    new_overrides = (config.get("dependencies") or {}).get("overrides", {})
     removed_dependencies = set(getattr(options, "removed_dependencies", ()) or ())
-    changed_policy = {
-        name for name in old_overrides.keys() | new_overrides.keys()
-        if name not in removed_dependencies
-        and (old_overrides.get(name) or deps.default_policy(name))
-        != (new_overrides.get(name) or deps.default_policy(name))
-    }
     runtime_prerequisites = set()
     pending = [name for name in repair_names if name in deps.mason]
     while pending:
@@ -995,7 +933,7 @@ def _dependency_plan(deps, options, refresh):
             runtime_prerequisites.add(name)
             if name in deps.mason:
                 pending.append(name)
-    required = ((required | repair_names | changed_policy | runtime_prerequisites)
+    required = ((required | repair_names | runtime_prerequisites)
                 - excluded_names) - removed_dependencies
     if getattr(options, "application_upgrade", False):
         required = renorm_deps.platform_tools(required)
@@ -1029,94 +967,36 @@ def _dependency_plan(deps, options, refresh):
     options.scope = scope
     options.prior_mason = prior_mason
     policy = config.get("dependencies", {})
-    configured_overrides = dict(policy.get("overrides", {}))
-    cli_overrides = dict(getattr(options, "dep", []) or [])
+    configured_providers = dict(policy.get("providers", {}))
     known = set(deps.catalog.tool_names()) | set(deps.libraries)
-    unknown = (set(configured_overrides) | set(cli_overrides)) - known
+    unknown = set(configured_providers) - known
     if unknown:
         raise RuntimeError("Unknown dependencies: " + ", ".join(sorted(unknown)))
-
-    mode = getattr(options, "dependency_mode", None)
     application_upgrade = getattr(options, "application_upgrade", False)
-    if application_upgrade and mode is not None:
-        raise RuntimeError("--dependency-mode is not supported for application-only upgrades")
-    if mode is not None and not initial:
-        raise RuntimeError("Bulk dependency modes apply only to a first installation; "
-                           "use --dep NAME=shared|private for an established installation")
-
-    def auto_policy(name):
-        return dependency_auto_policy(deps, name)
-
-    def mode_policy(name):
-        private = deps.policy_supported(name, "private")
-        shared = deps.policy_supported(name, "shared")
-        if mode in (None, "auto", "advanced"):
-            return auto_policy(name)
-        if mode == "private":
-            if private:
-                return "private"
-            if shared:
-                return "shared"
-            raise RuntimeError(f"{name}: no supported dependency provider is available")
-        raise RuntimeError(f"Unknown dependency mode: {mode}")
-
-    interactive = (initial
-                   and not getattr(options, "dry_run", False)
-                   and not getattr(options, "manager_apply", False)
-                   and not getattr(options, "update", False)
-                   and not getattr(options, "local", False)
-                   and not getattr(options, "yes", False)
-                   and sys.stdin.isatty() and not cli_overrides)
-    if interactive:
-        names = sorted(set(required_names) | set(mason_names))
-        if mode is None:
-            mode = interactive_dependency_mode()
-        if mode == "advanced":
-            cli_overrides.update(interactive_dependency_choices(deps, names))
-
-    saved_overrides = dict(configured_overrides)
-    saved_overrides.update(cli_overrides)
-    overrides = dict(saved_overrides)
+    overrides = dict(configured_providers)
     # Explicit Private maintenance targets keep their recorded backend even
-    # when the user's configured Provider is Shared.  The saved configuration
-    # is never changed by these operations.
+    # when the configured Provider is Shared. Configuration is not changed.
     for name in getattr(options, "private_repair_targets", ()) or ():
         overrides[name] = "private"
-    for name in sorted(set(required_names) | set(mason_names)):
-        if name in overrides:
-            continue
-        if initial and mode is not None:
-            overrides[name] = mode_policy(name)
-        elif base_config is None:
-            overrides[name] = auto_policy(name)
-        else:
-            overrides[name] = deps.default_policy(name)
-        # First-install provisioning records only the concrete non-default
-        # choices needed to keep its selected provider. Explicit user
-        # overrides above are always saved, including values equal to default.
-        if (base_config is None
-                and overrides[name] != deps.default_policy(name)):
-            saved_overrides[name] = overrides[name]
-    # A newly selected Shared provider must already have a compatible leading
-    # installation, including for an unused package. An unchanged Shared
-    # selection is allowed to remain pending.
+    base_providers = ((base_config or {}).get("dependencies") or {}).get("providers") or {}
+    planned_provider_names = set(required_names) | set(mason_names)
     for name, provider in sorted(overrides.items()):
-        base_provider = (deps.configured_policy(base_config, name)
-                         if base_config is not None
-                         else deps.default_policy(name))
-        if provider != "shared" or base_provider == "shared":
+        if name not in planned_provider_names:
+            continue
+        if provider != "shared" or base_providers.get(name) == "shared":
             continue
         decision = deps.resolve(name, policy="shared", probe=True)
         if decision["status"] != "compatible":
             raise RuntimeError(
                 f"{name}: choose a compatible Shared installation before switching; "
                 + decision["error"])
-    config["dependencies"] = {"overrides": saved_overrides}
     options.config_data = config
     stable = bool(options.update or options.local)
 
     def tool_policy(name):
-        return overrides.get(name) or deps.default_policy(name)
+        if name in overrides:
+            return overrides[name]
+        raise RuntimeError(f"Configuration has no explicit Provider for {name}")
 
     providers = {}
     if mason_names:
@@ -1193,7 +1073,7 @@ def _dependency_plan(deps, options, refresh):
     features = sorted(catalog.enabled_features(config))
     components = [f"{language}.{role}" for language, roles in sorted(
         catalog.enabled_components(config).items()) for role in sorted(roles)]
-    print(f"Configuration: {config.get('preset', 'custom')}"
+    print(f"Configuration: version {config.get('version')}"
           + (f" | Features: {', '.join(features)}" if features else " | No optional features")
           + (f" | Components: {', '.join(components)}" if components else ""))
     reused = sorted(name for name, path in selected.items()
@@ -1354,7 +1234,7 @@ def _dependency_plan(deps, options, refresh):
                          if method in ("private", "mason"))
     missing_shared = [name for name in planned_names
                       if overrides.get(name) == "shared" and not planned_selected(name)]
-    print("Dependency plan:", mode or "preserve")
+    print("Dependency plan:")
     if reused_shared:
         print("  Reused Shared: " + ", ".join(reused_shared))
     if reused_private:
@@ -1397,9 +1277,6 @@ def _dependency_plan(deps, options, refresh):
         retained = sorted(removed_dependencies - removed_private - removed_mason)
         if retained:
             print("Clean obsolete dependency references and records: " + ", ".join(retained))
-        removed_overrides = sorted(set(getattr(options, "removed_overrides", ()) or ()))
-        if removed_overrides:
-            print("Remove obsolete provider overrides: " + ", ".join(removed_overrides))
     if getattr(options, "prune_unused_private", False) and not (options.update or options.local):
         options.prune_private = unused_private
         options.prune_mason = unused_mason
@@ -1455,7 +1332,7 @@ def _dependency_plan(deps, options, refresh):
             "prune_private": getattr(options, "prune_private", []),
             "prune_mason": getattr(options, "prune_mason", []),
             "prune_identity": prune_identities(deps, options),
-            "policy": {"overrides": saved_overrides},
+            "policy": {"providers": dict(configured_providers)},
             "pins": review_pins(deps, actions),
             "selection": saved,
             "repair": runtime_repairs(
@@ -1480,18 +1357,13 @@ def _dependency_plan(deps, options, refresh):
             if state["status"] == renorm_private.PENDING:
                 raise RuntimeError(
                     f"{name}: installation cannot be verified right now; recheck later")
-            if state["status"] in (renorm_private.RESIDUAL,
-                                   renorm_private.OWNERSHIP_UNKNOWN):
-                raise RuntimeError(
-                    f"{name}: unrecorded files are preserved; review or clean them explicitly")
             if state["status"] == renorm_private.HEALTHY and getattr(options, "update", False):
                 raise RuntimeError(f"{name}: the package is already installed")
     if options.dry_run:
-        return deps, selected, actions, {"overrides": saved_overrides}
+        return deps, selected, actions, {"providers": dict(configured_providers)}
     if blockers:
         raise RuntimeError("Dependencies need attention: " + "; ".join(blockers))
     explicit = bool(getattr(options, "yes", False) or getattr(options, "dep", None)
-                    or getattr(options, "dependency_mode", None)
                     or getattr(options, "preset", None) or getattr(options, "feature", None)
                     or getattr(options, "language", None) or getattr(options, "component", None)
                     or getattr(options, "repair", None))
@@ -1507,7 +1379,7 @@ def _dependency_plan(deps, options, refresh):
             import ctypes
             ctypes.CDLL(library)
             selected.pop(package, None)
-    return deps, selected, actions, {"overrides": saved_overrides}
+    return deps, selected, actions, {"providers": dict(configured_providers)}
 
 def prune_identities(deps, options):
     result = {}
@@ -2151,8 +2023,8 @@ def feature_enabled(identifier):
     if status is None:
         return True
     activation = status.get("activation") or {}
-    if (activation.get("overrides") or {}) != (
-            (config.get("dependencies") or {}).get("overrides") or {}):
+    if (activation.get("providers") or {}) != (
+            (config.get("dependencies") or {}).get("providers") or {}):
         return False
     applied = (activation.get("features") or {}).get(identifier)
     configured = (config.get("features") or {}).get(identifier, True)
@@ -2467,7 +2339,7 @@ def _doctor(context, full, validation=None):
             print(f"{name}: configured entry is invalid ({path}); reinstall to use the alternative")
             missing.add(name)
     print("Configuration:", renorm_config.config_path(sys.modules[__name__]),
-          f"| preset {config.get('preset', 'custom')} | {source}")
+          f"| version {config.get('version')} | {source}")
     runtime = renorm_maintenance.python_status(context.app, config)
     if runtime.get("effective"):
         effective = runtime["effective"]
@@ -2871,11 +2743,6 @@ def main():
                                 help="enable or disable a language component such as python:lsp=on")
             parser.add_argument("--dep", action="append", default=[], type=dependency_override,
                                 metavar="NAME=shared|private")
-            parser.add_argument("--dependency-mode",
-                                choices=("auto", "private", "advanced"),
-                                help="dependency planning mode for installation "
-                                     "(auto: reuse compatible Shared, else Private; "
-                                     "private: prefer Private; advanced: Auto with --dep adjustments)")
             parser.add_argument("--local", action="store_true", help="Use already prepared dependencies")
             parser.add_argument("--archives", type=Path, metavar="DIR", help="Use matching, checksum-verified private release archives from DIR")
             parser.add_argument("--pilot", action="store_true",

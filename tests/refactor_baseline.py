@@ -29,6 +29,7 @@ ROOT = isolation.ROOT
 SUITES = (
     "activity",
     "configuration",
+    "configuration-v3",
     "dependencies",
     "distribution",
     "maintenance",

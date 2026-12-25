@@ -26,7 +26,7 @@ import refactor_isolation as isolation
 
 ROOT = isolation.ROOT
 sys.path.insert(0, str(ROOT / "bin"))
-ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6})
+ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6, 7})
 
 
 @dataclass(frozen=True)
@@ -468,7 +468,6 @@ def _provider_probe(selected, shared_compatible, private_healthy):
             import renorm_private
             _tool(private, compatible=True)
             root = app.RUNTIME_DATA / "tools/rg"
-            renorm_private.mark_owned(root, "rg", renorm_private.BACKEND_RELEASE)
             records = renorm_private.load(app)
             record = renorm_private.capture(
                 app, "rg", renorm_private.BACKEND_RELEASE, root, version="rg 16.0.0")
@@ -587,7 +586,8 @@ def _config_probe(case):
             f"version={normalized.get('version')}, providers={len(normalized.get('dependencies', {}).get('providers', {}))}",
         )
     if case == "missing-provider":
-        sample = {"version": 2, "dependencies": {"overrides": {}}}
+        sample = _v3_sample()
+        sample["dependencies"]["providers"].pop(next(iter(sample["dependencies"]["providers"])))
         try:
             normalized = catalog.normalized(sample)
         except RuntimeError as error:
@@ -597,7 +597,8 @@ def _config_probe(case):
             f"accepted incomplete dependencies {normalized['dependencies']}; resolver derives the default",
         )
     if case == "unknown-field":
-        sample = {"version": 2, "unknown_field": True}
+        sample = _v3_sample()
+        sample["unknown_field"] = True
         try:
             normalized = catalog.normalized(sample)
         except RuntimeError as error:
@@ -607,10 +608,8 @@ def _config_probe(case):
             f"accepted unknown top-level field (normalized keys: {sorted(normalized)})",
         )
     if case == "unknown-dependency":
-        sample = {
-            "version": 2,
-            "dependencies": {"overrides": {"not-in-catalog": "shared"}},
-        }
+        sample = _v3_sample()
+        sample["dependencies"]["providers"]["not-in-catalog"] = "shared"
         try:
             catalog.normalized(sample)
         except RuntimeError as error:
@@ -679,6 +678,126 @@ def _config_probe(case):
             return False, "explicit false value was not preserved"
         return True, f"{feature}=false and {language}.{role}=false preserved"
     raise RuntimeError(f"unknown configuration probe: {case}")
+
+
+def _config_activity_probe():
+    import renorm_config
+    import renorm_maintenance
+    import renorm_manager
+    import renorm_python
+
+    with TemporaryDirectory(prefix="rt-contract-config-active-") as folder:
+        app = fake_app(Path(folder) / "app")
+        catalog = renorm_config.Catalog(ROOT)
+        base = catalog.default_config()
+        renorm_config.save(app, base)
+        before = renorm_config.snapshot(app)
+        changed = json.loads(json.dumps(base))
+        changed["features"][next(iter(changed["features"]))] = False
+        plan = renorm_manager.config_plan(app, changed)
+        plan.update({"config": changed,
+                     "base": renorm_manager.snapshot_digest(renorm_config.snapshot(app))})
+        active = {"status": "active", "sessions": ["rt-active"], "terminals": [],
+                  "workspaces": [{"session": "rt-active", "path": "/tmp/rt-active"}],
+                  "unknown": False}
+        with patch.object(renorm_maintenance, "activity", return_value=active):
+            try:
+                renorm_manager.apply_config_plan(app, plan)
+            except RuntimeError as error:
+                assert "Close running" in str(error), error
+            else:
+                raise AssertionError("active runtime allowed configuration apply")
+            try:
+                renorm_maintenance.set_python(app, "auto")
+            except RuntimeError as error:
+                assert "Close running" in str(error), error
+            else:
+                raise AssertionError("active runtime allowed Python configuration write")
+        assert renorm_config.snapshot(app) == before
+        return True, "active runtime blocks Feature, Provider and Python writes before saving"
+
+
+def _config_feature_probe():
+    import renorm_config
+    import renorm_maintenance
+    import renorm_manager
+    import renorm_private
+
+    with TemporaryDirectory(prefix="rt-contract-feature-config-") as folder:
+        app = fake_app(Path(folder) / "app")
+        catalog = renorm_config.Catalog(ROOT)
+        base = catalog.default_config()
+        renorm_config.save(app, base)
+        renorm_private.save(app, renorm_private.empty())
+        record_before = renorm_private.record_path(app).read_bytes()
+        changed = json.loads(json.dumps(base))
+        feature = next(iter(changed["features"]))
+        changed["features"][feature] = not changed["features"][feature]
+        inactive = {"status": "inactive", "sessions": [], "terminals": [],
+                    "workspaces": [], "unknown": False}
+        plan = renorm_manager.config_plan(app, changed)
+        plan.update({"config": changed,
+                     "base": renorm_manager.snapshot_digest(renorm_config.snapshot(app))})
+        with patch.object(renorm_maintenance, "activity", return_value=inactive), \
+                patch.object(renorm_maintenance, "install",
+                             side_effect=AssertionError("Feature change attempted package installation")):
+            renorm_manager.apply_config_plan(app, plan)
+        saved = renorm_config.load(app, catalog)
+        assert saved["features"][feature] == changed["features"][feature]
+        assert saved["dependencies"] == base["dependencies"]
+        assert saved["python"] == base["python"]
+        assert renorm_private.record_path(app).read_bytes() == record_before
+        return True, "Feature change saved configuration only; Providers, Python and installations untouched"
+
+
+def _config_provider_probe():
+    import renorm_config
+    import renorm_deps
+    import renorm_maintenance
+    import renorm_manager
+    import renorm_private
+
+    with TemporaryDirectory(prefix="rt-contract-provider-config-") as folder:
+        app = fake_app(Path(folder) / "app")
+        catalog = renorm_config.Catalog(ROOT)
+        base = _v3_sample()
+        base["dependencies"]["providers"]["typst"] = "private"
+        renorm_config.save(app, base)
+        renorm_private.save(app, renorm_private.empty())
+        runtime_selection = app.RUNTIME_DATA / "dependencies.json"
+        runtime_selection.write_text(json.dumps({
+            "schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
+            "selected": {"typst": "tools/typst/typst"}}))
+        commands = app.RUNTIME_DATA / "commands"
+        commands.mkdir(parents=True, exist_ok=True)
+        wrapper = commands / "typst"
+        wrapper.write_text("#!/bin/sh\nexit 0\n")
+        wrapper.chmod(0o755)
+        record_before = renorm_private.record_path(app).read_bytes()
+        selection_before = runtime_selection.read_bytes()
+        wrapper_before = wrapper.read_bytes()
+        changed = json.loads(json.dumps(base))
+        changed["dependencies"]["providers"]["typst"] = "shared"
+        changed["features"][next(iter(changed["features"]))] = False
+        changed["python"] = {"mode": "auto", "path": None}
+        inactive = {"status": "inactive", "sessions": [], "terminals": [],
+                    "workspaces": [], "unknown": False}
+        plan = renorm_manager.config_plan(app, changed)
+        plan.update({"config": changed,
+                     "base": renorm_manager.snapshot_digest(renorm_config.snapshot(app))})
+        with patch.object(renorm_maintenance, "activity", return_value=inactive), \
+                patch.object(renorm_maintenance, "install",
+                             side_effect=AssertionError("Provider change attempted package installation")):
+            renorm_manager.apply_config_plan(app, plan)
+        saved = renorm_config.load(app, catalog)
+        assert saved == catalog.normalized(changed)
+        assert saved["dependencies"]["providers"]["typst"] == "shared"
+        assert saved["features"] == changed["features"]
+        assert saved["python"] == base["python"]
+        assert renorm_private.record_path(app).read_bytes() == record_before
+        assert runtime_selection.read_bytes() == selection_before
+        assert wrapper.read_bytes() == wrapper_before
+        return True, "Provider/Feature change saved complete v3 configuration only; install, records and bindings untouched"
 
 
 def _lock_exclusive_probe():
@@ -2018,7 +2137,6 @@ def _private_record_probe(case):
         def release(recorded=True):
             root = private.expected_location(app, "typst", private.BACKEND_RELEASE)
             tool(root / "typst")
-            private.mark_owned(root, "typst", private.BACKEND_RELEASE)
             if recorded:
                 records = private.load(app)
                 value = private.capture(app, "typst", private.BACKEND_RELEASE, root,
@@ -2036,7 +2154,7 @@ def _private_record_probe(case):
             state = private.health(app, "typst")
             assert state["status"] == private.RESIDUAL, state
             assert not state["installed"] and str(root) in state["detail"]
-            return True, "owned files without record: residual, not installed"
+            return True, "dedicated directory without record: residual, not installed"
         if case == "healthy":
             release()
             state = private.health(app, "typst")
@@ -2069,10 +2187,13 @@ def _private_record_probe(case):
         if case == "provider":
             release()
             before = private.health(app, "typst")
+            import renorm_config
+            catalog = renorm_config.Catalog(ROOT)
+            config = catalog.default_config()
+            config["features"]["pdf_preview"] = False
+            config["dependencies"]["providers"]["typst"] = "shared"
             (app.CONFIG / "config.json").parent.mkdir(parents=True, exist_ok=True)
-            (app.CONFIG / "config.json").write_text(json.dumps({
-                "version": 2, "features": {"pdf_preview": False},
-                "dependencies": {"overrides": {"typst": "shared"}}}))
+            (app.CONFIG / "config.json").write_text(json.dumps(config))
             (app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
                 "schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
                 "selected": {"typst": "/outside/shared/typst"}}))
@@ -2334,9 +2455,9 @@ def _register_contracts():
         "HEALTH-RESIDUAL-WITHOUT-RECORD",
         "§2.3, §4.1, §16.2",
         6,
-        "Managed-looking files without a record are ownership residue",
-        "No record; provable RenormTerm-managed files exist",
-        "Ownership residual, not installed; never auto-claimed; not directly Uninstalled; explicit cleanup rules only",
+        "A dedicated Private installation directory without a record is directory-owned residue",
+        "No record; the package's dedicated installation directory exists",
+        "Residual, not installed; Install or Repair may overwrite the dedicated directory and Uninstall may delete it; never treated as installed from files alone",
         evidence="Legacy Dependencies.private_tools() lists any runtime/tools/<name> directory; ownership is inferred from location/records elsewhere.",
         legacy="mismatch",
         check=lambda: _private_record_probe("residual"),
@@ -2358,7 +2479,7 @@ def _register_contracts():
         6,
         "Broken Private installation keeps its intent and evidence",
         "Record exists; file missing, corrupt, incomplete, pin changed or receipt invalid",
-        "Broken: Repair or Uninstall only; Install cannot overwrite the record; Clean cannot delete it",
+        "Broken health only: Repair may overwrite the dedicated directory contents and Uninstall may delete it; Install does not overwrite a healthy record; Clean cannot delete it",
         evidence="Legacy classifies through several validation/probe/integrity paths and repair can reinstall missing selections; no install-record health model exists.",
         legacy="mismatch",
         check=lambda: _private_record_probe("broken"),
@@ -2411,7 +2532,7 @@ def _register_contracts():
         10,
         "Uninstall removes only the specified installation and never cascades",
         "Target installation has dependencies or dependents; another Private installation exists",
-        "Remove target files and record only; leave other installations, Provider and Feature unchanged",
+        "Delete the target's complete dedicated installation directory including extra files and unrecorded residue, plus record and entry; leave other installations, Provider and Feature unchanged",
         evidence="Legacy tests explicitly codify cascading optional-runtime removal and disabling/reporting real dependents: test_optional_runtime_uninstall_cascades_to_real_dependents, test_owned_optional_runtime_uninstall_removes_transitive_packages, test_manual_mason_uninstall_requires_explicit_plan_and_disables_components.",
         legacy="mismatch",
     )
@@ -2419,10 +2540,10 @@ def _register_contracts():
         "OP-UNINSTALL-PRESERVE-UNSAFE",
         "§4.1, §13, §16.2",
         10,
-        "Uninstall preserves files whose ownership is unproven",
-        "Unknown Mason package, symlink escape, replaced file or ownership mismatch",
-        "Refuse deletion of unproven files, preserve evidence and report; do not cascade to unrelated data",
-        evidence="Baseline ownership guards are already covered by maintenance/distribution tests (e.g. replaced/unverified private assets and manual Mason packages are preserved).",
+        "Uninstall owns the dedicated directory boundary and preserves path safety",
+        "Extra or replaced files inside the package's dedicated directory; unsafe symlink or path escape; Shared/user files outside the directory",
+        "Delete complete dedicated directory including extra/residual content; refuse unsafe symlink or escaping deletion; never touch external Shared or user files outside the boundary",
+        evidence="Simplified directory ownership deletes complete dedicated Private directories while retaining path-boundary and symlink safety; legacy file-level ownership padding is removed in this step.",
         legacy="conforms",
     )
     add(
@@ -2440,8 +2561,8 @@ def _register_contracts():
         "§7.5, §12, §16.2",
         12,
         "Clean removes only provably disposable resources or explicitly selected owned residue",
-        "Caches, temporary conversions, stale staging, obsolete verified artifacts, explicit RenormTerm-owned residue",
-        "Delete eligible items; never infer installation intent from Provider, Feature or use; never delete recorded installations or external Shared",
+        "Caches, temporary conversions, stale staging, obsolete verified artifacts, explicit unrecorded residue in a Private dedicated directory",
+        "Delete eligible items by resource rules and directory boundary; never infer installation intent from Provider, Feature or use; never delete recorded installations, external Shared or user files outside the dedicated directory",
         evidence="Legacy Clean already protects active consumers, ownership and pending transactions, but classifies Private copies as unused using provider/requirements.",
         legacy="partial",
     )
@@ -2476,6 +2597,7 @@ def _register_contracts():
         "Reject before saving; read-only review remains possible; no install is attempted",
         evidence="Existing tests/manager.py::test_feature_only_review_and_apply_ignore_an_unrelated_stale_binding patches activity to fail if called, and CLI renorm manage python --set only takes the maintenance lock without an activity check. Both permit configuration writes without the target idle gate.",
         legacy="mismatch",
+        check=_config_activity_probe,
     )
     add(
         "ACT-PROVIDER-CHANGE-CONFIG-ONLY",
@@ -2486,6 +2608,7 @@ def _register_contracts():
         "No install, repair, uninstall, binding switch or target re-selection; warning severity derived from target role; confirmed unavailable save allowed",
         evidence="Existing tests show legacy Manager applies provider changes through install planning and rewrites runtime selected/wrappers or refreshes pins (test_manager_review_apply_private_to_shared_keeps_external_and_private_copy, test_manager_review_apply_shared_to_private_reuses_current_pin_private, test_manager_review_apply_refreshes_stale_private_pin_during_provider_switch).",
         legacy="mismatch",
+        check=_config_provider_probe,
     )
     add(
         "ACT-INSTALL-BLOCKED",
@@ -2547,6 +2670,7 @@ def _register_contracts():
         "Save configuration only; missing optional dependency remains legitimately unavailable",
         evidence="Baseline tests test_feature_activation_does_not_change_provisioning and test_feature_only_apply_does_not_provision_dependencies passed for covered feature-only toggles.",
         legacy="conforms",
+        check=_config_feature_probe,
     )
 
     add(
@@ -2657,7 +2781,7 @@ def _register_contracts():
         "Upgrade maintains every Private installation record",
         "Recorded Private installation whose Provider is Shared, Feature is Off, plan does not reference it, or no longer selected",
         "Include in maintenance; refresh when pin changes or content broken; healthy unchanged-pin copy may be reused as internal optimization",
-        evidence="Legacy Upgrade reconciles selected runtime/policy/feature-derived dependency sets and old ownership evidence rather than an independent complete Private record set.",
+        evidence="Legacy Upgrade reads old runtime/state selection and per-file ownership rather than dedicated directory records; Upgrade remains withdrawn until step 11.",
         legacy="mismatch",
     )
     add(
@@ -2684,10 +2808,10 @@ def _register_contracts():
         "UPGRADE-CATALOG-REMOVED-OWNED-PRIVATE",
         "§7.3, §16.3",
         11,
-        "Catalog removal lists owned Private software and removes it atomically",
-        "Dependency removed from target Catalog; Private files ownership verified",
-        "Upgrade plan lists deletion; same transaction deletes files, Private record and obsolete Provider entry; rollback restores all on failure",
-        evidence="Legacy tests pass atomic removal of owned Private release/Mason and config/records under old schema, but Provider/install record model changes in steps 6/7/11.",
+        "Catalog removal lists Private dedicated installations and removes them atomically",
+        "Dependency removed from target Catalog; Private dedicated installation directory exists",
+        "Upgrade plan lists deletion; same transaction deletes the complete dedicated directory, Private record and obsolete Provider entry; rollback restores all on failure",
+        evidence="Legacy upgrade operates on old selection/ownership state; step 6 directory ownership and step 7 explicit Providers define the target behavior.",
         legacy="partial",
     )
     add(
@@ -2704,10 +2828,10 @@ def _register_contracts():
         "UPGRADE-CATALOG-REMOVED-UNVERIFIED-PRESERVE",
         "§7.3, §16.3",
         11,
-        "Unverifiable removed Private files are preserved and reported",
-        "Catalog removed dependency; file replaced/modified by user or ownership cannot be proven",
-        "Keep file, report retained asset, do not keep a retired/orphan installation state or claim deletion",
-        evidence="Legacy tests preserve modified/unverified Private releases (test_application_upgrade_preserves_modified_or_unverified_private_release); removal of retired/orphan state is part of step 11.",
+        "Catalog removal respects directory boundary and path safety",
+        "Catalog removed dependency with Private dedicated directory containing extra or modified content; unsafe symlink path; external Shared or user files outside",
+        "Delete complete owned dedicated directory including extra/replaced content; refuse unsafe symlink/path escape; preserve external Shared and user files outside the directory; do not keep retired/orphan state",
+        evidence="Legacy tests preserving modified files reflect old file-level ownership; step 6 directory ownership supersedes that for Private dedicated directories while retaining path/symlink safety.",
         legacy="partial",
     )
     add(
