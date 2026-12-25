@@ -344,6 +344,7 @@ class DurableInstallationTests(FirstInstallBase):
             self.release_calls.append(name)
             target.mkdir(parents=True, exist_ok=True)
             entry = target / deps.release_entry(name)
+            entry.parent.mkdir(parents=True, exist_ok=True)
             tool(entry, f"{name} 1.0")
             (target / "LICENSE").write_text("fixture license")
             return entry
@@ -394,6 +395,28 @@ class DurableInstallationTests(FirstInstallBase):
                       self.app.STATE / "execution-plan.json",
                       self.app.STATE / "validation"):
             self.assertFalse(stale.exists(), stale)
+
+    def test_preparation_uses_staged_private_nvim_interpreter(self):
+        checks = []
+
+        def editor(path, **kwargs):
+            candidate = kwargs.get("nvim")
+            checks.append((str(path), candidate, bool(candidate and Path(candidate).is_file())))
+
+        self.app.editor_check = editor
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(installer.install_first(
+                self.app, self.options(preset="minimal", yes=True,
+                                       dep=[("nvim", "private")])), 0)
+        self.assertEqual(len(checks), 1)
+        stage, candidate, existed = checks[0]
+        self.assertIn(".renorm-install-", stage)
+        self.assertTrue(candidate and candidate.startswith(stage))
+        self.assertTrue(candidate.endswith("nvim-linux-x86_64/bin/nvim")
+                        or candidate.endswith("nvim-macos-arm64/bin/nvim"), candidate)
+        self.assertTrue(existed)
+        self.assertEqual(renorm_private.health(self.app, "nvim")["status"],
+                         renorm_private.HEALTHY)
 
     def test_apply_failure_rolls_back_runtime_configuration_and_records(self):
         config_path = renorm_config.config_path(self.app)
