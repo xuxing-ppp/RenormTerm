@@ -1819,6 +1819,8 @@ def _prepare_upgrade_transaction(app, plan, journal):
                 prepared[name] = str(entry)
             if plan.get("lazy_sync") or mason_items:
                 nvim = _mason_nvim(app, plan["config"], stage, deps, prepared)
+                for item in mason_items:
+                    _remove_stage_package(app, stage, item["name"], item["backend"], deps)
                 if plan.get("lazy_sync"):
                     app.install_lazy(stage)
                     app.editor_check(

@@ -786,6 +786,96 @@ class UpgradeTests(UpgradeBase):
         self.assertTrue(Path(editor_calls[0][4]).is_file())
         self.assert_no_transaction()
 
+    def test_upgrade_reinstalls_corrupt_recorded_mason_with_same_pin(self):
+        config = renorm_config.Catalog(ROOT).default_config()
+        for name in config["dependencies"]["providers"]:
+            config["dependencies"]["providers"][name] = "shared"
+        config["dependencies"]["providers"]["nvim"] = "private"
+        old_root, old_meta = self.install_active(
+            config=config, records=[("nvim", "NVIM v0.13.0")])
+        pins = dict(line.split("@", 1) for line in
+                    (ROOT / "deps/mason.txt").read_text().splitlines()
+                    if "@" in line)
+
+        def record_mason(name, executable_name):
+            package = renorm_private.expected_location(
+                self.app, name, renorm_private.BACKEND_MASON)
+            package.mkdir(parents=True, exist_ok=True)
+            write_tool(package / executable_name, f"{name} {pins[name]}")
+            (package / "mason-receipt.json").write_text(json.dumps({
+                "source": {"id": f"pkg:github/example/{name}@{pins[name]}"}}))
+            executable = self.app.RUNTIME_DATA / "mason/bin" / executable_name
+            executable.parent.mkdir(parents=True, exist_ok=True)
+            executable.symlink_to(f"../packages/{name}/{executable_name}")
+            record = renorm_private.capture(
+                self.app, name, renorm_private.BACKEND_MASON, package,
+                version=pins[name])
+            renorm_private.save(
+                self.app, renorm_private.set_record(
+                    renorm_private.load(self.app), name, record))
+            return package
+
+        ruff_package = record_mason("ruff", "ruff")
+        record_mason("shfmt", "shfmt")
+        (ruff_package / "stale-corrupt-file").write_text("same-pin damage\n")
+        self.assertEqual(renorm_private.health(self.app, "ruff")["reason"], "corrupt")
+        self.assertEqual(renorm_private.health(self.app, "shfmt")["status"],
+                         renorm_private.HEALTHY)
+        shfmt_record = renorm_private.record(self.app, "shfmt")
+        seen = []
+
+        def editor_check(stage, *args, **kwargs):
+            self.editor_check(stage, *args, **kwargs)
+            names = list(kwargs.get("mason_names") or [])
+            if not names and kwargs.get("sync") and kwargs.get("mason_selection") is not None:
+                names = list(kwargs["mason_selection"])
+            catalog = renorm_config.Catalog(ROOT)
+            for name in names:
+                package = stage / "mason/packages" / name
+                seen.append((name, package.exists()))
+                receipt = package / "mason-receipt.json"
+                current = None
+                if receipt.is_file():
+                    try:
+                        identifier = json.loads(receipt.read_text())["source"]["id"]
+                        current = identifier.rsplit("@", 1)[1]
+                    except (OSError, TypeError, ValueError, KeyError):
+                        pass
+                # Real Mason preparation skips packages whose receipt matches the pin.
+                if current == pins[name]:
+                    continue
+                if package.exists():
+                    shutil.rmtree(package)
+                package.mkdir(parents=True, exist_ok=True)
+                executable_name = catalog.mason[name]["executable"]
+                write_tool(package / executable_name, f"reinstalled {name} {pins[name]}")
+                (package / "mason-receipt.json").write_text(json.dumps({
+                    "source": {"id": f"pkg:github/example/{name}@{pins[name]}"}}))
+                executable = stage / "mason/bin" / executable_name
+                executable.parent.mkdir(parents=True, exist_ok=True)
+                if executable.is_symlink() or executable.exists():
+                    executable.unlink()
+                executable.symlink_to(f"../packages/{name}/{executable_name}")
+
+        self.app.editor_check = editor_check
+        source, target_meta = self.target_artifact(extra={"release.txt": b"next\n"})
+        plan = managed.plan_upgrade(self.app, source, target_meta, self.options())
+        self.assertEqual(plan["blockers"], [], plan["blockers"])
+        installs = {item["name"]: item for item in plan["installations"]}
+        self.assertEqual(set(installs), {"ruff"})
+        self.assertEqual(installs["ruff"]["action"], "refresh")
+        self.assertIn("shfmt", {item["name"] for item in plan["reuse"]})
+        code, output = self.upgrade(source)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(seen, [("ruff", False)])
+        self.assertFalse((ruff_package / "stale-corrupt-file").exists())
+        self.assertEqual(renorm_private.health(self.app, "ruff")["status"],
+                         renorm_private.HEALTHY)
+        self.assertEqual(renorm_private.record(self.app, "shfmt"), shfmt_record)
+        self.assertEqual(renorm_private.health(self.app, "shfmt")["status"],
+                         renorm_private.HEALTHY)
+        self.assert_no_transaction()
+
     def test_upgrade_blocks_unavailable_shared_core_before_writes(self):
         config = renorm_config.Catalog(ROOT).default_config()
         for name in config["dependencies"]["providers"]:
