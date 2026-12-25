@@ -16,6 +16,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 import renorm_deployment as deployment
+import renorm_python
 
 PREFIX = "renormterm/"
 POPUP = "config/zellij/popup/"
@@ -36,6 +37,18 @@ def source_files(root, revision, official):
             raise RuntimeError("Resolve index conflicts before building")
         files[name] = parts[0]
     return files
+
+
+def check_python_sources(files):
+    """Development/release-time validation of shipped source compatibility."""
+    for name, (data, _mode) in files.items():
+        if name.endswith(".py"):
+            try:
+                renorm_python.validate_python_source(name, data)
+            except RuntimeError as error:
+                raise RuntimeError(
+                    "Release application source is not compatible with Python {}.{}+: {}".format(
+                        renorm_python.MINIMUM[0], renorm_python.MINIMUM[1], error)) from error
 
 
 def check_popup(files):
@@ -74,6 +87,7 @@ def build(args):
                 raise RuntimeError("bin/renorm must be executable")
         files[name] = data, mode
     check_popup(files)
+    check_python_sources(files)
     metadata = {
         "schema": 1, "version": args.version or "development", "revision": revision,
         "provenance": "official" if args.official else "local",

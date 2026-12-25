@@ -426,12 +426,15 @@ shortcut was not installed.
 
 Use Apple Silicon with the Xcode Command Line Tools for native builds. The
 thin launcher discovers system, PATH, Homebrew, uv and Conda/Miniforge
-interpreters and validates their standard library, curses, unpacking and
-application syntax before loading the rest of the application. Auto chooses a
-compatible stable interpreter at each launch and avoids project virtual
-environments; it never writes the choice back. Set `RENORM_PYTHON` to an
-absolute path for a validated one-run override, or choose a persistent
-interpreter with:
+interpreters and validates their minimum Python version and critical runtime
+capabilities (curses/_curses, ctypes, fcntl, archive/hash and safe extraction)
+before loading the rest of the application. Source compatibility with the
+minimum supported Python grammar is checked by development tests and release
+builds, not on every launch. Auto chooses a compatible stable interpreter at
+each launch with lightweight candidate metadata and lazy capability validation,
+and avoids project virtual environments; it never writes the choice back. Set
+`RENORM_PYTHON` to an absolute path for a validated one-run override, or choose
+a persistent interpreter with:
 
 ```zsh
 renorm manage python

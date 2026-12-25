@@ -802,25 +802,48 @@ def _python_capability_probe():
     info = renorm_python.probe_python(sys.executable)
     if not info["compatible"] or info["missing"]:
         return False, f"supported interpreter rejected: {info['error']}"
-    required = {"curses", "_curses", "ctypes", "fcntl", "tarfile", "typing", "zipfile"}
-    if not required <= set(renorm_python.REQUIRED_STDLIB):
-        return False, "single compatibility definition lacks required standard-library capabilities"
+    required = {"curses", "_curses", "ctypes", "fcntl", "gzip", "hashlib", "tarfile", "zipfile"}
+    if set(renorm_python.PROBE_MODULES) != required:
+        return False, f"lightweight compatibility definition changed: {renorm_python.PROBE_MODULES}"
+    if "compile(" in renorm_python._PROBE:
+        return False, "runtime capability probe compiles application sources"
     with TemporaryDirectory(prefix="rt-contract-python-cap-") as folder:
         broken = Path(folder) / "broken_app.py"
         broken.write_text("def broken(:\n    pass\n")
         with patch.object(renorm_python, "_application_sources", return_value=[str(broken)]):
-            syntax = renorm_python.probe_python(sys.executable)
-        if syntax["compatible"] or "cannot parse" not in syntax["error"]:
-            return False, "candidate that cannot parse application sources was accepted"
+            runtime = renorm_python.probe_python(sys.executable)
+        if not runtime["compatible"]:
+            return False, "runtime probe depended on application source syntax"
+        try:
+            renorm_python.validate_application_sources([str(broken)])
+        except RuntimeError:
+            pass
+        else:
+            return False, "release source validation accepted broken Python syntax"
+        try:
+            renorm_python.validate_python_source("future.py", b"type Alias = int\n")
+        except RuntimeError:
+            pass
+        else:
+            return False, "release source validation accepted syntax newer than the minimum grammar"
+    if renorm_python.validate_application_sources() < 28:
+        return False, "release source validation did not cover shipped Python sources"
     rejected = {
         "path": "/probe/python3", "resolved": "/probe/python3", "version": (3, 10, 0),
         "version_text": "3.10.0", "compatible": False, "stable": False, "venv": False,
         "missing": ["requires Python 3.11+", "standard library _curses: missing"],
         "error": "requires Python 3.11+; standard library _curses: missing",
     }
+    metadata = {
+        "path": "/probe/other/python3", "resolved": "/probe/other/python3",
+        "version": (3, 10, 0), "version_text": "3.10.0", "venv": False, "conda": False,
+        "stable": False, "compatible": False, "potential_stable": False, "missing": [],
+        "error": "requires Python 3.11+; standard library _curses: missing",
+    }
     with patch.dict(os.environ, {"RENORM_PYTHON": ""}), \
             patch.object(renorm_python, "_candidate_paths",
                          return_value=[("/probe/python3", "path")]), \
+            patch.object(renorm_python, "probe_metadata", return_value=metadata), \
             patch.object(renorm_python, "probe_python", return_value=rejected):
         try:
             renorm_python.resolve_python()
@@ -828,11 +851,76 @@ def _python_capability_probe():
             message = str(error)
         else:
             return False, "incompatible-only candidates were accepted"
-    for expected in ("/probe/python3", "_curses", "3.11", "Probed candidates",
+    for expected in ("/probe/other/python3", "_curses", "3.11", "Probed candidates",
                      "RENORM_PYTHON", "renorm manage python --set"):
         if expected not in message:
             return False, f"no-candidate error lacks {expected!r}: {message}"
-    return True, "actual startup, stdlib/curses, syntax and no-candidate diagnostics verified"
+    return True, "lightweight runtime capabilities and development/release source validation verified"
+
+
+def _python_lazy_selection_probe():
+    import os
+    import sys
+
+    import renorm_python
+
+    first, second, third = "/probe/3.15/python3", "/probe/3.12/python3", "/probe/3.13/python3"
+
+    def metadata(path, version):
+        return {
+            "path": path, "resolved": path, "version": tuple(version),
+            "version_text": ".".join(map(str, version)), "venv": False,
+            "conda": False, "error": "", "missing": [], "stable": False,
+            "compatible": False, "potential_stable": True,
+        }
+
+    metadata_map = {
+        first: metadata(first, (3, 15, 0)),
+        second: metadata(second, (3, 12, 0)),
+        third: metadata(third, (3, 13, 0)),
+    }
+    full_calls = []
+
+    def full(path):
+        full_calls.append(path)
+        if path == sys.executable:
+            return {"path": path, "resolved": path, "version": (3, 9, 0),
+                    "version_text": "3.9.0", "compatible": False, "stable": False,
+                    "venv": False, "missing": ["requires Python 3.11+"],
+                    "error": "requires Python 3.11+"}
+        version = (3, 12, 0) if path == second else ((3, 15, 0) if path == first else (3, 13, 0))
+        return {"path": path, "resolved": path, "version": version,
+                "version_text": ".".join(map(str, version)), "compatible": True,
+                "stable": True, "venv": False, "missing": [], "error": ""}
+
+    with patch.dict(os.environ, {"RENORM_PYTHON": ""}), \
+            patch.object(renorm_python, "_candidate_paths",
+                         return_value=[(sys.executable, "current"), (first, "uv"),
+                                       (second, "uv"), (third, "uv")]), \
+            patch.object(renorm_python, "probe_metadata",
+                         side_effect=lambda path: dict(metadata_map[path])):
+        resolved = renorm_python.resolve_python(
+            config_path="/nonexistent/renormterm/config.json", probe=full)
+    if resolved["path"] != second or full_calls != [sys.executable, second]:
+        return False, f"launch selection full-probed unused candidates: {full_calls}, selected={resolved['path']}"
+
+    enumerated = []
+
+    def enumerate_probe(path):
+        enumerated.append(path)
+        return {"path": path, "resolved": path, "version": (3, 12, 0),
+                "version_text": "3.12.0", "compatible": True, "stable": True,
+                "venv": False, "missing": [], "error": "", "imports": True,
+                "data_filter": True}
+
+    with patch.object(renorm_python, "_candidate_paths",
+                      return_value=[(sys.executable, "current"),
+                                    (first, "uv"), (second, "uv"), (third, "uv")]):
+        entries = renorm_python.discover(environ={"PATH": ""}, probe=enumerate_probe)
+    expected = {sys.executable, first, second, third}
+    if set(enumerated) != expected or {entry["path"] for entry in entries} != expected:
+        return False, f"Manager candidate enumeration was incomplete: {enumerated}"
+    return True, "normal Auto full-probed only selected 3.12; Manager discovery enumerated every candidate"
 
 
 def _python_auto_probe():
@@ -1847,10 +1935,19 @@ def _register_contracts():
         "PY-SINGLE-CAPABILITY-PROBE",
         "§9.2, §16.6",
         3,
-        "One compatibility definition probes actual startup, stdlib/curses and full application syntax",
-        "Supported interpreter, candidate failing application parse, and a field of incompatible candidates",
-        "Only candidates that start and satisfy required capabilities pass; failure lists probed candidates, missing capabilities and recovery guidance before loading the app",
+        "Lightweight runtime capability probing and development/release source compatibility validation",
+        "Supported interpreter, lightweight capability set, broken/future application source and incompatible-only candidates",
+        "Startup probes only the lightweight version/key-capability definition without importing all stdlib or compiling application sources; development/release validation checks source syntax against the minimum grammar; failure lists probed candidates, missing capabilities and recovery guidance",
         check=_python_capability_probe,
+    )
+    add(
+        "PY-LAZY-AUTO-SELECTION",
+        "§9.2, §9.3, §16.6",
+        3,
+        "Normal Auto selection lazily capability-probes only candidates that can win while Manager enumerates all",
+        "Current interpreter incompatible; candidates include 3.12 preferred and 3.15/3.13 alternatives",
+        "Normal launch full-probes only selected 3.12 candidate after lightweight metadata ranking; Manager discovery still enumerates and probes every candidate",
+        check=_python_lazy_selection_probe,
     )
     add(
         "PY-AUTO-NO-PERSISTENT-SELECTION",

@@ -93,8 +93,14 @@ class PythonRuntimeTests(unittest.TestCase):
         self.assertEqual(info["missing"], [])
         self.assertGreaterEqual(tuple(info["version"]), (3, 11))
         self.assertTrue(info["data_filter"])
-        for required in ("curses", "_curses", "ctypes", "fcntl", "tarfile", "typing"):
-            self.assertIn(required, renorm_python.REQUIRED_STDLIB)
+        self.assertEqual(renorm_python.PROBE_MODULES,
+                         ("curses", "_curses", "ctypes", "fcntl",
+                          "gzip", "hashlib", "tarfile", "zipfile"))
+        self.assertNotIn("compile(", renorm_python._PROBE)
+        self.assertNotIn("importlib", renorm_python._METADATA_PROBE)
+        metadata = renorm_python.probe_metadata(sys.executable)
+        self.assertTrue(metadata["potential_stable"])
+        self.assertEqual(metadata["version"], tuple(sys.version_info[:3]))
 
     def test_old_or_incomplete_interpreter_is_rejected(self):
         with TemporaryDirectory() as folder:
@@ -118,39 +124,122 @@ JSON""", name="python3-nocurses")
             self.assertFalse(info["compatible"])
             self.assertIn("_curses", info["error"])
 
-    def test_probe_checks_full_application_syntax_and_resolution_continues(self):
+    def test_runtime_probe_is_lightweight_and_source_syntax_is_release_checked(self):
         with TemporaryDirectory() as folder:
             base = Path(folder)
             broken = base / "broken_application.py"
             broken.write_text("def broken(:\n    pass\n")
             with patch.object(renorm_python, "_application_sources", return_value=[str(broken)]):
                 info = renorm_python.probe_python(sys.executable)
-            self.assertFalse(info["compatible"])
-            self.assertIn("cannot parse", info["error"])
-            self.assertIn(str(broken), info["error"])
+            self.assertTrue(info["compatible"], info["error"])
+            with self.assertRaises(RuntimeError):
+                renorm_python.validate_application_sources([str(broken)])
+            with self.assertRaisesRegex(RuntimeError, "not compatible"):
+                renorm_python.validate_python_source("future.py", b"type Alias = int\n")
+        self.assertGreaterEqual(renorm_python.validate_application_sources(), 28)
+        self.assertIn("bin/renorm_app.py", "\n".join(renorm_python._application_sources()))
 
-            first, second = "/fake/first/python3", "/fake/second/python3"
+    def _fake_candidate(self, path, version, compatible=True, stable=True, error=""):
+        return {
+            "path": path, "resolved": path, "version": tuple(version),
+            "version_text": ".".join(map(str, version)), "compatible": compatible,
+            "stable": stable, "venv": False, "missing": [] if compatible else [error],
+            "error": error, "data_filter": compatible, "imports": compatible,
+        }
 
-            def probe(path):
-                if path == first:
-                    return {"path": path, "resolved": path, "version": (3, 12, 0),
-                            "version_text": "3.12.0", "compatible": False, "stable": False,
-                            "missing": ["cannot parse application"],
-                            "error": "cannot parse application", "venv": False}
-                if path == second:
-                    return {"path": path, "resolved": path, "version": (3, 12, 0),
-                            "version_text": "3.12.0", "compatible": True, "stable": True,
-                            "missing": [], "error": "", "venv": False}
-                return {"path": path, "resolved": path, "version": (3, 11, 0),
-                        "version_text": "3.11.0", "compatible": False, "stable": False,
-                        "missing": ["probe-helper"], "error": "probe-helper", "venv": False}
+    def _fake_metadata(self, path, version):
+        return {
+            "path": path, "resolved": path, "version": tuple(version),
+            "version_text": ".".join(map(str, version)), "venv": False,
+            "conda": False, "error": "", "missing": [], "stable": False,
+            "compatible": False, "potential_stable": True,
+        }
 
-            with patch.object(renorm_python, "_candidate_paths",
-                              return_value=[(first, "path"), (second, "path")]), \
-                    patch.dict(os.environ, {"RENORM_PYTHON": ""}):
-                resolved = renorm_python.resolve_python(config_path=base / "none.json", probe=probe)
-            self.assertEqual(resolved["path"], second)
-            self.assertFalse(resolved["fallback"])
+    def test_auto_selection_full_probes_only_priority_candidates(self):
+        first, second, third = "/fake/3.15/python3", "/fake/3.12/python3", "/fake/3.13/python3"
+        metadata = {first: self._fake_metadata(first, (3, 15, 0)),
+                    second: self._fake_metadata(second, (3, 12, 0)),
+                    third: self._fake_metadata(third, (3, 13, 0))}
+        old_current = self._fake_candidate(sys.executable, (3, 9, 0), False, False,
+                                           "requires Python 3.11+")
+        calls = []
+
+        def probe(path):
+            calls.append(path)
+            if path == sys.executable:
+                return dict(old_current)
+            if path == first:
+                return self._fake_candidate(path, (3, 15, 0))
+            if path == second:
+                return self._fake_candidate(path, (3, 12, 0))
+            if path == third:
+                return self._fake_candidate(path, (3, 13, 0))
+            raise AssertionError(path)
+
+        with TemporaryDirectory() as folder, \
+                patch.object(renorm_python, "_candidate_paths",
+                             return_value=[(sys.executable, "current"),
+                                           (first, "uv"), (second, "uv"), (third, "uv")]), \
+                patch.object(renorm_python, "probe_metadata",
+                             side_effect=lambda path: dict(metadata[path])), \
+                patch.dict(os.environ, {"RENORM_PYTHON": ""}):
+            resolved = renorm_python.resolve_python(
+                config_path=Path(folder) / "none.json", probe=probe)
+        self.assertEqual(resolved["path"], second)
+        self.assertEqual(resolved["source"], "uv")
+        self.assertEqual(calls, [sys.executable, second])
+
+    def test_auto_selection_skips_incompatible_preferred_candidate(self):
+        first, second, third = "/fake/3.12/python3", "/fake/3.15/python3", "/fake/3.13/python3"
+        metadata = {first: self._fake_metadata(first, (3, 12, 0)),
+                    second: self._fake_metadata(second, (3, 15, 0)),
+                    third: self._fake_metadata(third, (3, 13, 0))}
+        old_current = self._fake_candidate(sys.executable, (3, 9, 0), False, False,
+                                           "requires Python 3.11+")
+        calls = []
+
+        def probe(path):
+            calls.append(path)
+            if path == sys.executable:
+                return dict(old_current)
+            if path == first:
+                return self._fake_candidate(path, (3, 12, 0), False, False,
+                                            "standard library _curses: missing")
+            if path == second:
+                return self._fake_candidate(path, (3, 15, 0))
+            raise AssertionError("full probe reached unused lower-priority candidate: " + path)
+
+        with TemporaryDirectory() as folder, \
+                patch.object(renorm_python, "_candidate_paths",
+                             return_value=[(sys.executable, "current"),
+                                           (first, "uv"), (second, "uv"), (third, "uv")]), \
+                patch.object(renorm_python, "probe_metadata",
+                             side_effect=lambda path: dict(metadata[path])), \
+                patch.dict(os.environ, {"RENORM_PYTHON": ""}):
+            resolved = renorm_python.resolve_python(
+                config_path=Path(folder) / "none.json", probe=probe)
+        self.assertEqual(resolved["path"], second)
+        self.assertEqual(calls, [sys.executable, first, second])
+
+    def test_manager_discovery_enumerates_all_candidates(self):
+        paths = [("/probe/one/python3", "path"), ("/probe/two/python3", "path")]
+        seen = []
+
+        def probe(path):
+            seen.append(path)
+            return self._fake_candidate(path, (3, 12, 0),
+                                        path != "/probe/two/python3", True,
+                                        "" if path != "/probe/two/python3" else "missing _curses")
+
+        with patch.object(renorm_python, "_candidate_paths",
+                          return_value=[(sys.executable, "current"), *paths]):
+            entries = renorm_python.discover(
+                environ={"PATH": ""}, probe=probe)
+        self.assertIn(sys.executable, seen)
+        self.assertEqual([path for path, _source in paths],
+                         [path for path in seen if path in dict(paths)])
+        self.assertEqual({entry["path"] for entry in entries},
+                         {sys.executable, "/probe/one/python3", "/probe/two/python3"})
 
     def test_path_candidates_enumerate_all_entries_in_order(self):
         with TemporaryDirectory() as folder:
@@ -268,13 +357,22 @@ JSON""", name="python3-nocurses")
 
     def test_no_candidates_gives_capability_candidate_and_recovery_details(self):
         rejected = {"compatible": False, "stable": False, "version": (3, 9, 0),
-                    "version_text": "3.9.0", "error": "requires Python 3.11+",
-                    "missing": ["requires Python 3.11+"], "path": "/system/python3",
-                    "resolved": "/system/python3", "source": "system"}
+                    "version_text": "3.9.0",
+                    "error": "requires Python 3.11+; standard library _curses: missing",
+                    "missing": ["requires Python 3.11+"], "path": "/probe/python3",
+                    "resolved": "/probe/python3", "source": "system"}
+        metadata = {
+            "path": "/system/python3", "resolved": "/system/python3",
+            "version": (3, 10, 0), "version_text": "3.10.0", "venv": False,
+            "conda": False, "stable": False, "compatible": False,
+            "potential_stable": False, "missing": [],
+            "error": "requires Python 3.11+; standard library _curses: missing",
+        }
         with patch.dict(os.environ, {"RENORM_PYTHON": ""}), \
                 patch.object(renorm_python, "_candidate_paths",
                              return_value=[(sys.executable, "current"),
                                            ("/system/python3", "path")]), \
+                patch.object(renorm_python, "probe_metadata", return_value=metadata), \
                 patch.object(renorm_python, "probe_python", return_value=rejected):
             with self.assertRaises(RuntimeError) as caught:
                 renorm_python.resolve_python()

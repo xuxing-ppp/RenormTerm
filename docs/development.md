@@ -33,11 +33,14 @@ validation state and checks `--no-globs` diagnostic safety, workspace-root-only
 configuration, and manual formatting behavior.
 
 `tests/manager.py` includes a PTY smoke test for the curses entry, page
-switching and terminal resize. The launcher requires Python 3.11+ with the
-standard library, curses and `tarfile` extraction filters, so run it with the
-same interpreter used for the other tests. `bin/renorm` is the thin old-syntax
-entry; it resolves and re-executes a compatible interpreter before loading
-`bin/renorm_app.py` and the rest of the application. Run it once with `umask 022` and once with `umask 077` when
+switching and terminal resize. The launcher checks Python 3.11+ and critical
+runtime capabilities including curses, `ctypes`, `fcntl`, archive/hash and
+`tarfile` extraction filters, so run it with the same interpreter used for the
+other tests. `bin/renorm` is the thin old-syntax entry; it resolves and
+re-executes a compatible interpreter before loading `bin/renorm_app.py` and the
+rest of the application. Development tests and `scripts/package_release.py`
+validate shipped Python sources against the minimum supported grammar. Run it
+once with `umask 022` and once with `umask 077` when
 changing installed paths or file permissions. `tests/manager-zellij.py` starts
 an isolated real Zellij session, reuses the established Private or Shared
 Zellij target through a temporary runtime path, and checks Manager creation,

@@ -1,14 +1,14 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-25（步骤 3 macOS 实施、完整隔离测试与本地制品验证完成，等待 Ubuntu 专项验收；尚未标记完成）
+最后更新：2026-12-25（步骤 3 macOS 启动性能优化、契约修订与完整隔离验收完成，等待 Ubuntu 专项验收；尚未标记完成）
 
 ## 当前状态
 
-- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 初始实施提交为 `341f0bf`，审查收尾修正提交为 `c92531c`，审查记录提交为 `06716a4`，Ubuntu 验收提交为 `6e870ed`。步骤 3 macOS 实现提交为 `65ccd0c`（`65ccd0c6863b2d7666aa875f1d1db4e5735cdbc2`）；本进度回填提交的父提交为该实现提交，Ubuntu 专项验收仍待后续提交。
+- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 初始实施提交为 `341f0bf`，审查收尾修正提交为 `c92531c`，审查记录提交为 `06716a4`，Ubuntu 验收提交为 `6e870ed`。步骤 3 初次 macOS 实现提交为 `65ccd0c`，进度回填提交为 `a236ea5`；本次启动性能修正与修订文档实现提交为 `PENDING_COMMIT`，后续回填提交记录其 hash，Ubuntu 专项验收仍待执行。
 - **步骤 1：固定基线和最终契约 — 完成（2026-12-25，已通过人工审核）。** macOS 与 Ubuntu 重构前基线验收均已完成，实际结果见下文历史记录。
 - **步骤 2：Unicode 自包含 — 完成（2026-12-25）。** macOS 实施、审查收尾、相关测试及最后轻量审查完成；Ubuntu 专项验收已执行并通过：必需契约 19/19、Unicode 套件 15/15、完整 11 套件通过、本地构建制品 verify 成功且不访问系统 utf8proc，内置 wcwidth 0.9.6（Unicode 18.0.0）源码、数据、README 与许可证完整分发；详细结果见“步骤 2：Unicode 自包含”章节。
-- **步骤 3：Python 薄入口与解释器选择 — macOS 实施与隔离验收完成，等待 Ubuntu 专项验收（尚未标记完成）。** `bin/renorm` 旧语法薄入口先选择并验证兼容解释器，再加载 `bin/renorm_app.py` 完整应用；Auto、Explicit、`RENORM_PYTHON`、维护替代边界、工作区子进程解释器和部署清单移除均完成；macOS 必需契约 26/26、11 套件 11/11、只读观察 `error=0`，详见下文步骤 3 章节及保留报告。
-- **未进入步骤 4，未部署至正式环境，未合并分支。** 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 3 新增/修改文件、完整应用拆分文件、测试和文档均在步骤 3 macOS 提交内。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
+- **步骤 3：Python 薄入口与解释器选择 — macOS 实施、启动性能优化与隔离验收完成，等待 Ubuntu 专项验收（尚未标记完成）。** `bin/renorm` 旧语法薄入口先选择并验证兼容解释器，再加载 `bin/renorm_app.py` 完整应用；运行时采用重构前的轻量能力探测，源码语法兼容性由开发测试和发行构建校验；Auto 普通启动按优先级惰性探测候选，Manager/状态保留完整枚举；Auto、Explicit、`RENORM_PYTHON`、维护替代边界、工作区子进程解释器和部署清单移除均完成；macOS 必需契约 27/27、11 套件 11/11、只读观察 `error=0`，详见下文步骤 3 章节及保留报告。
+- **未进入步骤 4，未部署至正式环境，未合并分支。** 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 3 新增/修改文件、完整应用拆分文件、测试和文档均在步骤 3 提交内。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
 - 其余较早的基线、测试设施和正式环境核对记录保留在下方作为历史记录。
 
 ## 重构文档与 Git checkpoint 规则
@@ -120,22 +120,46 @@ PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/pyth
 - **真实终端显示检查（tmux 3.6a，隔离 socket/home，80×24 pane）**：8 个样本中 7/8 `#{cursor_x}` 与 `display_width` 一致且 `capture-pane` 保留完整 grapheme：`中文 é`(6)、`1️⃣`(2)、`1⃣`(1)、`🇨🇳`(2)、细分旗帜(2)、`क्ष`(2)、`กำ`(2) 全部一致。唯一差异为带肤色修饰符的 `👩🏽‍💻`：tmux 3.6a 报告 `cursor_x=4`，而产品 wcwidth 与步骤 1 旧基线均为 2；定向复核显示同一 tmux 对 `👩🏽`(4)、`👩`(2)、`👩‍💻`(2)、家庭 ZWJ(2)、`❤️`(2)、`❤︎`(1) 的行为，说明这是 tmux 3.6a 旧版终端对 emoji 肤色修饰符的宽度实现差异（macOS tmux 3.8a 同一 8 样本 8/8 通过；纯 Python wcwidth 与 Unicode 标准一致，旧基线同样为 2，不构成产品回归/退化；按计划不针对特定终端打补丁）。真实 PTY+curses 输入/退格/提交测试通过。记录见 `<report>/terminal-check.txt`、`terminal-micro.txt`。
 - **隔离核对**：验收前后正式路径元数据快照 `formal-before.txt`/`formal-after.txt`（25881 行、10 个路径）`diff` 为空，**0 changed**；未修改正式安装、用户配置、项目数据、系统包或 Homebrew；未执行部署/安装/升级/迁移；无残留 tmux server 或测试进程。未修改产品代码；仅修正上述测试助手的一行 UTF-8 locale 候选。
 
-## 步骤 3：Python 薄入口与解释器选择（macOS 实施与隔离验收完成，等待 Ubuntu 专项验收）
+## 步骤 3：Python 薄入口与解释器选择（macOS 实施、性能优化与隔离验收完成，等待 Ubuntu 专项验收）
 
 ### 实现范围
 
 - **单一薄入口**：`bin/renorm` 为 shell/Python polyglot 可执行文件（旧 Python 可解析语法；shell 前缀只发现并启动 Python，不判断版本、模块或安装策略）。Python 部分只导入标准库与 `renorm_python`，在完整应用导入前完成解释器选择；选择结果与当前解释器不同则 `execve` 到已选解释器运行 `bin/renorm_app.py`，相同则此时才导入完整应用并调用其 `cli()`。完全找不到可执行 Python 时 shell 前缀给出缺失与人工恢复提示。
 - **完整应用拆分**：原 `bin/renorm` 完整应用移至 `bin/renorm_app.py`（加入 `scripts/release-files.txt`，发行清单 150 项），保留共同维护锁、安装协调与既有行为；入口校验 Manifest 安全性、调用 `main()` 并统一捕获 `renorm:` 错误。完整应用不再做 Python 选择或重新执行。
-- **唯一兼容性定义**：`bin/renorm_python.py` 定义 `MINIMUM=(3,11)`、`REQUIRED_STDLIB`（覆盖 Manager/运行时/新 Unicode 实际使用的标准库、`curses`/`_curses`、`ctypes`、`fcntl`、归档/哈希等）、`tarfile.data_filter` 与哈希能力检查。候选在独立子进程实际启动并执行探测脚本，导入所需标准库并编译全部 `bin/*.py` 应用源码；旧候选缺版本、缺标准库/`curses`、缺解包过滤器或无法解析完整应用时记录具体缺失能力并继续检查其他候选。PATH 按每个目录枚举全部 `python3*` 候选而非只看首个；错误消息列出已探测候选、缺失能力和人工恢复指引（安装兼容 Python、设置 `RENORM_PYTHON` 或使用兼容维护解释器执行 `renorm manage python --set`）。
-- **Auto / Explicit / `RENORM_PYTHON`**：Auto 每次从当前兼容稳定候选中选择（兼容稳定当前解释器为常见快速路径），不写配置；Explicit 固定路径为唯一声明目标，验证兼容即使用，失效时保留配置字节并给出具体错误。`RENORM_PYTHON` 按同一能力规则验证，仅本次调用有效且不持久化；无效时在加载应用前失败。
-- **维护替代边界**：Explicit 失效且存在其他兼容稳定解释器时，仅 Manager、只读查询与维护命令（如 `--help`/`--version`、`manage ...`、`deps`/`python`/`doctor`/`settings`、安装/维护内部入口）可使用维护替代解释器，并明确警告“maintenance interpreter only”；普通工作区启动（含路径/默认工作区、`_edit`、`_view` 等工作区运行入口）在加载应用前拒绝。替代状态用进程内环境标记沿维护子进程传递，不写回配置；修复 Explicit 或重新选择 Python 后恢复正常启动。Python 配置修改通过 `set_python` 只写配置并验证候选，要求无活动运行时（旧活动检测将在步骤 4/5 替换）；Manager 仅修改 Python 的配置提交走同一 `set_python`，不调用完整安装流程，不改变 Provider/Feature/依赖。
-- **部署清单不再保存第二份选择**：删除 `deployment.json` 的 `python` 写入、读取与回填；`install`/`set_python`/状态检查不再读写该字段，既有清单中的遗留 `python` 字段被忽略并在受管切换写新清单时移除。`renorm_managed` 写入新部署记录时清理遗留字段；`renorm_manager.py` 移除 `python_record` 传递。
+- **唯一的轻量运行时兼容性定义**：按性能审查修订后的 `plan.md` §9.1/§9.2/§16.6 和 `stages.md` 步骤 3，`bin/renorm_python.py` 保留 `MINIMUM=(3,11)` 与 `PROBE_MODULES=(curses, _curses, ctypes, fcntl, gzip, hashlib, tarfile, zipfile)`。候选在独立子进程中实际启动并导入这些关键模块，检查 `tarfile.data_filter` 和 `hashlib.sha256`；低于最低版本在导入前快速拒绝。运行时不再枚举/导入应用全部 55 个标准库模块，也不再编译 28 个应用源码文件；普通应用模块由实际应用导入验证，所有缺失仍提供具体候选、能力错误与恢复指引。
+- **开发/发行期源码语法兼容**：`validate_python_source()` 与 `validate_application_sources()` 使用同一 `MINIMUM`，以 `ast.parse(..., feature_version=MINIMUM)` 校验发行 Python 源码；`scripts/package_release.py build` 对每个 `.py` 发行成员执行该校验，提前拒绝高于最低支持语法的源码（如 Python 3.12 的 `type` 语句）。该验证不在每次启动时执行。
+- **普通启动惰性选择与 Manager 完整枚举分离**：`_auto_selection()` 先完整探测当前解释器（常见快速路径），不满足时将剩余候选经仅返回版本/稳定性身份的 `probe_metadata()` 轻量排序，再按与 `_stable_candidate()` 共用的 `_auto_priority()` 顺序仅对可能胜出的候选执行完整能力探针，命中第一兼容稳定候选即停止。顺序保持当前稳定优先 → 3.12 优先 → 最高版本。普通启动不会完整探测最终不使用的候选；`discover()`/`python_status()` 仍对所有候选执行完整枚举，供 Manager/状态查询使用。没有持久化缓存、额外配置或第二套选择规则。
+- **Auto / Explicit / `RENORM_PYTHON`**：Auto 每次按上述规则选择兼容稳定候选，不写配置；Explicit 固定路径为唯一声明目标，验证兼容即使用，失效时保留配置字节并给出具体错误。`RENORM_PYTHON` 按同一能力规则验证，仅本次调用有效且不持久化；无效时在加载应用前失败。
+- **维护替代边界**：Explicit 失效且存在其他兼容稳定解释器时，仅 Manager、只读查询与维护命令（如 `--help`/`--version`、`manage ...`、`deps`/`python`/`doctor`/`settings`、安装/维护内部入口）可使用维护替代解释器，并明确警告“maintenance interpreter only”；普通工作区启动在加载应用前拒绝。替代状态用进程内环境标记沿维护子进程传递，不写回配置；修复 Explicit 或重新选择 Python 后恢复正常启动。Python 配置修改通过 `set_python` 只写配置并验证候选，要求无活动运行时；Manager 仅修改 Python 的配置提交走同一 `set_python`，不调用完整安装流程，不改变 Provider/Feature/依赖。
+- **部署清单不再保存第二份选择**：删除 `deployment.json` 的 `python` 写入、读取与回填；`install`/`set_python`/状态检查不再读写该字段，既有清单遗留 `python` 字段被忽略并在受管切换写新清单时移除。`renorm_managed` 写入新部署记录时清理遗留字段；`renorm_manager.py` 移除 `python_record` 传递。
 - **工作区与终端子进程**：`editor_env()` 与 `terminal_env()` 均把本次选定的 `sys.executable` 导出为 `RENORM_PYTHON`，`nvim_env()`/Zellij/tmux 子进程继承同一解释器；Manager 子进程入口仍用当前选定 `sys.executable`。`python_status()` 去掉部署记录解释器字段，显示配置/环境/维护回退事实，`doctor` 与 Manager UI 显示对应警告。
-- **文档**：`docs/installation.md`、`docs/architecture.md`、`docs/development.md` 更新薄入口、兼容性探测、Auto/Explicit/维护替代、清单事实边界与文档指向。未修改系统包、Homebrew、正式安装、用户配置或项目数据。
+- **文档修订**：`plan.md` §9.1/§9.2/§16.6 与 `stages.md` 步骤 3 按性能审查同步修订（运行时轻量关键能力探测、源码语法由开发/发行阶段保证、普通启动惰性候选选择与 Manager 完整枚举区分）；`docs/installation.md`、`docs/architecture.md`、`docs/development.md` 同步入口、兼容性、维护替代与清单边界。未修改系统包、Homebrew、正式安装、用户配置或项目数据。
 
-### macOS 隔离测试与验收（2026-12-25，实际执行）
+### 启动性能审查与优化复测（2026-12-25，实际执行）
 
-所有命令使用隔离的 uv CPython **3.12.16**（`/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12`）并带 `-B`；测试运行器为每个套件使用临时 `HOME`/XDG/`TMPDIR` 和独立进程组，未使用正式用户状态。报告目录：`/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step3-macos-final.8wc4Oh/`（隔离保留，可审核后删除）。
+初始只读审查对比步骤 2 checkpoint `6e870ed` 与步骤 3 初次实现，发现：兼容解释器首位时每次启动从约 159 ms 增至约 267 ms（+107–108 ms，约 +67%），原因是启动导入 55 个标准库并编译 28 个应用源码一次；旧系统 Python 首位 Auto 每次执行 3 次完整能力探测（分别编译 84 文件次）后再选 3.12，其中 2 个最终未使用。本次按修订后的计划收敛如下：
+
+- 运行时探针恢复步骤 2 的轻量关键能力方案，仅实际导入 8 个关键模块（含 `_curses`）；不再 `find_spec` 枚举其余标准库、不再编译任何应用源码。源码语法验证移到 `tests/python-runtime.py`、契约和 `scripts/package_release.py build`，不进入启动路径。
+- Auto 普通启动引入 `_auto_selection()`：当前兼容稳定解释器仍为 1 次完整能力探针的快速路径；需要发现其他候选时先用无能力导入的元数据探针排序，然后按共享 `_auto_priority()` 仅完整探测能按既有优先级胜出的候选。Manager `discover()` 保持全候选完整枚举并有专门测试。
+- 测量方法：同一隔离临时环境解包 `6e870ed` 与修复后工作树；2 次预热 + 12 次交替测量取中位数，覆盖 `--help`、`ls --help`、`--version`、`manage --help`；兼容解释器首位（PATH 首位 uv 3.12.16）与旧系统 Python 首位（PATH `/usr/bin:/bin`，3.9.6；可发现 uv 3.12.16、3.15.0 与 Conda 3.13.12）。报告：`/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step3-perf-after.eu8UzR/`（`timing-results.json`、`probe-counts.json`）；对照原始审查报告 `/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step3-perf-readonly/`。
+
+| 场景（四个命令范围；中位数） | 步骤 2 `6e870ed` | 修复前步骤 3 | 修复后 | 相对 `6e870ed` |
+| --- | ---: | ---: | ---: | ---: |
+| Auto，兼容解释器首位 | 157.6–158.5 ms | 265.9–267.7 ms | **163.3–164.5 ms** | +5.7–6.0 ms（+3.6–3.8%） |
+| Auto，旧系统 Python 首位 | 823.9–826.4 ms | 686.2–688.3 ms | **344.4–345.4 ms** | -479.5–-481.3 ms（-58.2%） |
+| Explicit，兼容解释器首位 | 158.2–158.8 ms | 266.6–267.2 ms | **164.1–164.3 ms** | +5.4–6.1 ms（+3.4–3.8%） |
+| Explicit，旧系统 Python 首位 | 435.2–436.9 ms | 325.4–326.5 ms | **223.2–224.0 ms** | -211.9–-212.8 ms（-48.7–-48.8%） |
+
+- **修复后实际探测次数（四命令一致，隔离审计钩子）**：
+  - Auto，兼容解释器首位：1 次能力探针调用、**1 次完整能力探测**（当前 3.12.16）、0 次元数据探针；无未使用候选被探测。
+  - Auto，旧系统 Python 首位：2 次能力探针调用 = 旧 3.9.6 的早期版本拒绝（不导入关键模块）+ 选中 3.12.16 的 **1 次完整能力探测**；另有 4 次轻量元数据探针（`/usr/bin/python3` 旧、uv 3.12.16 选中项身份、uv 3.15.0、Conda 3.13.12），**未使用候选的完整能力探测为 0**。修复前曾为 3 次完整探测/84 文件次编译；步骤 2 旧实现此场景为 10 次轻量探针（因重执行前后重复选择，无源码编译）。
+  - Explicit 有效（两种 PATH 首位）：1 次能力探针调用、**1 次完整能力探测**（配置的 3.12.16）、0 次元数据探针；不探测当前/其他候选。
+  - 旧 `6e870ed` 所有探针只有轻量标准库能力检查，不编译源码；修复前步骤 3 的运行时 55 模块导入/28 源码编译与重复候选探测已全部消除。没有持久化缓存或新增配置。
+- **非显示命令 `wcwidth` 导入评估**：仍然存在（完整应用导入链仍急切加载显示模块），不属于本次启动验证开销修正范围；修复后兼容解释器首位启动仅比步骤 2 多约 6 ms，未引入延迟导入机制。
+
+### macOS 隔离测试与验收（2026-12-25，性能修正后最终执行）
+
+所有命令使用隔离的 uv CPython **3.12.16**（`/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12`）并带 `-B`；测试运行器为每个套件使用临时 `HOME`/XDG/`TMPDIR` 和独立进程组，未使用正式用户状态。最终报告目录：`/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step3-final.UZVk5V/`（隔离保留，可审核后删除）。
 
 ```bash
 PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12
@@ -145,39 +169,30 @@ PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/pyth
 "$PY" -B tests/refactor_contracts.py --observe --json <report>/contracts-observe.json
 ```
 
-- **必需契约（步骤 1+2+3）**：`OK: 26 required contract(s) passed at steps [1, 2, 3]`，exit **0**；步骤 3 七条契约 `PY-THIN-ENTRY-OLD-INTERPRETER`、`PY-SINGLE-CAPABILITY-PROBE`、`PY-AUTO-NO-PERSISTENT-SELECTION`、`PY-RENORM-PYTHON-OVERRIDE`、`PY-EXPLICIT-MAINTENANCE-FALLBACK-ONLY`、`PY-MANIFEST-NO-PYTHON-SELECTION`、`PY-WORKSPACE-TERMINAL-SELECTED-INTERPRETER` 全部 PASS。
-- **完整 11 套件回归**：exit **0**，**11/11 passed**，`Ran 770`，非 skip 通过 **761**，skip **9**（与步骤 1/2 相同的隔离运行环境资产边界，不计通过），总耗时约 **190.5s**：
-  - configuration OK，Ran 42（通过 40，skip 2）
-  - dependencies OK，Ran 52
-  - distribution OK，Ran 75
-  - maintenance OK，Ran 189（通过 187，skip 2）
-  - manager OK，Ran 175
-  - python-runtime OK，Ran 20（新增/重写步骤 3 薄入口、能力探测、Auto/Explicit/覆盖/清单/子环境测试全部通过）
-  - project-unit OK，Ran 102
-  - platform-contract OK，Ran 13
-  - settings OK，Ran 35
-  - unicode-display OK，Ran 15
-  - validation OK，Ran 52（通过 47，skip 5）
-- **只读全量观察**：exit **0**，`SUMMARY conforms=35, mismatch=34, not-probed=5, partial=23`，`error=0`；登记总数 **97**（新增步骤 3 七条全部 conforms；其余 34 mismatch 仍是已登记旧架构预期差异）。
-- **真实 macOS 解释器路径与隔离行为检查**：
-  - 直接执行 `/bin/sh` 入口及其绝对路径调用，在系统 `/usr/bin/python3` (3.9.6) 下运行薄入口，自动选择隔离 uv CPython 3.12.16 并成功输出帮助；未生成配置或部署清单。另以隔离 `HOME`/PATH 首个 `python3` 指向 `/usr/bin/python3`（3.9.6）、第二个路径指向 3.12.16，验证入口继续检查后续 PATH 候选并成功启动。
-  - Explicit 指向不存在路径：`renorm manage python --json` 在维护替代解释器下 exit 0、stderr 含配置错误与 `maintenance interpreter only` 警告、配置字节不变、状态报告 `fallback=true` 且保留 Explicit 路径；普通工作区目录启动 exit 1、stderr 说明配置 Python 不可用/工作区启动需配置解释器、配置与部署数据不变；使用 `renorm manage python --set` 以维护替代解释器修复后恢复正常显式选择。
-  - 有效 `RENORM_PYTHON=sys.executable` 一次性启动成功且不写配置；无效覆盖在加载应用前 exit 1，stderr 含 `RENORM_PYTHON` 与 `Python 3.11+`，无 traceback/无帮助输出/无配置写入。
-  - 旧部署清单含 `"python": "/nonexistent/legacy-python"` 时 `--help` 仍正常使用当前兼容解释器，状态报告不含该遗留路径；`set_python` 不改写部署清单。
-- **过时/畸形候选与能力探测**：假旧版本、缺 `tarfile` 过滤器、缺 `_curses`、以及通过临时损坏应用源码触发的“无法解析完整应用”均被拒绝且给出具体原因；全部候选不可用时错误列出候选能力与恢复指引。测试覆盖 PATH 多目录枚举、当前解释器优先快速路径、探针结果复用与虚拟环境稳定标记。
-- **非显示命令 Unicode 导入评估**：确认 `renorm --help` 仍经完整应用导入链急切导入 `renorm_display`/vendored `wcwidth`；当前薄入口 `--help` 含验证的中位约 **253ms**，直接完整入口约 **134ms**，额外约 **119ms** 为实际候选验证成本。要避免非显示命令的 `wcwidth` 导入需延迟完整应用多个显示消费者导入并调整步骤 2 已验收导入检查，超出步骤 3 边界且需额外机制，因此未修改、未引入复杂机制；保留为后续独立优化候选。
-- **本地打包制品构建与隔离验收（macOS，临时目录，不部署）**：在 `env -i` 隔离 HOME/XDG/TMPDIR 下执行 `package_release.py build --local --output-dir <report>/isolated-build/dist` 与 `package_release.py verify <archive>`，均 exit 0；归档 `renormterm-local-fc649bc3fc586c6372adcd4ed487bd6e340dcce9724d8b39809e54bdd0910e42.tar.gz`，artifact_id `fc649bc3fc586c6372adcd4ed487bd6e340dcce9724d8b39809e54bdd0910e42`，SHA-256 `bbb080bc6101907454cf2730835e7d792ceba8afc5131592a5d9bd30880df063`，151 个成员（150 项发行文件 + `artifact.json`），含 `bin/renorm`（0755）、`bin/renorm_app.py`（0644）、`bin/renorm_python.py`。解包到隔离目录后验证：
-  - 安装后入口符号链接 `$HOME/.local/bin/renorm -> <artifact>/bin/renorm` 由 `/bin/sh` shebang 直接启动，Auto 成功输出 `--help`，不创建配置/部署清单。
-  - 真实旧系统 `/usr/bin/python3` 3.9.6 直接运行解包制品入口，Auto 发现并重新执行到隔离 uv CPython 3.12.16 后输出 `--help`，exit 0，不写配置/清单。
-  - 无效 `RENORM_PYTHON` 在应用加载前 exit 1（stderr 含 `RENORM_PYTHON`/`Python 3.11+`，无帮助输出/无配置）；有效一次性覆盖 exit 0 且不写配置。
-  - 解包制品的 Explicit 失效维护替代边界：`manage python --json` exit 0 并警告 `maintenance interpreter only`、`fallback=true`、配置显式路径保留且字节不变；普通工作区启动 exit 1 且不写配置/部署；用维护替代解释器执行 `manage python --set` 修复后再次查询 `fallback=false`、`source=config`；遗留部署清单 `"python": "/nonexistent/legacy-python"` 被忽略且不出现在状态中。详见 `<report>/artifact-acceptance.txt`。
+- **必需契约（步骤 1+2+3）**：`OK: 27 required contract(s) passed at steps [1, 2, 3]`，exit **0**；步骤 3 八条契约 `PY-THIN-ENTRY-OLD-INTERPRETER`、`PY-SINGLE-CAPABILITY-PROBE`、`PY-LAZY-AUTO-SELECTION`、`PY-AUTO-NO-PERSISTENT-SELECTION`、`PY-RENORM-PYTHON-OVERRIDE`、`PY-EXPLICIT-MAINTENANCE-FALLBACK-ONLY`、`PY-MANIFEST-NO-PYTHON-SELECTION`、`PY-WORKSPACE-TERMINAL-SELECTED-INTERPRETER` 全部 PASS。`PY-SINGLE-CAPABILITY-PROBE` 验证轻量探针不编译源码、破坏源码不影响运行时探针，而开发/发行校验拒绝非法与 3.12+ 语法；`PY-LAZY-AUTO-SELECTION` 验证只完整探测选中的 3.12 候选且 `discover()` 仍枚举全部候选。
+- **完整 11 套件回归**：exit **0**，**11/11 passed**，`Ran 774`，非 skip 通过 **765**，skip **9**（与步骤 1/2 相同的隔离运行环境资产边界，不计通过），总耗时约 **183.5s**：
+  - configuration OK，Ran 42（通过 40，skip 2），0.828s
+  - dependencies OK，Ran 52，25.817s
+  - distribution OK，Ran 76（新增 release build 拒绝高于最低 Python 语法的应用源码测试），93.638s
+  - maintenance OK，Ran 189（通过 187，skip 2），22.253s
+  - manager OK，Ran 175，20.239s
+  - python-runtime OK，Ran 23（包括轻量探针、源码发行校验、惰性 Auto 选择与完整 Manager 枚举区分），3.088s
+  - project-unit OK，Ran 102，5.723s
+  - platform-contract OK，Ran 13，4.099s
+  - settings OK，Ran 35，0.877s
+  - unicode-display OK，Ran 15，0.250s
+  - validation OK，Ran 52（通过 47，skip 5），6.702s
+- **只读全量观察**：exit **0**，`SUMMARY conforms=36, mismatch=34, not-probed=5, partial=23`，`error=0`；登记总数 **98**（步骤 3 八条全部 conforms；其余 34 mismatch 仍是已登记旧架构预期差异）。
+- **真实 macOS 解释器路径与隔离行为检查**：前面性能场景及步骤 3 测试覆盖系统 `/usr/bin/python3` 3.9.6 薄入口运行、PATH 首旧次兼容继续选择、有效/无效 `RENORM_PYTHON`、Auto 不写配置、Explicit 失效时配置字节保留/维护替代允许维护命令并拒绝普通工作区启动/重新选择后恢复、部署清单遗留 `python` 字段被忽略且不被写入；全部通过。
+- **候选能力与诊断**：假旧版本、缺 `tarfile` 过滤器、缺 `_curses` 的候选被拒绝并给出具体错误；全部候选不可用时消息列出探测候选、缺失能力与人工恢复指引。开发/发行校验通过 `validate_application_sources()` 覆盖当前 80 个发行 Python 源文件（含 vendored Unicode），并拒绝坏语法与 Python 3.12 `type` 语句；`package_release.py build` 对发行包内所有 `.py` 成员执行该校验，distribution 新增测试确认拒绝发生在生成制品前。
+- **本地打包制品构建与隔离验收（macOS，临时目录，不部署）**：在 `env -i` 隔离 HOME/XDG/TMPDIR 下执行 `package_release.py build --local --output-dir <report>/isolated-build/dist` 与 `package_release.py verify <archive>`，均 exit 0；归档 `renormterm-local-b029b91a434a274d8c7a8eb44442aa1d973a74c2f82d84e0c7952151e21c9269.tar.gz`，artifact_id `b029b91a434a274d8c7a8eb44442aa1d973a74c2f82d84e0c7952151e21c9269`，SHA-256 `f4119890426ea2534bd3cce63180102c4324775d46df1c54c155928b78ff919d`，151 个成员（150 项发行文件 + `artifact.json`）。解包到隔离目录后复验：安装后入口符号链接 `$HOME/.local/bin/renorm` 直接 `--help` exit 0 且不写配置/清单；真实旧系统 `/usr/bin/python3` 3.9.6 运行解包制品入口选择 uv 3.12.16 后 `--help` exit 0；无效 `RENORM_PYTHON` 在加载应用前 exit 1（`RENORM_PYTHON` 在 stderr，无帮助输出）。Explicit/维护替代、清单字段与子解释器边界在完整回归和契约中覆盖。
 - **正式环境未修改**：验收前后对 `~/.config/renormterm`、`~/.local/state/renormterm`、`~/.local/share/renormterm*`、`~/.local/bin/renorm`、`~/.bashrc`、`~/.zshrc`、`~/.profile`、`~/.local/state/nvim` 等 10 个路径及子树生成元数据/内容快照（`<report>/formal-before.txt.gz` / `formal-after.txt.gz`，各 348,983 行），`diff` 为空：**0 changed**；未部署、未安装/修改系统软件、未执行正式升级或迁移。
 
 ### 限制与待办
 
-- **等待 Ubuntu 专项验收**：使用安装后的入口、真实解释器路径、符号链接和隔离环境验证 `--help`、Auto/Explicit/`RENORM_PYTHON`、维护替代边界、清单忽略遗留 Python 字段及工作区子进程解释器；Windows 不支持；不进入步骤 4。
-- 本机未运行依赖真实工作区/Neovim/PDF 的 `project-darwin.py` 等重测试（仍留待完整双平台验收），本次只执行与步骤 3 相关的单元/契约、真实解释器入口和隔离制品验收。
-- 步骤 3 的 `RENORM_PYTHON` 维护替代标记仅存在于当前进程及其子进程；没有新增持久状态、服务或兼容层。
+- **等待 Ubuntu 专项验收**：使用安装后的入口、真实解释器路径、符号链接和隔离环境验证 `--help`、Auto/Explicit/`RENORM_PYTHON`、维护替代边界、清单忽略遗留 Python 字段及工作区子进程解释器；同时复核轻量探针与发行源码语法校验在 Ubuntu 的 Python 3.14 环境通过。Windows 不支持；不进入步骤 4。
+- 本机未运行依赖真实工作区/Neovim/PDF 的 `project-darwin.py` 等重测试（留待完整双平台验收），本次只执行步骤 3 相关单元/契约、真实解释器入口、发行构建与隔离性能验收。
+- 步骤 3 的 `RENORM_PYTHON` 维护替代标记仅存在于当前进程及其子进程；没有新增持久状态、服务、缓存或兼容层。
 
 ## macOS 工具链与重构前事实
 
@@ -358,10 +373,10 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 
 1. **步骤 1 已完成并通过人工审核**：macOS 与 Ubuntu 重构前基线验收全部通过，实际结果见上文历史记录；回填 checkpoint 已提交并推送到 `origin/refactor/dependency-model`（`f740618`）。
 2. **步骤 2 已完成**：macOS 实施、审查收尾和 Ubuntu 专项验收全部通过；内置 wcwidth 0.9.6（Unicode 18.0.0）完整分发、无系统 utf8proc 依赖、测试与真实终端结果见上文。步骤 2 检查点为 `341f0bf`、`c92531c`、`06716a4`、`6e870ed`。
-3. **步骤 3 macOS 实施完成，等待 Ubuntu 专项验收**：macOS 实现、测试与隔离验收见“步骤 3：Python 薄入口与解释器选择”章节；Ubuntu 需从推送的 `origin/refactor/dependency-model` 拉取后验证安装后入口、真实解释器路径、符号链接和隔离环境，之后才记录步骤 3 完成。未进入步骤 4。
+3. **步骤 3 macOS 实施与启动性能优化完成，等待 Ubuntu 专项验收**：macOS 实现、轻量探针、惰性候选选择、测试、性能对比与隔离验收见“步骤 3：Python 薄入口与解释器选择”章节；Ubuntu 需从推送的 `origin/refactor/dependency-model` 拉取后验证安装后入口、真实解释器路径、符号链接和隔离环境，并复核轻量运行时探测与发行源码语法校验，之后才记录步骤 3 完成。未进入步骤 4。
 4. **尚未进入步骤 4 / 合并 / 部署**：不开始独立活动证据、不修改旧活动模型，不合并到 `dev`/`main`，不部署至正式环境，不修改正式安装、用户配置或项目数据。
 5. **后续各步骤只启用自己负责的契约集合并补真实断言**，不自动 ignore/跳过；不得在步骤 3 提前实现步骤 4 或更高步骤。
-6. **非强制优化候选（已评估，未实施）**：非显示命令不必要的 `wcwidth` 导入开销仍存在（当前 `renorm --help` 中位约 253ms，完整应用入口约 134ms）；避免它需要延迟多处显示模块导入并影响步骤 2 已验收导入检查，未在步骤 3 改动；不作为步骤 4 或任何后续步骤的强制前置。
+6. **非强制优化候选（已评估，未实施）**：非显示命令不必要的 `wcwidth` 导入开销仍存在（修复后 `renorm --help` 兼容解释器首位约 164ms，其中相对步骤 2 的启动验证增量仅约 6ms）；避免它需要延迟多处显示模块导入并影响步骤 2 已验收导入检查，未在步骤 3 改动；不作为步骤 4 或任何后续步骤的强制前置。
 
 ## Ubuntu 重构前基线验收步骤与预期（已执行，留作原始记录）
 

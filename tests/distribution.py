@@ -149,6 +149,18 @@ class DistributionTests(unittest.TestCase):
             overlay.write_bytes(original)
             secret.unlink(missing_ok=True)
 
+    def test_build_rejects_application_source_above_minimum_python_syntax(self):
+        path = self.checkout / "bin/renorm_config.py"
+        original = path.read_bytes()
+        try:
+            path.write_bytes(original + b"\ntype _FutureAlias = int\n")
+            result = self.package("build", "--local", "--output-dir",
+                                  str(self.base / "syntax-reject"), check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not compatible with Python 3.11+", result.stderr)
+        finally:
+            path.write_bytes(original)
+
     def test_verify_rejects_invalid_archive_and_payload(self):
         self.package("verify", self.archive)
         bad = self.base / "bad.tar.gz"
