@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 初始实施提交为 `341f0bf`，审查收尾修正提交为 `c92531c`，审查记录提交为 `06716a4`，Ubuntu 验收提交为 `6e870ed`。步骤 3 初次 macOS 实现提交为 `65ccd0c`，进度回填提交为 `a236ea5`；本次启动性能修正与修订文档实现提交为 `b97ce78`（`b97ce78c70f968e6523143b5b8a85d467902379e`）；该实现提交的父提交为 `a236ea5`，本回填提交仅更新进度，Ubuntu 专项验收仍待执行。
+- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 初始实施提交为 `341f0bf`，审查收尾修正提交为 `c92531c`，审查记录提交为 `06716a4`，Ubuntu 验收提交为 `6e870ed`。步骤 3 初次 macOS 实现提交为 `65ccd0c`，进度回填提交为 `a236ea5`；本次启动性能修正与修订文档提交为 `b97ce78`（`b97ce78c70f968e6523143b5b8a85d467902379e`），单探针模式统一整理提交为 `831f74d`（`831f74db5880b046196dc6c011371a496f3f3e23`）；本回填提交仅记录最终进度与结果，Ubuntu 专项验收仍待执行。
 - **步骤 1：固定基线和最终契约 — 完成（2026-12-25，已通过人工审核）。** macOS 与 Ubuntu 重构前基线验收均已完成，实际结果见下文历史记录。
 - **步骤 2：Unicode 自包含 — 完成（2026-12-25）。** macOS 实施、审查收尾、相关测试及最后轻量审查完成；Ubuntu 专项验收已执行并通过：必需契约 19/19、Unicode 套件 15/15、完整 11 套件通过、本地构建制品 verify 成功且不访问系统 utf8proc，内置 wcwidth 0.9.6（Unicode 18.0.0）源码、数据、README 与许可证完整分发；详细结果见“步骤 2：Unicode 自包含”章节。
 - **步骤 3：Python 薄入口与解释器选择 — macOS 实施、启动性能优化与隔离验收完成，等待 Ubuntu 专项验收（尚未标记完成）。** `bin/renorm` 旧语法薄入口先选择并验证兼容解释器，再加载 `bin/renorm_app.py` 完整应用；运行时采用重构前的轻量能力探测，源码语法兼容性由开发测试和发行构建校验；Auto 普通启动按优先级惰性探测候选，Manager/状态保留完整枚举；Auto、Explicit、`RENORM_PYTHON`、维护替代边界、工作区子进程解释器和部署清单移除均完成；macOS 必需契约 27/27、11 套件 11/11、只读观察 `error=0`，详见下文步骤 3 章节及保留报告。
@@ -140,15 +140,15 @@ PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/pyth
 初始只读审查对比步骤 2 checkpoint `6e870ed` 与步骤 3 初次实现，发现：兼容解释器首位时每次启动从约 159 ms 增至约 267 ms（+107–108 ms，约 +67%），原因是启动导入 55 个标准库并编译 28 个应用源码一次；旧系统 Python 首位 Auto 每次执行 3 次完整能力探测（分别编译 84 文件次）后再选 3.12，其中 2 个最终未使用。本次按修订后的计划收敛如下：
 
 - 运行时探针恢复步骤 2 的轻量关键能力方案，仅实际导入 8 个关键模块（含 `_curses`）；不再 `find_spec` 枚举其余标准库、不再编译任何应用源码。源码语法验证移到 `tests/python-runtime.py`、契约和 `scripts/package_release.py build`，不进入启动路径。
-- Auto 普通启动引入 `_auto_selection()`：当前兼容稳定解释器仍为 1 次完整能力探针的快速路径；需要发现其他候选时先用无能力导入的元数据探针排序，然后按共享 `_auto_priority()` 仅完整探测能按既有优先级胜出的候选。Manager `discover()` 保持全候选完整枚举并有专门测试。
+- Auto 普通启动引入 `_auto_selection()`：当前兼容稳定解释器仍为 1 次完整能力探针的快速路径；需要发现其他候选时先用同一 `_PROBE` 的无能力导入身份模式（`capabilities=False`）仅读取版本/前缀/稳定性并排序，然后按共享 `_auto_priority()` 仅完整探测能按既有优先级胜出的候选。Manager `discover()` 保持全候选完整枚举并有专门测试。探针脚本、版本/身份解析和选择排序均为单一权威，无额外探测脚本或缓存。
 - 测量方法：同一隔离临时环境解包 `6e870ed` 与修复后工作树；2 次预热 + 12 次交替测量取中位数，覆盖 `--help`、`ls --help`、`--version`、`manage --help`；兼容解释器首位（PATH 首位 uv 3.12.16）与旧系统 Python 首位（PATH `/usr/bin:/bin`，3.9.6；可发现 uv 3.12.16、3.15.0 与 Conda 3.13.12）。报告：`/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step3-perf-after.eu8UzR/`（`timing-results.json`、`probe-counts.json`）；对照原始审查报告 `/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step3-perf-readonly/`。
 
 | 场景（四个命令范围；中位数） | 步骤 2 `6e870ed` | 修复前步骤 3 | 修复后 | 相对 `6e870ed` |
 | --- | ---: | ---: | ---: | ---: |
-| Auto，兼容解释器首位 | 157.6–158.5 ms | 265.9–267.7 ms | **163.3–164.5 ms** | +5.7–6.0 ms（+3.6–3.8%） |
-| Auto，旧系统 Python 首位 | 823.9–826.4 ms | 686.2–688.3 ms | **344.4–345.4 ms** | -479.5–-481.3 ms（-58.2%） |
-| Explicit，兼容解释器首位 | 158.2–158.8 ms | 266.6–267.2 ms | **164.1–164.3 ms** | +5.4–6.1 ms（+3.4–3.8%） |
-| Explicit，旧系统 Python 首位 | 435.2–436.9 ms | 325.4–326.5 ms | **223.2–224.0 ms** | -211.9–-212.8 ms（-48.7–-48.8%） |
+| Auto，兼容解释器首位 | 156.2–157.5 ms | 265.9–267.7 ms | **162.8–163.5 ms** | +5.7–6.6 ms（+3.6–4.2%） |
+| Auto，旧系统 Python 首位 | 821.5–824.4 ms | 686.2–688.3 ms | **344.4–345.6 ms** | -477.0–-479.0 ms（-58.0–-58.1%） |
+| Explicit，兼容解释器首位 | 157.9–158.4 ms | 266.6–267.2 ms | **164.3–164.7 ms** | +6.3–6.6 ms（+4.0–4.2%） |
+| Explicit，旧系统 Python 首位 | 435.6–436.5 ms | 325.4–326.5 ms | **223.3–223.5 ms** | -212.1–-213.1 ms（-48.7–-48.8%） |
 
 - **修复后实际探测次数（四命令一致，隔离审计钩子）**：
   - Auto，兼容解释器首位：1 次能力探针调用、**1 次完整能力探测**（当前 3.12.16）、0 次元数据探针；无未使用候选被探测。
@@ -170,22 +170,22 @@ PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/pyth
 ```
 
 - **必需契约（步骤 1+2+3）**：`OK: 27 required contract(s) passed at steps [1, 2, 3]`，exit **0**；步骤 3 八条契约 `PY-THIN-ENTRY-OLD-INTERPRETER`、`PY-SINGLE-CAPABILITY-PROBE`、`PY-LAZY-AUTO-SELECTION`、`PY-AUTO-NO-PERSISTENT-SELECTION`、`PY-RENORM-PYTHON-OVERRIDE`、`PY-EXPLICIT-MAINTENANCE-FALLBACK-ONLY`、`PY-MANIFEST-NO-PYTHON-SELECTION`、`PY-WORKSPACE-TERMINAL-SELECTED-INTERPRETER` 全部 PASS。`PY-SINGLE-CAPABILITY-PROBE` 验证轻量探针不编译源码、破坏源码不影响运行时探针，而开发/发行校验拒绝非法与 3.12+ 语法；`PY-LAZY-AUTO-SELECTION` 验证只完整探测选中的 3.12 候选且 `discover()` 仍枚举全部候选。
-- **完整 11 套件回归**：exit **0**，**11/11 passed**，`Ran 774`，非 skip 通过 **765**，skip **9**（与步骤 1/2 相同的隔离运行环境资产边界，不计通过），总耗时约 **183.5s**：
-  - configuration OK，Ran 42（通过 40，skip 2），0.828s
-  - dependencies OK，Ran 52，25.817s
-  - distribution OK，Ran 76（新增 release build 拒绝高于最低 Python 语法的应用源码测试），93.638s
-  - maintenance OK，Ran 189（通过 187，skip 2），22.253s
-  - manager OK，Ran 175，20.239s
-  - python-runtime OK，Ran 23（包括轻量探针、源码发行校验、惰性 Auto 选择与完整 Manager 枚举区分），3.088s
-  - project-unit OK，Ran 102，5.723s
-  - platform-contract OK，Ran 13，4.099s
-  - settings OK，Ran 35，0.877s
-  - unicode-display OK，Ran 15，0.250s
-  - validation OK，Ran 52（通过 47，skip 5），6.702s
+- **完整 11 套件回归**：exit **0**，**11/11 passed**，`Ran 774`，非 skip 通过 **765**，skip **9**（与步骤 1/2 相同的隔离运行环境资产边界，不计通过），总耗时约 **187.1s**：
+  - configuration OK，Ran 42（通过 40，skip 2），0.732s
+  - dependencies OK，Ran 52，25.734s
+  - distribution OK，Ran 76（新增 release build 拒绝高于最低 Python 语法的应用源码测试），93.705s
+  - maintenance OK，Ran 189（通过 187，skip 2），22.957s
+  - manager OK，Ran 175，20.564s
+  - python-runtime OK，Ran 23（包括轻量探针、源码发行校验、惰性 Auto 选择与完整 Manager 枚举区分），3.201s
+  - project-unit OK，Ran 102，5.693s
+  - platform-contract OK，Ran 13，3.987s
+  - settings OK，Ran 35，0.832s
+  - unicode-display OK，Ran 15，0.236s
+  - validation OK，Ran 52（通过 47，skip 5），9.486s
 - **只读全量观察**：exit **0**，`SUMMARY conforms=36, mismatch=34, not-probed=5, partial=23`，`error=0`；登记总数 **98**（步骤 3 八条全部 conforms；其余 34 mismatch 仍是已登记旧架构预期差异）。
 - **真实 macOS 解释器路径与隔离行为检查**：前面性能场景及步骤 3 测试覆盖系统 `/usr/bin/python3` 3.9.6 薄入口运行、PATH 首旧次兼容继续选择、有效/无效 `RENORM_PYTHON`、Auto 不写配置、Explicit 失效时配置字节保留/维护替代允许维护命令并拒绝普通工作区启动/重新选择后恢复、部署清单遗留 `python` 字段被忽略且不被写入；全部通过。
 - **候选能力与诊断**：假旧版本、缺 `tarfile` 过滤器、缺 `_curses` 的候选被拒绝并给出具体错误；全部候选不可用时消息列出探测候选、缺失能力与人工恢复指引。开发/发行校验通过 `validate_application_sources()` 覆盖当前 80 个发行 Python 源文件（含 vendored Unicode），并拒绝坏语法与 Python 3.12 `type` 语句；`package_release.py build` 对发行包内所有 `.py` 成员执行该校验，distribution 新增测试确认拒绝发生在生成制品前。
-- **本地打包制品构建与隔离验收（macOS，临时目录，不部署）**：在 `env -i` 隔离 HOME/XDG/TMPDIR 下执行 `package_release.py build --local --output-dir <report>/isolated-build/dist` 与 `package_release.py verify <archive>`，均 exit 0；归档 `renormterm-local-b029b91a434a274d8c7a8eb44442aa1d973a74c2f82d84e0c7952151e21c9269.tar.gz`，artifact_id `b029b91a434a274d8c7a8eb44442aa1d973a74c2f82d84e0c7952151e21c9269`，SHA-256 `f4119890426ea2534bd3cce63180102c4324775d46df1c54c155928b78ff919d`，151 个成员（150 项发行文件 + `artifact.json`）。解包到隔离目录后复验：安装后入口符号链接 `$HOME/.local/bin/renorm` 直接 `--help` exit 0 且不写配置/清单；真实旧系统 `/usr/bin/python3` 3.9.6 运行解包制品入口选择 uv 3.12.16 后 `--help` exit 0；无效 `RENORM_PYTHON` 在加载应用前 exit 1（`RENORM_PYTHON` 在 stderr，无帮助输出）。Explicit/维护替代、清单字段与子解释器边界在完整回归和契约中覆盖。
+- **本地打包制品构建与隔离验收（macOS，临时目录，不部署）**：在 `env -i` 隔离 HOME/XDG/TMPDIR 下执行 `package_release.py build --local --output-dir <report>/isolated-build/dist` 与 `package_release.py verify <archive>`，均 exit 0；归档 `renormterm-local-0a78d45498901d1d87071339a04ccb76219cd94331e6bb7e486e980b4999b5f4.tar.gz`，artifact_id `0a78d45498901d1d87071339a04ccb76219cd94331e6bb7e486e980b4999b5f4`，SHA-256 `edca0144e5d394bfad9073bd41a6897f33dd65f118ff7effc93e5c4d0685e31b`，151 个成员（150 项发行文件 + `artifact.json`）。解包到隔离目录后复验：安装后入口符号链接 `$HOME/.local/bin/renorm` 直接 `--help` exit 0 且不写配置/清单；真实旧系统 `/usr/bin/python3` 3.9.6 运行解包制品入口选择 uv 3.12.16 后 `--help` exit 0；无效 `RENORM_PYTHON` 在加载应用前 exit 1（`RENORM_PYTHON` 在 stderr，无帮助输出）。Explicit/维护替代、清单字段与子解释器边界在完整回归和契约中覆盖。
 - **正式环境未修改**：验收前后对 `~/.config/renormterm`、`~/.local/state/renormterm`、`~/.local/share/renormterm*`、`~/.local/bin/renorm`、`~/.bashrc`、`~/.zshrc`、`~/.profile`、`~/.local/state/nvim` 等 10 个路径及子树生成元数据/内容快照（`<report>/formal-before.txt.gz` / `formal-after.txt.gz`，各 348,983 行），`diff` 为空：**0 changed**；未部署、未安装/修改系统软件、未执行正式升级或迁移。
 
 ### 限制与待办
