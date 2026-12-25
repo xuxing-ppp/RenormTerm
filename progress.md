@@ -190,7 +190,7 @@ PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/pyth
 
 ### Ubuntu 专项验收结果（2026-12-25，实际执行）
 
-- **环境**：Ubuntu 26.04.1 LTS / Linux 7.0.0-56-generic x86_64；`/usr/bin/python3` 为 Python **3.14.4**（`tarfile.data_filter=True`），git 2.53.0，bash 5.3.9，tmux 3.6，nvim 0.11.6；本机无 zsh。验收检出 `d5d6d22043a6aa081ab1c26075d88530e8e431e4`，开始/结束时工作区干净。报告目录：`/var/tmp/rt-step3-ubuntu.Bv3qXl/`（隔离保留，可审核后删除）。
+- **环境**：Ubuntu 26.04.1 LTS / Linux 7.0.0-56-generic x86_64；`/usr/bin/python3` 为 Python **3.14.4**（`tarfile.data_filter=True`），git 2.53.0，bash 5.3.9，tmux 3.6，Shared nvim 0.11.6（本机另有符合版本要求的 Private Neovim）；本机无 zsh。验收检出 `d5d6d22043a6aa081ab1c26075d88530e8e431e4`，开始/结束时工作区干净。报告目录：`/var/tmp/rt-step3-ubuntu.Bv3qXl/`（隔离保留，可审核后删除）。
 - **执行命令**（均使用 `/usr/bin/python3 -B` 和隔离测试环境）：
 
 ```bash
@@ -206,7 +206,7 @@ PY=/usr/bin/python3
 - **完整 11 套件回归**：exit **0**，**11/11 passed**，`Ran 774`，非 skip 通过 **761**，skip **13**，总耗时约 **175.2s**；无 failure/error/timeout。其中 `distribution` 运行 76（新增的发行构建拒绝高于最低 Python 语法源码测试在 Python 3.14 环境通过），其余计数：configuration 42（skip 2）、dependencies 52、maintenance 189（skip 2）、manager 175（skip 1）、python-runtime 23、project-unit 102、platform-contract 13（skip 2）、settings 35、unicode-display 15、validation 52（skip 5）。13 个 skip 与步骤 2 Ubuntu 相同且均属环境/平台边界：9 个隔离环境无正式 Neovim/LuaLS 运行时资产、1 个无 zsh、1 个 curses 原生 wheel-down、2 个 Darwin 专用；产品失败 **0**。
 - **只读全量观察**：exit **0**，`SUMMARY conforms=36, mismatch=34, not-probed=5, partial=23`，`error=0`；登记总数 **98**，步骤 3 八条全部 conforms；34 条 mismatch 仍是已登记旧架构预期差异。
 - **隔离本地制品构建与校验**：在 `env -i` 隔离 HOME/XDG/TMPDIR（PATH 仅 `/usr/bin:/bin`）下运行 `package_release.py build --local --output-dir <report>/dist` 和 `package_release.py verify <archive>`，均 exit **0**；本地制品 `renormterm-local-cdc58cbe3a754f040b0c74cda30c80207195849aedccf71c521d535595d77790.tar.gz`，artifact_id `cdc58cbe3a754f040b0c74cda30c80207195849aedccf71c521d535595d77790`，SHA-256 `d58352b4ea189c781d4fae36c40f432ae99b3c68602e726a3f91966e24fb3f06`，151 个成员（150 项发行文件 + `artifact.json`）。
-- **隔离安装、安装后入口与解释器行为**：在全新隔离 HOME/XDG/TMPDIR 下用 `install.sh --archive <archive> --yes --local --pilot` 安装本地制品（exit **0**）。系统 nvim 0.11.6 低于文档规定的 Neovim 0.13+ 基线，首次直接安装会因既有 Neovim 配置 `whichwrap:append` 兼容性在 Core 编辑器检查处失败；为仅验证步骤 3 的安装制品入口，安装时 PATH 临时放置无操作 `nvim` 占位程序，安装后所有入口/解释器检查均恢复干净 `/usr/bin:/bin:/usr/sbin:/sbin` PATH 且不调用 nvim。结果：
+- **隔离安装、安装后入口与解释器行为**：在全新隔离 HOME/XDG/TMPDIR 下用 `install.sh --archive <archive> --yes --local --pilot` 安装本地制品（exit **0**）。Shared nvim 0.11.6 不满足文档要求的 Neovim 0.13.0+ 版本基线，首次直接安装会因既有 Neovim 配置 `whichwrap:append` 兼容性在 Core 编辑器检查处失败；为仅验证步骤 3 的安装制品入口，安装时 PATH 临时放置无操作 `nvim` 占位程序，安装后所有入口/解释器检查均恢复干净 `/usr/bin:/bin:/usr/sbin:/sbin` PATH 且不调用 nvim。本机已有符合版本要求的 Private Neovim，步骤 15 可使用该 Private Neovim 完成真实 Core 和工作区验收，无需升级 Shared Neovim；本次步骤 3 未执行真实 Neovim 交互验收，此记录保留。结果：
   - 安装后入口 `$HOME/.local/bin/renorm` 为符号链接，指向受管制品 `.../renormterm-app/versions/cdc58c.../bin/renorm`；配置目录 symlink 正确；新 `deployment.json` 仅记录 `activation/application_owner/artifact_id/index_version/links/revision/root`，**无 `python` 字段**。
   - Auto 通过真实安装后入口选择 `/usr/bin/python3`（3.14.4，source/system），`--help` 和 `manage python --json` 均不写配置；配置保持 mode auto。
   - 有效 `RENORM_PYTHON=/home/xuxing/miniforge3/bin/python3` 选择第二份真实兼容解释器 3.14.7（source/environment），不写配置；无效 `RENORM_PYTHON=/nonexistent/override-python` 在加载应用前 exit 1，stderr 含 `RENORM_PYTHON` 与 Python 3.11+ 能力要求，无 Traceback/Usage，不写配置。
@@ -218,7 +218,7 @@ PY=/usr/bin/python3
 
 ### 限制与待办
 
-- 本机系统 nvim 0.11.6 低于当前文档支持的 Neovim 0.13.0+ 基线，不能作为步骤 15 最终真实验收的 Core 运行时；本次仅在步骤 3 隔离安装验证中用临时无操作 `nvim` 占位程序绕过无关 Core 编辑器检查，未修改实现，也不宣称完整 Neovim/Core/工作区交互已验收。
+- Shared nvim 0.11.6 不满足当前文档支持的 Neovim 0.13.0+ 基线，不能作为步骤 15 最终真实验收的 Core 运行时；但本机已有符合版本要求的 Private Neovim，步骤 15 可使用该 Private Neovim 完成真实 Core 和工作区验收，无需升级 Shared Neovim。本次步骤 3 未执行真实 Neovim 交互验收，仅在隔离安装验证中用临时无操作 `nvim` 占位程序绕过无关 Core 编辑器检查，未修改实现，也不宣称完整 Neovim/Core/工作区交互已验收。
 - 本机未运行依赖真实工作区/Neovim/PDF 的 `project-darwin.py` 等重测试（留待完整双平台验收步骤 15），本次只执行步骤 3 相关单元/契约、真实安装入口、发行构建与隔离性能验收。
 - 步骤 3 的 `RENORM_PYTHON` 维护替代标记仅存在于当前进程及其子进程；没有新增持久状态、服务、缓存或兼容层。Windows 不支持；未进入步骤 4。
 
