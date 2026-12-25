@@ -83,10 +83,21 @@ def _private_dir(path):
             raise InstallError(f"Could not secure installation directory {path}: {error}") from error
 
 
+def _write_parent(parent):
+    """Validate or create a write parent without changing existing directory modes."""
+    parent = Path(parent)
+    if not _lexists(parent):
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = parent.lstat()
+    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()):
+        raise InstallError(f"Unsafe installation write directory: {parent}")
+
+
 def _atomic_write(path, data, mode, *, temporary=None):
     path = Path(path)
     parent = path.parent
-    _private_dir(parent)
+    _write_parent(parent)
     if path.is_symlink() or (_lexists(path) and not path.is_file()):
         raise InstallError(f"Unsafe installation file: {path}")
     if temporary is None:

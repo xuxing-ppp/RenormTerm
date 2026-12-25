@@ -396,6 +396,33 @@ class DurableInstallationTests(FirstInstallBase):
                       self.app.STATE / "validation"):
             self.assertFalse(stale.exists(), stale)
 
+    def test_shell_hook_write_preserves_external_parent_mode(self):
+        home = self.app.HOME
+        home.mkdir(mode=0o755)
+        os.chmod(home, 0o755)
+        bashrc = home / ".bashrc"
+        before = b"export USER_SETTING=1\n"
+        bashrc.write_bytes(before)
+        bashrc.chmod(0o640)
+        after = before + b"# RenormTerm hook\n"
+        record = {"path": str(bashrc), "shell": "bash",
+                  "separator": False, "created": False}
+        self.app.shell_hook_plan = lambda app, current=None: ([{
+            "path": bashrc, "key": "shell_bashrc", "shell": "bash",
+            "before": before, "after": after, "mode": 0o640,
+        }], [record])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(installer.install_first(
+                self.app, self.options(preset="minimal", yes=True,
+                                       dep=[("zellij", "private")])), 0)
+        self.assertEqual(home.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(bashrc.read_bytes(), after)
+        self.assertEqual(bashrc.stat().st_mode & 0o777, 0o640)
+        # RenormTerm-owned state remains private.
+        self.assertEqual(self.app.STATE.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(renorm_private.health(self.app, "zellij")["status"],
+                         renorm_private.HEALTHY)
+
     def test_preparation_uses_staged_private_nvim_interpreter(self):
         checks = []
 
