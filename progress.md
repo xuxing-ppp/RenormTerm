@@ -1,14 +1,15 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-25（步骤 4 最终收尾完成：`renorm ls` 恢复正常 Zellij/tmux 只读查询与只读过期记录过滤，维护安全保持独立直接证据与工具不可用回退；macOS 完整回归/真实制品验收与 Ubuntu 定向/真实验收复验通过，等待人工审核）
+最后更新：2026-12-25（步骤 5 启动与维护共同锁完成：复用既有维护独占锁协调工作区启动与持久终端创建，覆盖双向等待、崩溃/残留证据与故障注入；macOS 完整 13 套件回归与 Ubuntu 实机定向验收通过，等待人工审核）
 
 ## 当前状态
 
-- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 初始实施提交为 `341f0bf`，审查收尾修正提交为 `c92531c`，审查记录提交为 `06716a4`，Ubuntu 验收提交为 `6e870ed`。步骤 3 初次 macOS 实现提交为 `65ccd0c`，进度回填提交为 `a236ea5`；启动性能修正与修订文档提交为 `b97ce78`（`b97ce78c70f968e6523143b5b8a85d467902379e`），单探针模式统一整理提交为 `831f74d`（`831f74db5880b046196dc6c011371a496f3f3e23`），最终性能结果记录提交为 `d5d6d22`。步骤 4 初次 macOS 实现与测试提交为 `b8aa3f5`（`b8aa3f5e5ce62a6d0f8a624abe4c0ae33f2fd994`），初次进度回填为 `5b01205`；审查后简化修正提交为 `fe97647`（`fe9764729bf4980b6ba79c7a80e152a233a2c7de`），进度回填为 `6553887`；步骤 4 审查收尾修复提交为 `6e113df`（`6e113df1e9531a2e48b5925ded7aa8665c017d65`），进度回填为 `f985e8e`；boot UUID 校验收尾提交为 `440a6fc`（`440a6fc49078eb659abb71cb394d04b3871d65f1`），进度记录为 `86456f7`；步骤 4 实机问题最小修复与 Ubuntu 专项验收提交为 `3079cae`，进度回填为 `16141e9`；最终收尾实现提交为 `4adbfd4`（`4adbfd48a5e2d781a4b68562bb98508bb79b375f`），本次进度回填提交自身 hash 以 `git log -1` 为准。
+- 工作分支：`refactor/dependency-model`；步骤 1 回填提交为 `f740618`（父提交为基线/测试设施 checkpoint `69ac655`）。步骤 2 初始实施提交为 `341f0bf`，审查收尾修正提交为 `c92531c`，审查记录提交为 `06716a4`，Ubuntu 验收提交为 `6e870ed`。步骤 3 初次 macOS 实现提交为 `65ccd0c`，进度回填提交为 `a236ea5`；启动性能修正与修订文档提交为 `b97ce78`（`b97ce78c70f968e6523143b5b8a85d467902379e`），单探针模式统一整理提交为 `831f74d`（`831f74db5880b046196dc6c011371a496f3f3e23`），最终性能结果记录提交为 `d5d6d22`。步骤 4 初次 macOS 实现与测试提交为 `b8aa3f5`（`b8aa3f5e5ce62a6d0f8a624abe4c0ae33f2fd994`），初次进度回填为 `5b01205`；审查后简化修正提交为 `fe97647`（`fe9764729bf4980b6ba79c7a80e152a233a2c7de`），进度回填为 `6553887`；步骤 4 审查收尾修复提交为 `6e113df`（`6e113df1e9531a2e48b5925ded7aa8665c017d65`），进度回填为 `f985e8e`；boot UUID 校验收尾提交为 `440a6fc`（`440a6fc49078eb659abb71cb394d04b3871d65f1`），进度记录为 `86456f7`；步骤 4 实机问题最小修复与 Ubuntu 专项验收提交为 `3079cae`，进度回填为 `16141e9`；最终收尾实现提交为 `4adbfd4`（`4adbfd48a5e2d781a4b68562bb98508bb79b375f`），进度回填为 `72dba99`。步骤 5 实现提交为 `d0bb1c0`（`d0bb1c086970b4958ef9b33c7bf6caf8647c40a6`），本次进度回填提交自身 hash 以 `git log -1` 为准。
 - **步骤 1：固定基线和最终契约 — 完成（2026-12-25，已通过人工审核）。** macOS 与 Ubuntu 重构前基线验收均已完成，实际结果见下文历史记录。
 - **步骤 2：Unicode 自包含 — 完成（2026-12-25）。** macOS 实施、审查收尾、相关测试及最后轻量审查完成；Ubuntu 专项验收已执行并通过：必需契约 19/19、Unicode 套件 15/15、完整 11 套件通过、本地构建制品 verify 成功且不访问系统 utf8proc，内置 wcwidth 0.9.6（Unicode 18.0.0）源码、数据、README 与许可证完整分发；详细结果见“步骤 2：Unicode 自包含”章节。
 - **步骤 3：Python 薄入口与解释器选择 — 完成（2026-12-25，等待人工审核）。** `bin/renorm` 旧语法薄入口先选择并验证兼容解释器，再加载 `bin/renorm_app.py` 完整应用；运行时采用重构前的轻量能力探测，源码语法兼容性由开发测试和发行构建校验；Auto 普通启动按优先级惰性探测候选，Manager/状态保留完整枚举；Auto、Explicit、`RENORM_PYTHON`、维护替代边界、工作区子进程解释器和部署清单移除均完成；macOS 必需契约 27/27、11 套件 11/11、只读观察 `error=0`；Ubuntu 必需契约 27/27、python-runtime 23/23、完整 11 套件 11/11（Ran 774，非 skip 761，skip 13）、只读观察 `error=0`，并完成本地制品隔离构建/校验、安装后入口/符号链接、真实解释器路径、Auto/Explicit/`RENORM_PYTHON`、维护替代及清单字段验证，详见下文步骤 3 章节及保留报告。
 - **步骤 4：独立活动证据 — 最终收尾完成（2026-12-25，等待人工审核）。** `renorm_activity.activity` 直接从拥有的会话 socket、客户端记录与真实进程启动身份、Private 持久终端 socket / `tmux-owner.json` / 生产者进程、Linux `/proc` 作用域、项目索引与后端证据分类为 `active` / `inactive` / `unknown`，维护阻止不依赖 Core/Manager、不执行受管工具；`renorm ls` 正常路径恢复复用 Zellij/tmux 只读查询，持久终端数量按真实存活会话过滤过期索引记录（不写索引），仅在工具不可用时回退到直接证据作保守判断。Preview 作为工作区 Zellij pane 已被工作区/持久终端证据覆盖，不再做独立 PID/mtime 判断；索引 `operations` 与过期记录不阻止；只有确实无法验证的自有资源（损坏/不可读身份、权限错误、异常文件类型等）才 Unknown 并报告具体原因；合法但 PID 启动身份不同判旧记录 Inactive，损坏的启动身份格式判 Unknown；boot ID 校验规范 UUID 格式，无效格式判 Unknown，仅合法但不同的 UUID 判旧启动记录 Inactive。删除旧 Manager 活动代理、`Manager.client_snapshot`、`_settle_terminals`、Manager mixin `activity_scopes`、`renorm_platform.preview_ended`、`renorm_process.start_epoch`；`Manager.locked` 复用共享索引校验，维护调用方使用新 `blocks`/状态。macOS 实机验收发现两项问题并已最小修复：tmux backend 存活时不再把索引中的过期终端记录当作存活终端；Zellij 只扫描 `contract_version_*` 会话 socket 并通过真实 server 进程 `--server`/`ZELLIJ_SESSION_NAME` 映射会话名，忽略 Neovim RPC 与 `api`/`web_server_bus` 等内部 socket。最终收尾恢复 `renorm ls` 正常只读工具查询并保留工具不可用时的直接证据回退；macOS 必需契约 31/31、`activity` 19、`project-unit` 104、完整 12 套件 12/12（Ran 795，非 skip 786，skip 9）、只读观察 `conforms=41, mismatch=33, not-probed=5, partial=20` 且 `error=0`，真实隔离制品三阶段验收与 Ubuntu 31/31、`activity` 19（skip 1）、`project-unit` 104、`maintenance` 189 及真实 tmux/scope 复验通过；未进入步骤 5，未部署至正式环境，未合并分支。
+- **步骤 5：启动与维护共同锁 — 完成（2026-12-25，等待人工审核）。** 复用既有维护独占锁：`renorm_maintenance.exclusive` 是 `locked()` 与启动共用的唯一独占 state 目录锁，`renorm_managed.workspace_start` 由共享锁改为同一独占锁（保留中断激活/包事务检查且不触发维护恢复）；`Manager.ensure_ui`（含 macOS 覆盖路径）通过 `_prepare_ui` 在锁内完成依赖验证、UI 启动、等待可独立观察的活动证据与索引登记；`Manager.open` 在锁内执行预检与项目发现后才进入 UI 启动；`Manager.new_terminal` 统一经 `_new_terminal` 在锁内启动/登记持久终端；长时间交互客户端不持锁。不保存“启动中”标记、不以超时推定安全、不新增另一套锁服务、不改步骤 4 活动检测、不提前实现步骤 8 执行计划。macOS 必需契约 37/37、新增 `startup-lock` 7/7、完整 13 套件 13/13（Ran 802，非 skip 793，skip 9）、只读观察 `conforms=46, mismatch=30, not-probed=3, partial=19` 且 `error=0`；Ubuntu 必需契约 37/37、`startup-lock` 7/7（真实跨进程 flock 竞争、SIGKILL 终止进程、创建后登记前故障注入 `exit 91/92`、残留 socket 不构成活动、真实 `/proc` 扫描）、`activity` 19、`project-unit` 104、`maintenance` 189、`manager` 175 及观察 `error=0` 均通过，正式路径 10 项前后快照 diff 为空；详见“步骤 5：启动与维护共同锁”章节。未进入步骤 6，未部署，未合并分支。
 - 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 4 新增/修改的代码、测试、`scripts/release-files.txt`、`docs/development.md` 与三份文档一起提交。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
 - 其余较早的基线、测试设施和正式环境核对记录保留在下方作为历史记录。
 
@@ -324,6 +325,61 @@ PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/pyth
 - Shared nvim 0.11.6 不满足当前文档支持的 Neovim 0.13.0+ 基线，不能作为步骤 15 最终真实验收的 Core 运行时；但本机已有符合版本要求的 Private Neovim，步骤 15 可使用该 Private Neovim 完成真实 Core 和工作区验收，无需升级 Shared Neovim。本次步骤 3 未执行真实 Neovim 交互验收，仅在隔离安装验证中用临时无操作 `nvim` 占位程序绕过无关 Core 编辑器检查，未修改实现，也不宣称完整 Neovim/Core/工作区交互已验收。
 - `renorm ls` 正常复用 Zellij/tmux 只读查询，工具不可用时回退到不依赖 Core/Manager 的直接证据；维护阻止始终直接读自有证据、不执行受管命令。未登记但存活的会话 socket/scope 仍会阻止维护并通过 `sessions` 报告，但不会凭空生成索引项目行；Manager UI 独立入口与完整打开语义仍属步骤 13。未开始步骤 5（启动与维护共同锁/故障注入未实现）；未部署、未合并分支。
 
+## 步骤 5：启动与维护共同锁（macOS 实施与完整回归、Ubuntu 实机定向验收完成）
+
+### 实现范围（提交 `d0bb1c0`）
+
+- **唯一维护独占锁复用**：在 `renorm_maintenance` 提取 `exclusive(app)`（对 `app.STATE` 目录 `O_DIRECTORY|O_NOFOLLOW` + `flock(LOCK_EX)`），`locked()` 在其上保留既有的激活恢复、包事务恢复与部署检查；`renorm_managed.workspace_start(app)` 改用同一 `exclusive` 锁，而不是另建锁或共享锁。启动在 `workspace_start` 中仍拒绝未恢复的激活/包事务证据（且不自行执行维护恢复），锁在进程创建、等待活动证据和登记期间保持，退出/异常时由 `finally` 或内核自动释放。没有“启动中”标记文件、超时推定安全、第二套锁服务或新的持久状态。
+- **工作区启动临界区**：`Manager.ensure_ui` 作为公共入口持有 `workspace_start`，调用无重入假设的内部 `_prepare_ui` 完成依赖验证、检查/创建 Zellij 会话、等待会话/编辑器 pane 可查询以及索引登记；失败后的交互式恢复在释放锁之后运行（保留既有失败恢复行为）。`DarwinManager._prepare_ui` 沿用 Darwin 的 `startup_lock`/bootstrap 启动路径并继承同一外层启动锁，不重复取得维护锁。`Manager.open` 在锁内完成依赖预检与项目发现/迁移到 origin 的判断，锁释放后才运行长时间客户端/编辑会话；启动等待维护事务完成后再读取新配置/安装状态。`Manager.frontend` 的其他打开路径仍经 `ensure_ui` 的统一入口。
+- **持久终端统一创建入口**：`Manager.new_terminal` 以 `workspace_start` 包裹无锁内部 `_new_terminal`，在锁内从空闲启动私有 tmux backend/创建会话并登记 terminal record；已有的打开中终端/工作区加入也走同一入口，不再存在从完全空闲到受保护运行时的维护竞态。等待终端活动证据有界（既有 3 秒创建等待）不是锁安全超时；实际保护仍依赖独立活动证据。
+- **活动与故障边界**：不修改 `renorm_activity` 的分类规则，不实现步骤 8 的计划文件/全局执行计划。子进程创建后、正常登记前启动器异常退出时，锁由内核释放，而 Zellij/tmux 已创建的真实 socket/server/owner/scope 证据仍能被后续维护直接发现并阻止；“杀进程/仅剩 stale socket 残留文件”由步骤 4 的活动规则分类为 Inactive，不因文件存在阻止维护。
+- **测试与文档**：新增 `tests/refactor_lock.py`（隔离测试中的真实 Unix socket/长驻 server/flock/故障注入夹具，不触碰正式环境）与 `tests/startup-lock.py`（7 个聚焦用例，加入 `tests/refactor_baseline.py` 的 13 套件）；`tests/refactor_contracts.py` 启用步骤 5（`ENABLED_STEPS={1,2,3,4,5}`）并为 6 条步骤 5 契约提供可执行探针（原有 `LOCK-MAINTENANCE-EXCLUSIVE-BASELINE` 继续保留）；`docs/architecture.md`、`docs/development.md` 更新共同锁语义与测试入口。没有暂时停用的产品功能。
+
+### macOS 验证命令与结果（2026-12-25，实际执行）
+
+使用隔离 uv CPython 3.12.16、`-B`，所有子进程使用临时 HOME/XDG/TMPDIR 与 `isolation.owned_process` 回收；报告目录 `/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step5-mac/`（保留供审核，可删除），契约报告 `/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step5-contracts.json`。
+
+```bash
+PY=/Users/xuxing/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12
+"$PY" -B tests/refactor_contracts.py --json <report>/rt-step5-contracts.json
+"$PY" -B tests/startup-lock.py -v
+"$PY" -B tests/refactor_baseline.py --timeout 300   --json <report>/baseline.json --log-dir <report>/logs
+"$PY" -B tests/refactor_contracts.py --observe --json <report>/observe.json
+```
+
+- **必需契约**：`OK: 37 required contract(s) passed at steps [1, 2, 3, 4, 5]`，exit **0**。步骤 5 六条新探针全部 PASS：`LOCK-STARTUP-OUTERMOST-SAME-LOCK`（维护持锁时启动未预检/建索引/启动运行时，释放后读取新状态）、`LOCK-STARTUP-RELEASE-AFTER-VISIBLE`（启动在真实子进程就绪期间持锁，等待维护随后看到 active）、`LOCK-MAINT-WAIT-THEN-RECHECK`（等待启动结束后重新检查活动并拒绝变更）、`LOCK-NO-REENTRANT-INTERNAL`（UI 启动、终端创建与 open 不调用 `locked`/不死锁）、`LOCK-CRASH-BEFORE-REGISTRATION`（工作区与终端分别在登记前 `os._exit(91/92)`，存活证据仍阻止维护；杀掉服务器后残留 stale socket 不阻止）、`LOCK-WAIT-READS-NEW-STATE`（等待维护完成后读取新状态）。
+- **新增聚焦套件**：`tests/startup-lock.py -v` → `Ran 7 tests ... OK`，exit **0**；覆盖真实跨进程 flock 竞争、启动锁在独立证据可见前不释放、维护等待后重查拦截变更、持久终端共同入口、无重入内部调用、工作区/持久终端创建后登记前崩溃、退出后锁释放及残留 socket 不阻塞。
+- **完整 13 套件回归**：exit **0**，**13/13 passed**，无 failure/error/timeout；`Ran 802`，非 skip 通过 **793**，skip **9**（配置 2、maintenance 2、validation 5，均为此前已记录的隔离运行环境资产边界），总耗时约 **191s**。分套件：activity 19、configuration 42（skip 2）、dependencies 52、distribution 76、maintenance 189（skip 2）、manager 175、python-runtime 23、project-unit 104、platform-contract 13、settings 35、startup-lock 7、unicode-display 15、validation 52（skip 5）。`tests/manager.py` 的既有工作区启动、恢复与索引测试全部通过。
+- **只读全量观察**：exit **0**，`SUMMARY conforms=46, mismatch=30, not-probed=3, partial=19`，`error=0`；登记总数 99 条（含 HARNESS），步骤 5 六条加入 conforms，其余 mismatch/partial/not-probed 仍属后续未实施步骤的预期旧架构差异。
+- **隔离/范围**：只使用测试自有的临时 socket/进程与隔离环境，测试清理了所有 fake Zellij/tmux server；未运行正式安装/部署/升级/迁移，未修改用户配置或系统软件；未重跑重型 GUI `project-darwin.py`/`project-host.py`（留步骤 15）。
+
+### Ubuntu 专项验收结果（2026-12-25，实际执行）
+
+- 环境：Ubuntu 26.04.1 LTS / Linux 7.0.0-56-generic x86_64，`/usr/bin/python3` 3.14.4，git 2.53.0；检出提交 `d0bb1c0`（工作树干净），报告目录 `/var/tmp/rt-s5-ubuntu.0tdmH2/`（隔离保留，可审核后删除）。
+- 执行命令（隔离 HOME/XDG/TMPDIR 由测试设施创建；`-B`）：
+
+```bash
+cd ~/Projects/RenormTerm
+/usr/bin/python3 -B tests/refactor_contracts.py --json "$REPORT/contracts-required.json"
+/usr/bin/python3 -B tests/startup-lock.py -v
+/usr/bin/python3 -B tests/activity.py -q
+/usr/bin/python3 -B tests/project-unit.py -q
+/usr/bin/python3 -B tests/maintenance.py -q
+/usr/bin/python3 -B tests/manager.py -q
+/usr/bin/python3 -B tests/refactor_contracts.py --observe --json "$REPORT/observe.json"
+```
+
+- **必需契约**：`OK: 37 required contract(s) passed at steps [1, 2, 3, 4, 5]`，exit **0**；步骤 5 六条探针全部 PASS。
+- **聚焦共同锁套件**：`tests/startup-lock.py` exit **0**，`Ran 7 tests ... OK`；在真实 Linux 进程、真实 `/proc` 活动读取、真实 Unix socket 与跨进程 `flock` 上验证维护/启动双向等待、SIGKILL 进程终止、故障注入退出 91/92、残留 socket 不误判活动及无重入调用。
+- **受影响回归**：`activity` exit **0**（Ran 19）、`project-unit` exit **0**（Ran 104）、`maintenance` exit **0**（Ran 189）、`manager` exit **0**（Ran 175）；`--observe` exit **0**，`conforms=46, mismatch=30, not-probed=3, partial=19`、`error=0`。
+- **隔离核对**：验收前后对 10 个正式用户路径生成相同格式的元数据快照 `formal-before.txt`/`formal-after.txt`（各 3419 行），`diff` 为空（`formal-diff.txt` 0 行），**0 changed**；未执行部署/安装/升级/迁移，未修改正式配置或系统软件；验收结束无残留 fake server 进程（`ps` 过滤为空）。
+
+### 限制与待办
+
+- 本步骤只解决启动与维护共同锁协调；未实现步骤 8 的全局执行计划、未实现步骤 6 的 Private 记录/健康模型，也不改变步骤 4 的活动证据规则。没有新增持久化状态、后台服务或超时安全性假设。
+- `tests/startup-lock.py` 与契约探针使用真实 OS flock、进程、Unix socket、SIGKILL 和故障注入，并以受控 fake Zellij/tmux server 代替完整应用 GUI/Core 工具交互；真实 Zellij/tmux/Neovim/Ubuntu scope 的端到端交互验收已在步骤 4 记录，完整 GUI/PDF/语言服务验收留待步骤 15 双平台验收。Ubuntu 本轮按阶段纪律只运行相关套件与契约，不重复全量 13 套件矩阵。
+- Shared nvim 0.11.6 不满足 Neovim 0.13.0+ 基线的既有环境限制仍保留；未部署、未合并分支、未进入步骤 6。
+
 ## macOS 工具链与重构前事实
 
 - 机器：Darwin 27.2.0 / macOS 27.2.1 / arm64。
@@ -500,6 +556,8 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 - Ubuntu（步骤 4，历史）：`/var/tmp/rt-s4-ubuntu.IXb2jQ/` 包含 `environment.txt`、`formal-before.txt`/`formal-after.txt`/`formal-diff.txt`、`contracts-required*.txt`/`.json`、`baseline*.txt`/`.json`、`logs*/`、`contracts-observe-after-fix.txt`/`.json`、`activity-after-fix.txt`、`final-build/`（隔离构建输出、日志与本地制品归档/sha256）、`final-install*.txt`/`.err`、`final-real.py`/`.json`/`.err`（真实验收脚本与完整证据）、`explore-baseline.*`（修复前问题复现）；重型隔离 runtime/安装副本已清理，仅保留日志/报告/1.4MB 本地制品供审核。
 - macOS（步骤 4 最终收尾）：`/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step4-final/` 包含 `baseline.json`、`logs/`、`contracts` 输出、`build-committed.txt`/`verify-committed.txt`、`dist-committed/` 本地干净制品、`acceptance-committed/` 真实三阶段验收 `acceptance.json`/`stdout.txt`/`cleanup.txt` 与只读验收脚本；隔离 base 已清理。
 - Ubuntu（步骤 4 最终收尾）：`/var/tmp/rt-s4-ubuntu-final/` 包含 `contracts.txt`、`activity.txt`、`project-unit.txt`、`maintenance.txt`、`ubuntu_real.py`/`ubuntu-real.json`/`ubuntu-real.stdout`/`ubuntu-real-cleanup.txt`；隔离测试 base/runtime 副本与 scope 进程已清理。
+- macOS（步骤 5）：`/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step5-mac/`（`baseline.json`、`logs/`、`observe.json`/`.txt`）与 `rt-step5-contracts.json`；测试自有临时 socket/进程已回收。
+- Ubuntu（步骤 5）：`/var/tmp/rt-s5-ubuntu.0tdmH2/` 包含 `environment.txt`、`formal-before.txt`/`formal-after.txt`/`formal-diff.txt`、`contracts-required.txt`/`.json`、`startup-lock.txt`、`activity.txt`、`project-unit.txt`、`maintenance.txt`、`manager.txt`、`observe.txt`/`.json`、`rc.txt`、`checkout.txt`；测试自有隔离环境已由运行器清理，无残留 fake server 进程。
 
 所有测试自有临时 HOME/XDG/worktree/进程已清理；没有后台测试进程残留。这些目录仅用于审核诊断，不进入 Git，不是运行时或发布所需资源。
 
@@ -508,10 +566,11 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 1. **步骤 1 已完成并通过人工审核**：macOS 与 Ubuntu 重构前基线验收全部通过，实际结果见上文历史记录；回填 checkpoint 已提交并推送到 `origin/refactor/dependency-model`（`f740618`）。
 2. **步骤 2 已完成**：macOS 实施、审查收尾和 Ubuntu 专项验收全部通过；内置 wcwidth 0.9.6（Unicode 18.0.0）完整分发、无系统 utf8proc 依赖、测试与真实终端结果见上文。步骤 2 检查点为 `341f0bf`、`c92531c`、`06716a4`、`6e870ed`。
 3. **步骤 3 已完成，等待人工审核**：macOS 实施、轻量探针、惰性候选选择、性能对比与隔离验收，以及 Ubuntu 专项验收（必需契约 27/27、python-runtime 23/23、完整 11 套件 11/11、安装后入口/符号链接/真实解释器路径、Auto/Explicit/`RENORM_PYTHON`/维护替代、清单字段与部署制品源码校验）全部通过；详见“步骤 3：Python 薄入口与解释器选择”章节。本次验收未修改产品代码，未进入步骤 4。
-4. **步骤 4 已完成最终收尾，等待人工审核**：维护安全由独立直接证据判定，`renorm ls` 恢复正常 Zellij/tmux 只读查询并只读过滤过期终端，仅在工具不可用时回退直接证据保守判断；真实 macOS 三阶段验收确认 `Closed 2 -> 1 -> 无活动行` 与维护仅在无活动时放行，macOS 必需契约 31/31、`activity` 19、`project-unit` 104、完整 12 套件 12/12（Ran 795，非 skip 786，skip 9）、只读观察 `error=0`；Ubuntu 必需契约 31/31、`activity` 19（skip 1）、`project-unit` 104、`maintenance` 189 及真实 tmux/`/proc` scope 三阶段复验通过。最终实现提交 `4adbfd4`，详见“步骤 4：独立活动证据”最终收尾小节；未部署、未合并分支、未进入步骤 5。
-5. **尚未进入步骤 5 / 合并 / 部署**：不开始启动与维护共同锁协调、不实现步骤 5 执行计划或故障注入，不合并到 `dev`/`main`，不部署至正式环境，不修改正式安装、用户配置或项目数据。
-6. **后续各步骤只启用自己负责的契约集合并补真实断言**，不自动 ignore/跳过；不得在步骤 4 提前实现步骤 5 或更高步骤。
-7. **非强制优化候选（已评估，未实施）**：非显示命令不必要的 `wcwidth` 导入开销仍存在（修复后 `renorm --help` 兼容解释器首位约 164ms，其中相对步骤 2 的启动验证增量仅约 6ms）；避免它需要延迟多处显示模块导入并影响步骤 2 已验收导入检查，未在步骤 3 改动；不作为步骤 4 或任何后续步骤的强制前置。
+4. **步骤 4 已完成最终收尾**：维护安全由独立直接证据判定，`renorm ls` 恢复正常 Zellij/tmux 只读查询并只读过滤过期终端，仅在工具不可用时回退直接证据保守判断；macOS 与 Ubuntu 的真实活动/终端验收、契约与回归已通过。最终实现提交 `4adbfd4`，详见“步骤 4：独立活动证据”章节。
+5. **步骤 5 已完成，等待人工审核**：启动与持久终端创建复用既有维护独占锁，工作区启动/终端创建在锁内完成验证、进程创建、证据可见与登记，维护在锁内重查活动；macOS 必需契约 37/37、完整 13 套件 13/13（Ran 802，非 skip 793，skip 9）、观察 `error=0`；Ubuntu 必需契约 37/37、`startup-lock` 7/7（真实 flock 竞争、SIGKILL、故障注入与残留 socket 分类）、`activity` 19、`project-unit` 104、`maintenance` 189、`manager` 175、观察 `error=0`，正式路径快照未变化。实现提交 `d0bb1c0`，详见“步骤 5：启动与维护共同锁”章节；未部署、未合并分支、未进入步骤 6。
+6. **尚未进入步骤 6 / 合并 / 部署**：不开始 Private 记录/健康/所有权切换、不实现步骤 8 执行计划，不合并到 `dev`/`main`，不部署至正式环境，不修改正式安装、用户配置或项目数据。
+7. **后续各步骤只启用自己负责的契约集合并补真实断言**，不自动 ignore/跳过；不得在步骤 5 提前实现步骤 6 或更高步骤。
+8. **非强制优化候选（已评估，未实施）**：非显示命令不必要的 `wcwidth` 导入开销仍存在（修复后 `renorm --help` 兼容解释器首位约 164ms，其中相对步骤 2 的启动验证增量仅约 6ms）；避免它需要延迟多处显示模块导入并影响步骤 2 已验收导入检查，未在步骤 3 改动；不作为后续步骤的强制前置。
 
 ## Ubuntu 重构前基线验收步骤与预期（已执行，留作原始记录）
 
