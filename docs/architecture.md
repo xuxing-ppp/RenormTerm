@@ -58,13 +58,28 @@ what is installed.
 
 These records answer different questions and are deliberately separate:
 
-- **Runtime selection** (`runtime/dependencies.json` and
-  `runtime/mason-selected.txt` under the XDG data directory) records the
-  provider and version chosen for a tool, plus release pins and verified
-  candidates.
-- **Ownership records** (`dependencies.json` under the XDG state directory)
-  record which files, packages, libraries, transactions and Mason packages
-  RenormTerm installed. They are evidence for safe removal, not a selection.
+- **Private installation records** (`private-installations.json` under the
+  XDG state directory, `DEPENDENCY_SCHEMA_VERSION` 4) are the single
+  authority for Private installation intent, backend, location, owned files,
+  content digests, release pins and Mason receipt proof. Record existence is
+  the user's intent to keep one installation; Provider, Feature, plan usage
+  and runtime health are not stored. Health is recomputed from the record,
+  current files and the current application specification as not installed,
+  healthy, broken (missing, incomplete, corrupt, pin/receipt invalid or
+  ownership unknown), pending when temporarily uninspectable, or residual when
+  RenormTerm-owned files exist without a record. Pending never turns into
+  broken automatically; residual and ownership-unknown files are not claimed
+  or deleted automatically.
+- **Runtime execution selection** (`runtime/dependencies.json`) records only
+  the applied execution targets (`schema` and `selected`) needed by the
+  current runtime model. It never supplies installation intent, pins or
+  health. The separate `mason-selected.txt` intent file and old
+  `verified`/`releases` runtime fields are deleted. Old dependency metadata
+  and old record formats are rejected read-only and never converted.
+- **Shared and system ownership records** (`dependencies.json` under the XDG
+  state directory) retain file bundles, system package and transaction
+  evidence for objects outside the Private record model. Legacy Private
+  ownership sections in that file are rejected read-only.
 - **Deployment manifest** (`deployment.json` under the XDG state directory)
   records the installed RenormTerm root, revision, linked entry points and
   shell hook ownership. It records deployment facts only; the Python selection
@@ -119,14 +134,13 @@ its journal, token and backup identity prove that restoration is safe.
 Ambiguous evidence is retained and reported in Diagnostics rather than
 guessed at.
 
-`renorm manage clean` and Manager Clean Up separate disposable resources,
-inactive RenormTerm-owned Private copies and unused Private packages after
-activity and transaction checks. Disposable resources start selected; package
-copies never do. Required dependencies, active consumers, pending transactions,
-unverifiable ownership evidence and external Shared installations are
-protected. `renorm manage clean --remove-mason NAME` explicitly requests
-removal of one RenormTerm-owned Mason package; manual or unverified Mason
-packages are never removed by cleanup.
+`renorm manage clean`, application Upgrade and the old Clean management
+entries are temporarily withdrawn at this checkpoint because their remaining
+paths consume pre-record selection/health state. The retained installer,
+Manager configuration Apply and explicit Private package repair/uninstall use
+Private records; Private repair and uninstall are not blocked by a configured
+Shared Provider. Clean and Upgrade return an explicit temporary-unavailable
+error and leave all state untouched until their later migration steps.
 
 ## Settings
 

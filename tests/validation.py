@@ -27,6 +27,8 @@ spec.loader.exec_module(app_module)
 import renorm_config
 import renorm_deps
 import renorm_validation
+sys.path.insert(0, str(ROOT / "tests"))
+import private_fixture
 
 
 class ValidationTests(unittest.TestCase):
@@ -77,11 +79,12 @@ class ValidationTests(unittest.TestCase):
         deps = renorm_deps.Dependencies(self.app)
         receipt = self.runtime / "dependencies.json"
         saved = json.loads(receipt.read_text()) if receipt.is_file() else {}
-        saved.setdefault("schema", 3)
-        saved.setdefault("selected", {})[name] = str(path.relative_to(self.runtime))
-        saved.setdefault("verified", {})[name] = renorm_deps.signature(path)
-        saved.setdefault("releases", {})[name] = deps.releases[name]["sha256"]
+        saved = {"schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
+                 "selected": dict(saved.get("selected") or {})}
+        saved["selected"][name] = str(path.relative_to(self.runtime))
         receipt.write_text(json.dumps(saved))
+        private_fixture.seed_release(self.app, name,
+                                     path=self.runtime / "tools" / name)
         deps.ensure_command(name, path)
 
     def private(self, name):
@@ -393,7 +396,7 @@ class ValidationTests(unittest.TestCase):
         deps.ensure_command(name, target)
         receipt = self.runtime / "dependencies.json"
         saved = json.loads(receipt.read_text()) if receipt.is_file() else {
-            "schema": 3, "selected": {}, "verified": {}, "releases": {}}
+            "schema": 4, "selected": {}, "verified": {}, "releases": {}}
         saved.setdefault("selected", {})[name] = str(target)
         receipt.write_text(json.dumps(saved))
 
@@ -407,7 +410,7 @@ class ValidationTests(unittest.TestCase):
             deps.ensure_command(alias, path if path.is_absolute() else self.runtime / path)
         receipt = self.runtime / "dependencies.json"
         saved = json.loads(receipt.read_text()) if receipt.is_file() else {
-            "schema": 3, "selected": {}, "verified": {}, "releases": {}}
+            "schema": 4, "selected": {}, "verified": {}, "releases": {}}
         saved.setdefault("selected", {})[name] = encoded
         receipt.write_text(json.dumps(saved))
         (self.runtime / "mason-selected.txt").write_text(name + "\n")
@@ -418,7 +421,7 @@ class ValidationTests(unittest.TestCase):
         self.mason("pyright", "1.1.414")
         renorm_deps.write_selection(
             self.runtime, {"pyright": "mason/bin/pyright-langserver"},
-            {"schema": 3, "selected": {"pyright": "mason/bin/pyright-langserver"},
+            {"schema": 4, "selected": {"pyright": "mason/bin/pyright-langserver"},
              "verified": {}, "releases": {}},
             aliases={"pyright-langserver": "mason/bin/pyright-langserver",
                      "pyright": "mason/bin/pyright"})
@@ -852,7 +855,7 @@ class ValidationTests(unittest.TestCase):
         deps = renorm_deps.Dependencies(app)
         entry = runtime_path / "tools/termpdf/termpdf"
         (runtime_path / "dependencies.json").write_text(json.dumps({
-            "schema": 3, "selected": {"termpdf": "tools/termpdf/termpdf"},
+            "schema": 4, "selected": {"termpdf": "tools/termpdf/termpdf"},
             "verified": {"termpdf": renorm_deps.signature(entry)},
             "releases": {"termpdf": deps.releases["termpdf"]["sha256"]},
         }))
@@ -1362,7 +1365,7 @@ class ValidationTests(unittest.TestCase):
             choices[name] = str(tool)
         aliases = renorm_deps.mason_wrapper_aliases(deps, choices, self.runtime)
         renorm_deps.write_selection(self.runtime, choices, {
-            "schema": 3, "selected": choices, "verified": {}, "releases": {},
+            "schema": 4, "selected": choices, "verified": {}, "releases": {},
         }, aliases=aliases)
         # Confirm the Python generator wrote the realistic primary/version split.
         self.assertEqual(

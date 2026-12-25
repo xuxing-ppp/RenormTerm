@@ -160,6 +160,7 @@ def activation_paths(app):
     return {
         "config": app.CONFIG / "config.json",
         "dependencies": app.STATE / "dependencies.json",
+        "private": app.STATE / "private-installations.json",
         # Legacy journal name retained for recovery of an in-flight activation.
         "bash_hook": (home / ".bashrc").resolve(),
         "shell_bashrc": (home / ".bashrc").resolve(),
@@ -581,6 +582,9 @@ def _active_installation(app):
 
 
 def upgrade_artifact(app, source, options):
+    raise RuntimeError(
+        "Application upgrade is temporarily unavailable while dependency records "
+        "are migrated to the authoritative Private record format")
     # Imports stay local because the ordinary Installer also uses activation.
     import renorm_maintenance as maintenance
 
@@ -657,6 +661,10 @@ def deploy_locked(app, source, metadata, options, maintenance):
     targets = app.paths(destination)
     old_root = current.get("root")
     repeat = old_root == str(destination) and current.get("artifact_id") == metadata["artifact_id"]
+    if current and not repeat:
+        raise RuntimeError(
+            "Application upgrade is temporarily unavailable while dependency records "
+            "are migrated to the authoritative Private record format")
     if current and not repeat:
         if (current.get("artifact_id") or current.get("application_owner") not in (None, "checkout")
                 or not isinstance(old_root, str) or not Path(old_root).is_absolute()

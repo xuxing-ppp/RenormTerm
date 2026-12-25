@@ -468,7 +468,7 @@ class ManagerTests(unittest.TestCase):
         private = self.tool(runtime / "tools/pandoc/pandoc", "pandoc 3.14")
         deps = renorm_deps.Dependencies(self.app)
         selection = {
-            "schema": 3,
+            "schema": 4,
             "selected": {"pandoc": "tools/pandoc/pandoc"},
             "verified": {"pandoc": renorm_deps.signature(private)},
             "releases": {"pandoc": deps.releases["pandoc"]["sha256"]},
@@ -514,7 +514,7 @@ class ManagerTests(unittest.TestCase):
         shared_before = shared.read_bytes()
         deps = renorm_deps.Dependencies(self.app)
         selection = {
-            "schema": 3,
+            "schema": 4,
             "selected": {"pandoc": "tools/pandoc/pandoc"},
             "verified": {"pandoc": renorm_deps.signature(private)},
             "releases": {"pandoc": deps.releases["pandoc"]["sha256"]},
@@ -547,7 +547,7 @@ class ManagerTests(unittest.TestCase):
         shared_before = shared.read_bytes()
         deps = renorm_deps.Dependencies(self.app)
         selection = {
-            "schema": 3,
+            "schema": 4,
             "selected": {"pandoc": str(shared)},
             "verified": {"pandoc": renorm_deps.signature(private)},
             "releases": {"pandoc": deps.releases["pandoc"]["sha256"]},
@@ -587,7 +587,7 @@ class ManagerTests(unittest.TestCase):
         deps = renorm_deps.Dependencies(self.app)
         pin = deps.releases["pandoc"]["sha256"]
         selection = {
-            "schema": 3,
+            "schema": 4,
             "selected": {"pandoc": str(shared)},
             "verified": {"pandoc": renorm_deps.signature(old_private)},
             "releases": {"pandoc": "0" * 64},
@@ -635,7 +635,7 @@ class ManagerTests(unittest.TestCase):
         shared = self.tool(self.app.ENTRY.parent / "pandoc", "pandoc 3.14")
         deps = renorm_deps.Dependencies(self.app)
         selection = {
-            "schema": 3,
+            "schema": 4,
             "selected": {"pandoc": str(shared)},
             "verified": {"pandoc": renorm_deps.signature(old_private)},
             "releases": {"pandoc": "0" * 64},
@@ -789,7 +789,7 @@ class ManagerTests(unittest.TestCase):
                             "--version) echo clangd version 21.0.0;;\n"
                             "*) echo 'All checks completed, 0 errors';;\nesac\n")
         external.chmod(0o755)
-        selection = {"schema": 3, "selected": {"rg": "/missing/untouched/rg"},
+        selection = {"schema": 4, "selected": {"rg": "/missing/untouched/rg"},
                      "verified": {"rg": {"pending": True}}, "releases": {}}
         renorm_deps.write_selection(runtime, selection["selected"], selection,
                                     aliases={"clangd": "mason/bin/clangd"})
@@ -836,7 +836,7 @@ class ManagerTests(unittest.TestCase):
         runtime = self.app.RUNTIME_DATA
         runtime.mkdir(parents=True)
         renorm_deps.write_selection(runtime, {},
-                                    {"schema": 3, "selected": {}, "verified": {}, "releases": {}})
+                                    {"schema": 4, "selected": {}, "verified": {}, "releases": {}})
         (runtime / "mason-selected.txt").write_text("")
         (runtime / ".locks").write_text("stale")
         unrelated = runtime / "mason/bin/unrelated"
@@ -1236,7 +1236,7 @@ Keep manually installed Mason packages: ruff
         path.write_text("#!/bin/sh\nprintf '%s\\n' 'typst 0.16.0 --root'\n")
         path.chmod(0o755)
         (self.app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
-            "schema": 3, "selected": {"typst": "tools/typst/typst"},
+            "schema": 4, "selected": {"typst": "tools/typst/typst"},
             "releases": {"typst": deps.releases["typst"]["sha256"]},
             "verified": {"typst": renorm_deps.signature(path)}}))
         new_records = dict(deps.records, brew={"typst": "0.16.0"})
@@ -1401,7 +1401,7 @@ Keep manually installed Mason packages: ruff
         runtime = self.app.RUNTIME_DATA
         runtime.mkdir(parents=True, exist_ok=True)
         (runtime / "dependencies.json").write_text(json.dumps({
-            "schema": 3, "selected": {"nvim": "tools/nvim/nvim"},
+            "schema": 4, "selected": {"nvim": "tools/nvim/nvim"},
             "verified": {}, "releases": {}}))
         wrapper = runtime / "commands/nvim"
         wrapper.parent.mkdir(parents=True, exist_ok=True)
@@ -1653,7 +1653,7 @@ Keep manually installed Mason packages: ruff
         shared.write_text("#!/bin/sh\nprintf '%s\\n' 'NVIM v0.11.6'\n")
         shared.chmod(0o755)
         (runtime / "dependencies.json").write_text(json.dumps({
-            "schema": 3,
+            "schema": 4,
             "selected": {"nvim": str(private.relative_to(runtime))},
             "verified": {"nvim": renorm_deps.signature(private)},
             "releases": {"nvim": deps.releases["nvim"]["sha256"]},
@@ -1725,7 +1725,7 @@ Keep manually installed Mason packages: ruff
         deps.sync_mason_records(["clangd"], before={})
         (runtime / "mason-selected.txt").write_text("clangd\n")
         (runtime / "dependencies.json").write_text(json.dumps({
-            "schema": 3, "selected": {"clangd": "mason/bin/clangd"},
+            "schema": 4, "selected": {"clangd": "mason/bin/clangd"},
             "verified": {}, "releases": {}}))
         (runtime / "commands").mkdir(parents=True, exist_ok=True)
         (runtime / "commands/clangd").write_text(

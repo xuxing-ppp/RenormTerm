@@ -27,6 +27,8 @@ sys.modules["renorm"] = app
 spec.loader.exec_module(app)
 import renorm_deps
 import renorm_validation
+sys.path.insert(0, str(ROOT / "tests"))
+import private_fixture
 from renorm_deps import Dependencies, command_matches, write_selection
 
 
@@ -70,8 +72,7 @@ class DependencyTests(unittest.TestCase):
         package.mkdir(parents=True, exist_ok=True)
         (package / "mason-receipt.json").write_text(json.dumps({
             "source": {"id": f"pkg:github/example/{name}@{version}"}}))
-        self.deps.sync_mason_records([name], before={},
-                                     packages=self.deps.mason_receipts())
+        private_fixture.seed_mason(self.deps.app, name, path=package)
 
     def test_observation_reuses_only_equivalent_probes_and_expires(self):
         path = self.tool(self.public / "fixture", "unused")
@@ -119,10 +120,7 @@ class DependencyTests(unittest.TestCase):
         shared = self.tool(self.home / "other/nvim", "NVIM v0.13.1")
         private = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
                             "NVIM v0.13.0")
-        write_selection(self.runtime, {}, {"overrides": {}}, {
-            "schema": 3, "selected": {},
-            "releases": {"nvim": self.deps.releases["nvim"]["sha256"]},
-            "verified": {"nvim": renorm_deps.signature(private)}})
+        private_fixture.seed_release(self.deps.app, "nvim")
         self.deps.base_path = [old.parent, shared.parent]
         self.deps.names = ["nvim"]
         self.deps.libraries = {}
@@ -175,8 +173,8 @@ class DependencyTests(unittest.TestCase):
     def test_saved_shared_target_is_not_a_provider_candidate(self):
         shared = self.tool(self.public / "nvim", "NVIM v0.13.0")
         (self.runtime / "dependencies.json").write_text(json.dumps({
-            "schema": 3, "selected": {"nvim": str(shared)},
-            "verified": {}, "releases": {}}))
+            "schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
+            "selected": {"nvim": str(shared)}}))
         self.deps.base_path = []
         decision = self.deps.resolve("nvim", policy="shared")
         self.assertIsNone(decision["target"])
@@ -186,11 +184,8 @@ class DependencyTests(unittest.TestCase):
         private = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
                             "NVIM v0.13.0")
         shared = self.tool(self.public / "nvim", "NVIM v0.13.0")
-        evidence = {
-            "schema": 3, "selected": {"nvim": str(shared)},
-            "releases": {"nvim": self.deps.releases["nvim"]["sha256"]},
-            "verified": {"nvim": renorm_deps.signature(private)}}
-        write_selection(self.runtime, {"nvim": str(shared)}, {"overrides": {}}, evidence)
+        private_fixture.seed_release(self.deps.app, "nvim")
+        write_selection(self.runtime, {"nvim": str(shared)})
         config = {"dependencies": {"overrides": {"nvim": "private"}}}
         decision = self.deps.resolve("nvim", config)
         self.assertEqual(decision["provider"], "private")
@@ -199,11 +194,7 @@ class DependencyTests(unittest.TestCase):
     def test_shared_selection_does_not_use_a_verified_private_copy(self):
         private = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
                             "NVIM v0.13.0")
-        evidence = {
-            "schema": 3, "selected": {},
-            "releases": {"nvim": self.deps.releases["nvim"]["sha256"]},
-            "verified": {"nvim": renorm_deps.signature(private)}}
-        write_selection(self.runtime, {}, {"overrides": {}}, evidence)
+        write_selection(self.runtime, {})
         self.deps.base_path = []
         config = {"dependencies": {"overrides": {"nvim": "shared"}}}
         decision = self.deps.resolve("nvim", config)
@@ -216,7 +207,9 @@ class DependencyTests(unittest.TestCase):
 
         private = self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
                             "NVIM v0.13.0")
+        private_fixture.seed_release(self.deps.app, "nvim")
         (self.runtime / "dependencies.json").write_text(json.dumps({
+            "schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
             "selected": {"nvim": self.deps.encode(private)}}))
         wrapper = self.runtime / "commands/nvim"
         self.assertFalse(wrapper.exists())
@@ -230,6 +223,7 @@ class DependencyTests(unittest.TestCase):
         self.tool(self.runtime / "tools/nvim" / self.deps.release_entry("nvim"),
                   "NVIM v0.13.0")
         (self.runtime / "dependencies.json").write_text(json.dumps({
+            "schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
             "selected": {"nvim": self.deps.encode(old)}}))
         self.deps.ensure_command("nvim", old)
         self.assertTrue(renorm_validation.binding_state(self.deps, "nvim", old)[0])
@@ -258,10 +252,7 @@ class DependencyTests(unittest.TestCase):
         alias = self.public / "nvim"
         alias.parent.mkdir(parents=True, exist_ok=True)
         alias.symlink_to(private)
-        write_selection(self.runtime, {}, {"overrides": {}}, {
-            "schema": 3, "selected": {},
-            "releases": {"nvim": self.deps.releases["nvim"]["sha256"]},
-            "verified": {"nvim": renorm_deps.signature(private)}})
+        write_selection(self.runtime, {})
         self.deps.base_path = [self.public]
         self.deps.names = ["nvim"]
         self.deps.libraries = {}
@@ -685,10 +676,8 @@ class DependencyTests(unittest.TestCase):
                            "case \"$1\" in --version) echo 2.106.0 ;; "
                            "*) exit 0 ;; esac\n")
         private.chmod(0o755)
-        write_selection(self.runtime, {}, {"overrides": {}}, {
-            "schema": 3, "selected": {},
-            "releases": {"gh": self.deps.releases["gh"]["sha256"]},
-            "verified": {"gh": renorm_deps.signature(private)}})
+        private_fixture.seed_release(self.deps.app, "gh")
+        write_selection(self.runtime, {})
         self.deps.base_path = [self.public]
         self.deps.names = ["gh"]
         self.deps.libraries = {}

@@ -33,6 +33,8 @@ SUITES = (
     "distribution",
     "maintenance",
     "manager",
+    "private-maintenance",
+    "private-records",
     "python-runtime",
     "project-unit",
     "platform-contract",

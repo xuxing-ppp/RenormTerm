@@ -27,6 +27,7 @@ import renorm_keys
 import renorm_maintenance
 import renorm_managed
 import renorm_manager
+import renorm_private
 import renorm_settings
 import renorm_settings_ui
 import renorm_title
@@ -712,7 +713,8 @@ def verify_lua_cache_path(runtime):
                 f"Use a shorter HOME or XDG_CACHE_HOME. Current cache: {cache}")
 
 
-def editor_check(runtime, sync=False, mason_update_only=False, mason_names=None, reconcile=False):
+def editor_check(runtime, sync=False, mason_update_only=False, mason_names=None,
+                 reconcile=False, mason_selection=None):
     verify_lua_cache_path(runtime)
     env = nvim_env(runtime)
     if host.DARWIN:
@@ -722,6 +724,8 @@ def editor_check(runtime, sync=False, mason_update_only=False, mason_names=None,
         env["RENORM_BOOTSTRAP"] = "1"
     if mason_names:
         env["RENORM_MASON_NAMES"] = json.dumps(sorted(mason_names))
+    elif sync and mason_selection is not None:
+        env["RENORM_MASON_NAMES"] = json.dumps(sorted(mason_selection))
     if sync:
         if mason_update_only:
             env["RENORM_MASON_UPDATE_ONLY"] = "1"
@@ -775,12 +779,9 @@ def lock_hash(mason_selection=None):
     for file in files:
         digest.update((ROOT / file).read_bytes())
     if mason_selection is None:
-        selected = RUNTIME_DATA / "mason-selected.txt"
-        if selected.is_file() and not selected.is_symlink():
-            mason_selection = [line for line in selected.read_text().splitlines() if line]
-        else:
-            mason_selection = [line.split("@", 1)[0]
-                               for line in (ROOT / "deps/mason.txt").read_text().splitlines() if line]
+        records = renorm_private.load(sys.modules[__name__])["installations"]
+        mason_selection = sorted(name for name, record in records.items()
+                                 if record.get("backend") == renorm_private.BACKEND_MASON)
     selected = set(mason_selection)
     optional = ROOT / "deps/mason-optional.txt"
     if optional.is_file():
@@ -1076,6 +1077,11 @@ def _dependency_plan(deps, options, refresh):
     saved_overrides = dict(configured_overrides)
     saved_overrides.update(cli_overrides)
     overrides = dict(saved_overrides)
+    # Explicit Private maintenance targets keep their recorded backend even
+    # when the user's configured Provider is Shared.  The saved configuration
+    # is never changed by these operations.
+    for name in getattr(options, "private_repair_targets", ()) or ():
+        overrides[name] = "private"
     for name in sorted(set(required_names) | set(mason_names)):
         if name in overrides:
             continue
@@ -1366,13 +1372,9 @@ def _dependency_plan(deps, options, refresh):
         for name, (method, _package) in actions.items():
             private_root = RUNTIME_DATA / "tools" / name
             if method == "private" and os.path.lexists(private_root):
-                saved_path = previous.get(name)
-                prior = RUNTIME_DATA / saved_path if saved_path else None
-                pin = (saved.get("releases") or {}).get(name)
-                signature = (saved.get("verified") or {}).get(name)
-                if (private_root.is_symlink() or not pin or not signature or prior is None
-                        or not prior.resolve().is_relative_to(private_root)
-                        or not renorm_deps.signature_matches(prior, signature)):
+                state = renorm_private.health(deps.app, name)
+                if (private_root.is_symlink() or state["status"] != renorm_private.HEALTHY
+                        or state.get("backend") != renorm_private.BACKEND_RELEASE):
                     blockers.append(f"{name}: existing private release ownership is unverified")
     options.mason_repairs = mason_repairs
     prune_requested = getattr(options, "prune_unused_private", False)
@@ -1471,6 +1473,19 @@ def _dependency_plan(deps, options, refresh):
                          for name, value in (saved.get("selected") or {}).items()
                          if name not in scope and name not in excluded_names
                          and value is not None})
+    repair_names = list(getattr(options, "repair", None) or ())
+    if repair_names:
+        for name in repair_names:
+            state = renorm_private.health(sys.modules[__name__], name)
+            if state["status"] == renorm_private.PENDING:
+                raise RuntimeError(
+                    f"{name}: installation cannot be verified right now; recheck later")
+            if state["status"] in (renorm_private.RESIDUAL,
+                                   renorm_private.OWNERSHIP_UNKNOWN):
+                raise RuntimeError(
+                    f"{name}: unrecorded files are preserved; review or clean them explicitly")
+            if state["status"] == renorm_private.HEALTHY and getattr(options, "update", False):
+                raise RuntimeError(f"{name}: the package is already installed")
     if options.dry_run:
         return deps, selected, actions, {"overrides": saved_overrides}
     if blockers:
@@ -1600,12 +1615,11 @@ def setup_runtime(deps, selected, actions, local, archives=None, rollback=None,
     drop = set(drop)
     prune_mason = set(prune_mason)
     retired = set(retired)
-    selection_file = RUNTIME_DATA / "mason-selected.txt"
-    if mason_selection is None and selection_file.is_file() and not selection_file.is_symlink():
-        mason_selection = [line for line in selection_file.read_text().splitlines() if line]
     if mason_selection is None:
-        mason_selection = [line.split("@", 1)[0]
-                           for line in (ROOT / "deps/mason.txt").read_text().splitlines() if line]
+        mason_selection = sorted(
+            name for name, record in renorm_private.load(
+                sys.modules[__name__])["installations"].items()
+            if record.get("backend") == renorm_private.BACKEND_MASON)
     mason_selection = [name for name in mason_selection
                        if name not in prune_mason and name not in retired]
     stamp = RUNTIME_DATA / ".locks"
@@ -1631,32 +1645,14 @@ def setup_runtime(deps, selected, actions, local, archives=None, rollback=None,
         clangd_command = "mason/bin/clangd"
     private = sorted({name for name, (method, _) in actions.items() if method == "private"} | set(refresh))
     saved = deps.saved()
-    saved_verified = saved.get("verified", {}) if isinstance(saved.get("verified"), dict) else {}
     saved_selected = saved.get("selected", {}) if isinstance(saved.get("selected"), dict) else {}
-    saved_releases = saved.get("releases", {}) if isinstance(saved.get("releases"), dict) else {}
-    changed = set(private) | {name for name, (method, _) in actions.items()
-                              if method == "mason"}
-    retained_private = {
-        name for name in deps.releases
-        if name not in drop and name not in retired
-        and (RUNTIME_DATA / "tools" / name).is_dir()
-        and not (RUNTIME_DATA / "tools" / name).is_symlink()
-    }
-    # `verified` and `releases` describe Private installations, not the active
-    # provider. A provider switch never rewrites evidence for a retained copy.
-    verified = {name: saved_verified[name] for name in retained_private
-                if name in saved_releases and name in saved_verified}
     repairs = runtime_repairs(scope, removed_mason)
     repair, native_digest = repairs["lua_launcher"], repairs["native_source"]
     native_stale = native_digest is not None
     native_source = ROOT / "bin/renorm_macos.swift"
-    releases = {name: saved_releases[name] for name in retained_private
-                if name in saved_releases}
     wrapper_aliases = renorm_deps.mason_wrapper_aliases(
         deps, choices, RUNTIME_DATA, clangd_command)
-    unchanged_candidates = (saved.get("selected") == choices
-                            and saved.get("verified") == verified
-                            and saved.get("releases") == releases)
+    unchanged_candidates = saved.get("selected") == choices
     command_entries = renorm_deps.wrapper_entries(choices, wrapper_aliases)
     if scope is None:
         checked_commands = set(command_entries)
@@ -1723,15 +1719,6 @@ def setup_runtime(deps, selected, actions, local, archives=None, rollback=None,
             archive = archives / deps.releases[name]["url"].rsplit("/", 1)[-1] if archives else None
             entry = deps.unpack(name, path, archive if archive and archive.is_file() else None)
             choices[name] = str(entry.relative_to(stage))
-        for name in private:
-            value = choices.get(name)
-            if value is not None and name in deps.releases and not Path(value).is_absolute():
-                # Record the pin only after the archive was unpacked and verified.
-                releases[name] = deps.releases[name]["sha256"]
-        for name, target in choices.items():
-            if (name in deps.releases and not Path(target).is_absolute()
-                    and name in changed):
-                verified[name] = renorm_deps.signature(stage / target)
         aliases = renorm_deps.mason_wrapper_aliases(
             deps, choices, stage, clangd_command)
         affected_commands = None
@@ -1741,29 +1728,8 @@ def setup_runtime(deps, selected, actions, local, archives=None, rollback=None,
                 info = deps.mason[name]
                 affected_commands.update(info[key] for key in ("executable", "version_executable")
                                          if info.get(key))
-        renorm_deps.write_selection(
-            stage, choices,
-            {"schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
-             "selected": choices, "verified": verified, "releases": releases},
-            aliases=aliases, affected=affected_commands)
-        for name, target in choices.items():
-            if Path(target).is_absolute() or name not in deps.releases:
-                continue
-            if name not in private and saved_selected.get(name) == target:
-                # An unchanged Private selection is not a provider switch.
-                continue
-            pin = releases.get(name)
-            if pin != deps.releases[name]["sha256"]:
-                raise RuntimeError(
-                    f"{name}: private release pin evidence is unavailable or changed; "
-                    "run renorm manage install")
-            signature = verified.get(name)
-            if signature is None or not renorm_deps.signature_matches(stage / target, signature):
-                raise RuntimeError(
-                    f"{name}: private release content evidence is unavailable or changed; "
-                    "run renorm manage install")
-        (stage / "mason-selected.txt").write_text(
-            "".join(name + "\n" for name in sorted(mason_selection)))
+        renorm_deps.write_selection(stage, choices, aliases=aliases,
+                                    affected=affected_commands)
         if repaired and not scoped:
             sync = True
         if native_stale:
@@ -1781,9 +1747,11 @@ def setup_runtime(deps, selected, actions, local, archives=None, rollback=None,
             editor_check(stage, mason_names=mason_work)
         if not scoped or "nvim" in scope:
             if prepare and sync:
-                editor_check(stage, sync=True, mason_update_only=mason_update_only, reconcile=True)
+                editor_check(stage, sync=True, mason_update_only=mason_update_only,
+                             reconcile=True, mason_selection=mason_selection)
             else:
-                editor_check(stage, sync=sync, mason_update_only=mason_update_only)
+                editor_check(stage, sync=sync, mason_update_only=mason_update_only,
+                             mason_selection=mason_selection)
         if scoped:
             stage_env = editor_env(stage)
             for name in sorted(scope & set(mason_selection)):
@@ -1796,11 +1764,8 @@ def setup_runtime(deps, selected, actions, local, archives=None, rollback=None,
         # target against the completed runtime before the transaction commits.
         aliases = renorm_deps.mason_wrapper_aliases(
             deps, choices, stage, clangd_command)
-        renorm_deps.write_selection(
-            stage, choices,
-            {"schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
-             "selected": choices, "verified": verified, "releases": releases},
-            aliases=aliases, affected=affected_commands)
+        renorm_deps.write_selection(stage, choices, aliases=aliases,
+                                    affected=affected_commands)
         command_entries = {name: target for name, target in choices.items()}
         command_entries.update(aliases)
         validate_names = set(choices) | set(aliases)
@@ -2213,10 +2178,38 @@ def pruned_selection(selected, drop):
     return result
 
 
+def _private_install_changes(deps, runtime_root, actions):
+    installs = {}
+    for name, (method, _package) in (actions or {}).items():
+        if method == "private" and name in deps.releases:
+            root = Path(runtime_root) / "tools" / name
+            candidate = root / deps.release_entry(name)
+            try:
+                version, _error = deps.check(name, candidate if candidate.exists() else root)
+                version = str(version) if version and version != "unavailable" else "unknown"
+            except (OSError, RuntimeError, sp.SubprocessError):
+                version = "unknown"
+            installs[name] = (renorm_private.BACKEND_RELEASE, version)
+        elif method == "mason":
+            root = Path(runtime_root) / "mason/packages" / name
+            version = "unknown"
+            try:
+                data = json.loads((root / "mason-receipt.json").read_text())
+                source = data.get("source")
+                identifier = source.get("id") if isinstance(source, dict) else None
+                if isinstance(identifier, str) and "@" in identifier:
+                    version = identifier.rsplit("@", 1)[1]
+            except (OSError, ValueError, TypeError):
+                pass
+            installs[name] = (renorm_private.BACKEND_MASON, version)
+    return installs
+
+
 def install(options, refresh=(), drop=(), prune_mason=None):
     app = sys.modules[__name__]
     if renorm_config.legacy_evidence(app):
         raise RuntimeError(renorm_config.legacy_error())
+    renorm_deps.require_current_schema(app)
     if any(path.is_symlink() for path in (CONFIG, DATA, CACHE, STATE, RUNTIME_DATA)):
         raise RuntimeError("An XDG RenormTerm directory is itself a symlink")
     if MANIFEST.is_symlink():
@@ -2232,7 +2225,7 @@ def install(options, refresh=(), drop=(), prune_mason=None):
     known = current.get("links", {})
     review = getattr(options, "manager_apply", False)
     if review:
-        for filename in ("dependencies.json", "mason-selected.txt", ".locks"):
+        for filename in ("dependencies.json", ".locks"):
             if (RUNTIME_DATA / filename).is_symlink():
                 raise RuntimeError(f"Unsafe runtime state file: {RUNTIME_DATA / filename}")
     if review:
@@ -2286,8 +2279,6 @@ def install(options, refresh=(), drop=(), prune_mason=None):
     removed_mason = (removed_mason_names(
         prune_mason, getattr(options, "installation_to_remove", None))
         | set(getattr(options, "removed_mason", ()) or ()))
-    track_mason = deps is not None and (scope is None or mason_work or removed_mason)
-    before_packages = deps.mason_receipts() if track_mason else {}
     selected = pruned_selection(selected, drop)
     with ExitStack() as locks, RollbackStack() as rollback:
         token = getattr(options, "install_token", None)
@@ -2327,6 +2318,30 @@ def install(options, refresh=(), drop=(), prune_mason=None):
             mason_update_only=bool(getattr(options, "update", False)),
             drop=drop, refresh=refresh, prune_mason=prune_mason,
             **({"prepare": True} if managed else {}), **runtime_scope))
+        records_before = None
+        records_changed = False
+        records_bytes = None
+        if deps is not None and not getattr(options, "config_only", False):
+            records_before = renorm_private.snapshot(application)
+            current_records = renorm_private.load(application)
+            stage_root = ((temp / "runtime") if temp is not None and (temp / "runtime").is_dir()
+                          else RUNTIME_DATA)
+            installation_removed = getattr(options, "installation_to_remove", None)
+            record_removed = (set(drop)
+                              | set(getattr(options, "removed_private_names", ()) or ())
+                              | set(getattr(options, "removed_private_dependencies", ()) or ())
+                              | set(getattr(options, "removed_mason_dependencies", ()) or ())
+                              | set(getattr(options, "removed_mason", ()) or ())
+                              | set(removed_mason))
+            if installation_removed:
+                record_removed.add(installation_removed["name"])
+            installs = _private_install_changes(deps, stage_root, actions)
+            updated_records = renorm_private.records_with_changes(
+                application, current_records, stage_root,
+                installs=installs, removed=record_removed)
+            records_changed = updated_records != current_records
+            if records_changed:
+                records_bytes = renorm_private.serialize(updated_records).encode()
         config_data = getattr(options, "config_data", None)
         files, runtime = {}, None
         if managed:
@@ -2359,28 +2374,17 @@ def install(options, refresh=(), drop=(), prune_mason=None):
                     or previous_data.get("features") != config_data.get("features")
                     or previous_data.get("languages") != config_data.get("languages")):
                 print("Feature and language component changes apply to newly opened workspaces.")
-        names = (getattr(options, "mason_selection", []) or []) if scope is None else mason_work
-        removed = None if scope is None else removed_mason
         if managed:
             old_receipt = renorm_managed.dependency_receipt(application)
-            receipts = (old_receipt, old_receipt)
-            if track_mason:
-                receipts = renorm_managed.staged_receipts(application, deps, temp, names,
-                                                         before_packages, removed=removed)
+            if records_changed:
+                files["private"] = renorm_managed.activation_file(
+                    application, "private", records_bytes)
             if temp is not None:
-                runtime = renorm_managed.runtime_evidence(application, temp, receipts)
-            elif receipts[0] != receipts[1]:
-                files["dependencies"] = renorm_managed.activation_file(
-                    application, "dependencies", receipts[1].encode())
-        elif track_mason:
-            previous_mason = json.loads(json.dumps(deps.records.get("mason", {})))
-
-            def restore_mason(records):
-                deps.records["mason"] = json.loads(json.dumps(records))
-                deps.store()
-
-            deps.sync_mason_records(names, before=before_packages, removed=removed)
-            rollback.callback(restore_mason, previous_mason)
+                runtime = renorm_managed.runtime_evidence(
+                    application, temp, (old_receipt, old_receipt))
+        elif records_changed:
+            rollback.callback(renorm_private.restore, application, records_before)
+            renorm_private.save(application, json.loads(records_bytes.decode()))
         hook_records = shell_hook_records(current)
         if (not getattr(options, "config_only", False)
                 and scope is None and not options.pilot):
@@ -2679,11 +2683,9 @@ def main():
     args = sys.argv[2:]
     upgrade_source = None
     if action == "_apply-upgrade":
-        if not args:
-            raise RuntimeError("Usage: renorm _apply-upgrade TARGET [options]")
-        upgrade_source = Path(args[0])
-        action = "deploy"
-        args = args[1:]
+        raise RuntimeError(
+            "Application upgrade is temporarily unavailable while dependency records "
+            "are migrated to the authoritative Private record format")
     if action in ("-h", "--help", "help"):
         print(MAIN_HELP)
         return 0
@@ -2801,6 +2803,10 @@ def main():
             print(str(error), file=sys.stderr)
             return renorm_manager.PLAN_CHANGED
     if action == "upgrade":
+        raise RuntimeError(
+            "Application upgrade is temporarily unavailable while dependency records "
+            "are migrated to the authoritative Private record format")
+    if action == "upgrade-legacy-parser":
         parser = argparse.ArgumentParser(
             prog="renorm manage upgrade",
             description="Switch the managed application to another compatible artifact.")
@@ -2881,6 +2887,9 @@ def main():
                 parser.add_argument("--prune-unused-private", action="store_true",
                                     help="remove RenormTerm-owned packages no longer recorded as installed")
         settings = parser.parse_args(args)
+        if action == "clean":
+            raise RuntimeError(
+                "Clean is temporarily unavailable until Private record maintenance is migrated")
         if action == "install":
             settings.repair = sorted(set(settings.package))
         settings.update = False

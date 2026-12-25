@@ -37,6 +37,7 @@ import renorm_validation
 from renorm_config import Catalog
 
 import fixture_host
+import private_fixture
 
 
 def load_app():
@@ -187,10 +188,10 @@ class MaintenanceTests(unittest.TestCase):
     def selection(self, selected, policy=None, releases=None, verified=None):
         runtime = self.runtime()
         (runtime / "dependencies.json").write_text(json.dumps({
-            "schema": 3,
-            "selected": selected, "verified": verified or {},
-            "releases": releases or {},
+            "schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
+            "selected": selected,
         }))
+        private_fixture.seed_selection(self.app, selected, releases, verified)
         return runtime
 
     def deps(self):
@@ -238,12 +239,9 @@ class MaintenanceTests(unittest.TestCase):
         link = runtime / "mason/bin/lua-language-server"
         link.parent.mkdir(parents=True, exist_ok=True)
         link.symlink_to("../packages/lua-language-server/lua-language-server")
-        deps = self.deps()
-        meta = deps.mason_receipts()["lua-language-server"]
-        deps.records["mason"] = {"lua-language-server": {
-            key: meta[key] for key in ("source", "version", "receipt_sha256")}}
-        deps.store()
-        (runtime / "mason-selected.txt").write_text("lua-language-server\n")
+        private_fixture.seed_mason(
+            self.app, "lua-language-server",
+            path=runtime / "mason/packages/lua-language-server")
         return package, launcher
 
     def test_existing_unchanged_mason_package_is_not_claimed_as_managed(self):
@@ -2367,7 +2365,7 @@ class MaintenanceTests(unittest.TestCase):
         selected = {"pyright": "mason/bin/pyright-langserver"}
         renorm_deps.write_selection(
             runtime, selected,
-            {"schema": 3, "selected": selected, "verified": {}, "releases": {}},
+            {"schema": 4, "selected": selected, "verified": {}, "releases": {}},
             aliases=renorm_deps.mason_wrapper_aliases(deps, selected, runtime))
         (runtime / "mason-selected.txt").write_text("pyright\n")
         (runtime / ".locks").write_text(self.app.lock_hash(["pyright"]))
@@ -2614,7 +2612,7 @@ class MaintenanceTests(unittest.TestCase):
         self.save_config()
         runtime = self.runtime()
         (runtime / "dependencies.json").write_text(json.dumps({
-            "schema": 3, "selected": {"nvim": "tools/nvim/nvim"},
+            "schema": 4, "selected": {"nvim": "tools/nvim/nvim"},
             "verified": {}, "releases": {}}))
         wrapper = runtime / "commands/nvim"
         wrapper.parent.mkdir(parents=True, exist_ok=True)
@@ -3974,12 +3972,9 @@ class MaintenanceTests(unittest.TestCase):
         link = self.app.RUNTIME_DATA / "mason/bin" / name
         if executable and not link.is_symlink():
             link.symlink_to(f"../packages/{name}/{name}")
-        deps = self.deps()
-        meta = deps.mason_receipts()[name]
-        deps.records["mason"] = {name: {key: meta[key] for key in
-                                        ("source", "version", "receipt_sha256")}}
-        deps.store()
-        (self.app.RUNTIME_DATA / "mason-selected.txt").write_text(name + "\n")
+        private_fixture.seed_mason(
+            self.app, name,
+            path=self.app.RUNTIME_DATA / "mason/packages" / name)
         return package
 
     def fake_release(self):

@@ -14,6 +14,8 @@ python3 -B tests/dependencies.py
 python3 -B tests/distribution.py
 python3 -B tests/maintenance.py
 python3 -B tests/manager.py
+python3 -B tests/private-records.py
+python3 -B tests/private-maintenance.py
 python3 -B tests/python-runtime.py
 python3 -B tests/project-unit.py
 python3 -B tests/platform-contract.py

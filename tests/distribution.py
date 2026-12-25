@@ -341,7 +341,7 @@ class DistributionTests(unittest.TestCase):
             app.renorm_config.save(app, config)
             app.RUNTIME_DATA.mkdir(parents=True, exist_ok=True)
             (app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
-                "schema": 3, "selected": {}, "verified": {}, "releases": {}},
+                "schema": 4, "selected": {}, "verified": {}, "releases": {}},
                 indent=2) + "\n")
             (app.RUNTIME_DATA / ".locks").write_text(app.lock_hash())
             (app.RUNTIME_DATA / ".locks").chmod(0o600)
@@ -965,7 +965,7 @@ esac
         ):
             managed.deploy(app, options)
         app.RUNTIME_DATA.mkdir(parents=True)
-        (app.RUNTIME_DATA / "dependencies.json").write_text('{"schema": 3, "selected": {}, "verified": {}, "releases": {}}')
+        (app.RUNTIME_DATA / "dependencies.json").write_text('{"schema": 4, "selected": {}, "verified": {}, "releases": {}}')
         (app.RUNTIME_DATA / ".locks").write_text(app.lock_hash())
         app.renorm_config.save(app, app.renorm_config.Catalog(app.ROOT).default_config())
         return app.manifest()["artifact_id"]
@@ -1114,7 +1114,7 @@ esac
                                 packages=deps.mason_receipts())
         # Ownership records are not a selection: record the applied target too.
         (runtime / "dependencies.json").write_text(json.dumps({
-            "schema": 3, "selected": {"pyright": "mason/bin/pyright-langserver"},
+            "schema": 4, "selected": {"pyright": "mason/bin/pyright-langserver"},
             "verified": {}, "releases": {}}))
         (runtime / "mason-selected.txt").write_text("pyright\n")
         config = app.renorm_config.Catalog(app.ROOT).default_config()
@@ -1526,7 +1526,7 @@ esac
             runtime = app.RUNTIME_DATA
             runtime.mkdir(parents=True)
             choices = {name: str(path) for name, path in selected.items()}
-            selection = {"schema": 3, "selected": choices, "verified": {}, "releases": {}}
+            selection = {"schema": 4, "selected": choices, "verified": {}, "releases": {}}
             app.renorm_deps.write_selection(runtime, choices, selection)
             checked.clear()
             self.assertIsNone(managed.core_runtime_error(app, config, app.DATA))
@@ -2245,7 +2245,7 @@ esac
         compiler.touch(mode=0o700)
         compiler_version = app.RUNTIME_DATA / "mason/bin/compiler-version"
         compiler_version.touch(mode=0o700)
-        selection = {"schema": 3, "selected": {
+        selection = {"schema": 4, "selected": {
             "core": "core-tool", "compiler": "mason/bin/compiler",
             "disabled": "missing"}}
         deps = SimpleNamespace(
@@ -2277,13 +2277,13 @@ esac
             self.assertFalse(managed.runtime_compatible(app, {}, selection))
             deps.check = lambda name, path: ("compatible", "") if path == tool else self.fail(name)
             self.assertFalse(managed.runtime_compatible(
-                app, {}, {"schema": 3, "selected": {}}))
+                app, {}, {"schema": 4, "selected": {}}))
             self.assertFalse(managed.runtime_compatible(
                 app, {}, {"selected": selection["selected"]}))
             self.assertFalse(managed.runtime_compatible(
                 app, {}, {"schema": 2, "selected": selection["selected"]}))
             self.assertFalse(managed.runtime_compatible(
-                app, {}, {"schema": 3, "selected": {"core": None}}))
+                app, {}, {"schema": 4, "selected": {"core": None}}))
             self.assertFalse(managed.runtime_compatible(app, {}, selection))
             wrapper = app.RUNTIME_DATA / "commands/core"
             wrapper.parent.mkdir()
@@ -2296,9 +2296,9 @@ esac
             self.assertTrue(managed.runtime_compatible(app, {}, selection))
             # Core must remain recorded even when optional tools are absent.
             self.assertFalse(managed.runtime_compatible(
-                app, {}, {"schema": 3, "selected": {"compiler": "mason/bin/compiler"}}))
+                app, {}, {"schema": 4, "selected": {"compiler": "mason/bin/compiler"}}))
             # A recorded non-core dependency remains strictly validated.
-            broken = {"schema": 3, "selected": dict(
+            broken = {"schema": 4, "selected": dict(
                 selection["selected"], compiler="mason/bin/missing")}
             self.assertFalse(managed.runtime_compatible(app, {}, broken))
             # A broken required companion wrapper prevents reuse.
@@ -2321,7 +2321,7 @@ esac
             self.assertFalse(managed.runtime_compatible(app, {}, selection))
             # Legal uninstalled optional non-core tools do not block reuse.
             self.assertTrue(managed.runtime_compatible(app, {}, {
-                "schema": 3, "selected": {"core": "core-tool"}}))
+                "schema": 4, "selected": {"core": "core-tool"}}))
 
     def test_uninstall_quarantine_rollback_failure_preserves_evidence_and_can_retry(self):
         env = self.isolated()

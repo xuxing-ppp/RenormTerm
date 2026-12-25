@@ -26,7 +26,7 @@ import refactor_isolation as isolation
 
 ROOT = isolation.ROOT
 sys.path.insert(0, str(ROOT / "bin"))
-ENABLED_STEPS = frozenset({1, 2, 3, 4, 5})
+ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6})
 
 
 @dataclass(frozen=True)
@@ -465,18 +465,14 @@ def _provider_probe(selected, shared_compatible, private_healthy):
         private = app.RUNTIME_DATA / "tools/rg/rg"
         deps = renorm_deps.Dependencies(app)
         if private_healthy:
+            import renorm_private
             _tool(private, compatible=True)
-            # A healthy Private release needs its pin and content evidence.
-            (app.RUNTIME_DATA / "dependencies.json").write_text(
-                json.dumps(
-                    {
-                        "schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
-                        "selected": {},
-                        "verified": {"rg": renorm_deps.signature(private)},
-                        "releases": {"rg": deps.releases["rg"]["sha256"]},
-                    }
-                )
-            )
+            root = app.RUNTIME_DATA / "tools/rg"
+            renorm_private.mark_owned(root, "rg", renorm_private.BACKEND_RELEASE)
+            records = renorm_private.load(app)
+            record = renorm_private.capture(
+                app, "rg", renorm_private.BACKEND_RELEASE, root, version="rg 16.0.0")
+            renorm_private.save(app, renorm_private.set_record(records, "rg", record))
         deps.base_path = [shared_dir]
         deps.names = ["rg"]
         deps.libraries = {}
@@ -2002,6 +1998,119 @@ def _activity_readonly_manager_probe():
     return True, ("live activity allows read-only query and renorm ls; Manager record is not activity; "
                   "config, installation data, project files and managed records are unchanged")
 
+def _private_record_probe(case):
+    import json
+    import renorm_deps
+    import renorm_private as private
+
+    with TemporaryDirectory(prefix="rt-contract-private-") as folder:
+        base = Path(folder)
+        app = fake_app(base / "app")
+        app.RUNTIME_DATA = app.DATA / "runtime"
+        app.RUNTIME_DATA.mkdir(parents=True, exist_ok=True)
+
+        def tool(path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\nprintf '%s\\n' 'typst 0.15.1'\n")
+            path.chmod(0o755)
+            return path
+
+        def release(recorded=True):
+            root = private.expected_location(app, "typst", private.BACKEND_RELEASE)
+            tool(root / "typst")
+            private.mark_owned(root, "typst", private.BACKEND_RELEASE)
+            if recorded:
+                records = private.load(app)
+                value = private.capture(app, "typst", private.BACKEND_RELEASE, root,
+                                        version="typst 0.15.1")
+                private.save(app, private.set_record(records, "typst", value))
+            return root
+
+        if case == "no-record":
+            state = private.health(app, "typst")
+            assert state["status"] == private.NOT_INSTALLED, state
+            assert not private.has_record(app, "typst")
+            return True, "no record and no files: not-installed"
+        if case == "residual":
+            root = release(recorded=False)
+            state = private.health(app, "typst")
+            assert state["status"] == private.RESIDUAL, state
+            assert not state["installed"] and str(root) in state["detail"]
+            return True, "owned files without record: residual, not installed"
+        if case == "healthy":
+            release()
+            state = private.health(app, "typst")
+            assert state["status"] == private.HEALTHY, state
+            assert private.has_record(app, "typst")
+            return True, "record plus matching content and pin: healthy"
+        if case == "broken":
+            root = release()
+            (root / "typst").write_text("#!/bin/sh\nprintf '%s\\n' 'changed'\n")
+            assert private.health(app, "typst")["reason"] == "corrupt"
+            (root / "typst").unlink()
+            state = private.health(app, "typst")
+            assert state["status"] == private.BROKEN and state["reason"] == "incomplete", state
+            assert private.has_record(app, "typst")
+            return True, "corrupt or incomplete recorded content is broken; record preserved"
+        if case == "pending":
+            root = release()
+            root.chmod(0)
+            try:
+                if os.geteuid() == 0:
+                    return True, "root bypasses permission check; pending verified on unprivileged host"
+                state = private.health(app, "typst")
+                assert state["status"] == private.PENDING, state
+                before = private.record_path(app).read_bytes()
+                assert private.health(app, "typst")["status"] == private.PENDING
+                assert private.record_path(app).read_bytes() == before
+                return True, "unreadable recorded installation stays pending without repair or record change"
+            finally:
+                root.chmod(0o755)
+        if case == "provider":
+            release()
+            before = private.health(app, "typst")
+            (app.CONFIG / "config.json").parent.mkdir(parents=True, exist_ok=True)
+            (app.CONFIG / "config.json").write_text(json.dumps({
+                "version": 2, "features": {"pdf_preview": False},
+                "dependencies": {"overrides": {"typst": "shared"}}}))
+            (app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
+                "schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
+                "selected": {"typst": "/outside/shared/typst"}}))
+            after = private.health(app, "typst")
+            assert after == before and after["status"] == private.HEALTHY, after
+            return True, "health unchanged by Shared preference, disabled Feature or execution binding"
+        if case == "format":
+            assert renorm_deps.DEPENDENCY_SCHEMA_VERSION > 3
+            path = private.record_path(app)
+            path.write_text(json.dumps({"schema": 3, "installations": {}}))
+            before = path.read_bytes()
+            try:
+                private.load(app)
+            except private.FormatError:
+                pass
+            else:
+                raise AssertionError("old Private record schema accepted")
+            try:
+                private.save(app, private.empty())
+            except private.FormatError:
+                pass
+            else:
+                raise AssertionError("old Private record schema overwritten")
+            assert path.read_bytes() == before
+            runtime = app.RUNTIME_DATA / "dependencies.json"
+            runtime.write_text(json.dumps({"schema": 3, "selected": {}, "verified": {}, "releases": {}}))
+            runtime_before = runtime.read_bytes()
+            try:
+                renorm_deps.read_runtime_selection(app)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("old execution metadata schema accepted")
+            assert runtime.read_bytes() == runtime_before
+            return True, "DEPENDENCY_SCHEMA_VERSION raised; old record/execution formats rejected read-only"
+        raise AssertionError(f"unknown private record probe case: {case}")
+
+
 def _register_contracts():
     add(
         "BASE-DISPLAY-GOLDEN",
@@ -2219,6 +2328,7 @@ def _register_contracts():
         "Not installed: Install allowed; Repair/Uninstall are unavailable; Clean treats no installation as present",
         evidence="Legacy has no single Private installation record with health; runtime/dependencies.json selected/verified/releases, runtime/mason-selected.txt and state ownership/files/mason records are separate.",
         legacy="mismatch",
+        check=lambda: _private_record_probe("no-record"),
     )
     add(
         "HEALTH-RESIDUAL-WITHOUT-RECORD",
@@ -2229,6 +2339,7 @@ def _register_contracts():
         "Ownership residual, not installed; never auto-claimed; not directly Uninstalled; explicit cleanup rules only",
         evidence="Legacy Dependencies.private_tools() lists any runtime/tools/<name> directory; ownership is inferred from location/records elsewhere.",
         legacy="mismatch",
+        check=lambda: _private_record_probe("residual"),
     )
     add(
         "HEALTH-RECORD-HEALTHY",
@@ -2239,6 +2350,7 @@ def _register_contracts():
         "Healthy: Uninstall only; no Install or Repair; independent of Provider, Feature, other Provider and plan references",
         evidence="Legacy health/status mixes provider policy, validation binding, selected runtime and ownership evidence.",
         legacy="mismatch",
+        check=lambda: _private_record_probe("healthy"),
     )
     add(
         "HEALTH-RECORD-MISSING-OR-CORRUPT",
@@ -2249,6 +2361,7 @@ def _register_contracts():
         "Broken: Repair or Uninstall only; Install cannot overwrite the record; Clean cannot delete it",
         evidence="Legacy classifies through several validation/probe/integrity paths and repair can reinstall missing selections; no install-record health model exists.",
         legacy="mismatch",
+        check=lambda: _private_record_probe("broken"),
     )
     add(
         "HEALTH-UNVERIFIABLE-PENDING",
@@ -2259,6 +2372,7 @@ def _register_contracts():
         "Pending: recheck later; no automatic Repair, Install, Uninstall or Clean; preserve evidence",
         evidence="Legacy validation has not-checked/unverified states, but package repair planning and Clean are not governed by one pending Private record.",
         legacy="partial",
+        check=lambda: _private_record_probe("pending"),
     )
     add(
         "HEALTH-PROVIDER-FEATURE-INDEPENDENT",
@@ -2269,6 +2383,7 @@ def _register_contracts():
         "Health classification is unchanged; Shared preference never blocks maintaining a Private installation",
         evidence="Legacy inventory status and actions derive from configured/staged policy and applied bindings; existing tests cover coexistence but not an independent Private health record.",
         legacy="mismatch",
+        check=lambda: _private_record_probe("provider"),
     )
     add(
         "OP-INSTALL-ONLY-MISSING",
@@ -2836,6 +2951,7 @@ def _register_contracts():
         "Raise existing DEPENDENCY_SCHEMA_VERSION with the change and reject old schema read-only; do not convert or rewrite; unchanged format keeps version",
         evidence="Legacy DEPENDENCY_SCHEMA_VERSION=3 validates legacy selected/verified/releases metadata. New Private record and execution plan formats do not exist yet; their declarations belong to steps 6/8.",
         legacy="not-probed",
+        check=lambda: _private_record_probe("format"),
     )
     add(
         "FMT-REJECT-BEFORE-USER-DATA-WRITE",

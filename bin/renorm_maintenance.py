@@ -482,8 +482,14 @@ def _inventory(context, base_config, *, names=None):
                     pass
         ready = bool(item["compatible"])
         error = item.get("error") or ""
-        if not path.is_file() or not os.access(path, os.X_OK):
-            if path.is_dir():
+        try:
+            inspectable = path.is_file() and os.access(path, os.X_OK)
+            is_directory = path.is_dir() if not inspectable else False
+        except OSError as failure:
+            inspectable, is_directory = False, False
+            error = error or f"installation cannot be inspected: {failure}"
+        if not inspectable:
+            if is_directory:
                 error = error or "declared executable is missing"
             ready = False
         candidate = {
@@ -967,46 +973,38 @@ def _release_version(deps, name):
 
 
 def _installed_version(deps, app, name):
+    import renorm_private
     try:
-        selected = (deps.saved().get("selected") or {}).get(name)
-        if not selected:
-            return "Unknown"
-        path = Path(selected)
-        if not path.is_absolute():
-            path = app.RUNTIME_DATA / path
-        version, error = deps.check(name, path)
-        return _version_number(version) if not error else "Unknown"
-    except (OSError, RuntimeError, sp.SubprocessError):
-        return "Unknown"
+        record = renorm_private.record(app, name)
+        if record and record.get("backend") == renorm_private.BACKEND_RELEASE:
+            return _version_number(record.get("version"))
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return "Unknown"
 
 
 def update_reason(app, name, deps=None, installed=None):
-    """Explain why one installed private release needs a refresh."""
+    """Explain why one recorded Private release needs repair or refresh."""
+    import renorm_private
     deps = deps or renorm_deps.Dependencies(app)
     release = deps.releases.get(name) or {}
     target_pin = release.get("sha256")
-    saved = deps.saved()
-    old_pin = (saved.get("releases") or {}).get(name)
+    state = renorm_private.health(app, name)
+    if state["status"] == renorm_private.BROKEN:
+        if state["reason"] == "pin-mismatch":
+            return "Archive pin changed"
+        if state["reason"] in ("corrupt", "incomplete"):
+            return "Content changed: redeploy"
+        if state["reason"] == "missing":
+            return "Version unknown: redeploy"
+        return "Redeploy (same pin)"
     if installed is None:
         installed = _installed_version(deps, app, name)
     else:
         installed = _version_number(installed)
     target = _release_version(deps, name)
-    selected = (saved.get("selected") or {}).get(name)
-    verified = (saved.get("verified") or {}).get(name)
-    if selected and verified:
-        path = Path(selected)
-        if not path.is_absolute():
-            path = app.RUNTIME_DATA / path
-        try:
-            if path.is_file() and not renorm_deps.signature_matches(path, verified):
-                return "Content changed: redeploy"
-        except OSError:
-            pass
-    if not old_pin:
-        return "Missing pin: redeploy"
-    if old_pin != target_pin:
-        return "Archive pin changed"
+    if state["status"] == renorm_private.PENDING:
+        return "Redeploy (same pin)"
     if installed != "Unknown" and target != "Unknown" and installed != target:
         return "Version change"
     if installed == "Unknown":
@@ -1031,6 +1029,13 @@ def install(app, options):
         if _active(running):
             raise RuntimeError("Close running RenormTerm work before pruning private dependencies: "
                                + _activity_message(running))
+    repair = list(getattr(options, "repair", None) or ())
+    if repair and not hasattr(options, "private_repair_targets"):
+        deps = renorm_deps.Dependencies(app)
+        options.private_repair_targets = [
+            name for name in repair
+            if name in deps.releases or name in deps.mason
+        ]
     return app.install(options)
 
 
@@ -1097,7 +1102,7 @@ def _config_digest_value(snapshot):
 def _install_options(config, *, update=False, local=False, dry_run=False,
                      expected_config=None, archives=None, pilot=False,
                      repair=(), install_token=None, excluded_packages=(),
-                     removed_mason=()):
+                     removed_mason=(), removed_private_names=()):
     """Build the same option shape used by the CLI and Manager installs."""
     options = SimpleNamespace(
         config_data=_config_copy(config), update=update, local=local,
@@ -1107,6 +1112,7 @@ def _install_options(config, *, update=False, local=False, dry_run=False,
         repair=sorted(set(repair or ())), install_token=install_token,
         excluded_packages=sorted(set(excluded_packages or ())),
         removed_mason=sorted(set(removed_mason or ())),
+        removed_private_names=sorted(set(removed_private_names or ())),
     )
     if expected_config is not None:
         options.expected_config = expected_config
@@ -1683,10 +1689,26 @@ def _validate_package_removals(app, items):
         for path in _package_removal_paths(app, item, deps):
             _safe_package_original(app, item, path)
         if item["kind"] == "private":
+            import renorm_private
+            state = renorm_private.health(app, item["name"])
+            if (state.get("backend") != renorm_private.BACKEND_RELEASE
+                    or state["status"] not in (renorm_private.HEALTHY,)):
+                if not (state["status"] == renorm_private.BROKEN
+                        and state["reason"] == "missing"):
+                    raise RuntimeError(
+                        f"Private installation ownership changed or is unverified: {item['name']}")
             directory = runtime / "tools" / item["name"]
             if not directory.is_dir() or directory.is_symlink():
                 raise RuntimeError(f"Unsafe package path: {directory}")
         elif item["kind"] == "mason":
+            import renorm_private
+            state = renorm_private.health(app, item["name"])
+            if (state.get("backend") != renorm_private.BACKEND_MASON
+                    or state["status"] not in (renorm_private.HEALTHY,)):
+                if not (state["status"] == renorm_private.BROKEN
+                        and state["reason"] == "missing"):
+                    raise RuntimeError(
+                        f"Mason package ownership changed or is unverified: {item['name']}")
             package = runtime / "mason/packages" / item["name"]
             try:
                 unsafe = (package.is_symlink() or not package.is_dir()
@@ -2325,7 +2347,7 @@ def apply_package_uninstall(app, plan):
         options = _package_install_options(
             config, plan["name"], installation, excluded=excluded,
             repair=repair, scope=repair,
-            removed_mason=mason,
+            removed_mason=mason, removed_private_names=private,
             expected_config=current, pilot=True,
             install_token={
                 "path": str(_package_token(app)), "previous": None,
@@ -2365,129 +2387,150 @@ def apply_package_uninstall(app, plan):
 
 
 def plan_package_repair(app, names, config=None, *, install_missing=False, activate=False):
-    """Plan an explicit package install, redeploy or readiness repair."""
+    """Plan explicit Install, Repair or readiness maintenance from records.
+
+    Private maintenance keeps the recorded backend independently of the
+    configured Provider.  Install is only for targets without a record,
+    Repair only for recorded Broken targets, and Pending is never repaired.
+    """
+    import renorm_private
     context = Context(app, config)
     report = inventory(app, context.config, base_config=renorm_config.load_or_default(
         app, context.catalog, context.platform)[0])
     deps = context.deps
     items, errors = [], []
     refresh_private = []
-    # An explicitly named package is repaired on its own evidence, even when
-    # configuration no longer requires it.
-    refreshable = deps.release_refresh_names(context.choices)
     for name in sorted(dict.fromkeys(names or ())):
         record = report["by_name"].get(name)
         if record is None:
             errors.append(f"{name}: not a supported package")
             continue
-        # An explicit repair validates the named installation now; listing
-        # evidence is deliberately cached.
-        decision = deps.resolve(name, context.config, probe=True, recheck=True)
-        aliases = (renorm_deps.mason_wrapper_aliases(
-            deps, {name: deps.encode(decision["target"])}, app.RUNTIME_DATA)
-            if name in deps.mason and decision["target"] is not None else None)
-        bound, _applied, binding_error = renorm_validation.binding_state(
-            deps, name, decision["target"], aliases=aliases,
-            primary=name not in deps.mason)
-        record = dict(
-            record,
-            installed=decision["status"] == "compatible",
-            compatible=decision["status"] == "compatible" and bound,
-            damaged=decision["status"] == "incompatible" or (
-                decision["status"] == "compatible" and not bound),
-            unverified=decision["status"] == "not-checked",
-            error=decision["error"] or binding_error,
-        )
+        state = renorm_private.health(app, name)
+        recorded = state.get("installed", False)
+        backend = state.get("backend")
+        healthy = state["status"] == renorm_private.HEALTHY
+        broken = state["status"] == renorm_private.BROKEN
+        pending = state["status"] == renorm_private.PENDING
+        if pending:
+            errors.append(f"{name}: installation cannot be verified right now; recheck later")
+            continue
+        if state["status"] in (renorm_private.RESIDUAL, renorm_private.OWNERSHIP_UNKNOWN):
+            errors.append(f"{name}: unrecorded files are preserved; review or clean them explicitly")
+            continue
         if activate:
+            decision = deps.resolve(name, context.config, probe=True, recheck=True)
             if decision["status"] != "compatible":
                 errors.append(f"{name}: configured provider is not compatible: "
                               + decision["error"])
-            elif bound:
-                errors.append(f"{name}: execution binding is already active")
             else:
-                items.append({"name": name, "action": "activate",
-                              "reason": binding_error or "execution binding needs activation"})
+                aliases = (renorm_deps.mason_wrapper_aliases(
+                    deps, {name: deps.encode(decision["target"])}, app.RUNTIME_DATA)
+                    if name in deps.mason else None)
+                bound, _applied, binding_error = renorm_validation.binding_state(
+                    deps, name, decision["target"], aliases=aliases,
+                    primary=name not in deps.mason)
+                if bound:
+                    errors.append(f"{name}: execution binding is already active")
+                else:
+                    items.append({"name": name, "action": "activate",
+                                  "reason": binding_error or "execution binding needs activation"})
             continue
-        installed = bool(record.get("installed"))
-        present = bool(record.get("evidence") or installed)
         if name in deps.mason:
-            if record.get("ownership") not in (None, "renormterm"):
-                errors.append(f"{name}: a manual Mason package cannot be changed automatically")
+            if not recorded:
+                if state["status"] != renorm_private.NOT_INSTALLED:
+                    errors.append(f"{name}: installation ownership is unverified")
+                    continue
+                if not install_missing:
+                    errors.append(f"{name}: not installed; explicit Install is required")
+                    continue
+                if not deps.policy_supported(name, "private"):
+                    errors.append(f"{name}: no Private installation backend is available")
+                    continue
+                items.append({"name": name, "action": "mason-install",
+                              "reason": "not installed"})
                 continue
-            if context.policy(name)["configured"] != "private":
-                errors.append(f"{name}: configured for Shared use; manage Shared software "
-                              "outside RenormTerm")
+            if backend != renorm_private.BACKEND_MASON:
+                errors.append(f"{name}: recorded installation is not a Mason package")
                 continue
-            if install_missing and not installed and not context.policy(name)["installable"]:
-                errors.append(f"{name}: configured for Shared use; install Shared software "
-                              "outside RenormTerm")
+            if healthy:
+                if install_missing:
+                    errors.append(f"{name}: the package is already installed")
+                else:
+                    errors.append(f"{name}: no Mason readiness repair is needed")
                 continue
-            if not install_missing and not (record.get("damaged") or record.get("unverified")):
-                errors.append(f"{name}: no Mason readiness repair is needed")
+            if not broken:
+                errors.append(f"{name}: installation cannot be verified right now; recheck later")
                 continue
-            if install_missing and installed and not record.get("damaged"):
-                errors.append(f"{name}: the package is already installed")
+            if install_missing:
+                errors.append(f"{name}: the package already has a record; use Repair")
                 continue
-            items.append({"name": name,
-                          "action": "mason-reinstall" if present else "mason-install",
-                          "reason": ("Mason executable is not ready" if present else
-                                     "not installed")})
+            items.append({"name": name, "action": "mason-reinstall",
+                          "reason": state["detail"]})
         elif name in deps.releases:
-            policy = context.policy(name)["configured"]
-            if policy != "private":
-                errors.append(f"{name}: configured for Shared use; manage Shared software "
-                              "outside RenormTerm")
-                continue
-            needs_update = bool(record.get("needs_update") or name in refreshable)
-            if install_missing and not installed:
+            if not recorded:
+                if state["status"] != renorm_private.NOT_INSTALLED:
+                    errors.append(f"{name}: installation ownership is unverified")
+                    continue
+                if not install_missing:
+                    errors.append(f"{name}: not installed; explicit Install is required")
+                    continue
+                if not deps.policy_supported(name, "private"):
+                    errors.append(f"{name}: no Private installation backend is available")
+                    continue
                 items.append({"name": name, "action": "private-install",
                               "reason": "not installed"})
                 continue
-            reason = record.get("refresh_reason") or (
-                update_reason(app, name, deps=deps) if needs_update else None)
-            if not install_missing and not (record.get("damaged") or needs_update):
-                errors.append(f"{name}: no release repair is needed")
+            if backend != renorm_private.BACKEND_RELEASE:
+                errors.append(f"{name}: recorded installation is not an Official Release")
                 continue
-            if install_missing and installed and not (record.get("damaged") or needs_update):
-                errors.append(f"{name}: the package is already installed")
+            if healthy:
+                if install_missing:
+                    errors.append(f"{name}: the package is already installed")
+                else:
+                    errors.append(f"{name}: no release repair is needed")
                 continue
-            shared = record.get("source") == "shared"
-            if shared:
-                errors.append(f"{name}: external Shared software is managed by the user; "
-                              "repair it outside RenormTerm")
+            if not broken:
+                errors.append(f"{name}: installation cannot be verified right now; recheck later")
                 continue
-            if needs_update:
+            if install_missing:
+                errors.append(f"{name}: the package already has a record; use Repair")
+                continue
+            if state["reason"] == "missing":
+                # A recorded missing release is repaired by the same
+                # transaction; intent stays recorded throughout preparation.
                 refresh_private.append(name)
             items.append({"name": name, "action": "private-redeploy",
-                          "reason": reason or ("damaged installation" if not installed
-                                               else "redeploy")})
+                          "reason": state["detail"]})
         else:
             errors.append(f"{name}: this package has no supported automatic installation")
+    forced_private = sorted({item["name"] for item in items
+                             if item["action"] in ("mason-install", "mason-reinstall",
+                                                   "private-install", "private-redeploy")})
     options = _package_install_options(
         context.config, names[0] if names else None, scope=names,
-        update=bool(refresh_private), dry_run=True,
-        repair=[] if activate else names)
+        update=False, dry_run=True, repair=[] if activate else names)
+    options.private_repair_targets = forced_private
     output = ""
-    if not errors:
+    if not errors and not activate:
         try:
             output = _capture_install(app, options, refresh=refresh_private)
         except (OSError, RuntimeError, sp.SubprocessError) as error:
             errors.append(str(error))
     blockers = list(getattr(options, "plan_blockers", []) or [])
-    if refresh_private:
+    if forced_private:
         running = activity(app)
         if _active(running):
-            blockers.append("Close running RenormTerm work before replacing packages: "
+            blockers.append("Close running RenormTerm work before changing packages: "
                             + _activity_message(running))
     return _json({
         "kind": "repair",
         "items": items,
-        "refresh_private": refresh_private,
+        "refresh_private": sorted(set(refresh_private)),
         "update": bool(refresh_private),
         "errors": errors,
         "blockers": blockers,
         "output": output,
-        "install_signature": _install_signature(options) if not errors else None,
+        "install_signature": _install_signature(options) if not errors and not activate else None,
         "base": _config_digest_value(renorm_config.snapshot(app)),
         "config": _config_copy(context.config),
     })
@@ -2504,12 +2547,16 @@ def apply_package_repair(app, plan):
     catalog = renorm_config.Catalog(app.ROOT)
     config = catalog.normalized(plan["config"])
     names = [item["name"] for item in plan.get("items") or []]
+    private_targets = sorted(
+        item["name"] for item in plan.get("items") or ()
+        if item.get("action") in ("mason-install", "mason-reinstall",
+                                  "private-install", "private-redeploy"))
     options = _package_install_options(
         config, names[0] if names else None, scope=names,
-        update=bool(plan.get("update")), expected_config=current,
-        pilot=True,
+        update=False, expected_config=current, pilot=True,
         repair=([] if all(item.get("action") == "activate"
                           for item in plan.get("items") or ()) else names))
+    options.private_repair_targets = private_targets
     options.reviewed_signature = plan.get("install_signature")
     options.yes = True
     app.install(options, refresh=list(plan.get("refresh_private") or []))
@@ -3078,6 +3125,8 @@ def _package_clean_items(context, blocked):
 
 
 def plan_clean(app):
+    raise RuntimeError(
+        "Clean is temporarily unavailable until Private record maintenance is migrated")
     context = Context(app)
     running = activity(app)
     blocked = None if not _active(running) else _activity_message(running)
@@ -3213,6 +3262,8 @@ def _drop_runtime_records(app, names):
 
 
 def apply_clean(app, plan):
+    raise RuntimeError(
+        "Clean is temporarily unavailable until Private record maintenance is migrated")
     running = activity(app)
     if _active(running):
         selected = plan.get("selection")

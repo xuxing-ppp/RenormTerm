@@ -17,6 +17,8 @@ from unittest.mock import patch
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
+sys.path.insert(0, str(ROOT / "tests"))
+import private_fixture
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 
@@ -752,9 +754,9 @@ class OptionalDependencyTests(unittest.TestCase):
             path.chmod(0o755)
         self.deps.app.RUNTIME_DATA.mkdir(parents=True, exist_ok=True)
         (self.deps.app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
-            "schema": 3, "selected": {},
-            "releases": {"nvim": self.deps.releases["nvim"]["sha256"]},
-            "verified": {"nvim": renorm_deps.signature(private)}}))
+            "schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION, "selected": {}}))
+        private_fixture.seed_release(self.deps.app, "nvim",
+                                     path=self.deps.app.RUNTIME_DATA / "tools/nvim")
         self.deps.base_path = [shared.parent]
         self.deps.names = ["nvim"]
         self.deps.libraries = {}
@@ -971,8 +973,8 @@ class OptionalDependencyTests(unittest.TestCase):
                     runtime = data_home / "renormterm/runtime"
                     self.assertTrue(runtime.is_dir() and not runtime.is_symlink())
                     deps_data = json.loads((runtime / "dependencies.json").read_text())
-                    self.assertEqual(deps_data.get("schema"), 3)
-                    self.assertTrue({"selected", "verified", "releases"} <= set(deps_data))
+                    self.assertEqual(deps_data.get("schema"), renorm_deps.DEPENDENCY_SCHEMA_VERSION)
+                    self.assertEqual(set(deps_data), {"schema", "selected"})
                     self.assertTrue((runtime / "lazy").is_dir())
                     self.assertTrue((runtime / "site").is_dir())
                     unsupported = ({"gio", "systemctl", "systemd-run"}

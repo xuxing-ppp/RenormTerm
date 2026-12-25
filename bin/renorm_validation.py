@@ -239,35 +239,22 @@ def _transient(error):
 
 
 def _private_integrity_check(deps, name, path):
-    """Validate one Private installation independently of the active provider.
-
-    Returns (error, unavailable).  ``unavailable`` means the evidence needed to
-    prove integrity is absent or unverifiable; a confirmed content change is
-    reported with ``unavailable`` false.
-    """
+    """Project the authoritative Private record health onto a runtime candidate."""
     if name not in deps.releases or not deps.private_release_candidate(name, path):
         return "", False
     error = deps.private_release_target_error(name, path)
     if error:
         return f"{error}; run renorm manage install", "unverifiable" in error
-    saved = deps.saved()
-    if not isinstance(saved, dict):
-        return "private release integrity evidence is unavailable; run renorm manage install", True
-    pin = (saved.get("releases") or {}).get(name)
-    if not pin:
-        return "private release installed pin is unavailable; run renorm manage install", True
-    if pin != deps.releases[name]["sha256"]:
-        return "private release pin changed; run renorm manage install", True
-    expected = (saved.get("verified") or {}).get(name)
-    if expected is None:
-        return "private release content signature is unavailable; run renorm manage install", True
+    import renorm_private
     try:
-        import renorm_deps
-        if not renorm_deps.signature_matches(path, expected):
-            return "private release content changed; run renorm manage install", False
-    except (OSError, RuntimeError, ValueError):
-        return "private release integrity could not be verified", True
-    return "", False
+        state = renorm_private.health(deps.app, name)
+    except renorm_private.FormatError as failure:
+        return str(failure), True
+    if state["status"] == renorm_private.HEALTHY:
+        return "", False
+    if state["status"] == renorm_private.PENDING:
+        return "private release integrity could not be verified: " + state["detail"], True
+    return "private release " + state["reason"] + ": " + state["detail"], False
 
 
 def _private_integrity(deps, name, path):
@@ -440,10 +427,34 @@ def _missing(path, kind):
             "kind": kind, "unverified": False, "missing": True}
 
 
+def _private_health_precheck(deps, name, path, kind):
+    """Project record health before touching possibly uninspectable files."""
+    import renorm_private
+    if name in deps.releases and deps.private_release_candidate(name, path):
+        error, unavailable = _private_integrity_check(deps, name, path)
+        if not error:
+            return None
+        return {"ok": False, "version": "unavailable", "target": str(path),
+                "error": error, "cached": False, "kind": kind,
+                "unverified": unavailable, "invalid_private": not unavailable}
+    if name in deps.mason and _mason_private_candidate(deps, path):
+        state = renorm_private.health(deps.app, name)
+        if state["status"] == renorm_private.HEALTHY:
+            return None
+        pending = state["status"] == renorm_private.PENDING
+        return {"ok": False, "version": "unavailable", "target": str(path),
+                "error": state["detail"], "cached": False, "kind": kind,
+                "unverified": pending, "invalid_private": not pending}
+    return None
+
+
 def cached_candidate(deps, name, path):
     """Return reusable behavioral evidence for one candidate without probing."""
     path = Path(path)
     kind = _candidate_kind(deps, name, path)
+    precheck = _private_health_precheck(deps, name, path, kind)
+    if precheck is not None:
+        return precheck
     if not path.is_file() or not os.access(path, os.X_OK):
         return _missing(path, kind)
     if name in deps.mason and _mason_private_candidate(deps, path):
@@ -452,11 +463,6 @@ def cached_candidate(deps, name, path):
             return {"ok": False, "version": "unavailable", "target": str(path),
                     "error": error, "cached": False, "kind": kind,
                     "invalid_private": True, "unverified": False}
-    integrity, unavailable = _private_integrity_check(deps, name, path)
-    if integrity:
-        return {"ok": False, "version": "unavailable", "target": str(path),
-                "error": integrity, "cached": True, "kind": kind,
-                "unverified": unavailable, "invalid_private": True}
     before = identity(deps, name, path)
     if before is None:
         return None
@@ -473,6 +479,9 @@ def probe_candidate(deps, name, path, *, recheck=False):
     """Validate an explicit candidate without changing policy or selection."""
     path = Path(path)
     kind = _candidate_kind(deps, name, path)
+    precheck = _private_health_precheck(deps, name, path, kind)
+    if precheck is not None:
+        return precheck
     if not path.is_file() or not os.access(path, os.X_OK):
         return _missing(path, kind)
     if name in deps.mason and _mason_private_candidate(deps, path):
@@ -509,21 +518,24 @@ def _mason_probe_target_error(deps, name, path):
 
 
 def _mason_receipt_error(deps, name):
-    pin = _mason_pin(str(deps.app.ROOT), name)
-    if not pin:
-        return "Mason package pin is missing; run renorm manage install"
-    receipt = deps.mason_receipt(name)
-    if not isinstance(receipt, dict):
-        return "Mason receipt is missing or unreadable; reinstall the package"
-    source = receipt.get("source")
-    identifier = source.get("id") if isinstance(source, dict) else None
-    version = identifier.rsplit("@", 1)[1] if isinstance(identifier, str) and "@" in identifier else None
-    if version != pin:
-        return f"Mason receipt version {version or 'unknown'} does not match pinned {pin}"
-    packages = deps.mason_receipts()
-    if not deps.mason_owned(name, packages):
-        return "Mason ownership record is missing or changed; run renorm manage install"
-    return ""
+    import renorm_private
+    try:
+        state = renorm_private.health(deps.app, name)
+    except renorm_private.FormatError as failure:
+        return str(failure)
+    if state["status"] == renorm_private.HEALTHY:
+        return ""
+    reason = state["reason"]
+    detail = state["detail"]
+    if reason == "pin-mismatch":
+        return "Mason package version does not match its pinned specification: " + detail
+    if reason == "receipt-invalid":
+        return "Mason receipt is invalid: " + detail
+    if reason == "missing" or reason == "incomplete":
+        return "Mason package content is missing or incomplete: " + detail
+    if reason == "ownership-unknown":
+        return "Mason package ownership is unverified: " + detail
+    return "Mason package installation is not healthy: " + detail
 
 
 def _feature_available(catalog, config, results, platform, identifier, features,
