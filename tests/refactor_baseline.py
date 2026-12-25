@@ -44,6 +44,7 @@ SUITES = (
     "settings",
     "startup-lock",
     "unicode-display",
+    "upgrade",
     "validation",
 )
 MANIFESTS = (

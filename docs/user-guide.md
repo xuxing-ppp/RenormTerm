@@ -525,6 +525,7 @@ refresh validation, and `renorm manage clean --dry-run` to review cleanup.
 `renorm manage deps` inspects provider sources, duplicates, unused Private
 tools and Mason ownership; add `--json` for scripts. `renorm manage python`
 shows discovered interpreters, compatibility, stability and the effective
-runtime. Application upgrades and package refresh use their existing reviewed
-lifecycle paths; see the [installation guide](installation.md) for detailed
-commands and uninstall behavior.
+runtime. Application upgrades and package operations use the shared reviewed
+plan and durable transaction lifecycle; see the
+[installation guide](installation.md) for detailed commands and uninstall
+behavior.

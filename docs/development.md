@@ -14,6 +14,7 @@ python3 -B tests/configuration-v3.py
 python3 -B tests/dependencies.py
 python3 -B tests/execution-plan.py
 python3 -B tests/first-install.py
+python3 -B tests/upgrade.py
 python3 -B tests/distribution.py
 python3 -B tests/maintenance.py
 python3 -B tests/manager.py
@@ -98,7 +99,13 @@ transition with Application Upgrade dependency reconciliation. Managed upgrades
 forward `--dry-run`, `--yes`, `--non-interactive`, `--interactive` and
 `--archives`; `--non-interactive` maps to `--yes`, and valid `--dependency-mode`
 or `--pilot` are accepted as no-ops because configuration, dependency policy and
-shell integration are preserved. Provisioning options such as `--preset`,
+shell integration are preserved. Upgrade itself plans every recorded Private
+installation against the target Catalog, initializes only missing Providers,
+prepares added or broken Private Core as additional installations, leaves new
+Optional dependencies uninstalled, removes Catalog-deleted Private dedicated
+directories with their records and obsolete Providers, and commits runtime,
+configuration, records, links and manifest through the shared durable
+installation transaction. Provisioning options such as `--preset`,
 `--dep`, `--feature`, `--language` and `--component` apply only to first
 installation and checkout migration. Do not pass `--archive`, `--version` or
 `--upgrade`; the wrapper selects those.

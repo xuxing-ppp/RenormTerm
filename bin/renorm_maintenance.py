@@ -56,8 +56,6 @@ def locked(app, *, deploying=False, expected_root=None):
                     or not deployment["registered"]):
                 raise RuntimeError(
                     "The active RenormTerm installation changed; rerun the operation")
-        if hasattr(app, "MANIFEST"):
-            renorm_managed.recover(app)
         if hasattr(app, "manifest") and not deploying:
             current = app.manifest()
             deployment = renorm_deployment.inspect(app, current)
@@ -1739,8 +1737,8 @@ def plan_uninstall(app, keep_config=False):
         raise RuntimeError("Deployment points to a different application or artifact")
     if deployment["owner"] == "external":
         raise RuntimeError("The application is externally managed")
-    if renorm_managed.pending(app):
-        raise RuntimeError("Recover the interrupted application activation before uninstalling")
+    if renorm_install.transaction_pending(app):
+        raise RuntimeError("Recover the interrupted installation transaction before uninstalling")
     owned_links = [path for path in app.paths()
                    if app.owned_link(path, current.get("links", {}))]
     items = []
@@ -1805,8 +1803,8 @@ def apply_uninstall(app, plan, dry_run=False):
     _check_uninstall_roots(app)
     if plan["blockers"]:
         raise RuntimeError("; ".join(plan["blockers"]))
-    if renorm_managed.pending(app):
-        raise RuntimeError("Recover the interrupted application activation before uninstalling")
+    if renorm_install.transaction_pending(app):
+        raise RuntimeError("Recover the interrupted installation transaction before uninstalling")
 
     def verify():
         messages = _uninstall_blockers(app)

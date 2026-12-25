@@ -169,22 +169,15 @@ catalog. Presets choose packages to install; they do not change feature
 activation. Missing optional dependencies remain unavailable until installed.
 Persistent terminals depend on tmux and remain optional.
 
-Each tool has a static default provider: **Private** for tools with a RenormTerm
-release or Mason backend, and **Shared** for tools without a Private backend.
-Explicit user choices (`private` or `shared`) are always stored as overrides,
-even when equal to the static default. A missing override inherits the static
-default; removing an override is the explicit way to return to inheritance.
-The first-install dependency mode **Auto** is a provisioning plan: it chooses a
-compatible Shared installation when one is available, otherwise provisions
-Private when supported, and leaves Shared-only tools Shared. For tools without
-an explicit user choice, Auto records only concrete non-default choices needed
-to keep the selected provider. This planning choice does not create runtime
-fallback. After installation, only the configured provider is eligible.
-
-Existing configured providers and selections are preserved, and Manager Packages
-can set Private or Shared for an individual tool. See
-[Dependency choices](#dependency-choices) and
-[Install strategies](#install-strategies).
+Every applicable Catalog tool has an explicit `private` or `shared` Provider
+in the complete v3 configuration; there is no inherited or implicit default.
+The first-install and upgrade initializer fills only missing Providers: a
+compatible Shared installation is preferred, otherwise a supported Private
+backend is chosen, otherwise Shared is recorded explicitly as unavailable. This
+choice prepares or reports provisioning only and never creates runtime
+cross-Provider fallback. After initialization, only the configured Provider is
+eligible. Feature, Provider, Python and installation edits remain independent.
+See [Dependency choices](#dependency-choices).
 
 The installer prints the tools it found, their compatibility and the proposed
 changes. Add `--dry-run` to review without applying. An unattended install that
@@ -235,59 +228,68 @@ configuration unchanged. Repeating the command can still reclaim verified
 inactive versions. A dry run leaves them in place. Separate development
 builds can share a version number, so the Artifact ID determines the switch.
 
-An Application Upgrade reconciles the target application's dependency
-declarations in the same transaction. It reuses the current private runtime
-when the release changes only application files; if pins, locks, runtime inputs
-or the dependency set changed, compatible Private runtime changes are staged
-atomically.
+An Application Upgrade is one independent transaction over the target
+application's Catalog, pins and private preparation. It reuses the shared
+installation transaction and planning/review boundary: format preflight,
+activity check, complete plan and confirmation happen before any persistent
+change. Healthy Private records whose pin, content and target compatibility
+still match are reused without reinstalling; an upgrade that needs no runtime
+preparation reuses the current private runtime. When pins, locks, application
+preparation or the dependency set change, a staged runtime copy is verified and
+committed atomically.
 
-- Added Core dependencies are resolved before switching. A compatible
-  installation for the configured provider is reused; a missing Private
-  dependency is installed at the target version; a missing or incompatible
-  Shared dependency blocks the switch with manual install or update guidance.
-  Every target Core dependency and its applied execution binding is validated
-  even when no prior installation record exists.
-- Added Optional dependencies are not installed automatically, including
-  Private Releases, Mason tools and Shared software. An added uninstalled
-  Optional dependency does not block the upgrade, its default provider policy
-  is unchanged, and it can be installed later through Manager or the CLI.
-- Dependencies removed from the target declarations are cleaned only with
-  verified RenormTerm ownership. A Private Release requires a safe owned
-  installation directory, the historical release pin, the selected target and
-  a matching current content signature; a Mason package requires matching
-  receipt and ownership records. Removed command wrappers, selection,
-  verified, release and Mason records, obsolete internal ownership records and
-  provider overrides for deleted dependencies are cleaned. User-modified or
-  unverified installations, manual Mason packages, files still used by another
-  dependency, unsafe paths and all Shared software are preserved. Shared
-  dependencies lose only RenormTerm's internal references; external software
-  and links are never modified.
-- Replacing dependency A with a dependency B that has a different identifier
-  applies the same deletion and addition rules. There is no replacement mapping
-  and no automatic Provider override migration. Dependencies whose identifier
-  is unchanged continue through the existing Private pin and content refresh
-  path.
-- Existing valid Provider overrides for retained dependencies are preserved,
-  while overrides for removed dependencies are dropped during configuration
-  coordination. Strict configured-provider eligibility remains in force with no
-  automatic cross-provider fallback.
-
-Application switching preserves Shared ownership and transactional rollback on
-failure. `--dry-run` uses the same dependency and runtime planning logic without
-modifying the deployment, configuration, runtime or validation cache.
+- Every recorded Private installation is maintained, including installations
+  whose configured Provider is Shared, whose Feature is Off or which no current
+  plan references. Missing, corrupt, incomplete or pin-mismatched records and
+  target-incompatible installations are prepared directly under the target
+  specification and replaced atomically. Pending or unsafe-path evidence blocks
+  the upgrade rather than being modified or cleared.
+- Every applicable Core must be usable after Upgrade. A compatible configured
+  Shared Core is verified and reused; a missing or incompatible Shared Core
+  blocks the switch before any persistent change. A missing or broken Private
+  Core is listed in the plan and prepared in the same transaction, and is
+  disclosed under Additional Installations because it was not separately
+  selected by the user. A healthy Private Core is reused read-only and is not
+  an additional installation.
+- Newly added Catalog dependencies initialize only the missing Provider entry
+  in configuration. Added Optional dependencies are never installed
+  automatically, whether their configured Provider is Private or Shared; they
+  remain unavailable until installed later through Install. Features, language
+  components, Python selection and existing Providers for retained tools are
+  preserved.
+- Dependencies removed from the target Catalog are listed in the plan.
+  RenormTerm drops their Provider configuration; if a removed dependency owns a
+  Private dedicated directory (recorded or residual), the same transaction
+  removes that entire directory including extra or replaced content, its
+  Private record and its entry. Removal validates the dedicated path boundary
+  and refuses unsafe symlinks or escaping paths without touching the target;
+  external Shared software and files outside dedicated directories are never
+  modified. No retired or orphan installation state is retained.
+- Equivalent healthy reuse, refreshed pins and added Private Core each use the
+  same plan data, structured presentation and confirmation as first
+  installation and package operations. Plans list source/version, installation
+  type, reason and dependency chain, and the reviewed plan is checked again
+  before commit. `--dry-run` uses the same planning and format checks without
+  modifying the deployment, configuration, runtime, records or validation
+  cache.
 
 Application switching is available only between compatible application
-formats: the target artifact's project index, dependency configuration and
-runtime dependency metadata schema versions must match the current application
-exactly. Missing, older or newer format versions are rejected before target
-application code, workspace activity checks or runtime planning run. Released
-v0.1.0 data and cross-format migration are unsupported and rejected.
+formats: the target artifact's project index, dependency configuration, runtime
+dependency metadata schema and Private installation record schema declarations
+must match the current application exactly. Missing, older or newer format
+versions are rejected before target application code, workspace activity checks
+or runtime planning run, and before any user data is written. Released v0.1.0
+data and cross-format migration are unsupported and rejected.
 
 The active application performs managed upgrades with the same maintenance
-lock, recovery, activity, Runtime reconciliation and atomic switch lifecycle.
-The installer only downloads, verifies and unpacks the target artifact before
-handing it to the active application; the target artifact's code does not take
-over the running deployment.
+lock, recovery, activity and durable transaction. The installer only downloads,
+verifies and unpacks the target artifact before handing it to the active
+application; the target artifact's code does not take over the running
+deployment. Runtime, configuration, Private records, deployment links and
+manifest are committed together; failure or interruption restores the previous
+application state or preserves ambiguous evidence for recovery. An
+application-only switch that changes no runtime inputs or dependency records
+does not replace the existing private runtime.
 
 After a successful activation, unused old managed Artifacts are removed
 regardless of official/local provenance, revision or version label. Recorded
@@ -364,8 +366,8 @@ cross-Provider fallback; an already unusable selected Provider is reported
 factually rather than blamed on the removal. Install and Repair disclose any
 additional prerequisite installations in the same structured plan used by the
 CLI and Manager. `--yes` confirms from scripts and `--dry-run` shows the review
-without changing files or records. Application Upgrade and Clean remain
-withdrawn until their later migration steps.
+without changing files or records. Application Upgrade uses the same reviewed
+transaction; Clean remains withdrawn until its later migration step.
 
 ## Lossless checkout migration
 
@@ -1026,10 +1028,13 @@ startup files for manually added integration.
 
 ## Interrupted operations and recovery
 
-An application or local deployment records its activation evidence before
-changing links. If a deploy or upgrade is interrupted, rerun the same command
-with the same artifact. Recovery uses the deployment manifest to decide whether
-to complete the switch or restore the previous application and runtime. Do not
+An application upgrade records durable transaction evidence before changing the
+runtime, configuration, Private records, deployment links or manifest. If an
+upgrade is interrupted, rerun the same command with the same artifact. The
+maintenance lock recovers a provable interrupted transaction by restoring the
+previous application, runtime, configuration, records and links, or preserves
+ambiguous journal/backup evidence and refuses further writes. A verified staged
+target version that is not active may remain for retry or later cleanup. Do not
 delete links or application directories by hand; old versions required by an
 unfinished transaction are retained until recovery finishes.
 

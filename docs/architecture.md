@@ -110,32 +110,47 @@ These records answer different questions and are deliberately separate:
   Bash-only hook records.
 - **Managed application store** (`renormterm-app/versions/<artifact-id>`
   under the XDG data directory) holds immutable verified application trees.
-  The deployment manifest selects the active version. Application upgrades
-  reconcile the old and new Catalog dependency declarations in the existing
-  activation transaction: added Core dependencies are resolved or installed
-  and validated (missing or incompatible Shared Core dependencies block the
-  switch), added Optional dependencies are not provisioned automatically,
-  removed RenormTerm-owned Private releases and Mason packages are cleaned
-  only with verified ownership and actual file/receipt evidence, and removed
-  Shared dependencies lose only internal references without modifying external
-  software. Removed dependency overrides and internal records are cleaned
-  atomically, while retained valid overrides and identifier-unchanged Private
-  pins continue through the existing refresh path. `scripts/deploy-local.sh`
+  The deployment manifest selects the active version. A managed Application
+  Upgrade is planned by the active application from the target artifact's
+  Catalog, pins and Config, then executed through the same durable
+  `install-transaction.json` transaction as first installation and package
+  maintenance. Every recorded Private installation is maintained regardless of
+  configured Provider, Feature state or current plan references: healthy
+  records whose pin, content and compatibility still match the target
+  specification are reused; missing, broken, pin-mismatched or incompatible
+  records are refreshed under the target specification and commit new records
+  only after staged verification. Existing Features, language components,
+  Python selection and retained Providers are preserved; Providers for removed
+  Catalog entries are dropped and missing Providers for added Catalog entries
+  are initialized (Auto), without installing Shared software.
+  Applicable Core must be usable after Upgrade: missing or incompatible
+  configured Shared Core blocks the upgrade, while missing or broken Private
+  Core is listed and prepared as an additional installation. New Optional
+  dependencies are initialized only and never installed automatically.
+  Removed Catalog dependencies that own a Private dedicated directory are
+  listed and removed in the same transaction as their complete directory
+  (including residual or extra content), Private record and obsolete Provider
+  configuration; unsafe paths block removal, and external Shared software and
+  files outside dedicated directories are never modified. No retired or orphan
+  installation state is kept. Healthy unchanged pins skip reinstallation, and
+  an application-only change that needs no runtime preparation reuses the
+  current private runtime without replacing it. `scripts/deploy-local.sh`
   writes a local build only through an explicit deployment. Every successful
-  activation settles obsolete versions through the same maintenance lock and
+  switch settles obsolete versions through the same maintenance lock and
   quarantine as recovery. Verified repeat deployments and recovery of a
   committed activation also reclaim eligible old versions. Acquiring the
   maintenance lock alone leaves versions in place so Clean can recheck and
   apply exactly the reviewed selection. Ordinary `renorm` startup skips this
   scan. Incomplete transactions retain the versions needed for recovery.
-  Recorded files must still verify. The only tolerated
-  unlisted regular user-owned files are Finder `.DS_Store` metadata and legacy
-  Zsh history at the exact path `config/shell/zsh/.zsh_history`; both are
-  discarded with the obsolete Artifact. User history in the stable `HISTFILE`
-  location is never touched by Application cleanup. Unknown files, symlinks,
-  modified files and unverified ownership are reported and retained. Package
-  maintenance uses the shared reviewed Install/Repair/Uninstall transaction;
-  application runtime reconciliation belongs to the application lifecycle.
+  Recorded files must still verify. The only tolerated unlisted regular
+  user-owned files are Finder `.DS_Store` metadata and legacy Zsh history at
+  the exact path `config/shell/zsh/.zsh_history`; both are discarded with the
+  obsolete Artifact. User history in the stable `HISTFILE` location is never
+  touched by Application cleanup. Unknown files, symlinks, modified files and
+  unverified ownership are reported and retained. Package maintenance and
+  Application Upgrade use the shared reviewed Install/Repair/Uninstall
+  transaction; application runtime reconciliation belongs to the application
+  lifecycle.
 
 ### Review, apply, transactions and recovery
 
@@ -204,13 +219,17 @@ without blaming the removal. CLI and Manager use the same structured package
 plan, including additional-installation disclosure for Install/Repair and
 warnings for Uninstall. The plan fingerprint is checked again before commit.
 
-`renorm manage clean`, application Upgrade and the old Clean management
-entries are temporarily withdrawn at this checkpoint because their remaining
-paths consume pre-record selection/health state. Install, Repair and Uninstall
-use Private records and the dedicated directory boundary; explicit Private
-maintenance is not blocked by a configured Shared Provider. Clean and Upgrade
-return an explicit temporary-unavailable error and leave all state untouched
-until their later migration steps.
+Application Upgrade uses the same durable installation transaction: format
+preflight, activity check, complete plan and confirmation occur before any
+persistent change; staging prepares and verifies runtime changes, records are
+captured only from verified staged content, and manifest, deployment links,
+configuration and records are committed together. Failure or interruption
+restores the previous application, configuration, runtime, Private records and
+links, preserving ambiguous evidence for recovery. `renorm manage clean` and
+the old Clean management entries remain withdrawn at this checkpoint until
+their later migration step; Install, Repair, Uninstall and Upgrade use Private
+records and the dedicated directory boundary, and explicit Private maintenance
+is not blocked by a configured Shared Provider.
 
 ## Settings
 
@@ -558,9 +577,10 @@ terminal blocks just like a busy one. If the private backend or terminal
 state cannot be verified, the operation fails safely. Unrelated user tmux
 sessions are ignored. No deployment path reclaims, freezes, restarts or
 migrates terminal processes. Application switching also requires the target
-artifact's project index, dependency configuration and runtime dependency
-metadata schema versions to match the current application exactly; missing,
-older or newer formats are rejected before target code executes, and
+artifact's project index, dependency configuration, runtime dependency metadata
+and Private installation record schema declarations to match the current
+application exactly; missing, older or newer formats are rejected before target
+code executes, activity is planned or any user data is written, and
 cross-format migration is unsupported.
 
 The active application owns the managed Application Upgrade lifecycle. The
@@ -568,8 +588,10 @@ installer verifies and unpacks the target artifact and hands it to the current
 active installation; the target artifact does not run its own maintenance or
 activation transaction before the switch. Switching to the same Artifact ID is
 a no-op. Successful switching removes unused verified old versions; failed or
-interrupted activation automatically rolls back through the transaction journal
-and manifest commit point.
+interrupted upgrade automatically rolls back runtime, configuration, Private
+records, deployment links and manifest through the shared installation
+transaction journal. A verified staged target version that is not active may
+remain reusable for retry or later cleanup.
 
 Replacing the application version requires closing workspaces and persistent
 terminal tabs first. Stop and Forget are the explicit ways to terminate

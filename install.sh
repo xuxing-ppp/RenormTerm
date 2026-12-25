@@ -192,6 +192,7 @@ try:
             ("bin/renorm_managed.py", "INDEX_VERSION", "Project Index"),
             ("bin/renorm_config.py", "CONFIG_VERSION", "Configuration"),
             ("bin/renorm_deps.py", "DEPENDENCY_SCHEMA_VERSION", "Dependency metadata schema"),
+            ("bin/renorm_private.py", "SCHEMA_VERSION", "Private installation records"),
         )
         found = {}
         for relative, name, label in specs:

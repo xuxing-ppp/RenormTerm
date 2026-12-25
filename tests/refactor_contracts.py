@@ -27,7 +27,7 @@ import refactor_isolation as isolation
 
 ROOT = isolation.ROOT
 sys.path.insert(0, str(ROOT / "bin"))
-ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11})
 
 
 @dataclass(frozen=True)
@@ -3280,6 +3280,7 @@ def _register_contracts():
         "Reject before switching app/dependencies; idle check precedes persistent changes",
         evidence="Legacy managed upgrade calls check_inactive(app, maintenance), but still depends on legacy activity evidence and the step 5 lock transition.",
         legacy="partial",
+        check=lambda: _upgrade_contract_probe("blocked"),
     )
     add(
         "ACT-CLEAN-BLOCKED",
@@ -3416,6 +3417,7 @@ def _register_contracts():
         "Include in maintenance; refresh when pin changes or content broken; healthy unchanged-pin copy may be reused as internal optimization",
         evidence="Legacy Upgrade reads old runtime/state selection and per-file ownership rather than dedicated directory records; Upgrade remains withdrawn until step 11.",
         legacy="mismatch",
+        check=lambda: _upgrade_contract_probe("records"),
     )
     add(
         "UPGRADE-RESTORES-MISSING-PRIVATE-CORE",
@@ -3426,6 +3428,7 @@ def _register_contracts():
         "List and prepare it, guaranteeing all applicable Core usable after Upgrade; disclose as additional installation",
         evidence="Legacy provides Core guarantees for selected runtime inputs and upgrade-added Core tests; independent Private record intent arrives with steps 6 and 11.",
         legacy="partial",
+        check=lambda: _upgrade_contract_probe("core"),
     )
     add(
         "UPGRADE-DOES-NOT-RESTORE-UNINSTALLED-OPTIONAL",
@@ -3436,6 +3439,7 @@ def _register_contracts():
         "Do not install it automatically when Feature is On; report unavailable if selected Provider lacks it",
         evidence="tests/distribution.py::test_application_upgrade_does_not_install_added_optional_dependencies and tests/maintenance.py::test_refresh_does_not_restore_missing_optional_mason_tool passed baseline for legacy covered cases.",
         legacy="conforms",
+        check=lambda: _upgrade_contract_probe("optional"),
     )
     add(
         "UPGRADE-CATALOG-REMOVED-OWNED-PRIVATE",
@@ -3446,6 +3450,7 @@ def _register_contracts():
         "Upgrade plan lists deletion; same transaction deletes the complete dedicated directory, Private record and obsolete Provider entry; rollback restores all on failure",
         evidence="Legacy upgrade operates on old selection/ownership state; step 6 directory ownership and step 7 explicit Providers define the target behavior.",
         legacy="partial",
+        check=lambda: _upgrade_contract_probe("removed"),
     )
     add(
         "UPGRADE-CATALOG-REMOVED-SHARED-UNTOUCHED",
@@ -3456,6 +3461,7 @@ def _register_contracts():
         "Remove internal Catalog/config references only; external files and other Provider installations remain unchanged",
         evidence="tests/distribution.py::test_application_upgrade_removes_deleted_shared_references_only passed baseline for legacy removed dependency.",
         legacy="conforms",
+        check=lambda: _upgrade_contract_probe("shared"),
     )
     add(
         "UPGRADE-CATALOG-REMOVED-UNVERIFIED-PRESERVE",
@@ -3466,6 +3472,7 @@ def _register_contracts():
         "Delete complete owned dedicated directory including extra/replaced content; refuse unsafe symlink/path escape; preserve external Shared and user files outside the directory; do not keep retired/orphan state",
         evidence="Legacy tests preserving modified files reflect old file-level ownership; step 6 directory ownership supersedes that for Private dedicated directories while retaining path/symlink safety.",
         legacy="partial",
+        check=lambda: _upgrade_contract_probe("preserve"),
     )
     add(
         "UPGRADE-FORMAT-PREFLIGHT",
@@ -3476,6 +3483,7 @@ def _register_contracts():
         "Reject before executing target code or modifying app/links/config/installations/projects; no migration",
         evidence="Legacy check_artifact_compatibility and tests for index/config/dependency declaration mismatches passed for current constants; new formats introduced in steps 6-8 must extend the same declaration boundary.",
         legacy="conforms",
+        check=lambda: _upgrade_contract_probe("format"),
     )
     add(
         "UPGRADE-ATOMIC-ROLLBACK",
@@ -3486,6 +3494,7 @@ def _register_contracts():
         "Previous valid state is recoverable; ambiguous evidence retained; no partially switched authority state",
         evidence="Baseline distribution/maintenance suite passed existing rollback and interruption tests for legacy formats; final single-record and format transitions remain to be validated in steps 6-11.",
         legacy="partial",
+        check=lambda: _upgrade_contract_probe("rollback"),
     )
 
     add(
@@ -3566,6 +3575,7 @@ def _register_contracts():
         "List C in Additional Installations with reason/version/source; full Upgrade confirmation covers it; already healthy reused tool is not additional",
         evidence="Legacy application upgrade can plan/install added Private Core, but output uses generic Plan lines; no separate upgrade-added Core additional section with chain disclosure.",
         legacy="mismatch",
+        check=lambda: _upgrade_contract_probe("added-core"),
     )
     add(
         "EXTRA-HEALTHY-REUSE-NOT-ADDITIONAL",
@@ -3760,6 +3770,7 @@ def _register_contracts():
         "Download/unpack only in temporary verification; reject target code/migration before app, links, config, installations or project data changes; existing v0.1.0 uninstaller boundary preserved",
         evidence="Legacy distribution tests verify target declaration rejection before switch and legacy v0.1.0 rejection; extending this across new v3 config and new install record is verified in steps 6-11 and final step 15.",
         legacy="partial",
+        check=lambda: _upgrade_contract_probe("format"),
     )
     add(
         "PY-THIN-ENTRY-OLD-INTERPRETER",
@@ -4066,6 +4077,35 @@ def harness_checks():
             assert process.returncode == -signal.SIGKILL
         assert marker.is_relative_to(layout.root)
     return True, "isolated HOME/XDG/TMPDIR and owned process-group kill/reap verified"
+
+
+
+def _upgrade_contract_probe(case):
+    import unittest
+    import upgrade as upgrade_tests
+
+    methods = {
+        "blocked": ("test_upgrade_blocked_by_active_runtime_before_writes",),
+        "records": ("test_upgrade_maintains_broken_recorded_private_optional_regardless_of_provider_or_feature",),
+        "core": ("test_upgrade_restores_missing_recorded_private_core_as_additional",),
+        "optional": ("test_upgrade_does_not_restore_actively_uninstalled_optional",),
+        "removed": ("test_upgrade_catalog_removal_deletes_whole_private_directory_and_record",),
+        "shared": ("test_upgrade_catalog_removal_shared_only_preserves_external_software",),
+        "preserve": ("test_upgrade_catalog_removal_deletes_whole_private_directory_and_record",
+                     "test_upgrade_removal_refuses_unsafe_symlinked_dedicated_path"),
+        "format": ("test_upgrade_format_preflight_rejects_before_any_persistent_change",),
+        "rollback": ("test_failed_upgrade_rolls_back_and_interrupted_upgrade_recovers",),
+        "added-core": ("test_upgrade_adds_private_core_as_additional_and_does_not_install_new_optional",),
+    }[case]
+    for method in methods:
+        result = unittest.TestResult()
+        unittest.TestSuite([upgrade_tests.UpgradeTests(method)]).run(result)
+        if not result.wasSuccessful():
+            detail = []
+            for _test, trace in result.failures + result.errors:
+                detail.append(trace.splitlines()[-1])
+            raise AssertionError(f"{method}: " + "; ".join(detail))
+    return True, "upgrade contract probe passed: " + ", ".join(methods)
 
 
 def main():

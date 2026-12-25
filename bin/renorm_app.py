@@ -1399,9 +1399,11 @@ def main():
     args = sys.argv[2:]
     upgrade_source = None
     if action == "_apply-upgrade":
-        raise RuntimeError(
-            "Application upgrade is temporarily unavailable while dependency records "
-            "are migrated to the authoritative Private record format")
+        if not args:
+            raise RuntimeError("Usage: renorm _apply-upgrade TARGET [options]")
+        upgrade_source = Path(args[0])
+        action = "deploy"
+        args = args[1:]
     if action in ("-h", "--help", "help"):
         print(MAIN_HELP)
         return 0
@@ -1519,22 +1521,19 @@ def main():
             print(str(error), file=sys.stderr)
             return renorm_manager.PLAN_CHANGED
     if action == "upgrade":
-        raise RuntimeError(
-            "Application upgrade is temporarily unavailable while dependency records "
-            "are migrated to the authoritative Private record format")
-    if action == "upgrade-legacy-parser":
         parser = argparse.ArgumentParser(
             prog="renorm manage upgrade",
             description="Switch the managed application to another compatible artifact.")
         parser.add_argument("--dry-run", action="store_true")
-        parser.add_argument("--yes", action="store_true")
+        parser.add_argument("--yes", "--non-interactive", action="store_true",
+                            dest="yes")
         parser.add_argument("--archives", type=Path, metavar="DIR",
                             help="use checksum-verified private dependency archives from DIR")
         source = parser.add_mutually_exclusive_group()
         source.add_argument("--archive", type=Path, help="use a local verified application archive")
         source.add_argument("--version", help="download a specific release (default: latest stable)")
         parser.add_argument("--interactive", action="store_true")
-        options = parser.parse_args(args)
+        parser.parse_args(args)
         app = sys.modules[__name__]
         active = renorm_managed.upgrade_root(app)
         env = os.environ.copy()

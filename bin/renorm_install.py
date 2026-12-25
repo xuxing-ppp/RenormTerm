@@ -42,13 +42,22 @@ TYPE_LABELS = {
     "prerequisite": "installation prerequisite",
     "reused-private": "reused healthy Private installation",
     "shared": "verified Shared installation",
+    "upgrade-core": "upgrade-added Core installation",
+    "recorded-maintenance": "recorded Private installation maintenance",
+    "new-optional": "new Optional dependency",
+    "removed-private": "removed Catalog Private installation",
+    "removed-reference": "removed Catalog configuration reference",
 }
 
 ACTION_LABELS = {
     "install": "install",
     "repair": "repair",
+    "refresh": "refresh recorded Private installation",
     "reuse": "reuse healthy Private installation",
     "verify-shared": "verify Shared installation",
+    "remove": "remove removed Catalog Private installation",
+    "remove-config": "drop removed Catalog references",
+    "optional": "leave new Optional dependency uninstalled",
     "blocked": "blocked",
 }
 
@@ -518,6 +527,11 @@ def _records_digest(app):
     return None if data is None else _sha256(data)
 
 
+def _config_digest(app):
+    data = renorm_config.snapshot(app)
+    return None if data is None else _sha256(data)
+
+
 def plan_package_operation(app, kind, names, *, archives=None, deps=None, catalog=None):
     """Plan Install or Repair for existing Private installation targets."""
     if kind not in ("install", "repair"):
@@ -787,6 +801,12 @@ def package_plan_title(plan):
         return "Installation plan: repair " + ", ".join(plan["scope"])
     if plan.get("kind") == "package-uninstall":
         return "Uninstall Private installation: " + str(plan.get("name"))
+    if plan.get("kind") == "upgrade":
+        current = plan.get("current") or {}
+        target = plan.get("target") or {}
+        return (f"Application upgrade plan: {current.get('version')} "
+                f"({str(current.get('artifact_id') or '')[:12]}) -> "
+                f"{target.get('version')} ({str(target.get('artifact_id') or '')[:12]})")
     return f"Installation plan (preset: {plan.get('preset') or 'existing scope'})"
 
 
@@ -810,6 +830,29 @@ def plan_presentation(plan):
             "error": item["error"],
         }
 
+    if plan.get("kind") == "upgrade":
+        selected = [entry(item) for item in plan["items"]
+                    if item["action"] in ("reuse", "verify-shared")]
+        additional = [entry(item) for item in plan["additional"]]
+        removed = [entry(item) for item in plan["items"]
+                   if item["action"] in ("remove", "remove-config")]
+        optional = [entry(item) for item in plan["items"]
+                    if item["action"] == "optional"]
+        blocked = [entry(item) for item in plan["blocked"]]
+        return {
+            "title": package_plan_title(plan),
+            "sections": [
+                {"id": "selected", "heading": "Maintained installations and reuse",
+                 "items": selected},
+                {"id": "additional", "heading": "Additional Installations",
+                 "items": additional},
+                {"id": "removed", "heading": "Removed Catalog dependencies",
+                 "items": removed},
+                {"id": "optional", "heading": "New Optional dependencies (not installed)",
+                 "items": optional},
+                {"id": "blocked", "heading": "Blocked", "items": blocked},
+            ],
+        }
     selected = [entry(item) for item in plan["items"]
                 if not item["additional"] and item["action"] != "blocked"]
     additional = [entry(item) for item in plan["additional"]]
@@ -912,6 +955,8 @@ def plan_review_lines(plan):
             if section["id"] == "additional":
                 lines.append(("hint", f"    reason: {item['reason']}"))
                 lines.append(("hint", f"    chain: {' -> '.join(item['chain'])}"))
+            elif section["id"] in ("removed", "optional"):
+                lines.append(("hint", f"    reason: {item['reason']}"))
             elif section["id"] == "blocked":
                 lines.append(("error", f"    error: {item['error']}"))
     shown = {f"{item['name']}: {item['error']}" for item in plan.get("blocked", [])}
@@ -1114,6 +1159,10 @@ def _restore_runtime(app, journal):
     current = _directory_identity(target) if _lexists(target) else None
     staged_id = _directory_identity(staged) if _lexists(staged) else None
     previous_id = _directory_identity(previous) if _lexists(previous) else None
+    if new is None:
+        if current != old or previous_id is not None:
+            raise InstallError("Runtime changed outside the installation transaction")
+        return
     if current == new:
         if staged_id is not None:
             raise InstallError("Both staged and installed runtime copies exist")
@@ -1350,15 +1399,20 @@ def _apply(app, journal, payloads):
     target, staged, previous = _runtime_paths(app, journal)
     journal["state"] = "installing"
     _write_journal(app, journal)
-    if _lexists(target):
-        if runtime["old"] is None or _directory_identity(target) != runtime["old"]:
+    if runtime["new"] is None:
+        current = _directory_identity(target) if _lexists(target) else None
+        if current != runtime["old"]:
             raise InstallError(f"Runtime changed before installation: {target}")
-        if _lexists(previous):
-            raise InstallError(f"Unexpected installation runtime backup: {previous}")
-        target.rename(previous)
-    if _directory_identity(staged) != runtime["new"]:
-        raise InstallError("Prepared runtime changed before installation")
-    staged.rename(target)
+    else:
+        if _lexists(target):
+            if runtime["old"] is None or _directory_identity(target) != runtime["old"]:
+                raise InstallError(f"Runtime changed before installation: {target}")
+            if _lexists(previous):
+                raise InstallError(f"Unexpected installation runtime backup: {previous}")
+            target.rename(previous)
+        if _directory_identity(staged) != runtime["new"]:
+            raise InstallError("Prepared runtime changed before installation")
+        staged.rename(target)
     manifest = Path(app.MANIFEST) if hasattr(app, "MANIFEST") else None
     deferred = [entry for entry in journal["files"] if manifest is not None
                 and Path(entry["path"]) == manifest]
@@ -1715,6 +1769,139 @@ def _prepare_package_transaction(app, plan, journal):
         "links": [],
         "payloads": payloads,
     }
+
+
+def _prepare_upgrade_transaction(app, plan, journal):
+    root = Path(journal["root"])
+    stage = root / "runtime"
+    if plan.get("config_snapshot") != _config_digest(app):
+        raise InstallError("Configuration changed after the upgrade plan was reviewed")
+    if plan.get("records_digest") != _records_digest(app):
+        raise InstallError("Private installation records changed after the upgrade plan was reviewed")
+    current_records = renorm_private.load(app)
+    updated_records = json.loads(json.dumps(current_records))
+    runtime_changed = bool(plan.get("runtime_changed"))
+    if runtime_changed:
+        live_runtime = Path(app.RUNTIME_DATA)
+        if _lexists(live_runtime):
+            if live_runtime.is_symlink() or not live_runtime.is_dir():
+                raise InstallError(f"Unsafe Private runtime root: {live_runtime}")
+            copier = getattr(getattr(app, "host", None), "copy_runtime", None)
+            if copier is None:
+                copier = host.copy_runtime
+            copier(live_runtime, stage)
+        target_root = Path(plan["target"]["root"])
+        with renorm_managed.using_root(app, target_root):
+            deps = renorm_deps.Dependencies(app)
+            installs = {}
+            prepared = {}
+            for removal in plan.get("removed_private") or []:
+                _remove_stage_package(app, stage, removal["name"], removal["backend"], deps)
+            release_items = sorted(
+                (item for item in plan["installations"]
+                 if item["backend"] == renorm_private.BACKEND_RELEASE),
+                key=lambda item: item["name"])
+            mason_items = sorted(
+                (item for item in plan["installations"]
+                 if item["backend"] == renorm_private.BACKEND_MASON),
+                key=lambda item: item["name"])
+            if host.DARWIN and plan.get("native_rebuild"):
+                _compile_macos_helper(app, root, stage)
+            for item in release_items:
+                name = item["name"]
+                _remove_stage_package(app, stage, name, renorm_private.BACKEND_RELEASE, deps)
+                path = _dedicated_path(stage, name, renorm_private.BACKEND_RELEASE)
+                path.parent.mkdir(mode=0o700, exist_ok=True)
+                archive = Path(item["archive"]) if item.get("archive") else None
+                deps.unpack(name, path, archive)
+                backend, version, entry = _verify_release_stage(app, deps, stage, name)
+                installs[name] = (backend, version)
+                prepared[name] = str(entry)
+            if plan.get("lazy_sync") or mason_items:
+                nvim = _mason_nvim(app, plan["config"], stage, deps, prepared)
+                if plan.get("lazy_sync"):
+                    app.install_lazy(stage)
+                    app.editor_check(
+                        stage, sync=True,
+                        mason_selection=plan.get("mason_selection") or [],
+                        nvim=nvim)
+                else:
+                    app.editor_check(
+                        stage, mason_names=[item["name"] for item in mason_items],
+                        nvim=nvim)
+                for item in mason_items:
+                    backend, version = _verify_mason_stage(app, deps, stage, item["name"])
+                    installs[item["name"]] = (backend, version)
+            if release_items or mason_items or plan.get("lazy_sync"):
+                app.relocate_links(stage)
+            for name in plan.get("core") or []:
+                provider = deps.configured_policy(plan["config"], name)
+                if provider == "shared":
+                    decision = deps.resolve(name, plan["config"], probe=True, recheck=True)
+                    if (decision.get("status") != "compatible"
+                            or decision.get("target") is None):
+                        raise InstallError(
+                            f"Target Core dependency is unavailable after upgrade: {name}: "
+                            + str(decision.get("error")
+                                  or "configured Shared Provider is missing or incompatible"))
+                    continue
+                existing = current_records["installations"].get(name)
+                if name in installs:
+                    continue
+                if existing is None:
+                    raise InstallError(
+                        f"Target Core Private dependency was not prepared: {name}")
+                backend = existing["backend"]
+                if backend == renorm_private.BACKEND_RELEASE:
+                    _verify_release_stage(app, deps, stage, name)
+                elif backend == renorm_private.BACKEND_MASON:
+                    _verify_mason_stage(app, deps, stage, name)
+                else:
+                    raise InstallError(
+                        f"Target Core Private dependency has an unsupported backend: {name}")
+            removal_names = [entry["name"] for entry in plan.get("removed_private") or []]
+            updated_records = renorm_private.records_with_changes(
+                app, current_records, stage, installs=installs, removed=removal_names)
+    specs = []
+    if plan.get("config_changed"):
+        specs.append((renorm_config.config_path(app),
+                      (json.dumps(plan["config"], indent=2) + "\n").encode(), 0o600))
+    records_changed = updated_records != current_records
+    if records_changed:
+        specs.append((renorm_private.record_path(app),
+                      renorm_private.serialize(updated_records).encode(), 0o600))
+    current_manifest = app.manifest() if hasattr(app, "manifest") else {}
+    target = plan["target"]
+    destination = Path(target["root"])
+    targets = app.paths(destination)
+    links = _prepare_links(app, targets, current_manifest)
+    info = dict(current_manifest)
+    info.update({
+        "root": str(destination),
+        "revision": target["revision"],
+        "artifact_id": target["artifact_id"],
+        "application_owner": "renormterm",
+        "index_version": renorm_managed.INDEX_VERSION,
+        "links": {str(path): str(link_target) for path, link_target in targets.items()},
+    })
+    info.pop("previous_artifact_id", None)
+    info.pop("python", None)
+    specs.append((Path(app.MANIFEST), (json.dumps(info, indent=2) + "\n").encode(), 0o600))
+    files, payloads = _prepare_file_entries(app, root, specs)
+    runtime = dict(journal["runtime"],
+                   new=_directory_identity(stage) if runtime_changed else None)
+    return {"runtime": runtime, "files": files, "links": links, "payloads": payloads}
+
+
+def apply_upgrade_plan(app, plan):
+    """Execute one reviewed application, configuration and Private-record upgrade."""
+    if not isinstance(plan, dict) or plan.get("kind") != "upgrade":
+        raise InstallError("Unknown upgrade plan")
+    problems = list(plan.get("errors") or []) + list(plan.get("blockers") or [])
+    if problems:
+        raise InstallError("; ".join(problems))
+    _run_transaction(app, lambda journal: _prepare_upgrade_transaction(app, plan, journal))
+    return plan
 
 
 def apply_package_plan(app, plan):
