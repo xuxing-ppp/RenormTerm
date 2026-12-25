@@ -162,8 +162,9 @@ Its Overview, Features, Packages and Maintenance pages show installation
 status, configure features, language components and explicit Providers, and
 review maintenance operations. Missing optional tools only mark the affected
 feature or package unavailable. Configuration changes are staged and reviewed
-before saving; Maintenance provides Install, Repair, Uninstall, Clean Up and
-Application Upgrade with the shared CLI plans and confirmation.
+before saving; package details provide Install, Repair and Uninstall, while
+Maintenance provides Clean Up and Application Upgrade with the same reviewed
+CLI plans, Additional Installations disclosure and confirmation.
 
 Each managed package has exactly one configured provider:
 

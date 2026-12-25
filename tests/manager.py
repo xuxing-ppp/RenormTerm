@@ -28,9 +28,11 @@ import refactor_isolation as isolation
 
 import renorm_config
 import renorm_deps
+import renorm_install
 import renorm_maintenance
 import renorm_manager
 import renorm_manager_ui
+import renorm_private
 import renorm_python
 
 
@@ -139,6 +141,51 @@ class ManagerTests(unittest.TestCase):
                               name, policy or deps.configured_policy(config, name))):
             report = renorm_manager.overview(self.app)
         return report
+
+    def seed_release(self, name, version="tool 1.0", *, broken=False):
+        root = renorm_private.expected_location(
+            self.app, name, renorm_private.BACKEND_RELEASE)
+        root.mkdir(parents=True, exist_ok=True)
+        tool = root / name
+        tool.write_text(f"#!/bin/sh\nprintf '%s\\n' '{version}'\n")
+        tool.chmod(0o755)
+        (root / "LICENSE").write_text("fixture license")
+        record = renorm_private.capture(
+            self.app, name, renorm_private.BACKEND_RELEASE, root, version=version)
+        renorm_private.save(
+            self.app, renorm_private.set_record(renorm_private.load(self.app), name, record))
+        if broken:
+            (root / "extra").write_text("changed")
+        return root
+
+    def synthetic_package_plan(self, *, changed=False):
+        def item(name, additional, type_key, reason, chain):
+            return {
+                "name": name, "action": "install", "provider": "private",
+                "backend": "Mason", "source": "mason", "version": "1.0",
+                "target": "/fixture/" + name, "type": type_key,
+                "type_label": renorm_install.TYPE_LABELS[type_key],
+                "reason": reason, "chain": list(chain),
+                "additional": additional, "error": "",
+            }
+        selected = item("ruff", False, "selected", "Explicitly selected target", ["ruff"])
+        direct = item("node", True, "direct-runtime-prerequisite",
+                      "Required to run ruff", ["ruff", "node"])
+        items = [selected, direct]
+        if changed:
+            indirect = item("preparation-tool", True, "preparation-only",
+                            "Only needed while preparing ruff",
+                            ["ruff", "node", "preparation-tool"])
+            items.append(indirect)
+            additional = [direct, indirect]
+        else:
+            additional = [direct]
+        return {
+            "kind": "install", "scope": ["ruff"], "archives": None,
+            "items": items, "additional": additional, "blocked": [],
+            "errors": [], "blockers": [], "records_digest": "fixture",
+            "config_snapshot": "fixture",
+        }
 
     def test_standalone_entry_and_removed_pane_surface(self):
         for name in ("open_workspace", "file_lock", "read_record", "write_record",
@@ -404,6 +451,130 @@ class ManagerTests(unittest.TestCase):
             self.assertIn("Overview", output)
             self.assertEqual(config_path.read_bytes(), before)
             self.assertFalse((layout.state / "renormterm" / "managed").exists())
+
+    def test_manager_operation_review_matches_cli_extra_installations(self):
+        plan = self.synthetic_package_plan()
+        cli = renorm_install.format_plan(plan)
+        service_lines = renorm_manager.operation_review_lines(plan)
+        self.assertEqual(cli, "\n".join(text for _role, text in service_lines))
+        self.assertIn("Additional Installations:", cli)
+        self.assertIn("node@1.0", cli)
+        self.assertIn("type=direct runtime prerequisite", cli)
+        self.assertIn("reason: Required to run ruff", cli)
+        self.assertIn("chain: ruff -> node", cli)
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        with patch.object(renorm_manager, "build_operation_plan", return_value=plan):
+            ui._start_operation_review({"kind": "install", "names": ["ruff"]},
+                                       "Install ruff")
+        self.assertEqual(ui.mode, "review")
+        text = "\n".join(line for _role, line in ui.review["lines"])
+        self.assertIn("Additional Installations", text)
+        self.assertIn("node@1.0", text)
+        self.assertIn("chain: ruff -> node", text)
+        self.assertTrue(ui.review["can_apply"])
+        self.assertEqual(ui.review["value"]["expect"],
+                         renorm_manager.plan_digest(plan))
+
+    def test_review_change_invalidates_confirmation_before_commit(self):
+        first = self.synthetic_package_plan()
+        second = self.synthetic_package_plan(changed=True)
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        with patch.object(renorm_manager, "build_operation_plan", return_value=first):
+            ui._start_operation_review({"kind": "install", "names": ["ruff"]},
+                                       "Install ruff")
+        value = dict(ui.review["value"])
+        with patch.object(renorm_manager, "build_operation_plan", return_value=second), \
+                patch.object(renorm_install, "apply_package_plan",
+                             side_effect=AssertionError("stale plan applied")):
+            with self.assertRaises(renorm_manager.PlanChanged):
+                renorm_manager.apply_request(self.app, value)
+        self.assertIn("preparation-tool", {item["name"] for item in second["additional"]})
+
+    def test_manager_package_actions_follow_shared_health(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        self.assertEqual(
+            [item["label"] for item in renorm_manager.package_operation_actions(self.app, "typst")],
+            ["Install Private"])
+        root = self.seed_release("typst")
+        self.assertEqual(
+            [item["label"] for item in renorm_manager.package_operation_actions(self.app, "typst")],
+            ["Uninstall Private"])
+        ui.detail = {"kind": "package", "name": "typst"}
+        ui.mode = "detail"
+        actions = [entry for entry in ui._detail_entries()
+                   if entry.get("payload", {}).get("action", "").startswith("package-")]
+        self.assertEqual([entry["label"] for entry in actions], ["Uninstall Private"])
+        (root / "extra").write_text("broken")
+        self.assertEqual(
+            [item["label"] for item in renorm_manager.package_operation_actions(self.app, "typst")],
+            ["Repair", "Uninstall Private"])
+        (root / "extra").unlink()
+        self.assertEqual(renorm_private.health(self.app, "typst")["status"],
+                         renorm_private.HEALTHY)
+
+    def test_manager_clean_review_removes_selected_resources_and_refreshes(self):
+        cache = self.base / "cache/renormterm/nvim"
+        cache.mkdir(parents=True)
+        (cache / "cache-entry").write_text("cache")
+        residual = self.app.RUNTIME_DATA / "tools/residual-tool"
+        residual.mkdir(parents=True)
+        (residual / "file").write_text("residual")
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        ui.mode = "clean"
+        entries = ui._clean_entries()
+        self.assertIn(str(cache), ui._clean_selected)
+        self.assertNotIn(str(residual), ui._clean_selected)
+        residual_entry = next(entry for entry in entries if entry.get("id") == "clean:" + str(residual))
+        ui._toggle_entry(residual_entry)
+        self.assertIn(str(residual), ui._clean_selected)
+        ui._start_operation_review(
+            {"kind": "clean", "paths": sorted(ui._clean_selected)}, "Clean up")
+        self.assertEqual(ui.mode, "review")
+        text = "\n".join(line for _role, line in ui.review["lines"])
+        self.assertIn("Residual Private", text)
+        self.assertIn("Residual", text)
+
+        def fake_run(value, title, concise=False):
+            self.assertEqual(value["request"]["kind"], "clean")
+            renorm_manager.apply_request(self.app, value)
+            return 0, "Removed selected cleanup entries"
+
+        with patch.object(ui, "_run_plan", side_effect=fake_run):
+            ui._apply_review()
+        self.assertFalse(cache.exists())
+        self.assertFalse(residual.exists())
+        self.assertEqual(ui.mode, "text")
+        self.assertIn("completed", ui.text["title"])
+        self.assertIsNone(ui._clean_plan)
+        self.assertIsNone(ui._clean_selected)
+
+    def test_manager_operation_failure_reloads_real_records_without_optimism(self):
+        plan = self.synthetic_package_plan()
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        with patch.object(renorm_manager, "build_operation_plan", return_value=plan):
+            ui._start_operation_review({"kind": "install", "names": ["ruff"]},
+                                       "Install ruff")
+            before = renorm_config.snapshot(self.app)
+
+            def fake_run(value, title, concise=False):
+                with patch.object(renorm_install, "apply_package_plan",
+                                  side_effect=RuntimeError("injected apply failure")), \
+                        patch("renorm_maintenance.print_package_plan"):
+                    try:
+                        renorm_manager.apply_request(self.app, value)
+                    except RuntimeError as error:
+                        return 1, str(error)
+                return 0, ""
+
+            with patch.object(ui, "_run_plan", side_effect=fake_run):
+                ui._apply_review()
+        self.assertEqual(ui.mode, "text")
+        self.assertIn("failed", ui.text["title"])
+        text = "\n".join(line for _role, line in ui.text["lines"])
+        self.assertIn("injected apply failure", text)
+        self.assertIn("State was reloaded from the real records", text)
+        self.assertIn("_inventory_cache", ui.__dict__)
+        self.assertEqual(renorm_config.snapshot(self.app), before)
 
 
 if __name__ == "__main__":

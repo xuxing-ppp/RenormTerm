@@ -238,6 +238,18 @@ links, preserving ambiguous evidence for recovery. Install, Repair, Uninstall
 and Upgrade use Private records and the dedicated directory boundary, and
 explicit Private maintenance is not blocked by a configured Shared Provider.
 
+Manager package details offer Install/Repair/Uninstall only from the shared
+record health state and render the same structured package plan and
+`plan_fingerprint` as the CLI; review and apply are separate steps so stored
+target, record, configuration or Catalog drift rejects stale confirmation.
+Manager Clean Up uses `plan_clean`/`select_clean`/`apply_clean` and its
+reviewed request digest under the same lock. Manager Application Upgrade
+verifies and extracts the selected archive (or downloaded official release)
+into temporary storage, calls the shared `plan_upgrade` and applies through
+`upgrade_locked` with the reviewed `plan_fingerprint` expected; configuration,
+target artifact identity or Catalog changes reject the old confirmation. The
+temporary upgrade source is cleaned when the review ends or Manager exits.
+
 Clean and Manager Clean Up share one reviewed plan under the same maintenance
 lock and require no active protected runtime. Clean removes only objects with
 explicit disposable resource rules: rebuildable caches and ended preview

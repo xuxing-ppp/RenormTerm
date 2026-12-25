@@ -416,13 +416,41 @@ feature remains Off without probing it as an active requirement.
 **Packages** lists observed packages and Python Runtime with configured
 Provider, evidence status and version. Space stages a supported Provider change
 for the selected package. Enter opens package details with configured and
-observed Providers, versions, locations, ownership, usage and dependencies.
-Shared tools are managed externally; change their Provider or prepare them in
-`PATH` and refresh.
+observed Providers, versions, locations, ownership, usage, dependencies and
+the installation operations eligible for the current Private record:
+**Install Private** for a target without a record (including a dedicated
+residual directory), **Repair** for a recorded broken installation, and
+**Uninstall Private** for a recorded or residual dedicated installation.
+Pending and unsafe-path installations are not offered automatic changes.
+Each action opens the same reviewed plan as the CLI: the complete plan,
+selected targets, Additional Installations with name, version/source,
+installation type, reason and dependency chain, plus Package Uninstall
+warnings derived from actual post-removal availability. The review is the
+confirmation screen; applying takes the common maintenance lock, rechecks the
+plan fingerprint and either commits or rejects the stale confirmation for a
+new review. Failure returns to the real records and configuration, never an
+optimistic UI state. Shared tools are managed externally; change their Provider
+or prepare them in `PATH` and refresh.
 
 **Maintenance** shows deployment details and preserved unfinished installation
-transaction evidence. Clean Up and Application Upgrade use the shared reviewed
-plans described below.
+transaction evidence. **Clean Up** lists disposable resources (initially
+selected) and unrecorded Private residual directories (never initially
+selected) from the shared Clean plan. Space toggles a selectable item; choose
+**Review selected cleanup** to inspect the exact plan and apply it under the
+same lock and revalidation as `renorm manage clean`. Recorded installations,
+pending or unverifiable evidence, unsafe paths, external Shared software and
+`PATH` files remain protected.
+
+**Application Upgrade** accepts an application archive path (with its
+`.sha256` sidecar), a release version, or an empty target for the latest stable
+GitHub Release. **Review Upgrade** verifies and prepares the target, then shows
+the complete shared upgrade plan, including Maintained installations and
+reuse, Additional Installations such as upgrade-added Core with type/reason/
+chain, Removed Catalog dependencies and New Optional dependencies. Confirming
+applies through the same staged transaction and lock as the CLI; configuration,
+target artifact identity or Catalog drift after review invalidates the old
+confirmation. The temporary verification source is removed when review ends or
+Manager exits.
 
 Configuration changes are drafts until reviewed. Press `a` to review the
 complete change summary: Features, language components, Provider changes and
@@ -439,8 +467,12 @@ save. Repeating the same values is a no-op.
 Keys: `1`–`4` open Overview, Features, Packages and Maintenance; Up/Down or
 `j`/`k` move; PgUp/PgDn/Home/End scroll; Enter opens or activates; Space
 toggles a feature/component or cycles a staged Provider; `/` filters Packages;
-`a` reviews staged configuration changes; `r` reloads configuration and
-dependency state; `?` shows help; Esc returns or cancels; `q` quits.
+`a` reviews staged configuration changes; in a package detail choose an
+Operation entry and press Enter to review it; in Maintenance choose Clean Up or
+Application Upgrade; `r` reloads configuration and dependency state; `?` shows
+help; Esc returns or cancels; `q` quits. While editing the Upgrade target,
+Enter/Esc finishes editing and printable text (including Unicode clusters)
+edits the target.
 
 ## Settings
 

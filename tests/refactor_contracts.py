@@ -27,7 +27,7 @@ import refactor_isolation as isolation
 
 ROOT = isolation.ROOT
 sys.path.insert(0, str(ROOT / "bin"))
-ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13})
+ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14})
 
 
 @dataclass(frozen=True)
@@ -3636,6 +3636,7 @@ def _register_contracts():
         "Manager and CLI use identical items/types/reasons/chains; Manager prominent section, CLI equivalent heading and per-item output; not only logs/progress/collapsed detail; confirmation covers complete plan",
         evidence="Step 9 provides the shared structured plan and CLI presentation; Manager installation review rendering is added by step 14 on top of the same data.",
         legacy="partial",
+        check=lambda: _manager_contract_probe("extra-same-plan"),
     )
     add(
         "EXTRA-RECONFIRM-AFTER-CHANGE",
@@ -3646,6 +3647,7 @@ def _register_contracts():
         "Reject stale confirmation and re-plan; user must confirm new complete plan; Apply under common lock rechecks",
         evidence="Legacy Manager uses plan digests and rechecks configuration snapshot/plan, but no separate additional-items confirmation exists; final UI review belongs to step 14.",
         legacy="partial",
+        check=lambda: _manager_contract_probe("extra-reconfirm"),
     )
 
     add(
@@ -4155,6 +4157,8 @@ def _manager_contract_probe(case):
             "test_manager_is_not_activity_and_has_no_instance_lock",
             "test_standalone_entry_and_removed_pane_surface",
         ),
+        "extra-same-plan": ("test_manager_operation_review_matches_cli_extra_installations",),
+        "extra-reconfirm": ("test_review_change_invalidates_confirmation_before_commit",),
     }[case]
     for method in methods:
         result = unittest.TestResult()

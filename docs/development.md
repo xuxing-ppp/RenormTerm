@@ -42,8 +42,11 @@ validation state and checks `--no-globs` diagnostic safety, workspace-root-only
 configuration, and manual formatting behavior.
 
 `tests/manager.py` covers the standalone Manager services, derived Overview and
-Provider-review warnings, concurrent Managers, removed workspace-pane surface
-and a real PTY no-Core/explicit-Python-fallback curses launch. The launcher
+Provider-review warnings, concurrent Managers, shared package/Clean review and
+result flows, stale extra-installation confirmation, removed workspace-pane
+surface and a real PTY no-Core/explicit-Python-fallback curses launch;
+`tests/upgrade.py` also covers Manager archive verification, upgrade review
+drift rejection and application through the shared transaction. The launcher
 checks Python 3.11+ and critical runtime capabilities including curses,
 `ctypes`, `fcntl`, archive/hash and `tarfile` extraction filters, so run it with
 the same interpreter used for the other tests. `bin/renorm` is the thin

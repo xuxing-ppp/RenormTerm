@@ -1,12 +1,15 @@
 """Stage verified application versions and recover an interrupted activation."""
 
 from contextlib import contextmanager
+import hashlib
+import io
 import json
 import re
 import os
 from pathlib import Path
 import stat
 import sys
+import tarfile
 import tempfile
 
 import renorm_deployment as deployment
@@ -234,6 +237,94 @@ def check_artifact_compatibility(root):
                 f"the target artifact declares {display} {name} = {value}, "
                 f"but the current {label} format is {required}; "
                 "cross-format application switching is unsupported")
+
+
+RELEASE_BASE = "https://github.com/xuxing-ppp/RenormTerm/releases"
+RELEASE_VERSION = re.compile(
+    r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z]+(?:[.+-][0-9A-Za-z]+)*)?")
+
+
+def extract_upgrade_archive(archive, destination):
+    """Verify one application archive and its sidecar, then extract it safely."""
+    archive = Path(archive)
+    destination = Path(destination)
+    data = archive.read_bytes()
+    checksum_path = archive.with_name(archive.name + ".sha256")
+    checksum = checksum_path.read_text()
+    if checksum != deployment.sha256(data) + "  " + archive.name + "\n":
+        raise RuntimeError("archive SHA-256 does not match")
+    if os.path.lexists(destination):
+        raise RuntimeError(f"upgrade staging destination already exists: {destination}")
+    destination.mkdir(mode=0o700)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        files = {}
+        for member in tar:
+            if member.type != tarfile.REGTYPE or not member.name.startswith("renormterm/"):
+                raise RuntimeError("unexpected archive member: " + member.name)
+            relative = member.name[len("renormterm/"):]
+            path = Path(relative)
+            if (not path.parts or path.is_absolute() or ".." in path.parts
+                    or "\\" in relative or relative in files or relative.startswith("/")):
+                raise RuntimeError("unsafe or duplicate archive path: " + relative)
+            files[relative] = member
+        artifact = files.pop("artifact.json", None)
+        if artifact is None:
+            raise RuntimeError("archive is missing artifact metadata")
+        metadata = json.load(tar.extractfile(artifact))
+        identity = metadata.pop("artifact_id")
+        if deployment.sha256(deployment.canonical(metadata)) != identity:
+            raise RuntimeError("artifact identity does not match its metadata")
+        if set(files) != set(metadata.get("files") or {}):
+            raise RuntimeError("archive members differ from artifact metadata")
+        if "bin/renorm" not in files:
+            raise RuntimeError("archive is missing bin/renorm")
+        metadata["artifact_id"] = identity
+        metadata = deployment.artifact_metadata(metadata)
+        for name, member in files.items():
+            mode = 0o755 if name == "bin/renorm" else 0o644
+            if member.mode != mode:
+                raise RuntimeError("unexpected archive permissions: " + name)
+            content = tar.extractfile(member).read()
+            record = metadata["files"][name]
+            if record["mode"] != mode or deployment.sha256(content) != record["sha256"]:
+                raise RuntimeError("artifact file failed verification: " + name)
+            path = destination / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as output:
+                output.write(content)
+            path.chmod(mode)
+    (destination / deployment.ARTIFACT).write_bytes(deployment.canonical(metadata))
+    return metadata
+
+
+def download_upgrade_archive(version, directory):
+    """Download an official release archive and checksum into a private directory."""
+    import urllib.request
+
+    directory = Path(directory)
+    version_text = None if version in (None, "") else str(version)
+    if version_text is None:
+        with urllib.request.urlopen(RELEASE_BASE + "/latest", timeout=30) as response:
+            location = response.geturl()
+    else:
+        tag = version_text if version_text.startswith("v") else "v" + version_text
+        location = RELEASE_BASE + "/tag/" + tag
+    prefix = RELEASE_BASE + "/tag/"
+    if not isinstance(location, str) or not location.startswith(prefix):
+        raise RuntimeError("the requested GitHub Release is unavailable")
+    tag = location[len(prefix):]
+    expected_version = tag.lstrip("v")
+    if not RELEASE_VERSION.fullmatch(expected_version):
+        raise RuntimeError("invalid release version: " + tag)
+    if version_text is None and "-" in expected_version.split("+", 1)[0]:
+        raise RuntimeError("the latest release must be stable")
+    archive = directory / f"renormterm-{expected_version}.tar.gz"
+    url = RELEASE_BASE + "/download/" + tag + "/" + archive.name
+    with urllib.request.urlopen(url, timeout=30) as response:
+        archive.write_bytes(response.read())
+    with urllib.request.urlopen(url + ".sha256", timeout=30) as response:
+        archive.with_name(archive.name + ".sha256").write_bytes(response.read())
+    return archive
 
 
 def _legacy_gate(app, options=None, *, prepare=False):
@@ -755,7 +846,7 @@ def upgrade_artifact(app, source, options):
         return upgrade_locked(app, source, metadata, options, maintenance)
 
 
-def upgrade_locked(app, source, metadata, options, maintenance):
+def upgrade_locked(app, source, metadata, options, maintenance, *, expected=None):
     import renorm_install
 
     for path in (app.CONFIG, app.DATA, app.STATE, app.CACHE, app.RUNTIME_DATA):
@@ -784,6 +875,10 @@ def upgrade_locked(app, source, metadata, options, maintenance):
     _validate_active_links(app, current, active)
     stage(app, source, metadata, dry_run=True)
     plan = plan_upgrade(app, source, metadata, options)
+    if expected is not None and renorm_install.plan_fingerprint(plan) != expected:
+        import renorm_manager
+        raise renorm_manager.PlanChanged(
+            "The upgrade plan changed; review it again before applying.")
     print(renorm_install.format_plan(plan), flush=True)
     problems = list(plan.get("errors") or []) + list(plan.get("blockers") or [])
     if problems:
@@ -792,12 +887,16 @@ def upgrade_locked(app, source, metadata, options, maintenance):
         raise RuntimeError("; ".join(problems))
     if options.dry_run:
         return 0
-    if not options.yes:
+    if expected is None and not options.yes:
         if not sys.stdin.isatty():
             raise RuntimeError("Pass --yes for non-interactive application switching")
         if input("Upgrade the application and apply the reviewed changes? [y/N] ").strip().lower() not in ("y", "yes"):
             raise RuntimeError("Application upgrade cancelled")
     fresh = plan_upgrade(app, source, metadata, options)
+    if expected is not None and renorm_install.plan_fingerprint(fresh) != expected:
+        import renorm_manager
+        raise renorm_manager.PlanChanged(
+            "The upgrade plan changed; review it again before applying.")
     if renorm_install.plan_fingerprint(fresh) != renorm_install.plan_fingerprint(plan):
         raise RuntimeError("The upgrade plan changed; review it again before applying")
     if fresh.get("errors") or fresh.get("blockers"):

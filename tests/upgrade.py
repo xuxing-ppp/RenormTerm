@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import stat
 import sys
+import tarfile
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -318,6 +319,22 @@ class UpgradeBase(unittest.TestCase):
         if code == 0 and not options.dry_run:
             self.app.ROOT = Path(self.manifest()["root"])
         return code, output.getvalue()
+
+    def archive_target(self, source, metadata, name="target-upgrade.tar.gz"):
+        archive = self.base / name
+        with tarfile.open(archive, "w:gz", format=tarfile.USTAR_FORMAT) as tar:
+            files = {name: (Path(source) / name).read_bytes()
+                     for name in metadata["files"]}
+            files["artifact.json"] = deployment.canonical(metadata)
+            for relative, data in sorted(files.items()):
+                info = tarfile.TarInfo("renormterm/" + relative)
+                info.size = len(data)
+                info.mode = 0o755 if relative == "bin/renorm" else 0o644
+                info.mtime = 0
+                tar.addfile(info, io.BytesIO(data))
+        archive.with_name(archive.name + ".sha256").write_text(
+            hashlib.sha256(archive.read_bytes()).hexdigest() + "  " + archive.name + "\n")
+        return archive
 
     def assert_no_transaction(self):
         self.assertFalse(installer.transaction_pending(self.app))
@@ -954,6 +971,51 @@ class UpgradeTests(UpgradeBase):
         self.assertFalse(renorm_private.has_record(self.app, "ruff"))
         self.assertFalse((self.app.RUNTIME_DATA / "mason/packages/ruff").exists())
         self.assert_no_transaction()
+
+    def test_manager_upgrade_review_rejects_drift_then_applies_shared_plan(self):
+        import renorm_manager
+
+        old_root, old_meta = self.install_active(records=())
+        source, target_meta = self.target_artifact(extra={"release.txt": b"next\n"})
+        archive = self.archive_target(source, target_meta)
+        prepared = renorm_manager.prepare_upgrade(self.app, str(archive))
+        try:
+            plan = prepared["plan"]
+            self.assertEqual(plan["kind"], "upgrade")
+            self.assertEqual(renorm_manager.plan_digest(plan),
+                             installer.plan_fingerprint(plan))
+            self.assertEqual(
+                "\n".join(text for _role, text in renorm_manager.operation_review_lines(plan)),
+                installer.format_plan(plan))
+            self.assertEqual(prepared["request"]["artifact_id"], target_meta["artifact_id"])
+            value = {
+                "version": renorm_manager.PLAN_VERSION,
+                "kind": "upgrade",
+                "request": prepared["request"],
+                "expect": renorm_manager.plan_digest(plan),
+            }
+            # Configuration drift after review invalidates the old confirmation.
+            config = renorm_config.load(self.app, renorm_config.Catalog(self.app.ROOT))
+            changed = json.loads(json.dumps(config))
+            feature = next(iter(changed["features"]))
+            changed["features"][feature] = not changed["features"][feature]
+            renorm_config.save(self.app, changed)
+            manifest_before = self.app.MANIFEST.read_bytes()
+            with self.assertRaises(renorm_manager.PlanChanged):
+                renorm_manager.apply_request(self.app, value)
+            self.assertEqual(self.app.MANIFEST.read_bytes(), manifest_before)
+            self.assertFalse((self.store / "versions" / target_meta["artifact_id"]).exists())
+            # Reviewing the new plan allows the normal transaction to commit.
+            current = renorm_manager.build_operation_plan(self.app, prepared["request"])
+            self.assertNotEqual(renorm_manager.plan_digest(current),
+                                value["expect"])
+            fresh_value = dict(value, expect=renorm_manager.plan_digest(current))
+            renorm_manager.apply_request(self.app, fresh_value)
+            self.app.ROOT = Path(self.manifest()["root"])
+            self.assertEqual(self.manifest()["artifact_id"], target_meta["artifact_id"])
+            self.assert_no_transaction()
+        finally:
+            shutil.rmtree(prepared["temporary"], ignore_errors=True)
 
 
 if __name__ == "__main__":

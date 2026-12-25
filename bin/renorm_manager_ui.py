@@ -9,6 +9,8 @@ install and clean cores.
 import curses
 import json
 import os
+from pathlib import Path
+import shutil
 import signal
 import subprocess as sp
 import sys
@@ -74,7 +76,7 @@ class ManagerUI:
         self._clean_plan = None
         self._upgrade_input = ""
         self._upgrade_editing = False
-        self._operation_selection = None
+        self._upgrade_prepared = None
 
     # -- lifecycle and configuration --------------------------------------
 
@@ -90,6 +92,12 @@ class ManagerUI:
             self.stage = None
             self.config_source = None
             self.config_error = str(error)
+
+    def _cleanup_upgrade(self):
+        prepared = getattr(self, "_upgrade_prepared", None)
+        if prepared:
+            shutil.rmtree(prepared.get("temporary") or "", ignore_errors=True)
+            self._upgrade_prepared = None
 
     def _reload_config(self, keep_stage=False):
         staged = (json.loads(json.dumps(self.stage))
@@ -107,6 +115,7 @@ class ManagerUI:
         self._overview_cache = None
         self._plan_cache.clear()
         self._clean_plan = None
+        self._clean_selected = None
         self._rows_cache.clear()
 
     def _after_edit(self):
@@ -166,6 +175,7 @@ class ManagerUI:
                                      "warning")
         finally:
             self._mouse_input.enable(False)
+            self._cleanup_upgrade()
 
     def _get_key(self):
         return self._mouse_input.read() if self._mouse_input else self._screen.get_wch()
@@ -552,6 +562,12 @@ class ManagerUI:
         entries.append({"kind": "heading", "text": "Maintenance"})
         entries.append({"kind": "text", "role": "hint",
                         "text": "Close running RenormTerm work before maintenance operations."})
+        entries.append({"kind": "action", "id": "action:open-clean",
+                        "label": "Clean Up", "detail": "Review disposable resources and residual directories",
+                        "payload": {"kind": "action", "action": "open-clean"}})
+        entries.append({"kind": "action", "id": "action:open-upgrade",
+                        "label": "Application Upgrade", "detail": "Review a complete shared upgrade plan",
+                        "payload": {"kind": "action", "action": "open-upgrade"}})
         return entries
 
     def _python_detail_entries(self):
@@ -651,8 +667,20 @@ class ManagerUI:
         return entries
 
     def _package_operation_entries(self, name, record):
-        # Installation operations are added by step 14.
-        return []
+        actions = renorm_manager.package_operation_actions(self.app, name)
+        entries = [{"kind": "heading", "text": "Operations"}]
+        if not actions:
+            entries.append({"kind": "text", "role": "hint",
+                            "text": "No installation operation is eligible for the current record."})
+            return entries
+        for action in actions:
+            entries.append({
+                "kind": "action", "id": "action:" + action["action"],
+                "label": action["label"],
+                "role": "button_warning" if action["action"] == "package-uninstall" else "button",
+                "payload": {"kind": "action", "action": action["action"], "name": name},
+            })
+        return entries
 
     def _detail_entries(self):
         detail = self.detail or {}
@@ -676,16 +704,81 @@ class ManagerUI:
         return self._maintenance_entries()
 
     def _clean_entries(self):
-        # Clean Up interaction is added by step 14.
-        return [{"kind": "text", "role": "hint", "text": "Clean Up is available in the next step."},
-                {"kind": "action", "id": "action:back", "label": "Back",
-                 "payload": {"kind": "action", "action": "back"}}]
+        if self._clean_plan is None:
+            try:
+                self._clean_plan = renorm_manager.clean_plan(self.app)
+            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+                return [{"kind": "text", "role": "error", "text": "Clean plan unavailable: " + str(error)},
+                        {"kind": "action", "id": "action:back", "label": "Back",
+                         "payload": {"kind": "action", "action": "back"}}]
+        plan = self._clean_plan
+        available = {item["path"] for item in plan.get("items") or []
+                     if not item.get("blocked")}
+        if self._clean_selected is None:
+            self._clean_selected = set(plan.get("default_selection") or ())
+        self._clean_selected = {path for path in self._clean_selected if path in available}
+        entries = [
+            {"kind": "heading", "text": "Clean Up"},
+            {"kind": "text", "role": "hint",
+             "text": "Disposable resources start selected. Residual Private directories are "
+                     "never selected automatically; recorded installations are never removed."},
+        ]
+        if plan.get("blocked"):
+            entries.append({"kind": "text", "role": "warning",
+                            "text": "Blocked: " + str(plan["blocked"])})
+        for notice in plan.get("notices") or ():
+            entries.append({"kind": "text", "role": "hint", "text": str(notice)})
+        if not plan.get("items"):
+            entries.append({"kind": "text", "role": "hint", "text": "Nothing cleanable was found."})
+        for item in plan.get("items") or ():
+            path = item["path"]
+            label = item.get("name") or Path(path).name
+            detail = "  ·  ".join(str(value) for value in (
+                renorm_manager.clean_category_label(item),
+                human_size(item.get("size")), item.get("description")) if value)
+            if item.get("blocked"):
+                entries.append({"kind": "text", "role": "warning",
+                                "text": "Keep " + label + ": " + str(item["blocked"])})
+            else:
+                entries.append({
+                    "kind": "row", "id": "clean:" + path,
+                    "payload": {"kind": "clean-item", "path": path},
+                    "state": "on" if path in self._clean_selected else "off",
+                    "label": label, "detail": detail,
+                })
+        entries.append({"kind": "action", "id": "action:clean-review",
+                        "label": "Review selected cleanup",
+                        "detail": f"{len(self._clean_selected)} selected",
+                        "payload": {"kind": "action", "action": "clean-review"}})
+        entries.append({"kind": "action", "id": "action:back", "label": "Back",
+                        "payload": {"kind": "action", "action": "back"}})
+        return entries
 
     def _upgrade_entries(self):
-        # Upgrade review is added by step 14.
-        return [{"kind": "text", "role": "hint", "text": "Application Upgrade is available in the next step."},
-                {"kind": "action", "id": "action:back", "label": "Back",
-                 "payload": {"kind": "action", "action": "back"}}]
+        report, error = self._overview()
+        entries = [{"kind": "heading", "text": "Application Upgrade"}]
+        if error is None:
+            source = report["source"]
+            entries.append({"kind": "text", "text": "Active  "
+                            + str(source.get("version") or "Unknown") + "  ·  "
+                            + str(source.get("summary") or "Unknown")})
+        target = self._upgrade_input.strip()
+        entries.extend([
+            {"kind": "text", "role": "hint",
+             "text": "Enter a verified application archive (.tar.gz with .sha256), a release "
+                     "version, or leave empty for the latest stable GitHub Release."},
+            {"kind": "action", "id": "action:edit-upgrade-target",
+             "label": "Upgrade target  " + self._glyph("✎", "edit"),
+             "detail": target or "latest stable release",
+             "payload": {"kind": "action", "action": "edit-upgrade-target"}},
+            {"kind": "action", "id": "action:upgrade-review",
+             "label": "Review Upgrade",
+             "detail": "Complete plan and Additional Installations",
+             "payload": {"kind": "action", "action": "upgrade-review"}},
+            {"kind": "action", "id": "action:back", "label": "Back",
+             "payload": {"kind": "action", "action": "back"}},
+        ])
+        return entries
 
     # -- drawing ----------------------------------------------------------
 
@@ -953,6 +1046,17 @@ class ManagerUI:
                 self._package_search += key
                 self._rows_cache.clear()
             return False
+        if getattr(self, "_upgrade_editing", False) and self.mode == "upgrade":
+            if key in ("\x1b", ESCAPE, "\n", "\r", curses.KEY_ENTER):
+                self._upgrade_editing = False
+                self._set_notice("Upgrade target set; select Review Upgrade to review the plan")
+                return False
+            if key in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
+                self._upgrade_input = "".join(list(graphemes(self._upgrade_input))[:-1])
+                return False
+            if printable_input(key) and key not in ("\t",):
+                self._upgrade_input += key
+            return False
         if key != curses.KEY_RESIZE and self.notice:
             self.notice = ""
         if key == curses.KEY_RESIZE:
@@ -966,6 +1070,8 @@ class ManagerUI:
             return self._quit_flow()
         if key in ("\x1b", ESCAPE):
             if self.mode in ("detail", "clean", "upgrade"):
+                if self.mode == "upgrade":
+                    self._cleanup_upgrade()
                 self.mode = "main"
                 self.detail = None
                 return False
@@ -989,16 +1095,6 @@ class ManagerUI:
         if key == "/" and self.mode == "main" and self.page == "packages":
             self._package_editing = True
             self._set_notice("")
-            return False
-        if self.mode == "upgrade" and self._upgrade_editing:
-            if key in ("\x1b", ESCAPE, "\n", "\r", curses.KEY_ENTER):
-                self._upgrade_editing = False
-                return False
-            if key in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
-                self._upgrade_input = "".join(list(graphemes(self._upgrade_input))[:-1])
-                return False
-            if printable_input(key) and key not in ("\t",):
-                self._upgrade_input += key
             return False
         if key in (curses.KEY_UP, "k"):
             self._move(-1)
@@ -1064,6 +1160,8 @@ class ManagerUI:
         height = self._screen.getmaxyx()[0] if self._screen else 24
         room = max(1, height - 6)
         if key in ("\x1b", ESCAPE, "\x03", "q", "n"):
+            if (data.get("request") or {}).get("kind") == "upgrade":
+                self._cleanup_upgrade()
             self.review = None
             self.mode = data.get("parent_mode", "main")
             return False
@@ -1115,6 +1213,7 @@ class ManagerUI:
         return self._mouse_input.getmouse() if self._mouse_input else curses.getmouse()
 
     def _reload_action(self):
+        self._cleanup_upgrade()
         if self.config_conflict and self._dirty():
             self._reload_config()
             self._set_notice("Reloaded configuration from disk; staged changes discarded")
@@ -1137,7 +1236,9 @@ class ManagerUI:
     def _activate_entry(self, entry):
         payload = entry.get("payload") or {}
         kind = payload.get("kind")
-        if kind == "feature":
+        if kind == "clean-item":
+            self._toggle_entry(entry)
+        elif kind == "feature":
             self._toggle_feature(payload["id"])
         elif kind == "language":
             self._toggle_language(payload["id"])
@@ -1172,12 +1273,22 @@ class ManagerUI:
         elif kind == "python":
             self.detail = {"kind": "python"}
             self.mode = "detail"
+        elif kind == "clean-item":
+            path = payload.get("path")
+            selected = set(self._clean_selected or ())
+            if path in selected:
+                selected.remove(path)
+            else:
+                selected.add(path)
+            self._clean_selected = selected
         elif kind == "action":
             self._activate_entry(entry)
 
     def _run_action(self, payload):
         action = payload.get("action")
         if action == "back":
+            if self.mode == "upgrade":
+                self._cleanup_upgrade()
             self.detail = None
             self.mode = "main"
             self._set_notice("")
@@ -1188,6 +1299,9 @@ class ManagerUI:
         elif action in ("open-clean", "open-upgrade"):
             self.mode = "clean" if action == "open-clean" else "upgrade"
             self._set_notice("")
+        elif action == "edit-upgrade-target":
+            self._upgrade_editing = True
+            self._set_notice("Editing upgrade target: Enter keep, Esc finish, leave empty for latest stable")
         elif action == "clean-toggle":
             path = payload.get("path")
             selected = set(self._clean_selected or ())
@@ -1282,7 +1396,7 @@ class ManagerUI:
     def _start_operation_review(self, request, title):
         if request is None:
             return
-        if self._dirty():
+        if request.get("kind") != "clean" and self._dirty():
             self._set_notice("Apply or discard staged configuration changes before package operations",
                              "warning")
             return
@@ -1315,8 +1429,40 @@ class ManagerUI:
         self.mode = "review"
 
     def _start_upgrade_review(self):
-        # Upgrade review uses the shared service; added by step 14.
-        self._set_notice("Application Upgrade is not available in this step", "warning")
+        if self._dirty():
+            self._set_notice("Apply or discard staged configuration changes before Upgrade",
+                             "warning")
+            return
+        self._cleanup_upgrade()
+        try:
+            prepared = renorm_manager.prepare_upgrade(
+                self.app, self._upgrade_input.strip() or None)
+        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+            self._show_text("Upgrade plan unavailable",
+                            [("warning", str(error))], parent="upgrade")
+            return
+        self._upgrade_prepared = prepared
+        plan = prepared["plan"]
+        problems = renorm_manager.operation_problems(plan)
+        self.review = {
+            "title": "Application Upgrade",
+            "subtitle": "Review the complete upgrade plan and Additional Installations before applying.",
+            "lines": renorm_manager.operation_review_lines(plan),
+            "can_apply": not problems,
+            "kind": "operation",
+            "value": {
+                "version": renorm_manager.PLAN_VERSION,
+                "kind": "upgrade",
+                "request": prepared["request"],
+                "expect": renorm_manager.plan_digest(plan),
+            },
+            "request": prepared["request"],
+            "plan": plan,
+            "dangerous": False,
+            "parent_mode": "upgrade",
+            "scroll": 0,
+        }
+        self.mode = "review"
 
     def _apply_review(self):
         data = self.review or {}
@@ -1326,6 +1472,8 @@ class ManagerUI:
             return
         before = (self.base_config, self.stage, self.config_source)
         code, output = self._run_plan(value, title, concise=data.get("kind") == "config")
+        if (data.get("request") or {}).get("kind") == "upgrade":
+            self._cleanup_upgrade()
         self.review = None
         if data.get("kind") == "config":
             if code == renorm_manager.PLAN_CHANGED:

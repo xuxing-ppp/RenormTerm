@@ -13,10 +13,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess as sp
 import sys
 import tempfile
+from types import SimpleNamespace
 
 import renorm_config
 import renorm_deployment
@@ -24,6 +26,7 @@ import renorm_deps
 import renorm_install
 import renorm_maintenance
 import renorm_managed
+import renorm_private
 import renorm_title
 import renorm_validation
 
@@ -370,6 +373,126 @@ def config_plan(app, config):
     }
 
 
+def package_operation_actions(app, name):
+    """Return reviewed package operations eligible for the current health state."""
+    catalog = renorm_config.Catalog(app.ROOT)
+    if name not in catalog.tool_names():
+        return []
+    try:
+        state = renorm_private.health(app, name)
+        record = renorm_private.record(app, name)
+        deps = renorm_deps.Dependencies(app)
+    except (OSError, RuntimeError, ValueError):
+        return []
+    if state.get("status") == renorm_private.PENDING or state.get("reason") == "unsafe-path":
+        return []
+    backend = state.get("backend") or (record or {}).get("backend")
+    if backend is None:
+        if name in deps.releases:
+            backend = renorm_private.BACKEND_RELEASE
+        elif name in deps.mason:
+            backend = renorm_private.BACKEND_MASON
+    actions = []
+    if record is None and backend in (
+            renorm_private.BACKEND_RELEASE, renorm_private.BACKEND_MASON):
+        actions.append({
+            "action": "package-install", "label": "Install Private",
+            "request": {"kind": "install", "names": [name]},
+            "title": "Install " + name,
+        })
+    if record is not None and state.get("status") == renorm_private.BROKEN:
+        actions.append({
+            "action": "package-repair", "label": "Repair",
+            "request": {"kind": "repair", "names": [name]},
+            "title": "Repair " + name,
+        })
+    if backend in (renorm_private.BACKEND_RELEASE, renorm_private.BACKEND_MASON) and (
+            state.get("status") in (renorm_private.HEALTHY, renorm_private.BROKEN,
+                                    renorm_private.RESIDUAL)):
+        actions.append({
+            "action": "package-uninstall", "label": "Uninstall Private",
+            "request": {"kind": "package-uninstall", "name": name},
+            "title": "Uninstall " + name,
+        })
+    return actions
+
+
+def clean_plan(app):
+    """Return the shared Clean plan for Manager display and selection."""
+    return renorm_maintenance.plan_clean(app)
+
+
+def clean_category_label(item):
+    return renorm_maintenance.clean_category_label(item)
+
+
+def _upgrade_options(request):
+    archives = request.get("archives")
+    return SimpleNamespace(
+        dry_run=False, yes=True,
+        archives=Path(archives) if archives else None,
+        preset=None, dep=[], feature=[], language=[], component=[],
+        local=False, interactive=False)
+
+
+def upgrade_source_metadata(request):
+    source = Path(request.get("source") or "")
+    source = source.resolve()
+    if not source.is_dir() or source.is_symlink():
+        raise RuntimeError("Upgrade source is missing or unsafe: " + str(source))
+    metadata = renorm_deployment.artifact_metadata(
+        renorm_deployment.read_json(source, renorm_deployment.ARTIFACT))
+    expected = request.get("artifact_id")
+    if expected and metadata["artifact_id"] != expected:
+        raise PlanChanged(
+            "The target application changed; review the upgrade again before applying.")
+    renorm_deployment.verify_tree(source, metadata)
+    return source, metadata
+
+
+def prepare_upgrade(app, target=None):
+    """Verify/stage one target archive and build the shared upgrade review plan."""
+    target = (target or "").strip()
+    if not target:
+        archive = None
+        version = None
+    else:
+        expanded = Path(target).expanduser()
+        if (target.endswith(".tar.gz") or "/" in target or "\\" in target
+                or expanded.exists()):
+            archive = expanded
+            if not archive.is_absolute():
+                archive = archive.resolve()
+            version = None
+        else:
+            archive = None
+            version = target
+    temporary = tempfile.mkdtemp(prefix="renorm-manager-upgrade-")
+    try:
+        source = Path(temporary) / "renormterm"
+        if archive is not None:
+            metadata = renorm_managed.extract_upgrade_archive(archive, source)
+            archive_path = str(archive)
+        else:
+            downloaded = renorm_managed.download_upgrade_archive(version, Path(temporary))
+            metadata = renorm_managed.extract_upgrade_archive(downloaded, source)
+            archive_path = str(downloaded)
+        request = {"kind": "upgrade", "source": str(source),
+                   "artifact_id": metadata["artifact_id"]}
+        plan = build_operation_plan(app, request)
+        return {
+            "temporary": temporary,
+            "source": str(source),
+            "archive": archive_path,
+            "metadata": metadata,
+            "request": request,
+            "plan": plan,
+        }
+    except BaseException:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
+
+
 def build_operation_plan(app, request):
     kind = request.get("kind")
     if kind == "package-uninstall":
@@ -395,11 +518,15 @@ def build_operation_plan(app, request):
         paths = sorted(set(request.get("paths") or []))
         plan = renorm_maintenance.plan_clean(app)
         return renorm_maintenance.select_clean(plan, paths)
+    if kind == "upgrade":
+        source, metadata = upgrade_source_metadata(request)
+        return renorm_managed.plan_upgrade(
+            app, source, metadata, _upgrade_options(request))
     raise RuntimeError(f"Unknown Manager operation: {kind}")
 
 
 def plan_digest(plan):
-    if plan.get("kind") in ("install", "repair", "package-uninstall"):
+    if plan.get("kind") in ("install", "repair", "package-uninstall", "upgrade"):
         return renorm_install.plan_fingerprint(plan)
     return signature(plan)
 
@@ -460,6 +587,13 @@ def apply_operation(app, request, plan):
         return
     if kind == "clean":
         renorm_maintenance.apply_clean(app, plan)
+        return
+    if kind == "upgrade":
+        source, metadata = upgrade_source_metadata(request)
+        options = _upgrade_options(request)
+        renorm_managed.upgrade_locked(
+            app, source, metadata, options, renorm_maintenance,
+            expected=renorm_install.plan_fingerprint(plan))
         return
     raise RuntimeError(f"Unknown Manager operation: {kind}")
 

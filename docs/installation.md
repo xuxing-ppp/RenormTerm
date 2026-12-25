@@ -574,11 +574,12 @@ explicit preset or provider choice (or `--yes` to accept the defaults).
 Each package has exactly one configured provider. Shared means a compatible
 user-owned installation; RenormTerm verifies and executes it but never installs,
 updates, relocates or removes it. Private means a pinned RenormTerm release or an
-owned Mason package. Switching an existing package to a new Shared choice
-requires a compatible Shared installation before Review; Private requires a
-supported Private backend. Existing configured providers are retained by later
-installs, repairs, updates, deployments and application upgrades. Automatic
-cross-provider fallback does not exist.
+owned Mason package. Changing a Provider in Manager saves only the complete
+configuration even when the selected target is unavailable; Review shows a red
+warning for an unavailable Core target or a yellow warning for an unavailable
+Optional target and still permits explicit confirmation. Existing configured
+providers are retained by later installs, repairs, updates, deployments and
+application upgrades. Automatic cross-provider fallback does not exist.
 
 ## Validation, Recheck and feature availability
 
@@ -591,18 +592,16 @@ recorded receipt matching the pinned version and RenormTerm ownership. Shared
 tools must match the actual execution wrapper. Unverified installations never
 authorize execution.
 
-Startup never rewrites an execution binding. A compatible configured provider
-without a usable binding reports `Activation pending` and requires **Review &
-Apply** in Manager; a binding from the other provider is a mismatch. An
+Startup consumes the global execution plan and never rewrites a binding. An
 incompatible optional dependency disables its dependent feature or language
 component and prints one summary when a workspace is created. Optional
 dependencies that are merely uninstalled or not checked leave their dependent
 feature or component unavailable without an Overview attention warning or
-startup summary, while Features, Packages and detailed diagnostics still report
+startup summary, while Manager Features, Packages and details still report
 their status. A missing runtime-core dependency produces an actionable startup
-error and opens the standalone recovery Manager. Restoring a dependency recovers
-the feature after the next validation. Do not edit the validation cache
-manually. After changing an installation, run:
+error and opens the standalone recovery Manager. Restoring a dependency makes
+the feature available after the next plan is generated. Do not edit validation
+caches manually. After changing an installation, run:
 
 ```sh
 renorm manage doctor
@@ -610,11 +609,10 @@ renorm manage doctor --recheck
 ```
 
 `--recheck` ignores cached behavioural probes. Probe failures are bounded and
-transient failures are not retained as stable incompatibilities. Manager
-Diagnostics also offers **Validate Runtime** for configured dependencies and
-execution bindings, and **Validate All Installations** for every discovered
-installation, including inactive and optional packages, without changing
-configuration or providers.
+transient failures are not retained as stable incompatibilities. Standalone
+Manager always derives its status and warnings from the shared resolver and
+maintenance services; opening it does not require a workspace or any optional
+Core dependency.
 
 ## Dependency choices
 
