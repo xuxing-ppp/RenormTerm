@@ -22,6 +22,7 @@ import traceback
 import renorm_config
 import renorm_deployment
 import renorm_deps
+import renorm_install
 import renorm_maintenance
 import renorm_manager
 import renorm_validation
@@ -1154,10 +1155,10 @@ class ManagerUI:
             items.append(("error", "Dependency status unavailable: " + self.status_error))
         if self.validation_error:
             items.append(("error", "Dependency validation failed: " + self.validation_error))
-        evidence = renorm_maintenance.package_transaction_evidence(self.app)
+        evidence = renorm_install.transaction_evidence(self.app)
         if evidence:
             state = evidence.get("state") or "unreadable"
-            items.append(("error", f"Unfinished package transaction ({state}); "
+            items.append(("error", f"Unfinished installation transaction ({state}); "
                                   "maintenance is blocked until it is resolved"))
         return items
 
@@ -1709,14 +1710,13 @@ class ManagerUI:
                                       ("warning", "error", "hint") else "body"))
         blocks.append(self._block("blank"))
         blocks.extend(self._attention_blocks())
-        evidence = renorm_maintenance.package_transaction_evidence(self.app)
+        evidence = renorm_install.transaction_evidence(self.app)
         if evidence:
             blocks.append(self._block("blank"))
             blocks.append(self._status_block(
-                "Unfinished package transaction: "
+                "Unfinished installation transaction: "
                 + (evidence.get("state") or "unreadable"), "error"))
-            for label, key in (("Journal", "journal"), ("Install token", "token"),
-                               ("Backups", "root")):
+            for label, key in (("Journal", "journal"), ("Staging/backups", "root")):
                 if evidence.get(key):
                     blocks.append(self._block("text", text=f"{label}: {evidence[key]}"))
             if evidence.get("error"):
@@ -3025,14 +3025,10 @@ class ManagerUI:
             self._validate_package_providers(payload["name"])
         elif action == "remove-package":
             self._remove_package(payload["name"], payload.get("installation"))
-        elif action == "redeploy-package":
-            self._redeploy_package(payload["name"])
         elif action == "install-package":
             self._install_package(payload["name"])
         elif action == "repair-package":
             self._repair_package(payload["name"])
-        elif action == "activate-package":
-            self._activate_package(payload["name"])
         elif action == "select-python":
             self._python_picker()
         elif action == "back":
@@ -3255,20 +3251,12 @@ class ManagerUI:
             return "~/" + str(path.relative_to(home))
         return str(path)
 
-    def _redeploy_package(self, name):
-        if self._dirty():
-            self._set_notice("Apply or discard staged changes before redeploying a package",
-                             "warning")
-            return
-        self._operation_review({"kind": "repair", "names": [name]},
-                               "Redeploy " + name)
-
     def _install_package(self, name):
         if self._dirty():
             self._set_notice("Apply or discard staged changes before installing a package",
                              "warning")
             return
-        self._operation_review({"kind": "repair", "names": [name], "install": True},
+        self._operation_review({"kind": "install", "names": [name]},
                                "Install " + name)
 
     def _remove_package(self, name, installation=None):
@@ -3280,10 +3268,6 @@ class ManagerUI:
         if installation is not None:
             request["installation"] = installation
         self._operation_review(request, "Uninstall " + name)
-
-    def _activate_package(self, name):
-        self._operation_review({"kind": "repair", "names": [name], "activate": True},
-                               "Activate " + name)
 
     def _repair_package(self, name):
         if self._dirty():
@@ -3351,18 +3335,13 @@ class ManagerUI:
                 blocks.append(self._block(
                     "note", text="Install, update, downgrade, or reorder a compatible "
                                  "Shared installation in PATH, then recheck."))
-            if (record.get("installed") and not core
+            if (record.get("installed")
                     and active.get("source") == "private"
                     and active.get("ownership") == "renormterm"):
                 blocks.append(self._block(
                     "action", label="Uninstall Private", button=True,
                     action="remove-package", name=name))
             blocks.extend(repair_blocks)
-            if record.get("activation_pending"):
-                blocks.append(self._block(
-                    "action", label="Activate", button=True,
-                    action="activate-package", name=name,
-                    right="Apply binding"))
             base_providers = self.base_config["dependencies"]["providers"]
             staged_providers = self.stage["dependencies"]["providers"]
             applied = base_providers.get(name)
@@ -3465,18 +3444,6 @@ class ManagerUI:
                 "This Mason package has no verifiable Catalog entry or receipt. "
                 "Its installation evidence is shown, but its entry point is unverified.",
                 "note"))
-        if record.get("needs_update"):
-            blocks.append(self._block("section", text="Maintenance"))
-            label = record.get("refresh_label") or "Refresh needed"
-            reason = record.get("refresh_reason") or ""
-            blocks.append(self._block("text", text="  " + label
-                                      + ((" — " + reason) if reason else "")))
-            if (name in self._deps().releases and not damaged and owned
-                    and record.get("provider") == "private"
-                    and record.get("source") == "private"):
-                blocks.append(self._block(
-                    "action", label=record.get("refresh_label") or "Redeploy",
-                    button=True, action="redeploy-package", name=name))
         used_by = record.get("used_by") or []
         blocks.append(self._block("section", text="Used By"))
         if used_by:
@@ -4030,6 +3997,13 @@ class ManagerUI:
 
     def _operation_lines(self, request, plan, width):
         kind = request["kind"]
+        if kind in ("install", "repair", "package-uninstall"):
+            lines = []
+            for role, text in renorm_install.plan_review_lines(plan):
+                if role == "title":
+                    role = "section"
+                lines.append((role, text))
+            return lines
         table_width = max(24, width - 8)
         lines = []
         if kind == "clean":
@@ -4048,136 +4022,6 @@ class ManagerUI:
                 lines.append(("hint", notice))
             if plan.get("blocked"):
                 lines.append(("warning", "Blocked: " + plan["blocked"]))
-        elif kind == "package-uninstall":
-            record = plan.get("record") or {}
-            lines.append(("section", "Package"))
-            lines.append(("body", f"{plan.get('label')} · "
-                                  f"{str(record.get('source') or 'unknown').title()} · "
-                                  f"{record.get('backend') or 'unknown'} · "
-                                  f"{str(record.get('ownership') or 'unknown').title()}"))
-            lines.append(("body", "Version " + self._short_version(record.get("version"))))
-            if record.get("path"):
-                lines.append(("body", str(record["path"])))
-            impact = plan.get("impact") or {}
-            items = ([("Feature", item) for item in impact.get("features", [])]
-                     + [("Component", item) for item in impact.get("components", [])])
-            if items:
-                lines.append(("section", "Availability After Removal"))
-                for kind, item in items:
-                    if item.get("available"):
-                        detail = (f" via {item['provider']}" if item.get("provider") else "")
-                        lines.append(("hint", f"{kind}: {item['name']} remains available"
-                                              + detail))
-                    elif item.get("available_before"):
-                        lines.append(("warning", f"{kind}: {item['name']} becomes unavailable"))
-                    else:
-                        lines.append(("hint", f"{kind}: {item['name']} was already unavailable"))
-            else:
-                lines.append(("hint", "No enabled feature or component becomes unavailable."))
-            if plan.get("dependents"):
-                lines.append(("section", "Affected Packages"))
-                lines.append(("body", ", ".join(plan["dependents"])))
-            changes = plan.get("changes", {})
-            planned = [f"Policy {item['name']}: {item['before'] or 'auto'} -> "
-                       f"{item['after'] or 'auto'}"
-                       for item in changes.get("policies", [])]
-            if planned:
-                lines.append(("section", "Planned Changes"))
-                for line in planned:
-                    lines.append(("body", line))
-            removals = plan.get("remove", [])
-            if removals:
-                lines.append(("section", "Remove"))
-                for item in removals:
-                    lines.append(("warning", join(item["name"], item["kind"], item.get("ownership"))))
-                    if item.get("manual"):
-                        lines.append(("warning", "Explicit removal of a manual Mason installation"))
-                    path = item.get("path") or item.get("link")
-                    if path:
-                        lines.append(("body", str(path)))
-            if plan.get("plan_providers"):
-                targets = {item["name"] for item in plan.get("remove", [])}
-                targets |= {item["name"] for item in changes.get("policies", [])}
-                targets |= set(plan.get("replacement_names") or ())
-                providers = [(name, provider) for name, provider
-                             in sorted(plan["plan_providers"].items())
-                             if name in targets]
-                if providers:
-                    lines.append(("section", "Target Providers"))
-                    table = self._plain_table(
-                        [("Package", 24, 5), ("Provider", 16, 3)],
-                        [[name, provider] for name, provider in providers], table_width)
-                    lines.extend(("pre", line) for line in table)
-            path = (plan.get("install_signature") or {}).get("paths", {}).get(plan.get("name"))
-            if path:
-                lines.append(("body", "Expected path: " + path))
-            if plan.get("retained"):
-                lines.append(("section", "Retention"))
-                lines.append(("body", "Released: " + ", ".join(plan["retained"])))
-            if plan.get("notes"):
-                lines.append(("section", "Notes"))
-                for note in plan["notes"]:
-                    lines.append(("hint", note))
-            if plan.get("conflicts"):
-                lines.append(("section", "Needs Confirmation"))
-                for conflict in plan["conflicts"]:
-                    lines.append(("warning", "Staged change would be undone: " + conflict))
-            for blocker in plan.get("blockers", []):
-                lines.append(("warning", "Blocked: " + blocker))
-            for error in plan.get("errors", []):
-                lines.append(("error", "Cannot apply: " + error))
-        elif kind == "repair":
-            signature = plan.get("install_signature") or {}
-            actions = signature.get("actions") or {}
-            providers = signature.get("providers") or {}
-            execution = signature.get("execution") or {}
-            changes = {}
-            for item in plan.get("items") or []:
-                method = item["action"].rsplit("-", 1)[0]
-                suffix = item["action"].rsplit("-", 1)[-1]
-                label = {"install": "Install", "redeploy": "Redeploy",
-                         "reinstall": "Repair", "activate": "Activate"}.get(
-                             suffix, "Repair")
-                changes[item["name"]] = [label, method, item.get("reason") or ""]
-            for name in plan.get("refresh_private") or []:
-                changes.setdefault(name, ["Redeploy", "private", ""])
-            for name, method in actions.items():
-                if name in changes:
-                    continue
-                label = {"private": "Install", "mason": "Install",
-                         "shared-refresh": "Update", "shared": "Use Shared",
-                         "manual": "Manual"}.get(method, "Install")
-                changes[name] = [label, method, "Required dependency"]
-            if changes:
-                lines.append(("section", "Changes"))
-                table = self._plain_table(
-                    [("Package", 22, 5), ("Change", 12, 4),
-                     ("Provider", 18, 4), ("Reason", 32, 3)],
-                    [[name, label, self._package_provider_label(
-                        name, method, providers.get(name)), reason]
-                     for name, (label, method, reason) in sorted(changes.items())],
-                    table_width)
-                lines.extend(("pre", line) for line in table)
-            else:
-                lines.append(("hint", "No package changes are needed."))
-            removals = [("Private", name) for name in execution.get("prune_private") or []]
-            removals += [("Mason", name) for name in execution.get("prune_mason") or []]
-            if removals:
-                lines.append(("section", "Remove"))
-                lines.extend(("warning", f"{kind}: {name}") for kind, name in removals)
-            links = (signature.get("deployment") or {}).get("links") or {}
-            if links:
-                lines.append(("section", "Application Links"))
-                for path, change in sorted(links.items()):
-                    lines.append(("warning", f"{path} -> {change[-1]}"))
-            if plan.get("conflicts"):
-                lines.append(("section", "Needs Confirmation"))
-                lines.extend(("warning", "Staged change would be undone: " + conflict)
-                             for conflict in plan["conflicts"])
-            for blocker in plan.get("blockers", []):
-                lines.append(("warning", "Blocked: " + blocker))
-            for error in plan.get("errors", []):
-                lines.append(("error", "Cannot apply: " + error))
         return lines
 
     def _run_plan(self, value, title):

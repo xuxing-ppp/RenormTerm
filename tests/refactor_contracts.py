@@ -27,7 +27,7 @@ import refactor_isolation as isolation
 
 ROOT = isolation.ROOT
 sys.path.insert(0, str(ROOT / "bin"))
-ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9})
+ENABLED_STEPS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
 
 
 @dataclass(frozen=True)
@@ -2564,6 +2564,288 @@ def _first_install_probe(case):
     raise AssertionError(case)
 
 
+def _package_contract_probe(case):
+    import io
+    import shutil
+    from contextlib import redirect_stdout
+    import renorm_config
+    import renorm_deps
+    import renorm_install
+    import renorm_maintenance
+    import renorm_manager
+    import renorm_platform
+    import renorm_private
+
+    inactive = {"status": "inactive", "sessions": [], "terminals": [],
+                "workspaces": [], "unknown": False}
+    active = {"status": "active", "sessions": ["rt-active"], "terminals": [],
+              "workspaces": [{"session": "rt-active", "path": "/tmp/rt-active"}],
+              "unknown": False}
+    with TemporaryDirectory(prefix="rt-contract-package-") as folder:
+        base = Path(folder)
+        app = _first_install_app(base / "app")
+        app.RUNTIME_DATA.mkdir(parents=True, exist_ok=True)
+        app.host.copy_runtime = renorm_platform.copy_runtime
+        app.relocate_links = lambda stage: None
+        app.editor_env = lambda runtime: dict(os.environ, RENORM_DATA=str(runtime))
+        app.editor_check = lambda *args, **kwargs: None
+        (app.RUNTIME_DATA / "unrelated.txt").write_text("keep runtime")
+        catalog = renorm_config.Catalog(ROOT)
+        config = catalog.default_config()
+        renorm_config.save(app, config)
+        state = {"running": inactive}
+
+        def unpack(deps, name, target, archive_path=None):
+            target.mkdir()
+            entry = target / deps.release_entry(name)
+            entry.write_text(f"#!/bin/sh\\nprintf '%s\\\\n' '{name} 1.0'\\n")
+            entry.chmod(0o755)
+            (target / "LICENSE").write_text("fixture")
+            return entry
+
+        def check(deps, name, path, env=None):
+            return f"{name} 1.0", ""
+
+        def seed(name):
+            root = renorm_private.expected_location(
+                app, name, renorm_private.BACKEND_RELEASE)
+            root.mkdir(parents=True)
+            entry = root / name
+            entry.write_text(f"#!/bin/sh\\nprintf '%s\\\\n' '{name} 1.0'\\n")
+            entry.chmod(0o755)
+            (root / "LICENSE").write_text("fixture")
+            record = renorm_private.capture(
+                app, name, renorm_private.BACKEND_RELEASE, root,
+                version=f"{name} 1.0")
+            renorm_private.save(
+                app, renorm_private.set_record(renorm_private.load(app), name, record))
+            return root
+
+        with patch.object(renorm_deps.Dependencies, "unpack", new=unpack), \
+                patch.object(renorm_deps.Dependencies, "check", new=check), \
+                patch.object(renorm_maintenance, "activity",
+                             side_effect=lambda _app: state["running"]), \
+                patch.object(renorm_install, "host",
+                             SimpleNamespace(DARWIN=False, LINUX=True)):
+            if case == "install":
+                cfg_before = renorm_config.snapshot(app)
+                root = renorm_private.expected_location(
+                    app, "typst", renorm_private.BACKEND_RELEASE)
+                root.mkdir(parents=True)
+                (root / "residual").write_text("unrecorded")
+                plan = renorm_maintenance.plan_package_install(app, ["typst"])
+                assert not plan["blockers"] and plan["errors"] == []
+                item = next(item for item in plan["items"] if item["name"] == "typst")
+                assert item["action"] == "install" and item["provider"] == "private"
+                assert not item["additional"] and not plan["additional"]
+                with redirect_stdout(io.StringIO()):
+                    renorm_maintenance.apply_package_plan(app, plan)
+                assert renorm_private.health(app, "typst")["status"] == renorm_private.HEALTHY
+                assert not (root / "residual").exists()
+                assert renorm_config.snapshot(app) == cfg_before
+                assert (app.RUNTIME_DATA / "unrelated.txt").read_text() == "keep runtime"
+                healthy = renorm_maintenance.plan_package_install(app, ["typst"])
+                assert any("already installed" in blocker for blocker in healthy["blockers"])
+                before = renorm_private.record_path(app).read_bytes()
+                (root / "extra").write_text("mismatch")
+                broken = renorm_maintenance.plan_package_install(app, ["typst"])
+                assert any("use Repair" in blocker for blocker in broken["blockers"])
+                for rejected in (healthy, broken):
+                    try:
+                        renorm_maintenance.apply_package_plan(app, rejected)
+                    except RuntimeError:
+                        pass
+                    else:
+                        raise AssertionError("Install overwrote a recorded target")
+                assert renorm_private.record_path(app).read_bytes() == before
+                assert renorm_config.snapshot(app) == cfg_before
+                return True, ("Install accepted only the residual/no-record target, replaced its complete "
+                              "dedicated directory, wrote a healthy record and left config/unrelated data unchanged")
+            if case == "repair":
+                no_record = renorm_maintenance.plan_package_repair(app, ["typst"])
+                assert any("no recorded Private installation" in blocker
+                           for blocker in no_record["blockers"])
+                root = seed("typst")
+                healthy = renorm_maintenance.plan_package_repair(app, ["typst"])
+                assert any("healthy; no Repair" in blocker for blocker in healthy["blockers"])
+                (root / "typst").write_text("#!/bin/sh\\nexit 1\\n")
+                (root / "extra").write_text("old broken content")
+                cfg_before = renorm_config.snapshot(app)
+                before = renorm_private.record_path(app).read_bytes()
+                broken = renorm_maintenance.plan_package_repair(app, ["typst"])
+                assert not broken["blockers"] and broken["errors"] == []
+                with patch.object(renorm_deps.Dependencies, "check",
+                                  new=lambda deps, name, path, env=None: (name, "invalid content")):
+                    try:
+                        renorm_maintenance.apply_package_plan(app, broken)
+                    except renorm_install.InstallError:
+                        pass
+                    else:
+                        raise AssertionError("Repair failure was not reported")
+                assert renorm_private.record_path(app).read_bytes() == before
+                assert (root / "extra").read_text() == "old broken content"
+                assert renorm_config.snapshot(app) == cfg_before
+                with redirect_stdout(io.StringIO()):
+                    renorm_maintenance.apply_package_plan(app, broken)
+                assert renorm_private.health(app, "typst")["status"] == renorm_private.HEALTHY
+                assert not (root / "extra").exists()
+                assert renorm_config.snapshot(app) == cfg_before
+                return True, ("Repair rejected no-record and healthy targets; broken content was overwritten "
+                              "only on success and preserved with config on preparation failure")
+            if case in ("uninstall", "unsafe", "no-config"):
+                typst = seed("typst")
+                zellij = seed("zellij")
+                (typst / "extra").write_text("extra inside dedicated directory")
+                (typst / "typst").write_text("changed content")
+                zellij_record = renorm_private.record(app, "zellij")
+                cfg_before = renorm_config.snapshot(app)
+                if case == "unsafe":
+                    shutil.rmtree(typst)
+                    outside = base / "outside-user"
+                    outside.mkdir()
+                    (outside / "user.txt").write_text("user file")
+                    typst.symlink_to(outside, target_is_directory=True)
+                    plan = renorm_maintenance.plan_package_uninstall(app, "typst")
+                    assert any("unsafe dedicated installation path" in blocker
+                               for blocker in plan["blockers"])
+                    try:
+                        renorm_maintenance.apply_package_plan(app, plan)
+                    except (RuntimeError, renorm_install.InstallError):
+                        pass
+                    else:
+                        raise AssertionError("unsafe symlink accepted")
+                    assert (outside / "user.txt").read_text() == "user file"
+                    assert typst.is_symlink()
+                    typst.unlink()
+                    typst.mkdir()
+                    write = typst / "typst"
+                    write.write_text("#!/bin/sh\\nprintf 'typst 1.0\\n'\\n")
+                    write.chmod(0o755)
+                    plan = renorm_maintenance.plan_package_uninstall(app, "typst")
+                    with redirect_stdout(io.StringIO()):
+                        renorm_maintenance.apply_package_plan(app, plan)
+                    assert not typst.exists() and not renorm_private.has_record(app, "typst")
+                    assert (outside / "user.txt").is_file()
+                    assert zellij.is_dir() and renorm_private.record(app, "zellij") == zellij_record
+                    assert renorm_config.snapshot(app) == cfg_before
+                    return True, ("unsafe dedicated symlink refused without touching external user data; "
+                                  "safe Uninstall removed only target directory/record")
+                plan = renorm_maintenance.plan_package_uninstall(app, "typst")
+                assert plan["action"] == "remove-installation" and not plan["blockers"]
+                text = renorm_install.format_plan(plan)
+                assert "Warnings:" not in text or "Core dependency" not in text
+                with redirect_stdout(io.StringIO()):
+                    renorm_maintenance.apply_package_plan(app, plan)
+                assert not typst.exists() and not renorm_private.has_record(app, "typst")
+                assert zellij.is_dir() and renorm_private.record(app, "zellij") == zellij_record
+                assert renorm_private.health(app, "zellij")["status"] == renorm_private.HEALTHY
+                assert renorm_config.snapshot(app) == cfg_before
+                assert (app.RUNTIME_DATA / "unrelated.txt").read_text() == "keep runtime"
+                residual = renorm_private.expected_location(
+                    app, "typst", renorm_private.BACKEND_RELEASE)
+                residual.mkdir(parents=True)
+                (residual / "residue").write_text("residual")
+                plan = renorm_maintenance.plan_package_uninstall(app, "typst")
+                assert plan["action"] == "remove-residual"
+                with redirect_stdout(io.StringIO()):
+                    renorm_maintenance.apply_package_plan(app, plan)
+                assert not residual.exists()
+                return True, ("Uninstall removed only the specified complete dedicated directory, record and "
+                              "entry without cascade; residual was removable; config and unrelated runtime unchanged")
+            if case.startswith("activity-"):
+                kind = case.split("-", 1)[1]
+                root = seed("zellij")
+                (root / "extra").write_text("broken")
+                state["running"] = active
+                if kind == "install":
+                    plan = renorm_maintenance.plan_package_install(app, ["typst"])
+                elif kind == "repair":
+                    plan = renorm_maintenance.plan_package_repair(app, ["zellij"])
+                else:
+                    plan = renorm_maintenance.plan_package_uninstall(app, "zellij")
+                assert any("Close running RenormTerm work" in blocker
+                           for blocker in plan["blockers"]), plan
+                try:
+                    renorm_maintenance.apply_package_plan(app, plan)
+                except (RuntimeError, renorm_install.InstallError, renorm_manager.PlanChanged):
+                    pass
+                else:
+                    raise AssertionError("active runtime allowed package operation")
+                assert root.is_dir()
+                assert not (app.RUNTIME_DATA / "tools/typst").exists()
+                assert not renorm_install.transaction_pending(app)
+                return True, f"{kind} was rejected by direct active-runtime evidence before package files or records changed"
+            if case in ("warning-still", "warning-breaks", "warning-already"):
+                seed("zellij")
+                cfg = json.loads(json.dumps(config))
+                if case == "warning-still":
+                    cfg["dependencies"]["providers"]["zellij"] = "shared"
+                renorm_config.save(app, cfg)
+                def resolve(deps, name, config=None, *, policy=None, probe=True,
+                            recheck=False, exclude=None):
+                    provider = policy or deps.configured_policy(config, name)
+                    if name == "zellij":
+                        if provider == "shared":
+                            return {"name": name, "provider": provider,
+                                    "target": base / "shared/zellij",
+                                    "result": {"ok": True, "version": "zellij 0.46.1"},
+                                    "status": "compatible", "error": "", "installable": False,
+                                    "candidates": [], "alternative": None}
+                        if case == "warning-already" or (
+                                exclude is not None and
+                                exclude(name, app.RUNTIME_DATA / "tools/zellij/zellij")):
+                            return {"name": name, "provider": provider, "target": None,
+                                    "result": None, "status": "uninstalled", "error": "missing",
+                                    "installable": True, "candidates": [], "alternative": None}
+                        return {"name": name, "provider": provider,
+                                "target": app.RUNTIME_DATA / "tools/zellij/zellij",
+                                "result": {"ok": True, "version": "zellij 0.46.1"},
+                                "status": "compatible", "error": "", "installable": True,
+                                "candidates": [], "alternative": None}
+                    return {"name": name, "provider": provider, "target": base / "shared" / name,
+                            "result": {"ok": True, "version": "ok"}, "status": "compatible",
+                            "error": "", "installable": False, "candidates": [], "alternative": None}
+                with patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                                  side_effect=resolve):
+                    plan = renorm_maintenance.plan_package_uninstall(app, "zellij")
+                text = renorm_install.format_plan(plan)
+                if case == "warning-still":
+                    assert not any(item["code"].startswith("core-")
+                                   for item in plan["warnings"])
+                    assert any("remains available" in note for note in plan["notes"])
+                    assert "remains available" in text and "New workspaces may fail" not in text
+                    return True, "selected Shared provider remains usable after removing duplicate Private Core; no startup-failure warning"
+                if case == "warning-breaks":
+                    warning = next(item for item in plan["warnings"]
+                                   if item["code"] == "core-breaks-selected")
+                    assert warning["severity"] == "error"
+                    assert "will not automatically switch" in warning["message"]
+                    assert "Warnings:" in text and "makes the configured private Provider unavailable" in text
+                    return True, "removing active selected Private Core has explicit red warning, no automatic switch, confirmation still allowed"
+                warning = next(item for item in plan["warnings"]
+                               if item["code"] == "core-already-unavailable")
+                assert warning["severity"] == "warning"
+                assert "already unavailable before this removal" in warning["message"]
+                assert "makes the configured" not in warning["message"]
+                assert "already unavailable before this removal" in text
+                return True, "pre-existing selected-Provider outage is reported factually instead of blaming the removal"
+            if case == "review":
+                first = renorm_maintenance.plan_package_install(app, ["typst"])
+                second = renorm_maintenance.plan_package_install(app, ["typst"])
+                with redirect_stdout(io.StringIO()):
+                    renorm_maintenance.apply_package_plan(app, first)
+                snapshot = (app.RUNTIME_DATA / "tools/typst/typst").read_bytes()
+                try:
+                    renorm_maintenance.apply_package_plan(app, second)
+                except renorm_manager.PlanChanged:
+                    pass
+                else:
+                    raise AssertionError("stale reviewed plan was applied")
+                assert (app.RUNTIME_DATA / "tools/typst/typst").read_bytes() == snapshot
+                return True, "stale reviewed plan rejected before commit under lock revalidation; only first conflicting change applied"
+            raise AssertionError(case)
+
+
 def _register_contracts():
     add(
         "BASE-DISPLAY-GOLDEN",
@@ -2847,6 +3129,7 @@ def _register_contracts():
         "Do not run Install; do not overwrite a record or incidentally repair another package",
         evidence="Legacy CLI documents --package as install or repair and shares planning paths with repair/refresh.",
         legacy="mismatch",
+        check=lambda: _package_contract_probe("install"),
     )
     add(
         "OP-REPAIR-BROKEN-ONLY",
@@ -2857,6 +3140,7 @@ def _register_contracts():
         "No Repair action; for broken record preserve installation intent and previous healthy evidence on failure",
         evidence="Legacy plan_package_repair supports install_missing/activate/refresh modes beyond broken recorded installations.",
         legacy="mismatch",
+        check=lambda: _package_contract_probe("repair"),
     )
     add(
         "OP-UNINSTALL-ONLY-TARGET",
@@ -2867,6 +3151,7 @@ def _register_contracts():
         "Delete the target's complete dedicated installation directory including extra files and unrecorded residue, plus record and entry; leave other installations, Provider and Feature unchanged",
         evidence="Legacy tests explicitly codify cascading optional-runtime removal and disabling/reporting real dependents: test_optional_runtime_uninstall_cascades_to_real_dependents, test_owned_optional_runtime_uninstall_removes_transitive_packages, test_manual_mason_uninstall_requires_explicit_plan_and_disables_components.",
         legacy="mismatch",
+        check=lambda: _package_contract_probe("uninstall"),
     )
     add(
         "OP-UNINSTALL-PRESERVE-UNSAFE",
@@ -2877,6 +3162,7 @@ def _register_contracts():
         "Delete complete dedicated directory including extra/residual content; refuse unsafe symlink or escaping deletion; never touch external Shared or user files outside the boundary",
         evidence="Simplified directory ownership deletes complete dedicated Private directories while retaining path-boundary and symlink safety; legacy file-level ownership padding is removed in this step.",
         legacy="conforms",
+        check=lambda: _package_contract_probe("unsafe"),
     )
     add(
         "OP-INSTALL-REPAIR-UNINSTALL-NO-CONFIG-CHANGE",
@@ -2887,6 +3173,16 @@ def _register_contracts():
         "Provider preferences, Feature/component settings, Python selection and unrelated installations are unchanged",
         evidence="Legacy package uninstall tests preserve activation, but install/refresh paths also write dependency/provider evidence; final single-record behavior arrives in steps 6 and 10.",
         legacy="partial",
+        check=lambda: _package_contract_probe("no-config"),
+    )
+    add(
+        "PACKAGE-REVIEW-REVALIDATED-BEFORE-COMMIT",
+        "§4, §5.4, §7.2, §16.4",
+        10,
+        "Reviewed Install/Repair/Uninstall plans are revalidated under the maintenance lock",
+        "Two operations reviewed from the same installation state; first commits and changes target records/directory",
+        "Second stale plan is rejected with review-changed before touching files or records; Manager/CLI use the same plan digest/fingerprint",
+        check=lambda: _package_contract_probe("review"),
     )
     add(
         "OP-CLEAN-DISPOSABLE-ONLY",
@@ -2951,7 +3247,7 @@ def _register_contracts():
         "Reject install before touching package files or records",
         evidence="Legacy renorm_maintenance.install checks activity only when prune_unused_private is set; ordinary install proceeds while active.",
         legacy="mismatch",
-        check=_install_active_probe,
+        check=lambda: _package_contract_probe("activity-install"),
     )
     add(
         "ACT-REPAIR-BLOCKED",
@@ -2962,6 +3258,7 @@ def _register_contracts():
         "Reject repair before changing files or records; failure preserves previous evidence",
         evidence="Legacy plan_package_repair only adds an activity blocker when refresh_private is needed; non-refresh readiness repair is not gated by the common idle rule.",
         legacy="mismatch",
+        check=lambda: _package_contract_probe("activity-repair"),
     )
     add(
         "ACT-UNINSTALL-BLOCKED",
@@ -2972,6 +3269,7 @@ def _register_contracts():
         "Reject before removal; Manager remains available; existing running work is untouched",
         evidence="Legacy removal paths call activity(), but the legacy activity evidence depends on Manager/full application and is not yet the independent step 4 evidence.",
         legacy="partial",
+        check=lambda: _package_contract_probe("activity-uninstall"),
     )
     add(
         "ACT-UPGRADE-BLOCKED",
@@ -3084,6 +3382,7 @@ def _register_contracts():
         "Uninstall allowed with no workspace-start failure warning; actual selected-Provider availability decides",
         evidence="Legacy already has some inactive-copy removal coverage (test_core_inactive_private_copy_can_be_removed_when_shared_is_effective), but warning text and records change in step 10.",
         legacy="partial",
+        check=lambda: _package_contract_probe("warning-still"),
     )
     add(
         "WARN-UNINSTALL-CORE-BREAKS-SELECTED",
@@ -3094,6 +3393,7 @@ def _register_contracts():
         "Warn new workspaces may not start and no automatic switch even if other Provider is usable; allow after explicit confirmation",
         evidence="Legacy uninstall impact reports provider/fallback information (test_inactive_private_removal_reports_provider_and_fallback_loss); final post-deletion selected-provider wording and no-fallback warning arrive in step 10.",
         legacy="partial",
+        check=lambda: _package_contract_probe("warning-breaks"),
     )
     add(
         "WARN-UNINSTALL-CORE-ALREADY-UNAVAILABLE",
@@ -3104,6 +3404,7 @@ def _register_contracts():
         "State the factual result after removal; do not blame this operation for a pre-existing selected-Provider outage",
         evidence="Target derives from post-removal facts; old impact fields are tied to legacy selection/binding records, so exact output is verified when step 10 enables this contract.",
         legacy="not-probed",
+        check=lambda: _package_contract_probe("warning-already"),
     )
 
     add(

@@ -7,7 +7,6 @@ staged content matches the current specification, and commits runtime,
 configuration, records and deployment files through one journal.
 """
 
-from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -25,6 +24,7 @@ import renorm_deployment
 import renorm_deps
 import renorm_managed
 import renorm_private
+import renorm_validation
 import renorm_platform as host
 
 JOURNAL = "install-transaction.json"
@@ -46,6 +46,7 @@ TYPE_LABELS = {
 
 ACTION_LABELS = {
     "install": "install",
+    "repair": "repair",
     "reuse": "reuse healthy Private installation",
     "verify-shared": "verify Shared installation",
     "blocked": "blocked",
@@ -220,7 +221,8 @@ def _classify(name, goals, catalog, chains):
 
 
 def build_plan(app, config, *, goals, required=None, preset=None,
-               operation="first-install", deps=None, catalog=None, archives=None):
+               operation="first-install", deps=None, catalog=None, archives=None,
+               package_actions=None):
     """Resolve one complete installation plan without writing installation state.
 
     ``goals`` is the explicitly chosen range/target; ``required`` is the
@@ -242,7 +244,7 @@ def build_plan(app, config, *, goals, required=None, preset=None,
     with deps.observation():
         for name in sorted(required):
             provider = deps.configured_policy(config, name)
-            decision = deps.resolve(name, config, probe=True)
+            decision = None
             kind, reason, chain, additional_candidate = _classify(
                 name, goals, catalog, chains)
             item = {
@@ -261,7 +263,91 @@ def build_plan(app, config, *, goals, required=None, preset=None,
                 "chain": chain,
                 "error": "",
                 "archive": None,
+                "health": None,
+                "health_reason": None,
             }
+            if package_actions and name in package_actions:
+                requested = package_actions[name]
+                state = renorm_private.health(app, name)
+                item.update(
+                    provider="private", health=state["status"],
+                    health_reason=state.get("reason"),
+                    reason=("Explicit Private installation target"
+                            if requested == "install"
+                            else "Repair recorded broken Private installation"),
+                )
+                blocked_error = None
+                if requested == "install":
+                    if state["status"] == renorm_private.PENDING:
+                        blocked_error = ("installation cannot be verified right now; "
+                                         "recheck later")
+                    elif state["status"] == renorm_private.BROKEN:
+                        blocked_error = ("recorded Private installation is broken; "
+                                         "use Repair instead of Install")
+                    elif state["status"] == renorm_private.HEALTHY:
+                        blocked_error = "the package is already installed; no Install is needed"
+                    elif (state["status"] == renorm_private.RESIDUAL
+                          and state.get("reason") == "unsafe-path"):
+                        blocked_error = ("unsafe dedicated installation path: "
+                                         + str(state.get("detail") or state.get("reason")))
+                    backend = (renorm_private.BACKEND_RELEASE
+                               if name in deps.releases else
+                               renorm_private.BACKEND_MASON if name in deps.mason else None)
+                    if backend is None and blocked_error is None:
+                        blocked_error = "no supported Private installation backend is available"
+                else:
+                    if state["status"] != renorm_private.BROKEN:
+                        if state["status"] == renorm_private.PENDING:
+                            blocked_error = ("installation cannot be verified right now; "
+                                             "recheck later")
+                        elif state["status"] == renorm_private.HEALTHY:
+                            blocked_error = "the package is healthy; no Repair is needed"
+                        else:
+                            blocked_error = "no recorded Private installation; use Install instead"
+                    elif state.get("reason") == "unsafe-path":
+                        blocked_error = ("unsafe dedicated installation path: "
+                                         + str(state.get("detail") or state.get("reason")))
+                    backend = state.get("backend")
+                    supported = ((backend == renorm_private.BACKEND_RELEASE
+                                  and name in deps.releases)
+                                 or (backend == renorm_private.BACKEND_MASON
+                                     and name in deps.mason))
+                    if blocked_error is None and not supported:
+                        blocked_error = "recorded Private installation backend is unavailable"
+                if blocked_error is not None:
+                    item["error"] = blocked_error
+                    blockers.append(f"{name}: {blocked_error}")
+                    items.append(item)
+                    continue
+                if backend == renorm_private.BACKEND_RELEASE:
+                    release = deps.releases[name]
+                    archive = None
+                    source = release["url"]
+                    if archives is not None:
+                        candidate = archives / source.rsplit("/", 1)[-1]
+                        if candidate.is_file() and not candidate.is_symlink():
+                            archive = str(candidate)
+                            source = str(candidate)
+                    item.update(
+                        action=requested, backend=backend, source=source,
+                        archive=archive,
+                        version=state.get("version") if requested == "repair" else
+                                (release.get("version") or source.rsplit("/", 1)[-1]),
+                        target=str(Path(app.RUNTIME_DATA) / "tools" / name
+                                   / deps.release_entry(name)),
+                    )
+                else:
+                    version = _mason_pin(app, name)
+                    executable = deps.mason[name]["executable"]
+                    item.update(
+                        action=requested, backend=backend,
+                        source=f"Mason package {name}" + (f"@{version}" if version else ""),
+                        version=state.get("version") if requested == "repair" else version,
+                        target=str(Path(app.RUNTIME_DATA) / "mason/bin" / executable),
+                    )
+                items.append(item)
+                continue
+            decision = deps.resolve(name, config, probe=True)
             if provider == "shared":
                 if decision.get("status") == "compatible" and decision.get("target") is not None:
                     target = Path(decision["target"])
@@ -279,6 +365,8 @@ def build_plan(app, config, *, goals, required=None, preset=None,
                 continue
 
             state = renorm_private.health(app, name)
+            item["health"] = state["status"]
+            item["health_reason"] = state.get("reason")
             if decision.get("status") == "compatible" and decision.get("target") is not None:
                 if state["status"] == renorm_private.HEALTHY:
                     item.update(
@@ -358,7 +446,8 @@ def build_plan(app, config, *, goals, required=None, preset=None,
             items.append(item)
 
     available = {
-        "installations": [item for item in items if item["action"] == "install"],
+        "installations": [item for item in items
+                          if item["action"] in ("install", "repair")],
         "additional": [item for item in items
                        if item["action"] == "install" and item["additional"]],
         "reuse": [item for item in items if item["action"] in ("reuse", "verify-shared")],
@@ -376,6 +465,7 @@ def build_plan(app, config, *, goals, required=None, preset=None,
         **available,
         "blockers": blockers,
         "errors": [],
+        "package_actions": dict(sorted((package_actions or {}).items())),
     }
 
 
@@ -409,6 +499,297 @@ def plan_first_install(app, options, *, deps=None, catalog=None):
     )
 
 
+def plan_fingerprint(plan):
+    """Stable digest of reviewed package-operation plan contents."""
+    return _sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode())
+
+
+def _activity_blocker(app, action):
+    import renorm_maintenance
+    running = renorm_maintenance.activity(app)
+    if renorm_maintenance._active(running):
+        return ("Close running RenormTerm work before " + action + ": "
+                + renorm_maintenance._activity_message(running))
+    return None
+
+
+def _records_digest(app):
+    data = renorm_private.snapshot(app)
+    return None if data is None else _sha256(data)
+
+
+def plan_package_operation(app, kind, names, *, archives=None, deps=None, catalog=None):
+    """Plan Install or Repair for existing Private installation targets."""
+    if kind not in ("install", "repair"):
+        raise InstallError(f"Unknown package operation: {kind}")
+    catalog = catalog or renorm_config.Catalog(app.ROOT)
+    config = renorm_config.load(app, catalog)
+    if config is None:
+        raise RuntimeError("No existing RenormTerm configuration; use first installation instead")
+    names = sorted(set(names or ()))
+    if not names:
+        raise RuntimeError("Select at least one package")
+    known = set(catalog.tool_names())
+    unknown = set(names) - known
+    if unknown:
+        raise RuntimeError("Unknown packages: " + ", ".join(sorted(unknown)))
+    deps = deps or renorm_deps.Dependencies(app)
+    goals = set(names)
+    required = goals | set(catalog.runtime_closure(goals))
+    plan = build_plan(
+        app, config, goals=goals, required=required, operation=kind,
+        deps=deps, catalog=catalog, archives=archives,
+        package_actions={name: kind for name in names})
+    blocker = _activity_blocker(
+        app, "changing packages" if kind == "repair" else "installing packages")
+    if blocker and blocker not in plan["blockers"]:
+        plan["blockers"].append(blocker)
+    plan["archives"] = str(Path(archives)) if archives is not None else None
+    plan["records_digest"] = _records_digest(app)
+    return plan
+
+
+def _availability_results(deps, config, catalog, platform, names, excluded=None):
+    results = {}
+    def exclude(tool, path):
+        if excluded is None:
+            return False
+        target = Path(excluded)
+        try:
+            resolved = Path(path).resolve(strict=False)
+            root = target.resolve(strict=False)
+            return resolved == root or resolved.is_relative_to(root)
+        except (OSError, RuntimeError):
+            return False
+    for name in sorted(names):
+        try:
+            decision = deps.resolve(name, config, probe=True,
+                                    exclude=exclude if excluded is not None else None)
+            target = decision.get("target")
+            ok = decision.get("status") == "compatible" and target is not None
+            results[name] = {
+                "ok": bool(ok), "error": decision.get("error") or "",
+                "provider": (decision.get("result") or {}).get("provider") or None,
+                "version": (decision.get("result") or {}).get("version"),
+            }
+        except (OSError, RuntimeError, sp.SubprocessError) as error:
+            results[name] = {"ok": False, "error": str(error), "provider": None,
+                             "version": None}
+    for name in sorted(catalog.mason):
+        if name not in results or not results[name]["ok"]:
+            continue
+        missing = [runtime for runtime in catalog.mason[name].get("runtime", ())
+                   if runtime in results and not results[runtime]["ok"]]
+        if missing:
+            results[name] = {
+                "ok": False,
+                "error": "Mason runtime prerequisite is unavailable: " + ", ".join(missing),
+                "provider": results[name].get("provider"),
+                "version": results[name].get("version"),
+            }
+    return results
+
+
+def _dedicated_path(root, name, backend):
+    """Validate the dedicated directory boundary without following symlinks."""
+    root = Path(root)
+    if root.is_symlink() or (_lexists(root) and not root.is_dir()):
+        raise InstallError(f"Unsafe Private runtime root: {root}")
+    relative = (("tools", name) if backend == renorm_private.BACKEND_RELEASE
+                else ("mason", "packages", name))
+    current = root
+    for part in relative:
+        current = current / part
+        if _lexists(current):
+            info = current.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise InstallError(f"Unsafe symlink in dedicated installation path: {current}")
+            if not stat.S_ISDIR(info.st_mode):
+                raise InstallError(f"Unsafe non-directory in dedicated installation path: {current}")
+        else:
+            break
+    return root.joinpath(*relative)
+
+
+def _path_inside(path, root):
+    try:
+        left = Path(path).resolve(strict=False)
+        right = Path(root).resolve(strict=False)
+        return left == right or left.is_relative_to(right)
+    except (OSError, RuntimeError):
+        return False
+
+
+def plan_package_uninstall(app, name, config=None, installation=None):
+    """Plan removing one complete Private dedicated installation only."""
+    if not isinstance(name, str) or not name:
+        raise RuntimeError("Select a package to remove")
+    catalog = renorm_config.Catalog(app.ROOT)
+    if config is None:
+        config = renorm_config.load(app, catalog)
+    if config is None:
+        raise RuntimeError("No existing RenormTerm configuration; nothing to uninstall")
+    config = catalog.normalized(config)
+    deps = renorm_deps.Dependencies(app)
+    record = renorm_private.record(app, name)
+    if installation is not None:
+        source = installation.get("source") if isinstance(installation, dict) else None
+        if source not in (None, "private"):
+            raise RuntimeError(f"{name} is provided outside RenormTerm and cannot be removed")
+    backend = (record or {}).get("backend")
+    if backend is None:
+        if name in deps.releases:
+            backend = renorm_private.BACKEND_RELEASE
+        elif name in deps.mason:
+            backend = renorm_private.BACKEND_MASON
+    state = renorm_private.health(app, name)
+    blockers, errors, notes, warnings = [], [], [], []
+    target = None
+    path_error = None
+    if backend is not None:
+        try:
+            target = _dedicated_path(app.RUNTIME_DATA, name, backend)
+            if record is not None and Path(record["location"]) != target:
+                path_error = f"recorded location is outside the dedicated Private directory: {record['location']}"
+        except (InstallError, OSError, RuntimeError) as error:
+            path_error = str(error)
+    if backend is None:
+        errors.append(f"{name}: no Private installation backend is available; Shared software "
+                      "is managed externally")
+    elif state["status"] == renorm_private.PENDING:
+        blockers.append(f"{name}: installation cannot be verified right now; recheck later: "
+                        + str(state.get("detail") or state.get("reason")))
+    elif path_error is not None or state.get("reason") == "unsafe-path":
+        blockers.append(f"{name}: unsafe dedicated installation path: "
+                        + (path_error or str(state.get("detail") or state.get("reason"))))
+    elif state["status"] == renorm_private.NOT_INSTALLED and record is None:
+        errors.append(f"{name}: no Private installation or dedicated directory exists")
+    action = ("remove-installation"
+              if not errors and not blockers and state["status"] != renorm_private.RESIDUAL
+              else "remove-residual" if not errors and not blockers else "blocked")
+    activity_blocker = _activity_blocker(app, "removing packages")
+    if activity_blocker:
+        blockers.append(activity_blocker)
+    platform = "darwin" if app.host.DARWIN else "linux"
+    tool_names = sorted(set(renorm_deps.platform_tools(set(catalog.tool_names()))))
+    impact = {"features": [], "components": [], "core": None}
+    if target is not None and backend is not None and not errors and not path_error:
+        before_results = _availability_results(deps, config, catalog, platform, tool_names)
+        after_results = _availability_results(
+            deps, config, catalog, platform, tool_names, excluded=target)
+        before_features, before_components, _ = renorm_validation.feature_status(
+            catalog, config, before_results, platform)
+        after_features, after_components, _ = renorm_validation.feature_status(
+            catalog, config, after_results, platform)
+        links = catalog.links(platform, config)
+        for feature in sorted(links["features"].get(name, []), key=lambda item: item["id"]):
+            identifier = feature["id"]
+            if (config.get("features") or {}).get(identifier) is not True:
+                continue
+            before = bool(before_features.get(identifier))
+            after = bool(after_features.get(identifier))
+            impact["features"].append({
+                "id": identifier, "name": feature["name"],
+                "available_before": before, "available": after,
+            })
+            if before and not after:
+                warnings.append({
+                    "severity": "warning", "code": "feature-unavailable",
+                    "message": (f"Feature {feature['name']} will become unavailable after "
+                                f"removing {name}."),
+                })
+        for component in sorted(links["components"].get(name, []),
+                                key=lambda item: (item["language"], item["role"])):
+            language = config.get("languages", {}).get(component["language"], {})
+            if language.get(component["role"]) is not True:
+                continue
+            before = bool((before_components.get(component["language"]) or {}).get(component["role"]))
+            after = bool((after_components.get(component["language"]) or {}).get(component["role"]))
+            impact["components"].append({
+                "language": component["language"], "role": component["role"],
+                "label": component["label"],
+                "available_before": before, "available": after,
+            })
+            if before and not after:
+                warnings.append({
+                    "severity": "warning", "code": "component-unavailable",
+                    "message": (f"Component {component['label']} will become unavailable "
+                                f"after removing {name}."),
+                })
+        if name in catalog.core:
+            provider = config["dependencies"]["providers"][name]
+            before_usable = bool(before_results[name]["ok"])
+            after_usable = bool(after_results[name]["ok"])
+            impact["core"] = {"name": name, "provider": provider,
+                              "available_before": before_usable,
+                              "available": after_usable}
+            if after_usable:
+                notes.append(f"{name}: the configured {provider} Provider remains available "
+                             "for this Core dependency after removal.")
+            elif not before_usable:
+                warnings.append({
+                    "severity": "warning", "code": "core-already-unavailable",
+                    "message": (f"{name}: new workspaces cannot start with the configured "
+                                f"{provider} Provider; it was already unavailable before this "
+                                "removal. Removing this Private installation does not change "
+                                "that, and RenormTerm does not automatically switch to the "
+                                "other Provider."),
+                })
+            else:
+                warnings.append({
+                    "severity": "error", "code": "core-breaks-selected",
+                    "message": (f"{name}: removing this Private installation makes the "
+                                f"configured {provider} Provider unavailable for this Core "
+                                "dependency. New workspaces may fail to start, and RenormTerm "
+                                "will not automatically switch to the other Provider even if "
+                                "it is usable. Confirm explicitly to continue."),
+                })
+    plan = {
+        "kind": "package-uninstall",
+        "operation": "uninstall",
+        "name": name,
+        "label": str((record or {}).get("dependency") or name),
+        "backend": backend,
+        "state": {"status": state["status"], "reason": state.get("reason"),
+                  "detail": state.get("detail")},
+        "record": None if record is None else {
+            "backend": record.get("backend"), "location": record.get("location"),
+            "version": record.get("version"), "pin": record.get("pin"),
+        },
+        "action": action,
+        "target": None if target is None else str(target),
+        "remove": [] if action == "blocked" or target is None else [{
+            "name": name, "kind": "private", "backend": backend,
+            "path": str(target), "complete_directory": True,
+        }],
+        "items": [{
+            "name": name, "action": action, "backend": backend,
+            "status": state["status"], "reason": state.get("reason"),
+            "target": None if target is None else str(target),
+            "version": (record or {}).get("version") or state.get("version"),
+        }],
+        "impact": impact,
+        "warnings": warnings,
+        "notes": notes,
+        "blockers": blockers,
+        "errors": errors,
+        "config": config,
+        "records_digest": _records_digest(app),
+        "activity": None,
+    }
+    return plan
+
+
+def package_plan_title(plan):
+    if plan.get("kind") == "install":
+        return "Installation plan: install " + ", ".join(plan["scope"])
+    if plan.get("kind") == "repair":
+        return "Installation plan: repair " + ", ".join(plan["scope"])
+    if plan.get("kind") == "package-uninstall":
+        return "Uninstall Private installation: " + str(plan.get("name"))
+    return f"Installation plan (preset: {plan.get('preset') or 'existing scope'})"
+
+
 def plan_presentation(plan):
     """Return one structured presentation shared by every plan consumer."""
     def entry(item):
@@ -433,39 +814,118 @@ def plan_presentation(plan):
                 if not item["additional"] and item["action"] != "blocked"]
     additional = [entry(item) for item in plan["additional"]]
     blocked = [entry(item) for item in plan["blocked"]]
+    if plan.get("kind") == "first-install":
+        title = package_plan_title(plan)
+        selected_heading = "Selected scope and complete plan"
+    else:
+        title = package_plan_title(plan)
+        selected_heading = ("Selected Private targets and complete plan"
+                            if plan.get("kind") in ("install", "repair") else
+                            "Selected scope and complete plan")
     return {
-        "title": f"Installation plan (preset: {plan.get('preset') or 'existing scope'})",
+        "title": title,
         "sections": [
-            {"id": "selected", "heading": "Selected scope and complete plan", "items": selected},
+            {"id": "selected", "heading": selected_heading, "items": selected},
             {"id": "additional", "heading": "Additional Installations", "items": additional},
             {"id": "blocked", "heading": "Blocked", "items": blocked},
         ],
     }
 
 
-def format_plan(plan):
-    """Render the shared structured plan for the CLI."""
+def plan_review_lines(plan):
+    """Return styled presentation lines shared by CLI and Manager."""
+    if plan.get("kind") == "package-uninstall":
+        lines = [("title", package_plan_title(plan))]
+        lines.append(("section", "Package:"))
+        record = plan.get("record")
+        if record:
+            lines.append(("body", "  " + " | ".join(str(value) for value in (
+                plan["name"], record.get("backend"), record.get("version"),
+                plan["state"]["status"]) if value)))
+            lines.append(("body", "  Location: " + str(record.get("location"))))
+        else:
+            lines.append(("body", "  " + " | ".join(str(value) for value in (
+                plan["name"], plan.get("backend"), plan["state"]["status"]) if value)))
+            if plan.get("backend"):
+                lines.append(("hint", "  No installation record; target is directory-owned residue."))
+        if plan.get("target"):
+            lines.append(("section", "Remove:"))
+            lines.append(("body", "  " + str(plan["target"])))
+            lines.append(("body", "  Entire dedicated installation directory, its content, "
+                                 "record and package entry are removed together."))
+            lines.append(("hint", "  Other installations, Provider and Feature settings are "
+                                 "unchanged."))
+        impact = plan.get("impact") or {}
+        if impact.get("features") or impact.get("components"):
+            lines.append(("section", "Availability After Removal:"))
+            for item in impact.get("features") or []:
+                if item.get("available"):
+                    lines.append(("hint", f"Feature {item['name']} remains available"))
+                elif item.get("available_before"):
+                    lines.append(("warning", f"Feature {item['name']} becomes unavailable after removal"))
+                else:
+                    lines.append(("hint", f"Feature {item['name']} was already unavailable"))
+            for item in impact.get("components") or []:
+                if item.get("available"):
+                    lines.append(("hint", f"Component {item['label']} remains available"))
+                elif item.get("available_before"):
+                    lines.append(("warning", f"Component {item['label']} becomes unavailable after removal"))
+                else:
+                    lines.append(("hint", f"Component {item['label']} was already unavailable"))
+        if plan.get("warnings"):
+            lines.append(("section", "Warnings:"))
+            for warning in plan["warnings"]:
+                role = "error" if warning.get("severity") == "error" else "warning"
+                lines.append((role, "  " + warning["message"]))
+        if plan.get("notes"):
+            lines.append(("section", "Notes:"))
+            for note in plan["notes"]:
+                lines.append(("hint", "  " + note))
+        if plan.get("blockers"):
+            lines.append(("section", "Blocked:"))
+            for blocker in plan["blockers"]:
+                lines.append(("warning", "  " + blocker))
+        if plan.get("errors"):
+            lines.append(("section", "Cannot apply:"))
+            for error in plan["errors"]:
+                lines.append(("error", "  " + error))
+        return lines
     presentation = plan_presentation(plan)
-    lines = [presentation["title"]]
+    lines = [("title", presentation["title"])]
     for section in presentation["sections"]:
-        lines.append(section["heading"] + ":")
+        heading_role = "warning" if section["id"] == "additional" else (
+            "error" if section["id"] == "blocked" else "section")
+        lines.append((heading_role, section["heading"] + ":"))
         if not section["items"]:
-            lines.append("  None")
+            lines.append(("hint", "  None"))
             continue
         for item in section["items"]:
             identity = item["name"]
             if item["version"]:
                 identity += f"@{item['version']}"
-            lines.append(
-                f"  {identity}: {item['action_label']} | type={item['type_label']} | "
-                f"provider={item['provider']} | source={item['source'] or 'unavailable'} | "
-                f"target={item['target'] or 'unavailable'}")
+            role = "error" if section["id"] == "blocked" else (
+                "hint" if item["action"] in ("reuse", "verify-shared") else "body")
+            lines.append((role,
+                          f"  {identity}: {item['action_label']} | type={item['type_label']} | "
+                          f"provider={item['provider']} | source={item['source'] or 'unavailable'} | "
+                          f"target={item['target'] or 'unavailable'}"))
             if section["id"] == "additional":
-                lines.append(f"    reason: {item['reason']}")
-                lines.append(f"    chain: {' -> '.join(item['chain'])}")
+                lines.append(("hint", f"    reason: {item['reason']}"))
+                lines.append(("hint", f"    chain: {' -> '.join(item['chain'])}"))
             elif section["id"] == "blocked":
-                lines.append(f"    error: {item['error']}")
-    return "\n".join(lines)
+                lines.append(("error", f"    error: {item['error']}"))
+    shown = {f"{item['name']}: {item['error']}" for item in plan.get("blocked", [])}
+    extra = [blocker for blocker in plan.get("blockers", []) if blocker not in shown]
+    if extra:
+        lines.append(("warning", "Blocked:"))
+        for blocker in extra:
+            lines.append(("warning", "  " + blocker))
+    return lines
+
+
+def format_plan(plan):
+    """Render the shared structured plan for the CLI."""
+    return "\n".join(text for _role, text in plan_review_lines(plan))
 
 
 # ---------------------------------------------------------------------------
@@ -1105,6 +1565,150 @@ def _prepare_transaction(app, plan, options, journal):
         "links": links,
         "payloads": payloads,
     }
+
+
+def _safe_path_under(root, parts):
+    root = Path(root)
+    if root.is_symlink() or (_lexists(root) and not root.is_dir()):
+        raise InstallError(f"Unsafe directory root: {root}")
+    current = root
+    for part in parts:
+        current = current / part
+        if _lexists(current):
+            info = current.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise InstallError(f"Unsafe symlink in installation path: {current}")
+            if not stat.S_ISDIR(info.st_mode):
+                raise InstallError(f"Unsafe non-directory in installation path: {current}")
+        else:
+            break
+    return root.joinpath(*parts)
+
+
+def _remove_stage_package(app, stage, name, backend, deps):
+    path = _dedicated_path(stage, name, backend)
+    if backend == renorm_private.BACKEND_MASON:
+        bin_dir = _safe_path_under(stage, ("mason", "bin"))
+        package = path
+        if _lexists(bin_dir):
+            for link in deps._mason_bin_links(
+                    bin_dir, package, Path(app.RUNTIME_DATA) / "mason/packages" / name):
+                if link.parent != bin_dir or not link.is_symlink():
+                    raise InstallError(f"Unsafe Mason bin link: {link}")
+                link.unlink()
+        staging = _safe_path_under(stage, ("mason", "staging", name))
+        if _lexists(staging):
+            shutil.rmtree(staging)
+    if _lexists(path):
+        shutil.rmtree(path)
+
+
+def _nvim_for_stage(stage, deps):
+    candidate = Path(stage) / "tools/nvim" / deps.release_entry("nvim")
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def _prepare_package_transaction(app, plan, journal):
+    root = Path(journal["root"])
+    stage = root / "runtime"
+    runtime = Path(app.RUNTIME_DATA)
+    if _lexists(runtime):
+        if runtime.is_symlink() or not runtime.is_dir():
+            raise InstallError(f"Unsafe Private runtime root: {runtime}")
+        copier = getattr(getattr(app, "host", None), "copy_runtime", None)
+        if copier is None:
+            copier = host.copy_runtime
+        copier(runtime, stage)
+    deps = renorm_deps.Dependencies(app)
+    current = renorm_private.load(app)
+    updated = json.loads(json.dumps(current))
+    installs = {}
+    changed = False
+    if plan["kind"] == "package-uninstall":
+        name = plan["name"]
+        backend = plan["backend"]
+        _remove_stage_package(app, stage, name, backend, deps)
+        updated = renorm_private.drop_record(updated, name)
+        changed = updated != current
+    else:
+        items = {item["name"]: item for item in plan["items"]}
+        for name, action in sorted(plan.get("package_actions", {}).items()):
+            if action not in ("install", "repair"):
+                continue
+            item = items[name]
+            backend = item["backend"]
+            _remove_stage_package(app, stage, name, backend, deps)
+            if backend == renorm_private.BACKEND_RELEASE:
+                path = _dedicated_path(stage, name, backend)
+                path.parent.mkdir(mode=0o700, exist_ok=True)
+                archive = Path(item["archive"]) if item.get("archive") else None
+                deps.unpack(name, path, archive)
+                entry = path / deps.release_entry(name)
+                if not entry.is_file():
+                    raise InstallError(f"Prepared Private {name} executable is missing: {entry}")
+                version, error = deps.check(name, entry)
+                if error:
+                    raise InstallError(f"Prepared Private {name} is not compatible: {error}")
+                ownership_error = deps.private_release_target_error(
+                    name, entry, runtime=stage)
+                if ownership_error:
+                    raise InstallError(
+                        f"Prepared Private {name} is outside its installation: {ownership_error}")
+                installs[name] = (backend, str(version))
+            elif backend == renorm_private.BACKEND_MASON:
+                app.editor_check(stage, mason_names=[name],
+                                 nvim=_nvim_for_stage(stage, deps))
+                app.relocate_links(stage)
+                package = _dedicated_path(stage, name, backend)
+                executable = stage / "mason/bin" / deps.mason[name]["executable"]
+                if not executable.is_file() or not os.access(executable, os.X_OK):
+                    raise InstallError(f"Prepared Mason {name} executable is missing: {executable}")
+                version = _mason_receipt_version(package, name)
+                _evidence, ready = deps._mason_probe(
+                    name, executable, env=app.editor_env(stage), runtime=stage)
+                if not ready:
+                    raise InstallError(f"Prepared Mason {name} did not start successfully")
+                installs[name] = (backend, version)
+            else:
+                raise InstallError(f"{name}: unsupported Private installation backend")
+        if installs:
+            updated = renorm_private.records_with_changes(
+                app, current, stage, installs=installs)
+            changed = updated != current
+    specs = []
+    if changed:
+        specs.append((renorm_private.record_path(app),
+                      renorm_private.serialize(updated).encode(), 0o600))
+    files, payloads = _prepare_file_entries(app, root, specs)
+    return {
+        "runtime": dict(journal["runtime"], new=_directory_identity(stage)),
+        "files": files,
+        "links": [],
+        "payloads": payloads,
+    }
+
+
+def apply_package_plan(app, plan):
+    """Revalidate and execute one reviewed package Install/Repair/Uninstall."""
+    kind = plan.get("kind") if isinstance(plan, dict) else None
+    if kind not in ("install", "repair", "package-uninstall"):
+        raise InstallError(f"Unknown package operation plan: {kind!r}")
+    if kind == "package-uninstall":
+        fresh = plan_package_uninstall(app, plan.get("name"))
+    else:
+        archives = Path(plan["archives"]) if plan.get("archives") else None
+        fresh = plan_package_operation(app, kind, plan.get("scope") or (), archives=archives)
+    if plan_fingerprint(fresh) != plan_fingerprint(plan):
+        import renorm_manager
+        raise renorm_manager.PlanChanged(
+            "The operation plan changed. Review it again before applying.")
+    problems = list(fresh.get("errors") or []) + list(fresh.get("blockers") or [])
+    if problems:
+        raise InstallError("; ".join(problems))
+    _run_transaction(app, lambda journal: _prepare_package_transaction(app, fresh, journal))
+    return fresh
 
 
 def _confirmed(options, plan):

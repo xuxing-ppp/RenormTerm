@@ -850,9 +850,9 @@ class CliTests(unittest.TestCase):
         result = self.run_cli("update")
         self.assertEqual(result.returncode, 1)
         self.assertIn("Unknown command or project folder: update", result.stderr)
-        result = self.run_cli("manage", "install", "--package", "typst", "--dry-run",
-                              "--pilot")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_cli("manage", "install", "--package", "typst", "--dry-run")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("requires an existing RenormTerm configuration", result.stderr)
         if sys.platform == "darwin":
             result = self.run_cli("manage", "graphics-check", "--help")
             self.assertEqual(result.returncode, 0)

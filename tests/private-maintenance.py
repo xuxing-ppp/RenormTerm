@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Focused integration: retained installer writes only authoritative records."""
+"""Reviewed Install, Repair and Uninstall for existing Private installations."""
 
 from contextlib import redirect_stdout
 import io
 import json
 import os
 from pathlib import Path
-import shutil
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -16,357 +15,552 @@ from unittest.mock import patch
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
-from importlib.machinery import SourceFileLoader
-from importlib.util import module_from_spec, spec_from_loader
-
 import renorm_config
 import renorm_deps
+import renorm_install as installer
 import renorm_maintenance as maintenance
 import renorm_managed
-import renorm_private
+import renorm_manager
 import renorm_platform
-import fixture_host
-
-
-def load_app():
-    loader = SourceFileLoader("renorm_private_fixture", str(ROOT / "bin/renorm_app.py"))
-    spec = spec_from_loader(loader.name, loader)
-    module = module_from_spec(spec)
-    sys.modules[loader.name] = module
-    loader.exec_module(module)
-    return module
+import renorm_private
 
 
 class FakeManager:
-    def __init__(self, base):
-        self.socket = base / "run/zellij/tmux"
-        self.store = base / "state/renormterm/managed"
+    @staticmethod
+    def read_json(path):
+        try:
+            return json.loads(path.read_text())
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def write_file(path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value)
 
 
-def fake_tool(path, version="typst 0.15.1"):
+def inactive():
+    return {"status": "inactive", "sessions": [], "terminals": [],
+            "workspaces": [], "unknown": False}
+
+
+def active():
+    return {"status": "active", "sessions": ["rt-active"], "terminals": [],
+            "workspaces": [{"session": "rt-active", "path": "/tmp/rt-active"}],
+            "unknown": False}
+
+
+def write_tool(path, version="tool 1.0"):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{version}'\n")
     path.chmod(0o755)
     return path
 
 
-class PrivateInstallerTests(unittest.TestCase):
+class PackageOperationTests(unittest.TestCase):
     def setUp(self):
-        self.directory = TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-        self.base = Path(self.directory.name)
-        self.app = load_app()
-        self.addCleanup(lambda: sys.modules.pop("renorm_private_fixture", None))
-        self.manager = FakeManager(self.base)
-        self.runtime_dir = TemporaryDirectory(
-            prefix="rt-private-", dir="/private/tmp" if renorm_platform.DARWIN else "/var/tmp")
-        self.addCleanup(self.runtime_dir.cleanup)
-        runtime = Path(self.runtime_dir.name).resolve()
-        self.patch = patch.multiple(
-            self.app,
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.app = SimpleNamespace(
+            ROOT=ROOT,
             HOME=self.base / "home",
             CONFIG=self.base / "config/renormterm",
             DATA=self.base / "data/renormterm",
             STATE=self.base / "state/renormterm",
-            CACHE=self.base / "cache/renormterm",
-            RUNTIME=runtime,
             RUNTIME_DATA=self.base / "data/renormterm/runtime",
-            MANIFEST=self.base / "state/renormterm/deployment.json",
+            CACHE=self.base / "cache/renormterm",
+            RUNTIME=self.base / "run",
             ENTRY=self.base / "home/.local/bin/renorm",
-            host=SimpleNamespace(
-                DARWIN=False, LINUX=True, MANAGED=False,
-                copy_runtime=renorm_platform.copy_runtime),
-            manager=lambda: self.manager,
-            paths=lambda: {},
-            install_lazy=lambda runtime: None,
-            editor_check=lambda *args, **kwargs: None,
+            MANIFEST=self.base / "state/renormterm/deployment.json",
+            Manager=FakeManager,
+            host=SimpleNamespace(DARWIN=False, LINUX=True,
+                                 copy_runtime=renorm_platform.copy_runtime),
         )
-        fixture_host.isolate(self, self.base / "home/.local/bin")
-        self.patch.start()
-        self.addCleanup(self.patch.stop)
-        self.app.STATE.mkdir(parents=True)
-        self.app.RUNTIME_DATA.mkdir(parents=True)
+        for directory in (self.app.CONFIG, self.app.STATE, self.app.CACHE,
+                          self.app.RUNTIME, self.app.RUNTIME_DATA):
+            directory.mkdir(parents=True, exist_ok=True)
+        (self.app.RUNTIME_DATA / "unrelated.txt").write_text("keep runtime data")
+        self.app.relocate_links = lambda stage: None
+        self.app.editor_env = lambda runtime: dict(os.environ, RENORM_DATA=str(runtime))
+        self.app.editor_check = lambda *args, **kwargs: None
         self.catalog = renorm_config.Catalog(ROOT)
-        config = self.catalog.default_config()
-        config["features"] = {name: False for name in config["features"]}
-        config["languages"] = {name: {role: False for role in roles}
-                               for name, roles in config["languages"].items()}
-        config["dependencies"]["providers"]["typst"] = "private"
+        self.config = self.catalog.default_config()
+        renorm_config.save(self.app, self.config)
+        self.unpacks = []
+        self.editor_calls = []
+
+        def unpack(deps, name, target, archive_path=None):
+            self.unpacks.append(name)
+            target.mkdir()
+            write_tool(target / deps.release_entry(name), f"{name} 1.0")
+            (target / "LICENSE").write_text("fixture license")
+            return target
+
+        def check(deps, name, path, env=None):
+            return f"{name} 1.0", ""
+
+        patches = [
+            patch.object(renorm_deps.Dependencies, "unpack", new=unpack),
+            patch.object(renorm_deps.Dependencies, "check", new=check),
+            patch.object(maintenance, "activity", side_effect=lambda app: inactive()),
+            patch.object(installer, "host", SimpleNamespace(DARWIN=False, LINUX=True)),
+        ]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+
+    def save_config(self, config):
         renorm_config.save(self.app, config)
         self.config = config
 
-    def options(self, **overrides):
-        values = dict(
-            config_data=json.loads(json.dumps(self.config)), update=False, local=False,
-            dry_run=False, mode=None, dep=[], dependency_mode=None, preset=None,
-            feature=[], language=[], component=[], archives=None,
-            prune_unused_private=False, manager_apply=False, yes=True, pilot=True,
-        )
-        values.update(overrides)
-        return SimpleNamespace(**values)
+    def seed_release(self, name, version=None):
+        root = renorm_private.expected_location(
+            self.app, name, renorm_private.BACKEND_RELEASE)
+        write_tool(root / name, version or f"{name} 1.0")
+        (root / "LICENSE").write_text("fixture license")
+        records = renorm_private.load(self.app)
+        record = renorm_private.capture(
+            self.app, name, renorm_private.BACKEND_RELEASE, root,
+            version=version or f"{name} 1.0")
+        renorm_private.save(self.app, renorm_private.set_record(records, name, record))
+        return root
 
-    def run_install(self, config, remove=()):
-        deps = renorm_deps.Dependencies(self.app)
-        selected = {"typst": self.app.RUNTIME_DATA / "tools/typst/typst"}
-        actions = {"typst": ("private", None)} if "typst" not in remove else {}
+    def install_plan(self, names, **kwargs):
+        return maintenance.plan_package_install(self.app, names, **kwargs)
 
-        def unpack(_deps, name, target, archive_path=None):
-            fake_tool(target / _deps.release_entry(name))
-            return target / _deps.release_entry(name)
+    def repair_plan(self, names, **kwargs):
+        return maintenance.plan_package_repair(self.app, names, **kwargs)
 
-        def plan(options, refresh=()):
-            options.plan_selected = {"typst": "tools/typst/typst"} if actions else {}
-            options.plan_paths = dict(options.plan_selected)
-            options.plan_actions = {name: method for name, (method, _) in actions.items()}
-            options.plan_blockers = []
-            options.plan_bindings = {}
-            options.plan_binding_changes = []
-            options.plan_providers = {"typst": "private"} if actions else {}
-            options.plan_deployment = {}
-            options.plan_clangd = None
-            options.plan_execution = None
-            return deps, selected if actions else {}, actions, {"providers": {"typst": "private"}}
+    def uninstall_plan(self, name):
+        return maintenance.plan_package_uninstall(self.app, name)
 
-        with patch.object(self.app, "manifest", return_value={}), \
-                patch.object(self.app, "dependency_plan", side_effect=plan), \
-                patch.object(renorm_deps.Dependencies, "unpack", unpack), \
-                patch("renorm_deployment.inspect", return_value={
-                    "root": str(ROOT), "owner": "checkout", "artifact": None,
-                    "artifact_id": None, "registered": False}), \
-                patch("renorm_deployment.check_install"), \
-                patch("renorm_deployment.revision_info", return_value={
-                    "revision": "test", "version": "test", "summary": "test",
-                    "dirty": False, "provenance": "checkout"}), \
-                patch.object(self.app, "install_shell_hooks", lambda rollback, current=None: []):
-            with redirect_stdout(io.StringIO()):
-                self.app.install(self.options(config_data=config))
+    def apply(self, plan):
+        with redirect_stdout(io.StringIO()):
+            return maintenance.apply_package_plan(self.app, plan)
 
-    def test_install_writes_record_not_separate_intent_or_proof(self):
-        self.run_install(self.config)
-        state = renorm_private.health(self.app, "typst")
-        self.assertEqual(state["status"], renorm_private.HEALTHY, state)
-        self.assertEqual(state["version"], "typst 0.15.1")
-        record = renorm_private.record(self.app, "typst")
-        self.assertEqual(record["backend"], renorm_private.BACKEND_RELEASE)
-        self.assertEqual(record["pin"], renorm_private.current_pin(
-            self.app, "typst", renorm_private.BACKEND_RELEASE))
-        self.assertNotIn("provider", record)
-        self.assertNotIn("features", record)
-        self.assertNotIn("plan", record)
-        self.assertIn("content", record)
-        self.assertNotIn("files", record)
-        self.assertFalse((self.app.RUNTIME_DATA / "tools/typst/.renorm-managed.json").exists())
-        self.assertFalse((self.app.RUNTIME_DATA / "dependencies.json").exists())
-        self.assertFalse((self.app.RUNTIME_DATA / "commands").exists())
-        self.assertFalse((self.app.RUNTIME_DATA / "mason-selected.txt").exists())
-        self.assertFalse((self.app.STATE / "dependencies.json").exists())
-        self.assertFalse((self.app.STATE / "execution-plan.json").exists())
-        self.assertFalse((self.app.STATE / "validation").exists())
+    def assert_no_transaction(self):
+        self.assertFalse(installer.transaction_pending(self.app))
+        self.assertEqual([path.name for path in self.app.DATA.iterdir()
+                          if path.name.startswith(installer.ROOT_PREFIX)], [])
 
-    def test_record_health_survives_provider_switch_to_shared(self):
-        self.run_install(self.config)
-        before = renorm_private.health(self.app, "typst")
-        self.config["dependencies"]["providers"]["typst"] = "shared"
-        renorm_config.save(self.app, self.config)
-        self.assertEqual(renorm_private.health(self.app, "typst"), before)
-        # Running the installer without a private action does not rewrite or
-        # drop the independent recorded Private installation.
-        self.run_install(self.config, remove=("typst",))
-        self.assertEqual(renorm_private.health(self.app, "typst"), before)
-
-    def test_record_removed_only_by_explicit_maintenance(self):
-        self.run_install(self.config)
-        deps = renorm_deps.Dependencies(self.app)
-        options = SimpleNamespace(
-            config_data=json.loads(json.dumps(self.config)), update=False, local=False,
-            dry_run=False, mode=None, dep=[], dependency_mode=None, preset=None,
-            feature=[], language=[], component=[], archives=None,
-            prune_unused_private=False, manager_apply=False, yes=True, pilot=True,
-            removed_private_names=["typst"])
-        with patch.object(self.app, "manifest", return_value={}), \
-                patch.object(self.app, "dependency_plan", return_value=(
-                    deps, {}, {}, {"providers": {"typst": "shared"}})), \
-                patch("renorm_deployment.inspect", return_value={
-                    "root": str(ROOT), "owner": "checkout", "artifact": None,
-                    "artifact_id": None, "registered": False}), \
-                patch("renorm_deployment.check_install"), \
-                patch("renorm_deployment.revision_info", return_value={
-                    "revision": "test", "version": "test", "summary": "test",
-                    "dirty": False, "provenance": "checkout"}), \
-                patch.object(self.app, "install_shell_hooks", lambda rollback, current=None: []), \
-                redirect_stdout(io.StringIO()):
-            self.app.install(options)
-        self.assertFalse(renorm_private.has_record(self.app, "typst"))
-        self.assertEqual(renorm_private.health(self.app, "typst")["status"],
-                         renorm_private.RESIDUAL)
-
-    def test_repair_plan_is_independent_of_shared_provider(self):
-        self.run_install(self.config)
+    def test_install_requires_missing_record_and_overwrites_residual_directory(self):
         config = json.loads(json.dumps(self.config))
         config["dependencies"]["providers"]["typst"] = "shared"
-        renorm_config.save(self.app, config)
-        entry = self.app.RUNTIME_DATA / "tools/typst/typst"
-        entry.write_text("#!/bin/sh\nprintf '%s\\n' 'changed'\n")
-        deps = renorm_deps.Dependencies(self.app)
-        selected = {"typst": self.app.RUNTIME_DATA / "tools/typst/typst"}
-
-        def plan(options, refresh=()):
-            options.plan_selected = {"typst": "tools/typst/typst"}
-            options.plan_paths = dict(options.plan_selected)
-            options.plan_actions = {"typst": "private"}
-            options.plan_blockers = []
-            options.plan_bindings = {}
-            options.plan_binding_changes = []
-            options.plan_providers = {"typst": "private"}
-            options.plan_clangd = None
-            return deps, selected, {"typst": ("private", None)}, {"providers": {"typst": "shared"}}
-
-        with patch.object(self.app, "dependency_plan", side_effect=plan), \
-                patch.object(maintenance, "activity", return_value={
-                    "status": "inactive", "sessions": [], "terminals": [],
-                    "workspaces": [], "unknown": False}), \
-                patch.object(self.app, "install_shell_hooks", lambda rollback, current=None: []):
-            plan_result = maintenance.plan_package_repair(
-                self.app, ["typst"], config=config)
-        self.assertFalse(plan_result["errors"], plan_result)
-        self.assertEqual([item["action"] for item in plan_result["items"]],
-                         ["private-redeploy"])
-        self.assertEqual(plan_result["refresh_private"], [])
-        self.assertEqual(renorm_config.load(self.app, self.catalog)["dependencies"]["providers"]["typst"],
-                         "shared")
-        self.assertEqual(renorm_private.health(self.app, "typst")["reason"], "corrupt")
-
-
-    def test_uninstall_plan_targets_recorded_private_copy_with_shared_provider(self):
-        self.run_install(self.config)
-        config = json.loads(json.dumps(self.config))
-        config["dependencies"]["providers"]["typst"] = "shared"
-        renorm_config.save(self.app, config)
-        report = maintenance.inventory(self.app, config)
-        record = report["by_name"]["typst"]
-        candidate = next(item for item in record["candidates"]
-                         if item["source"] == "private")
-        installation = maintenance.package_installation(candidate)
-        deps = renorm_deps.Dependencies(self.app)
-        selected = {}
-
-        def plan(options, refresh=()):
-            options.plan_selected = {}
-            options.plan_paths = {}
-            options.plan_actions = {}
-            options.plan_blockers = []
-            options.plan_bindings = {}
-            options.plan_binding_changes = []
-            options.plan_providers = {}
-            options.plan_clangd = None
-            return deps, selected, {}, {"providers": {"typst": "shared"}}
-
-        extra = self.app.RUNTIME_DATA / "tools/typst/extra-user-file"
-        extra.write_text("inside dedicated directory")
-        record_before = renorm_private.record_path(self.app).read_bytes()
-        with patch.object(self.app, "dependency_plan", side_effect=plan), \
-                patch.object(maintenance, "activity", return_value={
-                    "status": "inactive", "sessions": [], "terminals": [],
-                    "workspaces": [], "unknown": False}), \
-                patch.object(self.app, "manifest", return_value={
-                    "application_owner": "checkout", "links": {}}), \
-                patch("renorm_deployment.inspect", return_value={
-                    "root": str(ROOT), "owner": "checkout", "artifact": None,
-                    "artifact_id": None, "registered": False}), \
-                patch("renorm_deployment.check_install"), \
-                patch("renorm_deployment.revision_info", return_value={
-                    "revision": "test", "version": "test", "summary": "test",
-                    "dirty": False, "provenance": "checkout"}), \
-                patch.object(self.app, "install_shell_hooks", lambda rollback, current=None: []):
-            plan_result = maintenance.plan_package_uninstall(
-                self.app, "typst", config=config, installation=installation)
-            self.assertFalse(plan_result["errors"], plan_result)
-            self.assertEqual(plan_result["action"], "remove-installation")
-            self.assertEqual([item["kind"] for item in plan_result["remove"]], ["private"])
-            self.assertEqual(renorm_private.health(self.app, "typst")["reason"], "corrupt")
-            maintenance.apply_package_uninstall(self.app, plan_result)
-        self.assertFalse((self.app.RUNTIME_DATA / "tools/typst").exists())
-        self.assertFalse((self.app.RUNTIME_DATA / "tools/typst/extra-user-file").exists())
-        self.assertFalse(renorm_private.has_record(self.app, "typst"))
-        self.assertNotEqual(renorm_private.record_path(self.app).read_bytes(), record_before)
-
-
-    def test_pending_record_is_never_automatically_repaired(self):
-        if os.geteuid() == 0:
-            self.skipTest("root can read chmod 0 paths")
-        self.run_install(self.config)
-        root = self.app.RUNTIME_DATA / "tools/typst"
-        root.chmod(0)
-        self.addCleanup(root.chmod, 0o755)
-        record_before = renorm_private.record_path(self.app).read_bytes()
-        with patch.object(maintenance, "activity", return_value={
-                "status": "inactive", "sessions": [], "terminals": [],
-                "workspaces": [], "unknown": False}):
-            result = maintenance.plan_package_repair(
-                self.app, ["typst"], config=self.config)
-        self.assertEqual(result["items"], [])
-        self.assertTrue(any("cannot be verified right now" in item
-                            for item in result["errors"]), result)
-        self.assertEqual(renorm_private.record_path(self.app).read_bytes(), record_before)
-        self.assertEqual(renorm_private.health(self.app, "typst")["status"],
-                         renorm_private.PENDING)
-
-
-    def test_install_and_repair_overwrite_dedicated_directory_residual_and_mismatch(self):
+        self.save_config(config)
+        config_before = renorm_config.snapshot(self.app)
         root = renorm_private.expected_location(
             self.app, "typst", renorm_private.BACKEND_RELEASE)
         root.mkdir(parents=True)
-        (root / "residual-extra").write_text("unrecorded residue")
+        (root / "residual").write_text("unrecorded content")
         (root / "typst").write_text("#!/bin/sh\nexit 1\n")
-        (root / "typst").chmod(0o755)
         self.assertEqual(renorm_private.health(self.app, "typst")["status"],
                          renorm_private.RESIDUAL)
-        self.run_install(self.config)
-        self.assertEqual(renorm_private.health(self.app, "typst")["status"],
-                         renorm_private.HEALTHY)
-        self.assertFalse((root / "residual-extra").exists())
-        self.assertTrue(renorm_private.has_record(self.app, "typst"))
-        # A recorded but content-mismatched directory is also replaceable.
-        (root / "extra-after-record").write_text("changed content")
+        plan = self.install_plan(["typst"])
+        self.assertEqual(plan["kind"], "install")
+        self.assertEqual(plan["blockers"], [])
+        item = next(item for item in plan["items"] if item["name"] == "typst")
+        self.assertEqual(item["action"], "install")
+        self.assertEqual(item["provider"], "private")
+        self.assertFalse(item["additional"])
+        self.assertEqual(plan["additional"], [])
+        self.assertIn("Installation plan: install typst", installer.format_plan(plan))
+        self.apply(plan)
+        state = renorm_private.health(self.app, "typst")
+        self.assertEqual(state["status"], renorm_private.HEALTHY, state)
+        self.assertEqual(state["version"], "typst 1.0")
+        self.assertTrue((root / "typst").is_file())
+        self.assertFalse((root / "residual").exists())
+        self.assertEqual((self.app.RUNTIME_DATA / "unrelated.txt").read_text(),
+                         "keep runtime data")
+        self.assertEqual(renorm_config.snapshot(self.app), config_before)
+        self.assert_no_transaction()
+        # Healthy or broken records are never overwritten by Install.
+        healthy = self.install_plan(["typst"])
+        self.assertTrue(any("already installed" in blocker for blocker in healthy["blockers"]))
+        with self.assertRaisesRegex(RuntimeError, "already installed|blocked"):
+            self.apply(healthy)
+        (root / "extra").write_text("changed")
         self.assertEqual(renorm_private.health(self.app, "typst")["reason"], "corrupt")
-        self.run_install(self.config)
+        before_record = renorm_private.record_path(self.app).read_bytes()
+        broken = self.install_plan(["typst"])
+        self.assertTrue(any("use Repair" in blocker for blocker in broken["blockers"]))
+        with self.assertRaises(RuntimeError):
+            self.apply(broken)
+        self.assertEqual(renorm_private.record_path(self.app).read_bytes(), before_record)
+        self.assertTrue((root / "extra").exists())
+        self.assertEqual(renorm_config.snapshot(self.app), config_before)
+
+    def test_repair_only_broken_records_and_replaces_whole_dedicated_directory(self):
+        config = json.loads(json.dumps(self.config))
+        config["dependencies"]["providers"]["typst"] = "shared"
+        self.save_config(config)
+        config_before = renorm_config.snapshot(self.app)
+        no_record = self.repair_plan(["typst"])
+        self.assertTrue(any("no recorded Private installation" in blocker
+                            for blocker in no_record["blockers"]))
+        with self.assertRaises(RuntimeError):
+            self.apply(no_record)
+        root = self.seed_release("typst")
+        healthy = self.repair_plan(["typst"])
+        self.assertTrue(any("healthy; no Repair" in blocker
+                            for blocker in healthy["blockers"]))
+        with self.assertRaises(RuntimeError):
+            self.apply(healthy)
+        (root / "typst").write_text("#!/bin/sh\nexit 1\n")
+        (root / "extra").write_text("unexpected")
+        self.assertEqual(renorm_private.health(self.app, "typst")["reason"], "corrupt")
+        plan = self.repair_plan(["typst"])
+        self.assertEqual(plan["blockers"], [])
+        item = next(item for item in plan["items"] if item["name"] == "typst")
+        self.assertEqual(item["action"], "repair")
+        self.assertEqual(item["provider"], "private")
+        self.assertEqual(renorm_private.record(self.app, "typst")["version"], "typst 1.0")
+        self.assertIn("repair typst", installer.format_plan(plan))
+        self.apply(plan)
+        state = renorm_private.health(self.app, "typst")
+        self.assertEqual(state["status"], renorm_private.HEALTHY, state)
+        self.assertTrue((root / "typst").is_file())
+        self.assertFalse((root / "extra").exists())
+        self.assertEqual(renorm_config.snapshot(self.app), config_before)
+        self.assert_no_transaction()
+        # Missing dedicated directory on a recorded package is repairable.
+        import shutil
+        shutil.rmtree(root)
+        self.assertEqual(renorm_private.health(self.app, "typst")["reason"], "missing")
+        missing = self.repair_plan(["typst"])
+        self.assertEqual(missing["blockers"], [])
+        self.apply(missing)
         self.assertEqual(renorm_private.health(self.app, "typst")["status"],
                          renorm_private.HEALTHY)
-        self.assertFalse((root / "extra-after-record").exists())
-        self.assertTrue(renorm_private.has_record(self.app, "typst"))
 
-    def test_overall_uninstall_removes_unrecorded_private_mason_without_blocking(self):
-        import renorm_deployment
-        packages = self.app.RUNTIME_DATA / "mason/packages"
-        manual = packages / "manual-mason"
-        manual.mkdir(parents=True)
-        (manual / "manual").write_text("#!/bin/sh\nexit 0\n")
-        (manual / "manual").chmod(0o755)
-        self.app.DATA.mkdir(parents=True, exist_ok=True)
-        sockets = self.base / "run/sockets"
-        sockets.mkdir(parents=True)
-        with patch.object(maintenance, "_check_uninstall_roots", return_value=sockets), \
-                patch.object(self.app, "manifest", return_value={}), \
-                patch.object(self.app, "paths", return_value={}), \
-                patch.object(self.app, "owned_link", return_value=False), \
-                patch("renorm_deployment.inspect", return_value={
-                    "root": str(ROOT), "owner": "checkout", "artifact": None,
-                    "artifact_id": None, "registered": False}), \
-                patch.object(renorm_managed, "application_cleanup_report", return_value=[]), \
-                patch.object(maintenance, "_clean_recovery_allows_directory",
-                             return_value=True), \
-                patch.object(maintenance, "activity", return_value={
-                    "status": "inactive", "sessions": [], "terminals": [],
-                    "workspaces": [], "unknown": False}):
-            plan = maintenance.plan_uninstall(self.app)
-            self.assertEqual(plan["blockers"], [])
-            self.assertNotIn("manual_mason", plan)
-            self.assertNotIn("private", plan)
-            self.assertIn(str(self.app.DATA), {item["path"] for item in plan["items"]})
-            maintenance.apply_uninstall(self.app, plan)
-        self.assertFalse(manual.exists())
-        self.assertFalse(self.app.RUNTIME_DATA.exists())
+    def test_repair_failure_preserves_previous_installation_and_records(self):
+        root = self.seed_release("typst")
+        (root / "typst").write_text("#!/bin/sh\nexit 1\n")
+        (root / "extra").write_text("previous broken evidence")
+        self.seed_release("zellij")
+        unrelated_before = renorm_private.record(self.app, "zellij")
+        record_before = renorm_private.record_path(self.app).read_bytes()
+        config_before = renorm_config.snapshot(self.app)
+        plan = self.repair_plan(["typst"])
+        self.assertEqual(plan["blockers"], [])
+        with patch.object(renorm_deps.Dependencies, "check",
+                          new=lambda deps, name, path, env=None: ("typst", "invalid content")):
+            with self.assertRaisesRegex(installer.InstallError, "invalid content"):
+                self.apply(plan)
+        self.assertEqual(renorm_private.record_path(self.app).read_bytes(), record_before)
+        self.assertEqual(renorm_private.record(self.app, "zellij"), unrelated_before)
+        self.assertEqual((root / "typst").read_text(), "#!/bin/sh\nexit 1\n")
+        self.assertEqual((root / "extra").read_text(), "previous broken evidence")
+        self.assertEqual(renorm_config.snapshot(self.app), config_before)
+        self.assert_no_transaction()
+        # Apply failure after the runtime swap restores the prior runtime and record.
+        plan = self.repair_plan(["typst"])
+        records_path = renorm_private.record_path(self.app)
+        original = installer._atomic_write
 
+        def fail(path, data, mode, *, temporary=None):
+            if Path(path) == records_path:
+                raise installer.InstallError("injected record write failure")
+            return original(path, data, mode, temporary=temporary)
+
+        with patch.object(installer, "_atomic_write", side_effect=fail), \
+                patch.object(renorm_deps.Dependencies, "check",
+                             new=lambda deps, name, path, env=None: ("typst 2.0", "")):
+            with self.assertRaisesRegex(installer.InstallError, "injected record write failure"):
+                self.apply(plan)
+        self.assertEqual(renorm_private.record_path(self.app).read_bytes(), record_before)
+        self.assertEqual((root / "typst").read_text(), "#!/bin/sh\nexit 1\n")
+        self.assertEqual((root / "extra").read_text(), "previous broken evidence")
+        self.assertEqual((self.app.RUNTIME_DATA / "unrelated.txt").read_text(),
+                         "keep runtime data")
+        self.assert_no_transaction()
+
+    def test_pending_installations_are_never_automatically_changed(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read chmod 0 paths")
+        root = self.seed_release("typst")
+        root.chmod(0)
+        self.addCleanup(root.chmod, 0o755)
+        self.assertEqual(renorm_private.health(self.app, "typst")["status"],
+                         renorm_private.PENDING)
+        record_before = renorm_private.record_path(self.app).read_bytes()
+        for plan in (self.install_plan(["typst"]), self.repair_plan(["typst"]),
+                     self.uninstall_plan("typst")):
+            self.assertTrue(any("cannot be verified right now" in blocker
+                                for blocker in plan["blockers"]), plan)
+            with self.assertRaises(RuntimeError):
+                self.apply(plan)
+        self.assertEqual(renorm_private.record_path(self.app).read_bytes(), record_before)
+        self.assertTrue(root.is_dir())
+        self.assert_no_transaction()
+
+    def test_uninstall_deletes_complete_target_directory_without_cascade(self):
+        typst = self.seed_release("typst")
+        zellij = self.seed_release("zellij")
+        config = json.loads(json.dumps(self.config))
+        config["dependencies"]["providers"]["typst"] = "shared"
+        config["features"][next(iter(config["features"]))] = False
+        self.save_config(config)
+        config_before = renorm_config.snapshot(self.app)
+        (typst / "extra").write_text("extra inside owned directory")
+        (typst / "typst").write_text("changed content")
+        zellij_record = renorm_private.record(self.app, "zellij")
+        plan = self.uninstall_plan("typst")
+        self.assertEqual(plan["action"], "remove-installation")
+        self.assertEqual(plan["blockers"], [])
+        self.assertEqual(plan["errors"], [])
+        self.assertEqual(plan["remove"][0]["path"], str(typst))
+        self.assertTrue(plan["remove"][0]["complete_directory"])
+        text = installer.format_plan(plan)
+        self.assertIn("Uninstall Private installation: typst", text)
+        self.assertIn("Entire dedicated installation directory", text)
+        self.apply(plan)
+        self.assertFalse(typst.exists())
+        self.assertFalse(renorm_private.has_record(self.app, "typst"))
+        self.assertTrue(zellij.is_dir())
+        self.assertEqual(renorm_private.record(self.app, "zellij"), zellij_record)
+        self.assertEqual(renorm_private.health(self.app, "zellij")["status"],
+                         renorm_private.HEALTHY)
+        self.assertEqual((self.app.RUNTIME_DATA / "unrelated.txt").read_text(),
+                         "keep runtime data")
+        self.assertEqual(renorm_config.snapshot(self.app), config_before)
+        self.assert_no_transaction()
+
+    def test_uninstall_accepts_residual_and_refuses_unsafe_or_external_targets(self):
+        root = renorm_private.expected_location(
+            self.app, "typst", renorm_private.BACKEND_RELEASE)
+        root.mkdir(parents=True)
+        (root / "residual").write_text("unrecorded")
+        plan = self.uninstall_plan("typst")
+        self.assertEqual(plan["action"], "remove-residual")
+        self.assertEqual(plan["blockers"], [])
+        records_before = renorm_private.record_path(self.app).read_bytes() \
+            if renorm_private.record_path(self.app).exists() else None
+        self.apply(plan)
+        self.assertFalse(root.exists())
+        if records_before is not None:
+            self.assertEqual(renorm_private.record_path(self.app).read_bytes(), records_before)
+        # External Shared-only package cannot be removed.
+        external = write_tool(self.base / "shared/git", "git 2.50.0")
+        external_before = external.read_bytes()
+        shared = self.uninstall_plan("git")
+        self.assertTrue(any("no Private installation backend" in error
+                            for error in shared["errors"]), shared)
+        with self.assertRaises(RuntimeError):
+            self.apply(shared)
+        self.assertEqual(external.read_bytes(), external_before)
+        # A symlinked dedicated directory escapes the boundary and is refused.
+        unsafe_parent = self.app.RUNTIME_DATA / "tools"
+        unsafe_parent.mkdir(parents=True, exist_ok=True)
+        outside = self.base / "outside-user-dir"
+        outside.mkdir()
+        (outside / "precious.txt").write_text("user data")
+        target = unsafe_parent / "typst"
+        target.symlink_to(outside, target_is_directory=True)
+        blocked = self.uninstall_plan("typst")
+        self.assertTrue(any("unsafe dedicated installation path" in blocker
+                            for blocker in blocked["blockers"]), blocked)
+        with self.assertRaises(RuntimeError):
+            self.apply(blocked)
+        self.assertTrue((outside / "precious.txt").is_file())
+        self.assertTrue(target.is_symlink())
+        # Recorded location must be the exact dedicated directory.
+        target.unlink()
+        root.mkdir(parents=True, exist_ok=True)
+        write_tool(root / "typst")
+        record = renorm_private.capture(
+            self.app, "typst", renorm_private.BACKEND_RELEASE, root, version="typst 1.0")
+        record["location"] = str(outside)
+        renorm_private.save(
+            self.app, renorm_private.set_record(renorm_private.load(self.app), "typst",
+                                                record))
+        escaped = self.uninstall_plan("typst")
+        self.assertTrue(escaped["blockers"] or escaped["errors"], escaped)
+        self.assertTrue((outside / "precious.txt").is_file())
+
+    def test_install_repair_uninstall_are_blocked_by_any_activity_before_writes(self):
+        root = self.seed_release("zellij")
+        (root / "extra").write_text("broken")
+        for kind, make_plan, args in (
+            ("install", self.install_plan, (["typst"],)),
+            ("repair", self.repair_plan, (["zellij"],)),
+            ("uninstall", self.uninstall_plan, ("zellij",)),
+        ):
+            with patch.object(maintenance, "activity", return_value=active()):
+                plan = make_plan(*args)
+                self.assertTrue(any("Close running RenormTerm work" in blocker
+                                    for blocker in plan["blockers"]), (kind, plan))
+                with patch.object(installer, "_begin",
+                                  side_effect=AssertionError("transaction started")):
+                    with self.assertRaises((RuntimeError, installer.InstallError, renorm_manager.PlanChanged)):
+                        self.apply(plan)
+        self.assertTrue(root.is_dir())
+        self.assertFalse((self.app.RUNTIME_DATA / "tools/typst").exists())
+        self.assert_no_transaction()
+
+    def test_reviewed_plan_is_revalidated_before_commit(self):
+        first = self.install_plan(["typst"])
+        second = self.install_plan(["typst"])
+        self.apply(first)
+        root = renorm_private.expected_location(
+            self.app, "typst", renorm_private.BACKEND_RELEASE)
+        snapshot = (root / "typst").read_bytes()
+        with self.assertRaises(renorm_manager.PlanChanged):
+            self.apply(second)
+        self.assertEqual((root / "typst").read_bytes(), snapshot)
+        # Manager apply_request also rejects stale reviewed expect digests.
+        config = json.loads(json.dumps(self.config))
+        (root / "extra").write_text("broken")
+        plan = maintenance.plan_package_repair(self.app, ["typst"])
+        value = {"version": renorm_manager.PLAN_VERSION, "kind": "repair",
+                 "request": {"kind": "repair", "names": ["typst"]},
+                 "expect": renorm_install_digest(plan)}
+        self.assertEqual(renorm_manager.apply_request(self.app, value), None)
+        self.assertEqual(renorm_private.health(self.app, "typst")["status"],
+                         renorm_private.HEALTHY)
+        with self.assertRaises(renorm_manager.PlanChanged):
+            renorm_manager.apply_request(self.app, value)
+
+    def test_cli_review_data_lists_complete_plan_and_warnings(self):
+        self.seed_release("zellij")
+        config = json.loads(json.dumps(self.config))
+        config["dependencies"]["providers"]["zellij"] = "private"
+        self.save_config(config)
+
+        def resolve(deps, name, config=None, *, policy=None, probe=True,
+                    recheck=False, exclude=None):
+            provider = policy or deps.configured_policy(config, name)
+            target = self.app.RUNTIME_DATA / "tools" / name / name
+            if name == "zellij" and provider == "private":
+                if exclude is not None and exclude(name, target):
+                    return {"name": name, "provider": provider, "target": None,
+                            "result": None, "status": "uninstalled",
+                            "error": "removed", "installable": True,
+                            "candidates": [], "alternative": None}
+                return {"name": name, "provider": provider, "target": target,
+                        "result": {"ok": True, "version": "zellij 0.46.1"},
+                        "status": "compatible", "error": "", "installable": True,
+                        "candidates": [], "alternative": None}
+            return {"name": name, "provider": provider, "target": self.base / "shared" / name,
+                    "result": {"ok": True, "version": "ok"}, "status": "compatible",
+                    "error": "", "installable": False, "candidates": [], "alternative": None}
+
+        with patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                          side_effect=resolve):
+            plan = self.uninstall_plan("zellij")
+        self.assertEqual(plan["blockers"], [])
+        warnings = {item["code"]: item for item in plan["warnings"]}
+        self.assertIn("core-breaks-selected", warnings)
+        self.assertEqual(warnings["core-breaks-selected"]["severity"], "error")
+        self.assertIn("will not automatically switch", warnings["core-breaks-selected"]["message"])
+        text = installer.format_plan(plan)
+        self.assertIn("Warnings:", text)
+        self.assertIn("makes the configured private Provider unavailable", text)
+        self.assertIn("will not automatically switch", text)
+        # Still-available selected Provider produces no startup warning.
+        config = json.loads(json.dumps(config))
+        config["dependencies"]["providers"]["zellij"] = "shared"
+        self.save_config(config)
+        with patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                          side_effect=resolve):
+            shared_plan = self.uninstall_plan("zellij")
+        self.assertFalse(any(item["code"].startswith("core-")
+                             for item in shared_plan["warnings"]))
+        self.assertTrue(any("remains available" in note for note in shared_plan["notes"]))
+        shared_text = installer.format_plan(shared_plan)
+        self.assertIn("remains available", shared_text)
+        # Already unavailable before removal is stated factually, not blamed on removal.
+        config = json.loads(json.dumps(config))
+        config["dependencies"]["providers"]["zellij"] = "private"
+        self.save_config(config)
+
+        def unavailable(deps, name, config=None, *, policy=None, probe=True,
+                        recheck=False, exclude=None):
+            if name == "zellij":
+                return {"name": name, "provider": "private", "target": None,
+                        "result": None, "status": "uninstalled", "error": "missing",
+                        "installable": True, "candidates": [], "alternative": None}
+            return resolve(deps, name, config, policy=policy, probe=probe,
+                           recheck=recheck, exclude=exclude)
+
+        with patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                          side_effect=unavailable):
+            already = self.uninstall_plan("zellij")
+        warning = next(item for item in already["warnings"]
+                       if item["code"] == "core-already-unavailable")
+        self.assertEqual(warning["severity"], "warning")
+        self.assertIn("already unavailable before this removal", warning["message"])
+        self.assertNotIn("makes the configured", warning["message"])
+        self.assertIn("already unavailable before this removal", installer.format_plan(already))
+
+    def test_mason_install_repair_uninstall_use_directory_ownership(self):
+        name = "ruff"
+
+        def editor_check(stage, mason_names=None, nvim=None, **kwargs):
+            self.editor_calls.append((str(stage), list(mason_names or []), nvim))
+            for package_name in mason_names or []:
+                package = stage / "mason/packages" / package_name
+                package.mkdir(parents=True, exist_ok=True)
+                executable = stage / "mason/bin" / self.catalog.mason[package_name]["executable"]
+                executable.parent.mkdir(parents=True, exist_ok=True)
+                write_tool(package / self.catalog.mason[package_name]["executable"],
+                           "ruff 0.17.7")
+                (package / "mason-receipt.json").write_text(json.dumps({
+                    "source": {"id": f"pkg:github/astral-sh/ruff@{self.catalog.mason[package_name].get('version', '0.17.7')}"}}))
+                # Receipt version must match the current pin from deps/mason.txt.
+                pin = next(line.split("@", 1)[1] for line in
+                           (ROOT / "deps/mason.txt").read_text().splitlines()
+                           if line.startswith(package_name + "@"))
+                (package / "mason-receipt.json").write_text(json.dumps({
+                    "source": {"id": f"pkg:github/astral-sh/{package_name}@{pin}"}}))
+                if executable.is_symlink() or executable.exists():
+                    executable.unlink()
+                executable.symlink_to(f"../packages/{package_name}/"
+                                      f"{self.catalog.mason[package_name]['executable']}")
+
+        self.app.editor_check = editor_check
+        config = json.loads(json.dumps(self.config))
+        config["dependencies"]["providers"][name] = "shared"
+        self.save_config(config)
+        config_before = renorm_config.snapshot(self.app)
+        plan = self.install_plan([name])
+        self.assertEqual(plan["blockers"], [])
+        self.assertEqual(next(item for item in plan["items"] if item["name"] == name)["action"],
+                         "install")
+        self.apply(plan)
+        self.assertEqual(renorm_private.health(self.app, name)["status"],
+                         renorm_private.HEALTHY)
+        self.assertTrue(self.editor_calls)
+        package = renorm_private.expected_location(
+            self.app, name, renorm_private.BACKEND_MASON)
+        entry = self.app.RUNTIME_DATA / "mason/bin" / self.catalog.mason[name]["executable"]
+        self.assertTrue(entry.is_file())
+        self.assertTrue(entry.is_symlink())
+        self.assertEqual(renorm_config.snapshot(self.app), config_before)
+        # Broken recorded content is Repair-only; replacement removes extra files.
+        (package / "extra").write_text("extra")
+        (package / self.catalog.mason[name]["executable"]).write_text("#!/bin/sh\nexit 1\n")
+        blocked = self.install_plan([name])
+        self.assertTrue(blocked["blockers"])
+        repair = self.repair_plan([name])
+        self.assertEqual(repair["blockers"], [])
+        self.apply(repair)
+        self.assertEqual(renorm_private.health(self.app, name)["status"],
+                         renorm_private.HEALTHY)
+        self.assertFalse((package / "extra").exists())
+        # Uninstall removes package directory, bin entry and record without cascade.
+        uninstall = self.uninstall_plan(name)
+        self.assertEqual(uninstall["blockers"], [])
+        self.apply(uninstall)
+        self.assertFalse(package.exists())
+        self.assertFalse(entry.exists() or entry.is_symlink())
+        self.assertFalse(renorm_private.has_record(self.app, name))
+        self.assertEqual(renorm_config.snapshot(self.app), config_before)
+
+
+def renorm_install_digest(plan):
+    return installer.plan_fingerprint(plan)
 
 
 if __name__ == "__main__":

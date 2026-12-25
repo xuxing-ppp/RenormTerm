@@ -6,11 +6,10 @@ pane, validating a reviewed plan, and applying it through the same service
 layer as the CLI.
 """
 
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager
 import difflib
 import fcntl
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -21,11 +20,11 @@ import subprocess as sp
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
 
 import renorm_config
 import renorm_deployment
 import renorm_deps
+import renorm_install
 import renorm_maintenance
 import renorm_title
 
@@ -396,24 +395,6 @@ def run_ui(app):
 # ---------------------------------------------------------------------------
 
 
-def config_install_options(app, config, dry_run, full_scan=True):
-    return SimpleNamespace(
-        config_data=json.loads(json.dumps(config)),
-        update=False, local=False, dry_run=dry_run, archives=None,
-        mode=None, dep=[], preset=None,
-        feature=[], language=[], component=[], pilot=False,
-        prune_unused_private=False,
-        full_scan=full_scan, manager_apply=True, excluded_packages=[],
-    )
-
-
-def capture_install(app, options):
-    output = io.StringIO()
-    with redirect_stdout(output), redirect_stderr(output):
-        renorm_maintenance.install(app, options)
-    return "\n".join(line.rstrip() for line in output.getvalue().splitlines()).strip()
-
-
 def _config_python(app, base, config):
     selection = config.get("python", {"mode": "auto", "path": None})
     if selection == (base or {}).get("python"):
@@ -458,14 +439,20 @@ def build_operation_plan(app, request):
         if not name:
             raise RuntimeError("Select a package to remove")
         return renorm_maintenance.plan_package_uninstall(
-            app, name, config=request.get("config"),
-            installation=request.get("installation"))
-    if kind == "repair":
+            app, name, installation=request.get("installation"))
+    if kind == "install":
         names = sorted(set(request.get("names") or []))
-        return renorm_maintenance.plan_package_repair(
-            app, names, config=request.get("config"),
-            install_missing=bool(request.get("install")),
-            activate=bool(request.get("activate")))
+        if not names:
+            raise RuntimeError("Select a package to install")
+        return renorm_maintenance.plan_package_install(app, names)
+    if kind == "repair":
+        if request.get("activate"):
+            raise RuntimeError("Separate activation was removed; close all workspaces "
+                               "and reopen to generate the global execution plan")
+        names = sorted(set(request.get("names") or []))
+        if not names:
+            raise RuntimeError("Select a package to repair")
+        return renorm_maintenance.plan_package_repair(app, names)
     if kind == "clean":
         paths = sorted(set(request.get("paths") or []))
         plan = renorm_maintenance.plan_clean(app)
@@ -474,9 +461,8 @@ def build_operation_plan(app, request):
 
 
 def plan_digest(plan):
-    if plan.get("kind") == "package-uninstall" and plan.get("installation") and plan.get("install_signature"):
-        return signature({key: value for key, value in plan.items()
-                          if key != "plan_output"})
+    if plan.get("kind") in ("install", "repair", "package-uninstall"):
+        return renorm_install.plan_fingerprint(plan)
     return signature(plan)
 
 
@@ -500,13 +486,9 @@ def apply_operation(app, request, plan):
     kind = request.get("kind")
     if kind == "relocation":
         raise RuntimeError("This dependency-management operation is not supported")
-    if kind == "package-uninstall":
-        renorm_maintenance.print_package_uninstall(plan)
-        renorm_maintenance.apply_package_uninstall(app, plan)
-        return
-    if kind == "repair":
-        renorm_maintenance.print_package_repair(plan)
-        renorm_maintenance.apply_package_repair(app, plan)
+    if kind in ("install", "repair", "package-uninstall"):
+        renorm_maintenance.print_package_plan(plan)
+        renorm_install.apply_package_plan(app, plan)
         return
     if kind == "clean":
         renorm_maintenance.apply_clean(app, plan)

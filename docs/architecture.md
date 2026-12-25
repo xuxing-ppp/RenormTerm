@@ -134,9 +134,8 @@ These records answer different questions and are deliberately separate:
   discarded with the obsolete Artifact. User history in the stable `HISTFILE`
   location is never touched by Application cleanup. Unknown files, symlinks,
   modified files and unverified ownership are reported and retained. Package
-  install, repair, Redeploy and activation use the package repair planner and
-  scoped runtime transaction; runtime reconciliation belongs to the
-  application lifecycle.
+  maintenance uses the shared reviewed Install/Repair/Uninstall transaction;
+  application runtime reconciliation belongs to the application lifecycle.
 
 ### Review, apply, transactions and recovery
 
@@ -179,20 +178,39 @@ maintenance lock recovers a provable interrupted transaction before the next
 modification, while ambiguous journal, target or backup evidence is preserved
 and reported; workspace startup refuses pending installation evidence.
 
-Package removal uses a journal and a token. Original paths are renamed into a
-backup area before installation or removal continues. Recovery runs at the
-start of a writing maintenance operation and restores a transaction only when
-its journal, token and backup identity prove that restoration is safe.
-Ambiguous evidence is retained and reported in Diagnostics rather than
-guessed at.
+Existing-installation Install, Repair and Uninstall reuse the same durable
+transaction. Their plans are revalidated under the maintenance lock and
+rejected as changed when configuration, records, target directory, activity or
+other plan facts drift after review. Install accepts only a target without a
+Private record, including a directory-owned residual, and overwrites that
+target's dedicated directory; it never replaces a recorded healthy, broken or
+pending installation or repairs another package. Repair accepts only a recorded
+broken target, preserves the installation record intent and overwrites that
+dedicated directory; failure restores or preserves the previous runtime,
+record and evidence. Pending installations are never changed automatically.
+Uninstall deletes only the named Private package's complete dedicated directory
+(including extra files and residual content), record and entry; it never
+cascades to other packages and never touches external Shared software, user
+projects or files outside the directory boundary. Symlinked or escaping
+dedicated paths are refused. None of the three operations changes Provider,
+Feature, component or Python configuration.
+
+Uninstall plans derive warnings from actual post-removal availability. Removing
+a Private Core with a usable selected Provider warns that new workspaces may
+fail and that the other Provider is never selected automatically; if the
+selected Provider remains usable there is no startup-failure warning; if it was
+already unusable before removal the factual pre-existing outage is reported
+without blaming the removal. CLI and Manager use the same structured package
+plan, including additional-installation disclosure for Install/Repair and
+warnings for Uninstall. The plan fingerprint is checked again before commit.
 
 `renorm manage clean`, application Upgrade and the old Clean management
 entries are temporarily withdrawn at this checkpoint because their remaining
-paths consume pre-record selection/health state. The retained installer,
-Manager configuration Apply and explicit Private package repair/uninstall use
-Private records; Private repair and uninstall are not blocked by a configured
-Shared Provider. Clean and Upgrade return an explicit temporary-unavailable
-error and leave all state untouched until their later migration steps.
+paths consume pre-record selection/health state. Install, Repair and Uninstall
+use Private records and the dedicated directory boundary; explicit Private
+maintenance is not blocked by a configured Shared Provider. Clean and Upgrade
+return an explicit temporary-unavailable error and leave all state untouched
+until their later migration steps.
 
 ## Settings
 

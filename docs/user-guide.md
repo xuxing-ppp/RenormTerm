@@ -419,14 +419,17 @@ Shared provider requires a compatible Shared installation before review, while
 Private requires a supported Private backend. Choosing Private or Shared stores
 an explicit override even when it matches the tool's default; an inherited
 default is shown separately from an explicit configured choice.
-**Install Private**, **Uninstall Private**, **Repair**, **Redeploy**,
-**Remove Copy**, **Activate**
-and **Validate providers** act only on eligible Private or configured-provider
-installations. Redeploy refreshes a Private release through the package repair
-planner using inventory freshness evidence without modifying Shared software or
-unrelated packages. A compatible alternative provider may be offered as a
-switch action. Shared tools are managed externally; install, update or reorder
-them in `PATH` and recheck. Python Runtime has its own Auto/Explicit selection.
+**Install Private**, **Uninstall Private**, **Repair** and **Validate
+providers** act only on eligible Private installations. Install is offered only
+when the target has no installation record (including a directory-owned
+residual); Repair is offered only for a recorded broken installation; Uninstall
+removes only that Private package's complete dedicated directory, record and
+entry without changing Provider or Feature settings or cascading to other
+packages. Each operation shows the complete reviewed plan and requires fresh
+review if state changes before apply. A compatible alternative provider may be
+offered as a switch action. Shared tools are managed externally; install,
+update or reorder them in `PATH` and recheck. Python Runtime has its own
+Auto/Explicit selection.
 
 **Maintenance** has these secondary tabs, with **Diagnostics** selected by
 default:

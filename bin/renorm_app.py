@@ -14,7 +14,6 @@ import stat
 import subprocess as sp
 import sys
 import tempfile
-import uuid
 
 # The installed entry point runs directly from the application directory.
 sys.dont_write_bytecode = True
@@ -34,11 +33,10 @@ import renorm_settings
 import renorm_settings_ui
 import renorm_title
 import renorm_test
-import renorm_validation
 import renorm_platform as host
 from renorm_manage import Manager, default_shell, dependency_preflight, menu_theme
 from renorm_macos import DarwinManager
-from renorm_platform import needs_lua_launcher_repair, repair_lua_launcher
+from renorm_platform import repair_lua_launcher
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -792,743 +790,6 @@ def relocate_links(stage):
                 path.symlink_to(os.path.relpath(target, path.parent))
 
 
-def dependency_plan(options, refresh=()):
-    renorm_deps.require_current_schema(sys.modules[__name__])
-    deps = renorm_deps.Dependencies(sys.modules[__name__])
-    if options.dry_run and getattr(options, "review_observation", False):
-        with deps.observation():
-            return _dependency_plan(deps, options, refresh)
-    if getattr(options, "manager_apply", False):
-        return _dependency_plan(deps, options, refresh)
-    return _dependency_plan(deps, options, refresh)
-
-
-def config_dependency_scope(deps, config, mason_selection, extra=()):
-    """Find affected dependencies of a change to an existing deployment."""
-    base = renorm_config.load(deps.app, deps.catalog)
-    if base is None:
-        return None
-    scope = set(extra)
-    old_providers = base["dependencies"]["providers"]
-    new_providers = config["dependencies"]["providers"]
-    scope.update(name for name in old_providers.keys() | new_providers.keys()
-                 if old_providers.get(name) != new_providers.get(name))
-    universe = set(getattr(deps, "names", ())) | set(getattr(deps, "mason", {}))
-    backends = deps.brew if host.DARWIN else deps.packages
-    runtime = {name: set(values.get("runtime", ())) for name, values in deps.mason.items()}
-    while True:
-        affected = set(scope)
-        packages = {backends[name] for name in scope if backends.get(name)}
-        affected.update(name for name in universe if backends.get(name) in packages)
-        for name in universe & runtime.keys():
-            if runtime[name] & scope:
-                affected.add(name)
-            if name in scope:
-                affected.update(runtime[name])
-        if affected == scope:
-            return scope
-        scope = affected
-
-
-def dependency_install_hint(deps, name, package, release):
-    formula = (deps.brew or {}).get(name)
-    if isinstance(formula, str) and formula.strip():
-        return f"Homebrew: brew install {formula.strip()}"
-    if isinstance(package, str) and package.strip():
-        return f"Ubuntu package: sudo apt-get install {package.strip()}"
-    if release:
-        return f"verified release: {release['url']}"
-    return f"install {name} outside RenormTerm or disable the component that requires it"
-
-
-def _dependency_plan(deps, options, refresh):
-    config = getattr(options, "config_data", None)
-    if config is None:
-        config = renorm_config.from_options(sys.modules[__name__], options)
-        options.config_data = config
-    config = renorm_config.Catalog(sys.modules[__name__].ROOT).normalized(config)
-    catalog = deps.catalog
-    platform = "darwin" if host.DARWIN else "linux"
-    repair_names = set(getattr(options, "repair", None) or ())
-    excluded_names = set(getattr(options, "excluded_packages", None) or ())
-    known_tools = set(catalog.tool_names()) | set(deps.libraries)
-    unknown_repairs = repair_names - known_tools
-    if unknown_repairs:
-        raise RuntimeError("Unknown repair targets: " + ", ".join(sorted(unknown_repairs)))
-    selection = deps.mason_selection() if hasattr(deps, "mason_selection") else None
-    saved_mason = set(selection or ()) - excluded_names
-    installation = getattr(options, "installation_to_remove", None)
-    preserved = installation.get("preserve_provider") if installation else None
-    base_config = getattr(options, "application_base_config", None)
-    base_app = getattr(deps, "app", None)
-    if base_config is None and base_app is not None:
-        try:
-            base_config = renorm_config.load(base_app, deps.catalog)
-        except RuntimeError:
-            base_config = None
-    initial = base_config is None
-    preset = getattr(options, "preset", None)
-    if preset is None and initial:
-        preset = "minimal"
-    if preset is not None and preset not in catalog.presets:
-        raise RuntimeError(f"Unknown installation preset: {preset}")
-    if getattr(options, "runtime_only", False):
-        required = set(catalog.runtime_tools(config, platform))
-    elif preset:
-        required = set(catalog.preset_tools(preset, platform))
-    else:
-        required = set(catalog.core)
-    removed_dependencies = set(getattr(options, "removed_dependencies", ()) or ())
-    runtime_prerequisites = set()
-    pending = [name for name in repair_names if name in deps.mason]
-    while pending:
-        package = pending.pop()
-        for name in deps.mason.get(package, {}).get("runtime", ()):
-            if name in runtime_prerequisites:
-                continue
-            runtime_prerequisites.add(name)
-            if name in deps.mason:
-                pending.append(name)
-    required = ((required | repair_names | runtime_prerequisites)
-                - excluded_names) - removed_dependencies
-    if getattr(options, "application_upgrade", False):
-        required = renorm_deps.platform_tools(required)
-        required_names = required - deps.mason.keys()
-    else:
-        required_names = {name for name in required if name in deps.names}
-    mason_names = sorted({name for name in required if name in deps.mason})
-
-    scope = None
-    prior_mason = None
-    if getattr(options, "manager_apply", False):
-        prior_mason = deps.mason_selection() or []
-        extra = {name for name in getattr(options, "forced_scope", ()) or ()}
-        if installation:
-            extra.add(installation["name"])
-        scope = config_dependency_scope(deps, config, prior_mason, extra=extra)
-        if scope is None and getattr(options, "scoped", False):
-            scope = set(getattr(options, "forced_scope", ()) or ())
-            if installation:
-                scope.add(installation["name"])
-        if scope is not None:
-            scoped = {name for name in scope
-                      if (name in saved_mason or name in repair_names)
-                      and (name in getattr(deps, "names", ()) or name in deps.mason)}
-            required_names = {name for name in required_names | scoped
-                              if name in scope or name in runtime_prerequisites}
-            mason_names = sorted(name for name in set(mason_names) | scoped
-                                 if (name in scope or name in runtime_prerequisites)
-                                 and name in deps.mason)
-    options.scope = scope
-    options.prior_mason = prior_mason
-    policy = config.get("dependencies", {})
-    configured_providers = dict(policy.get("providers", {}))
-    known = set(deps.catalog.tool_names()) | set(deps.libraries)
-    unknown = set(configured_providers) - known
-    if unknown:
-        raise RuntimeError("Unknown dependencies: " + ", ".join(sorted(unknown)))
-    application_upgrade = getattr(options, "application_upgrade", False)
-    overrides = dict(configured_providers)
-    # Explicit Private maintenance targets keep their recorded backend even
-    # when the configured Provider is Shared. Configuration is not changed.
-    for name in getattr(options, "private_repair_targets", ()) or ():
-        overrides[name] = "private"
-    base_providers = ((base_config or {}).get("dependencies") or {}).get("providers") or {}
-    planned_provider_names = set(required_names) | set(mason_names)
-    for name, provider in sorted(overrides.items()):
-        if name not in planned_provider_names:
-            continue
-        if provider != "shared" or base_providers.get(name) == "shared":
-            continue
-        decision = deps.resolve(name, policy="shared", probe=True)
-        if decision["status"] != "compatible":
-            raise RuntimeError(
-                f"{name}: choose a compatible Shared installation before switching; "
-                + decision["error"])
-    options.config_data = config
-    stable = bool(options.update or options.local)
-
-    def tool_policy(name):
-        if name in overrides:
-            return overrides[name]
-        raise RuntimeError(f"Configuration has no explicit Provider for {name}")
-
-    providers = {}
-    if mason_names:
-        with deps.observation():
-            for name in mason_names:
-                providers[name] = deps.mason_provider(name, tool_policy(name))
-    options.mason_selection = sorted(
-        name for name, provider in providers.items()
-        if provider["provider"] == "private"
-        or (provider["install"] and not stable))
-    if prior_mason is not None:
-        installed_mason = set(prior_mason)
-    else:
-        selection = deps.mason_selection() if hasattr(deps, "mason_selection") else None
-        installed_mason = set(selection or ())
-    installed_mason -= excluded_names | removed_dependencies
-    if scope is not None:
-        installed_mason -= scope
-        options.mason_selection = sorted(set(options.mason_selection) | installed_mason)
-    elif stable:
-        # Ordinary updates keep installed Private Mason packages selected.
-        options.mason_selection = sorted(installed_mason | set(options.mason_selection))
-    else:
-        options.mason_selection = sorted(set(options.mason_selection) | installed_mason)
-    options.mason_selection = sorted(set(options.mason_selection) - removed_dependencies)
-    previous = {}
-    scan_policies = {name: tool_policy(name) for name in required_names}
-    scan_options = {"libraries": deps.libraries.keys() & scope} if scope is not None else {}
-    if installation:
-        scan_options["exclude"] = lambda name, path: (
-            name == installation["name"] and
-            (renorm_maintenance._candidate_matches_path(installation, path) or
-             (preserved and Path(preserved) != path)))
-    selected = deps.scan(
-        names=sorted(required_names), policies=scan_policies,
-        full=not options.dry_run or bool(getattr(options, "full_scan", False)),
-        **scan_options)
-    for name, provider in providers.items():
-        target = provider.get("target")
-        if target is None and provider["install"] and not (options.update or options.local):
-            target = str(RUNTIME_DATA / "mason/bin" / deps.mason[name]["executable"])
-        if target is not None:
-            selected[name] = Path(target)
-    options.plan_bindings = {}
-    options.plan_binding_changes = []
-    options.plan_clangd = None
-    if "clangd" in selected and "clangd" in providers:
-        path = selected["clangd"]
-        if Path(path).is_file():
-            options.plan_clangd = renorm_deps.clangd_identity(path)
-            print(f"clangd external: {path} | {providers['clangd']['version']}")
-    if hasattr(options, "reviewed_clangd") and options.reviewed_clangd != options.plan_clangd:
-        raise RuntimeError("The reviewed clangd executable changed; review dependencies again")
-
-    if stable:
-        for name in sorted(providers):
-            if providers[name].get("reason"):
-                print(f"Provider {name}: {providers[name]['reason']}")
-
-    features = sorted(catalog.enabled_features(config))
-    components = [f"{language}.{role}" for language, roles in sorted(
-        catalog.enabled_components(config).items()) for role in sorted(roles)]
-    print(f"Configuration: version {config.get('version')}"
-          + (f" | Features: {', '.join(features)}" if features else " | No optional features")
-          + (f" | Components: {', '.join(components)}" if components else ""))
-    reused = sorted(name for name, path in selected.items()
-                    if path is not None and not path.is_relative_to(RUNTIME_DATA))
-    if reused:
-        print("Reuse: " + ", ".join(reused))
-
-    actions = {}
-    blockers = []
-    core_missing = []
-    for name in sorted(required_names - selected.keys()
-                       | {n for n, path in selected.items() if path is None}):
-        if application_upgrade and name not in previous and name not in catalog.core:
-            print(f"Not installed: {name}. The application transition preserves the "
-                  "configured provider for later activation.")
-            continue
-        package = deps.packages.get(name, name if name in deps.libraries else None)
-        release = deps.releases.get(name)
-        policy_name = tool_policy(name)
-        if options.update or options.local or policy_name == "manual":
-            method = "manual"
-        else:
-            method = dependency_backend(deps, name, package, release, policy_name)
-        if options.update and method == "manual":
-            # Updating never restores a tool the user removed or declined.
-            if name in catalog.core:
-                core_missing.append(name)
-            else:
-                print(f"Not installed: {name}. Update does not install optional tools; "
-                      "use renorm manage install to add it")
-            continue
-        if method == "private":
-            destination = RUNTIME_DATA / "tools" / name
-            source = release["url"]
-            if options.archives:
-                archive = options.archives / source.rsplit("/", 1)[-1]
-                if archive.is_file():
-                    source = str(archive)
-            print(f"Plan {name}: private release {source} -> {destination}")
-        else:
-            hint = dependency_install_hint(deps, name, package, release)
-            print(f"Plan {name}: install a compatible version yourself; RenormTerm does not "
-                  f"install Shared software"
-                  + (f" ({hint})" if hint else ""))
-        actions[name] = (method, package)
-        if method == "manual" and not (options.update or options.local):
-            if policy_name == "private" and not (release or name in deps.mason):
-                blockers.append(f"{name}: private installation is not provided by RenormTerm")
-            elif policy_name == "shared":
-                message = (f"{name}: install a compatible Shared installation yourself; "
-                           "RenormTerm does not install or replace Shared software")
-                if application_upgrade and name in catalog.core:
-                    detail = deps.resolve(name, policy="shared", probe=True).get("error") or message
-                    hint = dependency_install_hint(deps, name, package, release)
-                    blockers.append(detail + (f" ({hint})" if hint else ""))
-                elif scope is None and not application_upgrade:
-                    blockers.append(message)
-                else:
-                    print("Not installed: " + message)
-            else:
-                hint = dependency_install_hint(deps, name, package, release)
-                used_by = ", ".join(catalog.tool_usage(
-                    config, "darwin" if host.DARWIN else "linux").get(name, []) or [])
-                blockers.append(f"{name}: install a compatible version yourself"
-                                + (f" ({hint})" if hint else "")
-                                + (f"; required by {used_by}" if used_by else ""))
-    options.plan_blockers = blockers
-
-    if application_upgrade:
-        refresh = (set(refresh) | set(deps.release_refresh_names(previous))) - removed_dependencies
-    for name in sorted(set(refresh)):
-        if name not in deps.releases or (name not in required_names and name not in previous):
-            raise RuntimeError(f"Cannot refresh unknown or disabled dependency: {name}")
-        installed = selected.get(name)
-        prior = previous.get(name)
-        if installed is not None:
-            private = deps._private_selection(name, deps.encode(installed))
-        else:
-            private = bool(prior and deps._private_selection(name, prior))
-        if not private:
-            raise RuntimeError(f"Cannot refresh {name}: it is not installed privately")
-        actions[name] = ("private", None)
-        print(f"Update {name}: refresh the pinned private release")
-
-    mason_repairs = set()
-    mason_receipts = None
-    for name in mason_names:
-        provider = providers[name]
-        provider_policy = provider["policy"]
-        if scope is not None and provider["provider"] == "private":
-            private = provider.get("target")
-            # Validate consumers with the newly planned runtime after staging.
-            runtime_changes = (set(deps.mason[name].get("runtime", ())) &
-                               (set(actions) | {tool for tool in required_names
-                                if tool in selected and deps.encode(selected[tool]) != previous.get(tool)}))
-            ready = bool(private and (runtime_changes or
-                         deps._mason_probe(name, Path(private), env=editor_env(), runtime=RUNTIME_DATA)[1]))
-            if not ready:
-                if mason_receipts is None:
-                    mason_receipts = deps.mason_receipts()
-                package = RUNTIME_DATA / "mason/packages" / name
-                if os.path.lexists(package):
-                    if not deps.mason_owned(name, mason_receipts):
-                        blockers.append(f"{name}: repair the manually installed Mason package first")
-                        continue
-                    mason_repairs.add(name)
-                actions[name] = ("mason", None)
-                print(f"Plan {name}: {'repair' if name in mason_repairs else 'install'} Mason package")
-                continue
-        if provider["provider"] is not None:
-            continue
-        if provider["install"]:
-            if options.update or options.local:
-                print(f"Not installed: {name}. Update does not restore optional Mason tools; "
-                      "use renorm manage install to add it")
-                continue
-            actions[name] = ("mason", None)
-            print(f"Plan {name}: private Mason package")
-            continue
-        if application_upgrade and name in catalog.core:
-            hint = dependency_install_hint(
-                deps, name, deps.packages.get(name), deps.releases.get(name))
-            blockers.append((provider.get("reason") or f"{name}: no compatible provider is available")
-                            + (f" ({hint})" if hint else ""))
-        if (scope is None and name == "clangd"
-                and (provider_policy == "shared" or stable)):
-            blockers.append(f"{name}: {provider['reason'] or 'no compatible provider is available'}")
-        if options.update or options.local:
-            print(f"Not updated: {name}. " + (provider.get("reason") or
-                                              "no compatible provider is available"))
-        else:
-            print(f"Plan {name}: {provider.get('reason') or 'no compatible provider is available'}")
-            actions[name] = ("manual", None)
-        continue
-
-    planned_names = sorted(set(required_names) | set(mason_names))
-
-    def planned_selected(name):
-        if name in providers:
-            return providers[name]["provider"] in ("shared", "private")
-        return selected.get(name) is not None
-
-    def planned_shared(name):
-        if name in providers:
-            return providers[name]["provider"] == "shared"
-        value = selected.get(name)
-        if value is None:
-            return False
-        path = Path(value)
-        return path.is_absolute() and not path.is_relative_to(RUNTIME_DATA)
-
-    reused_shared = [name for name in planned_names
-                     if overrides.get(name) == "shared" and planned_shared(name)]
-    reused_private = [name for name in planned_names
-                      if overrides.get(name) == "private" and planned_selected(name)
-                      and name not in actions]
-    new_private = sorted(name for name, (method, _) in actions.items()
-                         if method in ("private", "mason"))
-    missing_shared = [name for name in planned_names
-                      if overrides.get(name) == "shared" and not planned_selected(name)]
-    print("Dependency plan:")
-    if reused_shared:
-        print("  Reused Shared: " + ", ".join(reused_shared))
-    if reused_private:
-        print("  Reused Private: " + ", ".join(reused_private))
-    if new_private:
-        print("  New Private: " + ", ".join(new_private))
-    if missing_shared:
-        print("  Missing Shared (prepare manually): " + ", ".join(missing_shared))
-
-    if core_missing and options.update:
-        raise RuntimeError("Core dependencies are missing: " + ", ".join(sorted(core_missing))
-                           + ". Run renorm manage install to repair the runtime")
-
-    if application_upgrade:
-        for name, (method, _package) in actions.items():
-            private_root = RUNTIME_DATA / "tools" / name
-            if method == "private" and os.path.lexists(private_root):
-                state = renorm_private.health(deps.app, name)
-                if (private_root.is_symlink() or state["status"] != renorm_private.HEALTHY
-                        or state.get("backend") != renorm_private.BACKEND_RELEASE):
-                    blockers.append(f"{name}: existing private release ownership is unverified")
-    options.mason_repairs = mason_repairs
-    prune_requested = getattr(options, "prune_unused_private", False)
-    unused_private, unused_mason, manual_mason = (), (), ()
-    usage = set(catalog.runtime_tools(config, platform))
-    if scope is None or prune_requested:
-        unused_private, unused_mason, manual_mason = renorm_maintenance.prune_plan(
-            deps, usage, usage & set(deps.mason), config, selected=selected)
-        unused_private = [name for name in unused_private
-                          if name not in removed_dependencies]
-        unused_mason = [name for name in unused_mason
-                        if name not in removed_dependencies]
-    removed_private = set(getattr(options, "removed_private_dependencies", ()) or ())
-    removed_mason = set(getattr(options, "removed_mason_dependencies", ()) or ())
-    if removed_dependencies:
-        if removed_private:
-            print("Remove obsolete Private dependencies: " + ", ".join(sorted(removed_private)))
-        if removed_mason:
-            print("Remove obsolete Private Mason dependencies: " + ", ".join(sorted(removed_mason)))
-        retained = sorted(removed_dependencies - removed_private - removed_mason)
-        if retained:
-            print("Clean obsolete dependency references and records: " + ", ".join(retained))
-    if getattr(options, "prune_unused_private", False) and not (options.update or options.local):
-        options.prune_private = unused_private
-        options.prune_mason = unused_mason
-        if unused_private:
-            print("Remove unrecorded private tools: " + ", ".join(unused_private))
-        if unused_mason:
-            print("Remove unrecorded managed Mason packages: " + ", ".join(unused_mason))
-    else:
-        if unused_private:
-            print("Retained unrecorded private tools: " + ", ".join(unused_private)
-                  + " (renorm manage install --prune-unused-private or renorm manage clean removes them)")
-        if unused_mason:
-            print("Retained unrecorded managed Mason packages: " + ", ".join(unused_mason)
-                  + " (renorm manage clean removes them)")
-    if manual_mason:
-        print("Keep manually installed Mason packages: " + ", ".join(manual_mason))
-
-    # Expose the provider decisions of this real plan so the Manager can show
-    # the same target instead of predicting it with a parallel rule.
-    options.plan_actions = {name: method for name, (method, _package) in actions.items()}
-    options.plan_selected = {name: deps.encode(path) for name, path in selected.items()
-                             if path is not None}
-    options.plan_paths = dict(options.plan_selected)
-    for name, (method, _package) in actions.items():
-        if method == "private" and name in deps.releases:
-            options.plan_paths[name] = f"tools/{name}/{deps.release_entry(name)}"
-        elif method in ("shared", "shared-refresh"):
-            options.plan_paths[name] = str(ENTRY.parent / name)
-    for name in options.mason_selection:
-        selected_path = selected.get(name)
-        if selected_path is not None and Path(selected_path).is_absolute():
-            continue
-        if scope is None or name in scope:
-            executable = deps.mason[name]["executable"]
-            options.plan_paths[name] = f"mason/bin/{executable}"
-
-    if actions:
-        print("Install size: unknown for release and Mason additions"
-              if any(method in ("private", "mason") for method, _ in actions.values())
-              else "Install size: see the plan above")
-    if getattr(options, "manager_apply", False):
-        identities = {}
-        for name, path in options.plan_paths.items():
-            path = RUNTIME_DATA / path
-            if path.is_file() and name not in actions:
-                identities[name] = renorm_deps.signature(path)
-        options.plan_execution = {
-            "scope": sorted(scope) if scope is not None else None,
-            "actions": {name: [method, package] for name, (method, package) in actions.items()},
-            "identities": identities,
-            "mason_previous": prior_mason, "mason_selection": options.mason_selection,
-            "mason_repairs": sorted(mason_repairs),
-            "prune_private": getattr(options, "prune_private", []),
-            "prune_mason": getattr(options, "prune_mason", []),
-            "prune_identity": prune_identities(deps, options),
-            "policy": {"providers": dict(configured_providers)},
-            "pins": review_pins(deps, actions),
-            "repair": runtime_repairs(
-                scope, removed_mason_names(getattr(options, "prune_mason", ()), installation)),
-            "lock": lock_hash(options.mason_selection),
-            "previous_lock": (RUNTIME_DATA / ".locks").read_text()
-                              if (RUNTIME_DATA / ".locks").is_file()
-                              and not (RUNTIME_DATA / ".locks").is_symlink() else None,
-        }
-        reviewed = getattr(options, "reviewed_signature", None)
-        if reviewed is not None and renorm_maintenance._install_signature(options) != reviewed:
-            raise renorm_manager.PlanChanged("The install plan changed; review it again.")
-    repair_names = list(getattr(options, "repair", None) or ())
-    if repair_names:
-        for name in repair_names:
-            state = renorm_private.health(sys.modules[__name__], name)
-            if state["status"] == renorm_private.PENDING:
-                raise RuntimeError(
-                    f"{name}: installation cannot be verified right now; recheck later")
-            if state["status"] == renorm_private.HEALTHY and getattr(options, "update", False):
-                raise RuntimeError(f"{name}: the package is already installed")
-    if options.dry_run:
-        return deps, selected, actions, {"providers": dict(configured_providers)}
-    if blockers:
-        raise RuntimeError("Dependencies need attention: " + "; ".join(blockers))
-    explicit = bool(getattr(options, "yes", False) or getattr(options, "dep", None)
-                    or getattr(options, "preset", None) or getattr(options, "feature", None)
-                    or getattr(options, "language", None) or getattr(options, "component", None)
-                    or getattr(options, "repair", None))
-    if not options.update and actions and not sys.stdin.isatty() and not explicit:
-        raise RuntimeError("Specify a preset or per-dependency policy for unattended installation")
-    if not options.local and not options.update and sys.stdin.isatty() and not getattr(options, "yes", False):
-        if input("Apply the dependency installation plan? [y/N] ").strip().lower() not in ("y", "yes"):
-            raise RuntimeError("Installation cancelled")
-    if getattr(options, "manager_progress", False) and actions:
-        print(renorm_manager.APPLY_INSTALLING, flush=True)
-    for package, library in deps.libraries.items():
-        if package in actions:
-            import ctypes
-            ctypes.CDLL(library)
-            selected.pop(package, None)
-    return deps, selected, actions, {"providers": dict(configured_providers)}
-
-def prune_identities(deps, options):
-    result = {}
-    for name in getattr(options, "prune_private", []):
-        directory = RUNTIME_DATA / "tools" / name
-        result[name] = {str(path): renorm_deps.identity(path)
-                        for path in (directory, *renorm_deps.path_list(directory))}
-    if getattr(options, "prune_mason", []):
-        receipts = deps.mason_receipts()
-        for name in options.prune_mason:
-            item = receipts[name]
-            result[name] = {"receipt": item["receipt_sha256"],
-                            "identity": renorm_deps.identity(Path(item["path"]))}
-    return result
-
-
-def review_pins(deps, actions):
-    result = {}
-    mason_pins = None
-    for name, (method, package) in actions.items():
-        if method == "private":
-            result[name] = deps.releases.get(name, {})
-        elif method == "mason":
-            if mason_pins is None:
-                files = (ROOT / "deps/mason.txt", ROOT / "deps/mason-optional.txt")
-                mason_pins = dict(line.split("@", 1) for file in files if file.is_file()
-                                  for line in file.read_text().splitlines() if "@" in line)
-            result[name] = mason_pins.get(name)
-    return result
-
-
-def dependency_backend(deps, name, package, release, mode):
-    """Choose a Private installation or a manual Shared instruction.
-
-    An existing Shared installation is selected by the resolver before this
-    function is called. RenormTerm never provisions Shared software.
-    """
-    if mode == "manual":
-        return "manual"
-    if mode == "private":
-        return "private" if release else "manual"
-    if mode == "shared":
-        return "manual"
-    raise RuntimeError(f"Unknown dependency policy: {mode}")
-
-
-def mason_executable_ready(path):
-    """An owned Mason executable is ready only when present and executable."""
-    return path.is_file() and os.access(path, os.X_OK)
-
-
-def removed_mason_names(pruned, installation):
-    names = set(pruned)
-    if installation and installation["backend"] == "Mason":
-        names.add(installation["name"])
-    return names
-
-
-def runtime_repairs(scope, removed_mason=()):
-    lua = ((scope is None or "lua-language-server" in scope)
-           and "lua-language-server" not in removed_mason
-           and needs_lua_launcher_repair(RUNTIME_DATA))
-    native_digest = None
-    if host.DARWIN and (scope is None or "nvim" in scope):
-        source = hashlib.sha256((ROOT / "bin/renorm_macos.swift").read_bytes()).hexdigest()
-        stamp = RUNTIME_DATA / "native/.source"
-        if (not os.access(RUNTIME_DATA / "native/renorm-macos", os.X_OK)
-                or not stamp.is_file() or stamp.read_text() != source):
-            native_digest = source
-    return {"lua_launcher": lua, "native_source": native_digest}
-
-
-def binding_changes(deps, selected, previous=None):
-    """Execution bindings are retired; the active plan owns all entries."""
-    return set()
-
-
-def setup_runtime(deps, selected, actions, local, archives=None, rollback=None,
-                  mason_selection=None, mason_update_only=False, drop=(), refresh=(),
-                  prune_mason=(), scope=None, prior_mason=None, mason_repairs=(),
-                  removed_mason=(), prepare=False, retired=()):
-    drop = set(drop)
-    prune_mason = set(prune_mason)
-    retired = set(retired)
-    if mason_selection is None:
-        mason_selection = sorted(
-            name for name, record in renorm_private.load(
-                sys.modules[__name__])["installations"].items()
-            if record.get("backend") == renorm_private.BACKEND_MASON)
-    mason_selection = [name for name in mason_selection
-                       if name not in prune_mason and name not in retired]
-    stamp = RUNTIME_DATA / ".locks"
-    digest = lock_hash(mason_selection)
-    scoped = scope is not None
-    mason_work = {name for name, (method, _) in actions.items() if method == "mason"}
-    if scoped:
-        sync = False
-        stamp_current = (not stamp.is_symlink() and stamp.is_file()
-                         and stamp.read_text() == lock_hash(prior_mason))
-    else:
-        ready = all(mason_executable_ready(
-            RUNTIME_DATA / "mason/bin" / deps.mason.get(name, {}).get("executable", ""))
-            for name in mason_selection)
-        sync = not local and (not stamp.is_file() or stamp.read_text() != digest
-                              or (not mason_update_only and not ready))
-        stamp_current = True
-    private = sorted({name for name, (method, _) in actions.items() if method == "private"} | set(refresh))
-    repairs = runtime_repairs(scope, removed_mason)
-    repair, native_digest = repairs["lua_launcher"], repairs["native_source"]
-    native_stale = native_digest is not None
-    native_source = ROOT / "bin/renorm_macos.swift"
-    selection_unchanged = (sorted(prior_mason) == sorted(mason_selection) if scoped
-                           else stamp.is_file() and stamp.read_text() == digest)
-    if (selection_unchanged and not private and not drop and not prune_mason and not mason_work
-            and not repair and not native_stale and not sync):
-        if not scoped or "nvim" in scope:
-            editor_check(RUNTIME_DATA)
-        return
-    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
-    temp = Path(tempfile.mkdtemp(prefix=".candidate-", dir=DATA))
-    previous = temp / "previous"
-    retain = False
-    switched = False
-    try:
-        stage = temp / "runtime"
-        stage.mkdir()
-        if RUNTIME_DATA.is_dir():
-            host.copy_runtime(RUNTIME_DATA, stage)
-        repaired = False
-        if not local and not mason_update_only and (not scoped or mason_repairs):
-            packages = deps.mason_receipts()
-            for name in sorted(mason_repairs) if scoped else mason_selection:
-                info = deps.mason.get(name)
-                if not info or not deps.mason_owned(name, packages):
-                    continue
-                package = stage / "mason/packages" / name
-                executable = stage / "mason/bin" / info["executable"]
-                if (package.is_dir() and not package.is_symlink()
-                        and (scoped or not mason_executable_ready(executable))):
-                    bin_dir = stage / "mason/bin"
-                    if scoped:
-                        for link in deps._mason_bin_links(bin_dir, package,
-                                RUNTIME_DATA / "mason/packages" / name):
-                            link.unlink()
-                    shutil.rmtree(package)
-                    if not scoped and bin_dir.is_dir():
-                        for link in bin_dir.iterdir():
-                            if link.is_symlink() and not link.exists():
-                                link.unlink()
-                    repaired = True
-        for name in sorted(drop):
-            path = stage / "tools" / name
-            if path.is_symlink() or path.is_file():
-                path.unlink()
-            elif path.is_dir():
-                shutil.rmtree(path)
-        if prune_mason:
-            deps.remove_mason_from_stage(stage, sorted(prune_mason))
-        for name in private:
-            path = stage / "tools" / name
-            path.parent.mkdir(exist_ok=True)
-            if path.exists():
-                shutil.rmtree(path)
-            archive = archives / deps.releases[name]["url"].rsplit("/", 1)[-1] if archives else None
-            deps.unpack(name, path, archive if archive and archive.is_file() else None)
-        if repaired and not scoped:
-            sync = True
-        if native_stale:
-            native = stage / "native"
-            native.mkdir(exist_ok=True)
-            env = dict(os.environ, CLANG_MODULE_CACHE_PATH=str(temp / "clang-cache"))
-            run("/usr/bin/swiftc", "-O", "-module-cache-path", temp / "swift-cache",
-                native_source, "-o", native / "renorm-macos", env=env)
-            (native / ".source").write_text(native_digest)
-        if sync:
-            install_lazy(stage)
-        elif repair:
-            repair_lua_launcher(stage)
-        if scoped and mason_work:
-            editor_check(stage, mason_names=mason_work)
-        if not scoped or "nvim" in scope:
-            if prepare and sync:
-                editor_check(stage, sync=True, mason_update_only=mason_update_only,
-                             reconcile=True, mason_selection=mason_selection)
-            else:
-                editor_check(stage, sync=sync, mason_update_only=mason_update_only,
-                             mason_selection=mason_selection)
-        if scoped:
-            stage_env = editor_env(stage)
-            for name in sorted(scope & set(mason_selection)):
-                executable = stage / "mason/bin" / deps.mason[name]["executable"]
-                if (not mason_executable_ready(executable)
-                        or not deps._mason_probe(name, executable, env=stage_env, runtime=stage)[1]):
-                    raise RuntimeError(f"Mason executable is not ready after Apply: {name}")
-        relocate_links(stage)
-        if not scoped or stamp_current and not local and not selection_unchanged:
-            (stage / ".locks").write_text(digest)
-        if prepare:
-            retain = True
-            return temp
-        switch_runtime(temp)
-        switched = True
-        if rollback is not None:
-            rollback.callback(restore_runtime, temp)
-            retain = True
-            return temp
-    finally:
-        if not retain:
-            if not previous.is_dir() or switched:
-                shutil.rmtree(temp)
-            else:
-                print(f"Previous RenormTerm runtime retained for recovery: {previous}", file=sys.stderr)
-
-
 def switch_runtime(temp):
     previous = temp / "previous"
     if RUNTIME_DATA.exists():
@@ -1884,250 +1145,16 @@ def startup_validation(command=None, recheck=False, prepare=True):
     return renorm_plan.ensure(app, command=command, recheck=recheck)
 
 
-def pruned_selection(selected, drop):
-    """Keep external selections when their unused private installation is removed."""
-    result = dict(selected)
-    for name in drop:
-        value = result.get(name)
-        if value is None or Path(value).is_absolute():
-            continue
-        result.pop(name, None)
-    return result
-
-
-def _private_install_changes(deps, runtime_root, actions):
-    installs = {}
-    for name, (method, _package) in (actions or {}).items():
-        if method == "private" and name in deps.releases:
-            root = Path(runtime_root) / "tools" / name
-            candidate = root / deps.release_entry(name)
-            try:
-                version, _error = deps.check(name, candidate if candidate.exists() else root)
-                version = str(version) if version and version != "unavailable" else "unknown"
-            except (OSError, RuntimeError, sp.SubprocessError):
-                version = "unknown"
-            installs[name] = (renorm_private.BACKEND_RELEASE, version)
-        elif method == "mason":
-            root = Path(runtime_root) / "mason/packages" / name
-            version = "unknown"
-            try:
-                data = json.loads((root / "mason-receipt.json").read_text())
-                source = data.get("source")
-                identifier = source.get("id") if isinstance(source, dict) else None
-                if isinstance(identifier, str) and "@" in identifier:
-                    version = identifier.rsplit("@", 1)[1]
-            except (OSError, ValueError, TypeError):
-                pass
-            installs[name] = (renorm_private.BACKEND_MASON, version)
-    return installs
-
-
-def install(options, refresh=(), drop=(), prune_mason=None):
+def install(options):
+    """Apply a first installation; existing-package changes use reviewed operations."""
     app = sys.modules[__name__]
     if renorm_config.snapshot(app) is None and not renorm_config.legacy_evidence(app):
         return renorm_install.install_first(app, options)
     if renorm_config.legacy_evidence(app):
         raise RuntimeError(renorm_config.legacy_error())
-    renorm_deps.require_current_schema(app)
-    if any(path.is_symlink() for path in (CONFIG, DATA, CACHE, STATE, RUNTIME_DATA)):
-        raise RuntimeError("An XDG RenormTerm directory is itself a symlink")
-    if MANIFEST.is_symlink():
-        raise RuntimeError(f"Unsafe manifest path: {MANIFEST}")
-    current = manifest()
-    deployment = renorm_deployment.inspect(sys.modules[__name__], current)
-    renorm_deployment.check_install(sys.modules[__name__], current, deployment)
-    source = renorm_deployment.revision_info(
-        sys.modules[__name__], deployment, strict=not options.dry_run, display=False)
-    if deployment["artifact"] and not options.dry_run:
-        renorm_deployment.verify_tree(ROOT, deployment["artifact"])
-    targets = getattr(options, "managed_targets", None) or paths()
-    known = current.get("links", {})
-    review = getattr(options, "manager_apply", False)
-    if review:
-        for filename in (".locks",):
-            if (RUNTIME_DATA / filename).is_symlink():
-                raise RuntimeError(f"Unsafe runtime state file: {RUNTIME_DATA / filename}")
-    if review:
-        options.plan_deployment = {
-            "manifest": current, "links": {}, "root": deployment["root"],
-            "artifact_id": deployment["artifact_id"], "revision": source["revision"],
-        }
-    for path, target in targets.items():
-        if (path.exists() or path.is_symlink()) and not owned_link(path, known):
-            raise RuntimeError(f"Conflicting unowned path: {path}")
-        previous = str(path.readlink()) if path.is_symlink() else None
-        if review:
-            options.plan_deployment["links"][str(path)] = [previous, str(target)]
-        if not review or previous != str(target):
-            print(f"{path} -> {target}")
-    application = sys.modules[__name__]
-    managed = deployment["owner"] == "renormterm"
-    before_config = renorm_config.snapshot(application) if managed else None
-    if managed and not options.dry_run and os.path.lexists(renorm_maintenance._clean_journal(application)):
-        raise RuntimeError("Recover the interrupted cleanup before installing")
-    plan = dependency_plan(options, refresh)
-    if options.dry_run:
-        return
-    deps, selected, actions, policy = plan
-    if deps is not None and (current or RUNTIME_DATA.exists()) and (actions or refresh):
-        running = renorm_maintenance.activity(sys.modules[__name__])
-        if renorm_maintenance._active(running):
-            raise RuntimeError("Close running RenormTerm work before changing dependencies: "
-                               + renorm_maintenance._activity_message(running))
-    info = {
-        "root": deployment["root"], "revision": source["revision"],
-        "application_owner": deployment["owner"],
-        "index_version": renorm_managed.INDEX_VERSION,
-        "links": {str(path): str(target) for path, target in targets.items()},
-    }
-    if deployment["artifact"]:
-        info["artifact_id"] = deployment["artifact_id"]
-    if managed:
-        # A runtime-only reinstallation can otherwise leave identical manifest bytes.
-        info["activation"] = uuid.uuid4().hex
-    deps, selected, actions, policy = plan
-    scope = getattr(options, "scope", None)
-    mason_work = {name for name, (method, _) in actions.items() if method == "mason"}
-    drop = set(drop) | set(getattr(options, "prune_private", []) or [])
-    prune_mason = set(prune_mason or ()) | set(getattr(options, "prune_mason", []) or [])
-    removed_mason = (removed_mason_names(
-        prune_mason, getattr(options, "installation_to_remove", None))
-        | set(getattr(options, "removed_mason", ()) or ()))
-    selected = pruned_selection(selected, drop)
-    with ExitStack() as locks, RollbackStack() as rollback:
-        token = getattr(options, "install_token", None)
-        token_path = token_data = None
-        if token:
-            token_path = Path(token["path"])
-            if token_path.parent.is_symlink() or token_path.is_symlink():
-                raise RuntimeError(f"Unsafe package transaction token: {token_path}")
-            token_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            previous_token = (token_path.read_bytes()
-                              if token_path.exists() else None)
-            if previous_token != token.get("previous"):
-                raise RuntimeError("Package transaction token changed; reload before applying")
-            token_data = {"version": 1, "state": "installing",
-                          "base": token.get("base"), "target": token.get("target"),
-                          "txid": token.get("txid"), "manifest": None}
-            install_token_write(token_path, token_data)
-            # The token is rollback evidence, not disposable state.  On a
-            # fully successful rollback it is removed; if any earlier
-            # rollback step failed it is marked and preserved so the
-            # maintenance layer stops instead of deleting the journal.
-            def settle_token(path=token_path, previous=previous_token):
-                if rollback.failed:
-                    token_data["state"] = "rollback-failed"
-                    install_token_write(path, token_data)
-                else:
-                    restore_file(path, previous)
-            rollback.callback(settle_token)
-        runtime_scope = ({"scope": scope, "prior_mason": options.prior_mason,
-                          "mason_repairs": options.mason_repairs,
-                          "removed_mason": removed_mason} if scope is not None else {})
-        if getattr(options, "manager_progress", False):
-            print(renorm_manager.APPLY_STAGING, flush=True)
-        temp = setup_runtime(
-            deps, selected, actions, options.local, options.archives, rollback,
-            mason_selection=getattr(options, "mason_selection", None),
-            mason_update_only=bool(getattr(options, "update", False)),
-            drop=drop, refresh=refresh, prune_mason=prune_mason,
-            **({"prepare": True} if managed else {}), **runtime_scope)
-        records_before = None
-        records_changed = False
-        records_bytes = None
-        if deps is not None:
-            records_before = renorm_private.snapshot(application)
-            current_records = renorm_private.load(application)
-            stage_root = ((temp / "runtime") if temp is not None and (temp / "runtime").is_dir()
-                          else RUNTIME_DATA)
-            installation_removed = getattr(options, "installation_to_remove", None)
-            record_removed = (set(drop)
-                              | set(getattr(options, "removed_private_names", ()) or ())
-                              | set(getattr(options, "removed_private_dependencies", ()) or ())
-                              | set(getattr(options, "removed_mason_dependencies", ()) or ())
-                              | set(getattr(options, "removed_mason", ()) or ())
-                              | set(removed_mason))
-            if installation_removed:
-                record_removed.add(installation_removed["name"])
-            installs = _private_install_changes(deps, stage_root, actions)
-            updated_records = renorm_private.records_with_changes(
-                application, current_records, stage_root,
-                installs=installs, removed=record_removed)
-            records_changed = updated_records != current_records
-            if records_changed:
-                records_bytes = renorm_private.serialize(updated_records).encode()
-        config_data = getattr(options, "config_data", None)
-        files, runtime = {}, None
-        if managed:
-            if temp is not None:
-                def discard_candidate():
-                    if not renorm_managed.pending(application) and temp.exists():
-                        shutil.rmtree(temp)
-                rollback.callback(discard_candidate)
-            locks.enter_context(renorm_config.locked(application, create=config_data is not None, write=True))
-            if (renorm_config.snapshot(application) != before_config
-                    or getattr(options, "expected_config", before_config) != before_config):
-                raise RuntimeError("Configuration changed in another session; reload before applying")
-        if config_data is not None:
-            if not managed and hasattr(options, "expected_config"):
-                if renorm_config.snapshot(application) != options.expected_config:
-                    raise RuntimeError("Configuration changed in another session; reload before applying")
-            previous_config = before_config if managed else renorm_config.snapshot(application)
-            try:
-                previous_data = json.loads(previous_config) if previous_config else None
-            except ValueError:
-                previous_data = None
-            if managed:
-                contents = (json.dumps(config_data, indent=2) + "\n").encode()
-                if contents != previous_config:
-                    files["config"] = renorm_managed.activation_file(application, "config", contents)
-            else:
-                renorm_config.save(application, config_data)
-                rollback.callback(renorm_config.restore, application, previous_config)
-            if (previous_data is None
-                    or previous_data.get("features") != config_data.get("features")
-                    or previous_data.get("languages") != config_data.get("languages")):
-                print("Feature and language component changes apply to newly opened workspaces.")
-        if managed:
-            old_receipt = renorm_managed.dependency_receipt(application)
-            if records_changed:
-                files["private"] = renorm_managed.activation_file(
-                    application, "private", records_bytes)
-            if temp is not None:
-                runtime = renorm_managed.runtime_evidence(
-                    application, temp, (old_receipt, old_receipt))
-        elif records_changed:
-            rollback.callback(renorm_private.restore, application, records_before)
-            renorm_private.save(application, json.loads(records_bytes.decode()))
-        hook_records = shell_hook_records(current)
-        if scope is None and not options.pilot:
-            if managed:
-                planned, hook_records = shell_hook_plan(application, current)
-                for entry in planned:
-                    files[entry["key"]] = renorm_managed.activation_file(
-                        application, entry["key"], entry["after"], entry["mode"],
-                        expected_path=entry["path"], expected_data=entry["before"])
-            else:
-                hook_records = install_shell_hooks(rollback, current)
-        if hook_records:
-            info["shell_hooks"] = hook_records
-        manifest_data = (json.dumps(info, indent=2) + "\n").encode()
-        if token_data:
-            token_data["manifest"] = hashlib.sha256(manifest_data).hexdigest()
-            install_token_write(token_path, token_data)
-        renorm_managed.activate(application, current, targets, manifest_data, rollback,
-                                managed=managed, runtime=runtime, files=files)
-        if token_data:
-            token_data["state"] = "committed"
-            install_token_write(token_path, token_data)
-        rollback.pop_all()
-    if managed:
-        renorm_managed.recover(application)
-    elif temp is not None:
-        try:
-            shutil.rmtree(temp)
-        except OSError as error:
-            print(f"Deployment completed. Could not remove {temp}: {error}", file=sys.stderr)
+    raise RuntimeError(
+        "Existing-installation package operations use the reviewed Install, Repair and "
+        "Uninstall core; pure configuration edits use the unified configuration save core")
 
 
 def validation_failed(validation):
@@ -2279,19 +1306,6 @@ def _doctor(context, full, validation=None, plan=None):
     return int(bool(failing) or validation_failed(validation))
 
 
-def clean(dry_run, select=()):
-    app = sys.modules[__name__]
-    if not renorm_deployment.inspect(app)["registered"]:
-        if not manifest() and not select and os.path.lexists(renorm_maintenance._clean_journal(app)):
-            pending = renorm_maintenance._recover_clean(app, dry=dry_run)
-            if dry_run:
-                for path, _mode in pending:
-                    print(f"Interrupted cleanup: {path}")
-            return
-        raise RuntimeError("No deployment for this application is registered")
-    return renorm_maintenance.clean(app, dry_run, select)
-
-
 def uninstall(dry_run, keep_config=False, yes=False):
     return renorm_maintenance.uninstall(
         sys.modules[__name__], dry_run, keep_config=keep_config, yes=yes)
@@ -2357,6 +1371,11 @@ Dependencies:
   deps             Inspect and manage dependencies
   python           Configure the Python runtime
 
+Packages:
+  install --package NAME   Install a missing Private package
+  repair NAME...           Repair recorded broken Private package(s)
+  uninstall --package NAME Remove one Private installation without changing configuration
+
 Maintenance:
   doctor           Diagnose installation issues
   clean            Clean unused resources
@@ -2367,8 +1386,8 @@ Advanced diagnostics:
 
 Run renorm manage <command> --help for details."""
 
-MANAGE_COMMANDS = ("install", "deploy", "upgrade", "uninstall", "deps", "python", "doctor",
-                   "clean", "graphics-check", "test-reap")
+MANAGE_COMMANDS = ("install", "deploy", "upgrade", "uninstall", "repair", "deps", "python",
+                   "doctor", "clean", "graphics-check", "test-reap")
 # Transitional forwarding only: keep for one release cycle so the previous
 # installer entry points can reach the new namespace. Remove once upgrades
 # from deployments before this change are no longer supported.
@@ -2521,12 +1540,13 @@ def main():
         env = os.environ.copy()
         env["RENORM_BOOTSTRAP_PYTHON"] = sys.executable
         execute("/bin/sh", active / "install.sh", "--upgrade", *args, env=env)
-    if action in ("install", "deploy", "clean", "uninstall"):
+    if action in ("install", "deploy", "clean", "uninstall", "repair"):
         descriptions = {
             "deploy": "Deploy a verified unpacked application into managed storage.",
-            "install": "Install or configure RenormTerm for this application.",
+            "install": "Install an application or a missing Private package.",
+            "repair": "Repair recorded broken Private installation(s).",
             "clean": "Remove disposable RenormTerm resources.",
-            "uninstall": "Remove the RenormTerm installation and its managed data.",
+            "uninstall": "Remove RenormTerm or one Private installation.",
         }
         epilogs = {
             "uninstall": (
@@ -2549,9 +1569,17 @@ def main():
                                 help="remove only the reviewed clean-plan paths")
             parser.add_argument("--yes", action="store_true",
                                 help="confirm explicit Mason removal from a script")
+        if action == "repair":
+            parser.add_argument("names", nargs="+", metavar="PACKAGE")
+            parser.add_argument("--archives", type=Path, metavar="DIR",
+                                help="use matching checksum-verified Private release archives from DIR")
+            parser.add_argument("--yes", action="store_true",
+                                help="confirm the reviewed repair plan without prompting")
         if action == "uninstall":
             parser.add_argument("--keep-config", action="store_true",
                                 help="preserve user configuration; unknown user files are always retained")
+            parser.add_argument("--package", metavar="NAME",
+                                help="remove only this package's complete Private installation directory")
             parser.add_argument("--yes", action="store_true",
                                 help="confirm uninstall without prompting")
         if action == "deploy":
@@ -2584,8 +1612,8 @@ def main():
         if action == "clean":
             raise RuntimeError(
                 "Clean is temporarily unavailable until Private record maintenance is migrated")
-        if action == "install":
-            settings.repair = sorted(set(settings.package))
+        if action == "uninstall" and settings.package and settings.keep_config:
+            parser.error("--keep-config applies only to the overall RenormTerm uninstall")
         settings.update = False
         if action == "clean" and settings.remove_mason and settings.select:
             parser.error("Use either --remove-mason or --select for a single clean operation")
@@ -2596,42 +1624,49 @@ def main():
             return renorm_managed.deploy(app_module, settings)
         if action == "install" and renorm_config.legacy_evidence(app_module):
             raise RuntimeError(renorm_config.legacy_error())
-        config_flags = bool(settings.feature or settings.language
-                            or settings.component or settings.dep)
-        install_flags = bool(settings.package or settings.preset or settings.local
-                             or settings.archives or settings.pilot
-                             or settings.prune_unused_private)
-        if (action == "install" and config_flags and not install_flags
+        config_flags = action == "install" and bool(
+            settings.feature or settings.language or settings.component or settings.dep)
+        if action == "repair":
+            return renorm_maintenance.run_package_operation(
+                app_module, "repair", names=settings.names,
+                archives=settings.archives, dry_run=settings.dry_run, yes=settings.yes)
+        if action == "uninstall" and settings.package:
+            return renorm_maintenance.run_package_operation(
+                app_module, "package-uninstall", name=settings.package,
+                dry_run=settings.dry_run, yes=settings.yes)
+        if action == "install" and settings.package:
+            if config_flags or settings.preset or settings.local or settings.pilot \
+                    or settings.prune_unused_private:
+                raise RuntimeError("Install --package only installs the selected Private "
+                                   "packages; save configuration or run first installation "
+                                   "separately")
+            if renorm_config.snapshot(app_module) is None:
+                raise RuntimeError("Install --package requires an existing RenormTerm "
+                                   "configuration; run first installation without --package")
+            return renorm_maintenance.run_package_operation(
+                app_module, "install", names=settings.package,
+                archives=settings.archives, dry_run=settings.dry_run, yes=settings.yes)
+        if (action == "install" and config_flags and not (
+                settings.preset or settings.local or settings.archives or settings.pilot
+                or settings.prune_unused_private)
                 and renorm_config.snapshot(app_module) is not None):
             new_config = renorm_config.from_options(app_module, settings)
             renorm_manager.save_configuration(app_module, new_config,
                                                dry_run=settings.dry_run)
             return 0
+        if action == "install" and renorm_config.snapshot(app_module) is not None:
+            raise RuntimeError("Specify --package NAME to install a Private package on an "
+                               "existing installation; Feature, Provider and Python edits "
+                               "use --feature/--language/--component/--dep or Manager")
         if settings.dry_run and action == "install":
             renorm_maintenance.install(app_module, settings)
             return 0
         if settings.dry_run:
-            if action == "clean":
-                if settings.remove_mason:
-                    result = renorm_maintenance.clean_mason(app_module, settings.remove_mason, True)
-                    if result["errors"]:
-                        raise RuntimeError("; ".join(result["errors"]))
-                else:
-                    clean(True, settings.select)
-            else:
-                uninstall(True, settings.keep_config)
+            uninstall(True, settings.keep_config)
             return 0
         with renorm_maintenance.locked(app_module):
             if action == "install":
                 renorm_maintenance.install(app_module, settings)
-            elif action == "clean":
-                if settings.remove_mason:
-                    result = renorm_maintenance.clean_mason(app_module, settings.remove_mason, False,
-                                                            settings.yes)
-                    if result["errors"]:
-                        raise RuntimeError("; ".join(result["errors"]))
-                else:
-                    clean(settings.dry_run, settings.select)
             else:
                 uninstall(False, settings.keep_config, settings.yes)
         return 0

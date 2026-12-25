@@ -335,20 +335,37 @@ This replaces an unchanged legacy Bash hook with the guarded unified hook and
 adds the Zsh hook where applicable. Use `--pilot` to leave external shell files
 unchanged. No separate migration step is required.
 
-Installed Private packages whose release pin or content changed can be refreshed
-through **Redeploy** in Package Detail. Redeploy uses the existing package
-repair planner and scoped runtime transaction; it preserves configured
-providers, ownership and execution bindings, does not provision missing
-optional tools implicitly, and never modifies Shared software. Application
-Upgrades and `scripts/deploy-local.sh` deployments reconcile changed Private
-release pins, archive checksums, Mason lock inputs and plugin locks in their
-existing transaction, reusing the runtime when no reconciliation is required.
+Existing Private installations use three distinct reviewed operations sharing
+the same package planning, dedicated-directory ownership and durable runtime
+transaction:
 
-`renorm manage install --package NAME` is the ordinary scoped
-installation/repair path. It installs a missing eligible package or repairs an
-unavailable or incompatible installation, but it does not necessarily refresh a
-still-compatible Private release solely because its archive pin changed; use
-Package Detail Redeploy for that refresh case.
+- `renorm manage install --package NAME` installs only a target without a
+  Private record. A target with an existing dedicated directory residual is
+  allowed and its complete dedicated directory is replaced. A recorded healthy,
+  broken or pending installation is never overwritten by Install.
+- `renorm manage repair NAME...` repairs only recorded broken installations.
+  It preserves the installation record intent, overwrites the target dedicated
+  directory, and leaves previous evidence/config/runtime unchanged if
+  preparation or commit fails. Pending installations are not changed
+  automatically and healthy installations have no Repair action.
+- `renorm manage uninstall --package NAME` deletes only the named Private
+  package's complete dedicated installation directory, record and package
+  entry. It never cascades to other packages and does not change Provider,
+  Feature, component or Python settings. Symlinked or escaping dedicated paths
+  are refused; external Shared software and user files outside the directory
+  boundary are never touched.
+
+All three operations require no active protected runtime, print the complete
+plan before confirmation, and revalidate the plan under the maintenance lock
+before commit. Uninstall warns from actual availability after removal: removing
+a Private Core that makes the selected Provider unusable requires explicit
+confirmation and warns that new workspaces may fail without automatic
+cross-Provider fallback; an already unusable selected Provider is reported
+factually rather than blamed on the removal. Install and Repair disclose any
+additional prerequisite installations in the same structured plan used by the
+CLI and Manager. `--yes` confirms from scripts and `--dry-run` shows the review
+without changing files or records. Application Upgrade and Clean remain
+withdrawn until their later migration steps.
 
 ## Lossless checkout migration
 
@@ -629,12 +646,14 @@ activation through Manager Package Details or:
 
 ```bash
 ./bin/renorm manage install --package termpdf --dry-run
-./bin/renorm manage install --package termpdf
+./bin/renorm manage install --package termpdf --yes
+./bin/renorm manage repair termpdf --yes
+./bin/renorm manage uninstall --package termpdf --yes
 ```
 
-This ordinary scoped install/repair path does not replace Package Detail
-**Redeploy** for refreshing a still-compatible Private release after an archive
-pin change.
+These commands do not change Provider, Feature, component or Python settings.
+Use Repair only for a recorded broken installation and Uninstall only to remove
+one Private installation completely.
 
 Shared software remains the user's responsibility. The user configuration lives
 at `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/config.json`.

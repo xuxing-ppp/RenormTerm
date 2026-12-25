@@ -462,17 +462,6 @@ def workspace_start(app):
         if hasattr(app, "MANIFEST"):
             if pending(app):
                 raise RuntimeError("Recover the interrupted application activation before opening a workspace")
-            evidence = maintenance.package_transaction_evidence(app)
-            if evidence and evidence.get("journal"):
-                state = evidence.get("state") or "unreadable"
-                message = (
-                    f"An interrupted package transaction ({state}) must be recovered before "
-                    "opening a workspace. Rerun the interrupted maintenance operation from an "
-                    "external terminal (for example `renorm manage install`) or use Manager; "
-                    "do not delete the journal, install token, or backups.")
-                if evidence.get("error"):
-                    message += " " + evidence["error"]
-                raise RuntimeError(message)
             current = app.manifest()
             if current.get("artifact_id") and not deployment.registered(app, current):
                 raise RuntimeError("Open this workspace from the active RenormTerm deployment")
@@ -637,21 +626,12 @@ def deploy_locked(app, source, metadata, options, maintenance):
         raise RuntimeError(
             "Application upgrade is temporarily unavailable while dependency records "
             "are migrated to the authoritative Private record format")
-    if current and not repeat:
-        if (current.get("artifact_id") or current.get("application_owner") not in (None, "checkout")
-                or not isinstance(old_root, str) or not Path(old_root).is_absolute()
-                or not os.path.lexists(Path(old_root) / ".git")
-                or os.path.lexists(Path(old_root) / deployment.OWNER)):
-            raise RuntimeError("Deployment is neither the same managed version nor a Git checkout")
-    if current and not repeat:
-        with using_root(app, Path(old_root)):
-            deployment.revision_info(app, {"artifact": None, "kind": "checkout"},
-                                     strict=True, display=False)
-    previous_targets = app.paths(Path(old_root)) if old_root else {}
-    for path in targets:
+    for path, target in targets.items():
         value = link_value(path)
-        if value is not None and (value != current.get("links", {}).get(str(path))
-                                  or value != str(previous_targets.get(path))):
+        if repeat:
+            if value not in (None, current.get("links", {}).get(str(path)), str(target)):
+                raise RuntimeError(f"Conflicting unowned path: {path}")
+        elif value is not None:
             raise RuntimeError(f"Conflicting unowned path: {path}")
     if repeat:
         stage(app, source, metadata, dry_run=True)
@@ -663,65 +643,13 @@ def deploy_locked(app, source, metadata, options, maintenance):
             maintenance.reconcile_applications(app)
         print(f"Already deployed: {destination}")
         return 0
-    if current or app.RUNTIME_DATA.exists():
+    if app.RUNTIME_DATA.exists():
         check_inactive(app, maintenance)
-    if current:
-        if (options.preset or options.dep or options.feature
-                or options.language or options.component or options.archives or options.local):
-            raise RuntimeError("Checkout migration preserves the existing configuration and dependencies")
-        stamp = app.RUNTIME_DATA / ".locks"
-        runtime_dirty = (not stamp.is_file() or stamp.is_symlink()
-                         or stamp.read_text() != app.lock_hash()
-                         or any(app.runtime_repairs(None).values()))
-        if runtime_dirty:
-            raise RuntimeError("Existing runtime is incompatible with this artifact; repair it before migrating")
-        # Refuse a runtime requiring changes to the dependency contract.
-        for name in ("deps/catalog.json", "deps/compatibility.json", "deps/tools.json", "deps/apt.txt"):
-            if (Path(old_root) / name).read_bytes() != (source / name).read_bytes():
-                raise RuntimeError(f"Runtime dependency contract changed: {name}")
-        runtime_plan = None
     if not options.dry_run:
         stage(app, source, metadata, dry_run=True)
-    if not options.dry_run and not options.yes and (current or options.local):
-        action = "Migrate the checkout deployment" if current else "Deploy using the prepared runtime"
-        if input(f"{action} to {destination}? [y/N] ").strip().lower() not in ("y", "yes"):
+    if not options.dry_run and not options.yes and options.local:
+        if input(f"Deploy using the prepared runtime to {destination}? [y/N] ").strip().lower() not in ("y", "yes"):
             raise RuntimeError("Deployment cancelled")
-    if current:
-        for path, target in targets.items():
-            print(f"{path} -> {target}")
-        if options.dry_run:
-            return 0
-        stage(app, source, metadata, dry_run=False)
-        runtime = None
-        temp = None
-        try:
-            if runtime_plan:
-                deps, selected, actions, policy, mason, before = runtime_plan
-                with using_root(app, destination):
-                    temp = app.setup_runtime(
-                        deps, selected, actions, False,
-                        archives=getattr(options, "archives", None),
-                        mason_selection=mason, prepare=True)
-                if temp is not None:
-                    runtime = runtime_evidence(
-                        app, temp, staged_receipts(app, deps, temp, mason, before))
-            check_inactive(app, maintenance)
-            info = dict(current, root=str(destination), revision=metadata["revision"],
-                        artifact_id=metadata["artifact_id"], application_owner="renormterm",
-                        index_version=INDEX_VERSION,
-                        links={str(path): str(target) for path, target in targets.items()})
-            info.pop("previous_artifact_id", None)
-            info.pop("python", None)
-            files = {}
-            with app.RollbackStack() as rollback:
-                activate(app, current, targets, (json.dumps(info, indent=2) + "\n").encode(),
-                         rollback, managed=True, runtime=runtime, files=files)
-                rollback.pop_all()
-            recover(app)
-        finally:
-            if temp is not None and not pending(app) and temp.exists():
-                shutil.rmtree(temp)
-        return 0
     stage(app, source, metadata, dry_run=options.dry_run)
     options.managed_targets = targets
     with using_root(app, source if options.dry_run else destination):
