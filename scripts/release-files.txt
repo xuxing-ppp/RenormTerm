@@ -1,6 +1,7 @@
 LICENSE
 THIRD_PARTY_NOTICES.md
 bin/renorm
+bin/renorm_activity.py
 bin/renorm_app.py
 bin/renorm_client.py
 bin/renorm_config.py

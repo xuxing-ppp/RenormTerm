@@ -8,6 +8,7 @@ unit and platform contract tests on Ubuntu x86-64 and Apple Silicon macOS.
 Python 3.12 is the recommended development interpreter.
 
 ```bash
+python3 -B tests/activity.py
 python3 -B tests/configuration.py
 python3 -B tests/dependencies.py
 python3 -B tests/distribution.py

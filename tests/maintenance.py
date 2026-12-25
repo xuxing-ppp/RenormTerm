@@ -107,6 +107,11 @@ class MaintenanceTests(unittest.TestCase):
         self.directory = TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.base = Path(self.directory.name)
+        runtime = TemporaryDirectory(
+            prefix="rt-run-", dir="/private/tmp" if renorm_platform.DARWIN else "/var/tmp")
+        self.addCleanup(runtime.cleanup)
+        self.runtime_dir = Path(runtime.name).resolve()
+        self.sockets = self.runtime_dir / "renormterm"
         self.app = load_app()
         self.addCleanup(lambda: sys.modules.pop("renorm_maintenance_fixture", None))
         self.manager = FakeManager(self.base)
@@ -117,14 +122,15 @@ class MaintenanceTests(unittest.TestCase):
             DATA=self.base / "data/renormterm",
             STATE=self.base / "state/renormterm",
             CACHE=self.base / "cache/renormterm",
+            RUNTIME=self.runtime_dir,
             RUNTIME_DATA=self.base / "data/renormterm/runtime",
             MANIFEST=self.base / "state/renormterm/deployment.json",
             ENTRY=self.base / "home/.local/bin/renorm",
             host=SimpleNamespace(
                 DARWIN=False, LINUX=True, MANAGED=False,
-                copy_runtime=renorm_platform.copy_runtime, preview_ended=renorm_platform.preview_ended),
+                copy_runtime=renorm_platform.copy_runtime),
             manager=lambda: self.manager,
-            zellij_env=lambda make=True: {"ZELLIJ_SOCKET_DIR": str(self.base / "run/zellij")},
+            zellij_env=lambda make=True: {"ZELLIJ_SOCKET_DIR": str(self.sockets)},
             paths=lambda: {},
             install_lazy=lambda runtime: None,
             editor_check=lambda *args, **kwargs: None,
@@ -1037,33 +1043,35 @@ class MaintenanceTests(unittest.TestCase):
             self.base / "shared/a/taplo", self.base / "shared/b/taplo"))
 
     def test_activity_blockers_show_project_paths(self):
-        current = "renormterm-current"
-        other = "renormterm-other"
-        unresolved = "renormterm-unresolved"
-        self.manager.origin = lambda: current
-        socket_root = Path("/var/tmp") / ("rt-zs-" + uuid.uuid4().hex[:8])
+        socket_root = self.sockets
         root = socket_root / "contract_version_1"
-        root.mkdir(parents=True)
-        self.addCleanup(shutil.rmtree, socket_root)
-        self.app.zellij_env = lambda make=True: {"ZELLIJ_SOCKET_DIR": str(socket_root)}
+        socket_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        root.mkdir(mode=0o700, exist_ok=True)
+        current_path = self.app.HOME / "Data/project"
+        other_path = self.base / "other-project"
+        current_path.mkdir(parents=True, exist_ok=True)
+        other_path.mkdir(parents=True, exist_ok=True)
+        current = "renormterm-" + hashlib.sha256(os.fsencode(current_path)).hexdigest()[:12]
+        other = "renormterm-" + hashlib.sha256(os.fsencode(other_path)).hexdigest()[:12]
+        unresolved = "renormterm-unresolved"
         listeners = []
         for name in (current, other, unresolved):
+            path = root / name
+            if path.exists():
+                path.unlink()
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            listener.bind(str(root / name))
+            listener.bind(str(path))
             listener.listen(8)
             listeners.append(listener)
         self.addCleanup(lambda: [listener.close() for listener in listeners])
-        self.manager.store.mkdir(parents=True)
-        current_path = self.app.HOME / "Data/project"
-        other_path = self.base / "other-project"
-        current_path.mkdir(parents=True)
-        other_path.mkdir(parents=True)
+        self.manager.store.mkdir(parents=True, mode=0o700, exist_ok=True)
         (self.manager.store / "index.json").write_text(json.dumps({
             "version": 3,
             "workspaces": {current: {"path": str(current_path)},
                            other: {"path": str(other_path)}},
             "terminals": {}}))
-        report = maintenance.activity(self.app)
+        with patch.dict(os.environ, {"ZELLIJ_SESSION_NAME": current}):
+            report = maintenance.activity(self.app)
         self.assertIn(current, report["sessions"])
         self.assertIn(other, report["sessions"])
         message = maintenance._activity_message(report)
@@ -1480,20 +1488,25 @@ class MaintenanceTests(unittest.TestCase):
 
     @contextmanager
     def running_workspace(self, name="renormterm-active"):
-        socket_root = Path("/var/tmp") / ("rt-zs-" + uuid.uuid4().hex[:8])
+        runtime = TemporaryDirectory(
+            prefix="rt-run-", dir="/private/tmp" if renorm_platform.DARWIN else "/var/tmp")
+        original_runtime, original_env = self.app.RUNTIME, self.app.zellij_env
+        self.app.RUNTIME = Path(runtime.name).resolve()
+        socket_root = self.app.RUNTIME / "renormterm"
+        socket_root.mkdir(mode=0o700)
         root = socket_root / "contract_version_1"
-        root.mkdir(parents=True)
+        root.mkdir(mode=0o700)
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(root / name))
         listener.listen(32)
-        original = self.app.zellij_env
         self.app.zellij_env = lambda make=True: {"ZELLIJ_SOCKET_DIR": str(socket_root)}
         try:
             yield
         finally:
             listener.close()
-            self.app.zellij_env = original
-            shutil.rmtree(socket_root)
+            self.app.RUNTIME = original_runtime
+            self.app.zellij_env = original_env
+            runtime.cleanup()
 
     def test_running_workspace_blocks_private_cleanup(self):
         self.save_config()
@@ -1864,7 +1877,7 @@ class MaintenanceTests(unittest.TestCase):
         (self.app.CACHE / "preview/file").write_text("cache")
         (self.app.STATE / "nvim").mkdir()
         (self.app.STATE / "nvim/log").write_text("log")
-        (self.app.STATE / "managed").mkdir()
+        (self.app.STATE / "managed").mkdir(mode=0o700)
         (self.app.STATE / "managed/index.json").write_text(json.dumps({
             "version": 3, "workspaces": {}, "terminals": {}}))
         (self.app.STATE / "dependencies.json").write_text("{}")

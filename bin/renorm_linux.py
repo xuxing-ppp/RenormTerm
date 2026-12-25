@@ -84,7 +84,7 @@ def scope_processes(self, kind, key=""):
     return members
 
 
-def activity_scopes(self):
+def activity_scopes(tag):
     """Return live workspace, terminal and backend scopes from one /proc pass.
 
     Descendant cgroups and scopes without an index record are included. Only an
@@ -92,7 +92,7 @@ def activity_scopes(self):
     processes cannot block maintenance.
     """
     pattern = re.compile(
-        re.escape(f"renorm-{self.tag}-")
+        re.escape(f"renorm-{tag}-")
         + r"(?:(workspace|terminal)(?:-([^/]+))?|(backend))\.scope(?:/|$)")
     workspaces, terminals, backend, unknown = set(), set(), False, False
     try:

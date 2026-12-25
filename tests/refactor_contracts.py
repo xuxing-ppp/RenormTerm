@@ -26,7 +26,7 @@ import refactor_isolation as isolation
 
 ROOT = isolation.ROOT
 sys.path.insert(0, str(ROOT / "bin"))
-ENABLED_STEPS = frozenset({1, 2, 3})
+ENABLED_STEPS = frozenset({1, 2, 3, 4})
 
 
 @dataclass(frozen=True)
@@ -1087,6 +1087,384 @@ with patch.dict(os.environ, {"RENORM_PYTHON": "/stale/override"}):
     return True, "editor/workspace and terminal environments derive RENORM_PYTHON from the selected interpreter"
 
 
+
+def _activity_independent_probe():
+    import json
+    import socket
+    import subprocess
+    import sys
+
+    short = "/private/tmp" if sys.platform == "darwin" else "/tmp"
+    with TemporaryDirectory(prefix="rt-ca-", dir=short) as folder, \
+            isolation.isolated_environment(prefix="rt-contract-activity-ind-") as layout:
+        runtime = Path(folder).resolve() / "run"
+        runtime.mkdir(mode=0o700)
+        state = layout.state / "renormterm"
+        cache = layout.cache / "renormterm"
+        import renorm_platform
+
+        sockets = renorm_platform.socket_root(runtime, cache.parent, False, namespace=state)
+        sockets.mkdir(mode=0o700, parents=True)
+        contract = sockets / "contract_version_1"
+        contract.mkdir(mode=0o700)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(contract / "renormterm-independent"))
+        listener.listen(8)
+        tools = Path(folder) / "tools"
+        tools.mkdir()
+        marker = Path(folder) / "tool-executed"
+        for name in ("zellij", "tmux", "systemctl"):
+            script = tools / name
+            script.write_text('#!/bin/sh\nprintf executed > "$ACTIVITY_MARKER"\nexit 127\n')
+            script.chmod(0o755)
+        child_code = r"""
+import json, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+paths = json.loads(sys.argv[2])
+blocked = {"renorm_app", "renorm_manage", "renorm_deps", "renorm_config",
+           "renorm_validation", "renorm_manager", "renorm_manager_ui",
+           "renorm_maintenance", "renorm_macos", "renorm_display", "renorm_prompt",
+           "renorm_settings", "renorm_settings_ui", "wcwidth"}
+class Block:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] in blocked:
+            raise ImportError("blocked module import: " + fullname)
+        return None
+sys.meta_path.insert(0, Block())
+import renorm_activity
+app = SimpleNamespace(STATE=Path(paths["state"]), CACHE=Path(paths["cache"]),
+                      HOME=Path(paths["home"]), RUNTIME=Path(paths["runtime"]),
+                      ROOT=Path(paths["root"]), APP="renormterm")
+report = renorm_activity.activity(app)
+print(json.dumps({"sessions": report["sessions"], "terminals": report["terminals"],
+                  "previews": report["previews"], "unknown": report["unknown"],
+                  "evidence": report["evidence"], "modules": sorted(sys.modules)}))
+"""
+        paths = {"state": str(state), "cache": str(cache), "home": str(layout.home),
+                 "runtime": str(runtime), "root": str(ROOT)}
+        env = dict(layout.env, PATH=str(tools), RENORM_PYTHON="",
+                   ACTIVITY_MARKER=str(marker))
+        try:
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", child_code, str(ROOT / "bin"), json.dumps(paths)],
+                env=env, cwd=str(layout.home), capture_output=True, text=True, timeout=30)
+        finally:
+            listener.close()
+        if result.returncode != 0:
+            return False, f"standalone activity child failed: {result.stderr[:240]}"
+        try:
+            data = json.loads(result.stdout)
+        except ValueError as error:
+            return False, f"standalone activity produced invalid output: {error}: {result.stdout[:160]}"
+        if data["sessions"] != ["renormterm-independent"] or data["unknown"]:
+            return False, f"standalone activity misclassified live socket: {data}"
+        leaked = sorted(set(data["modules"]) & {"renorm_app", "renorm_manage", "renorm_deps",
+                                                 "renorm_config", "renorm_validation",
+                                                 "renorm_manager", "renorm_manager_ui",
+                                                 "renorm_maintenance", "renorm_macos",
+                                                 "renorm_display", "wcwidth"})
+        if leaked:
+            return False, f"activity imported forbidden modules: {leaked}"
+        if marker.exists():
+            return False, "activity executed a managed command"
+    return True, ("standalone no-Core activity read a live owned socket with Manager/Core modules "
+                  "blocked and absent/broken managed tools not executed")
+
+
+def _activity_unknown_probe():
+    import hashlib
+    import json
+    import os
+    import socket
+    import subprocess
+    import sys
+
+    short = "/private/tmp" if sys.platform == "darwin" else "/tmp"
+    with TemporaryDirectory(prefix="rt-ca-", dir=short) as folder, \
+            isolation.isolated_environment(prefix="rt-contract-activity-unknown-") as layout:
+        runtime = Path(folder).resolve() / "run"
+        runtime.mkdir(mode=0o700)
+        import renorm_activity
+        import renorm_platform
+
+        state = layout.state / "renormterm"
+        cache = layout.cache / "renormterm"
+        home = layout.home
+        app = SimpleNamespace(STATE=state, CACHE=cache, HOME=home, RUNTIME=runtime,
+                              ROOT=ROOT, APP="renormterm", host=renorm_platform)
+        sockets = renorm_platform.socket_root(runtime, cache.parent, False, namespace=state)
+        sockets.mkdir(mode=0o700, parents=True)
+        project = home / "project"
+        project.mkdir(parents=True)
+        workspace = "renormterm-" + hashlib.sha256(os.fsencode(project)).hexdigest()[:12]
+        store = state / "managed"
+        store.mkdir(mode=0o700, parents=True)
+        index = store / "index.json"
+        index.write_text(json.dumps({"version": 3, "workspaces": {workspace: {"path": str(project)}},
+                                     "terminals": {}}))
+        child = subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(60)"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+        dead = subprocess.Popen([sys.executable, "-B", "-c", "pass"])
+        dead.wait(timeout=10)
+        clients = sockets / "clients"
+        token = "a" * 32
+        entry = clients / token
+        clients.mkdir(mode=0o700)
+        entry.mkdir(mode=0o700)
+        record_path = entry / "client.json"
+        record_path.write_text(json.dumps({"project": "renormterm-client", "pid": child.pid,
+                                           "start": "reused"}))
+        preview_root = cache / "preview"
+        preview_root.mkdir(mode=0o700, parents=True)
+        stale_preview = preview_root / str(dead.pid)
+        stale_preview.mkdir(mode=0o700)
+        contract = sockets / "contract_version_1"
+        contract.mkdir(mode=0o700)
+        stale_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale_socket.bind(str(contract / "renormterm-stale"))
+        stale_socket.close()
+        try:
+            report = renorm_activity.activity(app)
+            if (report["sessions"] or report["terminals"] or report["previews"]
+                    or report["unknown"] or renorm_activity.active(report)):
+                return False, f"stale project/PID records were treated as active: {report}"
+            record_path.write_text("{broken")
+            report = renorm_activity.activity(app)
+            if not report["unknown"] or not any(str(record_path) in item for item in report["evidence"]):
+                return False, f"corrupt owned client record did not name evidence: {report}"
+            message = renorm_activity.activity_message(report)
+            if "unverified process state" not in message or str(record_path) not in message:
+                return False, f"unknown evidence message lacks concrete reason: {message}"
+            record_path.unlink()
+            outside = Path(folder) / "outside"
+            outside.mkdir()
+            workspaces = cache / "workspaces"
+            workspaces.symlink_to(outside)
+            report = renorm_activity.activity(app)
+            if not report["unknown"] or not any(str(workspaces) in item for item in report["evidence"]):
+                return False, f"unreadable owned preview workspace evidence did not block: {report}"
+            workspaces.unlink()
+            if renorm_platform.DARWIN:
+                owner = sockets / "tmux-owner.json"
+                owner.write_text("{broken")
+                report = renorm_activity.activity(app)
+                if not report["unknown"] or not any(str(owner) in item for item in report["evidence"]):
+                    return False, f"corrupt Darwin owner record did not name evidence: {report}"
+                owner.unlink()
+            live = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            live.bind(str(contract / "renormterm-live"))
+            live.listen(8)
+            try:
+                link = preview_root / "999999"
+                link.symlink_to(outside)
+                report = renorm_activity.activity(app)
+                if (report["sessions"] != ["renormterm-live"] or not report["unknown"]
+                        or not any(str(link) in item for item in report["evidence"])):
+                    return False, f"unknown preview evidence hid or failed to name live activity: {report}"
+                link.unlink()
+            finally:
+                live.close()
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+    return True, ("stale records and reused PID were ignored; corrupt client/owner and "
+                  "unreadable preview resources blocked with concrete evidence")
+
+
+def _activity_closed_ui_terminal_probe():
+    import hashlib
+    import json
+    import os
+    import socket
+    import subprocess
+    import sys
+
+    short = "/private/tmp" if sys.platform == "darwin" else "/tmp"
+    with TemporaryDirectory(prefix="rt-ca-", dir=short) as folder, \
+            isolation.isolated_environment(prefix="rt-contract-activity-terminal-") as layout:
+        runtime = Path(folder).resolve() / "run"
+        runtime.mkdir(mode=0o700)
+        import renorm_activity
+        import renorm_linux
+        import renorm_platform
+        import renorm_process
+
+        state = layout.state / "renormterm"
+        cache = layout.cache / "renormterm"
+        home = layout.home
+        app = SimpleNamespace(STATE=state, CACHE=cache, HOME=home, RUNTIME=runtime,
+                              ROOT=ROOT, APP="renormterm", host=renorm_platform)
+        sockets = renorm_platform.socket_root(runtime, cache.parent, False, namespace=state)
+        sockets.mkdir(mode=0o700, parents=True)
+        project = home / "project"
+        project.mkdir(parents=True)
+        workspace = "renormterm-" + hashlib.sha256(os.fsencode(project)).hexdigest()[:12]
+        identifier = "b" * 32
+        store = state / "managed"
+        store.mkdir(mode=0o700, parents=True)
+        (store / "index.json").write_text(json.dumps({
+            "version": 3,
+            "workspaces": {workspace: {"path": str(project), "closed": True}},
+            "terminals": {identifier: {"workspace": workspace, "name": "term",
+                                       "default_name": "term", "name_auto": True,
+                                       "created": 1}}}))
+        owner = None
+        tmux = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        tmux.bind(str(sockets / "tmux"))
+        tmux.listen(8)
+        try:
+            if renorm_platform.DARWIN:
+                identity = renorm_process.process(os.getpid())
+                owner = sockets / "tmux-owner.json"
+                owner.write_text(json.dumps({
+                    "boot": renorm_process.boot_id(), "pid": os.getpid(),
+                    "start": identity.start}))
+            unrelated_dir = Path(folder) / "unrelated"
+            unrelated_dir.mkdir()
+            unrelated = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            unrelated.bind(str(unrelated_dir / "tmux"))
+            unrelated.listen(8)
+            try:
+                report = renorm_activity.activity(app)
+                if (report["sessions"] or "term" not in report["terminals"]
+                        or report["unknown"] or not renorm_activity.active(report)):
+                    return False, f"live private terminal with closed UI not classified: {report}"
+                tmux.close()
+                (sockets / "tmux").unlink()
+                if owner is not None:
+                    owner.unlink()
+                report = renorm_activity.activity(app)
+                if (report["terminals"] or report["sessions"] or report["unknown"]
+                        or renorm_activity.active(report)):
+                    return False, f"exited owned terminal or unrelated tmux blocked: {report}"
+            finally:
+                unrelated.close()
+        finally:
+            tmux.close()
+            if (sockets / "tmux").exists():
+                (sockets / "tmux").unlink()
+        child = subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(60)"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+        try:
+            preview_root = cache / "preview"
+            preview_root.mkdir(mode=0o700, parents=True)
+            preview = preview_root / str(child.pid)
+            preview.mkdir(mode=0o700)
+            report = renorm_activity.activity(app)
+            if report["previews"] != [str(preview)] or report["unknown"]:
+                return False, f"live preview was not independently classified: {report}"
+            child.terminate()
+            child.wait(timeout=5)
+            report = renorm_activity.activity(app)
+            if report["previews"] or report["unknown"] or renorm_activity.active(report):
+                return False, f"ended preview remained active: {report}"
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+        tag = hashlib.sha256(os.fsencode(state)).hexdigest()[:10]
+        proc = Path(folder) / "proc"
+        entries = {
+            "10": f"0::/user.slice/renorm-{tag}-workspace-{workspace}.scope/child.scope",
+            "11": f"0::/user.slice/renorm-{tag}-terminal-{identifier}.scope",
+            "12": f"0::/user.slice/renorm-{tag}-backend.scope",
+            "13": "0::/user.slice/unrelated.scope",
+        }
+        for pid, cgroup in entries.items():
+            (proc / pid).mkdir(parents=True)
+            (proc / pid / "cgroup").write_text(cgroup + "\n")
+        scoped_app = SimpleNamespace(STATE=state, CACHE=cache, HOME=home, RUNTIME=runtime,
+                                     ROOT=ROOT, APP="renormterm",
+                                     host=SimpleNamespace(DARWIN=False, MANAGED=True))
+        with patch("renorm_linux.Path", lambda value: proc if value == "/proc" else Path(value)):
+            report = renorm_activity.activity(scoped_app)
+        if (report["sessions"] != [workspace] or "term" not in report["terminals"]
+                or "private backend" not in report["terminals"] or report["unknown"]):
+            return False, f"background scope classification failed: {report}"
+    return True, ("closed-UI live terminal blocked, exited/unrelated tmux did not, and "
+                  "preview and background scopes were classified independently")
+
+
+def _activity_readonly_manager_probe():
+    import json
+    import os
+    import socket
+    import subprocess
+    import sys
+    import time
+
+    short = "/private/tmp" if sys.platform == "darwin" else "/tmp"
+    with TemporaryDirectory(prefix="rt-ca-", dir=short) as folder, \
+            isolation.isolated_environment(prefix="rt-contract-activity-readonly-") as layout:
+        runtime = Path(folder).resolve() / "run"
+        runtime.mkdir(mode=0o700)
+        import renorm_activity
+        import renorm_platform
+        import renorm_process
+
+        state = layout.state / "renormterm"
+        cache = layout.cache / "renormterm"
+        home = layout.home
+        sockets = renorm_platform.socket_root(runtime, cache.parent, False, namespace=state)
+        sockets.mkdir(mode=0o700, parents=True)
+        contract = sockets / "contract_version_1"
+        contract.mkdir(mode=0o700)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(contract / "renormterm-live"))
+        listener.listen(8)
+        store = state / "managed"
+        store.mkdir(mode=0o700, parents=True)
+        identity = renorm_process.process(os.getpid())
+        (store / "manager.json").write_text(json.dumps({
+            "version": 1, "pid": os.getpid(), "started": time.time(),
+            "session": "workspace", "pane": "terminal_1", "revision": "probe"}))
+        app = SimpleNamespace(STATE=state, CACHE=cache, HOME=home, RUNTIME=runtime,
+                              ROOT=ROOT, APP="renormterm", host=renorm_platform)
+        env = dict(layout.env, XDG_RUNTIME_DIR=str(runtime),
+                   RENORM_ORIGINAL_XDG_RUNTIME_DIR=str(runtime),
+                   RENORM_PYTHON=sys.executable,
+                   UV_PYTHON_INSTALL_DIR=str(layout.root / "no-uv-python"))
+        try:
+            report = renorm_activity.activity(app)
+            if (report["sessions"] != ["renormterm-live"] or report["unknown"]
+                    or not renorm_activity.active(report)):
+                return False, f"live workspace evidence not classified: {report}"
+            if identity.start == "":
+                return False, "manager process identity unavailable"
+            roots = (layout.config, layout.data, layout.state, layout.cache, layout.home)
+            before = {str(path): isolation.tree_snapshot(path) for path in roots if path.exists()}
+            result = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "bin/renorm"), "manage", "python", "--json"],
+                env=env, cwd=str(home), capture_output=True, text=True, timeout=60)
+            after = {str(path): isolation.tree_snapshot(path) for path in roots if path.exists()}
+        finally:
+            listener.close()
+        if result.returncode != 0:
+            return False, f"read-only query failed while work was active: {result.stderr[:240]}"
+        try:
+            status = json.loads(result.stdout)
+        except ValueError:
+            return False, "read-only query did not return JSON"
+        if not status.get("effective", {}).get("compatible"):
+            return False, f"read-only query reported no usable interpreter: {status.get('error')}"
+        if before != after:
+            changed = sorted(set(before) ^ set(after))
+            for root in set(before) & set(after):
+                if before[root] != after[root]:
+                    changed.append(root)
+            return False, f"read-only query or activity mutated state: {changed}"
+    return True, "live activity blocks nothing for read-only query; Manager record is not activity and state is unchanged"
+
+
 def _register_contracts():
     add(
         "BASE-DISPLAY-GOLDEN",
@@ -1435,6 +1813,7 @@ def _register_contracts():
         "No configuration, installation or execution-plan mutation; operation succeeds as a read-only view",
         evidence="Legacy status/importer read-only commands do not check activity; standalone Manager and manager-not-activity semantics are implemented in step 13.",
         legacy="partial",
+        check=_activity_readonly_manager_probe,
     )
     add(
         "ACT-CONFIG-CHANGE-BLOCKED",
@@ -1871,6 +2250,7 @@ def _register_contracts():
         "Activity check reads owned sockets, process/start identity, scopes, preview/backend records directly; zellij/tmux/systemctl absent/corrupt is not activity or unknown by itself",
         evidence="Legacy bin/renorm imports the complete application modules before selecting Python, and maintenance.activity(app) calls app.manager() then legacy Manager/platform methods. Direct socket helpers exist, but no standalone no-Core activity entry.",
         legacy="mismatch",
+        check=_activity_independent_probe,
     )
     add(
         "ACT-UNKNOWN-EVIDENCE-BLOCKS-WITH-REASON",
@@ -1881,6 +2261,7 @@ def _register_contracts():
         "Unknown owned evidence blocks with concrete evidence; stale records and reused PID identified by start identity do not block",
         evidence="Legacy activity returns unknown for several read errors and stale checks exist, but evidence set still coupled to legacy Manager/records and Core readiness; full classification matrix is implemented in step 4.",
         legacy="partial",
+        check=_activity_unknown_probe,
     )
     add(
         "ACT-CLOSED-UI-LIVE-TERMINAL",
@@ -1891,6 +2272,7 @@ def _register_contracts():
         "Owned live terminal blocks modifications; unrelated tmux does not; exited terminal/only stale record does not; Preview/background scope independently classified",
         evidence="Legacy has direct tmux socket check and host integration tests, but final cross-platform evidence without Manager/Core belongs to step 4 and real Ubuntu acceptance to step 5/6.",
         legacy="partial",
+        check=_activity_closed_ui_terminal_probe,
     )
     add(
         "ACT-MANAGER-NOT-ACTIVE",

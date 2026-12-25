@@ -11,9 +11,10 @@ import subprocess as sp
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
 
+import renorm_activity
 import renorm_managed
+import renorm_process as process_state
 from renorm_manage import Manager, command, dependency_preflight
 
 
@@ -33,22 +34,7 @@ class DarwinManager(Manager):
 
     @cached_property
     def boot(self):
-        result = command(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"])
-        result.check_returncode()
-        value = result.stdout.strip()
-        if not value:
-            raise RuntimeError("Could not identify the current macOS boot")
-        return value
-
-    @staticmethod
-    def client_process(pid):
-        result = command(["/bin/ps", "-p", str(pid), "-o", "state=", "-o", "lstart="],
-                         env=dict(os.environ, LC_ALL="C"))
-        if result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip():
-            raise ProcessLookupError(pid)
-        result.check_returncode()
-        state, start = result.stdout.strip().split(maxsplit=1)
-        return SimpleNamespace(start=start, state=state[0])
+        return process_state.boot_id()
 
     def run_client(self, name):
         def disconnected(_signal, _frame):
@@ -67,31 +53,8 @@ class DarwinManager(Manager):
         return []
 
     def backend_owner(self):
-        """Return whether tmux-owner.json proves a live private backend.
-
-        ``True`` is a matching live owner, ``False`` is verified stale evidence
-        and ``None`` means ownership is pending or cannot be verified.
-        """
-        if self.socket.is_symlink():
-            return None
-        record = self.read_json(self.socket.parent / "tmux-owner.json")
-        if record is None:
-            return None if self.socket.exists() else False
-        if not isinstance(record, dict) or not record or not isinstance(record.get("boot"), str):
-            return None
-        try:
-            if record.get("boot") != self.boot:
-                return False
-            if record.get("pending"):
-                return None
-            process = self.client_process(record["pid"])
-            if process.start == record["start"] and process.state != "Z":
-                return True
-        except ProcessLookupError:
-            return False
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            return None
-        return False
+        """Return whether tmux-owner.json proves a live private backend."""
+        return renorm_activity.backend_owner(self.socket)
 
     def scope(self, kind, key=None):
         if kind == "backend":

@@ -27,6 +27,7 @@ import refactor_isolation as isolation
 
 ROOT = isolation.ROOT
 SUITES = (
+    "activity",
     "configuration",
     "dependencies",
     "distribution",

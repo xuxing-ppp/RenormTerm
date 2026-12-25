@@ -105,19 +105,6 @@ def copy_runtime(source, target):
         subprocess.run(["cp", "-a", "--reflink=auto", str(source) + "/.", target], check=True)
 
 
-def preview_ended(pid):
-    if LINUX:
-        return not (Path("/proc") / pid).exists()
-    if DARWIN and int(pid) > 0:
-        try:
-            os.kill(int(pid), 0)
-        except ProcessLookupError:
-            return True
-        except (PermissionError, OverflowError):
-            pass
-    return False
-
-
 def require_managed():
     if not MANAGED:
         raise RuntimeError("Managed project and terminal operations are unavailable on this platform")
