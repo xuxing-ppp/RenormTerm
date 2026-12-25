@@ -1,0 +1,1464 @@
+#!/usr/bin/env python3
+"""Refactor contract registry, baseline checks and legacy mismatch observations.
+
+``ENABLED_STEPS`` is the required set. Step 1 contains only behavior that is
+already accepted and must not regress. Contracts owned by later steps stay as
+explicit decision tables until the implementation arrives; ``--observe`` runs
+their probes against the legacy code and reports either an observed mismatch
+or a harness error. Mismatches are expected in observation mode and are never
+converted into skips or permanent failing tests.
+"""
+
+import argparse
+import io
+import json
+import os
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import refactor_isolation as isolation
+
+ROOT = isolation.ROOT
+sys.path.insert(0, str(ROOT / "bin"))
+ENABLED_STEPS = frozenset({1})
+
+
+@dataclass(frozen=True)
+class Contract:
+    id: str
+    plan: str
+    step: int
+    title: str
+    given: str
+    expected: str
+    legacy: str = "not-probed"
+    evidence: str = ""
+    check: object = field(default=None, repr=False, compare=False)
+
+
+CONTRACTS = []
+
+
+def add(
+    identifier,
+    plan,
+    step,
+    title,
+    given,
+    expected,
+    *,
+    legacy="not-probed",
+    evidence="",
+    check=None,
+):
+    CONTRACTS.append(
+        Contract(
+            identifier, plan, step, title, given, expected, legacy, evidence, check
+        )
+    )
+
+
+class FakeManager:
+    @staticmethod
+    def read_json(path):
+        try:
+            return json.loads(path.read_text())
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def write_file(path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value)
+
+
+def fake_app(root):
+    app = SimpleNamespace(
+        ROOT=ROOT,
+        HOME=root / "home",
+        CONFIG=root / "config/renormterm",
+        DATA=root / "data/renormterm",
+        STATE=root / "state/renormterm",
+        CACHE=root / "cache/renormterm",
+        RUNTIME_DATA=root / "data/renormterm/runtime",
+        ENTRY=root / "home/.local/bin/renorm",
+        MANIFEST=root / "state/renormterm/deployment.json",
+        Manager=FakeManager,
+    )
+    for path in (app.STATE, app.CACHE, app.RUNTIME_DATA):
+        path.mkdir(parents=True, exist_ok=True)
+    return app
+
+
+def _tool(path, compatible=True):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if compatible:
+        body = """#!/bin/sh
+case "$1" in
+  --version) printf '%s\\n' 'ripgrep 16.0.0' ;;
+  --help) printf '%s\\n' '--files --json' ;;
+  *) printf '%s\\n' 'missing interface' ;;
+esac
+"""
+    else:
+        body = """#!/bin/sh
+case "$1" in
+  --version) printf '%s\\n' 'ripgrep 16.0.0' ;;
+  *) printf '%s\\n' 'missing interfaces' ;;
+esac
+"""
+    path.write_text(body)
+    path.chmod(0o755)
+    return path
+
+
+def _display_probe():
+    import contextlib
+
+    import renorm_display as display
+
+    record = json.loads((ROOT / "tests/refactor-display-baseline.json").read_text())
+    problems = []
+    for name, expected in record["samples"].items():
+        text = expected["text"]
+        clusters = list(display.graphemes(text))
+        actual = {
+            "graphemes": clusters,
+            "cluster_widths": [display.cluster_width(cluster) for cluster in clusters],
+            "display_width": display.display_width(text),
+        }
+        for key, value in actual.items():
+            if value != expected[key]:
+                problems.append(f"{name}.{key}: {value!r} != {expected[key]!r}")
+    for name, widths in record["clip_wrap"].items():
+        text = record["samples"][name]["text"]
+        for width_text, expected in widths.items():
+            width = int(width_text)
+            clipped, tail, lines = (
+                display.clip(text, width),
+                display.tail_clip(text, width),
+                list(display.wrap(text, width)),
+            )
+            actual = {
+                "clip": clipped,
+                "clip_width": display.display_width(clipped),
+                "tail_clip": tail,
+                "tail_clip_width": display.display_width(tail),
+                "wrap": lines,
+                "wrap_widths": [display.display_width(line) for line in lines],
+            }
+            for key, value in actual.items():
+                if value != expected[key]:
+                    problems.append(
+                        f"{name}@{width}.{key}: {value!r} != {expected[key]!r}"
+                    )
+    columns = [
+        display.Column("name", "Project", minimum=5),
+        display.Column("path", "Path", minimum=8),
+        display.Column("status", "Status", status=True, minimum=4),
+        display.Column("note", "Note", minimum=4),
+    ]
+    rows = [
+        {
+            "name": "中文项目",
+            "path": "/data/项目/长名称",
+            "status": "Attached",
+            "note": "e\u0301 👩🏽‍💻",
+        },
+        {"name": "ascii", "path": "/data/tmp/demo", "status": "Closed", "note": "1️⃣ 🇨🇳"},
+        {"name": "empty", "path": None, "status": "", "note": "a\u0301\tb\nc" * 5},
+    ]
+    for width, expected in record["tables"].items():
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            if width == "empty":
+                display.table(columns, [], 80)
+            else:
+                display.table(columns, rows, int(width))
+        actual = output.getvalue().splitlines()
+        if actual != expected:
+            problems.append(f"table[{width}] differs")
+    if problems:
+        return False, f"{len(problems)} display differences; first: {problems[0]}"
+    return True, (
+        f"{len(record['samples'])} grapheme/width samples, "
+        f"{len(record['clip_wrap'])} clip/wrap cases, "
+        f"{len(record['tables'])} tables match frozen baseline"
+    )
+
+
+def _provider_probe(selected, shared_compatible, private_healthy):
+    import renorm_deps
+
+    with TemporaryDirectory(prefix="rt-contract-provider-") as folder:
+        base = Path(folder)
+        app = fake_app(base / "app")
+        shared_dir = base / "shared"
+        shared = _tool(shared_dir / "rg", compatible=shared_compatible)
+        private = app.RUNTIME_DATA / "tools/rg/rg"
+        deps = renorm_deps.Dependencies(app)
+        if private_healthy:
+            _tool(private, compatible=True)
+            # A healthy Private release needs its pin and content evidence.
+            (app.RUNTIME_DATA / "dependencies.json").write_text(
+                json.dumps(
+                    {
+                        "schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION,
+                        "selected": {},
+                        "verified": {"rg": renorm_deps.signature(private)},
+                        "releases": {"rg": deps.releases["rg"]["sha256"]},
+                    }
+                )
+            )
+        deps.base_path = [shared_dir]
+        deps.names = ["rg"]
+        deps.libraries = {}
+        deps.env = dict(deps.env, PATH=str(shared_dir) + ":/usr/bin:/bin")
+        decision = deps.resolve("rg", policy=selected, probe=True)
+        expected = (
+            str(shared)
+            if selected == "shared" and shared_compatible
+            else (str(private) if selected == "private" and private_healthy else None)
+        )
+        actual = str(decision["target"]) if decision["target"] is not None else None
+        if actual != expected:
+            return (
+                False,
+                f"selected={selected}, shared_ok={shared_compatible}, private_ok={private_healthy}: target={actual}, status={decision['status']}",
+            )
+        return (
+            True,
+            f"target={Path(actual).name if actual else None}, status={decision['status']}",
+        )
+
+
+def _shared_order_probe(mode):
+    import renorm_deps
+
+    with TemporaryDirectory(prefix="rt-contract-order-") as folder:
+        base = Path(folder)
+        app = fake_app(base / "app")
+        first_dir, second_dir = base / "first", base / "second"
+        first = _tool(first_dir / "rg", compatible=mode != "leading-incompatible")
+        _tool(second_dir / "rg", compatible=True)
+        deps = renorm_deps.Dependencies(app)
+        deps.base_path = [first_dir, second_dir]
+        deps.names = ["rg"]
+        deps.libraries = {}
+        deps.env = dict(deps.env, PATH=f"{first_dir}:{second_dir}:/usr/bin:/bin")
+        decision = deps.resolve("rg", policy="shared", probe=True)
+        expected = None if mode == "leading-incompatible" else str(first)
+        actual = str(decision["target"]) if decision["target"] is not None else None
+        if actual != expected:
+            return False, f"shared target={actual}, status={decision['status']}"
+        return True, f"shared target={actual or None}, status={decision['status']}"
+
+
+def _file_check(payload, expect_reject):
+    import renorm_config
+
+    with TemporaryDirectory(prefix="rt-contract-config-") as folder:
+        base = Path(folder)
+        app = fake_app(base)
+        path = renorm_config.config_path(app)
+        path.parent.mkdir(mode=0o700, parents=True)
+        before = (
+            payload
+            if isinstance(payload, bytes)
+            else json.dumps(payload, indent=2).encode() + b"\n"
+        )
+        path.write_bytes(before)
+        try:
+            renorm_config.load(app, renorm_config.Catalog(ROOT))
+        except (RuntimeError, ValueError) as error:
+            if path.read_bytes() != before:
+                return (
+                    False,
+                    f"file was rewritten while rejecting ({type(error).__name__})",
+                )
+            if not expect_reject:
+                return False, f"unexpectedly rejected: {error}"
+            return True, f"rejected read-only: {str(error).split(': ', 1)[-1][:100]}"
+        if expect_reject:
+            return False, "accepted input that the contract requires rejecting"
+        if path.read_bytes() != before:
+            return False, "load rewrote the file"
+        return True, "accepted without rewriting the file"
+
+
+def _v3_sample():
+    import renorm_config
+
+    catalog = renorm_config.Catalog(ROOT)
+    return {
+        "version": 3,
+        "features": {name: True for name in catalog.features},
+        "languages": {
+            name: {role: True for role in info["components"]}
+            for name, info in catalog.languages.items()
+        },
+        "dependencies": {
+            "providers": {name: "shared" for name in sorted(catalog.tool_names())}
+        },
+        "python": {"mode": "auto", "path": None},
+    }
+
+
+def _config_probe(case):
+    import renorm_config
+
+    catalog = renorm_config.Catalog(ROOT)
+    if case == "v3-complete":
+        sample = _v3_sample()
+        try:
+            normalized = catalog.normalized(sample)
+        except RuntimeError as error:
+            return False, f"complete explicit v3 rejected: {error}"
+        ok = (
+            normalized.get("version") == 3
+            and normalized.get("dependencies", {}).get("providers")
+            == sample["dependencies"]["providers"]
+        )
+        return (
+            ok,
+            f"version={normalized.get('version')}, providers={len(normalized.get('dependencies', {}).get('providers', {}))}",
+        )
+    if case == "missing-provider":
+        sample = {"version": 2, "dependencies": {"overrides": {}}}
+        try:
+            normalized = catalog.normalized(sample)
+        except RuntimeError as error:
+            return True, f"rejected: {error}"
+        return (
+            False,
+            f"accepted incomplete dependencies {normalized['dependencies']}; resolver derives the default",
+        )
+    if case == "unknown-field":
+        sample = {"version": 2, "unknown_field": True}
+        try:
+            normalized = catalog.normalized(sample)
+        except RuntimeError as error:
+            return True, f"rejected: {error}"
+        return (
+            False,
+            f"accepted unknown top-level field (normalized keys: {sorted(normalized)})",
+        )
+    if case == "unknown-dependency":
+        sample = {
+            "version": 2,
+            "dependencies": {"overrides": {"not-in-catalog": "shared"}},
+        }
+        try:
+            catalog.normalized(sample)
+        except RuntimeError as error:
+            return True, f"rejected unknown dependency: {error}"
+        return False, "accepted an unknown dependency"
+    if case == "preset-persisted":
+        config = catalog.preset_config("minimal")
+        if "preset" in config:
+            return (
+                False,
+                f"default/preset configuration persists preset={config['preset']!r}",
+            )
+        return True, "default configuration has no preset field"
+    if case == "features-default":
+        for preset in ("minimal", "recommended", "full"):
+            config = catalog.preset_config(preset)
+            if not all(config["features"].values()) or not all(
+                value
+                for roles in config["languages"].values()
+                for value in roles.values()
+            ):
+                return False, f"{preset} does not enable every feature and component"
+        return True, "all features/components default On for every preset"
+    if case == "complete-map-initialization":
+        config = catalog.default_config()
+        providers = (config.get("dependencies") or {}).get("providers")
+        if isinstance(providers, dict) and providers:
+            return True, f"{len(providers)} explicit providers initialized"
+        return (
+            False,
+            f"initial configuration has only {config.get('dependencies')}; providers stay implicit",
+        )
+    if case == "reject-v2":
+        try:
+            catalog.normalized({"version": 2})
+        except RuntimeError as error:
+            return True, f"rejected old configuration read-only: {error}"
+        return (
+            False,
+            "legacy implementation accepts configuration version 2 (its current format)",
+        )
+    if case == "python-independent":
+        config = catalog.preset_config("minimal")
+        config["features"] = {
+            name: not value for name, value in config["features"].items()
+        }
+        normalized = catalog.normalized(config)
+        if normalized["python"] != {"mode": "auto", "path": None}:
+            return (
+                False,
+                f"feature normalization changed python selection: {normalized['python']}",
+            )
+        return True, "feature changes preserve python selection"
+    if case == "explicit-false":
+        config = catalog.preset_config("minimal")
+        feature = next(iter(catalog.features))
+        language = next(iter(catalog.languages))
+        role = next(iter(catalog.languages[language]["components"]))
+        config["features"][feature] = False
+        config["languages"][language][role] = False
+        normalized = catalog.normalized(config)
+        if (
+            normalized["features"][feature] is not False
+            or normalized["languages"][language][role] is not False
+        ):
+            return False, "explicit false value was not preserved"
+        return True, f"{feature}=false and {language}.{role}=false preserved"
+    raise RuntimeError(f"unknown configuration probe: {case}")
+
+
+def _lock_exclusive_probe():
+    import signal
+    import subprocess
+
+    import renorm_maintenance as maintenance
+
+    with isolation.isolated_environment(prefix="rt-contract-lock-") as layout:
+        app = SimpleNamespace(STATE=layout.state / "renormterm")
+        child_code = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from types import SimpleNamespace\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import renorm_maintenance as m\n"
+            "with m.locked(SimpleNamespace(STATE=Path(sys.argv[2]))):\n"
+            "    print('acquired')\n"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-B", "-c", child_code, str(ROOT / "bin"), str(app.STATE)],
+            env=layout.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            with maintenance.locked(app):
+                try:
+                    child.wait(timeout=0.4)
+                    blocked = False
+                except subprocess.TimeoutExpired:
+                    blocked = True
+            output, error = child.communicate(timeout=5)
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait(timeout=5)
+        if not blocked:
+            return (
+                False,
+                f"second process exited while lock was held: exit {child.returncode}, {error.decode('utf-8', 'replace')[:160]}",
+            )
+        if child.returncode != 0 or b"acquired" not in output:
+            return (
+                False,
+                f"waiter did not acquire after release: exit {child.returncode}, {error.decode('utf-8', 'replace')[:160]}",
+            )
+        return True, "second process blocked while held and acquired after release"
+
+
+def _install_active_probe():
+    import renorm_maintenance as maintenance
+
+    calls = []
+    app = SimpleNamespace(
+        install=lambda options: calls.append(options) or "installer-ran"
+    )
+    options = SimpleNamespace(prune_unused_private=False)
+    with patch.object(
+        maintenance, "activity", return_value={"sessions": ["live-workspace"]}
+    ):
+        try:
+            result = maintenance.install(app, options)
+        except RuntimeError as error:
+            return True, f"blocked: {error}"
+    if calls:
+        return (
+            False,
+            f"activity reported live-workspace; install wrapper still called {result}",
+        )
+    return False, f"no active-runtime rejection; result={result}"
+
+
+def _register_contracts():
+    add(
+        "BASE-DISPLAY-GOLDEN",
+        "§10, §15 stage 1, §16.6",
+        1,
+        "Accepted grapheme, width, clip, wrap and table behavior is frozen",
+        "The pre-refactor display baseline corpus and widths in tests/refactor-display-baseline.json",
+        "Same grapheme boundaries, cluster widths, widths, clip/tail_clip/wrap outputs and table lines",
+        check=_display_probe,
+    )
+    for selected in ("shared", "private"):
+        for shared_ok in (True, False):
+            for private_ok in (True, False):
+                label = f"{selected}-shared-{'ok' if shared_ok else 'bad'}-private-{'ok' if private_ok else 'missing'}"
+                add(
+                    f"PROV-8-{label.upper()}",
+                    "§2.1, §2.4, §16.1",
+                    1,
+                    "Configured provider is the only eligible target",
+                    f"Selected {selected}; Shared compatible={shared_ok}; Private healthy={private_ok}",
+                    "Use the selected provider's compatible target; otherwise no target, never the other provider",
+                    check=lambda s=selected, a=shared_ok, b=private_ok: _provider_probe(
+                        s, a, b
+                    ),
+                )
+    add(
+        "PROV-SHARED-LEADING-INCOMPATIBLE",
+        "§2.4, §16.1",
+        1,
+        "Incompatible leading Shared candidate is not bypassed",
+        "PATH has an incompatible first rg and compatible second rg",
+        "Shared resolution has no target and reports the first candidate problem",
+        check=lambda: _shared_order_probe("leading-incompatible"),
+    )
+    add(
+        "PROV-SHARED-PATH-FIRST",
+        "§2.4, §16.1",
+        1,
+        "Compatible Shared candidates follow PATH order",
+        "PATH has two compatible rg candidates",
+        "The first Shared candidate is the target",
+        check=lambda: _shared_order_probe("path-first"),
+    )
+    add(
+        "BASE-FORMAT-MALFORMED-UNCHANGED",
+        "§2.2, §12, §16.1",
+        1,
+        "Malformed JSON is rejected without rewriting it",
+        "config.json contains truncated JSON",
+        "Loading raises an error and the bytes are unchanged",
+        check=lambda: _file_check(b'{"version": 2, "features": {', True),
+    )
+    add(
+        "BASE-FORMAT-INVALID-POLICY-UNCHANGED",
+        "§2.2, §16.1",
+        1,
+        "Invalid Provider value is rejected without rewriting the file",
+        "Configuration contains dependency policy 'system'",
+        "Loading raises an error and the bytes are unchanged",
+        check=lambda: _file_check(
+            {"version": 2, "dependencies": {"overrides": {"nvim": "system"}}}, True
+        ),
+    )
+    add(
+        "BASE-FORMAT-LEGACY-ROOT-UNCHANGED",
+        "§12, §16.7",
+        1,
+        "Historical configuration is rejected read-only",
+        "config.json declares version 1",
+        "Loading raises an incompatible-format error and preserves the file bytes",
+        check=lambda: _file_check({"version": 1, "features": {}}, True),
+    )
+
+    add(
+        "CFG-V3-COMPLETE-ACCEPTED",
+        "§2.2, §16.1",
+        7,
+        "Complete explicit v3 configuration is accepted",
+        _v3_sample()["dependencies"]
+        and f"Version 3 with explicit providers for all {len(_v3_sample()['dependencies']['providers'])} catalog tools",
+        "Validation succeeds and preserves every explicit Provider",
+        check=lambda: _config_probe("v3-complete"),
+    )
+    add(
+        "CFG-MISSING-PROVIDER-REJECTED",
+        "§2.2, §2.3, §16.1",
+        7,
+        "Missing Provider is an error on ordinary reads",
+        "Configuration has no explicit Provider for a configurable dependency",
+        "Reject; do not fill, derive, or use a static default",
+        check=lambda: _config_probe("missing-provider"),
+    )
+    add(
+        "CFG-UNKNOWN-FIELD-REJECTED",
+        "§2.2, §16.1",
+        7,
+        "Unknown configuration fields are rejected",
+        "Configuration contains an unknown top-level field",
+        "Reject without modifying the file",
+        check=lambda: _config_probe("unknown-field"),
+    )
+    add(
+        "CFG-UNKNOWN-DEPENDENCY-REJECTED",
+        "§2.2, §16.1",
+        7,
+        "Unknown dependency identity is rejected",
+        "Configuration names a dependency absent from the Catalog",
+        "Reject without filling or rewriting configuration",
+        check=lambda: _config_probe("unknown-dependency"),
+    )
+    add(
+        "CFG-PRESET-NOT-PERSISTED",
+        "§2.2, §7.1, §16.3",
+        7,
+        "Preset is an invocation argument, not persisted intent",
+        "Default or first-install configuration is created",
+        "No preset field is stored; preset controls neither Feature nor Provider afterward",
+        check=lambda: _config_probe("preset-persisted"),
+    )
+    add(
+        "CFG-FEATURES-DEFAULT-ON",
+        "§7.1, §16.3",
+        7,
+        "First-install Feature and component defaults are On",
+        "Each of Minimal, Recommended and Full is considered",
+        "All Features and language components default On independently of the preset",
+        check=lambda: _config_probe("features-default"),
+    )
+    add(
+        "CFG-INITIALIZER-FILLS-ALL-MISSING",
+        "§2.2, §2.3, §7.1, §16.1",
+        7,
+        "First install initializes complete Provider mapping only for missing entries",
+        "No prior configuration; explicit user choices where supplied",
+        "Every applicable dependency has an explicit Provider; explicit values are preserved; no software is installed",
+        evidence="Legacy default_config() stores only dependencies.overrides={} and resolves missing policies statically; first-install planning fills concrete non-default overrides (bin/renorm dependency_plan).",
+        legacy="mismatch",
+        check=lambda: _config_probe("complete-map-initialization"),
+    )
+    add(
+        "CFG-FEATURE-EXPLICIT-FALSE",
+        "§2.1, §2.2, §16.1",
+        7,
+        "Explicit Feature and component false values are preserved",
+        "A normalized configuration turns features/components Off",
+        "The saved intent stays Off; missing entries default On independently",
+        evidence="tests/configuration.py::test_missing_settings_default_on_and_explicit_off_is_preserved and tests/manager.py::test_feature_activation_does_not_change_provisioning passed baseline.",
+        legacy="conforms",
+        check=lambda: _config_probe("explicit-false"),
+    )
+    add(
+        "CFG-PYTHON-INDEPENDENT",
+        "§2.2, §9, §16.6",
+        7,
+        "Feature normalization does not change Python selection",
+        "Feature values change while python mode/path stay the same",
+        "Normalization preserves the Python selection",
+        check=lambda: _config_probe("python-independent"),
+    )
+    add(
+        "FMT-CONFIG-OLD-READ-REJECT",
+        "§12, §16.7",
+        7,
+        "New configuration reader rejects the old on-disk shape read-only",
+        "Version 2 configuration is encountered by new code",
+        "Raise an incompatibility error and leave the file unchanged; no conversion",
+        evidence="Legacy code accepts version 2 because it is its current format; this is an expected cross-version difference, not a legacy product failure.",
+        legacy="mismatch",
+        check=lambda: _config_probe("reject-v2"),
+    )
+
+    add(
+        "HEALTH-NO-RECORD-NO-FILES",
+        "§2.3, §4.1, §16.2",
+        6,
+        "No Private record and no managed files mean Not installed",
+        "No record; no managed files",
+        "Not installed: Install allowed; Repair/Uninstall are unavailable; Clean treats no installation as present",
+        evidence="Legacy has no single Private installation record with health; runtime/dependencies.json selected/verified/releases, runtime/mason-selected.txt and state ownership/files/mason records are separate.",
+        legacy="mismatch",
+    )
+    add(
+        "HEALTH-RESIDUAL-WITHOUT-RECORD",
+        "§2.3, §4.1, §16.2",
+        6,
+        "Managed-looking files without a record are ownership residue",
+        "No record; provable RenormTerm-managed files exist",
+        "Ownership residual, not installed; never auto-claimed; not directly Uninstalled; explicit cleanup rules only",
+        evidence="Legacy Dependencies.private_tools() lists any runtime/tools/<name> directory; ownership is inferred from location/records elsewhere.",
+        legacy="mismatch",
+    )
+    add(
+        "HEALTH-RECORD-HEALTHY",
+        "§4.1, §16.2",
+        6,
+        "Record plus valid complete content is Healthy",
+        "Private record exists; files complete; pin/content evidence matches current spec",
+        "Healthy: Uninstall only; no Install or Repair; independent of Provider, Feature, other Provider and plan references",
+        evidence="Legacy health/status mixes provider policy, validation binding, selected runtime and ownership evidence.",
+        legacy="mismatch",
+    )
+    add(
+        "HEALTH-RECORD-MISSING-OR-CORRUPT",
+        "§4.1, §16.2",
+        6,
+        "Broken Private installation keeps its intent and evidence",
+        "Record exists; file missing, corrupt, incomplete, pin changed or receipt invalid",
+        "Broken: Repair or Uninstall only; Install cannot overwrite the record; Clean cannot delete it",
+        evidence="Legacy classifies through several validation/probe/integrity paths and repair can reinstall missing selections; no install-record health model exists.",
+        legacy="mismatch",
+    )
+    add(
+        "HEALTH-UNVERIFIABLE-PENDING",
+        "§4.1, §16.2",
+        6,
+        "Temporarily uninspectable record is Pending, not Broken",
+        "Private record exists; inspection raises permissions/IO/transient evidence",
+        "Pending: recheck later; no automatic Repair, Install, Uninstall or Clean; preserve evidence",
+        evidence="Legacy validation has not-checked/unverified states, but package repair planning and Clean are not governed by one pending Private record.",
+        legacy="partial",
+    )
+    add(
+        "HEALTH-PROVIDER-FEATURE-INDEPENDENT",
+        "§2.3, §4.1, §6, §16.2",
+        6,
+        "Private health ignores selection and runtime use",
+        "Any combination of provider preference, Feature state, other Provider health, plan reference or runtime health",
+        "Health classification is unchanged; Shared preference never blocks maintaining a Private installation",
+        evidence="Legacy inventory status and actions derive from configured/staged policy and applied bindings; existing tests cover coexistence but not an independent Private health record.",
+        legacy="mismatch",
+    )
+    add(
+        "OP-INSTALL-ONLY-MISSING",
+        "§4.1, §7.2, §16.2",
+        10,
+        "Install is only for a target without a record",
+        "Target has a healthy or broken record",
+        "Do not run Install; do not overwrite a record or incidentally repair another package",
+        evidence="Legacy CLI documents --package as install or repair and shares planning paths with repair/refresh.",
+        legacy="mismatch",
+    )
+    add(
+        "OP-REPAIR-BROKEN-ONLY",
+        "§4.1, §7.2, §16.2",
+        10,
+        "Repair applies only to recorded broken installations",
+        "Target is healthy, missing a record, or Pending",
+        "No Repair action; for broken record preserve installation intent and previous healthy evidence on failure",
+        evidence="Legacy plan_package_repair supports install_missing/activate/refresh modes beyond broken recorded installations.",
+        legacy="mismatch",
+    )
+    add(
+        "OP-UNINSTALL-ONLY-TARGET",
+        "§4.1, §7.2, §16.2",
+        10,
+        "Uninstall removes only the specified installation and never cascades",
+        "Target installation has dependencies or dependents; another Private installation exists",
+        "Remove target files and record only; leave other installations, Provider and Feature unchanged",
+        evidence="Legacy tests explicitly codify cascading optional-runtime removal and disabling/reporting real dependents: test_optional_runtime_uninstall_cascades_to_real_dependents, test_owned_optional_runtime_uninstall_removes_transitive_packages, test_manual_mason_uninstall_requires_explicit_plan_and_disables_components.",
+        legacy="mismatch",
+    )
+    add(
+        "OP-UNINSTALL-PRESERVE-UNSAFE",
+        "§4.1, §13, §16.2",
+        10,
+        "Uninstall preserves files whose ownership is unproven",
+        "Unknown Mason package, symlink escape, replaced file or ownership mismatch",
+        "Refuse deletion of unproven files, preserve evidence and report; do not cascade to unrelated data",
+        evidence="Baseline ownership guards are already covered by maintenance/distribution tests (e.g. replaced/unverified private assets and manual Mason packages are preserved).",
+        legacy="conforms",
+    )
+    add(
+        "OP-INSTALL-REPAIR-UNINSTALL-NO-CONFIG-CHANGE",
+        "§2.1, §4.1, §16.2",
+        10,
+        "Installation maintenance leaves intent untouched",
+        "Install, Repair or Uninstall completes or fails",
+        "Provider preferences, Feature/component settings, Python selection and unrelated installations are unchanged",
+        evidence="Legacy package uninstall tests preserve activation, but install/refresh paths also write dependency/provider evidence; final single-record behavior arrives in steps 6 and 10.",
+        legacy="partial",
+    )
+    add(
+        "OP-CLEAN-DISPOSABLE-ONLY",
+        "§7.5, §12, §16.2",
+        12,
+        "Clean removes only provably disposable resources or explicitly selected owned residue",
+        "Caches, temporary conversions, stale staging, obsolete verified artifacts, explicit RenormTerm-owned residue",
+        "Delete eligible items; never infer installation intent from Provider, Feature or use; never delete recorded installations or external Shared",
+        evidence="Legacy Clean already protects active consumers, ownership and pending transactions, but classifies Private copies as unused using provider/requirements.",
+        legacy="partial",
+    )
+    add(
+        "OP-CLEAN-IGNORES-PROVIDER-FEATURE",
+        "§7.5, §12, §16.2",
+        12,
+        "Clean does not judge Provider, Feature, use or installation records",
+        "Owned Private installation is unused or its Provider is Shared; another owned installation is missing/corrupt with a record",
+        "Do not remove recorded installations; only recorded Broken can be repaired and only Uninstall removes it; external Shared is never touched",
+        evidence="Legacy tests codify provider/use-based cleanup: test_shared_policy_clean_removes_private_copy_and_keeps_wrapper, test_clean_lists_unused_private_and_excludes_in_use, test_clean_removes_owned_unused_items_and_preserves_manual_mason.",
+        legacy="mismatch",
+    )
+
+    add(
+        "ACT-READ-AND-MANAGER-ALLOWED",
+        "§4, §5.1, §5.4, §16.5",
+        4,
+        "Read-only status/query and opening Manager are allowed while work is active",
+        "A protected workspace or persistent terminal is live; user opens Manager or runs read-only query",
+        "No configuration, installation or execution-plan mutation; operation succeeds as a read-only view",
+        evidence="Legacy status/importer read-only commands do not check activity; standalone Manager and manager-not-activity semantics are implemented in step 13.",
+        legacy="partial",
+    )
+    add(
+        "ACT-CONFIG-CHANGE-BLOCKED",
+        "§4, §16.4",
+        7,
+        "Feature, Provider and Python configuration writes require no active protected Runtime",
+        "Any active workspace, persistent terminal, preview or background scope; including manager-initiated apply",
+        "Reject before saving; read-only review remains possible; no install is attempted",
+        evidence="Existing tests/manager.py::test_feature_only_review_and_apply_ignore_an_unrelated_stale_binding patches activity to fail if called, and CLI renorm manage python --set only takes the maintenance lock without an activity check. Both permit configuration writes without the target idle gate.",
+        legacy="mismatch",
+    )
+    add(
+        "ACT-PROVIDER-CHANGE-CONFIG-ONLY",
+        "§2.1, §4, §4.4, §16.1",
+        7,
+        "Changing Provider only saves complete configuration and shows warnings",
+        "Switch either direction to an available or unavailable target",
+        "No install, repair, uninstall, binding switch or target re-selection; warning severity derived from target role; confirmed unavailable save allowed",
+        evidence="Existing tests show legacy Manager applies provider changes through install planning and rewrites runtime selected/wrappers or refreshes pins (test_manager_review_apply_private_to_shared_keeps_external_and_private_copy, test_manager_review_apply_shared_to_private_reuses_current_pin_private, test_manager_review_apply_refreshes_stale_private_pin_during_provider_switch).",
+        legacy="mismatch",
+    )
+    add(
+        "ACT-INSTALL-BLOCKED",
+        "§4, §16.4",
+        10,
+        "Install requires no active protected Runtime",
+        "Activity reports any live workspace/terminal/preview/background scope or unknown owned evidence",
+        "Reject install before touching package files or records",
+        evidence="Legacy renorm_maintenance.install checks activity only when prune_unused_private is set; ordinary install proceeds while active.",
+        legacy="mismatch",
+        check=_install_active_probe,
+    )
+    add(
+        "ACT-REPAIR-BLOCKED",
+        "§4, §16.2, §16.4",
+        10,
+        "Repair requires no active protected Runtime",
+        "Any protected activity or unverifiable owned activity evidence",
+        "Reject repair before changing files or records; failure preserves previous evidence",
+        evidence="Legacy plan_package_repair only adds an activity blocker when refresh_private is needed; non-refresh readiness repair is not gated by the common idle rule.",
+        legacy="mismatch",
+    )
+    add(
+        "ACT-UNINSTALL-BLOCKED",
+        "§4, §5.1, §16.2",
+        10,
+        "Uninstall requires no active protected Runtime",
+        "Any protected activity or unverifiable owned activity evidence",
+        "Reject before removal; Manager remains available; existing running work is untouched",
+        evidence="Legacy removal paths call activity(), but the legacy activity evidence depends on Manager/full application and is not yet the independent step 4 evidence.",
+        legacy="partial",
+    )
+    add(
+        "ACT-UPGRADE-BLOCKED",
+        "§4, §7.3, §16.4",
+        11,
+        "Application Upgrade requires no active protected Runtime",
+        "Any protected activity or unknown evidence",
+        "Reject before switching app/dependencies; idle check precedes persistent changes",
+        evidence="Legacy managed upgrade calls check_inactive(app, maintenance), but still depends on legacy activity evidence and the step 5 lock transition.",
+        legacy="partial",
+    )
+    add(
+        "ACT-CLEAN-BLOCKED",
+        "§4, §7.5, §16.2",
+        12,
+        "Clean requires no active protected Runtime",
+        "Any protected activity or unknown evidence",
+        "Reject cleanup that could touch runtime resources; recorded installs remain untouched",
+        evidence="Legacy plan_clean/apply_clean check activity(); final independent activity and common lock requirements belong to steps 4/5/12.",
+        legacy="partial",
+    )
+    add(
+        "IND-FEATURE-NO-INSTALL",
+        "§2.1, §2.2, §16.1",
+        7,
+        "Changing Feature or component state does not provision packages",
+        "Feature toggled On/Off with no installer intent",
+        "Save configuration only; missing optional dependency remains legitimately unavailable",
+        evidence="Baseline tests test_feature_activation_does_not_change_provisioning and test_feature_only_apply_does_not_provision_dependencies passed for covered feature-only toggles.",
+        legacy="conforms",
+    )
+
+    add(
+        "WARN-OV-BOTH-USABLE",
+        "§4.4, §16.1",
+        13,
+        "Overview has no switch reminder when the selected Provider is usable",
+        "Current Provider usable; other Provider also usable",
+        "No Overview reminder about switching provider",
+        evidence="Legacy _attention_items warns Duplicate installations when both candidates are compatible; tests/manager.py::test_overview_duplicate_attention_requires_two_compatible_candidates passed that legacy behavior.",
+        legacy="mismatch",
+    )
+    add(
+        "WARN-OV-ONLY-OTHER-USABLE",
+        "§4.4, §16.1",
+        13,
+        "Overview reminds only when selected Provider is unusable and other is actually usable",
+        "Current Provider unusable/uninstalled; other Provider verified compatible",
+        "Derived reminder recommending the other provider; never an automatic switch",
+        evidence="Legacy _attention_items derives warnings from missing/duplicates/unavailable features; feature detail can show alternatives, but Overview has no selected-vs-other verified reminder rule.",
+        legacy="partial",
+    )
+    add(
+        "WARN-OV-BOTH-UNUSABLE",
+        "§4.4, §16.1",
+        13,
+        "Overview has no switch reminder when both Providers are unusable",
+        "Current Provider unusable; other Provider missing or incompatible",
+        "No reminder claiming a usable alternative",
+        evidence="Legacy can warn Missing core tools or Unavailable features irrespective of alternative availability; target reminder is absent. A broader old warning may still appear for a different fact.",
+        legacy="partial",
+    )
+    add(
+        "WARN-OV-OTHER-UNVERIFIED",
+        "§4.4, §16.1",
+        13,
+        "Unverified alternative is not presented as usable",
+        "Current Provider unusable; other candidate exists but evidence is not-checked/unverified",
+        "No Overview reminder based on unverified alternative",
+        evidence="Legacy feature availability tracks unchecked candidates separately, but Overview/provider alternatives are not derived by this rule before step 13.",
+        legacy="not-probed",
+    )
+    add(
+        "WARN-REVIEW-OPTIONAL-YELLOW",
+        "§4.4, §16.1",
+        13,
+        "Changing Provider to an unavailable Optional target is a yellow warning",
+        "Staged Provider target cannot satisfy an Optional dependency",
+        "Review explains the unavailable target with yellow warning severity; apply may proceed after confirmation",
+        evidence="Legacy config review lists policy changes and real install plan blockers; it has no target-role yellow/red severity derived from resulting availability.",
+        legacy="mismatch",
+    )
+    add(
+        "WARN-REVIEW-CORE-RED",
+        "§4.4, §16.1",
+        13,
+        "Changing Provider to an unavailable Core target is a red warning",
+        "Staged Provider target cannot satisfy a Core dependency",
+        "Review explains potential inability to start new workspaces with red severity; explicit confirmation still allows saving",
+        evidence="Legacy review table has no Core/Optional warning severity; unavailable Shared switches are rejected during install planning rather than saved with warning.",
+        legacy="mismatch",
+    )
+    add(
+        "WARN-REVIEW-BOTH-UNAVAILABLE",
+        "§4.4, §16.1",
+        13,
+        "Review still explains an explicitly selected unavailable target",
+        "Both Providers are unavailable; user actively switches target",
+        "Display target-specific warning even though no alternative works; confirmation permits saving without runnable plan",
+        evidence="Legacy dependency_plan raises when a newly selected Shared provider has no compatible installation, preventing a confirmed save with a warning.",
+        legacy="mismatch",
+    )
+    add(
+        "WARN-UNINSTALL-CORE-STILL-AVAILABLE",
+        "§4.3, §16.2",
+        10,
+        "Removing a duplicate Private Core is not a startup-failure warning when selected Provider stays usable",
+        "Current Provider Shared and compatible; uninstall duplicate Private Core",
+        "Uninstall allowed with no workspace-start failure warning; actual selected-Provider availability decides",
+        evidence="Legacy already has some inactive-copy removal coverage (test_core_inactive_private_copy_can_be_removed_when_shared_is_effective), but warning text and records change in step 10.",
+        legacy="partial",
+    )
+    add(
+        "WARN-UNINSTALL-CORE-BREAKS-SELECTED",
+        "§4.3, §16.2",
+        10,
+        "Uninstall warns explicitly when it makes selected Provider Core unusable",
+        "Selected Provider is currently usable; removing its Core installation leaves no usable Core",
+        "Warn new workspaces may not start and no automatic switch even if other Provider is usable; allow after explicit confirmation",
+        evidence="Legacy uninstall impact reports provider/fallback information (test_inactive_private_removal_reports_provider_and_fallback_loss); final post-deletion selected-provider wording and no-fallback warning arrive in step 10.",
+        legacy="partial",
+    )
+    add(
+        "WARN-UNINSTALL-CORE-ALREADY-UNAVAILABLE",
+        "§4.3, §16.2",
+        10,
+        "Uninstall warning describes actual post-deletion state",
+        "Selected Provider was already unusable before removing a Core installation",
+        "State the factual result after removal; do not blame this operation for a pre-existing selected-Provider outage",
+        evidence="Target derives from post-removal facts; old impact fields are tied to legacy selection/binding records, so exact output is verified when step 10 enables this contract.",
+        legacy="not-probed",
+    )
+
+    add(
+        "UPGRADE-MAINTAINS-ALL-RECORDS",
+        "§7.3, §16.3",
+        11,
+        "Upgrade maintains every Private installation record",
+        "Recorded Private installation whose Provider is Shared, Feature is Off, plan does not reference it, or no longer selected",
+        "Include in maintenance; refresh when pin changes or content broken; healthy unchanged-pin copy may be reused as internal optimization",
+        evidence="Legacy Upgrade reconciles selected runtime/policy/feature-derived dependency sets and old ownership evidence rather than an independent complete Private record set.",
+        legacy="mismatch",
+    )
+    add(
+        "UPGRADE-RESTORES-MISSING-PRIVATE-CORE",
+        "§4.2, §7.3, §16.3",
+        11,
+        "Missing recorded Private Core is restored by an explicit Upgrade plan",
+        "Core applies to new Catalog; its Private record exists (even if user removed files or previously uninstalled while Core still required)",
+        "List and prepare it, guaranteeing all applicable Core usable after Upgrade; disclose as additional installation",
+        evidence="Legacy provides Core guarantees for selected runtime inputs and upgrade-added Core tests; independent Private record intent arrives with steps 6 and 11.",
+        legacy="partial",
+    )
+    add(
+        "UPGRADE-DOES-NOT-RESTORE-UNINSTALLED-OPTIONAL",
+        "§4.2, §7.3, §16.3",
+        11,
+        "Uninstalled Optional stays uninstalled across Upgrade",
+        "Optional dependency has no Private record and is not required by Core",
+        "Do not install it automatically when Feature is On; report unavailable if selected Provider lacks it",
+        evidence="tests/distribution.py::test_application_upgrade_does_not_install_added_optional_dependencies and tests/maintenance.py::test_refresh_does_not_restore_missing_optional_mason_tool passed baseline for legacy covered cases.",
+        legacy="conforms",
+    )
+    add(
+        "UPGRADE-CATALOG-REMOVED-OWNED-PRIVATE",
+        "§7.3, §16.3",
+        11,
+        "Catalog removal lists owned Private software and removes it atomically",
+        "Dependency removed from target Catalog; Private files ownership verified",
+        "Upgrade plan lists deletion; same transaction deletes files, Private record and obsolete Provider entry; rollback restores all on failure",
+        evidence="Legacy tests pass atomic removal of owned Private release/Mason and config/records under old schema, but Provider/install record model changes in steps 6/7/11.",
+        legacy="partial",
+    )
+    add(
+        "UPGRADE-CATALOG-REMOVED-SHARED-UNTOUCHED",
+        "§2.4, §7.3, §16.3",
+        11,
+        "Catalog removal never modifies external Shared software",
+        "Dependency removed from Catalog; external Shared installation exists",
+        "Remove internal Catalog/config references only; external files and other Provider installations remain unchanged",
+        evidence="tests/distribution.py::test_application_upgrade_removes_deleted_shared_references_only passed baseline for legacy removed dependency.",
+        legacy="conforms",
+    )
+    add(
+        "UPGRADE-CATALOG-REMOVED-UNVERIFIED-PRESERVE",
+        "§7.3, §16.3",
+        11,
+        "Unverifiable removed Private files are preserved and reported",
+        "Catalog removed dependency; file replaced/modified by user or ownership cannot be proven",
+        "Keep file, report retained asset, do not keep a retired/orphan installation state or claim deletion",
+        evidence="Legacy tests preserve modified/unverified Private releases (test_application_upgrade_preserves_modified_or_unverified_private_release); removal of retired/orphan state is part of step 11.",
+        legacy="partial",
+    )
+    add(
+        "UPGRADE-FORMAT-PREFLIGHT",
+        "§7.3, §12, §16.7",
+        11,
+        "Upgrade checks target artifact persisted-format declarations before modifying state",
+        "Target artifact declares mismatched configuration/installation/execution format or lacks reliable declaration",
+        "Reject before executing target code or modifying app/links/config/installations/projects; no migration",
+        evidence="Legacy check_artifact_compatibility and tests for index/config/dependency declaration mismatches passed for current constants; new formats introduced in steps 6-8 must extend the same declaration boundary.",
+        legacy="conforms",
+    )
+    add(
+        "UPGRADE-ATOMIC-ROLLBACK",
+        "§7.3, §13, §16.3, §16.7",
+        11,
+        "Failed Upgrade restores application, configuration, private files, records and ownership",
+        "Failure at staging, switch, persistence or interrupted transaction boundary",
+        "Previous valid state is recoverable; ambiguous evidence retained; no partially switched authority state",
+        evidence="Baseline distribution/maintenance suite passed existing rollback and interruption tests for legacy formats; final single-record and format transitions remain to be validated in steps 6-11.",
+        legacy="partial",
+    )
+
+    add(
+        "EXTRA-DIRECT-TARGET-NOT-EXTRA",
+        "§6, §16.7",
+        9,
+        "User-selected target is not an additional installation",
+        "Install Package P explicitly selected by user",
+        "Show P in complete plan as selected goal, not in the Additional Installations section",
+        evidence="Legacy CLI marks installed tools as generic 'Plan name:' lines; Manager config review shows generic Install Dependencies table. There is no selected-goal versus extra classification.",
+        legacy="mismatch",
+    )
+    add(
+        "EXTRA-DIRECT-AND-INDIRECT-PREREQS",
+        "§6, §16.7",
+        9,
+        "Every direct and transitive prerequisite is disclosed as additional",
+        "Installing selected P requires runtime Q directly and transitive R",
+        "Each additional item lists software name/version or source, installation type and dependency chain to P; rendered prominently in CLI and Manager",
+        evidence="Legacy install output has generic Plan lines for planned Mason runtimes (e.g. node/npm) without a separate additional section, stable categories, version/source or dependency chain fields.",
+        legacy="mismatch",
+    )
+    add(
+        "EXTRA-PREP-ONLY-TOOLS",
+        "§6, §11, §16.7",
+        9,
+        "Install/build-only preparation tools are additional installations",
+        "Preparing target requires compiler/build tool/helper not selected by user",
+        "Name it, classify as preparation-only, give reason/chain; show in plan before confirmation",
+        evidence="Legacy installer plans required tools as ordinary plans; there is no preparation-only category in the shared plan data.",
+        legacy="mismatch",
+    )
+    add(
+        "EXTRA-UPGRADE-ADDED-CORE",
+        "§6, §7.3, §16.3, §16.7",
+        11,
+        "Core added automatically by Upgrade is an additional installation",
+        "Target Catalog adds Core C not explicitly chosen by user; Upgrade will prepare C",
+        "List C in Additional Installations with reason/version/source; full Upgrade confirmation covers it; already healthy reused tool is not additional",
+        evidence="Legacy application upgrade can plan/install added Private Core, but output uses generic Plan lines; no separate upgrade-added Core additional section with chain disclosure.",
+        legacy="mismatch",
+    )
+    add(
+        "EXTRA-HEALTHY-REUSE-NOT-ADDITIONAL",
+        "§6, §16.7",
+        9,
+        "Read-only reuse of an already healthy installation is not additional installation",
+        "Required helper already healthy and only reused without installation",
+        "List as reuse/keep in complete plan, not Additional Installations or warning",
+        evidence="Legacy manager UI parses 'Reuse:' separately; behavior must move into the shared plan rather than text parsing.",
+        legacy="partial",
+    )
+    add(
+        "EXTRA-FIRST-INSTALL-PRESET-RANGE",
+        "§6, §7.1, §16.3",
+        9,
+        "First-install Preset scope is not additional, but complete plan remains visible",
+        "First install with Minimal/Recommended/Full explicit Provider choices",
+        "Packages within explicitly chosen preset scope are selected range, not additional; all Core and every planned installation still displayed; all Core must be included",
+        evidence="Legacy Catalog.preset_tools includes core and selected features, but legacy plans do not share structured scope/additional data or guarantee Core independently of old catalog defaults.",
+        legacy="partial",
+    )
+    add(
+        "EXTRA-SAME-SHARED-PLAN-DATA",
+        "§6, §16.7",
+        9,
+        "Manager and CLI consume one structured plan and disclose extras equivalently",
+        "Any installation/Upgrade plan with additional dependencies",
+        "Manager and CLI use identical items/types/reasons/chains; Manager prominent section, CLI equivalent heading and per-item output; not only logs/progress/collapsed detail; confirmation covers complete plan",
+        evidence="Legacy CLI prints raw 'Plan' lines parsed by ManagerUI._parse_install_plan; there is no shared structured additional plan data, and Manager displays generic Install Dependencies or raw output.",
+        legacy="mismatch",
+    )
+    add(
+        "EXTRA-RECONFIRM-AFTER-CHANGE",
+        "§5.4, §6, §16.7",
+        14,
+        "A changed plan requires fresh confirmation of changed/added additional items",
+        "Review shown; before Apply Catalog/target/plan adds or swaps an extra dependency",
+        "Reject stale confirmation and re-plan; user must confirm new complete plan; Apply under common lock rechecks",
+        evidence="Legacy Manager uses plan digests and rechecks configuration snapshot/plan, but no separate additional-items confirmation exists; final UI review belongs to step 14.",
+        legacy="partial",
+    )
+
+    add(
+        "LOCK-MAINTENANCE-EXCLUSIVE-BASELINE",
+        "§5.3, §13, §16.4",
+        1,
+        "Existing maintenance lock is exclusive across processes",
+        "One process holds renorm_maintenance.locked(app); another tries the same lock",
+        "Second acquisition waits until release; after release it can acquire",
+        evidence="tests/maintenance.py::test_operation_lock_is_exclusive_across_processes also covers this.",
+        check=_lock_exclusive_probe,
+    )
+    add(
+        "LOCK-STARTUP-OUTERMOST-SAME-LOCK",
+        "§5.3, §7.4, §16.4",
+        5,
+        "Creating the first protected runtime acquires the existing maintenance lock outermost",
+        "No protected runtime exists; workspace startup races with maintenance",
+        "Startup acquires renorm_maintenance.locked before planning/spawning; maintenance and startup serialize by lock acquisition order",
+        evidence="Legacy workspace open uses project index lock (Manager.locked) and dependency preflight without holding renorm_maintenance.locked across planning/spawn; existing tests explicitly expect preflight to release the maintenance lock before recovery.",
+        legacy="mismatch",
+    )
+    add(
+        "LOCK-STARTUP-RELEASE-AFTER-VISIBLE",
+        "§5.3, §7.4, §16.4",
+        5,
+        "Startup releases the common lock only after runtime is independently observable",
+        "First workspace starts under lock; waiting maintenance is queued",
+        "Plan/join or create, start process, make activity evidence observable/register, then release; waiter must see active runtime and block",
+        evidence="Legacy has no outer startup maintenance critical section; activity can be observed only after preflight returns, leaving the maintenance-check to startup-create race.",
+        legacy="mismatch",
+    )
+    add(
+        "LOCK-MAINT-WAIT-THEN-RECHECK",
+        "§5.3, §16.4",
+        5,
+        "Maintenance acquires lock before activity test and re-evaluates after waiting",
+        "Startup holds lock; maintenance wants file-changing operation",
+        "Wait for lock, then check independent activity; if runtime now exists block/replan; if maintenance won first, startup waits and reads new state",
+        evidence="Legacy maintenance.locked serializes maintenance writers, but does not include startup in that protocol; maintenance activity checks after its own lock cannot stop a concurrent legacy startup.",
+        legacy="partial",
+    )
+    add(
+        "LOCK-NO-REENTRANT-INTERNAL",
+        "§5.3, §16.4",
+        5,
+        "Startup critical section does not reacquire the same maintenance lock",
+        "Outer startup already holds maintenance lock; internal helpers need activity/index checks",
+        "Use no-reentrancy internal functions; no nested lock acquisition or self-deadlock",
+        evidence="Legacy acquisition is scattered across commands/Manager methods; there is no outermost startup-lock contract yet, so this rule is verified when step 5 introduces it.",
+        legacy="not-probed",
+    )
+    add(
+        "LOCK-CRASH-BEFORE-REGISTRATION",
+        "§5.3, §16.4",
+        5,
+        "Runtime created before launcher crash is still found by maintenance",
+        "Fault injection kills startup after child process creation but before normal registration returns",
+        "Subsequent maintenance finds live independently observable runtime and blocks; no stale temp treated as active without evidence; no timeout-based safety assumption",
+        evidence="Legacy startup has no proven child-before-registration fault-injection coverage tied to common lock; step 1 provides owned_process fixture for this future test but does not claim the property.",
+        legacy="not-probed",
+    )
+    add(
+        "LOCK-WAIT-READS-NEW-STATE",
+        "§5.3, §16.4",
+        5,
+        "Startup waiting for maintenance reads the post-transaction state",
+        "Maintenance holds lock, mutates config/installations, then releases; startup was waiting",
+        "Startup proceeds only after release and plans from new durable state rather than stale pre-lock observation",
+        evidence="No startup wait on renorm_maintenance.locked exists in legacy path.",
+        legacy="mismatch",
+    )
+    add(
+        "LOCK-MANAGER-SAME-PROTOCOL",
+        "§5.4, §16.4",
+        13,
+        "All Manager writes use the common lock and snapshot/plan drift checks",
+        "Two Managers edit; Manager and CLI write concurrently; Manager reviews then state changes",
+        "Read/draft without holding lock; writes serialize in common lock; stale config snapshot/plan rejects and requires review again; only one conflicting apply succeeds",
+        evidence="Legacy Manager config apply already takes renorm_maintenance.locked and rejects snapshot/plan drift, but it writes legacy config/activations through install plan; standalone multi-Manager no-instance-lock behavior arrives in step 13/14.",
+        legacy="partial",
+    )
+
+    add(
+        "ACT-INDEPENDENT-OF-CORE-AND-MANAGER",
+        "§5.1, §5.2, §8, §16.5",
+        4,
+        "Activity evidence does not require Core tools or loading Manager/full app",
+        "All optional tools and Core removed; only app files, compatible Python/stdlib, platform data readable",
+        "Activity check reads owned sockets, process/start identity, scopes, preview/backend records directly; zellij/tmux/systemctl absent/corrupt is not activity or unknown by itself",
+        evidence="Legacy bin/renorm imports the complete application modules before selecting Python, and maintenance.activity(app) calls app.manager() then legacy Manager/platform methods. Direct socket helpers exist, but no standalone no-Core activity entry.",
+        legacy="mismatch",
+    )
+    add(
+        "ACT-UNKNOWN-EVIDENCE-BLOCKS-WITH-REASON",
+        "§5.2, §16.5",
+        4,
+        "Owned but unreadable activity evidence blocks and names the evidence",
+        "Own app socket/process/scope cannot be read due to permissions/corruption; or stale project/PID record only",
+        "Unknown owned evidence blocks with concrete evidence; stale records and reused PID identified by start identity do not block",
+        evidence="Legacy activity returns unknown for several read errors and stale checks exist, but evidence set still coupled to legacy Manager/records and Core readiness; full classification matrix is implemented in step 4.",
+        legacy="partial",
+    )
+    add(
+        "ACT-CLOSED-UI-LIVE-TERMINAL",
+        "§5.1, §5.2, §16.5",
+        4,
+        "Live persistent terminal protects even when workspace UI is closed",
+        "Workspace UI exited; Private tmux terminal still alive; another idle६ unrelated tmux session",
+        "Owned live terminal blocks modifications; unrelated tmux does not; exited terminal/only stale record does not; Preview/background scope independently classified",
+        evidence="Legacy has direct tmux socket check and host integration tests, but final cross-platform evidence without Manager/Core belongs to step 4 and real Ubuntu acceptance to step 5/6.",
+        legacy="partial",
+    )
+    add(
+        "ACT-MANAGER-NOT-ACTIVE",
+        "§5.1, §5.4, §8, §16.5",
+        13,
+        "Manager process/UI/read-only query/maintenance wait is not a protected runtime",
+        "One or more standalone Managers open or querying; no workspace/terminal/preview/scope active",
+        "Activity result empty; modification can proceed; Manager stays open for viewing; no single-instance lock",
+        evidence="Legacy Manager is embedded as a workspace pane and records manager instances/session; standalone Manager semantics arrive in step 13.",
+        legacy="mismatch",
+    )
+    add(
+        "FMT-DEPENDENCY-FORMAT-DECLARATION",
+        "§12, §16.7",
+        6,
+        "Changed installation/execution metadata versions are declared and old versions rejected",
+        "Steps 6-8 change Private record or runtime metadata shape incompatibly",
+        "Raise existing DEPENDENCY_SCHEMA_VERSION with the change and reject old schema read-only; do not convert or rewrite; unchanged format keeps version",
+        evidence="Legacy DEPENDENCY_SCHEMA_VERSION=3 validates legacy selected/verified/releases metadata. New Private record and execution plan formats do not exist yet; their declarations belong to steps 6/8.",
+        legacy="not-probed",
+    )
+    add(
+        "FMT-REJECT-BEFORE-USER-DATA-WRITE",
+        "§12, §16.7",
+        11,
+        "New/old incompatible application encounters reject before any persistent mutation",
+        "New app meets old config/install format or old app/artifact meets new declaration during upgrade",
+        "Download/unpack only in temporary verification; reject target code/migration before app, links, config, installations or project data changes; existing v0.1.0 uninstaller boundary preserved",
+        evidence="Legacy distribution tests verify target declaration rejection before switch and legacy v0.1.0 rejection; extending this across new v3 config and new install record is verified in steps 6-11 and final step 15.",
+        legacy="partial",
+    )
+
+
+def observe(contract):
+    if contract.check is None:
+        return contract.legacy, contract.evidence
+    try:
+        ok, detail = contract.check()
+    except Exception as error:  # noqa: BLE001 - probe error is not a product mismatch
+        return "error", f"{type(error).__name__}: {error}"
+    return ("conforms" if ok else "mismatch"), detail
+
+
+def harness_checks():
+    """Self-check isolation and owned-process cleanup used by later fault injection."""
+    import signal
+    import subprocess
+
+    with isolation.isolated_environment(prefix="rt-harness-check-") as layout:
+        assert layout.env["HOME"] == str(layout.home)
+        assert layout.env["TMPDIR"] == str(layout.tmp)
+        assert layout.run.is_dir() and layout.bin.joinpath("python3").is_symlink()
+        marker = layout.tmp / "ready"
+        code = (
+            "import os,pathlib,time; "
+            "pathlib.Path(os.environ['MARKER']).write_text(os.environ['HOME']); "
+            "time.sleep(60)"
+        )
+        env = dict(layout.env, MARKER=str(marker))
+        with isolation.owned_process(
+            [sys.executable, "-B", "-c", code],
+            env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as process:
+            assert isolation.wait_until(marker.is_file)
+            assert marker.read_text() == str(layout.home)
+            pid = process.pid
+            os.killpg(pid, signal.SIGKILL)
+            process.wait(timeout=5)
+            assert process.returncode == -signal.SIGKILL
+        assert marker.is_relative_to(layout.root)
+    return True, "isolated HOME/XDG/TMPDIR and owned process-group kill/reap verified"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--list", action="store_true", help="print the contract decision tables"
+    )
+    parser.add_argument(
+        "--observe",
+        action="store_true",
+        help="observe all contracts against legacy code",
+    )
+    parser.add_argument(
+        "--step", type=int, action="append", help="filter contracts by owning step"
+    )
+    parser.add_argument("--id", action="append", help="filter by exact contract id")
+    parser.add_argument("--json", type=Path, help="write full results to this path")
+    args = parser.parse_args()
+    _register_contracts()
+    identifiers = [contract.id for contract in CONTRACTS]
+    if len(identifiers) != len(set(identifiers)):
+        raise RuntimeError("duplicate contract id")
+    selected = [
+        contract
+        for contract in CONTRACTS
+        if (not args.step or contract.step in args.step)
+        and (not args.id or contract.id in args.id)
+    ]
+    if args.list:
+        for contract in selected:
+            print(
+                f"{contract.id} [step {contract.step}; {contract.plan}] {contract.title}"
+            )
+            print(f"  Given:    {contract.given}")
+            print(f"  Expected: {contract.expected}")
+            if contract.evidence:
+                print(f"  Legacy:   {contract.legacy}: {contract.evidence}")
+        return 0
+    records = []
+    if args.observe:
+        if not args.id:
+            harness = {"id": "HARNESS-ISOLATION", "status": "conforms"}
+            try:
+                ok, detail = harness_checks()
+                harness.update(status="conforms" if ok else "mismatch", detail=detail)
+            except Exception as error:  # noqa: BLE001 - fixture failure is reported separately
+                harness.update(
+                    status="error", detail=f"{type(error).__name__}: {error}"
+                )
+            records.append(harness)
+            print(f"{harness['status']:9} {harness['id']}: {harness.get('detail', '')}")
+        counts = {}
+        for contract in selected:
+            legacy, detail = observe(contract)
+            counts[legacy] = counts.get(legacy, 0) + 1
+            records.append(
+                {
+                    "id": contract.id,
+                    "plan": contract.plan,
+                    "step": contract.step,
+                    "title": contract.title,
+                    "given": contract.given,
+                    "expected": contract.expected,
+                    "status": legacy,
+                    "detail": detail,
+                }
+            )
+            print(f"{legacy:9} step={contract.step:2} {contract.id}: {detail}")
+        print(
+            "SUMMARY "
+            + ", ".join(f"{key}={value}" for key, value in sorted(counts.items()))
+        )
+        if args.json:
+            args.json.parent.mkdir(parents=True, exist_ok=True)
+            args.json.write_text(
+                json.dumps({"schema": 1, "observations": records}, indent=2) + "\n"
+            )
+        return 2 if counts.get("error") else 0
+    required = [contract for contract in selected if contract.step in ENABLED_STEPS]
+    if not required:
+        print("No contracts are enabled for the selected step(s).", file=sys.stderr)
+        return 2
+    failures = []
+    try:
+        ok, detail = harness_checks()
+        print(f"{'PASS' if ok else 'FAIL'} HARNESS-ISOLATION: {detail}")
+        if not ok:
+            failures.append(f"HARNESS-ISOLATION: {detail}")
+    except Exception as error:  # noqa: BLE001 - fixture failure is reported separately
+        failures.append(f"HARNESS-ISOLATION: {type(error).__name__}: {error}")
+        print(f"FAIL HARNESS-ISOLATION: {type(error).__name__}: {error}")
+    for contract in required:
+        if contract.check is None:
+            failures.append(f"{contract.id}: enabled contract has no executable check")
+            continue
+        status, detail = observe(contract)
+        if status != "conforms":
+            failures.append(f"{contract.id}: {status}: {detail}")
+            print(f"FAIL {contract.id}: {detail}")
+        else:
+            print(f"PASS {contract.id}: {detail}")
+    if args.json:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "enabled_steps": sorted(ENABLED_STEPS),
+                    "required": len(required),
+                    "failures": failures,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+    if failures:
+        print(f"{len(failures)} required contract(s) failed", file=sys.stderr)
+        return 1
+    print(
+        f"OK: {len(required)} required contract(s) passed at steps {sorted(ENABLED_STEPS)}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
