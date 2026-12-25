@@ -494,6 +494,31 @@ class PackageOperationTests(unittest.TestCase):
         self.assertNotIn("makes the configured", warning["message"])
         self.assertIn("already unavailable before this removal", installer.format_plan(already))
 
+    def test_overall_uninstall_removes_all_private_directories_without_records(self):
+        manual = self.app.RUNTIME_DATA / "mason/packages/manual-mason"
+        manual.mkdir(parents=True)
+        write_tool(manual / "manual")
+        residual = self.app.RUNTIME_DATA / "tools/unrecorded-package"
+        residual.mkdir(parents=True)
+        (residual / "file").write_text("unrecorded private content")
+        (self.app.CONFIG / "user-config-marker").write_text("keep configuration")
+        self.app.zellij_env = lambda make=False: {
+            "ZELLIJ_SOCKET_DIR": str(self.base / "sockets")}
+        self.app.paths = lambda: {}
+        self.app.owned_link = lambda path, known: False
+        self.app.manifest = lambda: {}
+        plan = maintenance.plan_uninstall(self.app, keep_config=True)
+        self.assertEqual(plan["blockers"], [])
+        self.assertNotIn("manual_mason", plan)
+        self.assertNotIn("private", plan)
+        self.assertIn(str(self.app.DATA), {item["path"] for item in plan["items"]})
+        with redirect_stdout(io.StringIO()):
+            maintenance.apply_uninstall(self.app, plan)
+        self.assertFalse(manual.exists())
+        self.assertFalse(residual.exists())
+        self.assertFalse(self.app.RUNTIME_DATA.exists())
+        self.assertTrue((self.app.CONFIG / "user-config-marker").is_file())
+
     def test_mason_install_repair_uninstall_use_directory_ownership(self):
         name = "ruff"
 
