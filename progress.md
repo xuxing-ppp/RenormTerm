@@ -1,6 +1,6 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-26（步骤 15 最终清理、完整恢复、macOS/Ubuntu 真实制品验收与文档收尾完成，等待人工审核；实现提交 `e70dfb9`、`c1fbaae`、`df65dd2`、`7881ac8`，测试同步 `62740fd`，本进度回填提交以 `git log -1` 为准；未部署、未合并至 `dev`/`main`）
+最后更新：2026-12-26（未知 Mason 残留导致 Manager Packages 报错的根因修复 `c9ef18b` 及最新最终制品 macOS/Ubuntu 双平台隔离真实烟雾验收完成；步骤 15 历史记录保留，本进度回填提交以 `git log -1` 为准；未部署、未合并至 `dev`/`main`）
 
 ## 当前状态
 
@@ -25,6 +25,7 @@
 - **步骤 14：Manager 安装操作交互 — 完成（2026-12-26，等待人工审核）。** 实现提交 `c03ac20`（升级新增 Core 披露测试 `d09d438`）。Manager 新增完整审核/执行/结果流：Packages 详情按共享 `renorm_private.health` 事实由 `renorm_manager.package_operation_actions()` 列出 Install Private/Repair/Uninstall Private，绝不把 UI 健康判断作为规划来源；Clean Up 展示 `plan_clean` 计划、默认只选可弃置资源、无记录残留需显式选择；Application Upgrade 接受本地 `.tar.gz` + `.sha256`、release version 或空目标（最新稳定官方 release），由 `renorm_managed.extract_upgrade_archive()` 严格校验归档成员/权限/摘要（拒绝 `..`/反斜杠/重复/非规范路径）并校验 sidecar，官方下载用标准库 `urllib`（不要求 curl），临时验证源仅保留审核会话并在取消/失败/刷新/退出时清理；`prepare_upgrade()` 生成与 CLI 相同的 `plan_upgrade` 计划、`plan_fingerprint` 和 `format_plan`/`operation_review_lines` 展示。`build_operation_plan`/`plan_digest`/`apply_operation` 支持 upgrade，`apply_request` 在共同维护锁内重算并在 `upgrade_locked(..., expected=...)` 比较审核摘要，超过确认时拒绝；`upgrade_locked` 原有 CLI 行为和事务不变。UI 审核页显示完整共享计划（含 Additional Installations 的每项名称/版本/来源/类型/原因/链，未被折叠或隐藏），确认经 `_manager-run` 子进程执行；结果/失败页面从真实配置/记录重载，失败不保留乐观结果。`tests/manager.py` 增至 18 用例（共享计划与 CLI 文本一致、额外安装可见、审核后新增额外项旧确认失效、共享健康动作、真实 Clean 审核移除与缓存刷新、失败回到真实记录）；`tests/upgrade.py` 增至 17 用例（Manager 归档校验/升级审核漂移拒绝/共享事务提交、升级新增 Private Core 在主要审核内容列为额外安装）；`tests/refactor_contracts.py` 启用步骤 14 并给 `EXTRA-SAME-SHARED-PLAN-DATA`、`EXTRA-RECONFIRM-AFTER-CHANGE` 增加探针，必需契约 109/109。macOS 12 套件 12/12（Ran 286，无 skip/failure/error/timeout）及契约 109/109；Ubuntu 12 套件 12/12（activity skip 1 既有平台项、upgrade 复跑 17/17）、契约 109/109，另以真实 tmux 隔离终端/curses 完成无 Core 启动→Packages 搜索打开 Pyright 详情（Install Private 可见）→Clean Up→Application Upgrade 四步交互，并以两个独立子进程真实竞争共同锁提交（恰一个 `OK`，另一个 `ConfigChanged` 重新审核）；正式路径快照 25763 行 diff 为空。未部署、未合并、未进入步骤 15。
 - **最终验收前 Manager 三项修复 — 完成（2026-12-26，等待人工审核）。** 实现提交 `f2575d7`。1) `upgrade_locked()` 与 Manager `upgrade_source_metadata()` 均调用既有 `check_artifact_compatibility(source)`，CLI `upgrade_artifact()` 原预检保留；Manager 审核准备、计划构建、提交及共享执行路径都在目标代码执行/持久修改前拒绝不兼容格式，不复制检查逻辑、不改变格式政策。2) `ManagerUI` 加载/重载配置时保存原始 `base_snapshot`，审核调用 `config_plan(..., base_snapshot=...)` 从该 snapshot 解析基准与摘要（不重读磁盘 `load`）；若磁盘 snapshot 已变则 `config_plan` 抛既有 `ConfigChanged`，审核被拒绝并保持草稿/冲突提示；提交仍由 `apply_config_plan` 在维护锁内比较 `base` 摘要拒绝旧草稿；`CONFIG_CHANGED` 不再静默重载覆盖草稿。3) Manager 升级成功后 `_apply_review` 只清理临时源、设置退出标记，不 `_invalidate()`/不 `_reload_config()`/不热切换；事件循环直接退出，`run()` 在 curses 结束后打印“Application upgraded successfully. Reopen RenormTerm Manager to continue.”并返回 0；升级失败仍走既有失败页面、重新加载真实记录与错误处理。新增回归：`tests/manager.py` 两项（真实双 Manager A 保存后 B 点击审核被拒且旧草稿 `ConfigChanged`、加载 snapshot 不重读磁盘；升级成功退出/临时清理/无热切换，升级失败保留错误页）及更名覆盖并发/退出共 21 用例；`tests/upgrade.py` 新增 Manager 升级格式预检（准备/计划/提交/共享 `upgrade_locked` 均在任何持久写入前拒绝）共 18 用例；macOS 8 套件 8/8（Ran 203）与契约 109/109；Ubuntu 4 套件 4/4（manager 21、upgrade 18、configuration-v3 12、execution-plan 7，共 58 Ran）与契约 109/109、正式路径快照 25763 行 diff 为空。未部署、未合并、未进入步骤 15。
 - **步骤 15：最终清理、恢复和双平台真实制品验收 — 完成（2026-12-26，等待人工审核）。** 修复 Manager `_reload_config()`/`_reload_action()`：刷新前比较磁盘 snapshot 与 `base_snapshot`，未变化保留草稿，变化丢弃旧草稿并采用同一份新配置，清理失效审核/冲突/缓存，失败保留原状态与错误证据；新增 4 条 Manager 回归（共 24 用例）。恢复/核对保留产品入口（独立 Manager、Settings、PDF/Preview、包 Install/Repair/Uninstall、Deploy/Upgrade、Clean、Doctor、发布构建与安装脚本）并统一使用唯一配置/Private 记录/执行计划/共享事务/维护锁；删除旧验证状态和旧选择/绑定/激活残留实现、Manifest `activation` 字段、bootstrap `RENORM_MASON_UPDATE_ONLY`、`--prune-unused-private`、deploy-local `--dependency-mode` 及旧帮助；删除已废弃旧架构测试文件 `tests/dependencies.py`/`maintenance.py`/`validation.py`，裁剪 `configuration.py`/`distribution.py` 旧夹具，更新双平台套件/CI/文档。真实验收发现并修复 `renorm_plan.generate` 在 macOS 纳入平台不适用依赖导致 doctor 失败及 doctor 将缺失可选 Private Mason 误报为失败两项根因。macOS 17 套件 17/17（Ran 369，skip 1），Ubuntu 17 套件 17/17（Ran 369，skip 5），双平台契约 109/109；最终本地制品双平台独立构建/verify 均得到相同 `artifact_id=6592f62d10fe03e8383639e3a8f9c7136cc494370b7a990191c9935e0665b9aa`、归档 SHA-256 `516dead9c4c3c298f29a369a445c8567d27ddbd5dbc39a62ddd01b666bda9dc9`（源码提交 `7881ac8`；后续 `62740fd` 仅测试，进度提交仅文档）。真实制品验收覆盖隔离首次安装/Doctor/升级切换/回退、Catalog 删除与恢复、schema 99 目标零写入拒绝、双平台卸载、活动工作区与关闭 UI 后持久终端阻止修改、Manager 独立只读与无 Core 执行 Clean、Python 边界/恢复、真实工作区计划与持久终端；未重复的完整 PDF/Preview/LSP 交互、无编译器制备和故障注入回滚实机复跑在“步骤 15”章节列为验收边界，不计为通过。详见“步骤 15：最终清理、完整恢复与双平台真实制品验收”章节。
+- **步骤 16：未知 Mason 残留回归修复与最终制品双平台真实烟雾 — 完成（2026-12-26，等待人工审核）。** 修复提交 `c9ef18b`（`c9ef18b6d95b7f7df4025def4f49634281ea184e`）：`bin/renorm_maintenance.py::_inventory()` 不再把 `runtime/mason/packages` 中 Catalog 之外的残留（如 `ghost-tool`）注入 Provider resolution，仅保留 Catalog 支持依赖 `supported_catalog`；Clean 独立按专属目录边界发现残留且不依赖 inventory/Provider；正常 Private 记录/目录/清理行为不变。定向回归：macOS 与 Ubuntu `clean.py` 11/11、`manager.py` 25/25、`private-maintenance.py` 13/13。未重跑完整 17 套件矩阵。最终制品双平台独立构建/verify 得到相同 `artifact_id=a51b3c3a92e697db936daeb1bc53bd3df76f02e56af559e56820cf72f001bd76`、归档 SHA-256 `0fb874142f113a41f4813029f023d823f9fe84465f759a7983dbcce9730dc621`；隔离安装 `doctor` exit 0。双平台真实烟雾覆盖核心编辑 PDF/Typst/LSP/Unicode、Typst live sync、Manager Packages/搜索/详情 Provider 与 Clean Up 展示执行（未知残留显式选择清理、正常 Private 保留）、隔离旧制品 `6592f62d10fe` 经 Manager Application Upgrade 审核升级至最终制品且配置/记录/runtime/计划一致，以及活动工作区和持久终端阻止维护；详情、边界和证据见“步骤 16”章节。未部署、未合并，正式环境未被验收命令修改。
 - 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 4 新增/修改的代码、测试、`scripts/release-files.txt`、`docs/development.md` 与三份文档一起提交。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
 - 其余较早的基线、测试设施和正式环境核对记录保留在下方作为历史记录。
 
@@ -781,6 +782,58 @@ cd ~/Projects/RenormTerm
 - 最终制品上的完整真实 PDF/Preview 像素与 Typst live 同步、语言服务诊断交互、支持终端 Unicode 输入显示手工矩阵未逐项重录；由已通过的 `unicode-display`（含真实 PTY/curses）、`project-unit`、`execution-plan`、`settings`、`distribution` 回归及先前步骤真实终端/PDF/Preview 证据覆盖，人工审核可抽查。
 - 无开发编译工具时 macOS 原生辅助程序/Ubuntu 系统能力完整实测与需要编译器时额外安装确认流程未在最终制品上单独重跑；本轮验证了现机编译辅助程序、用户 systemd 作用域与真实 Private 制备工具安装，相关逻辑由 `first-install`、`platform-contract`、`startup-lock` 覆盖。
 - 最终制品上的故障注入回滚/中断恢复实机复跑（见上）；由双平台自动化事务测试及历史步骤 11 Ubuntu 隔离真实制品中断恢复证据覆盖。
+
+## 步骤 16：未知 Mason 残留回归修复与最终制品真实烟雾验收（完成，等待人工审核）
+
+### 根因与修复（提交 `c9ef18b`）
+
+- **问题**：`d8e5d6d` 之后，`runtime/mason/packages/ghost-tool` 这类 Catalog 之外的未知 Mason 残留被 `bin/renorm_maintenance.py::_inventory()` 当作候选包记录并送入 `deps.resolve`，导致 Manager Packages 页面显示 `Package inventory unavailable` 或对不存在的 Catalog 工具解析失败。
+- **修复**：`_inventory()` 统一使用 `supported_catalog = (catalog.tool_names() | catalog.mason) & supported_names`；观察名集合、`private_tools`、`mason_packages`、`shared_records` 均按该集合过滤，Provider resolution 仅处理 Catalog 支持的依赖；删除未知 Mason 候选注入与 `not-checked` 伪 Provider 状态。Clean 的 `_residual_items()` 继续独立按专属目录边界发现未知 Mason / `runtime/tools` 残留，不依赖 inventory 或 Provider resolution；正常 Private 安装、记录、目录边界和清理行为保持不变。
+- **定向回归**（macOS + Ubuntu）：`tests/clean.py` 11/11（含 `test_inventory_ignores_unknown_mason_residual_and_clean_preserves_private_package`）、`tests/manager.py` 25/25（含 `test_manager_packages_ignores_unknown_mason_residual`）、`tests/private-maintenance.py` 13/13。按用户要求未重跑完整 17 套件矩阵。
+
+### 最终制品与隔离安装
+
+- 从干净提交 `c9ef18b6d95b7f7df4025def4f49634281ea184e` 在 macOS 与 Ubuntu 独立执行 `scripts/package_release.py build --local` 并 `verify`，得到相同：
+  - `artifact_id=a51b3c3a92e697db936daeb1bc53bd3df76f02e56af559e56820cf72f001bd76`
+  - 归档 SHA-256 `0fb874142f113a41f4813029f023d823f9fe84465f759a7983dbcce9730dc621`
+- 双平台在隔离目录全新安装最终制品并 `manage doctor` exit 0：macOS 安装根 `/var/tmp/rt16m`（Private 记录 `tree-sitter`）；Ubuntu `/var/tmp/rt16u`（Private 记录 `fd/nvim/tree-sitter/zellij`）。所有烟雾命令均以隔离 `HOME`/`XDG_*`/`TMPDIR` 运行（macOS 额外 `RENORM_OUTER_HOME`），未调用正式部署/维护路径。
+- Ubuntu 烟雾工具补齐（仅隔离环境）：从 `deps/tools.json` 的固定 URL 下载并核对 SHA-256 后，用最终制品 `manage install --package typst --archives ... --yes` 与 `--package termpdf` 安装 Private `typst`/`termpdf`；`manage install --package tinymist --yes` 经 Mason 安装 Private `tinymist`（`doctor` exit 0，`pdf_preview`/`typst_static_preview`/`typst_preview` 可用，仅可选的 `document_preview` 因未安装 pandoc 显示不可用）。
+
+### macOS 最终制品真实烟雾（证据目录 `rt-step16-mac/`）
+
+- **A 核心编辑 / PDF / Typst / LSP / Unicode**：
+  - `preview_shortcuts` 最终制品烟雾 `PREVIEW_SHORTCUTS_OK`（隔离真实 Zellij+Neovim Preview/PDF/Typst/Markdown/图片交互）。
+  - `core`：`LSP_OK`（pyright 诊断 `Undefined name undefined_symbol`，hover 返回函数签名）；`TYPST_PREVIEW_UPDATE_OK`（真实 Typst 编译与静态 Preview 保存后 PDF 内容更新）；`PDF_PAGING_LINK_OK`（TermPDF marks 页 0→2，`f` + 链接提示跳转后 page_index=2）；`UNICODE_EDITOR_OK`（真实 pane 输入 `中文 é 👩🏽‍💻 1️⃣ 🇨🇳`，显示宽度 14，光标列 1→4）。
+  - `sync`：`PREVIEW_SYNC_OK`（源/PDF 双向同步、多文档、超时、丢失 bridge 报告、关闭预览与 socket 清理）。按仓库 `project-darwin.py` 的 `sync_only` 前置，在隔离配置中临时关闭 `typst.lsp`/`typst.formatter` 后运行；随后恢复完整配置并重建计划，已确认隔离状态一致。
+- **B Manager Packages / Clean Up（真实 PTY）**：`manager-mac-evidence.json`、`manager-mac-raw.txt`。
+  - 植入未知 Mason 残留 `ghost-tool` 后，Packages 正常加载无 `Package inventory unavailable`，列表中无 ghost-tool；搜索 ghost-tool 显示 `No packages match the current filter.`；过滤 typst 打开详情显示 `Configured  Shared`、`Evidence  Compatible`、`Installed Providers` / `Shared (Homebrew)`，无 ghost 残留或错误。
+  - Clean Up 列出 `ghost-tool`（Residual Private，默认未选）与默认可清理缓存；显式勾选残留后进入 `Selected cleanup` 审核并 Apply（Exit 0）。执行后 ghost-tool 删除，正常 Private `tree-sitter` 文件 SHA-256 与记录/配置字节不变，`/opt/homebrew/bin/typst`、`/usr/bin/git` 未变，默认 nvim 缓存清理完成。
+- **B Manager Application Upgrade（真实 PTY）**：`manager-upgrade-mac-evidence.json`、`manager-upgrade-mac-raw.txt`、`doctor-upgraded.txt`。
+  - 在全新隔离旧制品安装 `/var/tmp/rt16m-up`（`6592f62d10fe03e8383639e3a8f9c7136cc494370b7a990191c9935e0665b9aa`，revision `7881ac8fb063`）上进入 Maintenance → Application Upgrade，输入最终归档路径并打开 Review：显示 `6592f62d10fe -> a51b3c3a92e6`、复用健康 Private `tree-sitter`、验证 Shared Core、`Additional Installations: None`、`Blocked: None`；Apply 后 Manager exit 0，输出 `Upgrade complete.`。
+  - 升级后 `--version` 为 `c9ef18b6d95b` / `a51b3c3a...`，`deployment.json` 指向最终 artifact；`config.json`、`private-installations.json`、runtime 全树、测试项目文件与外部 Shared 工具 stat 均与升级前一致；`doctor` exit 0 且 `Dependency validation: ok`；从升级后空闲部署生成首份执行计划（schema 6），`configured_components` 与配置一致，`tree-sitter` Private 可用、`typst` Shared 可用。
+- **C 活动保护与清理**：`activity-mac-evidence.json`、`activity-mac.out`。
+  - 在升级后最终安装 `/var/tmp/rt16m-up` 启动真实 workspace（真实 Zellij+Neovim）与持久终端；活动 workspace 与关闭 UI 后仅持久终端存活两个阶段，`manage python --set`、`manage uninstall --yes`、`manage clean --select <guard>` 共 6 次调用均被拒绝（非零退出，提示 blocked/active/persistent terminal），配置、执行计划、Private 记录、`tree-sitter` 文件哈希、项目文件、外部 `/opt/homebrew/bin/typst` 与 `/usr/bin/git` 均未变；人工植入的 `guard-tool` 残留未被清理。测试结束后停止 workspace/tmux/scope 进程并移除测试项目与残留；隔离运行目录 socket 已清理。
+
+### Ubuntu 最终制品真实烟雾（证据目录 `/var/tmp/rt-step16-ubuntu/`）
+
+- **A 核心编辑 / PDF / Typst / LSP / Unicode**：
+  - `core-smoke.out`：改用真实 TinyMist LSP（Ubuntu 安装的 Private tinymist）：`LSP_OK`（诊断 `unknown variable: undefined_symbol`，hover 返回 `let greet(name: str)` 文档）；关闭唯一 Typst buffer 后客户端停止 `LSP_STOP_OK`；随后重新打开 Typst 文件时客户端重新建立并完成 `TYPST_PREVIEW_UPDATE_OK`、`PDF_PAGING_LINK_OK`（0→2，链接跳转后 2）、`UNICODE_EDITOR_OK`（双向中文/组合/emoji/ZWJ/keycap/旗帜，宽度 14，光标列 1→4）。
+  - `sync-smoke.out`：`PREVIEW_SYNC_OK`（真实 TermPDF 控制 socket + TinyMist live sync 全流程，包括源/PDF 双向映射、多点点击、多文档、超时与丢失 bridge）；同样按 `sync_only` 前置临时关闭隔离配置的 `typst.lsp`/`typst.formatter`，运行后恢复完整配置并由安装制品在空闲状态重建执行计划（schema 6，`typst` 组件与 `tinymist`/`termpdf`/`typst` 工具可用）。
+- **B Manager Packages / Clean Up（真实 PTY）**：`manager-ubuntu-evidence.json`、`manager-ubuntu-raw.txt`。
+  - 植入未知 `ghost-tool` 残留后 Packages 加载正常，无 inventory 错误；搜索 ghost-tool 无匹配；详情显示 `Configured  Private`、`Evidence  Compatible`、`Private (Official Release)`；Clean Up 列出未选中的 Residual Private `ghost-tool` 与 2 个默认缓存，显式勾选残留后审核 Apply exit 0；ghost-tool 删除，全部正常 Private runtime 文件逐文件哈希与记录、配置字节不变，外部 `/usr/bin/git`、`/usr/bin/tmux` 未变。
+- **B Manager Application Upgrade（真实 PTY）**：`manager-upgrade-ubuntu-evidence.json`、`manager-upgrade-ubuntu-raw.txt`、`doctor-upgraded-ubuntu.txt`。
+  - 在隔离全新旧制品安装 `/var/tmp/rt16u-up`（`6592f62d10fe...`，revision `7881ac8fb063`）上通过真实 PTY Manager 审核并 Apply 最终归档：Review 显示旧→新、复用健康 Private `tree-sitter`、`Additional Installations: None`、`Blocked: None`；Apply exit 0；升级后版本为 `c9ef18b6d95b`/`a51b3c3a...`，部署 manifest/doctor exit 0/Dependency validation ok；配置、Private 记录、runtime 全树哈希、项目文件与外部 Shared 工具未变；从升级后空闲部署 ensure 生成的执行计划 schema 6，配置组件/功能与 v3 配置一致，`tree-sitter` Private 可用。旧安装首次尝试因 Ubuntu 到 GitHub 的 TLS 连接中断在 lazy.nvim fetch 失败（环境/网络问题），第二次尝试成功；未将第一次失败计为产品通过。
+  - 注意：为避免网络重试影响验收，`/var/tmp/rt16u-up` 是隔离旧制品安装；正式环境未安装/升级。
+- **C 活动保护与清理**：`activity-linux-evidence.json`、`activity-ubuntu.out`。
+  - 在最终制品隔离安装 `/var/tmp/rt16u` 启动真实 workspace + 持久终端，活动 workspace 与 terminal-only 阶段 `manage clean --select`/`manage python --set`/`manage uninstall --yes` 6 次全部被拒绝；配置、执行计划、Private 记录、`tree-sitter` 哈希、项目文件、外部 `/usr/bin/git` 与 `/usr/bin/tmux` 均未变，人工植入的 `guard-tool` 残留保留未被 Clean 误删。结束后回收 workspace/tmux/scope 进程、scope 列表为空、隔离项目与 socket 已清理；内核 systemd user `renormterm*` scopes 核对为空。
+
+### 验收边界、清理与正式环境
+
+- 本轮只运行修复定向回归 + 双平台最终制品真实烟雾；未重跑完整 17 套件矩阵、未重跑步骤 15 的其他历史重型套件/故障注入事务回滚实机复跑，也未部署、未合并分支、未修改系统软件或正式 RenormTerm 安装。
+- macOS `preview_shortcuts` 完整文档转换/图片矩阵仅在本轮最终制品上验证；Ubuntu 因未安装可选 pandoc 的 `document_preview` 不可用，未重跑完整的 `preview_shortcuts` 文档转换矩阵；Ubuntu 的 PDF/Typst 静态预览更新、LSP 诊断/悬停/停止、Unicode 编辑与 Typst live sync 已实际通过上述 core/sync 烟雾。双平台 Typst live sync 均在隔离配置中按官方 `sync_only` 前置临时关闭语言服务后验证，随后恢复配置和计划（该测试最后断言“关闭预览后 TinyMist client 为 0”仅在语言服务关闭、由 preview 独占客户端时成立；默认配置中语言自有客户端按设计随打开 Typst buffer 保留）。
+- macOS 旧制品升级验收中，旧制品全新安装初始没有执行计划（正常由首次 workspace 启动生成）；Manager 成功升级后由隔离安装制品在空闲状态 `renorm_plan.ensure` 生成并校验 schema 6 计划，未把未生成计划当成失败。
+- 清理与临时材料：本轮所有 workspace、Zellij、tmux、systemd scope、预览/终端子进程已回收；`/var/tmp/rt16proj-*` 测试项目、隔离 `run/renormterm` sockets 与临时 extract 目录已删除；未触碰其他进程/用户临时资源。审计目录保留：macOS `/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-step16-mac/`（含 smoke/manager/upgrade/activity 脚本、日志、证据、制品 dist/、旧制品提取物）与 Ubuntu `/var/tmp/rt-step16-ubuntu/`；隔离安装 `/var/tmp/rt16m`、`/var/tmp/rt16m-up`、`/var/tmp/rt16u`、`/var/tmp/rt16u-up` 保留供人工复核，可变状态/审计日志均不在正式环境。
+- 正式路径核对：步骤 16 全部命令只使用隔离环境变量；macOS 正式 `~/.config/renormterm/config.json` 与 `~/.local/state/renormterm/deployment.json` 未被写入（mtime 仍为 2026-12-24）；Ubuntu 正式 `~/.config/renormterm`、`~/.local/state/renormterm`、`~/.local/share/renormterm*` 保持既有 2026-12-23 元数据，未执行正式部署、管理操作或系统安装。
 
 ## macOS 工具链与重构前事实
 
