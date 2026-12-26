@@ -19,7 +19,8 @@ directory=${0%/*}
 case "$directory" in
     */mason/bin) directory="$directory/../packages/lua-language-server" ;;
 esac
-exec "$directory/libexec/bin/lua-language-server" "$@"
+log=${RENORM_CACHE:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/renormterm}/lua-language-server
+exec "$directory/libexec/bin/lua-language-server" --logpath="$log" "$@"
 """
 
 

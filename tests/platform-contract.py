@@ -107,6 +107,28 @@ assert termios.tcgetattr(0) == previous
                 finally:
                     client.cleanup()
 
+    def test_lua_launcher_redirects_logs_outside_the_installation(self):
+        with TemporaryDirectory() as folder:
+            runtime = Path(folder) / "runtime"
+            package = runtime / "mason/packages/lua-language-server"
+            binary = package / "libexec/bin/lua-language-server"
+            binary.parent.mkdir(parents=True)
+            binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            binary.chmod(0o755)
+            launcher = host.lua_launcher(runtime)
+            launcher.write_text("old\n")
+            launcher.chmod(0o755)
+            host.repair_lua_launcher(runtime)
+            self.assertFalse(host.needs_lua_launcher_repair(runtime))
+            env = dict(os.environ, XDG_CACHE_HOME=str(Path(folder) / "cache"))
+            env.pop("RENORM_CACHE", None)
+            result = subprocess.run([launcher, "--version"], env=env,
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.splitlines(), [
+                "--logpath=" + str(Path(folder) / "cache/renormterm/lua-language-server"),
+                "--version",
+            ])
+
     def test_release_assets_match_operating_system(self):
         release = json.loads((ROOT / "deps/tools.json").read_text())[host.release_target()]
         marker = "linux" if host.LINUX else "darwin"
