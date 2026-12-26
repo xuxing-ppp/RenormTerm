@@ -159,13 +159,27 @@ Manager is a standalone terminal maintenance tool. Open it in any terminal with
 `renorm manage`; it does not require a workspace, Zellij, tmux, Neovim, Git,
 Node or any optional Core dependency.
 
+Use ↑/↓ or 1–4 to preview a page. Press Enter or click to open it.
+Inside Features and Packages, use ←/→ or Tab to switch sections.
+Esc returns to the menu.
+In Language Support, Enter expands a language and Space toggles the selected
+language or component. You can browse sections and edit feature preferences
+while dependency status loads in the background. Press `r` to
+reload. If a tool shows **Not checked**, run `renorm manage doctor` in a
+terminal to validate it, then reload.
+
 Its Overview, Features, Packages and Maintenance pages show installation
 status, configure features, language components and explicit Providers, and
 review maintenance operations. Missing optional tools only mark the affected
-feature or package unavailable. Configuration changes are staged and reviewed
+feature or package unavailable. Overview suggests a provider change when the
+configured provider is unavailable and the alternative is verified.
+Configuration changes are staged and reviewed
 before saving; package details provide Install, Repair and Uninstall, while
-Maintenance provides Clean Up and Application Upgrade with the same reviewed
-CLI plans, Additional Installations disclosure and confirmation.
+Maintenance shows upgrade and cleanup controls together. Choose **Review upgrade**
+to download and verify the latest stable GitHub release, or edit **Target** to
+choose a version or local archive. Confirm the plan to install it. Manager
+does not schedule upgrades. Select cleanup items on the same page and choose
+**Review cleanup** to confirm what will be removed.
 
 Each managed package has exactly one configured provider:
 

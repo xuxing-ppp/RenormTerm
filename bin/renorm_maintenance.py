@@ -140,27 +140,6 @@ class Context:
             self._inventory = self.deps.inventory(names, probe=False)
         return self._inventory
 
-    def installed(self, *, probe=False):
-        names = set()
-        if probe:
-            observation = self.deps.inventory(
-                sorted(self.required_names | self.required_mason), probe=True)
-        else:
-            observation = None
-        for name in self.required_names:
-            decision = self.deps.resolve(name, self.config, probe=probe, recheck=probe)
-            if decision["target"] is not None:
-                names.add(name)
-        mason = {name: ((observation or {}).get(name, {}).get("mason")
-                        or self.observed(name)["mason"] or {})
-                 for name in self.required_mason}
-        for name in self.required_mason:
-            decision = self.deps.resolve(name, self.config, probe=probe, recheck=probe)
-            if decision["target"] is not None:
-                names.add(name)
-        return names, mason
-
-
 
 def python_status(app, config=None):
     """Return discovery and selection evidence for the Python runtime entry."""
@@ -633,10 +612,12 @@ def _status_with_duplicates(context, *, include_python=True):
 
 def _status(context, *, include_python=True):
     app = context.app
-    installed, mason = context.installed(probe=context.probe)
+    installed = set()
     tools = []
     for name in sorted(context.required_names):
         resolution = context.policy(name)
+        if resolution["target"] is not None:
+            installed.add(name)
         observed = context.observed(name)
         candidates = observed.get("candidates", [])
         target = resolution.get("target")
@@ -687,8 +668,7 @@ def _status(context, *, include_python=True):
     required_mason = []
     for name in sorted(context.required_mason):
         resolution = context.policy(name)
-        presence = mason.get(name) or {}
-        state = context.observed(name).get("mason") or presence
+        state = context.observed(name).get("mason") or {}
         path = resolution.get("target")
         if resolution["status"] == "uninstalled":
             missing_mason.append(name)
@@ -732,7 +712,9 @@ def _status(context, *, include_python=True):
                   "required_detail": required_mason},
     }
     if include_python:
-        report["python"] = python_status(app, context.config)
+        report["python"] = context.deps._observe(
+            ("python status", json.dumps(context.config.get("python"), sort_keys=True)),
+            python_status, app, context.config)
     return _json(report)
 
 

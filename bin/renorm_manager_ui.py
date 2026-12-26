@@ -6,6 +6,7 @@ transactions are provided by ``renorm_manager`` and the shared maintenance,
 install and clean cores.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import curses
 import json
 import os
@@ -14,8 +15,10 @@ import shutil
 import signal
 import subprocess as sp
 import sys
+from threading import Event
 
 import renorm_config
+import renorm_deps
 import renorm_manager
 from renorm_display import clip, display_width, graphemes, wrap
 from renorm_prompt import (ESCAPE, PALETTES, MouseInput, Prompt, clean,
@@ -24,6 +27,13 @@ from renorm_prompt import (ESCAPE, PALETTES, MouseInput, Prompt, clean,
 
 PAGES = (("overview", "Overview"), ("features", "Features"),
          ("packages", "Packages"), ("maintenance", "Maintenance"))
+
+TABS = {
+    "features": (("language", "Language Support"), ("preview", "Preview & Docs"),
+                 ("integrations", "Integrations")),
+    "packages": (("all", "All"), ("core", "Core"), ("optional", "Optional"),
+                 ("language-tools", "Language Tools")),
+}
 
 
 def human_size(value):
@@ -50,6 +60,15 @@ class ManagerUI:
         self.base_snapshot = None
         self._load_initial_config()
         self.page = "overview"
+        self.menu_focus = True
+        self.expanded_languages = set()
+        self.tabs = {page: items[0][0] for page, items in TABS.items()}
+        self._menu_hits = []
+        self._row_hits = {}
+        self._worker = None
+        self._loading = None
+        self._load_error = None
+        self._deps = None
         self.detail = None
         self.mode = "main"
         self.notice = ""
@@ -62,7 +81,6 @@ class ManagerUI:
         self.ascii = os.environ.get("RENORM_ASCII") == "1"
         self._package_search = ""
         self._package_editing = False
-        self._rows_cache = []
         self.selection = {}
         self.scroll = {}
         self._status_cache = {}
@@ -75,8 +93,9 @@ class ManagerUI:
         self.text_parent = "main"
         self._clean_selected = None
         self._clean_plan = None
+        self._clean_task = None
         self._upgrade_input = ""
-        self._upgrade_editing = False
+        self._upgrade_editing = None
         self._upgrade_prepared = None
         self._exit_after_upgrade = False
         self._exit_message = ("Application upgraded successfully. "
@@ -124,18 +143,38 @@ class ManagerUI:
         self._invalidate()
         return True
 
+    def _dependencies(self):
+        if self._deps is None:
+            self._deps = renorm_deps.Dependencies.display_snapshot(self.app)
+        return self._deps
+
+    def _cancel_load(self):
+        if self._loading is not None:
+            self._cancelled.set()
+            self._loading.cancel()
+            self._loading = None
+
     def _invalidate(self):
+        self._cancel_load()
+        self._load_error = None
+        self._deps = None
         self._status_cache.clear()
-        self._availability_cache.clear()
-        self._inventory_cache.clear()
         self._overview_cache = None
-        self._plan_cache.clear()
+        self._clear_draft_views()
+        if self._clean_task is not None:
+            self._clean_task.cancel()
+            self._clean_task = None
         self._clean_plan = None
         self._clean_selected = None
-        self._rows_cache.clear()
+
+    def _clear_draft_views(self):
+        self._availability_cache.clear()
+        self._inventory_cache.clear()
+        self._plan_cache.clear()
 
     def _after_edit(self):
-        self._invalidate()
+        self._clear_draft_views()
+        self._status_cache.pop("draft", None)
         self.config_conflict = False
 
     def _dirty(self):
@@ -153,8 +192,19 @@ class ManagerUI:
                 previous[signum] = signal.signal(signum, stop)
             except (OSError, ValueError):
                 pass
+        term = os.environ.get("TERM")
+
+        def draw(screen):
+            # terminal_ui sets TERM for ncurses initialization. Dependency evidence
+            # must match the invoking terminal used by Doctor and the workspace.
+            if term is None:
+                os.environ.pop("TERM", None)
+            else:
+                os.environ["TERM"] = term
+            return self._main(screen)
+
         try:
-            result = terminal_ui(self._main)
+            result = terminal_ui(draw)
         finally:
             for signum, handler in previous.items():
                 try:
@@ -167,10 +217,45 @@ class ManagerUI:
             return 0
         return result
 
+    def _refresh_display(self):
+        if self._clean_task is not None and self._clean_task.done():
+            try:
+                self._clean_plan = self._clean_task.result()
+                self._clean_selected = set(self._clean_plan["default_selection"])
+            except Exception as error:
+                self._clean_plan = {"blocked": "Cleanup scan failed. " + str(error)}
+            finally:
+                self._clean_task = None
+        if (self.mode == "main" and self.page == "maintenance"
+                and self._clean_plan is None and self._clean_task is None):
+            self._clean_task = self._worker.submit(renorm_manager.clean_plan, self.app)
+
+        if self._loading is None:
+            if self._deps is None and self._load_error is None and self.config_error is None:
+                self._cancelled = Event()
+                self._loading = self._worker.submit(
+                    renorm_manager.load_display, self.app, self.base_config, self._cancelled)
+            return
+        if not self._loading.done():
+            return
+        try:
+            self._deps, report, packages = self._loading.result()
+        except Exception as error:
+            self._load_error = str(error) or type(error).__name__
+        else:
+            self._overview_cache = (report, None)
+            self._status_cache["base"] = (report["status"], None)
+            key = renorm_manager.canonical(self.base_config)
+            self._inventory_cache[key, key] = (packages, None)
+        finally:
+            self._loading = None
+
     def _main(self, screen):
         self._screen = screen
         self._init_styles(screen)
         screen.keypad(True)
+        if "ESCDELAY" not in os.environ and hasattr(curses, "set_escdelay"):
+            curses.set_escdelay(75)
         try:
             curses.curs_set(0)
         except curses.error:
@@ -178,28 +263,42 @@ class ManagerUI:
         self._mouse_input = MouseInput(screen)
         self._mouse_input.enable(True)
         self._prompt = Prompt(screen, "dark", mouse=self._mouse_input)
+        self._worker = ThreadPoolExecutor(max_workers=1)
         try:
             while True:
+                self._refresh_display()
                 self._draw()
                 try:
                     key = self._get_key()
                 except (KeyboardInterrupt, EOFError):
                     break
-                if key == curses.KEY_RESIZE:
-                    self._draw()
+                if key is None or key == curses.KEY_RESIZE:
                     continue
                 try:
+                    previous_mode = self.mode
                     if self._handle(key) or self._exit_after_upgrade:
                         break
+                    if self.mode == "review" and previous_mode != "review":
+                        # A repeated Enter buffered during preparation cannot confirm the plan.
+                        curses.flushinp()
                 except Exception as error:  # noqa: BLE001 - keep the TUI usable
                     self._set_notice(error.__class__.__name__ + ": " + str(error),
                                      "warning")
         finally:
+            self._cancel_load()
             self._mouse_input.enable(False)
+            self._worker.shutdown(wait=True, cancel_futures=True)
             self._cleanup_upgrade()
 
     def _get_key(self):
-        return self._mouse_input.read() if self._mouse_input else self._screen.get_wch()
+        pending = self._loading or self._clean_task
+        while pending is not None:
+            try:
+                return self._mouse_input.read(80)
+            except curses.error:
+                if pending.done():
+                    return None
+        return self._mouse_input.read()
 
     def _set_notice(self, text, role="hint"):
         self.notice = text or ""
@@ -211,10 +310,10 @@ class ManagerUI:
     # -- services and caches ----------------------------------------------
 
     def _status_for(self, config=None):
-        key = ("base" if config == self.base_config else renorm_manager.canonical(config))
+        key = "base" if config == self.base_config else "draft"
         if key not in self._status_cache:
             try:
-                self._status_cache[key] = (renorm_manager.status_report(self.app, config), None)
+                self._status_cache[key] = (renorm_manager.status_report(self.app, config, deps=self._dependencies()), None)
             except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
                 self._status_cache[key] = (None, str(error))
         return self._status_cache[key]
@@ -222,7 +321,7 @@ class ManagerUI:
     def _overview(self):
         if self._overview_cache is None:
             try:
-                self._overview_cache = (renorm_manager.overview(self.app), None)
+                self._overview_cache = (renorm_manager.overview(self.app, deps=self._dependencies()), None)
             except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
                 self._overview_cache = (None, str(error))
         return self._overview_cache
@@ -248,7 +347,7 @@ class ManagerUI:
         if key not in self._inventory_cache:
             try:
                 self._inventory_cache[key] = (
-                    renorm_manager.inventory(self.app, self.stage, self.base_config), None)
+                    renorm_manager.inventory(self.app, self.stage, self.base_config, deps=self._dependencies()), None)
             except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
                 self._inventory_cache[key] = (None, str(error))
         return self._inventory_cache[key]
@@ -361,140 +460,114 @@ class ManagerUI:
     def _view_key(self):
         if self.mode == "detail" and self.detail:
             return ("detail", self.detail.get("kind"), self.detail.get("name") or self.detail.get("id"))
-        if self.mode == "clean":
-            return ("clean",)
-        if self.mode == "upgrade":
-            return ("upgrade",)
-        return ("main", self.page)
+        return ("main", self.page, self.tabs.get(self.page))
 
     def _overview_entries(self):
-        report, error = self._overview()
-        if error is not None:
-            return [{"kind": "text", "role": "error",
-                     "text": "Overview unavailable: " + error}]
-        status = report["status"]
-        source = report["source"]
-        deployment = report["deployment"]
-        python = status.get("python") or {}
-        effective = python.get("effective") or {}
-        configured = python.get("configuration") or {}
-        entries = []
-        overall_role = "error" if any(item["severity"] == "error"
-                                      for item in report["warnings"]) else (
-            "warning" if report["warnings"] else "success")
-        overall = ("Runtime incomplete" if overall_role == "error" else
-                   "Runtime ready with attention" if overall_role == "warning" else
-                   "Runtime ready")
-        entries.append({"kind": "heading", "text": "Status"})
-        entries.append({"kind": "text", "role": overall_role, "text": overall})
-        if report["warnings"]:
-            entries.append({"kind": "heading", "text": "Attention"})
-            for warning in report["warnings"]:
-                entries.append({"kind": "text",
-                                "role": "error" if warning["severity"] == "error" else
-                                        "warning" if warning["severity"] == "warning" else "hint",
-                                "text": warning["message"]})
+        entries = [{"kind": "heading", "text": "Runtime"}]
+        if self.config_error:
+            entries.append({"kind": "text", "role": "error", "text": self.config_error})
+        elif self._loading or self._load_error:
+            entries.append(self._loading_row())
         else:
-            entries.append({"kind": "text", "role": "hint", "text": "No attention items"})
-        entries.append({"kind": "heading", "text": "Installation"})
-        entries.append({"kind": "text", "text": "Version  " + str(source.get("version") or "Unknown")})
-        entries.append({"kind": "text", "text": "Revision  " + str(source.get("summary") or "Unknown")})
-        entries.append({"kind": "text", "text": "Ownership  " + str(deployment.get("owner") or "unknown")})
-        entries.append({"kind": "text", "text": "Root  " + str(deployment.get("root") or "Unknown")})
-        entries.append({"kind": "text", "text": "Platform  " + self.platform})
-        entries.append({"kind": "text", "text": "Configuration  "
-                        + str(status.get("configuration", {}).get("path") or "")})
-        entries.append({"kind": "heading", "text": "Python Runtime"})
-        if effective:
-            entries.append({"kind": "text", "role": "success" if effective.get("compatible") else "warning",
-                            "text": "Effective  " + "  ·  ".join(filter(None, (
-                                effective.get("version"), effective.get("path"),
-                                effective.get("source"),
-                                "maintenance fallback" if effective.get("fallback") else None)))})
-        else:
-            entries.append({"kind": "text", "role": "error", "text": "Effective  Unavailable"
-                            + ("  " + str(python.get("error")) if python.get("error") else "")})
-        entries.append({"kind": "text", "text": "Policy  " + str(configured.get("mode", "auto")).title()
-                        + (("  " + str(configured.get("selected"))) if configured.get("selected") else "")})
-        if python.get("configured_error"):
-            entries.append({"kind": "text", "role": "warning",
-                            "text": "Maintenance fallback  " + str(python["configured_error"])})
-        if python.get("environment"):
-            entries.append({"kind": "text", "role": "warning",
-                            "text": "RENORM_PYTHON override  " + str(python["environment"])})
-        evidence = report.get("evidence")
-        if evidence:
-            entries.append({"kind": "heading", "text": "Preserved Evidence"})
-            entries.append({"kind": "text", "role": "error",
-                            "text": "Unfinished installation transaction  "
-                                    + str(evidence.get("state") or "unreadable")})
-            entries.append({"kind": "text", "text": "Journal  " + str(evidence.get("journal"))})
-            if evidence.get("root"):
-                entries.append({"kind": "text", "text": "Staging/backups  " + str(evidence.get("root"))})
-        if self._dirty():
-            entries.append({"kind": "text", "role": "warning",
-                            "text": "Configuration edits are staged; press a to review and apply."})
+            report, error = self._overview()
+            if error:
+                return entries + [{"kind": "text", "role": "error", "text": error}]
+            warnings = report["warnings"]
+            if not any(item["severity"] == "error" or item["code"] == "not-checked"
+                       for item in warnings):
+                entries.append({"kind": "text", "role": "success", "text": "Core ready"})
+            for item in warnings:
+                entries.append({"kind": "text", "role": item["severity"], "text": item["message"]})
+            if report["reminders"]:
+                entries.append({"kind": "text", "role": "hint",
+                                "text": "Choose in Packages. RenormTerm does not switch Providers automatically."})
+            source = report["source"]
+            deployment = report["deployment"]
+            python = report["status"].get("python") or {}
+            effective = python.get("effective") or {}
+            entries.extend([
+                {"kind": "heading", "text": "Installation"},
+                {"kind": "text", "text": "Version   " + str(source.get("version") or "Unknown")
+                 + "  ·  " + str(source.get("summary") or "Unknown")},
+                {"kind": "text", "text": "Owner     " + str(deployment.get("owner") or "unknown")
+                 + "  ·  " + self.platform},
+                {"kind": "text", "text": "Root      " + str(deployment.get("root") or "Unknown")},
+                {"kind": "text", "text": "Python    " + "  ·  ".join(filter(None, (
+                    effective.get("version"), effective.get("path") or "Unavailable",
+                    effective.get("source"))))},
+            ])
+            if python.get("environment"):
+                entries.append({"kind": "text", "role": "hint",
+                                "text": "RENORM_PYTHON  " + str(python["environment"])})
+        entries.append({"kind": "heading", "text": "Configuration"})
+        entries.append({"kind": "text", "text": str(renorm_config.config_path(self.app))})
         if self.config_conflict:
             entries.append({"kind": "text", "role": "warning",
-                            "text": "Configuration changed in another session; press r to reload."})
+                            "text": "Configuration changed in another session. Press r to reload."})
         return entries
 
-    def _feature_entries(self):
+    def _feature_entries(self, section=None):
         if self.config_error is not None:
             return [{"kind": "text", "role": "error",
                      "text": "Configuration unavailable: " + self.config_error}]
-        availability, error = self._availability(self.stage)
-        if error is not None:
+        entries = []
+        if self._loading or self._load_error:
             availability = None
-        entries = [{"kind": "heading", "text": "Language Support"}]
-        for identifier, language in self.catalog.languages.items():
-            roles = list(language.get("components", {}))
-            enabled = [bool(self.stage["languages"].get(identifier, {}).get(role))
-                       for role in roles]
-            state = ("on" if roles and all(enabled) else
-                     "off" if not any(enabled) else "mixed")
-            detail = f"{sum(enabled)}/{len(roles)} on"
-            entries.append({"kind": "row", "id": "language:" + identifier,
-                            "payload": {"kind": "language", "id": identifier},
-                            "state": state, "label": language["name"], "detail": detail})
-            for role in roles:
-                tools = list(language.get("components", {}).get(role, []))
-                value = bool(self.stage["languages"].get(identifier, {}).get(role))
-                if value and availability is not None:
-                    available = bool((availability["components"].get(identifier) or {}).get(role))
-                    right = "Available" if available else "Unavailable"
-                else:
-                    right = "Not checked" if value else "Off"
-                entries.append({
-                    "kind": "row", "id": f"component:{identifier}:{role}",
-                    "payload": {"kind": "component", "id": identifier, "role": role},
-                    "state": "on" if value else "off",
-                    "indent": 2,
-                    "label": role.upper(),
-                    "detail": ", ".join(tools) + "  ·  " + right,
-                    "role": "warning" if value and right == "Unavailable" else "body",
-                })
-        for group_id, title in (("preview", "Preview & Docs"),
-                                ("integrations", "Integrations")):
-            entries.append({"kind": "heading", "text": title})
-            for identifier, feature in self.catalog.features.items():
-                if (feature.get("group") != group_id
-                        or not self.catalog.feature_applies(feature, self.platform)):
-                    continue
-                value = bool(self.stage["features"].get(identifier))
-                if value and availability is not None:
-                    available = bool(availability["features"].get(identifier))
-                    right = "Available" if available else "Unavailable"
-                else:
-                    right = "Not checked" if value else "Off"
-                entries.append({
-                    "kind": "row", "id": "feature:" + identifier,
-                    "payload": {"kind": "feature", "id": identifier},
-                    "state": "on" if value else "off",
-                    "label": feature["name"],
-                    "detail": ", ".join(feature.get("tools", [])) + "  ·  " + right,
-                    "role": "warning" if value and right == "Unavailable" else "body",
-                })
+            entries.append(self._loading_row())
+        else:
+            availability, error = self._availability(self.stage)
+            if error:
+                entries.append({"kind": "text", "role": "error", "text": error})
+
+        def feature_status(identifier, enabled, role=None):
+            if not enabled:
+                return "Off"
+            key = f"{identifier}.{role}" if role else "feature." + identifier
+            if availability is None or key in availability["unchecked"]:
+                return "Not checked"
+            if role is None:
+                ready = availability["features"].get(identifier)
+            else:
+                ready = availability["components"].get(identifier, {}).get(role)
+            return "Available" if ready else "Unavailable"
+
+        if section in (None, "language"):
+            for identifier, language in self.catalog.languages.items():
+                components = language.get("components", {})
+                values = self.stage["languages"].get(identifier, {})
+                statuses = {role: feature_status(identifier, values.get(role), role)
+                            for role in components}
+                enabled = [status for status in statuses.values() if status != "Off"]
+                state = "off" if not enabled else "on" if len(enabled) == len(components) else "mixed"
+                expanded = identifier in self.expanded_languages
+                arrow = self._glyph("▾", "v") if expanded else self._glyph("▸", ">")
+                status = ("Off" if not enabled else "Not checked" if "Not checked" in enabled
+                          else "Partial" if len(set(enabled)) > 1 else enabled[0])
+                entries.append({"kind": "row", "id": "language:" + identifier,
+                                "payload": {"kind": "language", "id": identifier},
+                                "state": state, "label": arrow + " " + language["name"],
+                                "status": status, "detail": f"{len(enabled)}/{len(components)} on"})
+                if expanded:
+                    for role, tools in components.items():
+                        entries.append({
+                            "kind": "row", "id": f"component:{identifier}:{role}",
+                            "payload": {"kind": "component", "id": identifier, "role": role},
+                            "state": "on" if values.get(role) else "off",
+                            "label": "    " + role.upper(), "status": statuses[role],
+                            "detail": ", ".join(tools),
+                        })
+        for identifier, feature in self.catalog.features.items():
+            if (section not in (None, feature.get("group"))
+                    or not self.catalog.feature_applies(feature, self.platform)):
+                continue
+            value = bool(self.stage["features"].get(identifier))
+            entries.append({
+                "kind": "row", "id": "feature:" + identifier,
+                "payload": {"kind": "feature", "id": identifier},
+                "state": "on" if value else "off", "label": feature["name"],
+                "status": feature_status(identifier, value),
+                "detail": ", ".join(feature.get("tools", [])),
+            })
         return entries
 
     def _python_record(self):
@@ -521,6 +594,9 @@ class ManagerUI:
         if error is not None:
             return [], error
         records = list(inventory.get("packages") or []) + [self._python_record()]
+        section = self.tabs["packages"]
+        if section != "all":
+            records = [record for record in records if record.get("category", "core") == section]
         query = self._package_search.strip().lower().split()
         if query:
             records = [record for record in records
@@ -536,65 +612,74 @@ class ManagerUI:
         if error is not None:
             return [{"kind": "text", "role": "error", "text": "Package inventory unavailable: " + error}]
         entries = []
-        if self._package_search:
+        if self._package_search or self._package_editing:
             entries.append({"kind": "text", "role": "hint",
                             "text": "Filter: " + self._package_search})
         if not records:
             return entries + [{"kind": "text", "role": "hint",
                                "text": "No packages match the current filter."}]
         for record in records:
-            if record.get("kind") == "python":
-                detail = "  ·  ".join(filter(None, (
-                    record["provider"], record["status_label"],
-                    record.get("version"))))
-                entries.append({"kind": "row", "id": "package:python-runtime",
-                                "payload": {"kind": "python"},
-                                "label": record["label"], "detail": detail,
-                                "role": "warning" if not record["installed"] else "body"})
-                continue
             name = record["name"]
+            python = record.get("kind") == "python"
             provider = str(record.get("provider") or "").title()
-            detail = "  ·  ".join(filter(None, (
-                provider, record.get("status_label"), record.get("version"))))
-            status = record.get("status")
-            role = "warning" if status in ("uninstalled", "incompatible",
-                                           "not-checked") else "body"
-            entries.append({"kind": "row", "id": "package:" + name,
-                            "payload": {"kind": "package", "name": name},
-                            "label": record.get("label") or name,
-                            "detail": detail, "role": role})
+            version = record.get("version")
+            entries.append({
+                "kind": "row", "id": "package:" + name,
+                "payload": {"kind": "python"} if python else {"kind": "package", "name": name},
+                "label": record.get("label") or name, "provider": provider,
+                "status": record["status_label"],
+                "role": "error" if record.get("missing") else None,
+                "detail": "" if version in (None, "unavailable") else str(version),
+            })
         return entries
 
     def _maintenance_entries(self):
-        report, error = self._overview()
-        if error is not None:
-            return [{"kind": "text", "role": "error", "text": "Installation details unavailable: " + error}]
-        source = report["source"]
-        deployment = report["deployment"]
-        entries = [
-            {"kind": "heading", "text": "Deployment"},
-            {"kind": "text", "text": "Version  " + str(source.get("version") or "Unknown")},
-            {"kind": "text", "text": "Revision  " + str(source.get("summary") or "Unknown")},
-            {"kind": "text", "text": "Ownership  " + str(deployment.get("owner") or "unknown")},
-            {"kind": "text", "text": "Root  " + str(deployment.get("root") or "Unknown")},
-        ]
-        evidence = report.get("evidence")
-        if evidence:
-            entries.append({"kind": "heading", "text": "Preserved Installation Evidence"})
-            entries.append({"kind": "text", "role": "error",
-                            "text": "State  " + str(evidence.get("state") or "unreadable")})
-            entries.append({"kind": "text", "text": "Journal  " + str(evidence.get("journal"))})
-            entries.append({"kind": "text", "role": "hint",
-                            "text": "Manager keeps this evidence and does not run unverified recovery."})
-        entries.append({"kind": "heading", "text": "Maintenance"})
-        entries.append({"kind": "text", "role": "hint",
-                        "text": "Close running RenormTerm work before maintenance operations."})
-        entries.append({"kind": "action", "id": "action:open-clean",
-                        "label": "Clean Up", "detail": "Review disposable resources and residual directories",
-                        "payload": {"kind": "action", "action": "open-clean"}})
-        entries.append({"kind": "action", "id": "action:open-upgrade",
-                        "label": "Application Upgrade", "detail": "Review a complete shared upgrade plan",
-                        "payload": {"kind": "action", "action": "open-upgrade"}})
+        target = self._upgrade_input.strip() or "Latest stable GitHub release"
+        if self._upgrade_editing is not None:
+            target = self._upgrade_editing + self._glyph("▏", "_")
+        entries = [{"kind": "heading", "text": "Application Upgrade"}]
+        if self._overview_cache and self._overview_cache[0]:
+            source = self._overview_cache[0]["source"]
+            entries.append({"kind": "text", "text": "Active  " + str(source.get("version") or "Unknown")
+                            + "  ·  " + str(source.get("summary") or "Unknown")})
+        entries.extend([
+            {"kind": "action", "id": "action:upgrade-review", "label": "Review upgrade",
+             "payload": {"kind": "action", "action": "upgrade-review"}},
+            {"kind": "action", "id": "action:edit-upgrade-target", "label": "Target",
+             "detail": target, "payload": {"kind": "action", "action": "edit-upgrade-target"}},
+            {"kind": "text", "role": "hint",
+             "text": "Manager verifies the release and installs it after confirmation."},
+            {"kind": "heading", "text": "Clean Up"},
+        ])
+        plan = self._clean_plan
+        if plan is None:
+            return entries + [{"kind": "text", "role": "hint", "text": "Scanning for cleanup items..."}]
+        if plan.get("blocked"):
+            return entries + [{"kind": "text", "role": "warning", "text": str(plan["blocked"])}]
+        for notice in plan.get("notices", []):
+            entries.append({"kind": "text", "role": "hint", "text": str(notice)})
+        if not plan["items"]:
+            return entries + [{"kind": "text", "role": "hint", "text": "Nothing to clean."}]
+        selected = self._clean_selected
+        if selected:
+            size = sum(item["size"] for item in plan["items"] if item["path"] in selected)
+            entries.append({"kind": "action", "id": "action:clean-review",
+                            "label": "Review cleanup", "detail": f"{len(selected)} selected  ·  {human_size(size)}",
+                            "payload": {"kind": "action", "action": "clean-review"}})
+        for item in plan["items"]:
+            path = item["path"]
+            label = item.get("name") or Path(path).name
+            if item.get("blocked"):
+                entries.append({"kind": "text", "role": "hint",
+                                "text": "Keep " + label + "  ·  " + str(item["blocked"])})
+            else:
+                entries.append({
+                    "kind": "row", "id": "clean:" + path,
+                    "payload": {"kind": "clean-item", "path": path},
+                    "state": "on" if path in selected else "off",
+                    "label": label,
+                    "detail": renorm_manager.clean_category_label(item) + "  ·  " + human_size(item["size"]),
+                })
         return entries
 
     def _python_detail_entries(self):
@@ -611,8 +696,6 @@ class ManagerUI:
             {"kind": "text", "text": "Effective  " + str(effective.get("path") or "Unavailable")},
             {"kind": "text", "text": "Version  " + str(effective.get("version") or "Unavailable")},
             {"kind": "text", "text": "Provider  " + str(effective.get("source") or "Unavailable")},
-            {"kind": "text", "text": "Compatibility  "
-             + ("Compatible" if effective.get("compatible") else "Unavailable")},
         ]
         if pending != configured:
             entries.append({"kind": "text", "role": "warning",
@@ -643,12 +726,10 @@ class ManagerUI:
                 "compatible": "success"}.get(status, "hint")
         entries = [
             {"kind": "text", "role": role, "text": record.get("status_label") or status or "Unknown"},
-            {"kind": "heading", "text": "Provider"},
-            {"kind": "text", "text": "Configured  " + str(record.get("provider") or "").title()},
-            {"kind": "text", "text": "Evidence  " + str(record.get("status_label") or "")},
+            {"kind": "text", "text": "Version  " + str(record.get("version") or "Unknown")},
         ]
         if record.get("error"):
-            entries.append({"kind": "text", "role": "warning", "text": "Detail  " + str(record["error"])})
+            entries.append({"kind": "text", "role": role, "text": str(record["error"])})
         entries.append({"kind": "heading", "text": "Configured Provider"})
         before = (self.base_config or {}).get("dependencies", {}).get("providers", {}).get(name)
         staged = self.stage["dependencies"]["providers"].get(name)
@@ -694,7 +775,7 @@ class ManagerUI:
         return entries
 
     def _package_operation_entries(self, name, record):
-        actions = renorm_manager.package_operation_actions(self.app, name)
+        actions = renorm_manager.package_operation_actions(self.app, name, deps=self._dependencies())
         entries = [{"kind": "heading", "text": "Operations"}]
         if not actions:
             entries.append({"kind": "text", "role": "hint",
@@ -715,152 +796,52 @@ class ManagerUI:
             return self._python_detail_entries()
         return self._package_detail_entries(detail.get("name"))
 
+    def _loading_row(self):
+        if self._load_error:
+            return {"kind": "text", "role": "error", "text": self._load_error + "  ·  r Reload"}
+        return {"kind": "text", "role": "hint", "text": "Loading dependency status..."}
+
     def _entries(self):
+        if (self._loading or self._load_error) and (
+                self.mode == "detail" or self.mode == "main" and self.page == "packages"):
+            return [self._loading_row()]
         if self.mode == "detail":
             return self._detail_entries()
-        if self.mode == "clean":
-            return self._clean_entries()
-        if self.mode == "upgrade":
-            return self._upgrade_entries()
         if self.page == "overview":
             return self._overview_entries()
         if self.page == "features":
-            return self._feature_entries()
+            return self._feature_entries(self.tabs[self.page])
         if self.page == "packages":
             return self._package_entries()
         return self._maintenance_entries()
 
-    def _clean_entries(self):
-        if self._clean_plan is None:
-            try:
-                self._clean_plan = renorm_manager.clean_plan(self.app)
-            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-                return [{"kind": "text", "role": "error", "text": "Clean plan unavailable: " + str(error)},
-                        {"kind": "action", "id": "action:back", "label": "Back",
-                         "payload": {"kind": "action", "action": "back"}}]
-        plan = self._clean_plan
-        available = {item["path"] for item in plan.get("items") or []
-                     if not item.get("blocked")}
-        if self._clean_selected is None:
-            self._clean_selected = set(plan.get("default_selection") or ())
-        self._clean_selected = {path for path in self._clean_selected if path in available}
-        entries = [
-            {"kind": "heading", "text": "Clean Up"},
-            {"kind": "text", "role": "hint",
-             "text": "Disposable resources start selected. Residual Private directories are "
-                     "never selected automatically; recorded installations are never removed."},
-        ]
-        if plan.get("blocked"):
-            entries.append({"kind": "text", "role": "warning",
-                            "text": "Blocked: " + str(plan["blocked"])})
-        for notice in plan.get("notices") or ():
-            entries.append({"kind": "text", "role": "hint", "text": str(notice)})
-        if not plan.get("items"):
-            entries.append({"kind": "text", "role": "hint", "text": "Nothing cleanable was found."})
-        for item in plan.get("items") or ():
-            path = item["path"]
-            label = item.get("name") or Path(path).name
-            detail = "  ·  ".join(str(value) for value in (
-                renorm_manager.clean_category_label(item),
-                human_size(item.get("size")), item.get("description")) if value)
-            if item.get("blocked"):
-                entries.append({"kind": "text", "role": "warning",
-                                "text": "Keep " + label + ": " + str(item["blocked"])})
-            else:
-                entries.append({
-                    "kind": "row", "id": "clean:" + path,
-                    "payload": {"kind": "clean-item", "path": path},
-                    "state": "on" if path in self._clean_selected else "off",
-                    "label": label, "detail": detail,
-                })
-        entries.append({"kind": "action", "id": "action:clean-review",
-                        "label": "Review selected cleanup",
-                        "detail": f"{len(self._clean_selected)} selected",
-                        "payload": {"kind": "action", "action": "clean-review"}})
-        entries.append({"kind": "action", "id": "action:back", "label": "Back",
-                        "payload": {"kind": "action", "action": "back"}})
-        return entries
-
-    def _upgrade_entries(self):
-        report, error = self._overview()
-        entries = [{"kind": "heading", "text": "Application Upgrade"}]
-        if error is None:
-            source = report["source"]
-            entries.append({"kind": "text", "text": "Active  "
-                            + str(source.get("version") or "Unknown") + "  ·  "
-                            + str(source.get("summary") or "Unknown")})
-        target = self._upgrade_input.strip()
-        entries.extend([
-            {"kind": "text", "role": "hint",
-             "text": "Enter a verified application archive (.tar.gz with .sha256), a release "
-                     "version, or leave empty for the latest stable GitHub Release."},
-            {"kind": "action", "id": "action:edit-upgrade-target",
-             "label": "Upgrade target  " + self._glyph("✎", "edit"),
-             "detail": target or "latest stable release",
-             "payload": {"kind": "action", "action": "edit-upgrade-target"}},
-            {"kind": "action", "id": "action:upgrade-review",
-             "label": "Review Upgrade",
-             "detail": "Complete plan and Additional Installations",
-             "payload": {"kind": "action", "action": "upgrade-review"}},
-            {"kind": "action", "id": "action:back", "label": "Back",
-             "payload": {"kind": "action", "action": "back"}},
-        ])
-        return entries
-
     # -- drawing ----------------------------------------------------------
 
     def _init_styles(self, screen):
-        palette = PALETTES.get("dark", PALETTES["dark"])
+        # Prompt owns the first color pairs. Keep the Manager selection independent.
+        palette = PALETTES["dark"]
         self.styles = {}
-        for index, (name, pair) in enumerate(palette.items(), 1):
-            try:
-                curses.init_pair(index, *pair)
-                self.styles[name] = curses.color_pair(index)
-            except curses.error:
-                self.styles[name] = {
-                    "selected": curses.A_REVERSE,
-                    "title": curses.A_BOLD,
-                    "warning": curses.A_BOLD,
-                    "selected_warning": curses.A_REVERSE | curses.A_BOLD,
-                    "error": curses.A_BOLD,
-                    "success": curses.A_BOLD,
-                }.get(name, curses.A_NORMAL)
-        self.styles["muted"] = self.styles["hint"]
-        self.styles["ok"] = self.styles["title"]
-        self.styles["button"] = self.styles["selected"]
-        self.styles["button_warning"] = self.styles["selected_warning"]
-        self.styles["button_disabled"] = self.styles["selected"] | curses.A_DIM
+        colors = {"body": 255, "title": 117, "border": 240, "hint": 248,
+                  "success": 114, "warning": 221, "error": 210}
+        pair = len(palette)
+        for name, foreground in colors.items():
+            for selected in (False, True):
+                pair += 1
+                role = "selected_" + name if selected else name
+                try:
+                    curses.init_pair(pair, foreground, 24 if selected else palette["body"][1])
+                    style = curses.color_pair(pair)
+                except curses.error:
+                    style = curses.A_REVERSE if selected else curses.A_NORMAL
+                if selected or name in ("title", "error"):
+                    style |= curses.A_BOLD
+                self.styles[role] = style
+        self.styles["selected"] = self.styles["selected_body"]
         self.styles["section"] = self.styles["title"]
-        background = palette["body"][1]
-        colors = getattr(curses, "COLORS", 0)
-        if getattr(curses, "has_colors", lambda: False)():
-            success = 114 if colors >= 256 else curses.COLOR_GREEN
-            error = 203 if colors >= 256 else curses.COLOR_RED
-            for offset, (name, foreground) in enumerate((("success", success),
-                                                         ("error", error)), 1):
-                try:
-                    curses.init_pair(len(palette) + offset, foreground, background)
-                    self.styles[name] = curses.color_pair(len(palette) + offset)
-                except curses.error:
-                    self.styles[name] = self.styles["warning" if name == "error" else "title"]
-            try:
-                curses.init_pair(len(palette) + 3, palette["title"][0],
-                                 palette["selected"][1])
-                self.styles["selected_title"] = curses.color_pair(len(palette) + 3)
-            except curses.error:
-                self.styles["selected_title"] = self.styles["selected"]
-            for offset, (name, foreground) in enumerate((
-                    ("button_disabled", palette["hint"][0]),
-                    ("selected_success", success), ("selected_error", error),
-                    ("selected_hint", palette["hint"][0])), 4):
-                try:
-                    curses.init_pair(len(palette) + offset, foreground, palette["selected"][1])
-                    self.styles[name] = curses.color_pair(len(palette) + offset)
-                except curses.error:
-                    self.styles[name] = self.styles["button" if name == "button_disabled"
-                                                     else "selected"]
-        for name in ("selected_success", "selected_error", "selected_hint", "selected_title"):
-            self.styles.setdefault(name, self.styles["selected"])
+        self.styles["button"] = self.styles["body"]
+        self.styles["button_warning"] = self.styles["warning"]
+        self.styles["selected_button_warning"] = self.styles["selected_warning"]
+        self.styles["note"] = self.styles["hint"]
 
     def _put(self, y, x, text, role="body"):
         if self._screen is None:
@@ -911,7 +892,7 @@ class ManagerUI:
                     visual.append(("  " + ("  " if index else "") + line,
                                    entry.get("role", "body"), entry["id"]))
             elif kind == "action":
-                text = self._glyph("▸ ", "> ") + entry.get("label", "")
+                text = entry.get("label", "")
                 if entry.get("detail"):
                     text += "  " + str(entry["detail"])
                 lines = self._word_wrap(text, content_width)
@@ -937,6 +918,8 @@ class ManagerUI:
         entries = self._entries() if entries is None else entries
         selectable = self._selectable_ids(entries)
         if not selectable:
+            key = self._view_key()
+            self.scroll[key] = max(0, self.scroll.get(key, 0) + (page or delta))
             return
         index = self._current_index(selectable)
         if page is not None:
@@ -955,6 +938,115 @@ class ManagerUI:
         wanted = selectable[index]
         return next(entry for entry in entries if entry.get("id") == wanted)
 
+    def _open_page(self, index):
+        self.page = PAGES[index][0]
+        self.menu_focus = False
+        self._set_notice("")
+
+    def _draw_menu(self, height, width):
+        wide = width >= 86 and height >= 12
+        left = 20 if wide else 0
+        self._menu_hits.clear()
+
+        def item(y, x, label, role, page, tab=None):
+            end = min(width - 1, x + display_width(label))
+            self._put(y, x, clip(label, end - x), role)
+            self._menu_hits.append((y, x, end, page, tab))
+            return end + 1
+
+        x = 2
+        for index, (page, label) in enumerate(PAGES):
+            role = ("selected" if self.menu_focus else "title") if page == self.page else "body"
+            marker = self._glyph("▶", ">") if role == "selected" else " "
+            text = f"{marker} {index + 1} {label}"
+            if not wide and width < 64 and page != self.page:
+                text = f" {index + 1} "
+            if wide:
+                item(4 + index * 2, 1, text.ljust(17), role, index)
+            else:
+                x = item(1, x, text, role, index)
+        if wide:
+            for y in range(1, height - 3):
+                self._put(y, left - 1, self._glyph("│", "|"), "border")
+        x = left + 2
+        tabs = TABS.get(self.page, ())
+        if not tabs and wide:
+            self._put(1, x, dict(PAGES)[self.page], "title")
+        compact = sum(len(label) + 3 for _, label in tabs) > width - x
+        for tab, label in tabs:
+            active = tab == self.tabs[self.page]
+            if compact:
+                label = label.split()[0]
+            x = item(1 if wide else 2, x, f"[{label}]" if active else " " + label + " ",
+                     "title" if active else "hint", None, tab)
+        return left
+
+    def _table_line(self, y, x, width, entry=None, active=False):
+        packages = self.page == "packages"
+        language = not packages and self.tabs["features"] == "language"
+        if entry is None:
+            label = "Package" if packages else "Language" if language else "Feature"
+            setting = "Provider" if packages else "Setting"
+            status = "Status"
+            detail = "Version" if packages else "Components / tools" if language else "Dependencies"
+            role = status_role = detail_role = "title"
+        else:
+            label = entry["label"]
+            setting = entry["provider"] if packages else entry["state"].title()
+            status, detail = entry["status"], entry["detail"]
+            role, detail_role = "body", "hint"
+            status_role = entry.get("role") or {
+                "Available": "success", "Compatible": "success", "Incompatible": "error",
+                "Unavailable": "warning", "Partial": "warning",
+            }.get(status, "hint")
+        # Reserve the key columns. Small terminals show the last column below the list.
+        setting_width = 10 if packages else 9
+        status_width = 14
+        if width < 38:
+            setting_width = 0
+        remaining = width - 2 - setting_width - status_width
+        name_width = max(1, min(36, remaining // 2 + 2) if remaining >= 36 else remaining)
+        if active:
+            self._put(y, x, " " * width, "selected")
+            self._put(y, x, self._glyph("▶", ">"), "selected_title")
+        end = x + width
+        x += 2
+        clipped = False
+        for value, size, color in ((label, name_width, role), (setting, setting_width, role),
+                                   (status, status_width, status_role), (detail, width, detail_role)):
+            cell = clip(clean(value), min(size - 1, end - x))
+            if cell:
+                self._put(y, x, cell, self._selected_role(color) if active else color)
+            clipped |= cell != value
+            x += size
+        if active and clipped:
+            return "  ·  ".join(filter(None, (label.strip(), setting, detail)))
+        return ""
+
+    def _hints(self, width):
+        if self._upgrade_editing is not None:
+            return "Version or .tar.gz path   Empty for latest   Enter Save   Esc Cancel"
+        if self._package_editing:
+            return "Type to edit   Backspace Delete   Enter/Esc Done"
+        if self.mode == "detail":
+            return "↑↓ Move   Enter Select   Esc Back"
+        if self.menu_focus:
+            return "↑↓ / 1–4 Preview   Enter or click Open"
+        if self.page == "overview":
+            return "↑↓ Scroll   Esc Menu"
+        if self.page == "maintenance":
+            return "↑↓ Move   Enter Select   Space Toggle item   Esc Menu"
+        if width < 67:
+            actions = "Enter Open  / Find" if self.page == "packages" else "Space Toggle"
+            return "←→ Tabs  " + actions + "  Esc Menu"
+        if self.page == "packages":
+            actions = "Enter Details  Space Provider  / Search"
+        elif self.tabs["features"] == "language":
+            actions = "Enter Expand  Space Toggle"
+        else:
+            actions = "Enter/Space Toggle"
+        return "↑↓ Move  ←→ Tabs  " + actions + "  Esc Menu"
+
     def _draw(self):
         if self._screen is None:
             return
@@ -965,27 +1057,36 @@ class ManagerUI:
             self._draw_overlay(height, width)
             self._screen.refresh()
             return
-        self._put(0, 2, clip(renorm_manager.MANAGER_TITLE, max(1, width - 4)), "title")
+        title = renorm_manager.MANAGER_TITLE
+        self._put(0, 2, clip(title, width - 4), "title")
+        if self._dirty():
+            self._put(0, max(2 + len(title) + 1, width - 19), "Staged changes", "warning")
+        self._row_hits.clear()
+        left = 0
         if self.mode == "main":
-            x = 2
-            for index, (page, label) in enumerate(PAGES, 1):
-                active = page == self.page
-                text = ("[" + str(index) + " " + label + "]") if active else (" " + str(index) + " " + label + " ")
-                role = "selected" if active else "body"
-                if x + display_width(text) >= width - 1:
-                    break
-                self._put(1, x, text, role)
-                x += display_width(text) + 2
+            left = self._draw_menu(height, width)
         else:
-            title = {"detail": (self.detail or {}).get("name") or self.detail.get("kind")
-                     if self.detail else "", "clean": "Clean Up", "upgrade": "Application Upgrade"}.get(
-                self.mode, self.mode.title())
+            title = (self.detail or {}).get("name") or (self.detail or {}).get("kind", "")
             self._put(1, 2, clip(self._glyph("› ", "> ") + str(title), max(1, width - 4)), "title")
-        self._put(2, 2, clip(self.notice, max(1, width - 4)),
-                  self.notice_role if self.notice_role in self.styles else "hint")
-        self._line(3, 0, width)
+        self._line(3, left, width - left)
+        if self.notice:
+            self._put(2 if left or self.mode != "main" else 3, left + 2,
+                      clip(self.notice, width - left - 4), self.notice_role)
         entries = self._entries()
-        visual = self._visual_lines(entries, width)
+        table = self.mode == "main" and self.page in TABS
+        rows = [entry for entry in entries if entry["kind"] == "row"] if table else []
+        body_start = 4
+        if rows:
+            for entry in entries:
+                if entry["kind"] == "text":
+                    self._put(body_start, left + 2, clip(clean(entry["text"]), width - left - 4),
+                              entry.get("role", "hint"))
+                    body_start += 1
+            self._table_line(body_start, left + 2, width - left - 4)
+            body_start += 1
+            visual = [("", "body", entry["id"]) for entry in rows]
+        else:
+            visual = self._visual_lines(entries, width - left - 2)
         selectable = self._selectable_ids(entries)
         selected_id = None
         if selectable:
@@ -993,8 +1094,7 @@ class ManagerUI:
             selected_id = selectable[index]
         selected_visual = next((i for i, (text, role, key) in enumerate(visual)
                                 if selected_id is not None and key == selected_id), None)
-        body_start = 4
-        room = max(1, height - 7)
+        room = max(1, height - body_start - 3)
         key = self._view_key()
         scroll = self.scroll.get(key, 0)
         if selected_visual is not None:
@@ -1004,30 +1104,33 @@ class ManagerUI:
                 scroll = selected_visual - room + 1
         scroll = max(0, min(scroll, max(0, len(visual) - room)))
         self.scroll[key] = scroll
+        summary = ""
         for row, index in enumerate(range(scroll, min(len(visual), scroll + room)), body_start):
             text, role, entry_key = visual[index]
-            active = selected_id is not None and entry_key == selected_id
-            self._put(row, 2, clip(text, max(1, width - 4)),
-                      self._selected_role(role) if active else role)
+            active = (selected_id is not None and entry_key == selected_id
+                      and (self.mode != "main" or not self.menu_focus))
+            space = width - left - 4
+            if rows:
+                extra = self._table_line(row, left + 2, space, rows[index], active)
+                if extra:
+                    summary = extra
+                self._row_hits[row] = (left + 2, rows[index])
+            else:
+                if entry_key and self.mode == "main":
+                    self._row_hits[row] = (left + 2, next(e for e in entries if e.get("id") == entry_key))
+                if active:
+                    if index == selected_visual:
+                        text = self._glyph("▶ ", "> ") + text.lstrip()
+                    self._put(row, left + 2, " " * space, "selected")
+                self._put(row, left + 2, clip(text, space),
+                          self._selected_role(role) if active else role)
         self._line(height - 3, 0, width)
-        if self.mode == "detail":
-            hints = "↑↓ Move  Enter Activate  Esc Back  r Reload  q Quit"
-        elif self.mode == "clean":
-            hints = "↑↓ Move  Space Select  Enter Review  Esc Back"
-        elif self.mode == "upgrade":
-            hints = "↑↓ Move  Enter Activate  Esc Back"
-        elif self.page == "packages":
-            hints = "↑↓ Move  Enter Open  Space Provider  / Search  a Review  r Reload  q Quit"
-        elif self.page == "features":
-            hints = "↑↓ Move  Enter/Space Toggle  a Review  r Reload  q Quit"
-        else:
-            hints = "1-4 Pages  a Review  r Reload  ? Help  q Quit"
-        if self._dirty():
-            hints = "Staged changes  " + hints
-        self._put(height - 2, 2, clip(hints, max(1, width - 4)), "hint")
-        if height >= 20:
-            self._put(height - 1, 2, clip("Standalone Manager: viewing and maintenance do not require a workspace",
-                                          max(1, width - 4)), "hint")
+        if summary:
+            self._put(height - 3, 2, clip(" " + clean(summary) + " ", width - 4), "hint")
+        self._put(height - 2, 2, clip(self._hints(width - 4), width - 4), "body")
+        if not self._package_editing and self._upgrade_editing is None:
+            footer = "a Review   r Reload   ? Help   q Quit" if self.mode == "main" else "r Reload   q Quit"
+            self._put(height - 1, 2, clip(footer, width - 4), "hint")
 
     def _draw_overlay(self, height, width):
         if self.mode == "review":
@@ -1067,27 +1170,25 @@ class ManagerUI:
                 return False
             if key in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
                 self._package_search = "".join(list(graphemes(self._package_search))[:-1])
-                self._rows_cache.clear()
                 return False
             if printable_input(key) and key not in ("\t",):
                 self._package_search += key
-                self._rows_cache.clear()
             return False
-        if getattr(self, "_upgrade_editing", False) and self.mode == "upgrade":
-            if key in ("\x1b", ESCAPE, "\n", "\r", curses.KEY_ENTER):
-                self._upgrade_editing = False
-                self._set_notice("Upgrade target set; select Review Upgrade to review the plan")
-                return False
-            if key in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
-                self._upgrade_input = "".join(list(graphemes(self._upgrade_input))[:-1])
-                return False
-            if printable_input(key) and key not in ("\t",):
-                self._upgrade_input += key
+        if self._upgrade_editing is not None:
+            if key in ("\x1b", ESCAPE):
+                self._upgrade_editing = None
+            elif key in ("\n", "\r", curses.KEY_ENTER):
+                self._upgrade_input = self._upgrade_editing.strip()
+                self._upgrade_editing = None
+                self.selection[self._view_key()] = "action:upgrade-review"
+            elif key in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
+                self._upgrade_editing = "".join(list(graphemes(self._upgrade_editing))[:-1])
+            elif printable_input(key):
+                self._upgrade_editing += key
             return False
         if key != curses.KEY_RESIZE and self.notice:
             self.notice = ""
         if key == curses.KEY_RESIZE:
-            self._rows_cache.clear()
             return False
         if self.mode == "review":
             return self._handle_review(key)
@@ -1096,19 +1197,30 @@ class ManagerUI:
         if key in ("q", "Q"):
             return self._quit_flow()
         if key in ("\x1b", ESCAPE):
-            if self.mode in ("detail", "clean", "upgrade"):
-                if self.mode == "upgrade":
-                    self._cleanup_upgrade()
+            if self.mode == "detail":
                 self.mode = "main"
                 self.detail = None
                 return False
+            self.menu_focus = True
             return False
         if self.mode == "main":
             if isinstance(key, str) and key in ("1", "2", "3", "4"):
                 self.page = PAGES[int(key) - 1][0]
-                self.detail = None
-                self._rows_cache.clear()
-                self._set_notice("")
+                self.menu_focus = True
+                return False
+            if self.menu_focus:
+                if key in (curses.KEY_DOWN, "j", curses.KEY_UP, "k"):
+                    step = 1 if key in (curses.KEY_DOWN, "j") else -1
+                    index = next(i for i, pair in enumerate(PAGES) if pair[0] == self.page)
+                    self.page = PAGES[max(0, min(len(PAGES) - 1, index + step))][0]
+                    return False
+                if key in ("\n", "\r", curses.KEY_ENTER):
+                    self.menu_focus = False
+                    return False
+            elif self.page in TABS and key in (curses.KEY_LEFT, "h", curses.KEY_BTAB, curses.KEY_RIGHT, "l", "\t"):
+                tabs = list(dict(TABS[self.page]))
+                step = -1 if key in (curses.KEY_LEFT, "h", curses.KEY_BTAB) else 1
+                self.tabs[self.page] = tabs[(tabs.index(self.tabs[self.page]) + step) % len(tabs)]
                 return False
             if key == "?":
                 self._show_help()
@@ -1118,6 +1230,8 @@ class ManagerUI:
             return False
         if key == "r":
             self._reload_action()
+            return False
+        if self.mode == "main" and self.menu_focus and key != curses.KEY_MOUSE:
             return False
         if key == "/" and self.mode == "main" and self.page == "packages":
             self._package_editing = True
@@ -1154,7 +1268,8 @@ class ManagerUI:
             return False
         if key == " ":
             entry = self._selected_entry()
-            if entry:
+            if entry and not (self.mode == "main" and self.page == "maintenance"
+                              and entry["kind"] == "action"):
                 self._toggle_entry(entry)
             return False
         if key == curses.KEY_MOUSE:
@@ -1220,21 +1335,27 @@ class ManagerUI:
             _, x, y, _, event = self._get_mouse()
         except curses.error:
             return
-        height, width = self._screen.getmaxyx()
-        if event & curses.BUTTON1_CLICKED and self.mode == "main" and y == 1:
-            cursor = 2
-            for index, (page, label) in enumerate(PAGES, 1):
-                text = ("[" + str(index) + " " + label + "]") if page == self.page else (
-                    " " + str(index) + " " + label + " ")
-                width_text = display_width(text)
-                if cursor <= x < cursor + width_text:
-                    self.page = page
-                    self.detail = None
-                    self._set_notice("")
+        if event & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED) and self.mode == "main":
+            for row, start, end, page, tab in self._menu_hits:
+                if row == y and start <= x < end:
+                    if tab is None:
+                        self._open_page(page)
+                    else:
+                        self.tabs[self.page] = tab
+                        self.menu_focus = False
                     return
-                cursor += width_text + 2
+            if y in self._row_hits:
+                start, entry = self._row_hits[y]
+                if x >= start:
+                    self.menu_focus = False
+                    self.selection[self._view_key()] = entry["id"]
+                    self._activate_entry(entry)
+                    return
         if delta := wheel_delta(event):
-            self._move(delta)
+            if self.mode == "main" and self.menu_focus:
+                self._handle(curses.KEY_DOWN if delta > 0 else curses.KEY_UP)
+            else:
+                self._move(delta)
 
     def _get_mouse(self):
         return self._mouse_input.getmouse() if self._mouse_input else curses.getmouse()
@@ -1274,7 +1395,7 @@ class ManagerUI:
         elif kind == "feature":
             self._toggle_feature(payload["id"])
         elif kind == "language":
-            self._toggle_language(payload["id"])
+            self.expanded_languages ^= {payload["id"]}
         elif kind == "component":
             self._toggle_component(payload["id"], payload["role"])
         elif kind == "package":
@@ -1320,8 +1441,6 @@ class ManagerUI:
     def _run_action(self, payload):
         action = payload.get("action")
         if action == "back":
-            if self.mode == "upgrade":
-                self._cleanup_upgrade()
             self.detail = None
             self.mode = "main"
             self._set_notice("")
@@ -1329,20 +1448,8 @@ class ManagerUI:
             self._stage_policy(payload["name"], payload["policy"])
         elif action == "select-python":
             self._python_picker()
-        elif action in ("open-clean", "open-upgrade"):
-            self.mode = "clean" if action == "open-clean" else "upgrade"
-            self._set_notice("")
         elif action == "edit-upgrade-target":
-            self._upgrade_editing = True
-            self._set_notice("Editing upgrade target: Enter keep, Esc finish, leave empty for latest stable")
-        elif action == "clean-toggle":
-            path = payload.get("path")
-            selected = set(self._clean_selected or ())
-            if path in selected:
-                selected.remove(path)
-            else:
-                selected.add(path)
-            self._clean_selected = selected
+            self._upgrade_editing = self._upgrade_input
         elif action == "clean-review":
             self._start_operation_review(
                 {"kind": "clean", "paths": sorted(self._clean_selected or ())}, "Clean up")
@@ -1456,7 +1563,8 @@ class ManagerUI:
         }
         self.review = {
             "title": title,
-            "subtitle": "Review the complete plan and Additional Installations before applying.",
+            "subtitle": ("Only the selected items below will be removed." if request["kind"] == "clean"
+                         else "Review the complete plan and Additional Installations before applying."),
             "lines": lines,
             "can_apply": not problems,
             "kind": "operation",
@@ -1475,13 +1583,19 @@ class ManagerUI:
                              "warning")
             return
         self._cleanup_upgrade()
+        if self._screen is not None:
+            self._set_notice("Preparing and verifying the upgrade plan...")
+            self._draw()
+            self._screen.refresh()
         try:
             prepared = renorm_manager.prepare_upgrade(
                 self.app, self._upgrade_input.strip() or None)
         except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
             self._show_text("Upgrade plan unavailable",
-                            [("warning", str(error))], parent="upgrade")
+                            [("warning", str(error))], parent="main")
             return
+        finally:
+            self._set_notice("")
         self._upgrade_prepared = prepared
         plan = prepared["plan"]
         problems = renorm_manager.operation_problems(plan)
@@ -1500,7 +1614,7 @@ class ManagerUI:
             "request": prepared["request"],
             "plan": plan,
             "dangerous": False,
-            "parent_mode": "upgrade",
+            "parent_mode": "main",
             "scroll": 0,
         }
         self.mode = "review"
@@ -1623,9 +1737,12 @@ class ManagerUI:
     def _show_help(self):
         self._show_text("RenormTerm Manager keys", [
             ("section", "Navigation"),
-            ("body", "1–4       switch primary page: Overview, Features, Packages, Maintenance"),
+            ("body", "↑↓ Enter  choose a page, Esc returns to the menu"),
+            ("body", "←→ / Tab  switch tabs within a page"),
+            ("body", "Click     open a page, tab or package, expand a language or toggle a feature"),
+            ("body", "1–4       preview a page, Enter or click to open"),
             ("body", "↑↓ / j k  move selection; PgUp/PgDn scroll; Home/End jump"),
-            ("body", "Enter     activate or open the selected row"),
+            ("body", "Enter     expand a language, activate or open the selected row"),
             ("body", "Space     toggle feature/component or cycle staged Provider"),
             ("body", "Esc       return from details or cancel an operation"),
             ("body", "/         filter Packages by name, Provider or status"),

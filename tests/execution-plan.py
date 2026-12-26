@@ -132,6 +132,36 @@ class ExecutionPlanTests(unittest.TestCase):
                           side_effect=self.resolve):
             return renorm_plan.generate(self.app)
 
+    def test_private_evidence_is_reused_only_within_one_observation(self):
+        deps = renorm_deps.Dependencies(self.app)
+        with patch.object(renorm_private, "load", wraps=renorm_private.load) as load, \
+                patch.object(renorm_private, "_sha256", wraps=renorm_private._sha256) as digest:
+            with deps.observation():
+                self.assertEqual(deps.provider_paths("typst", "private"), [self.typst])
+                self.assertEqual(deps.private_health("typst")["status"], renorm_private.HEALTHY)
+                with patch.object(renorm_deps, "file_digest", side_effect=AssertionError("rehash")):
+                    before = renorm_validation.identity(deps, "typst", self.typst)
+                self.assertEqual(deps.private_health("typst")["status"], renorm_private.HEALTHY)
+                self.assertEqual(load.call_count, 1)
+                self.assertEqual(digest.call_count, 1)
+            info = self.typst.stat()
+            self.typst.write_bytes(self.typst.read_bytes().replace(b"0.15", b"0.14"))
+            os.utime(self.typst, ns=(info.st_atime_ns, info.st_mtime_ns))
+            with deps.observation():
+                self.assertEqual(deps.private_health("typst")["status"], renorm_private.BROKEN)
+                self.assertNotEqual(before, renorm_validation.identity(deps, "typst", self.typst))
+                self.assertEqual(load.call_count, 2)
+
+    def test_frontend_only_prepares_switches_and_fallback(self):
+        manager = object.__new__(renorm_manage.Manager)
+        events = []
+        manager.ensure_ui = lambda name: events.append(("prepare", name))
+        replies = iter([(0, {"next": "other"}), (1, None), (0, None)])
+        manager.run_client = lambda name: events.append(("attach", name)) or next(replies)
+        self.assertEqual(manager.frontend("first"), 0)
+        self.assertEqual(events, [("attach", "first"), ("prepare", "other"),
+                                  ("attach", "other"), ("prepare", "first"), ("attach", "first")])
+
     def test_plan_records_targets_commands_aliases_features_without_old_state(self):
         plan = self.generate()
         self.assertEqual(plan["schema"], renorm_deps.DEPENDENCY_SCHEMA_VERSION)

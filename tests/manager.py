@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Standalone Manager services, configuration review and curses entry checks."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 import curses
 import fcntl
@@ -260,11 +261,12 @@ class ManagerTests(unittest.TestCase):
         reminder = report["reminders"][0]
         self.assertEqual(reminder["name"], "rg")
         self.assertEqual(reminder["alternative"], "shared")
-        self.assertIn("does not switch Providers automatically", reminder["message"])
+        self.assertIn("Shared verified", reminder["message"])
         ui = renorm_manager_ui.ManagerUI(self.app)
         ui._overview = lambda: (report, None)
         text = "\n".join(entry.get("text", "") for entry in ui._overview_entries())
         self.assertIn(reminder["message"], text)
+        self.assertEqual(text.count("does not switch Providers automatically"), 1)
 
     def test_overview_no_reminder_when_both_unusable(self):
         report = self.overview_reminders_for(
@@ -430,6 +432,155 @@ class ManagerTests(unittest.TestCase):
         renorm_manager_ui.ManagerUI._handle(state, "\x7f")
         self.assertEqual(state._package_search, "👩🏽‍💻e\u0301")
 
+    def test_overview_limits_alerts_to_core_and_verified_provider_changes(self):
+        tool = {"name": "pyright", "provider": "private", "status": "uninstalled"}
+        status = {"missing": ["typst"], "tools": [{"name": "typst", "status": "not-checked"}],
+                  "mason": {"required_detail": [tool]}}
+        with patch.object(renorm_manager, "status_report", return_value=status):
+            report = renorm_manager.overview(self.app, self.config)
+            self.assertTrue(report["availability"]["unavailable"])
+            self.assertEqual(report["warnings"], [])
+            tool["alternative"] = {"source": "shared", "ok": True}
+            report = renorm_manager.overview(self.app, self.config)
+            self.assertEqual([item["name"] for item in report["warnings"]], ["pyright"])
+            tool["status"] = "not-checked"
+            status["missing"].append("rg")
+            report = renorm_manager.overview(self.app, self.config)
+            self.assertEqual([item["code"] for item in report["warnings"]], ["core-unavailable"])
+            self.assertIn("rg", report["warnings"][0]["message"])
+
+    def test_only_enter_or_mouse_opens_primary_menu(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        ui._handle("2")
+        for key in ("\t", curses.KEY_BTAB, curses.KEY_LEFT, curses.KEY_RIGHT, "l", "h", " "):
+            ui._handle(key)
+            self.assertTrue(ui.menu_focus)
+            self.assertEqual(ui.tabs["features"], "language")
+        ui._handle(curses.KEY_ENTER)
+        self.assertFalse(ui.menu_focus)
+        ui._handle("\t")
+        self.assertEqual(ui.tabs["features"], "preview")
+        ui._handle("\x1b")
+        self.assertTrue(ui.menu_focus)
+        ui._draw_menu(24, 100)
+        with patch.object(ui, "_get_mouse", return_value=(0, 5, 8, 0, curses.BUTTON1_CLICKED)):
+            ui._handle(curses.KEY_MOUSE)
+        self.assertFalse(ui.menu_focus)
+        self.assertEqual(ui.page, "packages")
+        self.assertFalse(ui._dirty())
+
+    def test_table_status_alignment_selection_and_footer(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        ui._handle("2")
+        ui._handle("\n")
+        ui.styles = {"selected_success": 1, "selected_title": 2}
+        ui._screen = SimpleNamespace(getmaxyx=lambda: (20, width), erase=lambda: None,
+                                     bkgdset=lambda *args: None)
+        entries = [{"kind": "row", "id": name, "label": name, "status": status,
+                    "state": "on", "detail": "tool", "payload": {"kind": "language", "id": name}}
+                   for name, status in (("中文" * 30, "Available"), ("Lua", "Unavailable"))]
+        for width in (48, 80, 112):
+            with self.subTest(width=width), patch.object(ui, "_entries", return_value=entries), \
+                    patch.object(ui, "_put") as put:
+                ui._draw()
+                cells = {call.args[2]: call.args for call in put.call_args_list}
+                self.assertEqual(cells["Status"][1], cells["Available"][1])
+                self.assertEqual(cells["Status"][1], cells["Unavailable"][1])
+                self.assertEqual(cells["Available"][3], "selected_success")
+                self.assertEqual(cells["Unavailable"][3], "warning")
+                self.assertEqual(cells[ui._glyph("▶", ">")][0], cells["Available"][0])
+                hints = " ".join(call.args[2] for call in put.call_args_list if call.args[0] >= 18)
+                for shortcut in ("Reload", "Quit", "Review", "Help"):
+                    self.assertEqual(hints.count(shortcut), 1)
+                with patch.object(ui, "_get_mouse", return_value=(
+                        0, cells["Unavailable"][1], cells["Unavailable"][0], 0, curses.BUTTON1_CLICKED)):
+                    ui._mouse()
+                self.assertIn("Lua", ui.expanded_languages)
+                ui.expanded_languages.clear()
+                ui.selection.clear()
+
+    def test_loading_allows_navigation_and_reload_discards_old_result(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+        load = renorm_manager.load_display
+
+        def delayed(app, config, cancelled):
+            calls.append(cancelled)
+            if len(calls) == 1:
+                started.set()
+                self.assertTrue(release.wait(5))
+                return None, {"status": {"obsolete": True}}, {}
+            return load(app, config, cancelled)
+
+        with ThreadPoolExecutor(max_workers=1) as worker, patch.object(
+                renorm_manager, "load_display", delayed):
+            ui._worker = worker
+            ui._refresh_display()
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertTrue(any("Loading" in row.get("text", "") for row in ui._entries()))
+                ui._handle(curses.KEY_DOWN)
+                self.assertEqual(ui.page, "features")
+                ui._handle("\n")
+                self.assertFalse(any(row.get("id", "").startswith("component:") for row in ui._entries()))
+                ui._handle("\n")
+                self.assertTrue(any(row.get("id", "").startswith("component:") for row in ui._entries()))
+                self.assertFalse(ui._dirty())
+                self.assertTrue(any(row.get("id", "").startswith("language:") for row in ui._entries()))
+                ui._handle(curses.KEY_RIGHT)
+                self.assertEqual(ui.tabs["features"], "preview")
+                ui._handle("\x1b")
+                ui._handle(curses.KEY_DOWN)
+                ui._handle("\n")
+                self.assertEqual(ui.page, "packages")
+                self.assertIn("Loading", ui._entries()[0]["text"])
+                ui._handle("r")
+                self.assertTrue(calls[0].is_set())
+                ui._refresh_display()
+            finally:
+                release.set()
+            ui._loading.result(timeout=5)
+            ui._refresh_display()
+            self.assertNotIn("obsolete", ui._status_cache["base"][0])
+            ui._handle("l")
+            self.assertEqual(ui.tabs["packages"], "core")
+            self.assertTrue(all(item.get("category", "core") == "core"
+                                for item in ui._filtered_packages()[0]))
+            ui._handle("2")
+            self.assertEqual(ui.tabs["features"], "preview")
+            self.assertTrue(any(row.get("id", "").startswith("feature:") for row in ui._entries()))
+
+    def test_display_reuses_health_until_reload_and_does_not_launch_tool_probes(self):
+        self.seed_release("typst")
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        ui._handle("3")
+        with patch.object(renorm_private, "load", wraps=renorm_private.load) as load, \
+                patch.object(renorm_private, "health", wraps=renorm_private.health) as health, \
+                patch("renorm_validation.probe_candidate", side_effect=AssertionError("probe")):
+            self.assertIsNone(ui._inventory()[1])
+            ui._toggle_language("python")
+            self.assertIsNone(ui._availability()[1])
+            self.assertIsNone(ui._inventory()[1])
+            ui._package_detail_entries("typst")
+            self.assertEqual(load.call_count, 1)
+            self.assertEqual(sum(call.args[1] == "typst" for call in health.call_args_list), 1)
+            ui._reload_action()
+            self.assertIsNone(ui._inventory()[1])
+            self.assertEqual(load.call_count, 2)
+
+    def test_pending_runtime_is_distinct_from_known_missing_dependency(self):
+        report = {"tools": [{"name": "node", "status": "not-checked"},
+                            {"name": "npm", "status": "compatible"}],
+                  "mason": {"required_detail": [{"name": "pyright", "status": "compatible"}]}}
+        result = renorm_manager.availability(self.app, self.config, report)
+        self.assertIn("python.lsp", result["unchecked"])
+        self.assertFalse(result["components"]["python"]["lsp"])
+        report["tools"][1]["status"] = "uninstalled"
+        self.assertIn("python.lsp", renorm_manager.availability(
+            self.app, self.config, report)["unavailable"])
+
     def test_manager_opens_without_core_or_explicit_python(self):
         with isolation.isolated_environment(prefix="rt-manager-nocore-") as layout:
             config_dir = layout.config / "renormterm"
@@ -576,6 +727,50 @@ class ManagerTests(unittest.TestCase):
         self.assertIn("typst", called)
         self.assertTrue(any("Provider" in entry.get("text", "") for entry in detail))
 
+    def test_inline_maintenance_reviews_default_upgrade_and_cancel_returns_to_page(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        temporary, prepared = self.prepare_upgrade_stub("upgrade-cancel")
+        with patch.object(renorm_manager, "prepare_upgrade", return_value=prepared) as prepare, \
+                patch.object(ui, "_run_plan") as apply:
+            ui._handle("4")
+            self.assertIn("Clean Up", [row.get("text") for row in ui._entries()])
+            ui._handle("\n")
+            self.assertEqual(ui._selected_entry()["id"], "action:upgrade-review")
+            ui._handle(" ")
+            prepare.assert_not_called()
+            ui._handle("\n")
+            prepare.assert_called_once_with(self.app, None)
+            self.assertEqual(ui.mode, "review")
+            ui._handle("\x1b")
+            self.assertEqual((ui.page, ui.mode, ui.menu_focus), ("maintenance", "main", False))
+            self.assertFalse(temporary.exists())
+            apply.assert_not_called()
+
+    def test_inline_upgrade_target_mouse_and_error_return(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        ui._open_page(3)
+        ui._handle(curses.KEY_DOWN)
+        ui._handle("\n")
+        for key in "v1.2.3":
+            ui._handle(key)
+        ui._handle("\n")
+        self.assertEqual(ui._selected_entry()["id"], "action:upgrade-review")
+        ui._handle(curses.KEY_DOWN)
+        ui._handle("\n")
+        ui._handle("4")
+        ui._handle("\x1b")
+        self.assertEqual(ui._upgrade_input, "v1.2.3")
+        ui._row_hits[5] = (2, next(row for row in ui._entries()
+                                  if row.get("id") == "action:upgrade-review"))
+        with patch.object(ui, "_get_mouse", return_value=(0, 6, 5, 0, curses.BUTTON1_CLICKED)), \
+                patch.object(renorm_manager, "prepare_upgrade", side_effect=RuntimeError("offline")) as prepare:
+            ui._mouse()
+            prepare.assert_called_once_with(self.app, "v1.2.3")
+        self.assertEqual(ui.mode, "text")
+        ui._handle("\x1b")
+        self.assertEqual((ui.page, ui.mode), ("maintenance", "main"))
+        self.assertEqual(ui._upgrade_input, "v1.2.3")
+
     def test_manager_clean_review_removes_selected_resources_and_refreshes(self):
         cache = self.base / "cache/renormterm/nvim"
         cache.mkdir(parents=True)
@@ -584,15 +779,29 @@ class ManagerTests(unittest.TestCase):
         residual.mkdir(parents=True)
         (residual / "file").write_text("residual")
         ui = renorm_manager_ui.ManagerUI(self.app)
-        ui.mode = "clean"
-        entries = ui._clean_entries()
+        ui._open_page(3)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            ui._worker = worker
+            ui._refresh_display()
+            self.assertTrue(any("Scanning" in row.get("text", "") for row in ui._entries()))
+            ui._clean_task.result(timeout=5)
+            ui._refresh_display()
+            entries = ui._entries()
         self.assertIn(str(cache), ui._clean_selected)
         self.assertNotIn(str(residual), ui._clean_selected)
         residual_entry = next(entry for entry in entries if entry.get("id") == "clean:" + str(residual))
         ui._toggle_entry(residual_entry)
         self.assertIn(str(residual), ui._clean_selected)
-        ui._start_operation_review(
-            {"kind": "clean", "paths": sorted(ui._clean_selected)}, "Clean up")
+        ui._handle(curses.KEY_DOWN)
+        ui._handle(curses.KEY_DOWN)
+        self.assertEqual(ui._selected_entry()["id"], "action:clean-review")
+        ui._handle("\n")
+        self.assertEqual(ui.mode, "review")
+        ui._handle("\x1b")
+        self.assertTrue(cache.exists() and residual.exists())
+        self.assertEqual(ui.mode, "main")
+        self.assertEqual(ui.page, "maintenance")
+        ui._handle("\n")
         self.assertEqual(ui.mode, "review")
         text = "\n".join(line for _role, line in ui.review["lines"])
         self.assertIn("Residual Private", text)
@@ -713,10 +922,11 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(result["components"]["python"]["lsp"], expected)
             report["tools"][0]["status"] = "uninstalled"
         ui = renorm_manager_ui.ManagerUI(self.app)
+        ui.expanded_languages.update(ui.catalog.languages)
         with patch.object(ui, "_availability", return_value=(None, "probe failed")):
             rows = [row for row in ui._feature_entries() if row.get("state") == "on" and row["payload"]["kind"] in ("feature", "component")]
         self.assertTrue(rows)
-        self.assertTrue(all("Not checked" in row["detail"] for row in rows))
+        self.assertTrue(all(row["status"] == "Not checked" for row in rows))
 
     def test_reload_action_preserves_draft_when_disk_snapshot_unchanged(self):
         ui = renorm_manager_ui.ManagerUI(self.app)

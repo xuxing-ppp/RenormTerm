@@ -109,16 +109,39 @@ def _status_results(status):
 def _availability_from_status(app, config, status):
     catalog = renorm_config.Catalog(app.ROOT)
     results = _status_results(status)
-    renorm_validation.check_mason_runtimes(catalog, results)
-    features, components, unavailable = renorm_validation.feature_status(
-        catalog, config, results, platform_name(app))
-    return {"features": features, "components": components, "unavailable": unavailable}
+
+    def evaluate(evidence):
+        renorm_validation.check_mason_runtimes(catalog, evidence)
+        return renorm_validation.feature_status(catalog, config, evidence, platform_name(app))
+
+    pending = {name for name, item in results.items() if item["status"] == "not-checked"}
+    possible = {name: dict(item, ok=item["ok"] or name in pending)
+                for name, item in results.items()} if pending else None
+    features, components, unavailable = evaluate(results)
+    unchecked = []
+    if possible:
+        # Only report uncertainty where completing checks could change availability.
+        _, _, blocked = evaluate(possible)
+        unchecked = [key for key in unavailable if key not in blocked]
+        unavailable = blocked
+    return {"features": features, "components": components, "unavailable": unavailable,
+            "unchecked": unchecked}
 
 
-def status_report(app, config=None):
-    """Return authoritative dependency status using real compatibility evidence."""
-    with renorm_managed._ephemeral_probes(app):
-        return renorm_maintenance.status(app, config, probe=True)
+def load_display(app, config, cancelled):
+    """Build the read-only Manager snapshot away from the input loop."""
+    deps = renorm_deps.Dependencies.display_snapshot(app, cancelled)
+    report = overview(app, config, deps=deps)
+    packages = inventory(app, config, config, deps=deps)
+    return deps, report, packages
+
+
+def status_report(app, config=None, *, deps=None):
+    """Read existing validation evidence without launching dependency probes."""
+    if deps is None:
+        return renorm_maintenance.status(app, config)
+    context = renorm_maintenance.Context(app, config, deps=deps)
+    return renorm_maintenance._status(context)
 
 
 def availability(app, config=None, report=None):
@@ -132,26 +155,33 @@ def availability(app, config=None, report=None):
     return result
 
 
-def inventory(app, config=None, base_config=None):
+def inventory(app, config=None, base_config=None, *, deps=None):
     """Return the shared package inventory with current compatibility evidence."""
     if config is None:
         catalog = renorm_config.Catalog(app.ROOT)
         config, _source = renorm_config.load_or_default(app, catalog, platform_name(app))
-    with renorm_managed._ephemeral_probes(app):
-        return renorm_maintenance.inventory(
-            app, config, base_config, observe=True, probe=True)
+    context = renorm_maintenance.Context(app, config, deps=deps) if deps is not None else None
+    return renorm_maintenance.inventory(app, config, base_config, context=context, observe=True)
+
+
+def installation(app):
+    deployment = renorm_deployment.inspect(app)
+    return {"deployment": deployment,
+            "source": renorm_deployment.revision_info(app, deployment),
+            "evidence": renorm_install.transaction_evidence(app)}
 
 
 def overview_reminders(status):
     """Derive Overview switch reminders from verified provider facts only."""
     reminders = []
-    for tool in status.get("tools") or ():
-        if tool.get("status") == "compatible":
+    for tool in [*status.get("tools", ()), *status.get("mason", {}).get("required_detail", ())]:
+        if tool.get("status") not in ("uninstalled", "incompatible"):
             continue
         configured = tool.get("policy") or tool.get("provider")
         alternative = tool.get("alternative") or {}
         other = alternative.get("source")
-        if (other not in ("private", "shared") or other == configured
+        if (configured not in ("private", "shared")
+                or other not in ("private", "shared") or other == configured
                 or alternative.get("ok") is not True
                 or alternative.get("unverified")):
             continue
@@ -162,51 +192,49 @@ def overview_reminders(status):
             "configured": configured,
             "alternative": other,
             "message": (
-                f"{tool['name']}: configured {configured.title()} Provider is unavailable; "
-                f"{other.title()} is verified compatible and can be selected explicitly. "
-                "RenormTerm does not switch Providers automatically."),
+                f"{tool['name']}  ·  {configured.title()} unavailable. "
+                f"{other.title()} verified."),
         })
     return reminders
 
 
-def overview(app, config=None):
+def overview(app, config=None, *, deps=None):
     """Return facts, deployment information and derived Overview warnings."""
     if config is None:
         catalog = renorm_config.Catalog(app.ROOT)
         config, source_name = renorm_config.load_or_default(app, catalog, platform_name(app))
     else:
         source_name = "staged"
-    status = status_report(app, config)
-    deployment = renorm_deployment.inspect(app)
-    source = renorm_deployment.revision_info(app, deployment)
+    status = status_report(app, config, deps=deps)
+    info = installation(app)
     reminders = overview_reminders(status)
-    warnings = list(reminders)
+    warnings = []
     catalog = renorm_config.Catalog(app.ROOT)
     missing = set(status.get("missing") or ()) & set(catalog.core)
+    pending = sorted(name for name, item in _status_results(status).items()
+                     if name in catalog.core and item["status"] == "not-checked")
+    missing.difference_update(pending)
+    for reminder in reminders:
+        if reminder["name"] in missing:
+            reminder["severity"] = "error"
+            missing.remove(reminder["name"])
     if missing:
         warnings.append({
             "severity": "error", "code": "core-unavailable",
             "message": "Unavailable Core dependencies: " + ", ".join(sorted(missing)),
         })
+    if pending:
+        warnings.append({"severity": "note", "code": "not-checked",
+                         "message": f"Core checks pending ({len(pending)}). Run renorm manage doctor and reload."})
+    warnings.extend(reminders)
     availability_report = _availability_from_status(app, config, status)
-    unavailable = availability_report.get("unavailable") or []
-    if unavailable:
-        warnings.append({
-            "severity": "warning", "code": "features-unavailable",
-            "message": "Unavailable features/components: " + ", ".join(unavailable),
-        })
     python = status.get("python") or {}
     if python.get("configured_error"):
         warnings.append({
             "severity": "warning", "code": "python-fallback",
             "message": "Maintenance Python fallback: " + str(python["configured_error"]),
         })
-    if python.get("environment"):
-        warnings.append({
-            "severity": "note", "code": "python-override",
-            "message": "RENORM_PYTHON override is active for this invocation",
-        })
-    evidence = renorm_install.transaction_evidence(app)
+    evidence = info["evidence"]
     if evidence:
         state = evidence.get("state") or "unreadable"
         warnings.append({
@@ -216,13 +244,11 @@ def overview(app, config=None):
         })
     return {
         "status": status,
-        "deployment": deployment,
-        "source": source,
+        **info,
         "configuration_source": source_name,
         "warnings": warnings,
         "reminders": reminders,
         "availability": availability_report,
-        "evidence": evidence,
     }
 
 
@@ -281,7 +307,7 @@ def provider_change_warnings(app, base, config, catalog=None):
         return []
     deps = renorm_deps.Dependencies(app)
     decisions = {}
-    with renorm_managed._ephemeral_probes(app):
+    with deps.observation(), renorm_managed._ephemeral_probes(app):
         for name in changed:
             provider = after_providers[name]
             try:
@@ -379,15 +405,16 @@ def config_plan(app, config, *, base_snapshot=_CURRENT_SNAPSHOT):
     }
 
 
-def package_operation_actions(app, name):
+def package_operation_actions(app, name, *, deps=None):
     """Return reviewed package operations eligible for the current health state."""
     catalog = renorm_config.Catalog(app.ROOT)
     if name not in catalog.tool_names():
         return []
     try:
-        state = renorm_private.health(app, name)
-        record = renorm_private.record(app, name)
-        deps = renorm_deps.Dependencies(app)
+        deps = deps or renorm_deps.Dependencies(app)
+        with deps.observation():
+            state = deps.private_health(name)
+            record = renorm_private.record(app, name, deps.private_records())
     except (OSError, RuntimeError, ValueError):
         return []
     if state.get("status") == renorm_private.PENDING or state.get("reason") == "unsafe-path":

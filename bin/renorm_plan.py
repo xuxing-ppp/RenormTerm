@@ -153,7 +153,6 @@ def load_plan(app):
 
 def generate(app, *, recheck=False):
     """Compute a fresh plan from current facts without writing any state."""
-    renorm_deps.require_current_schema(app)
     catalog = renorm_config.Catalog(app.ROOT)
     config, _source = renorm_config.load_or_default(app, catalog, "darwin" if app.host.DARWIN else "linux")
     platform = "darwin" if app.host.DARWIN else "linux"
@@ -165,6 +164,7 @@ def generate(app, *, recheck=False):
     reasons = {}
     names = sorted(renorm_deps.platform_tools(catalog.tool_names()))
     with deps.observation():
+        renorm_deps.require_current_schema(app, deps=deps)
         decisions = {name: deps.resolve(name, config, probe=True, recheck=recheck)
                      for name in names}
         results = {
@@ -195,7 +195,7 @@ def generate(app, *, recheck=False):
                 origin, backend, source = provider, "External", provider
             identity = None
             if provider == "private":
-                record = renorm_private.record(app, name)
+                record = renorm_private.record(app, name, deps.private_records())
                 if record:
                     identity = "|".join((
                         "private", str(record.get("backend")), str(record.get("location")),

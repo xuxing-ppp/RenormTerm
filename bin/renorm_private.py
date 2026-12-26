@@ -46,11 +46,20 @@ def _incompatible(path, detail):
         f"{detail}. Preserve the file; historical metadata conversion is not supported.")
 
 
-def _sha256(path):
+def digest_key(info):
+    return ("private digest", info.st_dev, info.st_ino, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
+
+
+def _sha256(path, observation=None):
     digest = hashlib.sha256()
-    with Path(path).open("rb") as file:
+    with open(path, "rb") as file:
+        if observation is not None:
+            before = digest_key(os.fstat(file.fileno()))
         for chunk in iter(lambda: file.read(1024 * 1024), b""):
             digest.update(chunk)
+        if observation is not None and before == digest_key(os.fstat(file.fileno())):
+            observation[before] = digest.hexdigest()
     return digest.hexdigest()
 
 
@@ -354,7 +363,7 @@ def _broken(name, reason, detail, record):
             "location": record.get("location"), "version": record.get("version")}
 
 
-def _walk_actual(root, files):
+def _walk_actual(root, observation):
     """Return (actual entries, error). Permission/IO errors are pending."""
     actual = {}
     try:
@@ -369,27 +378,27 @@ def _walk_actual(root, files):
     if not stat.S_ISDIR(info.st_mode):
         return None, "invalid-root"
     actual["."] = {"kind": "directory", "mode": mode}
-    pending = [root]
+    pending = [(root, "")]
     try:
         while pending:
-            directory = pending.pop()
-            for child in sorted(directory.iterdir(), key=lambda item: item.name):
-                relative = child.relative_to(root).as_posix()
-                if relative in actual:
-                    continue
-                info = child.lstat()
-                child_mode = stat.S_IMODE(info.st_mode)
-                if stat.S_ISLNK(info.st_mode):
-                    actual[relative] = {"kind": "symlink", "mode": child_mode,
-                                        "link": os.readlink(child)}
-                elif stat.S_ISDIR(info.st_mode):
-                    actual[relative] = {"kind": "directory", "mode": child_mode}
-                    pending.append(child)
-                elif stat.S_ISREG(info.st_mode):
-                    actual[relative] = {"kind": "file", "mode": child_mode,
-                                        "size": info.st_size, "sha256": _sha256(child)}
-                else:
-                    actual[relative] = {"kind": "other", "mode": child_mode}
+            directory, prefix = pending.pop()
+            with os.scandir(directory) as entries:
+                for child in entries:
+                    relative = prefix + child.name
+                    info = child.stat(follow_symlinks=False)
+                    child_mode = stat.S_IMODE(info.st_mode)
+                    if stat.S_ISLNK(info.st_mode):
+                        actual[relative] = {"kind": "symlink", "mode": child_mode,
+                                            "link": os.readlink(child)}
+                    elif stat.S_ISDIR(info.st_mode):
+                        actual[relative] = {"kind": "directory", "mode": child_mode}
+                        pending.append((child.path, relative + "/"))
+                    elif stat.S_ISREG(info.st_mode):
+                        actual[relative] = {"kind": "file", "mode": child_mode,
+                                            "size": info.st_size,
+                                            "sha256": _sha256(child, observation if child_mode & 0o111 else None)}
+                    else:
+                        actual[relative] = {"kind": "other", "mode": child_mode}
     except FileNotFoundError:
         return None, "missing"
     except PermissionError as error:
@@ -427,7 +436,7 @@ def _classify_without_record(app, name):
             "installed": False, "backend": None, "location": None, "version": None}
 
 
-def classify(app, name, records=None):
+def classify(app, name, records=None, observation=None):
     """Classify health from the record, content digests and current spec.
 
     Ownership is the dedicated installation directory boundary. Content
@@ -448,7 +457,7 @@ def classify(app, name, records=None):
         return _broken(name, "unsafe-path",
                        f"dedicated Private installation directory is a symlink: {location}",
                        record)
-    actual, error = _walk_actual(location, record["content"])
+    actual, error = _walk_actual(location, observation)
     if error is not None:
         if isinstance(error, tuple) and error[0] == "pending":
             return _pending(name, error[1], record)
@@ -511,9 +520,9 @@ def classify(app, name, records=None):
             "version": record["version"]}
 
 
-def health(app, name, records=None):
+def health(app, name, records=None, observation=None):
     try:
-        return classify(app, name, records)
+        return classify(app, name, records, observation)
     except FormatError:
         raise
     except PermissionError as error:

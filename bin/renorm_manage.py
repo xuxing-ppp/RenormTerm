@@ -707,6 +707,8 @@ class Manager:
         raise RuntimeError("Cannot identify the originating client. Use Ctrl-r w b or Ctrl-r w p to switch, or Ctrl-r w c to close.")
 
     def open(self, directory):
+        if sys.stderr.isatty() and not (os.environ.get("ZELLIJ") or os.environ.get("TMUX")):
+            print("Opening RenormTerm workspace...", file=sys.stderr, flush=True)
         with runtime_start(self.app):
             name = self.project_for(directory, opening=True)
             origin = self.origin()
@@ -717,13 +719,19 @@ class Manager:
             if os.environ.get("ZELLIJ") or os.environ.get("TMUX"):
                 raise RuntimeError("Open the project from the SSH shell outside this terminal multiplexer")
             self._prepare_ui(name)
+        if self.created:
+            self.print_startup_summary()
         return self.frontend(name)
 
     def frontend(self, name):
+        """Attach to an already prepared UI. Revalidate on switches and recovery."""
         fallback = None
+        prepared = True
         while True:
             try:
-                self.ensure_ui(name)
+                if not prepared:
+                    self.ensure_ui(name)
+                prepared = False
                 result, request = self.run_client(name)
             except (RuntimeError, OSError, sp.SubprocessError) as error:
                 if fallback is None:
@@ -981,6 +989,7 @@ class Manager:
             return 0
         if os.environ.get("ZELLIJ") or os.environ.get("TMUX"):
             raise RuntimeError("Open the project from the SSH shell outside this terminal multiplexer")
+        self.ensure_ui(destination)
         return self.frontend(destination)
 
     def pick(self, title, items, default=None, dangerous=()):

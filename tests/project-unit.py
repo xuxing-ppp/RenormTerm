@@ -260,8 +260,10 @@ class ProjectPickerTests(unittest.TestCase):
                 patch.object(sys.stdin, "isatty", return_value=True), \
                 patch.object(self.manager, "pick", return_value=row["id"]), \
                 patch.object(self.manager, "origin", return_value=None), \
+                patch.object(self.manager, "ensure_ui") as prepare, \
                 patch.object(self.manager, "frontend", return_value=0) as frontend:
             self.assertEqual(self.manager.projects(), 0)
+        prepare.assert_called_once_with(row["id"])
         frontend.assert_called_once_with(row["id"])
 
     def test_missing_project_path_keeps_the_record(self):

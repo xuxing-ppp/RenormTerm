@@ -154,7 +154,7 @@ def identity(deps, name, path):
         return None
     import renorm_deps
     try:
-        content = renorm_deps.signature(path).get("digest")
+        content = renorm_deps.signature(path, getattr(deps, "_observation", None))["digest"]
     except (OSError, ValueError):
         content = None
     companion = None
@@ -236,7 +236,7 @@ def _private_integrity_check(deps, name, path):
         return f"{error}; run renorm manage install", "unverifiable" in error
     import renorm_private
     try:
-        state = renorm_private.health(deps.app, name)
+        state = deps.private_health(name)
     except renorm_private.FormatError as failure:
         return str(failure), True
     if state["status"] == renorm_private.HEALTHY:
@@ -342,7 +342,7 @@ def _private_health_precheck(deps, name, path, kind):
                 "error": error, "cached": False, "kind": kind,
                 "unverified": unavailable, "invalid_private": not unavailable}
     if name in deps.mason and _mason_private_candidate(deps, path):
-        state = renorm_private.health(deps.app, name)
+        state = deps.private_health(name)
         if state["status"] == renorm_private.HEALTHY:
             return None
         pending = state["status"] == renorm_private.PENDING
@@ -362,7 +362,7 @@ def cached_candidate(deps, name, path):
     if not path.is_file() or not os.access(path, os.X_OK):
         return _missing(path, kind)
     if name in deps.mason and _mason_private_candidate(deps, path):
-        error = _mason_probe_target_error(deps, name, path) or _mason_receipt_error(deps, name)
+        error = _mason_probe_target_error(deps, name, path)
         if error:
             return {"ok": False, "version": "unavailable", "target": str(path),
                     "error": error, "cached": False, "kind": kind,
@@ -389,7 +389,7 @@ def probe_candidate(deps, name, path, *, recheck=False):
     if not path.is_file() or not os.access(path, os.X_OK):
         return _missing(path, kind)
     if name in deps.mason and _mason_private_candidate(deps, path):
-        error = _mason_probe_target_error(deps, name, path) or _mason_receipt_error(deps, name)
+        error = _mason_probe_target_error(deps, name, path)
         if error:
             return {"ok": False, "version": "unavailable", "target": str(path),
                     "error": error, "cached": False, "kind": kind,
@@ -404,11 +404,6 @@ def probe_candidate(deps, name, path, *, recheck=False):
                 version, ready = deps.external_mason_probe(name, path)
                 return version, "" if ready else "Shared Mason installation is incompatible"
     else:
-        integrity, unavailable = _private_integrity_check(deps, name, path)
-        if integrity:
-            return {"ok": False, "version": "unavailable", "target": str(path),
-                    "error": integrity, "cached": False, "kind": kind,
-                    "unverified": unavailable, "invalid_private": True}
         run = _behavioral_probe(deps, name, path)
     return {**_run_probe(deps, name, path, kind, run, recheck=recheck), "kind": kind,
             "unverified": False}
@@ -419,27 +414,6 @@ def _mason_probe_target_error(deps, name, path):
     if checker is not None:
         return checker(name, path)
     return deps.mason_target_error(name, path)
-
-
-def _mason_receipt_error(deps, name):
-    import renorm_private
-    try:
-        state = renorm_private.health(deps.app, name)
-    except renorm_private.FormatError as failure:
-        return str(failure)
-    if state["status"] == renorm_private.HEALTHY:
-        return ""
-    reason = state["reason"]
-    detail = state["detail"]
-    if reason == "pin-mismatch":
-        return "Mason package version does not match its pinned specification: " + detail
-    if reason == "receipt-invalid":
-        return "Mason receipt is invalid: " + detail
-    if reason == "missing" or reason == "incomplete":
-        return "Mason package content is missing or incomplete: " + detail
-    if reason == "ownership-unknown":
-        return "Mason package ownership is unverified: " + detail
-    return "Mason package installation is not healthy: " + detail
 
 
 def _feature_available(catalog, config, results, platform, identifier, features,

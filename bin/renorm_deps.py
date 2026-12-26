@@ -42,7 +42,7 @@ def reject_legacy_runtime_selection(app):
             "historical metadata conversion is not supported.")
 
 
-def require_current_schema(app):
+def require_current_schema(app, *, deps=None):
     import renorm_config
     import renorm_private
     try:
@@ -57,7 +57,10 @@ def require_current_schema(app):
             raise RuntimeError(renorm_config.legacy_error())
     reject_legacy_runtime_selection(app)
     try:
-        renorm_private.load(app)
+        if deps is None:
+            renorm_private.load(app)
+        else:
+            deps.private_records()
     except renorm_private.FormatError as error:
         raise RuntimeError(str(error)) from error
     state = Path(app.STATE) / "dependencies.json"
@@ -216,6 +219,15 @@ class Dependencies:
         self.env = dict(os.environ, PATH=os.pathsep.join(map(str, self.base_path)), LC_ALL="C")
         self.owned_packages = None
         self._observation = None
+        self._cancelled = None
+
+    @classmethod
+    def display_snapshot(cls, app, cancelled=None):
+        """Read-only Manager evidence scoped to a single refresh."""
+        deps = cls(app)
+        deps._observation = {}
+        deps._cancelled = cancelled
+        return deps
 
     @contextmanager
     def observation(self):
@@ -232,6 +244,9 @@ class Dependencies:
     def _observe(self, key, read, *args):
         if self._observation is None:
             return read(*args)
+        if self._cancelled is not None and self._cancelled.is_set():
+            from concurrent.futures import CancelledError
+            raise CancelledError()
         if key not in self._observation:
             self._observation[key] = read(*args)
         return self._observation[key]
@@ -241,6 +256,15 @@ class Dependencies:
             return read(*args)
         key = (mode, name, os.fspath(path), tuple(sorted(env.items())), os.getcwd())
         return self._observe(key, read, *args)
+
+    def private_records(self):
+        import renorm_private
+        return self._observe("private records", renorm_private.load, self.app)
+
+    def private_health(self, name):
+        import renorm_private
+        return self._observe(("private health", name), renorm_private.health,
+                             self.app, name, self.private_records(), self._observation)
 
     def observed_size(self, path):
         return self._observe(("size", path), path_size, path)
@@ -307,7 +331,7 @@ class Dependencies:
     def mason_unknown(self):
         """Present Mason packages without a current Private record are unowned."""
         import renorm_private
-        records = renorm_private.load(self.app)["installations"]
+        records = self.private_records()["installations"]
         result = []
         entries = self._observe("mason package directories", self._mason_package_dirs)
         for package in entries:
@@ -320,7 +344,7 @@ class Dependencies:
         """Ownership is proven only by a Private Mason record, never a receipt."""
         import renorm_private
         return renorm_private.has_record(
-            self.app, name, renorm_private.BACKEND_MASON)
+            self.app, name, renorm_private.BACKEND_MASON, self.private_records())
 
     def _mason_bin_links(self, bin_root, package, previous):
         if not bin_root.is_dir() or bin_root.is_symlink():
@@ -490,10 +514,11 @@ class Dependencies:
         if probe:
             result = renorm_validation.probe_candidate(self, name, path, recheck=recheck)
         else:
-            result = renorm_validation.cached_candidate(self, name, path)
+            result = self._observe(("cached evidence", name, path),
+                                   renorm_validation.cached_candidate, self, name, path)
             if result is None:
                 result = {"ok": False, "version": "unavailable",
-                          "error": "compatibility has not been checked; recheck in Manager",
+                          "error": "compatibility has not been checked. Run renorm manage doctor and reload",
                           "cached": False, "unverified": True}
         return result
 
@@ -503,8 +528,9 @@ class Dependencies:
             paths = []
             if provider == "private":
                 import renorm_private
-                record = renorm_private.record(self.app, name)
-                if record and record.get("backend") == renorm_private.BACKEND_RELEASE                         and name in self.releases:
+                record = renorm_private.record(self.app, name, self.private_records())
+                if (record and record.get("backend") == renorm_private.BACKEND_RELEASE
+                        and name in self.releases):
                     directory = Path(record["location"])
                     entry = directory / self.release_entry(name)
                     paths.append(entry if entry.exists() or entry.is_symlink() else directory)
@@ -701,7 +727,7 @@ class Dependencies:
     def _private_tools(self):
         import renorm_private
         result = {}
-        records = renorm_private.load(self.app)["installations"]
+        records = self.private_records()["installations"]
         for name, record in records.items():
             if record.get("backend") != renorm_private.BACKEND_RELEASE:
                 continue
@@ -1330,18 +1356,19 @@ def write_pdf(path):
 _signature_cache = {}
 
 
-def signature(path):
+def signature(path, observation=None):
     """Return a content signature which is stable across runtime copies."""
     path = Path(path)
     info = path.lstat()
     target = path.stat()
+    import renorm_private
     key = (str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
-           info.st_mode, target.st_dev, target.st_ino, target.st_size,
-           target.st_mtime_ns, target.st_mode)
+           info.st_mode, renorm_private.digest_key(target))
     cached = _signature_cache.get(key)
     if cached is not None:
         return cached
-    value = {"digest": file_digest(path), "size": target.st_size,
+    digest = (observation or {}).get(renorm_private.digest_key(target))
+    value = {"digest": digest or file_digest(path), "size": target.st_size,
              "mtime_ns": target.st_mtime_ns,
              "mode": stat.S_IMODE(target.st_mode)}
     if path.is_symlink():
