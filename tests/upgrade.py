@@ -1018,6 +1018,66 @@ class UpgradeTests(UpgradeBase):
             shutil.rmtree(prepared["temporary"], ignore_errors=True)
 
 
+    def test_manager_upgrade_format_preflight_rejects_before_any_persistent_change(self):
+        import renorm_manager
+
+        old_root, old_meta = self.install_active(records=[("nvim", "NVIM v0.13.0")])
+        bad_private = (ROOT / "bin/renorm_private.py").read_text().replace(
+            "SCHEMA_VERSION = 5\n", "SCHEMA_VERSION = 99\n")
+        self.assertIn("SCHEMA_VERSION = 99", bad_private)
+        source, target_meta = self.target_artifact(overrides={
+            "bin/renorm_private.py": bad_private.encode(),
+        }, version="0.3.1")
+        archive = self.archive_target(source, target_meta, name="bad-format.tar.gz")
+        self.app.STATE.mkdir(parents=True, exist_ok=True)
+        before = {
+            "manifest": self.app.MANIFEST.read_bytes(),
+            "config": renorm_config.config_path(self.app).read_bytes(),
+            "records": renorm_private.record_path(self.app).read_bytes(),
+            "runtime": (self.app.RUNTIME_DATA / "marker.txt").read_bytes(),
+            "links": {str(path): path.readlink().as_posix()
+                      for path in self.paths(old_root)},
+            "versions": sorted(path.name for path in
+                               (self.store / "versions").iterdir()),
+        }
+        request = {"kind": "upgrade", "source": str(source),
+                   "artifact_id": target_meta["artifact_id"]}
+        # Manager review preparation rejects the incompatible target before
+        # building any plan or writing state.
+        with self.assertRaisesRegex(RuntimeError, "Private installation records"):
+            renorm_manager.prepare_upgrade(self.app, str(archive))
+        # Manager reviewed-plan build and submit share the same rejection.
+        with patch.object(managed, "plan_upgrade",
+                          side_effect=AssertionError("target was planned")):
+            with self.assertRaisesRegex(RuntimeError, "Private installation records"):
+                renorm_manager.build_operation_plan(self.app, request)
+        with patch.object(installer, "apply_upgrade_plan",
+                          side_effect=AssertionError("target was applied")):
+            with self.assertRaisesRegex(RuntimeError, "Private installation records"):
+                renorm_manager.apply_request(self.app, {
+                    "version": renorm_manager.PLAN_VERSION, "kind": "upgrade",
+                    "request": request, "expect": "0" * 64})
+            # The shared execution path itself enforces the format check even
+            # when called directly, before planning or staging.
+            with patch.object(managed, "plan_upgrade",
+                              side_effect=AssertionError("target was planned")):
+                with self.assertRaisesRegex(RuntimeError, "Private installation records"):
+                    managed.upgrade_locked(self.app, source, target_meta,
+                                           self.options(), maintenance)
+        self.assertEqual(self.app.MANIFEST.read_bytes(), before["manifest"])
+        self.assertEqual(renorm_config.config_path(self.app).read_bytes(), before["config"])
+        self.assertEqual(renorm_private.record_path(self.app).read_bytes(), before["records"])
+        self.assertEqual((self.app.RUNTIME_DATA / "marker.txt").read_bytes(),
+                         before["runtime"])
+        self.assertEqual({str(path): path.readlink().as_posix()
+                          for path in self.paths(old_root)}, before["links"])
+        self.assertEqual(sorted(path.name for path in
+                                (self.store / "versions").iterdir()),
+                         before["versions"])
+        self.assertFalse((self.store / "versions" / target_meta["artifact_id"]).exists())
+        self.assertFalse(installer.transaction_pending(self.app))
+        self.assertFalse((self.app.STATE / "validation").exists())
+
     def test_manager_upgrade_review_shows_added_core_as_additional_in_primary_content(self):
         import renorm_manager
 

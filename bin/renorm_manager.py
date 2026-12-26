@@ -327,6 +327,9 @@ def provider_change_warnings(app, base, config, catalog=None):
     return warnings
 
 
+_CURRENT_SNAPSHOT = object()
+
+
 def _config_python(app, base, config):
     selection = config.get("python", {"mode": "auto", "path": None})
     if selection == (base or {}).get("python"):
@@ -340,12 +343,30 @@ def _config_digest_data(config, base_digest, python, warnings):
     return {"config": config, "base": base_digest, "python": python, "warnings": warnings}
 
 
-def config_plan(app, config):
-    """Return the pure configuration review plan; never installs software."""
+def config_plan(app, config, *, base_snapshot=_CURRENT_SNAPSHOT):
+    """Return the pure configuration review plan; never installs software.
+
+    Manager drafts pass the snapshot captured when editing began.  The review
+    derives its base and digest from that snapshot and rejects a stale draft
+    before building a plan when another session already changed the file.
+    """
     catalog = renorm_config.Catalog(app.ROOT)
     normalized = catalog.normalized(config)
-    base = renorm_config.load(app, catalog)
-    snapshot = renorm_config.snapshot(app)
+    if base_snapshot is _CURRENT_SNAPSHOT:
+        base = renorm_config.load(app, catalog)
+        snapshot = renorm_config.snapshot(app)
+    else:
+        snapshot = base_snapshot
+        if snapshot_digest(renorm_config.snapshot(app)) != snapshot_digest(snapshot):
+            raise ConfigChanged("Configuration changed in another session.")
+        if snapshot is None:
+            base = None
+        else:
+            try:
+                data = json.loads(snapshot.decode("utf-8"))
+            except (UnicodeError, ValueError) as error:
+                raise RuntimeError(f"Invalid Manager configuration snapshot: {error}") from error
+            base = catalog.normalized(data)
     base_digest = snapshot_digest(snapshot)
     python = _config_python(app, base, normalized)
     changes = _config_changes(catalog, base, normalized)
@@ -447,6 +468,7 @@ def upgrade_source_metadata(request):
         raise PlanChanged(
             "The target application changed; review the upgrade again before applying.")
     renorm_deployment.verify_tree(source, metadata)
+    renorm_managed.check_artifact_compatibility(source)
     return source, metadata
 
 

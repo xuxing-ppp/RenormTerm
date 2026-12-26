@@ -449,8 +449,13 @@ reuse, Additional Installations such as upgrade-added Core with type/reason/
 chain, Removed Catalog dependencies and New Optional dependencies. Confirming
 applies through the same staged transaction and lock as the CLI; configuration,
 target artifact identity or Catalog drift after review invalidates the old
-confirmation. The temporary verification source is removed when review ends or
-Manager exits.
+confirmation. The target artifact must pass the same persisted-format
+compatibility check as the CLI before planning or applying. After a successful
+upgrade Manager cleans its temporary verification source, ends the current
+Manager process and prints a message asking you to reopen `renorm manage`
+instead of hot-switching in the old process. Failures keep the existing error
+page and reload real records. The temporary verification source is removed when
+review ends or Manager exits.
 
 Configuration changes are drafts until reviewed. Press `a` to review the
 complete change summary: Features, language components, Provider changes and
@@ -458,11 +463,13 @@ Python selection. Changing a Provider to an unavailable Core target shows a red
 warning that new workspaces may not start; an unavailable Optional target shows
 a yellow warning that dependent features will be unavailable. Both are shown
 even when both Providers are unavailable, and explicit confirmation still saves
-the complete configuration only. Applying takes the common maintenance lock,
-requires no active protected runtime, compares the original configuration
-snapshot and Python validation, and rejects stale drafts for another review.
-No packages are installed, repaired, removed or activated by a configuration
-save. Repeating the same values is a no-op.
+the complete configuration only. Each draft keeps the configuration snapshot captured when it was loaded; review
+and apply compare that snapshot with the file on disk and reject a stale draft
+with `ConfigChanged` if another Manager saved first. Applying takes the common
+maintenance lock, requires no active protected runtime, compares the original
+configuration snapshot and Python validation, and rejects stale drafts for
+another review. No packages are installed, repaired, removed or activated by a
+configuration save. Repeating the same values is a no-op.
 
 Keys: `1`–`4` open Overview, Features, Packages and Maintenance; Up/Down or
 `j`/`k` move; PgUp/PgDn/Home/End scroll; Enter opens or activates; Space

@@ -849,6 +849,7 @@ def upgrade_artifact(app, source, options):
 def upgrade_locked(app, source, metadata, options, maintenance, *, expected=None):
     import renorm_install
 
+    check_artifact_compatibility(source)
     for path in (app.CONFIG, app.DATA, app.STATE, app.CACHE, app.RUNTIME_DATA):
         if os.path.lexists(path) and path.is_symlink():
             raise RuntimeError("An XDG RenormTerm directory is itself a symlink")

@@ -47,6 +47,7 @@ class ManagerUI:
         self.base_config = None
         self.stage = None
         self.config_source = None
+        self.base_snapshot = None
         self._load_initial_config()
         self.page = "overview"
         self.detail = None
@@ -77,6 +78,9 @@ class ManagerUI:
         self._upgrade_input = ""
         self._upgrade_editing = False
         self._upgrade_prepared = None
+        self._exit_after_upgrade = False
+        self._exit_message = ("Application upgraded successfully. "
+                              "Reopen RenormTerm Manager to continue.")
 
     # -- lifecycle and configuration --------------------------------------
 
@@ -84,10 +88,12 @@ class ManagerUI:
         try:
             config, self.config_source = renorm_config.load_or_default(
                 self.app, self.catalog, self.platform)
+            self.base_snapshot = renorm_config.snapshot(self.app)
             self.base_config = config
             self.stage = json.loads(json.dumps(config))
             self.config_error = None
         except (OSError, RuntimeError, ValueError) as error:
+            self.base_snapshot = None
             self.base_config = None
             self.stage = None
             self.config_source = None
@@ -138,13 +144,18 @@ class ManagerUI:
             except (OSError, ValueError):
                 pass
         try:
-            return terminal_ui(self._main)
+            result = terminal_ui(self._main)
         finally:
             for signum, handler in previous.items():
                 try:
                     signal.signal(signum, handler)
                 except (OSError, ValueError):
                     pass
+            self._cleanup_upgrade()
+        if self._exit_after_upgrade:
+            print(self._exit_message, flush=True)
+            return 0
+        return result
 
     def _main(self, screen):
         self._screen = screen
@@ -168,7 +179,7 @@ class ManagerUI:
                     self._draw()
                     continue
                 try:
-                    if self._handle(key):
+                    if self._handle(key) or self._exit_after_upgrade:
                         break
                 except Exception as error:  # noqa: BLE001 - keep the TUI usable
                     self._set_notice(error.__class__.__name__ + ": " + str(error),
@@ -233,10 +244,16 @@ class ManagerUI:
         return self._inventory_cache[key]
 
     def _config_plan(self):
-        key = renorm_manager.canonical(self.stage)
+        key = (renorm_manager.canonical(self.stage),
+               renorm_manager.snapshot_digest(self.base_snapshot))
         if key not in self._plan_cache:
             try:
-                self._plan_cache[key] = (renorm_manager.config_plan(self.app, self.stage), None)
+                self._plan_cache[key] = (
+                    renorm_manager.config_plan(
+                        self.app, self.stage, base_snapshot=self.base_snapshot),
+                    None)
+            except renorm_manager.ConfigChanged:
+                raise
             except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
                 self._plan_cache[key] = (None, str(error))
         return self._plan_cache[key]
@@ -1335,7 +1352,15 @@ class ManagerUI:
         if not self._dirty():
             self._set_notice("No pending changes")
             return
-        plan, error = self._config_plan()
+        try:
+            plan, error = self._config_plan()
+        except renorm_manager.ConfigChanged:
+            self.review = None
+            self.config_conflict = True
+            self.mode = "main"
+            self._set_notice("Configuration changed in another session; press r to reload",
+                             "warning")
+            return
         if error is not None:
             self._show_text("Configuration plan unavailable",
                             [("warning", error)], parent="main")
@@ -1472,9 +1497,13 @@ class ManagerUI:
             return
         before = (self.base_config, self.stage, self.config_source)
         code, output = self._run_plan(value, title, concise=data.get("kind") == "config")
-        if (data.get("request") or {}).get("kind") == "upgrade":
+        is_upgrade = (data.get("request") or {}).get("kind") == "upgrade"
+        if is_upgrade:
             self._cleanup_upgrade()
         self.review = None
+        if is_upgrade and code == 0:
+            self._exit_after_upgrade = True
+            return
         if data.get("kind") == "config":
             if code == renorm_manager.PLAN_CHANGED:
                 self._reload_config()
@@ -1482,8 +1511,8 @@ class ManagerUI:
                 self._set_notice("The plan changed; review the configuration again", "warning")
                 return
             if code == renorm_manager.CONFIG_CHANGED:
+                self._invalidate()
                 self.config_conflict = True
-                self._reload_config()
                 self.mode = "main"
                 self._set_notice("Configuration changed in another session; press r to reload", "warning")
                 return

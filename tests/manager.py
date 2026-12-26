@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Standalone Manager services, configuration review and curses entry checks."""
 
+from contextlib import redirect_stdout
 import curses
 import fcntl
+import io
 import json
 import os
 import pty
@@ -185,6 +187,36 @@ class ManagerTests(unittest.TestCase):
             "items": items, "additional": additional, "blocked": [],
             "errors": [], "blockers": [], "records_digest": "fixture",
             "config_snapshot": "fixture",
+        }
+
+    def apply_reviewed_config(self, value, title, concise=False):
+        try:
+            code = renorm_manager.apply_config_plan(self.app, value)
+        except renorm_manager.ConfigChanged as error:
+            return renorm_manager.CONFIG_CHANGED, str(error)
+        except renorm_manager.PlanChanged as error:
+            return renorm_manager.PLAN_CHANGED, str(error)
+        return code or 0, "Configuration applied\n"
+
+    def synthetic_upgrade_plan(self):
+        return {
+            "kind": "upgrade", "errors": [], "blockers": [],
+            "items": [], "additional": [], "blocked": [],
+            "current": {"version": "0.3.0", "artifact_id": "a" * 64},
+            "target": {"version": "0.3.1", "artifact_id": "b" * 64},
+        }
+
+    def prepare_upgrade_stub(self, name):
+        temporary = self.base / name
+        temporary.mkdir()
+        (temporary / "renormterm").mkdir()
+        (temporary / "renormterm/artifact.json").write_text("{}\n")
+        request = {"kind": "upgrade", "source": str(temporary / "renormterm"),
+                   "artifact_id": "b" * 64}
+        return temporary, {
+            "temporary": str(temporary), "source": str(temporary / "renormterm"),
+            "archive": str(self.base / "target.tar.gz"), "metadata": {},
+            "request": request, "plan": self.synthetic_upgrade_plan(),
         }
 
     def test_standalone_entry_and_removed_pane_surface(self):
@@ -576,6 +608,101 @@ class ManagerTests(unittest.TestCase):
         self.assertIn("_inventory_cache", ui.__dict__)
         self.assertEqual(renorm_config.snapshot(self.app), before)
 
+
+    def test_config_plan_uses_edit_snapshot_and_rejects_other_manager_review(self):
+        first = renorm_manager_ui.ManagerUI(self.app)
+        second = renorm_manager_ui.ManagerUI(self.app)
+        original_snapshot = renorm_config.snapshot(self.app)
+        self.assertEqual(first.base_snapshot, original_snapshot)
+        self.assertEqual(second.base_snapshot, original_snapshot)
+        features = list(self.catalog.features)
+        first._toggle_feature(features[0])
+        second._toggle_feature(features[1])
+        # A's review uses the snapshot captured for its draft without re-reading
+        # the configuration through renorm_config.load().
+        with patch.object(renorm_config, "load",
+                          side_effect=AssertionError("draft review re-read disk config")):
+            plan, error = first._config_plan()
+        self.assertIsNone(error)
+        self.assertEqual(plan["base"], renorm_manager.snapshot_digest(original_snapshot))
+        self.assertEqual([item["id"] for item in plan["changes"]["features"]], [features[0]])
+        # A saves first through the real maintenance lock and configuration core.
+        first._start_config_review()
+        self.assertEqual(first.mode, "review")
+        with patch.object(first, "_run_plan", side_effect=self.apply_reviewed_config):
+            first._apply_review()
+        saved = renorm_config.load(self.app, self.catalog)
+        self.assertNotEqual(saved["features"][features[0]], self.config["features"][features[0]])
+        self.assertEqual(saved["features"][features[1]], self.config["features"][features[1]])
+        self.assertNotEqual(renorm_config.snapshot(self.app), second.base_snapshot)
+        # B clicks Review only after A saved: its old draft must be rejected,
+        # not re-planned against the new disk snapshot.
+        before_review = renorm_config.snapshot(self.app)
+        with patch.object(second, "_run_plan",
+                          side_effect=AssertionError("stale draft submitted")):
+            second._start_config_review()
+        self.assertEqual(second.mode, "main")
+        self.assertIsNone(second.review)
+        self.assertTrue(second.config_conflict)
+        self.assertIn("changed in another session", second.notice)
+        self.assertEqual(renorm_config.snapshot(self.app), before_review)
+        self.assertEqual(renorm_config.load(self.app, self.catalog), saved)
+        with self.assertRaises(renorm_manager.ConfigChanged):
+            renorm_manager.config_plan(
+                self.app, second.stage, base_snapshot=second.base_snapshot)
+        # Reloading discards the stale draft and adopts the saved snapshot.
+        second._reload_action()
+        self.assertFalse(second._dirty())
+        self.assertFalse(second.config_conflict)
+        self.assertEqual(second.base_config, saved)
+        self.assertEqual(second.base_snapshot, renorm_config.snapshot(self.app))
+
+    def test_manager_exits_after_successful_upgrade_and_cleans_temporary_resources(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        temporary, prepared = self.prepare_upgrade_stub("upgrade-success")
+        before = renorm_config.snapshot(self.app)
+        with patch.object(renorm_manager, "prepare_upgrade", return_value=prepared):
+            ui._start_upgrade_review()
+        self.assertEqual(ui.mode, "review")
+        self.assertTrue(temporary.exists())
+        with patch.object(ui, "_run_plan", return_value=(0, "Upgrade complete.\n")), \
+                patch.object(ui, "_reload_config",
+                             side_effect=AssertionError("hot switched after upgrade")), \
+                patch.object(ui, "_invalidate",
+                             side_effect=AssertionError("invalidated after upgrade")), \
+                patch.object(renorm_manager_ui, "terminal_ui",
+                             side_effect=lambda _draw: (ui._apply_review(), 0)[1]):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = ui.run()
+        self.assertEqual(code, 0)
+        self.assertTrue(ui._exit_after_upgrade)
+        self.assertFalse(temporary.exists())
+        self.assertIsNone(ui._upgrade_prepared)
+        self.assertIsNone(ui.review)
+        message = output.getvalue()
+        self.assertIn("Reopen RenormTerm Manager", message)
+        self.assertEqual(renorm_config.snapshot(self.app), before)
+
+    def test_manager_upgrade_failure_keeps_existing_error_page(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        temporary, prepared = self.prepare_upgrade_stub("upgrade-failure")
+        with patch.object(renorm_manager, "prepare_upgrade", return_value=prepared):
+            ui._start_upgrade_review()
+        reloads = []
+        with patch.object(ui, "_run_plan", return_value=(1, "Upgrade failed detail\n")), \
+                patch.object(ui, "_reload_config",
+                             side_effect=lambda *args, **kwargs: reloads.append(True)):
+            ui._apply_review()
+        self.assertFalse(ui._exit_after_upgrade)
+        self.assertEqual(ui.mode, "text")
+        self.assertIn("failed", ui.text["title"])
+        text = "\n".join(line for _role, line in ui.text["lines"])
+        self.assertIn("Upgrade failed detail", text)
+        self.assertIn("State was reloaded from the real records", text)
+        self.assertEqual(reloads, [True])
+        self.assertFalse(temporary.exists())
+        self.assertIsNone(ui._upgrade_prepared)
 
 if __name__ == "__main__":
     unittest.main()
