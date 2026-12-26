@@ -125,7 +125,7 @@ def diagnose_processes(env, manager, *, config=None, validation=None):
             print("Stop and Forget: close verified tmux sessions; detached processes can continue")
         print("Persistent terminals:", state)
         return set()
-    systemd = shutil.which("systemctl", path=env["PATH"])
+    systemd = (validation or {}).get("tools", {}).get("systemctl", {}).get("target")
     available = bool(systemd and subprocess.run(
         [systemd, "--user", "show-environment"], capture_output=True, env=env
     ).returncode == 0 and Path("/sys/fs/cgroup/cgroup.controllers").exists())

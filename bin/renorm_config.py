@@ -520,6 +520,10 @@ def legacy_evidence(app):
         data = _read_json(path)
     except (OSError, RuntimeError, ValueError):
         return True
+    return _legacy_evidence(app, data)
+
+
+def _legacy_evidence(app, data):
     state = getattr(app, "STATE", None)
     if state is not None:
         index = state / "managed" / "index.json"
@@ -533,7 +537,7 @@ def legacy_evidence(app):
                 raise RuntimeError(
                     f"Invalid RenormTerm recovery index: {index}: {error}") from error
     if data is not None:
-        if data.get("version") != CONFIG_VERSION:
+        if not isinstance(data, dict) or data.get("version") != CONFIG_VERSION:
             return True
         if "retain" in data:
             return True
@@ -557,14 +561,23 @@ def legacy_error():
             "release. See the release notes.")
 
 
-def load_or_default(app, catalog=None, platform=None):
-    catalog = catalog or Catalog(app.ROOT)
-    if legacy_evidence(app):
+def load_snapshot(app, catalog):
+    """Return the configuration and the exact bytes used for editing it."""
+    raw = snapshot(app)
+    try:
+        data = json.loads(raw) if raw is not None else None
+    except ValueError as error:
+        raise RuntimeError(legacy_error()) from error
+    if _legacy_evidence(app, data):
         raise RuntimeError(legacy_error())
-    current = load(app, catalog)
-    if current is not None:
-        return current, "existing"
-    return catalog.default_config(), "default"
+    if raw is None:
+        return catalog.default_config(), "default", None
+    return catalog.normalized(data), "existing", raw
+
+
+def load_or_default(app, catalog=None, platform=None):
+    config, source, _ = load_snapshot(app, catalog or Catalog(app.ROOT))
+    return config, source
 
 
 def initialize_providers(app, data, explicit=None, *, deps=None, catalog=None):

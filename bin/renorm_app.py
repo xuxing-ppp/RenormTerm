@@ -3,7 +3,7 @@
 
 import argparse
 import struct
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 import fcntl
 import hashlib
 import json
@@ -14,6 +14,7 @@ import stat
 import subprocess as sp
 import sys
 import tempfile
+import uuid
 
 # The installed entry point runs directly from the application directory.
 sys.dont_write_bytecode = True
@@ -34,7 +35,7 @@ import renorm_settings_ui
 import renorm_title
 import renorm_test
 import renorm_platform as host
-from renorm_manage import Manager, default_shell, dependency_preflight, menu_theme
+from renorm_manage import Manager, default_shell, menu_theme, runtime_start
 from renorm_macos import DarwinManager
 from renorm_platform import repair_lua_launcher
 
@@ -431,6 +432,40 @@ def browse(directory="."):
     if action == b"open":
         return launch(os.fsdecode(path))
     raise RuntimeError("The file browser returned an unknown action")
+
+
+def run_browser(args):
+    """Keep the browser visible to maintenance after releasing the startup lock."""
+    if not os.environ.get("ZELLIJ"):
+        renorm_title.set_title("RenormTerm | Browse")
+    with ExitStack() as lifetime:
+        with runtime_start(sys.modules[__name__], "browse"):
+            env = nvim_env()
+            env["RENORM_BROWSE_RESULT"], env["RENORM_BROWSE_START"] = args[:2]
+            env["RENORM_BROWSE_MODE"] = args[2] if len(args) > 2 else "shell"
+            control = manager()
+            workspace = os.environ.get("ZELLIJ_SESSION_NAME") or os.environ.get("RENORM_WORKSPACE")
+            if workspace:
+                with control.locked() as index:
+                    record = index["workspaces"].get(workspace)
+                if record:
+                    env["RENORM_PROJECT_ROOT"] = record["path"]
+            control.private(control.clients_dir)
+            path = control.clients_dir / uuid.uuid4().hex
+            path.mkdir(mode=0o700)
+            lifetime.callback(shutil.rmtree, path)
+            child = lifetime.enter_context(sp.Popen(
+                [tool_command("nvim"), "-u", ROOT / "config/nvim/init.lua"], env=env))
+            try:
+                control.write_json(path / "client.json", {
+                    "project": "browse", "pid": child.pid,
+                    "start": control.client_process(child.pid).start})
+            except BaseException:
+                if child.poll() is not None:
+                    return child.returncode
+                child.terminate()
+                raise
+        return child.wait()
 
 
 def restore_systemd_runtime():
@@ -1043,15 +1078,9 @@ def feature_enabled(identifier):
             and plan.get("features", {}).get(identifier) is True)
 
 
-def startup_validation(command=None, recheck=False, prepare=True):
-    """Validate sources or ensure the single global execution plan under lock."""
-    app = sys.modules[__name__]
-    if not prepare:
-        renorm_deps.require_current_schema(app)
-        catalog = renorm_config.Catalog(ROOT)
-        renorm_config.load_or_default(app, catalog, "darwin" if host.DARWIN else "linux")
-        return None
-    return renorm_plan.ensure(app, command=command, recheck=recheck)
+def startup_validation(command):
+    """Called only by runtime_start while holding the maintenance lock."""
+    return renorm_plan.ensure(sys.modules[__name__], command=command)
 
 
 def install(options):
@@ -1075,7 +1104,7 @@ def doctor(full=False, recheck=False):
     app = sys.modules[__name__]
     try:
         plan = renorm_plan.generate(app, recheck=recheck)
-        tools = {name: {"ok": bool(tool["available"]),
+        tools = {name: {"ok": bool(tool["available"]), "target": tool["target"],
                         "error": tool["error"]}
                  for name, tool in plan["tools"].items()}
         configured = renorm_config.Catalog(ROOT)
@@ -1088,11 +1117,11 @@ def doctor(full=False, recheck=False):
             "unavailable": [f"feature.{name}" for name, available in
                             sorted(plan["features"].items())
                             if plan["configured_features"].get(name) is True and not available],
-            "tools": tools,
+            "tools": tools, "features": plan["features"],
         }
     except (RuntimeError, OSError, sp.SubprocessError) as error:
         validation = {"status": "error", "core_errors": [str(error)],
-                      "unavailable": [], "tools": {}}
+                      "unavailable": [], "tools": {}, "features": {"persistent_terminals": False}}
         plan = None
     deps = renorm_deps.Dependencies(app)
     with deps.observation():
@@ -1190,12 +1219,12 @@ def _doctor(context, full, validation=None, plan=None):
     if host.DARWIN and not os.access(RUNTIME_DATA / "native/renorm-macos", os.X_OK):
         print("macOS preview and Trash helper: missing")
         missing.add("macOS helper")
-    if full:
-        editor_check(RUNTIME_DATA)
+    if full and not install_evidence and "nvim" in selected:
+        editor_check(RUNTIME_DATA, nvim=selected["nvim"])
     tools = set(deps.catalog.tool_names())
     strict = set(deps.catalog.core) | set(deps.libraries)
     failing = {name for name in missing if name not in tools or name in strict}
-    return int(bool(failing) or validation_failed(validation))
+    return int(bool(failing or install_evidence) or validation_failed(validation))
 
 
 def clean(dry_run, select=()):
@@ -1206,7 +1235,8 @@ def clean(dry_run, select=()):
                 for path, _mode in renorm_maintenance._recover_clean(app, dry=True):
                     print(f"Interrupted cleanup: {path}")
                 return
-            with renorm_maintenance.locked(app):
+            with renorm_maintenance.locked(app, recover=False):
+                renorm_maintenance._require_clean_idle(app)
                 renorm_maintenance._recover_clean(app)
             return
         raise RuntimeError("No deployment for this application is registered")
@@ -1535,9 +1565,9 @@ def main():
                 archives=settings.archives, dry_run=settings.dry_run, yes=settings.yes)
         if (action == "install" and config_flags and not (
                 settings.preset or settings.local or settings.archives or settings.pilot)
-                and renorm_config.snapshot(app_module) is not None):
+                and (base := renorm_config.snapshot(app_module)) is not None):
             new_config = renorm_config.from_options(app_module, settings)
-            renorm_manager.save_configuration(app_module, new_config,
+            renorm_manager.save_configuration(app_module, new_config, base_snapshot=base,
                                                dry_run=settings.dry_run)
             return 0
         if action == "install" and renorm_config.snapshot(app_module) is not None:
@@ -1618,22 +1648,14 @@ def main():
     if action == "_view":
         os.environ.update(editor_env())
         return view(*args)
-    if action in ("_edit", "_browse"):
-        dependency_preflight(sys.modules[__name__],
-                            "editor" if action == "_edit" else "browse")
+    if action == "_browse":
+        return run_browser(args)
+    if action == "_edit":
+        # The workspace already prepared the plan before creating its editor.
         env = nvim_env()
-        if action == "_edit":
-            name_workspace_pane()
-        else:
-            if not os.environ.get("ZELLIJ"):
-                renorm_title.set_title("RenormTerm | Browse")
-        if action == "_browse":
-            env["RENORM_BROWSE_RESULT"], env["RENORM_BROWSE_START"] = args[:2]
-            env["RENORM_BROWSE_MODE"] = args[2] if len(args) > 2 else "shell"
+        name_workspace_pane()
         command = [tool_command("nvim"), "-u", ROOT / "config/nvim/init.lua"]
         workspace = os.environ.get("ZELLIJ_SESSION_NAME")
-        if action == "_browse" and not workspace:
-            workspace = os.environ.get("RENORM_WORKSPACE")
         control = manager() if workspace else None
         record = None
         if control:
@@ -1641,7 +1663,6 @@ def main():
                 record = index["workspaces"].get(workspace)
         if record:
             env["RENORM_PROJECT_ROOT"] = record["path"]
-        if action == "_edit" and record:
             control.private(control.path(workspace))
             env.update(RENORM_WORKSPACE=workspace, RENORM_WORKSPACE_STATE=str(control.path(workspace)))
             socket = control.editor_socket(workspace)

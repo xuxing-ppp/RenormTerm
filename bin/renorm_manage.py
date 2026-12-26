@@ -33,38 +33,45 @@ import renorm_process as process_state
 
 SSH_KEYS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "SSH_AUTH_SOCK")
 
-def dependency_preflight(app, command="workspace", *, recover=True, prepare=True):
-    """Check the execution plan (or configuration preflight) with recovery."""
-    validate = getattr(app, "startup_validation", None)
-    if validate is None:
-        return None
+@contextmanager
+def runtime_start(app, command="workspace", *, recover=True):
+    """Prepare once under the startup lock and keep it through registration."""
+    with renorm_managed.workspace_start(app):
+        try:
+            validate = getattr(app, "startup_validation", None)
+            if validate is not None:
+                validate(command)
+        except (OSError, RuntimeError, sp.SubprocessError) as error:
+            if not recover:
+                raise
+            failure = error
+        else:
+            yield
+            return
+    # The repair Manager needs the same lock. Never re-run validation here.
+    _startup_failure(app, failure)
+
+
+def _startup_failure(app, error):
+    message = str(error)
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise RuntimeError(
+            "Workspace dependencies are unavailable: " + message
+            + ". Run 'renorm manage' from an interactive terminal.") from error
+    print("Workspace dependencies require attention: " + message, file=sys.stderr)
+    print("Opening the standalone RenormTerm Manager for review and repair actions.",
+          file=sys.stderr)
     try:
-        try:
-            return validate(command, prepare=prepare)
-        except TypeError:
-            return validate(command)
-    except (OSError, RuntimeError, sp.SubprocessError) as error:
-        if not recover:
-            raise
-        message = str(error)
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            raise RuntimeError(
-                "Workspace dependencies are unavailable: " + message
-                + ". Run 'renorm manage' from an interactive terminal.") from error
-        print("Workspace dependencies require attention: " + message, file=sys.stderr)
-        print("Opening the standalone RenormTerm Manager for review and repair actions.",
+        result = sp.run([app.ENTRY, "manage"], env=dict(os.environ),
+                        cwd=os.getcwd(), check=False)
+    except OSError as failure:
+        raise RuntimeError(
+            "Workspace dependencies are unavailable: " + message
+            + ". The recovery Manager could not start: " + str(failure)) from error
+    if result.returncode:
+        print(f"RenormTerm Manager exited with status {result.returncode}.",
               file=sys.stderr)
-        try:
-            result = sp.run([app.ENTRY, "manage"], env=dict(os.environ),
-                            cwd=os.getcwd(), check=False)
-        except OSError as failure:
-            raise RuntimeError(
-                "Workspace dependencies are unavailable: " + message
-                + ". The recovery Manager could not start: " + str(failure)) from error
-        if result.returncode:
-            print(f"RenormTerm Manager exited with status {result.returncode}.",
-                  file=sys.stderr)
-        raise RuntimeError("Workspace dependencies are unavailable: " + message) from error
+    raise RuntimeError("Workspace dependencies are unavailable: " + message) from error
 
 
 class PromptRequired(RuntimeError):
@@ -131,7 +138,6 @@ class Manager:
         self.tag = hashlib.sha256(os.fsencode(app.STATE)).hexdigest()[:10]
         self.socket = Path(app.zellij_env(False)["ZELLIJ_SOCKET_DIR"]) / "tmux"
         self.clients_dir = self.socket.parent / "clients"
-        self.validation = None
         self.created = False
 
     def print_startup_summary(self):
@@ -361,8 +367,7 @@ class Manager:
         return self.history_text(self.capture(identifier))
 
     def new_terminal(self, workspace, venv=None, shell=None):
-        with renorm_managed.workspace_start(self.app):
-            dependency_preflight(self.app, "workspace", recover=False)
+        with runtime_start(self.app, recover=False):
             return self._new_terminal(workspace, venv, shell)
 
     def _new_terminal(self, workspace, venv=None, shell=None):
@@ -566,19 +571,9 @@ class Manager:
             return None
         return result.stdout.strip()
 
-    def _prepare_ui(self, name, prepared=False):
-        """Start or verify a workspace UI while the startup lock is held.
-
-        ``prepared`` means the same outer lock already ensured the global
-        execution plan before any Core query; do not regenerate it here.
-        """
+    def _prepare_ui(self, name):
+        """Start or verify a workspace UI while the startup lock is held."""
         self.created = False
-        if not prepared:
-            try:
-                self.validation = dependency_preflight(self.app, "workspace",
-                                                       recover=False)
-            except (OSError, RuntimeError, sp.SubprocessError) as error:
-                return error
         with self.locked() as data:
             record = data["workspaces"].get(name)
             if not record:
@@ -619,14 +614,11 @@ class Manager:
                     raise RuntimeError(result.stderr.strip() or "Could not reopen the editor")
             record["closed"] = False
             self.write_index(data)
-        return None
 
     def ensure_ui(self, name):
-        with renorm_managed.workspace_start(self.app):
-            failure = self._prepare_ui(name)
-        if failure is not None:
-            dependency_preflight(self.app, "workspace", recover=True)
-        elif self.created:
+        with runtime_start(self.app):
+            self._prepare_ui(name)
+        if self.created:
             self.print_startup_summary()
 
 
@@ -715,26 +707,16 @@ class Manager:
         raise RuntimeError("Cannot identify the originating client. Use Ctrl-r w b or Ctrl-r w p to switch, or Ctrl-r w c to close.")
 
     def open(self, directory):
-        # Ensure the global execution plan before any Core/Zellij query. The
-        # same maintenance lock also covers project discovery and first UI start.
-        while True:
-            with renorm_managed.workspace_start(self.app):
-                try:
-                    dependency_preflight(self.app, "workspace", recover=False)
-                except (OSError, RuntimeError, sp.SubprocessError):
-                    pass
-                else:
-                    name = self.project_for(directory, opening=True)
-                    origin = self.origin()
-                    if origin:
-                        if origin != name:
-                            self.switch(origin, name, self.identify_client(origin))
-                        return 0
-                    if os.environ.get("ZELLIJ") or os.environ.get("TMUX"):
-                        raise RuntimeError("Open the project from the SSH shell outside this terminal multiplexer")
-                    if self._prepare_ui(name, prepared=True) is None:
-                        break
-            dependency_preflight(self.app, "workspace", recover=True)
+        with runtime_start(self.app):
+            name = self.project_for(directory, opening=True)
+            origin = self.origin()
+            if origin:
+                if origin != name:
+                    self.switch(origin, name, self.identify_client(origin))
+                return 0
+            if os.environ.get("ZELLIJ") or os.environ.get("TMUX"):
+                raise RuntimeError("Open the project from the SSH shell outside this terminal multiplexer")
+            self._prepare_ui(name)
         return self.frontend(name)
 
     def frontend(self, name):

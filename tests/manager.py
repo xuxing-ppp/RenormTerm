@@ -689,6 +689,35 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(second.base_config, saved)
         self.assertEqual(second.base_snapshot, renorm_config.snapshot(self.app))
 
+    def test_reload_reads_draft_and_snapshot_from_the_same_revision(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        ui._toggle_feature("github")
+        changed = self.catalog.default_config()
+        changed["features"]["git"] = False
+        previous = ui.base_snapshot
+        with patch.object(renorm_config, "snapshot", wraps=renorm_config.snapshot) as read:
+            renorm_config.save(self.app, changed)
+            ui._reload_action()
+            self.assertEqual(read.call_count, 1)
+        self.assertEqual(ui.stage, changed)
+        self.assertEqual(json.loads(ui.base_snapshot), ui.base_config)
+        with self.assertRaises(renorm_manager.ConfigChanged):
+            renorm_manager.save_configuration(self.app, self.config, base_snapshot=previous)
+        self.assertEqual(renorm_config.load(self.app, self.catalog), changed)
+
+    def test_manager_uses_mason_and_runtime_evidence_for_components(self):
+        report = {"tools": [{"name": name, "status": "compatible"} for name in ("node", "npm")],
+                  "mason": {"required_detail": [{"name": "pyright", "status": "compatible"}]}}
+        for expected in (True, False):
+            result = renorm_manager.availability(self.app, self.config, report)
+            self.assertEqual(result["components"]["python"]["lsp"], expected)
+            report["tools"][0]["status"] = "uninstalled"
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        with patch.object(ui, "_availability", return_value=(None, "probe failed")):
+            rows = [row for row in ui._feature_entries() if row.get("state") == "on" and row["payload"]["kind"] in ("feature", "component")]
+        self.assertTrue(rows)
+        self.assertTrue(all("Not checked" in row["detail"] for row in rows))
+
     def test_reload_action_preserves_draft_when_disk_snapshot_unchanged(self):
         ui = renorm_manager_ui.ManagerUI(self.app)
         features = list(self.catalog.features)

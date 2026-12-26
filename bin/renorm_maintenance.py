@@ -65,7 +65,11 @@ def locked(app, *, deploying=False, expected_root=None, recover=True):
         # A killed package removal must be resolved before any other writer
         # continues.  Recovery is deliberately conservative: if it cannot
         # prove that a path was restored, it keeps the backups and journal.
-        if recover:
+        if recover and renorm_install.transaction_pending(app):
+            running = activity(app)
+            if _active(running):
+                raise RuntimeError("Close running RenormTerm work before recovery: "
+                                   + _activity_message(running))
             renorm_install.recover(app)
         yield
 
@@ -1076,10 +1080,8 @@ def _recover_clean(app, *, dry=False):
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     raise ValueError("expected a regular Clean journal")
                 data = json.load(stream)
-            if isinstance(data, list):
-                phase, rows = "deleting", data  # Legacy deletion journal.
-            elif (isinstance(data, dict) and data.keys() == {"phase", "entries"}
-                  and data["phase"] in ("staging", "deleting")):
+            if (isinstance(data, dict) and data.keys() == {"phase", "entries"}
+                    and data["phase"] in ("staging", "deleting")):
                 phase, rows = data["phase"], data["entries"]
             else:
                 raise ValueError("invalid Clean journal")
@@ -1667,6 +1669,7 @@ def apply_uninstall(app, plan, dry_run=False):
 def uninstall(app, dry_run, keep_config=False, yes=False):
     if not dry_run and os.path.lexists(_clean_journal(app)):
         _check_uninstall_roots(app)
+        _require_clean_idle(app)
         _recover_clean(app)
     plan = plan_uninstall(app, keep_config)
     print_uninstall(plan, dry_run)

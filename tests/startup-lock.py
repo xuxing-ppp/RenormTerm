@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "bin"))
 import refactor_isolation as isolation
 import refactor_lock as fixture
 import renorm_activity
+import renorm_config
 import renorm_maintenance
 from renorm_manage import Manager
 
@@ -159,6 +160,46 @@ with renorm_maintenance.locked(app):
         self.assertEqual(report["status"], "active", report)
         self.assertIn(self.name, report["sessions"])
         self.assertTrue(report["blocks"])
+
+    def test_standalone_browse_waits_for_maintenance_and_registers_until_exit(self):
+        config = renorm_config.Catalog(ROOT).default_config()
+        config["dependencies"]["providers"]["nvim"] = "shared"
+        renorm_config.save(self.app, config)
+        nvim = self.layout.bin / "nvim"
+        nvim.write_text("""#!/bin/sh
+case "$1" in
+    --version) echo 'NVIM v0.13.0' ;;
+    --headless) exit 0 ;;
+    -u) echo ready > "$HOME/ready"
+        while [ ! -e "$HOME/release" ]; do /bin/sleep 0.05; done ;;
+    *) exit 1 ;;
+esac
+""")
+        nvim.chmod(0o755)
+        ready = self.layout.home / "ready"
+        plan = self.app.STATE / "execution-plan.json"
+        env = dict(self.layout.env, PATH=str(self.layout.bin) + os.pathsep + os.defpath)
+        argv = [ROOT / "bin/renorm", "_browse", self.layout.home / "selection", self.project]
+        from contextlib import ExitStack
+        with ExitStack() as lifetime:
+            with renorm_maintenance.locked(self.app):
+                process = lifetime.enter_context(isolation.owned_process(
+                    argv, env, stderr=subprocess.PIPE))
+                time.sleep(0.4)
+                self.assertFalse(plan.exists())
+                self.assertIsNone(process.poll())
+            self.assertTrue(isolation.wait_until(
+                lambda: ready.exists() or process.poll() is not None, timeout=15))
+            if process.poll() is not None:
+                self.fail(process.stderr.read().decode())
+            with renorm_maintenance.locked(self.app):
+                self.assertTrue(plan.is_file())
+                self.assertEqual(renorm_activity.activity(self.app)["status"], "active")
+            (self.layout.home / "release").touch()
+            self.assertEqual(process.wait(timeout=5), 0)
+            process.stderr.close()
+        self.assertEqual(renorm_activity.activity(self.app)["status"], "inactive")
+        self.assertFalse(list((self.app.sockets / "clients").iterdir()))
 
     def test_new_terminal_uses_the_same_startup_lock(self):
         self.write_index()

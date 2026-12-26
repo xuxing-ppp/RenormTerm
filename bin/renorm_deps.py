@@ -24,6 +24,7 @@ from renorm_config import Catalog
 from renorm_test import Frontend
 
 DEPENDENCY_SCHEMA_VERSION = 6
+COMMANDS_DIR = "plan-commands"
 
 
 def platform_tools(names):
@@ -256,7 +257,7 @@ class Dependencies:
             # MacTeX's shared tools are commonly outside the login PATH.
             paths[texbin] = None
         inherited = os.environ.get("RENORM_DATA")
-        private = [self.app.RUNTIME_DATA.resolve()]
+        private = [self.app.RUNTIME_DATA.resolve(), (self.app.STATE / COMMANDS_DIR).resolve()]
         if inherited:
             private.append(Path(inherited).resolve())
         return [p for p in paths if p.is_absolute() and not any(

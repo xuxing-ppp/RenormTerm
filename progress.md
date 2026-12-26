@@ -29,6 +29,14 @@
 - 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 4 新增/修改的代码、测试、`scripts/release-files.txt`、`docs/development.md` 与三份文档一起提交。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
 - 其余较早的基线、测试设施和正式环境核对记录保留在下方作为历史记录。
 
+## 2026-12-26 综合审查与定向回归
+
+- 审查基线为 `f8debc7..5f4b5f2`，共 70 个提交。GitHub Actions #301 的 Darwin 作业仅在 Shared gh 的路径别名断言失败。测试现从唯一的 gh 审核行读取绝对目标并用 `samefile` 核对，两平台都通过带空格的目录别名执行真实 dry-run。
+- 工作区、持久终端和浏览器在相同的启动临界区内生成或加入计划。编辑器只消费已准备的计划。浏览器复用客户端进程证据。排除计划 wrapper 回流到 Shared 搜索，检查适用 Core、历史格式和活动计划一致性，保留 Linux scope 的直接证据路径。Python 入口按所选路径启动以保留 venv。
+- 配置编辑和快照取自相同字节，CLI 携带修改前快照。Manager、计划和卸载影响分析共用 Mason 前提判断。交互首次安装确认后重验计划。安装与 Clean 恢复先检查活动，拒绝无阶段的旧 Clean 日志。Doctor 使用验证目标并以非零状态报告未结安装事务。
+- Ubuntu 26.04.1、Python 3.14.4 定向回归 13 套，296 个用例中 294 通过，2 个 Darwin 专属用例跳过。覆盖 activity、project-unit、startup-lock、execution-plan、configuration-v3、python-runtime、private-records、first-install、private-maintenance、upgrade、clean、manager 和 platform-contract。socket 测试在允许绑定 Unix socket 的环境中运行。宿主 Zellij 在受限沙箱内超时，隔离 PATH 后通过，并增加探测超时回归。
+- 未重跑完整验收，未部署或合并。此前双平台制品结果属于审查前版本。本次浏览器测试使用真实进程和锁、替代 Neovim 命令，未注入浏览器创建至登记之间的崩溃。新提交的 Darwin 行为仍需 CI 核对。
+
 ## 重构文档与 Git checkpoint 规则
 
 - `plan.md`、`stages.md`、`progress.md` 已从原被忽略的草稿位置移至仓库根目录并纳入 Git 追踪；原位置不再保留文档副本。`plan.md` 架构内容未变，`stages.md` 与 `progress.md` 同步了根目录路径、跟踪规则和本次提交状态。

@@ -589,18 +589,7 @@ def _availability_results(deps, config, catalog, platform, names, excluded=None)
         except (OSError, RuntimeError, sp.SubprocessError) as error:
             results[name] = {"ok": False, "error": str(error), "provider": None,
                              "version": None}
-    for name in sorted(catalog.mason):
-        if name not in results or not results[name]["ok"]:
-            continue
-        missing = [runtime for runtime in catalog.mason[name].get("runtime", ())
-                   if runtime in results and not results[runtime]["ok"]]
-        if missing:
-            results[name] = {
-                "ok": False,
-                "error": "Mason runtime prerequisite is unavailable: " + ", ".join(missing),
-                "provider": results[name].get("provider"),
-                "version": results[name].get("version"),
-            }
+    renorm_validation.check_mason_runtimes(catalog, results)
     return results
 
 
@@ -1905,9 +1894,9 @@ def apply_package_plan(app, plan):
     return fresh
 
 
-def _confirmed(options, plan):
+def _confirm_first_install(app, options, plan):
     if getattr(options, "yes", False):
-        return True
+        return
     explicit = bool(
         getattr(options, "preset", None)
         or getattr(options, "dep", None)
@@ -1916,7 +1905,7 @@ def _confirmed(options, plan):
         or getattr(options, "component", None))
     if not sys.stdin.isatty():
         if explicit:
-            return True
+            return
         raise InstallError("Pass --yes or choose a preset/Provider for unattended first installation")
     count = len(plan["additional"])
     label = (f"Apply the complete installation plan"
@@ -1924,7 +1913,8 @@ def _confirmed(options, plan):
              + "? [y/N] ")
     if input(label).strip().lower() not in ("y", "yes"):
         raise InstallError("Installation cancelled")
-    return True
+    if plan_fingerprint(plan_first_install(app, options)) != plan_fingerprint(plan):
+        raise InstallError("The installation plan changed; review it again before applying.")
 
 
 def install_first(app, options):
@@ -1941,7 +1931,7 @@ def install_first(app, options):
     if plan["blockers"]:
         raise InstallError("First installation blocked; no configuration, package or deployment "
                            "was changed: " + "; ".join(plan["blockers"]))
-    _confirmed(options, plan)
+    _confirm_first_install(app, options, plan)
     import renorm_maintenance
     running = renorm_maintenance.activity(app)
     if renorm_maintenance._active(running):

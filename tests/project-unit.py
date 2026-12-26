@@ -1116,7 +1116,9 @@ class ProjectTests(unittest.TestCase):
             self.assertIsNone(self.manager.scope("workspace"))
 
     def test_missing_systemctl_uses_process_evidence(self):
-        self.manager.app.RUNTIME_DATA = self.base / "runtime"
+        def missing(name):
+            raise RuntimeError(f"{name} execution entry is missing")
+        self.manager.app.tool_command = missing
         with patch.object(self.manager, "scope_processes", return_value={123}):
             self.assertEqual(self.manager.scope("backend"), {123})
         with patch.object(self.manager, "scope_processes", return_value=set()):
@@ -1168,6 +1170,7 @@ class ProjectTests(unittest.TestCase):
                 return self.manager.scope_processes("backend")
 
         self.assertEqual(run([Entry("10", lambda: f"0::/user.slice/{unit}\n")]), {10})
+        self.assertEqual(run([Entry("11", lambda: f"0::/user.slice/{unit}/child.scope\n")]), {11})
         self.assertEqual(run([Entry("10", failing(FileNotFoundError))]), set())
         self.assertEqual(run([Entry("10", failing(ProcessLookupError))]), set())
         self.assertIsNone(run([Entry("10", failing(PermissionError))]))
@@ -1492,6 +1495,7 @@ class ProjectTests(unittest.TestCase):
             "11": f"0::/{root}terminal-{terminal}.scope",
             "12": f"0::/{root}backend.scope",
             "13": "0::/user.slice/unrelated.scope",
+            "14": f"0::/user.slice/other-renorm-{tag}-terminal-unrelated.scope",
         }
         for pid, cgroup in entries.items():
             (proc / pid).mkdir(parents=True)

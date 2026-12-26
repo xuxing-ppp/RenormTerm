@@ -85,7 +85,8 @@ def run():
 
     app_path = BIN / "renorm_app.py"
     try:
-        if os.path.samefile(selected, sys.executable):
+        # A venv entry can symlink to the same binary with a different prefix.
+        if selected == sys.executable:
             os.environ.clear()
             os.environ.update(environ)
             import renorm_app

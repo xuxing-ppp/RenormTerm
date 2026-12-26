@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Global execution plan and unified pure configuration save tests."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ import renorm_manage
 import renorm_manager
 import renorm_plan
 import renorm_private
+import renorm_validation
 
 
 class FakeManager:
@@ -249,6 +251,9 @@ class ExecutionPlanTests(unittest.TestCase):
         good = path.read_bytes()
         for bad in (
             json.dumps(dict(plan, schema=5)),
+            json.dumps(dict(plan, platform="darwin")),
+            json.dumps(dict(plan, commands=dict(plan["commands"], rg=dict(
+                plan["commands"]["rg"], target="/other/rg")))),
             json.dumps(dict(plan, extra=True)),
             json.dumps(dict(plan, tools={})),
             "{broken",
@@ -378,6 +383,87 @@ class ExecutionPlanTests(unittest.TestCase):
         self.assertEqual(renorm_config.snapshot(self.app), snapshot)
 
 
+    def test_full_doctor_uses_verified_nvim_and_fails_with_pending_journal(self):
+        import renorm_app
+        import renorm_install
+        from contextlib import redirect_stdout
+        import io
+
+        for name in ("lazy", "site"):
+            (self.app.RUNTIME_DATA / name).mkdir()
+        self.app.manifest = lambda: {}
+        context = renorm_maintenance.Context(self.app)
+        context.required_names = {"nvim"}
+        context.required_mason = set()
+        nvim = tool(self.base / "shared/nvim")
+        plan = {"tools": {"nvim": {"available": True, "target": str(nvim)}}}
+        with patch.multiple(renorm_app, RUNTIME_DATA=self.app.RUNTIME_DATA, STATE=self.app.STATE,
+                            CONFIG=self.app.CONFIG, MANIFEST=self.app.MANIFEST), \
+                patch.object(renorm_app.host, "diagnose_processes", return_value=set()), \
+                patch.object(renorm_app.host, "DARWIN", False), \
+                patch.object(renorm_app, "editor_check") as check, \
+                patch.object(renorm_maintenance, "python_status", return_value={
+                    "effective": {"path": sys.executable, "source": "auto", "backend": "External", "version": sys.version}}), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(renorm_app._doctor(context, True, plan=plan), 0)
+            check.assert_called_once_with(self.app.RUNTIME_DATA, nvim=nvim)
+            check.reset_mock()
+            renorm_install.journal_path(self.app).write_text("{broken")
+            self.assertEqual(renorm_app._doctor(context, True, plan=plan), 1)
+            check.assert_not_called()
+
+    def test_runtime_start_holds_lock_and_never_retries_unlocked(self):
+        self.app.manifest = lambda: {}
+        fd = os.open(self.app.STATE, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        calls = []
+
+        def validate(command):
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            calls.append(command)
+            raise RuntimeError("failed validation")
+
+        self.app.startup_validation = validate
+        with patch.object(sys.stdin, "isatty", return_value=False):
+            for command in ("workspace", "browse"):
+                with self.assertRaisesRegex(RuntimeError, "failed validation"):
+                    with renorm_manage.runtime_start(self.app, command):
+                        self.fail("started without validation")
+        self.assertEqual(calls, ["workspace", "browse"])
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_workspace_rejects_missing_core_and_legacy_runtime_before_publish(self):
+        with patch.object(renorm_activity, "activity", return_value={"status": "inactive"}), \
+                patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                             side_effect=self.resolve):
+            with self.assertRaisesRegex(renorm_plan.PlanError, "fd: fd is not installed"):
+                renorm_plan.ensure(self.app, command="workspace")
+            legacy = self.app.RUNTIME_DATA / "dependencies.json"
+            legacy.write_text("{}")
+            with self.assertRaisesRegex(RuntimeError, "removed runtime selection"):
+                renorm_plan.ensure(self.app, command="workspace")
+            self.assertEqual(legacy.read_text(), "{}")
+        self.assertFalse(renorm_plan.plan_path(self.app).exists())
+
+    def test_timed_out_probe_is_not_cached_as_compatible_or_retried_immediately(self):
+        deps = renorm_deps.Dependencies(self.app)
+        with patch.object(renorm_validation, "_behavioral_probe") as factory:
+            probe = factory.return_value
+            probe.side_effect = subprocess.TimeoutExpired(["rg"], 1)
+            result = deps.candidate_evidence("rg", self.rg)
+            self.assertFalse(result["ok"])
+            self.assertIn("timed out", result["error"])
+            probe.assert_called_once()
+            self.assertIsNone(renorm_validation.cached_candidate(deps, "rg", self.rg))
+
+    def test_plan_commands_are_never_shared_candidates(self):
+        renorm_plan.materialize(self.app, self.generate())
+        with patch.dict(os.environ, PATH=os.pathsep.join(
+                map(str, (renorm_plan.commands_dir(self.app), self.rg.parent)))):
+            deps = renorm_deps.Dependencies(self.app)
+            self.assertEqual(next(deps.shared_candidates("rg")), self.rg)
+
     def test_open_generates_plan_before_project_discovery_and_first_ui_start(self):
         manager = renorm_manage.Manager(SimpleNamespace(
             STATE=self.app.STATE, ROOT=ROOT,
@@ -385,28 +471,26 @@ class ExecutionPlanTests(unittest.TestCase):
         calls = []
         plan_path = renorm_plan.plan_path(self.app)
 
-        def preflight(app, command="workspace", recover=True, prepare=True):
-            calls.append(("preflight", prepare, plan_path.exists()))
-            if prepare:
-                renorm_plan.materialize(self.app, self.generate())
-            return renorm_plan.load_plan(self.app)
+        def preflight(command):
+            calls.append(("preflight", command, plan_path.exists()))
+            renorm_plan.materialize(self.app, self.generate())
 
+        manager.app.startup_validation = preflight
         manager.project_for = lambda directory, opening=False: (
             calls.append(("project_for", opening, plan_path.exists())), "workspace")[1]
         manager.origin = lambda: ""
-        manager._prepare_ui = lambda name, prepared=False: (
-            calls.append(("prepare_ui", name, prepared, plan_path.exists())), None)[1]
+        manager._prepare_ui = lambda name: (
+            calls.append(("prepare_ui", name, plan_path.exists())), None)[1]
         manager.frontend = lambda name: (
             calls.append(("frontend", name, plan_path.exists())), 0)[1]
         env = {key: value for key, value in os.environ.items()
                if key not in ("ZELLIJ", "TMUX")}
-        with patch.dict(os.environ, env, clear=True), \
-                patch.object(renorm_manage, "dependency_preflight", side_effect=preflight):
+        with patch.dict(os.environ, env, clear=True):
             self.assertEqual(manager.open(self.base / "new-project"), 0)
         self.assertEqual(calls, [
-            ("preflight", True, False),
+            ("preflight", "workspace", False),
             ("project_for", True, True),
-            ("prepare_ui", "workspace", True, True),
+            ("prepare_ui", "workspace", True),
             ("frontend", "workspace", True),
         ])
         self.assertIsNotNone(renorm_plan.load_plan(self.app))

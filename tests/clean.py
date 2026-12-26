@@ -402,6 +402,12 @@ class CleanTests(unittest.TestCase):
                                      side_effect=AssertionError("install recovery ran")):
                     with self.assertRaisesRegex(RuntimeError, "Close running RenormTerm work"):
                         maintenance.clean(self.app, False)
+                    with self.assertRaisesRegex(RuntimeError, "Close running RenormTerm work"):
+                        maintenance.uninstall(self.app, False, yes=True)
+                    import renorm_app
+                    with patch.multiple(renorm_app, STATE=self.app.STATE, MANIFEST=self.app.MANIFEST):
+                        with self.assertRaisesRegex(RuntimeError, "Close running RenormTerm work"):
+                            renorm_app.clean(False)
                 self.assertFalse(original.exists())
                 self.assertTrue((quarantine / "file").is_file())
                 self.assertEqual(journal.read_text(), saved)
@@ -486,6 +492,14 @@ class CleanTests(unittest.TestCase):
         journal.write_text(json.dumps({"phase": "deleting", "entries": [{
             "path": str(self.app.RUNTIME_DATA / "tools/old"),
             "quarantine": str(deleting)}]}))
+        current = journal.read_text()
+        legacy = json.dumps(json.loads(current)["entries"])
+        journal.write_text(legacy)
+        with self.assertRaisesRegex(RuntimeError, "invalid Clean journal"):
+            maintenance.clean(self.app, False)
+        self.assertEqual(journal.read_text(), legacy)
+        self.assertTrue((deleting / "file").is_file())
+        journal.write_text(current)
         maintenance.clean(self.app, False)
         self.assertFalse(deleting.exists())
         self.assertFalse(journal.exists())

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import time
 
@@ -261,6 +262,9 @@ def _run_probe(deps, name, path, kind, probe, *, recheck=False):
     for attempt in range(2):
         try:
             version, error = probe()
+        except subprocess.TimeoutExpired as failure:
+            version, error = "unavailable", str(failure)
+            break
         except (OSError, RuntimeError, ValueError) as failure:
             version, error = "unavailable", str(failure)
         if not _transient(error) or attempt:
@@ -487,6 +491,18 @@ def _component_available(catalog, config, results, identifier, role, components,
     visiting.discard(key)
     components.setdefault(identifier, {})[role] = bool(satisfied)
     return components[identifier][role]
+
+
+def check_mason_runtimes(catalog, results):
+    """Apply the same prerequisite evidence to plans, removal previews and Manager."""
+    for name, package in catalog.mason.items():
+        if not results.get(name, {}).get("ok"):
+            continue
+        missing = [runtime for runtime in package.get("runtime", ())
+                   if not results.get(runtime, {}).get("ok")]
+        if missing:
+            results[name].update(ok=False, error=(
+                "Mason runtime prerequisite is unavailable: " + ", ".join(missing)))
 
 
 def feature_status(catalog, config, results, platform):

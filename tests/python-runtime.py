@@ -471,6 +471,19 @@ JSON""", name="python3-nocurses")
             self.assertFalse((base / "config/renormterm/config.json").exists())
             self.assertFalse((base / "state/renormterm/deployment.json").exists())
 
+    def test_thin_entry_preserves_selected_venv_even_with_same_binary(self):
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            env = isolated_environment(base)
+            venv.EnvBuilder(symlinks=True, with_pip=False).create(base / "selected")
+            selected = base / "selected/bin/python3"
+            self.assertTrue(selected.samefile(sys.executable))
+            write_config(env, {"mode": "explicit", "path": str(selected)})
+            result = run_entry(env, "manage", "python", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            candidates = json.loads(result.stdout)["candidates"]
+            self.assertIn(str(selected), [row["path"] for row in candidates if row["current"]])
+
     def test_thin_entry_selects_before_loading_application(self):
         with TemporaryDirectory() as folder:
             base = Path(folder)

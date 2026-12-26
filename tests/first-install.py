@@ -396,6 +396,18 @@ class DurableInstallationTests(FirstInstallBase):
                       self.app.STATE / "validation"):
             self.assertFalse(stale.exists(), stale)
 
+    def test_interactive_confirmation_rejects_changed_shared_selection(self):
+        def confirm(prompt):
+            self.shared_missing.add("git")
+            return "yes"
+
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+                patch("builtins.input", side_effect=confirm), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(installer.InstallError, "plan changed"):
+                installer.install_first(self.app, self.private_options(yes=False))
+        self.assertFalse(installer.transaction_pending(self.app))
+        self.assertFalse(self.app.RUNTIME_DATA.exists())
+
     def test_shell_hook_write_preserves_external_parent_mode(self):
         home = self.app.HOME
         home.mkdir(mode=0o755)
@@ -530,9 +542,16 @@ class DurableInstallationTests(FirstInstallBase):
         with self.assertRaisesRegex(RuntimeError, "interrupted installation transaction"):
             with renorm_managed.workspace_start(self.app):
                 pass
+        for status in ("active", "unknown"):
+            with patch.object(renorm_maintenance, "activity", return_value={"status": status}):
+                with self.assertRaisesRegex(RuntimeError, "before recovery"):
+                    with renorm_maintenance.locked(self.app):
+                        self.fail("recovery proceeded without idle evidence")
+            self.assertTrue(installer.transaction_pending(self.app))
+            self.assertTrue(self.app.RUNTIME_DATA.exists())
         # The common maintenance lock settles the proven rollback.
-        with renorm_maintenance.exclusive(self.app):
-            installer.recover(self.app)
+        with renorm_maintenance.locked(self.app):
+            pass
         self.assertFalse(renorm_config.config_path(self.app).exists())
         self.assertFalse(renorm_private.record_path(self.app).exists())
         self.assertFalse(self.app.RUNTIME_DATA.exists())

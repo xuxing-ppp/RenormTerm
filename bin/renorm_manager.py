@@ -102,14 +102,16 @@ def _status_results(status):
             "status": item.get("status"),
             "alternative": item.get("alternative"),
         }
-        for item in status.get("tools") or ()
+        for item in [*status.get("tools", ()), *status.get("mason", {}).get("required_detail", ())]
     }
 
 
 def _availability_from_status(app, config, status):
     catalog = renorm_config.Catalog(app.ROOT)
+    results = _status_results(status)
+    renorm_validation.check_mason_runtimes(catalog, results)
     features, components, unavailable = renorm_validation.feature_status(
-        catalog, config, _status_results(status), platform_name(app))
+        catalog, config, results, platform_name(app))
     return {"features": features, "components": components, "unavailable": unavailable}
 
 
@@ -346,21 +348,10 @@ def config_plan(app, config, *, base_snapshot=_CURRENT_SNAPSHOT):
     """
     catalog = renorm_config.Catalog(app.ROOT)
     normalized = catalog.normalized(config)
-    if base_snapshot is _CURRENT_SNAPSHOT:
-        base = renorm_config.load(app, catalog)
-        snapshot = renorm_config.snapshot(app)
-    else:
-        snapshot = base_snapshot
-        if snapshot_digest(renorm_config.snapshot(app)) != snapshot_digest(snapshot):
-            raise ConfigChanged("Configuration changed in another session.")
-        if snapshot is None:
-            base = None
-        else:
-            try:
-                data = json.loads(snapshot.decode("utf-8"))
-            except (UnicodeError, ValueError) as error:
-                raise RuntimeError(f"Invalid Manager configuration snapshot: {error}") from error
-            base = catalog.normalized(data)
+    snapshot = renorm_config.snapshot(app)
+    if base_snapshot is not _CURRENT_SNAPSHOT and snapshot != base_snapshot:
+        raise ConfigChanged("Configuration changed in another session.")
+    base = catalog.normalized(json.loads(snapshot)) if snapshot is not None else None
     base_digest = snapshot_digest(snapshot)
     python = _config_python(app, base, normalized)
     changes = _config_changes(catalog, base, normalized)
@@ -615,15 +606,12 @@ APPLY_STAGING = "Staging and verifying the runtime…"
 APPLY_MILESTONES = frozenset((APPLY_CHECKING, APPLY_INSTALLING, APPLY_STAGING))
 
 
-def save_configuration(app, config, *, dry_run=False):
+def save_configuration(app, config, *, dry_run=False, base_snapshot=_CURRENT_SNAPSHOT):
     """Unified CLI/Manager pure configuration save using the reviewed core."""
     catalog = renorm_config.Catalog(app.ROOT)
     normalized = catalog.normalized(config)
-    plan = config_plan(app, normalized)
-    plan.update({
-        "config": normalized,
-        "base": snapshot_digest(renorm_config.snapshot(app)),
-    })
+    plan = config_plan(app, normalized, base_snapshot=base_snapshot)
+    plan["config"] = normalized
     return apply_config_plan(app, plan, dry_run)
 
 

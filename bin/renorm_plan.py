@@ -20,7 +20,6 @@ import renorm_private
 import renorm_validation
 
 PLAN_FILE = "execution-plan.json"
-COMMANDS_DIR = "plan-commands"
 FIELDS = frozenset((
     "schema", "platform", "tools", "commands", "aliases", "features",
     "components", "configured_features", "configured_components", "reasons",
@@ -36,7 +35,7 @@ def plan_path(app):
 
 
 def commands_dir(app):
-    return Path(app.STATE) / COMMANDS_DIR
+    return Path(app.STATE) / renorm_deps.COMMANDS_DIR
 
 
 def _incompatible(path, error):
@@ -110,7 +109,7 @@ def validate_plan(value, path, directory):
         if tool["available"]:
             command = value["commands"].get(name)
             _validate_entry(command, name, directory, path)
-            if Path(tool["command"]) != directory / name:
+            if Path(tool["command"]) != directory / name or command["target"] != tool["target"]:
                 raise _incompatible(path, f"tool command mismatch for {name}")
         elif name in value["commands"]:
             raise _incompatible(path, f"unavailable tool has a command: {name}")
@@ -146,11 +145,15 @@ def load_plan(app):
     value = _read_json(path)
     if value is None:
         return None
-    return validate_plan(value, path, commands_dir(app))
+    plan = validate_plan(value, path, commands_dir(app))
+    if plan["platform"] != ("darwin" if app.host.DARWIN else "linux"):
+        raise _incompatible(path, "plan belongs to another platform")
+    return plan
 
 
 def generate(app, *, recheck=False):
     """Compute a fresh plan from current facts without writing any state."""
+    renorm_deps.require_current_schema(app)
     catalog = renorm_config.Catalog(app.ROOT)
     config, _source = renorm_config.load_or_default(app, catalog, "darwin" if app.host.DARWIN else "linux")
     platform = "darwin" if app.host.DARWIN else "linux"
@@ -162,38 +165,18 @@ def generate(app, *, recheck=False):
     reasons = {}
     names = sorted(renorm_deps.platform_tools(catalog.tool_names()))
     with deps.observation():
-        decisions = {}
-        for name in names:
+        decisions = {name: deps.resolve(name, config, probe=True, recheck=recheck)
+                     for name in names}
+        results = {
+            name: {"ok": decision["status"] == "compatible" and decision.get("target") is not None,
+                   "error": decision.get("error") or ""}
+            for name, decision in decisions.items()
+        }
+        renorm_validation.check_mason_runtimes(catalog, results)
+        for name, decision in decisions.items():
             provider = deps.configured_policy(config, name)
-            decision = deps.resolve(name, config, probe=True, recheck=recheck)
-            decisions[name] = (provider, decision)
-        available = {}
-        for name in names:
-            provider, decision = decisions[name]
-            target = decision.get("target")
-            if decision.get("status") == "compatible" and target is not None:
-                available[name] = (provider, decision, Path(target))
-            else:
-                available[name] = None
-        # A Mason tool is usable only when its declared runtime prerequisites
-        # are usable in this same plan.
-        for name in sorted(deps.mason):
-            item = available.get(name)
-            if item is None:
-                continue
-            missing = [runtime for runtime in deps.mason[name].get("runtime", ())
-                       if runtime in available and available[runtime] is None]
-            if missing:
-                available[name] = None
-                provider, decision, _target = item
-                decisions[name] = (provider, dict(
-                    decision, status="incompatible", target=None,
-                    error="Mason runtime prerequisite is unavailable: " + ", ".join(missing)))
-        for name in names:
-            provider, decision = decisions[name]
-            item = available[name]
-            if item is None:
-                error = decision.get("error") or "configured Provider is unavailable"
+            if not results[name]["ok"]:
+                error = results[name]["error"] or "configured Provider is unavailable"
                 tools[name] = {
                     "available": False, "provider": provider,
                     "source": None, "backend": None, "target": None,
@@ -202,9 +185,8 @@ def generate(app, *, recheck=False):
                 }
                 reasons[name] = str(error)
                 continue
-            provider, decision, target = item
+            target = Path(decision["target"])
             target_text = str(target.absolute())
-            result = decision.get("result") or {}
             try:
                 origin = deps.origin(name, target)
                 backend = deps.backend(name, target, origin)
@@ -241,8 +223,6 @@ def generate(app, *, recheck=False):
                 "command": str(entry), "aliases": tool_aliases,
                 "error": "", "identity": identity,
             }
-    results = {name: {"ok": bool(tool["available"]), "error": tool["error"]}
-               for name, tool in tools.items()}
     features, components, _unavailable = renorm_validation.feature_status(
         catalog, config, results, platform)
     plan = {
@@ -333,9 +313,18 @@ def ensure(app, *, command=None, recheck=False):
             raise PlanError(
                 "Protected RenormTerm runtimes are active but the global execution "
                 "plan is missing; close all protected runtimes before starting another")
-        return plan
-    plan = generate(app, recheck=recheck)
-    materialize(app, plan)
+    else:
+        plan = generate(app, recheck=recheck)
+    if command:
+        required = ({"nvim"} if command == "browse" else
+                    renorm_deps.platform_tools(renorm_config.Catalog(app.ROOT).core))
+        missing = [f"{name}: {plan['reasons'].get(name) or 'missing from plan'}"
+                   for name in sorted(required)
+                   if not plan["tools"].get(name, {}).get("available")]
+        if missing:
+            raise PlanError("Unavailable dependencies: " + "; ".join(missing))
+    if status == renorm_activity.INACTIVE:
+        materialize(app, plan)
     return plan
 
 

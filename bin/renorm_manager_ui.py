@@ -84,11 +84,6 @@ class ManagerUI:
 
     # -- lifecycle and configuration --------------------------------------
 
-    def _read_config(self):
-        config, source = renorm_config.load_or_default(
-            self.app, self.catalog, self.platform)
-        return config, source, renorm_config.snapshot(self.app)
-
     def _adopt_config(self, config, source, snapshot):
         self.base_config = config
         self.config_source = source
@@ -98,7 +93,7 @@ class ManagerUI:
 
     def _load_initial_config(self):
         try:
-            self._adopt_config(*self._read_config())
+            self._adopt_config(*renorm_config.load_snapshot(self.app, self.catalog))
         except (OSError, RuntimeError, ValueError) as error:
             self.base_snapshot = None
             self.base_config = None
@@ -116,12 +111,13 @@ class ManagerUI:
         staged = (json.loads(json.dumps(self.stage))
                   if keep_stage and self.stage is not None else None)
         try:
-            loaded = self._read_config()
+            loaded = renorm_config.load_snapshot(self.app, self.catalog)
         except (OSError, RuntimeError, ValueError) as error:
             self.config_error = str(error)
             return False
+        unchanged = loaded[2] == self.base_snapshot
         self._adopt_config(*loaded)
-        if staged is not None:
+        if unchanged and staged is not None:
             self.stage = staged
         self.config_conflict = False
         self.review = None
@@ -468,7 +464,7 @@ class ManagerUI:
                     available = bool((availability["components"].get(identifier) or {}).get(role))
                     right = "Available" if available else "Unavailable"
                 else:
-                    right = "Available" if value else "Off"
+                    right = "Not checked" if value else "Off"
                 entries.append({
                     "kind": "row", "id": f"component:{identifier}:{role}",
                     "payload": {"kind": "component", "id": identifier, "role": role},
@@ -490,7 +486,7 @@ class ManagerUI:
                     available = bool(availability["features"].get(identifier))
                     right = "Available" if available else "Unavailable"
                 else:
-                    right = "Available" if value else "Off"
+                    right = "Not checked" if value else "Off"
                 entries.append({
                     "kind": "row", "id": "feature:" + identifier,
                     "payload": {"kind": "feature", "id": identifier},
@@ -1246,20 +1242,13 @@ class ManagerUI:
     def _reload_action(self):
         self._cleanup_upgrade()
         self.review = None
-        try:
-            disk_snapshot = renorm_config.snapshot(self.app)
-        except (OSError, RuntimeError, ValueError) as error:
-            self.config_error = str(error)
-            self._set_notice("Configuration reload failed: " + str(error), "warning")
-            return
-        unchanged = (renorm_manager.snapshot_digest(disk_snapshot)
-                     == renorm_manager.snapshot_digest(self.base_snapshot))
+        previous = self.base_snapshot
         had_draft = self._dirty() or self.config_conflict
-        if not self._reload_config(keep_stage=unchanged):
+        if not self._reload_config(keep_stage=True):
             self._set_notice("Configuration reload failed: " + self.config_error,
                              "warning")
             return
-        if unchanged:
+        if previous == self.base_snapshot:
             self._set_notice("Reloaded configuration and dependency state")
         elif had_draft:
             self._set_notice("Reloaded configuration from disk; staged changes discarded")

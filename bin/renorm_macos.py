@@ -15,7 +15,7 @@ import time
 import renorm_activity
 import renorm_managed
 import renorm_process as process_state
-from renorm_manage import Manager, command, dependency_preflight
+from renorm_manage import Manager, command
 
 
 SHELL_ENV = ("PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "CONDA_SHLVL",
@@ -101,15 +101,9 @@ class DarwinManager(Manager):
         finally:
             os.close(fd)
 
-    def _prepare_ui(self, name, prepared=False):
+    def _prepare_ui(self, name):
         self.created = False
         with self.startup_lock(name):
-            if not prepared:
-                try:
-                    self.validation = dependency_preflight(self.app, "workspace",
-                                                           recover=False)
-                except (OSError, RuntimeError, sp.SubprocessError) as error:
-                    return error
             with self.locked() as data:
                 record = data["workspaces"][name]
                 if record.get("operation"):
