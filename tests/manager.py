@@ -544,6 +544,38 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(renorm_private.health(self.app, "typst")["status"],
                          renorm_private.HEALTHY)
 
+    def test_manager_packages_ignores_unknown_mason_residual(self):
+        self.seed_release("typst")
+        residual = self.app.RUNTIME_DATA / "mason/packages/ghost-tool"
+        residual.mkdir(parents=True)
+        (residual / "ghost-tool").write_text("#!/bin/sh\nexit 0\n")
+        (residual / "ghost-tool").chmod(0o755)
+        (residual / "mason-receipt.json").write_text(json.dumps({
+            "source": {"id": "pkg:github/example/ghost-tool@1.0"}}))
+        called = []
+
+        def responder(name, policy):
+            called.append(name)
+            return decision(name, policy, "uninstalled")
+
+        with patch.object(
+                renorm_deps.Dependencies, "resolve", autospec=True,
+                side_effect=lambda deps, name, config=None, *, policy=None,
+                probe=True, recheck=False, exclude=None: responder(
+                    name, policy or deps.configured_policy(config, name))):
+            ui = renorm_manager_ui.ManagerUI(self.app)
+            ui.page = "packages"
+            entries = ui._package_entries()
+            detail = ui._package_detail_entries("typst")
+        text = "\n".join(entry.get("text", "") + entry.get("label", "")
+                         for entry in entries)
+        self.assertNotIn("Package inventory unavailable", text)
+        self.assertTrue(any(entry.get("id") == "package:typst" for entry in entries))
+        self.assertFalse(any("ghost-tool" in str(entry) for entry in entries))
+        self.assertNotIn("ghost-tool", called)
+        self.assertIn("typst", called)
+        self.assertTrue(any("Provider" in entry.get("text", "") for entry in detail))
+
     def test_manager_clean_review_removes_selected_resources_and_refreshes(self):
         cache = self.base / "cache/renormterm/nvim"
         cache.mkdir(parents=True)

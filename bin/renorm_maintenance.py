@@ -375,7 +375,8 @@ def _inventory(context, base_config, *, names=None):
     staged_required = {name for name in staged_required if name in supported_names}
     private_tools = deps.private_tools(with_size=True)
     mason_packages = deps.mason_receipts(with_size=True)
-    unknown_mason = set(deps.mason_unknown())
+    supported_catalog = ((set(catalog.tool_names()) | set(catalog.mason))
+                         & supported_names)
 
     def shared_bundle(name):
         bundle = (deps.records.get("files") or {}).get(name) or {}
@@ -429,14 +430,15 @@ def _inventory(context, base_config, *, names=None):
         records[name] = record
         return record
 
-    catalog_names = (set(catalog.tool_names()) | set(catalog.mason)) & supported_names
+    catalog_names = sorted(supported_catalog)
     if names is not None:
-        catalog_names &= names
-    observed_names = (set(private_tools) | set(mason_packages) | unknown_mason
-                      | set(shared_records))
+        catalog_names = [name for name in catalog_names if name in names]
+    observed_names = ((set(private_tools) | set(mason_packages) | set(shared_records))
+                      & supported_catalog)
     if names is not None:
         observed_names &= names
-    observation = deps.inventory(sorted(catalog_names | observed_names), probe=context.probe)
+    observation = deps.inventory(sorted(set(catalog_names) | observed_names),
+                                 probe=context.probe)
 
     def add_candidate(record, item, *, size=None, installation=None):
         path = Path(item["path"])
@@ -496,7 +498,7 @@ def _inventory(context, base_config, *, names=None):
             return
         record["candidates"].append(candidate)
 
-    for name in sorted(catalog_names | observed_names):
+    for name in sorted(set(catalog_names) | observed_names):
         record = ensure(name)
         sizes = {}
         if name in private_tools:
@@ -507,19 +509,8 @@ def _inventory(context, base_config, *, names=None):
             sizes["shared"] = shared_records[name].get("size")
         entries = (observation.get(name) or {}).get("candidates") or []
         for item in entries:
-            backend = item["backend"]
             add_candidate(record, item, size=sizes.get(
                 "private" if item["source"] == "private" else "shared"))
-        if name in unknown_mason:
-            directory = runtime / "mason/packages" / name
-            record["candidates"].append({
-                "source": "private", "backend": "Mason", "ownership": "unknown",
-                "installation": str(directory), "version": "unverified",
-                "path": str(directory), "ready": False,
-                "evidence": True, "unverified": True,
-                "size": deps.observed_size(directory),
-                "error": "Mason package entry is unverified",
-            })
 
     for record in records.values():
         name = record["name"]
@@ -538,8 +529,6 @@ def _inventory(context, base_config, *, names=None):
             or (provider == "shared" and item["source"] in ("shared", "system"))
         ]
         provider_status = resolution["status"]
-        if name in unknown_mason and provider_status == "uninstalled":
-            provider_status = "not-checked"
         record["provider_status"] = provider_status
 
         display = None

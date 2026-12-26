@@ -313,6 +313,54 @@ class CleanTests(unittest.TestCase):
             self.assertEqual(config_path.read_bytes(), config_before)
             self.assertFalse((self.app.STATE / "clean-journal.json").exists())
 
+    def test_inventory_ignores_unknown_mason_residual_and_clean_preserves_private_package(self):
+        private = self.seed_release("typst")
+        residual = self.app.RUNTIME_DATA / "mason/packages/ghost-tool"
+        write_file(residual / "ghost-tool", "#!/bin/sh\nexit 0\n").chmod(0o755)
+        write_file(residual / "mason-receipt.json", json.dumps({
+            "source": {"id": "pkg:github/example/ghost-tool@1.0"}}))
+        called = []
+        config = renorm_config.Catalog(ROOT).default_config()
+
+        def resolve(deps, name, config=None, *, policy=None, probe=True,
+                    recheck=False, exclude=None):
+            provider = policy or deps.configured_policy(config, name)
+            called.append(name)
+            return {
+                "name": name, "provider": provider, "target": None,
+                "result": None, "status": "uninstalled",
+                "error": f"{name} unavailable", "installable": False,
+                "candidates": [], "alternative": None,
+            }
+
+        with patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
+                          side_effect=resolve):
+            report = renorm_manager.inventory(self.app, config)
+        self.assertIn("typst", called)
+        self.assertIn("rg", called)
+        self.assertNotIn("ghost-tool", called)
+        self.assertIn("typst", report["by_name"])
+        self.assertNotIn("ghost-tool", report["by_name"])
+        record = report["by_name"]["typst"]
+        self.assertEqual(record["provider"],
+                         config["dependencies"]["providers"]["typst"])
+        self.assertEqual(record["policy"]["configured"], record["provider"])
+        self.assertIsInstance(record["status"], str)
+
+        with patch.object(renorm_deps.Dependencies, "resolve",
+                          side_effect=AssertionError("Clean resolved a Provider")):
+            plan = maintenance.plan_clean(self.app)
+        residuals = {item["name"]: item for item in plan["items"]
+                     if item["group"] == "residual"}
+        self.assertIn("ghost-tool", residuals)
+        self.assertNotIn("typst", residuals)
+        selected = maintenance.select_clean(plan, [str(residual)])
+        maintenance.apply_clean(self.app, selected)
+        self.assertFalse(residual.exists())
+        self.assertTrue(private.is_dir())
+        self.assertEqual(renorm_private.health(self.app, "typst")["status"],
+                         renorm_private.HEALTHY)
+
     def test_clean_blocks_active_or_unknown_work_before_touching_resources(self):
         cache = write_file(self.app.CACHE / "nvim/cache", "cache").parent
         residual = write_file(
