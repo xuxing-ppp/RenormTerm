@@ -84,14 +84,21 @@ class ManagerUI:
 
     # -- lifecycle and configuration --------------------------------------
 
+    def _read_config(self):
+        config, source = renorm_config.load_or_default(
+            self.app, self.catalog, self.platform)
+        return config, source, renorm_config.snapshot(self.app)
+
+    def _adopt_config(self, config, source, snapshot):
+        self.base_config = config
+        self.config_source = source
+        self.base_snapshot = snapshot
+        self.stage = json.loads(json.dumps(config))
+        self.config_error = None
+
     def _load_initial_config(self):
         try:
-            config, self.config_source = renorm_config.load_or_default(
-                self.app, self.catalog, self.platform)
-            self.base_snapshot = renorm_config.snapshot(self.app)
-            self.base_config = config
-            self.stage = json.loads(json.dumps(config))
-            self.config_error = None
+            self._adopt_config(*self._read_config())
         except (OSError, RuntimeError, ValueError) as error:
             self.base_snapshot = None
             self.base_config = None
@@ -108,11 +115,18 @@ class ManagerUI:
     def _reload_config(self, keep_stage=False):
         staged = (json.loads(json.dumps(self.stage))
                   if keep_stage and self.stage is not None else None)
-        self._load_initial_config()
-        if self.config_error is None and staged is not None:
+        try:
+            loaded = self._read_config()
+        except (OSError, RuntimeError, ValueError) as error:
+            self.config_error = str(error)
+            return False
+        self._adopt_config(*loaded)
+        if staged is not None:
             self.stage = staged
         self.config_conflict = False
+        self.review = None
         self._invalidate()
+        return True
 
     def _invalidate(self):
         self._status_cache.clear()
@@ -1231,13 +1245,26 @@ class ManagerUI:
 
     def _reload_action(self):
         self._cleanup_upgrade()
-        if self.config_conflict and self._dirty():
-            self._reload_config()
-            self._set_notice("Reloaded configuration from disk; staged changes discarded")
+        self.review = None
+        try:
+            disk_snapshot = renorm_config.snapshot(self.app)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.config_error = str(error)
+            self._set_notice("Configuration reload failed: " + str(error), "warning")
             return
-        self._invalidate()
-        self._reload_config(keep_stage=True)
-        self._set_notice("Reloaded configuration and dependency state")
+        unchanged = (renorm_manager.snapshot_digest(disk_snapshot)
+                     == renorm_manager.snapshot_digest(self.base_snapshot))
+        had_draft = self._dirty() or self.config_conflict
+        if not self._reload_config(keep_stage=unchanged):
+            self._set_notice("Configuration reload failed: " + self.config_error,
+                             "warning")
+            return
+        if unchanged:
+            self._set_notice("Reloaded configuration and dependency state")
+        elif had_draft:
+            self._set_notice("Reloaded configuration from disk; staged changes discarded")
+        else:
+            self._set_notice("Reloaded configuration and dependency state")
 
     def _quit_flow(self):
         if self._dirty():

@@ -657,6 +657,94 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(second.base_config, saved)
         self.assertEqual(second.base_snapshot, renorm_config.snapshot(self.app))
 
+    def test_reload_action_preserves_draft_when_disk_snapshot_unchanged(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        features = list(self.catalog.features)
+        ui._toggle_feature(features[0])
+        draft = json.loads(json.dumps(ui.stage))
+        base_snapshot = ui.base_snapshot
+        ui._reload_action()
+        self.assertEqual(ui.base_config, self.config)
+        self.assertEqual(ui.base_snapshot, base_snapshot)
+        self.assertEqual(ui.stage, draft)
+        self.assertIsNone(ui.config_error)
+        self.assertFalse(ui.config_conflict)
+        self.assertTrue(ui._dirty())
+        self.assertEqual(renorm_config.load(self.app, self.catalog), self.config)
+
+    def test_reload_action_discards_draft_after_other_manager_save(self):
+        first = renorm_manager_ui.ManagerUI(self.app)
+        second = renorm_manager_ui.ManagerUI(self.app)
+        features = list(self.catalog.features)
+        second._toggle_feature(features[1])
+        first._toggle_feature(features[0])
+        first._start_config_review()
+        with patch.object(first, "_run_plan", side_effect=self.apply_reviewed_config):
+            first._apply_review()
+        saved = renorm_config.load(self.app, self.catalog)
+        self.assertNotEqual(second.stage, saved)
+        second._reload_action()
+        self.assertEqual(second.base_config, saved)
+        self.assertEqual(second.base_snapshot, renorm_config.snapshot(self.app))
+        self.assertEqual(second.stage, saved)
+        self.assertIsNone(second.config_error)
+        self.assertFalse(second.config_conflict)
+        self.assertFalse(second._dirty())
+        self.assertIsNone(second.review)
+        self.assertIn("discarded", second.notice)
+        # The refreshed Manager reviews and saves against the new snapshot.
+        second._toggle_feature(features[1])
+        second._start_config_review()
+        self.assertEqual(second.mode, "review")
+        with patch.object(second, "_run_plan", side_effect=self.apply_reviewed_config):
+            second._apply_review()
+        final = renorm_config.load(self.app, self.catalog)
+        self.assertEqual(final["features"][features[0]], saved["features"][features[0]])
+        self.assertEqual(final["features"][features[1]],
+                         not saved["features"][features[1]])
+        self.assertEqual(second.base_config, final)
+        self.assertEqual(second.base_snapshot, renorm_config.snapshot(self.app))
+        self.assertEqual(second.stage, final)
+
+    def test_reload_action_failure_preserves_state_and_recovers(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        features = list(self.catalog.features)
+        ui._toggle_feature(features[0])
+        draft = json.loads(json.dumps(ui.stage))
+        base_snapshot = ui.base_snapshot
+        config_file = renorm_config.config_path(self.app)
+        broken = b"{not valid json\n"
+        config_file.write_bytes(broken)
+        ui._reload_action()
+        self.assertTrue(ui.config_error)
+        self.assertIn("incompatible", ui.config_error)
+        self.assertIn("reload failed", ui.notice)
+        self.assertEqual(ui.notice_role, "warning")
+        self.assertEqual(ui.base_config, self.config)
+        self.assertEqual(ui.base_snapshot, base_snapshot)
+        self.assertEqual(ui.stage, draft)
+        self.assertIsNone(ui.review)
+        self.assertEqual(config_file.read_bytes(), broken)
+        # A failed snapshot read also keeps the last authoritative state.
+        with patch.object(renorm_config, "snapshot",
+                          side_effect=OSError("permission denied")):
+            ui._reload_action()
+        self.assertIn("permission denied", ui.config_error)
+        self.assertEqual(ui.base_snapshot, base_snapshot)
+        self.assertEqual(ui.stage, draft)
+        config_file.write_bytes(base_snapshot)
+        ui._reload_action()
+        self.assertIsNone(ui.config_error)
+        self.assertEqual(ui.base_snapshot, base_snapshot)
+        self.assertEqual(ui.stage, draft)
+        self.assertNotIn("reload failed", ui.notice)
+        self.assertTrue(ui._dirty())
+        with patch.object(ui, "_run_plan", side_effect=self.apply_reviewed_config):
+            ui._start_config_review()
+            ui._apply_review()
+        saved = renorm_config.load(self.app, self.catalog)
+        self.assertNotEqual(saved["features"][features[0]], self.config["features"][features[0]])
+
     def test_manager_exits_after_successful_upgrade_and_cleans_temporary_resources(self):
         ui = renorm_manager_ui.ManagerUI(self.app)
         temporary, prepared = self.prepare_upgrade_stub("upgrade-success")
