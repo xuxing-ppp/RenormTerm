@@ -3,8 +3,9 @@
 [Back to README](../README.md)
 
 Run commands from the checkout. Use Python 3.11+ with `tarfile` extraction
-filters. [CI](../.github/workflows/platform.yml) runs the dependency, project
-unit and platform contract tests on Ubuntu x86-64 and Apple Silicon macOS.
+filters. [CI](../.github/workflows/platform.yml) runs the configuration-v3,
+private-records, project unit and platform contract tests on Ubuntu x86-64 and
+Apple Silicon macOS.
 Python 3.12 is the recommended development interpreter.
 
 ```bash
