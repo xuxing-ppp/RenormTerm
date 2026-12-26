@@ -124,8 +124,10 @@ assert termios.tcgetattr(0) == previous
             env.pop("RENORM_CACHE", None)
             result = subprocess.run([launcher, "--version"], env=env,
                                     capture_output=True, text=True, check=True)
+            cache = Path(folder) / "cache/renormterm/lua-language-server"
             self.assertEqual(result.stdout.splitlines(), [
-                "--logpath=" + str(Path(folder) / "cache/renormterm/lua-language-server"),
+                "--logpath=" + str(cache),
+                "--metapath=" + str(cache / "meta"),
                 "--version",
             ])
 
