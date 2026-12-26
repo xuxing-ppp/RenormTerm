@@ -1645,17 +1645,42 @@ def _safe_path_under(root, parts):
     return root.joinpath(*parts)
 
 
+def _links_into(root, package, previous):
+    root = Path(root)
+    if not _lexists(root):
+        return []
+    if root.is_symlink() or not root.is_dir():
+        raise InstallError(f"Unsafe Mason link directory: {root}")
+    targets = (Path(os.path.abspath(package)), Path(os.path.abspath(previous)))
+    result = []
+    for directory, _folders, names in os.walk(root, followlinks=False):
+        for name in sorted(names):
+            link = Path(directory) / name
+            if not link.is_symlink():
+                continue
+            try:
+                target = Path(os.path.abspath(link.parent / os.readlink(link)))
+            except OSError:
+                continue
+            if any(target == item or target.is_relative_to(item) for item in targets):
+                result.append(link)
+    return result
+
+
 def _remove_stage_package(app, stage, name, backend, deps):
     path = _dedicated_path(stage, name, backend)
     if backend == renorm_private.BACKEND_MASON:
         bin_dir = _safe_path_under(stage, ("mason", "bin"))
         package = path
+        previous = Path(app.RUNTIME_DATA) / "mason/packages" / name
         if _lexists(bin_dir):
-            for link in deps._mason_bin_links(
-                    bin_dir, package, Path(app.RUNTIME_DATA) / "mason/packages" / name):
+            for link in deps._mason_bin_links(bin_dir, package, previous):
                 if link.parent != bin_dir or not link.is_symlink():
                     raise InstallError(f"Unsafe Mason bin link: {link}")
                 link.unlink()
+        share_root = _safe_path_under(stage, ("mason", "share"))
+        for link in _links_into(share_root, package, previous):
+            link.unlink()
         staging = _safe_path_under(stage, ("mason", "staging", name))
         if _lexists(staging):
             shutil.rmtree(staging)

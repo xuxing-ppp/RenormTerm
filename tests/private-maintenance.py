@@ -626,9 +626,13 @@ class PackageOperationTests(unittest.TestCase):
         self.assertTrue(entry.is_file())
         self.assertTrue(entry.is_symlink())
         self.assertEqual(renorm_config.snapshot(self.app), config_before)
-        # Broken recorded content is Repair-only; replacement removes extra files.
+        # Broken recorded content is Repair-only; replacement removes extra files
+        # and Mason share links that point into the replaced package.
         (package / "extra").write_text("extra")
         (package / self.catalog.mason[name]["executable"]).write_text("#!/bin/sh\nexit 1\n")
+        share = self.app.RUNTIME_DATA / "mason/share/mason-schemas/lsp" / (name + ".json")
+        share.parent.mkdir(parents=True)
+        share.symlink_to(f"../../../packages/{name}/mason-schemas/lsp.json")
         blocked = self.install_plan([name])
         self.assertTrue(blocked["blockers"])
         repair = self.repair_plan([name])
@@ -637,12 +641,16 @@ class PackageOperationTests(unittest.TestCase):
         self.assertEqual(renorm_private.health(self.app, name)["status"],
                          renorm_private.HEALTHY)
         self.assertFalse((package / "extra").exists())
-        # Uninstall removes package directory, bin entry and record without cascade.
+        self.assertFalse(share.is_symlink())
+        # Uninstall removes package directory, bin entry, share links and record
+        # without cascade.
+        share.symlink_to(f"../../../packages/{name}/mason-schemas/lsp.json")
         uninstall = self.uninstall_plan(name)
         self.assertEqual(uninstall["blockers"], [])
         self.apply(uninstall)
         self.assertFalse(package.exists())
         self.assertFalse(entry.exists() or entry.is_symlink())
+        self.assertFalse(share.is_symlink())
         self.assertFalse(renorm_private.has_record(self.app, name))
         self.assertEqual(renorm_config.snapshot(self.app), config_before)
 
