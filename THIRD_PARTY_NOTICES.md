@@ -19,6 +19,23 @@ its starter, kickstart.nvim, and Zellij examples. The Neovim configuration
 uses lazy.nvim's public setup API. The popup uses `zellij-tile`, which is
 compiled into the WASM and credited in its notices.
 
+## Vendored Unicode library
+
+Terminal Unicode grapheme segmentation and display widths are provided by the
+pure-Python `wcwidth` library vendored with its embedded data under
+`bin/vendor/`, with the fixed upstream artifact and license recorded in
+[the vendor notices](bin/vendor/README.md). Its files ship in release archives;
+nothing is downloaded or installed at build or run time.
+
+| Library | Version | Unicode data | Main upstream terms and source |
+| --- | --- | --- | --- |
+| wcwidth | 0.9.6 | 18.0.0 | MIT, copyright (c) 2014 Jeff Quast; includes the Markus Kuhn permissive notice. [Pure-Python wheel](https://pypi.org/project/wcwidth/0.9.6/) |
+
+Its license file is retained beside the source. The Unicode data tables are
+derived from the Unicode Character Database and distributed under the
+[Unicode License V3](bin/vendor/UNICODE-LICENSE.txt), copyright © 1991-2026
+Unicode, Inc., with the full notice in the vendor directory.
+
 ## Upstream release downloads
 
 The installer obtains these versioned artifacts directly from their upstreams
@@ -31,7 +48,7 @@ components under their own terms.
 | Tool | Pinned version | Main upstream terms and source |
 | --- | --- | --- |
 | Zellij | 0.46.1 | MIT. [License](https://github.com/zellij-org/zellij/blob/v0.46.1/LICENSE.md) |
-| TermPDF | 0.5.1-renorm.2 | MIT. [License](https://github.com/xuxing-ppp/TermPDF/blob/v0.5.1-renorm.2/LICENSE) |
+| TermPDF | 0.6.0 | MIT. [License](https://github.com/NiJingzhe/TermPDF/blob/v0.6.0/LICENSE) |
 | PDFium, from TermPDF | chromium/7789 | BSD-style with additional terms for included components. [Exact binary notices](deps/termpdf-PDFIUM-NOTICES.txt) · [Source release](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium/7789) |
 | Typst | 0.15.1 | Apache-2.0 with additional notices. [Source release](https://github.com/typst/typst/tree/v0.15.1) |
 | Pandoc | 3.14 | GPL-2.0-or-later with upstream exceptions. [Exact binary notices](deps/pandoc-NOTICES.txt) · [Source release](https://github.com/jgm/pandoc/tree/3.14) |
@@ -102,16 +119,16 @@ APT and Homebrew install separate packages. The OS release, repositories, and
 local tool selection determine the installed version. See
 [apt.txt](deps/apt.txt) and the actual Ubuntu package's
 `/usr/share/doc/<package>/copyright` for its full terms. The main licenses for
-Git, Neovim, ripgrep, fd, lazygit, GitHub CLI, curl, tmux,
-and utf8proc are GPL-2.0-only, Apache-2.0 with Vim terms, Unlicense OR MIT,
-MIT OR Apache-2.0, MIT, MIT, curl, ISC, and MIT with Unicode data
-terms respectively. [Ubuntu package catalog](https://packages.ubuntu.com/)
+Git, Neovim, ripgrep, fd, lazygit, GitHub CLI, curl, and tmux are GPL-2.0-only,
+Apache-2.0 with Vim terms, Unlicense OR MIT, MIT OR Apache-2.0, MIT, MIT, curl,
+and ISC respectively. [Ubuntu package catalog](https://packages.ubuntu.com/)
 The remaining package families include timg (GPL v2), Node.js (MIT plus
 third-party terms), npm (Artistic-2.0 plus additional terms), Ubuntu build tools
 (package-specific terms including GPL), GLib utilities (LGPL-2.1-or-later),
 systemd utilities (primarily LGPL-2.1-or-later, with file-level exceptions), and
 ChkTeX on Ubuntu or an existing MacTeX installation (GPL-2.0-or-later).
-The macOS installer can use Homebrew's [tmux formula](https://formulae.brew.sh/formula/tmux)
-and [utf8proc formula](https://formulae.brew.sh/formula/utf8proc). Python and
-platform tools are provided by the user's system. RenormTerm builds its own
-native macOS helper locally with Swift.
+The macOS installer can use Homebrew's
+[tmux formula](https://formulae.brew.sh/formula/tmux). Python and platform tools
+are provided by the user's system. RenormTerm builds its own native macOS helper
+locally with Swift. Unicode display data is bundled with the application and
+does not use a system package.

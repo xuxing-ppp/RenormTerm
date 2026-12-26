@@ -8,8 +8,7 @@ from pathlib import Path
 import tempfile
 
 POLICIES = ("shared", "private")
-CONFIG_VERSION = 2
-PRESETS = ("minimal", "recommended", "full", "custom")
+CONFIG_VERSION = 3
 ROLES = ("lsp", "formatter", "linter", "debugger", "compiler")
 
 
@@ -26,7 +25,8 @@ class Catalog:
     """Feature, language and preset metadata that references the existing manifests."""
 
     def __init__(self, root):
-        path = Path(root) / "deps/catalog.json"
+        self.root = Path(root)
+        path = self.root / "deps/catalog.json"
         data = json.loads(path.read_text())
         if data.get("version") != 1:
             raise RuntimeError(f"Unsupported feature catalog: {path}")
@@ -202,78 +202,166 @@ class Catalog:
                     pending.append(package)
         return result
 
+    def private_supported(self, name):
+        """Whether the Catalog and current host release manifests offer Private."""
+        if name in self.mason:
+            return True
+        if not hasattr(self, "_release_names"):
+            try:
+                import renorm_platform
+                items = json.loads(
+                    (self.root / "deps/tools.json").read_text()
+                ).get(renorm_platform.release_target(), [])
+                self._release_names = {
+                    item["name"] for item in items
+                    if isinstance(item, dict) and isinstance(item.get("name"), str)
+                }
+            except (OSError, ValueError, KeyError, RuntimeError):
+                self._release_names = set()
+        return name in self._release_names
+
+    def provider_supported(self, name, provider):
+        if provider == "shared":
+            return name in self.tool_names()
+        if provider == "private":
+            return name in self.tool_names() and self.private_supported(name)
+        return False
+
     def preset_config(self, name):
+        """Return a complete v3 configuration object; preset is not persisted."""
         if name not in self.presets:
             raise RuntimeError(f"Unknown installation preset: {name}")
+        return self.default_config()
+
+    def default_config(self):
+        """Complete in-memory v3 baseline with explicit Providers.
+
+        Provisioning uses :func:`initialize_providers` to choose Auto values
+        from observed compatibility; this baseline never supplies a Provider
+        to ordinary resolution.
+        """
+        tools = sorted(self.tool_names())
+        providers = {
+            name: ("private" if self.private_supported(name) else "shared")
+            for name in tools
+        }
         features = {identifier: True for identifier in self.features}
         languages = {
             identifier: {role: True for role in language.get("components", {})}
             for identifier, language in self.languages.items()
         }
-        return {"version": CONFIG_VERSION, "preset": name, "features": features,
-                "languages": languages, "dependencies": {"overrides": {}},
-                "python": {"mode": "auto", "path": None}}
+        return {
+            "version": CONFIG_VERSION,
+            "features": features,
+            "languages": languages,
+            "dependencies": {"providers": providers},
+            "python": {"mode": "auto", "path": None},
+        }
 
-    def default_config(self):
-        return self.preset_config("minimal")
-
-    def normalized(self, data, preset="custom"):
+    def normalized(self, data, preset=None):
+        """Strictly validate complete v3 configuration without filling gaps."""
         if not isinstance(data, dict):
             raise RuntimeError("Configuration must be a JSON object")
         if data.get("version") != CONFIG_VERSION:
             raise RuntimeError(
                 f"Unsupported configuration version: {data.get('version')!r}; "
                 "clean reinstall RenormTerm to use the current configuration format")
-        if "retain" in data:
-            raise RuntimeError("Retained packages were removed from the configuration format")
-        chosen = data.get("preset", preset)
-        if chosen not in PRESETS:
-            raise RuntimeError(f"Unknown preset: {chosen}")
+        required_fields = {"version", "features", "languages", "dependencies", "python"}
+        unknown_top = set(data) - required_fields
+        if unknown_top:
+            raise RuntimeError("Unsupported configuration fields: "
+                               + ", ".join(sorted(unknown_top)))
+        missing_top = required_fields - set(data)
+        if missing_top:
+            raise RuntimeError("Incomplete configuration; missing: "
+                               + ", ".join(sorted(missing_top)))
+        features_data = data["features"]
+        if not isinstance(features_data, dict):
+            raise RuntimeError("Feature configuration must be a JSON object")
+        unknown_features = set(features_data) - set(self.features)
+        if unknown_features:
+            raise RuntimeError("Unknown features: " + ", ".join(sorted(unknown_features)))
+        missing_features = set(self.features) - set(features_data)
+        if missing_features:
+            raise RuntimeError("Incomplete feature configuration; missing: "
+                               + ", ".join(sorted(missing_features)))
         features = {}
         for identifier in self.features:
-            value = data.get("features", {}).get(identifier, True)
+            value = features_data[identifier]
             if not isinstance(value, bool):
                 raise RuntimeError(f"Feature {identifier} must be enabled or disabled")
             features[identifier] = value
+        languages_data = data["languages"]
+        if not isinstance(languages_data, dict):
+            raise RuntimeError("Language configuration must be a JSON object")
+        unknown_languages = set(languages_data) - set(self.languages)
+        if unknown_languages:
+            raise RuntimeError("Unknown languages: " + ", ".join(sorted(unknown_languages)))
+        missing_languages = set(self.languages) - set(languages_data)
+        if missing_languages:
+            raise RuntimeError("Incomplete language configuration; missing: "
+                               + ", ".join(sorted(missing_languages)))
         languages = {}
         for identifier, language in self.languages.items():
-            values = data.get("languages", {}).get(identifier, {})
+            values = languages_data[identifier]
             if not isinstance(values, dict):
                 raise RuntimeError(f"Language {identifier} configuration is invalid")
+            roles = set(language.get("components", {}))
+            unknown_roles = set(values) - roles
+            if unknown_roles:
+                raise RuntimeError(f"Unknown components for {identifier}: "
+                                   + ", ".join(sorted(unknown_roles)))
+            missing_roles = roles - set(values)
+            if missing_roles:
+                raise RuntimeError(f"Incomplete components for {identifier}; missing: "
+                                   + ", ".join(sorted(missing_roles)))
             languages[identifier] = {}
             for role in language.get("components", {}):
-                value = values.get(role, True)
+                value = values[role]
                 if not isinstance(value, bool):
                     raise RuntimeError(f"Language component {identifier}.{role} is invalid")
                 languages[identifier][role] = value
-        dependencies = data.get("dependencies", {})
-        unknown_fields = set(dependencies) - {"overrides"}
-        if unknown_fields:
-            raise RuntimeError("Unsupported dependency configuration: "
-                               + ", ".join(sorted(unknown_fields)))
-        overrides = dependencies.get("overrides", {})
-        if not isinstance(overrides, dict):
-            raise RuntimeError("Dependency overrides must be a JSON object")
-        known = self.tool_names() | set(self.mason)
-        for name, policy in overrides.items():
-            if name not in known:
-                raise RuntimeError(f"Unknown dependency override: {name}")
+        dependencies = data["dependencies"]
+        if not isinstance(dependencies, dict):
+            raise RuntimeError("Dependency configuration must be a JSON object")
+        if set(dependencies) != {"providers"}:
+            raise RuntimeError("Dependency configuration must contain only explicit providers")
+        providers = dependencies["providers"]
+        if not isinstance(providers, dict):
+            raise RuntimeError("Dependency providers must be a JSON object")
+        known = self.tool_names()
+        unknown_dependencies = set(providers) - known
+        if unknown_dependencies:
+            raise RuntimeError("Unknown dependencies: "
+                               + ", ".join(sorted(unknown_dependencies)))
+        missing_providers = known - set(providers)
+        if missing_providers:
+            raise RuntimeError("Missing explicit Provider for: "
+                               + ", ".join(sorted(missing_providers)))
+        normalized_providers = {}
+        for name, policy in providers.items():
             if policy not in POLICIES:
-                raise RuntimeError(f"Unknown policy for {name}: {policy}")
-        selected_python = data.get("python", {})
+                raise RuntimeError(f"Unknown Provider for {name}: {policy!r}")
+            if policy == "private" and not self.private_supported(name):
+                raise RuntimeError(f"{name}: the private Provider is not supported")
+            normalized_providers[name] = policy
+        selected_python = data["python"]
         if not isinstance(selected_python, dict):
             raise RuntimeError("Python runtime selection must be a JSON object")
-        python_mode = selected_python.get("mode", "auto")
+        if set(selected_python) != {"mode", "path"}:
+            raise RuntimeError("Python runtime selection must contain mode and path only")
+        python_mode = selected_python.get("mode")
         if python_mode not in ("auto", "explicit"):
-            raise RuntimeError(f"Unknown Python runtime mode: {python_mode}")
+            raise RuntimeError(f"Unknown Python runtime mode: {python_mode!r}")
         python_path = selected_python.get("path")
         if python_mode == "explicit":
             if not isinstance(python_path, str) or not Path(python_path).is_absolute():
                 raise RuntimeError("An explicit Python runtime requires an absolute path")
-        else:
-            python_path = None
-        return {"version": CONFIG_VERSION, "preset": chosen, "features": features,
-                "languages": languages, "dependencies": {"overrides": dict(overrides)},
+        elif python_path is not None:
+            raise RuntimeError("Automatic Python runtime must have a null path")
+        return {"version": CONFIG_VERSION, "features": features,
+                "languages": languages,
+                "dependencies": {"providers": normalized_providers},
                 "python": {"mode": python_mode, "path": python_path}}
 
     CORE_USAGE = {
@@ -323,19 +411,6 @@ class Catalog:
         return usage
 
 
-def activation_only(base, config):
-    """Return True when only feature or component activation changed."""
-    if not isinstance(base, dict) or not isinstance(config, dict):
-        return False
-    if base.get("version") != config.get("version"):
-        return False
-    if (base.get("features") == config.get("features")
-            and base.get("languages") == config.get("languages")):
-        return False
-    return all(base.get(key) == config.get(key)
-               for key in ("preset", "dependencies", "python"))
-
-
 def config_path(app):
     return app.CONFIG / "config.json"
 
@@ -357,11 +432,7 @@ def locked(app, *, create=False, write=False):
 
 
 def normalized_dependencies(app, config):
-    try:
-        import renorm_deps
-        return renorm_deps.Dependencies(app).normalized_config(config)
-    except ImportError:
-        return config
+    return Catalog(app.ROOT).normalized(config)
 
 
 def load(app, catalog):
@@ -375,7 +446,7 @@ def load(app, catalog):
     if data is None:
         return None
     try:
-        return normalized_dependencies(app, catalog.normalized(data))
+        return normalized_dependencies(app, data)
     except RuntimeError as error:
         raise RuntimeError(f"Invalid RenormTerm configuration: {path}: {error}") from error
 
@@ -422,18 +493,23 @@ def _replace(path, data):
 
 
 def save(app, config):
-    catalog = Catalog(app.ROOT)
-    config = normalized_dependencies(app, catalog.normalized(config))
+    config = normalized_dependencies(app, config)
     data = json.dumps(config, indent=2) + "\n"
     with locked(app, create=True, write=True):
         path = config_path(app)
-        try:
-            if path.is_symlink():
+        if os.path.lexists(path):
+            if path.is_symlink() or not path.is_file():
                 raise RuntimeError(f"Unsafe configuration file: {path}")
-            if path.is_file() and path.read_text() == data:
+            try:
+                existing = json.loads(path.read_text())
+            except (OSError, UnicodeError, ValueError) as error:
+                raise RuntimeError(
+                    f"Invalid RenormTerm configuration: {path}: {error}. Preserve the file "
+                    "and repair or restore it before continuing.") from error
+            if not isinstance(existing, dict) or existing.get("version") != CONFIG_VERSION:
+                raise RuntimeError(legacy_error())
+            if path.read_text() == data:
                 return
-        except OSError:
-            pass
         _replace(path, data.encode())
 
 
@@ -444,6 +520,10 @@ def legacy_evidence(app):
         data = _read_json(path)
     except (OSError, RuntimeError, ValueError):
         return True
+    return _legacy_evidence(app, data)
+
+
+def _legacy_evidence(app, data):
     state = getattr(app, "STATE", None)
     if state is not None:
         index = state / "managed" / "index.json"
@@ -457,7 +537,7 @@ def legacy_evidence(app):
                 raise RuntimeError(
                     f"Invalid RenormTerm recovery index: {index}: {error}") from error
     if data is not None:
-        if data.get("version") != CONFIG_VERSION:
+        if not isinstance(data, dict) or data.get("version") != CONFIG_VERSION:
             return True
         if "retain" in data:
             return True
@@ -481,31 +561,108 @@ def legacy_error():
             "release. See the release notes.")
 
 
-def load_or_default(app, catalog=None, platform=None):
-    catalog = catalog or Catalog(app.ROOT)
-    if legacy_evidence(app):
+def load_snapshot(app, catalog):
+    """Return the configuration and the exact bytes used for editing it."""
+    raw = snapshot(app)
+    try:
+        data = json.loads(raw) if raw is not None else None
+    except ValueError as error:
+        raise RuntimeError(legacy_error()) from error
+    if _legacy_evidence(app, data):
         raise RuntimeError(legacy_error())
-    current = load(app, catalog)
-    if current is not None:
-        return current, "existing"
-    return catalog.default_config(), "default"
+    if raw is None:
+        return catalog.default_config(), "default", None
+    return catalog.normalized(data), "existing", raw
 
 
-def _set_preset(config, catalog, preset):
-    if preset not in catalog.presets:
-        raise RuntimeError(f"Unknown installation preset: {preset}")
-    config["preset"] = preset
-    return config
+def load_or_default(app, catalog=None, platform=None):
+    config, source, _ = load_snapshot(app, catalog or Catalog(app.ROOT))
+    return config, source
+
+
+def initialize_providers(app, data, explicit=None, *, deps=None, catalog=None):
+    """Fill only missing Providers for first install or upgrade-added tools.
+
+    Existing values are preserved. ``explicit`` holds user choices for this
+    invocation. Remaining entries use Auto: a compatible Shared installation
+    wins; otherwise a supported Private backend is chosen; otherwise Shared
+    is recorded explicitly and remains unavailable. No software is installed.
+    """
+    catalog = catalog or Catalog(app.ROOT)
+    if not isinstance(data, dict):
+        raise RuntimeError("Configuration must be a JSON object")
+    dependencies = data.get("dependencies")
+    if not isinstance(dependencies, dict):
+        raise RuntimeError("Dependency configuration must be a JSON object")
+    if set(dependencies) - {"providers"}:
+        raise RuntimeError("Dependency configuration must contain only explicit providers")
+    providers = dependencies.get("providers")
+    if providers is None:
+        providers = {}
+    if not isinstance(providers, dict):
+        raise RuntimeError("Dependency providers must be a JSON object")
+    known = catalog.tool_names()
+    explicit = dict(explicit or {})
+    for name, policy in explicit.items():
+        if name not in known:
+            raise RuntimeError(f"Unknown dependency: {name}")
+        if policy not in POLICIES:
+            raise RuntimeError(f"Unknown Provider for {name}: {policy!r}")
+        if policy == "private" and not catalog.private_supported(name):
+            raise RuntimeError(f"{name}: the private Provider is not supported")
+    unknown = set(providers) - known
+    if unknown:
+        raise RuntimeError("Unknown dependencies: " + ", ".join(sorted(unknown)))
+    missing = sorted(known - set(providers))
+    if missing:
+        if deps is None:
+            import renorm_deps
+            deps = renorm_deps.Dependencies(app)
+        for name in missing:
+            if name in explicit:
+                providers[name] = explicit[name]
+                continue
+            decision = deps.resolve(name, policy="shared", probe=True)
+            if decision["status"] == "compatible":
+                providers[name] = "shared"
+            elif deps.policy_supported(name, "private"):
+                providers[name] = "private"
+            else:
+                providers[name] = "shared"
+    updated = dict(data)
+    updated["dependencies"] = {"providers": dict(providers)}
+    return updated
 
 
 def from_options(app, options):
-    """Build the in-memory configuration for an install/update invocation."""
+    """Build the in-memory v3 configuration for an install/config invocation.
+
+    Feature/component toggles, Provider edits and Python selection are
+    independent. Preset is an invocation-only first-install range and is
+    never stored or allowed to change Features or Providers.
+    """
     catalog = Catalog(app.ROOT)
-    config, _source = load_or_default(app, catalog)
-    config = catalog.normalized(config)
+    existing = load(app, catalog)
     preset = getattr(options, "preset", None)
-    if preset:
-        config = _set_preset(config, catalog, preset)
+    if existing is None:
+        if legacy_evidence(app):
+            raise RuntimeError(legacy_error())
+        if preset is not None and preset not in catalog.presets:
+            raise RuntimeError(f"Unknown installation preset: {preset}")
+        config = {
+            "version": CONFIG_VERSION,
+            "features": {identifier: True for identifier in catalog.features},
+            "languages": {
+                identifier: {role: True for role in language.get("components", {})}
+                for identifier, language in catalog.languages.items()
+            },
+            "dependencies": {"providers": {}},
+            "python": {"mode": "auto", "path": None},
+        }
+    else:
+        if preset is not None:
+            raise RuntimeError("Installation presets apply only to the first installation")
+        config = json.loads(json.dumps(existing))
 
     for identifier, enabled in getattr(options, "feature", []) or []:
         if identifier not in catalog.features:
@@ -523,12 +680,21 @@ def from_options(app, options):
             raise RuntimeError(f"{identifier} has no {role} component")
         config["languages"][identifier][role] = enabled
 
-    if getattr(options, "mode", None):
-        raise RuntimeError("Global dependency policy selection was removed; use --dep NAME=shared|private")
+    if getattr(options, "mode", None) or getattr(options, "dependency_mode", None):
+        raise RuntimeError("Bulk dependency mode selection was removed; configure explicit Providers instead")
+    explicit = {}
     for name, policy in getattr(options, "dep", []) or []:
-        if name not in set(catalog.tool_names()) | set(catalog.mason):
+        if name not in catalog.tool_names():
             raise RuntimeError(f"Unknown dependency: {name}")
         if policy not in POLICIES:
             raise RuntimeError(f"Unknown dependency policy: {policy}")
-        config["dependencies"]["overrides"][name] = policy
-    return normalized_dependencies(app, catalog.normalized(config))
+        explicit[name] = policy
+    providers = config["dependencies"].setdefault("providers", {})
+    if existing is None:
+        config = initialize_providers(app, config, explicit=explicit, catalog=catalog)
+    else:
+        for name, policy in explicit.items():
+            if policy == "private" and not catalog.private_supported(name):
+                raise RuntimeError(f"{name}: the private Provider is not supported")
+            providers[name] = policy
+    return catalog.normalized(config)

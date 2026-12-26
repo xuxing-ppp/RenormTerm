@@ -22,6 +22,7 @@ import time
 import uuid
 
 from renorm_client import Client
+import renorm_activity
 import renorm_managed
 import renorm_settings
 import renorm_title
@@ -32,35 +33,45 @@ import renorm_process as process_state
 
 SSH_KEYS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "SSH_AUTH_SOCK")
 
-def dependency_preflight(app, command="workspace", *, recover=True):
-    """Validate one execution path and optionally open interactive recovery."""
-    validate = getattr(app, "startup_validation", None)
-    if validate is None:
-        return None
-    try:
-        return validate(command)
-    except (OSError, RuntimeError, sp.SubprocessError) as error:
-        if not recover:
-            raise
-        message = str(error)
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            raise RuntimeError(
-                "Workspace dependencies are unavailable: " + message
-                + ". Run 'renorm manage --direct' from an interactive terminal.") from error
-        print("Workspace dependencies require attention: " + message, file=sys.stderr)
-        print("Opening the standalone RenormTerm Manager for review and repair actions.",
-              file=sys.stderr)
+@contextmanager
+def runtime_start(app, command="workspace", *, recover=True):
+    """Prepare once under the startup lock and keep it through registration."""
+    with renorm_managed.workspace_start(app):
         try:
-            result = sp.run([app.ENTRY, "manage", "--direct"], env=dict(os.environ),
-                            cwd=os.getcwd(), check=False)
-        except OSError as failure:
-            raise RuntimeError(
-                "Workspace dependencies are unavailable: " + message
-                + ". The recovery Manager could not start: " + str(failure)) from error
-        if result.returncode:
-            print(f"RenormTerm Manager exited with status {result.returncode}.",
-                  file=sys.stderr)
-        raise RuntimeError("Workspace dependencies are unavailable: " + message) from error
+            validate = getattr(app, "startup_validation", None)
+            if validate is not None:
+                validate(command)
+        except (OSError, RuntimeError, sp.SubprocessError) as error:
+            if not recover:
+                raise
+            failure = error
+        else:
+            yield
+            return
+    # The repair Manager needs the same lock. Never re-run validation here.
+    _startup_failure(app, failure)
+
+
+def _startup_failure(app, error):
+    message = str(error)
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise RuntimeError(
+            "Workspace dependencies are unavailable: " + message
+            + ". Run 'renorm manage' from an interactive terminal.") from error
+    print("Workspace dependencies require attention: " + message, file=sys.stderr)
+    print("Opening the standalone RenormTerm Manager for review and repair actions.",
+          file=sys.stderr)
+    try:
+        result = sp.run([app.ENTRY, "manage"], env=dict(os.environ),
+                        cwd=os.getcwd(), check=False)
+    except OSError as failure:
+        raise RuntimeError(
+            "Workspace dependencies are unavailable: " + message
+            + ". The recovery Manager could not start: " + str(failure)) from error
+    if result.returncode:
+        print(f"RenormTerm Manager exited with status {result.returncode}.",
+              file=sys.stderr)
+    raise RuntimeError("Workspace dependencies are unavailable: " + message) from error
 
 
 class PromptRequired(RuntimeError):
@@ -111,7 +122,7 @@ def menu_theme(app):
 
 
 class Manager:
-    from renorm_linux import (activity_scopes, scope, scope_info, scope_processes, scope_snapshot,
+    from renorm_linux import (scope, scope_info, scope_processes, scope_snapshot,
                               scoped, stop_scope, systemctl, unit, worker, worker_args,
                               workspace_instance)
     from renorm_linux import process_handle, process_name, raise_walk_error, signal_client
@@ -127,24 +138,10 @@ class Manager:
         self.tag = hashlib.sha256(os.fsencode(app.STATE)).hexdigest()[:10]
         self.socket = Path(app.zellij_env(False)["ZELLIJ_SOCKET_DIR"]) / "tmux"
         self.clients_dir = self.socket.parent / "clients"
-        self.validation = None
         self.created = False
 
     def print_startup_summary(self):
-        import renorm_config
-        import renorm_validation
-        if self.validation is None:
-            return
-        try:
-            catalog = renorm_config.Catalog(self.app.ROOT)
-            config = renorm_config.load(self.app, catalog)
-        except (OSError, ValueError, RuntimeError):
-            return
-        if config is None:
-            config = catalog.default_config()
-        text = renorm_validation.unavailable_summary(catalog, config, self.validation)
-        if text:
-            print(text, file=sys.stderr)
+        return
 
     @staticmethod
     def private(path):
@@ -167,13 +164,7 @@ class Manager:
                     data = {}
                 data.setdefault("workspaces", {})
                 data.setdefault("terminals", {})
-                for name, record in data["workspaces"].items():
-                    if self.workspace_name(Path(record["path"])) != name or not Path(record["path"]).is_absolute():
-                        raise ValueError("Invalid workspace record")
-                for identifier, record in data["terminals"].items():
-                    if (not self.valid_identifier(identifier) or record["workspace"] not in data["workspaces"]
-                            or not isinstance(record["name"], str) or not isinstance(record["created"], int)):
-                        raise ValueError("Invalid terminal record")
+                renorm_activity.validate_index(data)
             except renorm_managed.LegacyProjectIndex as error:
                 import renorm_config
                 raise RuntimeError(renorm_config.legacy_error()) from error
@@ -376,6 +367,10 @@ class Manager:
         return self.history_text(self.capture(identifier))
 
     def new_terminal(self, workspace, venv=None, shell=None):
+        with runtime_start(self.app, recover=False):
+            return self._new_terminal(workspace, venv, shell)
+
+    def _new_terminal(self, workspace, venv=None, shell=None):
         if not self.tmux_available():
             raise RuntimeError("Persistent terminals require tmux. Enable Persistent Terminals in RenormTerm Manager.")
         with self.locked() as data:
@@ -472,46 +467,9 @@ class Manager:
             return set()
         return scope
 
-    def _settle_terminals(self, data, live):
-        affected = set()
-        for identifier, record in list(data["terminals"].items()):
-            if identifier in live:
-                continue
-            if self.terminal_scope(identifier) != set():
-                continue
-            del data["terminals"][identifier]
-            affected.add(record["workspace"])
-        return affected
-
-    def client_snapshot(self):
-        """Return live client records grouped by workspace without changing state."""
-        try:
-            paths = list(self.clients_dir.glob("*/client.json"))
-        except OSError:
-            return {}, True
-        if self.clients_dir.is_symlink():
-            return {}, True
-        result, unknown = {}, False
-        for path in paths:
-            if not self.valid_identifier(path.parent.name) or path.parent.is_symlink():
-                unknown = True
-                continue
-            try:
-                record = self.read_json(path)
-            except (OSError, ValueError, UnicodeError):
-                unknown = True
-                continue
-            if not record:
-                continue
-            try:
-                process = self.client_process(record["pid"])
-                if process.start == record["start"] and process.state not in ("Z", "X"):
-                    result.setdefault(record["project"], {})[path.parent.name] = record
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-                unknown = True
-        return result, unknown
+    def _exited_terminal_ids(self, records, live):
+        return {identifier for identifier, _ in records
+                if identifier not in live and self.terminal_scope(identifier) == set()}
 
     def terminals(self, workspace=None):
         with self.locked() as data:
@@ -525,8 +483,7 @@ class Manager:
         live = self.live()
         if live is None:
             return [dict(record, id=identifier, available=False) for identifier, record in records]
-        dead = [identifier for identifier, _ in records
-                if identifier not in live and self.terminal_scope(identifier) == set()]
+        dead = self._exited_terminal_ids(records, live)
         if dead:
             with self.locked(write=True) as data:
                 for identifier in dead:
@@ -614,59 +571,54 @@ class Manager:
             return None
         return result.stdout.strip()
 
-    def ensure_ui(self, name):
-        failure = None
+    def _prepare_ui(self, name):
+        """Start or verify a workspace UI while the startup lock is held."""
         self.created = False
-        with renorm_managed.workspace_start(self.app):
-            try:
-                self.validation = dependency_preflight(self.app, "workspace",
-                                                       recover=False)
-            except (OSError, RuntimeError, sp.SubprocessError) as error:
-                failure = error
-            else:
-                with self.locked() as data:
-                    record = data["workspaces"].get(name)
-                    if not record:
-                        raise RuntimeError(f"Unknown project: {name}")
-                    if record.get("operation"):
-                        raise RuntimeError("Finish the pending project operation before reopening")
+        with self.locked() as data:
+            record = data["workspaces"].get(name)
+            if not record:
+                raise RuntimeError(f"Unknown project: {name}")
+            if record.get("operation"):
+                raise RuntimeError("Finish the pending project operation before reopening")
+            panes = self.panes(name)
+            if panes is None:
+                raise RuntimeError(f"Cannot query project: {name}")
+            if not panes:
+                if self.scope("workspace", name) != set():
+                    raise RuntimeError(f"Project still has processes or its process state is unknown: {name}")
+                self.zellij("delete-session", name)
+                argv, env = self.app.zellij("attach", "--create-background", name, layout="workspace")
+                for key in tuple(env):
+                    if (key.startswith("ZELLIJ_") and key != "ZELLIJ_SOCKET_DIR") or key == "ZELLIJ":
+                        env.pop(key, None)
+                with tempfile.TemporaryFile(mode="w+t") as output:
+                    result = sp.run(self.scoped("workspace", name) + argv, env=env, cwd=record["path"],
+                                    stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=output, timeout=15)
+                    if result.returncode:
+                        output.seek(0)
+                        raise RuntimeError(output.read().strip() or f"Could not open project: {name}")
+                self.created = True
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
                     panes = self.panes(name)
-                    if panes is None:
-                        raise RuntimeError(f"Cannot query project: {name}")
-                    if not panes:
-                        if self.scope("workspace", name) != set():
-                            raise RuntimeError(f"Project still has processes or its process state is unknown: {name}")
-                        self.zellij("delete-session", name)
-                        argv, env = self.app.zellij("attach", "--create-background", name, layout="workspace")
-                        for key in tuple(env):
-                            if (key.startswith("ZELLIJ_") and key != "ZELLIJ_SOCKET_DIR") or key == "ZELLIJ":
-                                env.pop(key, None)
-                        with tempfile.TemporaryFile(mode="w+t") as output:
-                            result = sp.run(self.scoped("workspace", name) + argv, env=env, cwd=record["path"],
-                                            stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=output, timeout=15)
-                            if result.returncode:
-                                output.seek(0)
-                                raise RuntimeError(output.read().strip() or f"Could not open project: {name}")
-                        self.created = True
-                        deadline = time.monotonic() + 5
-                        while time.monotonic() < deadline:
-                            panes = self.panes(name)
-                            if panes:
-                                break
-                            time.sleep(.05)
-                        else:
-                            raise RuntimeError(f"Project UI did not initialize: {name}")
-                    elif not any(self.is_editor(pane) for pane in panes):
-                        result = self.zellij("--session", name, "action", "new-pane", "--name", "Workspace",
-                                             "--close-on-exit", "--cwd", record["path"], "--",
-                                             self.entry, "_edit")
-                        if result.returncode:
-                            raise RuntimeError(result.stderr.strip() or "Could not reopen the editor")
-                    record["closed"] = False
-                    self.write_index(data)
-        if failure is not None:
-            dependency_preflight(self.app, "workspace", recover=True)
-        elif self.created:
+                    if panes:
+                        break
+                    time.sleep(.05)
+                else:
+                    raise RuntimeError(f"Project UI did not initialize: {name}")
+            elif not any(self.is_editor(pane) for pane in panes):
+                result = self.zellij("--session", name, "action", "new-pane", "--name", "Workspace",
+                                     "--close-on-exit", "--cwd", record["path"], "--",
+                                     self.entry, "_edit")
+                if result.returncode:
+                    raise RuntimeError(result.stderr.strip() or "Could not reopen the editor")
+            record["closed"] = False
+            self.write_index(data)
+
+    def ensure_ui(self, name):
+        with runtime_start(self.app):
+            self._prepare_ui(name)
+        if self.created:
             self.print_startup_summary()
 
 
@@ -755,16 +707,16 @@ class Manager:
         raise RuntimeError("Cannot identify the originating client. Use Ctrl-r w b or Ctrl-r w p to switch, or Ctrl-r w c to close.")
 
     def open(self, directory):
-        # Validate before Zellij discovery uses the configured multiplexer.
-        dependency_preflight(self.app, "workspace")
-        name = self.project_for(directory, opening=True)
-        origin = self.origin()
-        if origin:
-            if origin != name:
-                self.switch(origin, name, self.identify_client(origin))
-            return 0
-        if os.environ.get("ZELLIJ") or os.environ.get("TMUX"):
-            raise RuntimeError("Open the project from the SSH shell outside this terminal multiplexer")
+        with runtime_start(self.app):
+            name = self.project_for(directory, opening=True)
+            origin = self.origin()
+            if origin:
+                if origin != name:
+                    self.switch(origin, name, self.identify_client(origin))
+                return 0
+            if os.environ.get("ZELLIJ") or os.environ.get("TMUX"):
+                raise RuntimeError("Open the project from the SSH shell outside this terminal multiplexer")
+            self._prepare_ui(name)
         return self.frontend(name)
 
     def frontend(self, name):
@@ -888,42 +840,113 @@ class Manager:
             return name in data["workspaces"]
 
     def workspaces(self, *, all=False):
-        self.discover()
-        with self.locked(write=True) as data:
-            have_terminals = bool(data["terminals"])
-            available = have_terminals and self.tmux_available()
-            live = self.live() if available else None
-            if live is not None and self._settle_terminals(data, live):
-                self.write_index(data)
+        index = renorm_activity.read_index(self.app, [])
+        if index["error"]:
+            if index["legacy"]:
+                import renorm_config
+                raise RuntimeError(renorm_config.legacy_error())
+            raise RuntimeError(index["error"])
+        workspaces = index["workspaces"]
+        terminals = index["terminals"]
+        direct = None
+
+        def direct_activity():
+            nonlocal direct
+            if direct is None:
+                direct = renorm_activity.activity(self.app)
+            return direct
+
+        try:
             sessions = self.zellij_sessions()
-            rows = []
-            for name, record in data["workspaces"].items():
-                # A known exited or absent session must not revive stale panes.
+            zellij_unavailable = False
+        except (OSError, RuntimeError, sp.SubprocessError):
+            sessions, zellij_unavailable = None, True
+        if zellij_unavailable and workspaces:
+            direct_activity()
+
+        have_terminals = bool(terminals)
+        try:
+            tmux_available = have_terminals and self.tmux_available()
+        except (OSError, RuntimeError, sp.SubprocessError):
+            tmux_available = False
+        live = None
+        if tmux_available:
+            try:
+                live = self.live()
+            except (OSError, RuntimeError, sp.SubprocessError):
+                live = None
+        if have_terminals and not tmux_available:
+            direct_activity()
+        exited = (self._exited_terminal_ids(terminals.items(), live)
+                  if tmux_available and live is not None else set())
+
+        rows = []
+        for name, record in workspaces.items():
+            status = None
+            if not zellij_unavailable:
                 running = sessions is not None and sessions.get(name) is True
-                panes = [] if sessions is not None and not running else self.panes(name)
-                terminals = [row for row in data["terminals"].values() if row["workspace"] == name]
-                if panes is None:
-                    status = "Unknown"
-                elif panes:
-                    clients = self.client_count(name)
-                    status = "Attached" if clients else "Detached" if clients == 0 else "Unknown"
-                elif running:
-                    # The session is alive, so its UI may only be temporarily unreadable.
-                    status = "Unknown"
+                if sessions is not None and not running:
+                    panes = []
                 else:
+                    try:
+                        panes = self.panes(name)
+                    except (OSError, RuntimeError, sp.SubprocessError):
+                        panes = None
+                if panes is None:
+                    status, active = "Unknown", True
+                elif panes:
+                    try:
+                        clients = self.client_count(name)
+                    except (OSError, RuntimeError, sp.SubprocessError):
+                        clients = None
+                    status = ("Attached" if clients else
+                              "Detached" if clients == 0 else "Unknown")
+                    active = True
+                elif running:
+                    status, active = "Unknown", True
+                else:
+                    status, active = "Closed", False
+            if status is None:
+                state = direct_activity().get("workspace_states", {}).get(name, {})
+                value = state.get("state", renorm_activity.INACTIVE)
+                if value == renorm_activity.ACTIVE and state.get("workspace_live"):
+                    attached = state.get("attached")
+                    status = ("Unknown" if attached is None else
+                              "Attached" if attached else "Detached")
+                elif value in (renorm_activity.ACTIVE, renorm_activity.INACTIVE):
                     status = "Closed"
-                if terminals:
-                    if not have_terminals or not self.tmux_available():
-                        tasks = "persistent terminals unavailable"
-                    elif live is None:
-                        tasks = "persistent terminal state unverified"
-                    else:
-                        tasks = f"{len(terminals)} persistent terminal{'s' if len(terminals) > 1 else ''}"
+                else:
+                    status = "Unknown"
+                active = value != renorm_activity.INACTIVE
+            workspace_terminals = [item for item in terminals.values()
+                                   if item["workspace"] == name]
+            term_active = False
+            if not workspace_terminals:
+                tasks = ""
+            elif tmux_available and live is not None:
+                visible = [item for identifier, item in terminals.items()
+                           if item["workspace"] == name and identifier not in exited]
+                if visible:
+                    amount = len(visible)
+                    tasks = f"{amount} persistent terminal{'s' if amount > 1 else ''}"
+                    term_active = True
                 else:
                     tasks = ""
-                rows.append(dict(record, id=name, status=status,
-                                 active=running or bool(panes) or bool(terminals), tasks=tasks))
-            return rows
+            elif tmux_available:
+                tasks = "persistent terminal state unverified"
+                term_active = True
+            else:
+                activity = direct_activity()
+                state = activity.get("workspace_states", {}).get(name, {})
+                terminal_unknown = bool(state.get("terminal_unknown"))
+                tasks = ("persistent terminal state unverified" if terminal_unknown
+                         else "persistent terminals unavailable")
+                labels = activity.get("terminals") or []
+                term_active = (bool(state.get("terminals")) or terminal_unknown
+                               or "private backend" in labels)
+            rows.append(dict(record, id=name, status=status,
+                             active=active or term_active, tasks=tasks))
+        return rows
 
     def menu_theme(self):
         return menu_theme(self.app)
@@ -1018,10 +1041,6 @@ class Manager:
     def is_renorm_internal(self, row):
         """Identify panes whose command is an internal RenormTerm entry point."""
         return self.internal_command(row) is not None
-
-    def manager_panes(self, panes):
-        return [row for row in panes if not row.get("exited")
-                and self.internal_command(row) in ("_manager", "_manage")]
 
     def legacy_panes(self, panes):
         return [row for row in panes if not row.get("is_plugin") and not row.get("exited")

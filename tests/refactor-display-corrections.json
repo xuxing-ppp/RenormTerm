@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "purpose": "Step 2 confirmed corrections of legacy display implementation defects. The step 1 historical baseline file remains unchanged; tests apply these fields to its expected results before comparing.",
+  "corrections": {
+    "samples": {
+      "devanagari": {
+        "cluster_widths": [2],
+        "display_width": 2
+      },
+      "keycap_no_vs": {
+        "cluster_widths": [1],
+        "display_width": 1
+      },
+      "thai": {
+        "cluster_widths": [2],
+        "display_width": 2
+      }
+    },
+    "clip_wrap": {
+      "devanagari": {
+        "1": {
+          "clip": "…",
+          "clip_width": 1,
+          "tail_clip": "…",
+          "tail_clip_width": 1,
+          "wrap": ["…"],
+          "wrap_widths": [1]
+        },
+        "2": {
+          "clip": "क्ष",
+          "clip_width": 2,
+          "tail_clip": "क्ष",
+          "tail_clip_width": 2,
+          "wrap": ["क्ष"],
+          "wrap_widths": [2]
+        },
+        "3": {
+          "clip": "क्ष",
+          "clip_width": 2,
+          "tail_clip": "क्ष",
+          "tail_clip_width": 2,
+          "wrap": ["क्ष"],
+          "wrap_widths": [2]
+        },
+        "4": {
+          "clip": "क्ष",
+          "clip_width": 2,
+          "tail_clip": "क्ष",
+          "tail_clip_width": 2,
+          "wrap": ["क्ष"],
+          "wrap_widths": [2]
+        },
+        "5": {
+          "clip": "क्ष",
+          "clip_width": 2,
+          "tail_clip": "क्ष",
+          "tail_clip_width": 2,
+          "wrap": ["क्ष"],
+          "wrap_widths": [2]
+        },
+        "7": {
+          "clip": "क्ष",
+          "clip_width": 2,
+          "tail_clip": "क्ष",
+          "tail_clip_width": 2,
+          "wrap": ["क्ष"],
+          "wrap_widths": [2]
+        },
+        "10": {
+          "clip": "क्ष",
+          "clip_width": 2,
+          "tail_clip": "क्ष",
+          "tail_clip_width": 2,
+          "wrap": ["क्ष"],
+          "wrap_widths": [2]
+        }
+      }
+    }
+  }
+}

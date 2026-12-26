@@ -1,6 +1,8 @@
 local source = debug.getinfo(1, "S").source:sub(2)
 local config = vim.fn.fnamemodify(source, ":p:h")
 vim.opt.rtp:prepend(config)
+local usercfg = require("renorm.usercfg")
+usercfg.start()
 vim.g.mapleader = " "
 vim.g.maplocalleader = "\\"
 vim.opt.number = true
@@ -48,13 +50,10 @@ require("lazy").setup({
   performance = { rtp = { reset = false } },
 })
 if vim.env.RENORM_BOOTSTRAP ~= "1" then
-  local overrides = vim.fn.fnamemodify(vim.fn.stdpath("config"), ":h") .. "/local.lua"
-  if vim.fn.filereadable(overrides) == 1 then
-    local settings = require("renorm.settings")
-    settings.begin_override()
-    local ok, failure = pcall(dofile, overrides)
-    settings.end_override()
-    if not ok then error(failure, 0) end
-  end
   require("renorm.editor").setup()
+  local ok, failure = pcall(usercfg.finish)
+  if not ok then
+    vim.notify("RenormTerm user configuration could not be loaded: " .. tostring(failure), vim.log.levels.WARN)
+  end
+  usercfg.setup_ftplugin()
 end

@@ -344,13 +344,16 @@ def preview_shortcuts(manager, project, source, keys, resize, wait, attach_secon
         live.write_text("on disk\n")
         assert manager.editor(project, f"execute('edit {live}')") is not None
         assert manager.editor(project, "setline(1, 'unsaved preview regression')") == "0"
-        layout = manager.editor(project, "string(winlayout())")
         keys(b"\x12ln")
         wait("Hide Neovim while a preview remains", lambda: editor_pane().get("is_suppressed"))
         keys(b"\x12ln")
         wait("Restore the same editor in the tiled layout", lambda: editor_focused()
              and not editor_pane().get("is_floating") and editor_pane().get("id") == editor
              and even_layout())
+        # Adaptive layout may resize the editor pane; the responsive sidebar
+        # recreates its window on that resize. Test the Esc restore against the
+        # settled layout.
+        layout = manager.editor(project, "string(winlayout())")
         keys(b"\x12ln")
         wait("Editor hidden again", lambda: editor_pane().get("is_suppressed"))
         keys(b"\x1b")
@@ -1152,7 +1155,7 @@ def preview_sync(manager, project, source, keys, wait):
         time.sleep(1)
         line = int(manager.editor(project, "luaeval(\"vim.api.nvim_win_get_cursor(require('renorm.terminals').editor_window())[1]\")") or 0)
         assert 4 <= line <= 5, line
-        assert pane_focused(pane), "PDF-to-source navigation did not preserve PDF focus"
+        assert editor_focused(), "PDF-to-source navigation did not focus the editor"
         after = mark(pane, "sync-after")
         assert after["page_index"] == before["page_index"], (before, after)
         assert after.get("zoom_percent") == before.get("zoom_percent"), (before, after)
@@ -1174,8 +1177,8 @@ def preview_sync(manager, project, source, keys, wait):
         assert editor_focused(), "source-to-PDF navigation moved focus away from the editor"
 
         # Repeated reverse navigation must stay responsive in the same preview.
-        focus_pane(pane)
         for index, key in enumerate(("gg", "G", "gg", "G")):
+            focus_pane(pane)
             previous = int(manager.editor(project, "line('.')") or 0)
             action("write-chars", pane, key)
             time.sleep(0.2)
@@ -1190,7 +1193,7 @@ def preview_sync(manager, project, source, keys, wait):
             elapsed = time.monotonic() - started
             assert line != previous, (index, key, line)
             assert elapsed < 1.0, (index, key, elapsed)
-            assert pane_focused(pane), (index, "inverse navigation did not preserve PDF focus")
+            wait("Repeated reverse navigation focuses the editor", editor_focused, timeout=2)
             time.sleep(0.2)
 
         # Observe the actual points sent by a blank mouse click and a native
@@ -1208,6 +1211,7 @@ def preview_sync(manager, project, source, keys, wait):
           return 1
         end)()"""
         manager.editor(project, "luaeval(" + json.dumps(observe) + ")")
+        focus_pane(pane)
         action("write-chars", pane, "gg")
         time.sleep(0.2)
         x = pane["pane_x"] + pane["pane_columns"] // 2
@@ -1219,7 +1223,10 @@ def preview_sync(manager, project, source, keys, wait):
         assert len(points) == 2 and points[0]["y"] > points[1]["y"] + 50, points
         print("Blank and text points:", points, flush=True)
 
+        wait("Reverse mapping after a blank click focuses the editor", editor_focused)
+
         # Rapid input must leave the preview responsive.
+        focus_pane(pane)
         action("write-chars", pane, "gg")
         time.sleep(0.2)
         for _ in range(3):
@@ -1285,7 +1292,7 @@ def preview_sync(manager, project, source, keys, wait):
         action("write-chars", pane, "s")
         wait("PDF-to-source navigation resumed after fullscreen",
              lambda: int(manager.editor(project, "line('.')") or 0) != before_resume)
-        assert pane_focused(pane), "resumed PDF-to-source navigation moved PDF focus"
+        wait("Resumed reverse navigation focuses the editor", editor_focused)
 
         # Hiding Neovim has the same reading-mode suppression without revealing
         # a floating editor or restarting synchronization services.
@@ -1355,7 +1362,7 @@ def preview_sync(manager, project, source, keys, wait):
         assert manager.editor(project, "expand('%:t')") == "chapter.typ"
         imported_line = int(manager.editor(project, "line('.')") or 0)
         assert 2 <= imported_line <= 3, imported_line
-        assert pane_focused(imported_pane), "imported PDF-to-source navigation moved PDF focus"
+        assert editor_focused(), "imported source did not receive focus"
         action("write-chars", imported_pane, "q")
         wait("The imported synchronization preview closed", lambda: not preview_panes())
         wait("The synchronization socket was removed", lambda: not imported_marker.exists())
@@ -1406,7 +1413,7 @@ def preview_sync(manager, project, source, keys, wait):
             assert manager.editor(project, "expand('%:t')") == path.name, path
             reverse_line = int(manager.editor(project, "line('.')") or 0)
             assert reverse_line in ({4, 5} if path.name == "multi-a.typ" else {7, 8}), reverse_line
-            assert pane_focused(multi_panes[path.name]), path
+            assert editor_focused(), path
         for path in multi:
             action("write-chars", multi_panes[path.name], "q")
             wait("The " + path.name + " synchronization preview closed",

@@ -149,6 +149,8 @@ Update the plan explicitly if the implementation scope or validation requirement
 
 ### Test resource lifecycle
 
+- Treat installed Application artifacts as read-only; tests and debugging must not create additional files inside them.
+- Run direct Python imports from an installed artifact with `python -B` or `PYTHONDONTWRITEBYTECODE=1` so generated `__pycache__` does not prevent automatic cleanup of old versions.
 - Reuse persistent toolchains, installed compilation targets, and dependency caches. Isolate test environments and build outputs without unnecessarily duplicating reusable dependencies.
 - Register cleanup handlers before starting test-owned processes or allocating temporary resources.
 - Use bounded timeouts for potentially hanging tests and subprocesses, and ensure timeout handling triggers cleanup.

@@ -1,41 +1,39 @@
-"""RenormTerm Manager entry, workspace lifecycle and reviewed operations.
+"""Standalone RenormTerm Manager entry and reviewed operation service.
 
 The curses interface lives in ``renorm_manager_ui``.  This module keeps the
-parts that must also work without a terminal: opening or focusing the Manager
-pane, validating a reviewed plan, and applying it through the same service
-layer as the CLI.
+headless services it displays: overview and configuration warnings derived from
+the shared resolver, reviewed plan validation and applying through the same
+maintenance/install/clean core used by the CLI.
 """
 
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
-import difflib
-import fcntl
+from contextlib import contextmanager
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
 import re
-import shlex
+import shutil
 import stat
 import subprocess as sp
 import sys
 import tempfile
-import time
 from types import SimpleNamespace
 
 import renorm_config
 import renorm_deployment
 import renorm_deps
+import renorm_install
 import renorm_maintenance
+import renorm_managed
+import renorm_private
 import renorm_title
+import renorm_validation
 
 MANAGER_TITLE = "RenormTerm Manager"
-MANAGER_ARGUMENT = "_manager"
 PLAN_VERSION = 1
 PLAN_CHANGED = 12
 CONFIG_CHANGED = 13
 PLAN_LIMIT = 512 * 1024
-SESSION_ENV = "RENORM_MANAGER_SESSION"
 
 
 class PlanChanged(RuntimeError):
@@ -73,315 +71,9 @@ def snapshot_digest(snapshot):
     return None if snapshot is None else hashlib.sha256(snapshot).hexdigest()
 
 
-def manager_store(app):
-    store = app.manager().store
-    app.manager().private(store)
-    return store
-
-
-@contextmanager
-def file_lock(path, *, blocking=True):
-    path = Path(path)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o600)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise RuntimeError(f"Unsafe Manager lock: {path}")
-        operation = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
-        try:
-            fcntl.flock(fd, operation)
-        except BlockingIOError:
-            raise RuntimeError("RenormTerm Manager is already open in this workspace")
-        yield fd
-    finally:
-        os.close(fd)
-
-
-def record_path(app, session=None, namespace="manager"):
-    store = manager_store(app)
-    if not session:
-        return store / f"{namespace}.json"
-    tag = hashlib.sha256(session.encode()).hexdigest()[:16]
-    return store / f"{namespace}-{tag}.json"
-
-
-def read_record(app, session=None, namespace="manager"):
-    path = record_path(app, session, namespace)
-    try:
-        if path.is_symlink():
-            return None
-        info = path.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_mode & 0o077 or info.st_size > 8192):
-            return None
-        data = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    if not isinstance(data.get("pid"), int) or not isinstance(data.get("started"), (int, float)):
-        return None
-    if not isinstance(data.get("session"), str) or not isinstance(data.get("pane"), str):
-        return None
-    if session is not None and data.get("session") != session:
-        return None
-    return data
-
-
-def process_live(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def clear_record(app, pid=None, session=None, namespace="manager"):
-    path = record_path(app, session, namespace)
-    data = read_record(app, session, namespace)
-    try:
-        if data is None or (pid is not None and data.get("pid") != pid):
-            return
-        path.unlink()
-    except FileNotFoundError:
-        pass
-
-
-def write_record(app, session, pane, namespace="manager"):
-    data = {
-        "version": 1,
-        "pid": os.getpid(),
-        "started": time.time(),
-        "session": session,
-        "pane": pane,
-        "revision": revision(app),
-    }
-    app.manager().write_file(record_path(app, session, namespace),
-                             json.dumps(data, indent=2) + "\n")
-
-
-def stale_record(app, session=None, namespace="manager"):
-    data = read_record(app, session, namespace)
-    if data is None:
-        return None
-    if not process_live(data["pid"]):
-        clear_record(app, data["pid"], session, namespace)
-        return None
-    return data
-
-
-def revision(app):
-    deployment = renorm_deployment.inspect(app)
-    return renorm_deployment.revision_info(app, deployment)["summary"]
-
-
-def terminal_parts(pane):
-    command = pane.get("terminal_command") or ""
-    if not command:
-        return []
-    try:
-        return shlex.split(command)
-    except ValueError:
-        return command.split()
-
-
-def is_internal_pane(pane, argument=MANAGER_ARGUMENT):
-    """Match the exact internal argument, not a title or a substring."""
-    if pane.get("is_plugin") or pane.get("exited"):
-        return False
-    parts = terminal_parts(pane)
-    if argument not in parts:
-        return False
-    return any(Path(part).name == "renorm" or part.endswith("/bin/renorm") for part in parts)
-
-
-def internal_pane(panes, record=None, argument=MANAGER_ARGUMENT):
-    candidates = [pane for pane in panes or [] if is_internal_pane(pane, argument)]
-    if not candidates:
-        return None
-    if record:
-        for pane in candidates:
-            if pane_id(pane) == record.get("pane"):
-                return pane
-    return candidates[0]
-
-
-def pane_id(pane):
-    value = pane.get("pane_id")
-    if value:
-        return str(value)
-    identifier = pane.get("id")
-    if identifier is None:
-        return None
-    return f"plugin_{identifier}" if pane.get("is_plugin") else f"terminal_{identifier}"
-
-
-def pane_is_focused(pane):
-    return bool(pane.get("is_focused"))
-
-
-def parse_clients(output):
-    clients = []
-    lines = (output or "").strip().splitlines()
-    for line in lines[1:] if lines and "CLIENT_ID" in lines[0].upper() else lines:
-        match = re.match(r"^\s*\*?\s*(\d+)\*?\s+(terminal_\d+|plugin_\d+)\b", line)
-        if match:
-            clients.append({"client": match[1], "pane": match[2]})
-    return clients
-
-
-def origin_pane():
-    return (os.environ.get("ZELLIJ_ORIGIN_PANE_ID")
-            or (f"terminal_{os.environ['ZELLIJ_PANE_ID']}"
-                if os.environ.get("ZELLIJ_PANE_ID") else None))
-
-
-def _run_zellij(manager, session, *arguments):
-    if session:
-        arguments = ("--session", session) + arguments
-    return manager.zellij(*arguments)
-
-
-def show_floating(manager, session):
-    try:
-        _run_zellij(manager, session, "action", "show-floating-panes")
-    except (OSError, RuntimeError, sp.SubprocessError):
-        pass
-
-
-def focus_manager(manager, session, pane):
-    """Focus a Manager pane for the originating client and verify the result."""
-    show_floating(manager, session)
-    target = pane_id(pane)
-    if not target:
-        return False
-    origin = origin_pane()
-    clients = []
-    try:
-        result = _run_zellij(manager, session, "action", "list-clients")
-        if result.returncode == 0:
-            clients = parse_clients(result.stdout)
-    except (OSError, RuntimeError, sp.SubprocessError):
-        clients = []
-    selected = [entry for entry in clients if origin and entry["pane"] == origin]
-    if not selected and len(clients) == 1:
-        selected = clients
-    if selected:
-        for entry in selected:
-            try:
-                _run_zellij(manager, session, "pipe", "--name", "renorm-focus-pane",
-                            "--args", "client=" + entry["client"], "--", target)
-            except (OSError, RuntimeError, sp.SubprocessError):
-                pass
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline:
-            try:
-                result = _run_zellij(manager, session, "action", "list-clients")
-                current = parse_clients(result.stdout) if result.returncode == 0 else []
-            except (OSError, RuntimeError, sp.SubprocessError):
-                current = []
-            if selected and all(any(row["client"] == entry["client"] and row["pane"] == target
-                                    for row in current) for entry in selected):
-                return True
-            time.sleep(0.05)
-    try:
-        result = _run_zellij(manager, session, "action", "focus-pane-id", target)
-        focused = result.returncode == 0
-    except (OSError, RuntimeError, sp.SubprocessError):
-        focused = False
-    if not focused:
-        return False
-    # The CLI focus action is the reliable cross-client fallback. Confirm that
-    # the target still exists and is no longer reported as exited.
-    deadline = time.monotonic() + 1.0
-    while time.monotonic() < deadline:
-        panes = manager.panes(session) or []
-        existing = next((row for row in panes if pane_id(row) == target), None)
-        if existing is not None:
-            if pane_is_focused(existing):
-                return True
-            try:
-                listed = _run_zellij(manager, session, "action", "list-clients")
-                current = parse_clients(listed.stdout) if listed.returncode == 0 else []
-            except (OSError, RuntimeError, sp.SubprocessError):
-                current = []
-            if any(row["pane"] == target for row in current):
-                return True
-        time.sleep(0.05)
-    return False
-
-
-def workspace_path(app, session):
-    manager = app.manager()
-    with manager.locked() as data:
-        record = data["workspaces"].get(session)
-        if not record:
-            raise RuntimeError(f"Unknown workspace: {session}")
-        return Path(record["path"])
-
-
-def open_workspace(app, session=None, *, argument=MANAGER_ARGUMENT,
-                   title=MANAGER_TITLE, namespace="manager"):
-    """Open exactly one floating internal pane in the current workspace."""
-    manager = app.manager()
-    session = session or manager.origin()
-    if not session:
-        raise RuntimeError("RenormTerm can only open this pane inside a RenormTerm workspace")
-    manager.private(manager.store)
-    with file_lock(manager.store / f"{namespace}-open.lock"):
-        panes = manager.panes(session)
-        if panes is None:
-            raise RuntimeError(f"Could not query workspace: {session}")
-        existing = internal_pane(panes, stale_record(app, session, namespace), argument)
-        if existing is not None:
-            if focus_manager(manager, session, existing):
-                return 0
-            raise RuntimeError("The existing RenormTerm pane could not be focused")
-        record = stale_record(app, session, namespace)
-        if record and record.get("pane") not in {pane_id(pane) for pane in panes}:
-            clear_record(app, session=session, namespace=namespace)
-        cwd = workspace_path(app, session)
-        try:
-            result = _run_zellij(
-                manager, session, "action", "new-pane", "--floating",
-                "--width", "100%", "--height", "100%", "--close-on-exit",
-                "--name", title, "--no-focus", "--cwd", str(cwd),
-                "--", str(Path(app.ROOT) / "bin/renorm"), argument)
-        except (OSError, sp.SubprocessError) as error:
-            raise RuntimeError(f"Could not open {title}: {error}") from error
-        if result.returncode:
-            raise RuntimeError(result.stderr.strip() or f"Could not open {title}")
-        created = None
-        for token in result.stdout.split():
-            if re.fullmatch(r"terminal_\d+", token):
-                created = token
-                break
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            panes = manager.panes(session) or []
-            existing = internal_pane(panes, {"pane": created} if created else None, argument)
-            if existing is not None:
-                break
-            time.sleep(0.05)
-        if existing is None:
-            raise RuntimeError(f"The {title} pane was not created")
-        if not focus_manager(manager, session, existing):
-            raise RuntimeError(f"{title} opened, but its pane could not be focused")
-        return 0
-
-
-def run_manage(app, direct=False):
+def run_manage(app):
     if not sys.stdin.isatty():
         raise RuntimeError("A terminal is required for RenormTerm Manager")
-    if direct:
-        return run_ui(app)
-    session = app.manager().origin()
-    if session:
-        return open_workspace(app, session)
     return run_ui(app)
 
 
@@ -392,26 +84,246 @@ def run_ui(app):
 
 
 # ---------------------------------------------------------------------------
-# Reviewed plans
+# Read-only and reviewed services consumed by the Manager UI
 # ---------------------------------------------------------------------------
 
 
-def config_install_options(app, config, dry_run, full_scan=True):
-    return SimpleNamespace(
-        config_data=json.loads(json.dumps(config)),
-        update=False, local=False, dry_run=dry_run, archives=None,
-        mode=None, dep=[], preset=None,
-        feature=[], language=[], component=[], pilot=False,
-        prune_unused_private=False,
-        full_scan=full_scan, manager_apply=True, excluded_packages=[],
-    )
+def platform_name(app):
+    return "darwin" if app.host.DARWIN else "linux"
 
 
-def capture_install(app, options):
-    output = io.StringIO()
-    with redirect_stdout(output), redirect_stderr(output):
-        renorm_maintenance.install(app, options)
-    return "\n".join(line.rstrip() for line in output.getvalue().splitlines()).strip()
+def _status_results(status):
+    return {
+        item["name"]: {
+            "ok": item.get("status") == "compatible",
+            "error": item.get("error") or "",
+            "provider": item.get("provider"),
+            "version": item.get("version"),
+            "status": item.get("status"),
+            "alternative": item.get("alternative"),
+        }
+        for item in [*status.get("tools", ()), *status.get("mason", {}).get("required_detail", ())]
+    }
+
+
+def _availability_from_status(app, config, status):
+    catalog = renorm_config.Catalog(app.ROOT)
+    results = _status_results(status)
+    renorm_validation.check_mason_runtimes(catalog, results)
+    features, components, unavailable = renorm_validation.feature_status(
+        catalog, config, results, platform_name(app))
+    return {"features": features, "components": components, "unavailable": unavailable}
+
+
+def status_report(app, config=None):
+    """Return authoritative dependency status using real compatibility evidence."""
+    with renorm_managed._ephemeral_probes(app):
+        return renorm_maintenance.status(app, config, probe=True)
+
+
+def availability(app, config=None, report=None):
+    """Return derived feature/component availability from the shared resolver."""
+    if config is None:
+        catalog = renorm_config.Catalog(app.ROOT)
+        config, _source = renorm_config.load_or_default(app, catalog, platform_name(app))
+    report = report if report is not None else status_report(app, config)
+    result = _availability_from_status(app, config, report)
+    result["report"] = report
+    return result
+
+
+def inventory(app, config=None, base_config=None):
+    """Return the shared package inventory with current compatibility evidence."""
+    if config is None:
+        catalog = renorm_config.Catalog(app.ROOT)
+        config, _source = renorm_config.load_or_default(app, catalog, platform_name(app))
+    with renorm_managed._ephemeral_probes(app):
+        return renorm_maintenance.inventory(
+            app, config, base_config, observe=True, probe=True)
+
+
+def overview_reminders(status):
+    """Derive Overview switch reminders from verified provider facts only."""
+    reminders = []
+    for tool in status.get("tools") or ():
+        if tool.get("status") == "compatible":
+            continue
+        configured = tool.get("policy") or tool.get("provider")
+        alternative = tool.get("alternative") or {}
+        other = alternative.get("source")
+        if (other not in ("private", "shared") or other == configured
+                or alternative.get("ok") is not True
+                or alternative.get("unverified")):
+            continue
+        reminders.append({
+            "severity": "warning",
+            "code": "provider-alternative",
+            "name": tool["name"],
+            "configured": configured,
+            "alternative": other,
+            "message": (
+                f"{tool['name']}: configured {configured.title()} Provider is unavailable; "
+                f"{other.title()} is verified compatible and can be selected explicitly. "
+                "RenormTerm does not switch Providers automatically."),
+        })
+    return reminders
+
+
+def overview(app, config=None):
+    """Return facts, deployment information and derived Overview warnings."""
+    if config is None:
+        catalog = renorm_config.Catalog(app.ROOT)
+        config, source_name = renorm_config.load_or_default(app, catalog, platform_name(app))
+    else:
+        source_name = "staged"
+    status = status_report(app, config)
+    deployment = renorm_deployment.inspect(app)
+    source = renorm_deployment.revision_info(app, deployment)
+    reminders = overview_reminders(status)
+    warnings = list(reminders)
+    catalog = renorm_config.Catalog(app.ROOT)
+    missing = set(status.get("missing") or ()) & set(catalog.core)
+    if missing:
+        warnings.append({
+            "severity": "error", "code": "core-unavailable",
+            "message": "Unavailable Core dependencies: " + ", ".join(sorted(missing)),
+        })
+    availability_report = _availability_from_status(app, config, status)
+    unavailable = availability_report.get("unavailable") or []
+    if unavailable:
+        warnings.append({
+            "severity": "warning", "code": "features-unavailable",
+            "message": "Unavailable features/components: " + ", ".join(unavailable),
+        })
+    python = status.get("python") or {}
+    if python.get("configured_error"):
+        warnings.append({
+            "severity": "warning", "code": "python-fallback",
+            "message": "Maintenance Python fallback: " + str(python["configured_error"]),
+        })
+    if python.get("environment"):
+        warnings.append({
+            "severity": "note", "code": "python-override",
+            "message": "RENORM_PYTHON override is active for this invocation",
+        })
+    evidence = renorm_install.transaction_evidence(app)
+    if evidence:
+        state = evidence.get("state") or "unreadable"
+        warnings.append({
+            "severity": "error", "code": "installation-evidence",
+            "message": f"Unfinished installation transaction ({state}); recovery is required "
+                       "before maintenance can continue: " + str(evidence.get("journal")),
+        })
+    return {
+        "status": status,
+        "deployment": deployment,
+        "source": source,
+        "configuration_source": source_name,
+        "warnings": warnings,
+        "reminders": reminders,
+        "availability": availability_report,
+        "evidence": evidence,
+    }
+
+
+def provider_options(app, name):
+    """Return supported configured Provider values for one dependency."""
+    capabilities = renorm_deps.Dependencies(app).policy_capabilities(name)
+    return [value for value in ("private", "shared") if capabilities.get(value)]
+
+
+def _config_changes(catalog, base, config):
+    result = {"features": [], "components": [], "providers": [], "python": None}
+    base = base or catalog.default_config()
+    for identifier, feature in catalog.features.items():
+        before = bool((base.get("features") or {}).get(identifier))
+        after = bool((config.get("features") or {}).get(identifier))
+        if before != after:
+            result["features"].append(
+                {"id": identifier, "name": feature["name"], "enabled": after})
+    for identifier, language in catalog.languages.items():
+        for role in language.get("components", {}):
+            before = bool(((base.get("languages") or {}).get(identifier) or {}).get(role))
+            after = bool(((config.get("languages") or {}).get(identifier) or {}).get(role))
+            if before != after:
+                result["components"].append({
+                    "id": identifier, "role": role,
+                    "name": f"{language['name']} {role.upper()}", "enabled": after,
+                })
+    before_providers = (base.get("dependencies") or {}).get("providers") or {}
+    after_providers = (config.get("dependencies") or {}).get("providers") or {}
+    for name in sorted(set(before_providers) | set(after_providers)):
+        before = before_providers.get(name)
+        after = after_providers.get(name)
+        if before != after:
+            result["providers"].append({"name": name, "before": before, "after": after})
+    if base.get("python") != config.get("python"):
+        result["python"] = {
+            "before": base.get("python") or {"mode": "auto", "path": None},
+            "after": config.get("python") or {"mode": "auto", "path": None},
+        }
+    return result
+
+
+def provider_change_warnings(app, base, config, catalog=None):
+    """Explain every staged Provider target that is unavailable.
+
+    Core targets are red errors; Optional targets are yellow warnings.  A
+    warning is still produced when both Providers are unavailable because the
+    user explicitly selected that target.
+    """
+    catalog = catalog or renorm_config.Catalog(app.ROOT)
+    before_providers = ((base or {}).get("dependencies") or {}).get("providers") or {}
+    after_providers = (config.get("dependencies") or {}).get("providers") or {}
+    changed = [name for name in sorted(after_providers)
+               if before_providers.get(name) != after_providers.get(name)]
+    if not changed:
+        return []
+    deps = renorm_deps.Dependencies(app)
+    decisions = {}
+    with renorm_managed._ephemeral_probes(app):
+        for name in changed:
+            provider = after_providers[name]
+            try:
+                decisions[name] = deps.resolve(name, policy=provider, probe=True)
+            except (OSError, RuntimeError, sp.SubprocessError) as error:
+                decisions[name] = {
+                    "status": "incompatible", "target": None, "error": str(error)}
+    warnings = []
+    for name in changed:
+        provider = after_providers[name]
+        decision = decisions[name]
+        if decision.get("status") == "compatible" and decision.get("target") is not None:
+            continue
+        detail = str(decision.get("error") or "").strip()
+        core = name in catalog.core
+        role = "core" if core else "optional"
+        severity = "error" if core else "warning"
+        if core:
+            message = (
+                f"{name} (Core): the staged {provider.title()} Provider is unavailable. "
+                "New workspaces may not start, and RenormTerm will not automatically switch "
+                "to the other Provider.")
+        else:
+            message = (
+                f"{name} (Optional): the staged {provider.title()} Provider is unavailable; "
+                "features that need it will be unavailable. RenormTerm will not automatically "
+                "switch to the other Provider.")
+        if detail:
+            message += " " + detail
+        warnings.append({
+            "severity": severity,
+            "code": "provider-unavailable-" + role,
+            "name": name,
+            "role": role,
+            "provider": provider,
+            "message": message,
+            "detail": detail,
+        })
+    return warnings
+
+
+_CURRENT_SNAPSHOT = object()
 
 
 def _config_python(app, base, config):
@@ -423,20 +335,170 @@ def _config_python(app, base, config):
     return {"interpreter": info, "identity": renorm_deps.signature(Path(info["path"]))}
 
 
-def config_plan(app, config):
-    """Return the real dry-run plan for display in Review."""
-    options = config_install_options(app, config, True)
-    options.review_observation = True
-    base = renorm_config.load(app, renorm_config.Catalog(app.ROOT))
-    noop = base == config
-    output = "No configuration changes." if noop else capture_install(app, options)
-    reviewed = renorm_maintenance._install_signature(options)
-    python = None if noop else _config_python(app, base, config)
-    return {"kind": "config", "output": output,
-            "digest": signature(dict(reviewed, noop=noop, python=python)),
-            "python": (python or {}).get("interpreter"),
-            "providers": reviewed["providers"], "paths": reviewed["paths"],
-            "blockers": reviewed["blockers"], "clangd": reviewed.get("clangd")}
+def _config_digest_data(config, base_digest, python, warnings):
+    return {"config": config, "base": base_digest, "python": python, "warnings": warnings}
+
+
+def config_plan(app, config, *, base_snapshot=_CURRENT_SNAPSHOT):
+    """Return the pure configuration review plan; never installs software.
+
+    Manager drafts pass the snapshot captured when editing began.  The review
+    derives its base and digest from that snapshot and rejects a stale draft
+    before building a plan when another session already changed the file.
+    """
+    catalog = renorm_config.Catalog(app.ROOT)
+    normalized = catalog.normalized(config)
+    snapshot = renorm_config.snapshot(app)
+    if base_snapshot is not _CURRENT_SNAPSHOT and snapshot != base_snapshot:
+        raise ConfigChanged("Configuration changed in another session.")
+    base = catalog.normalized(json.loads(snapshot)) if snapshot is not None else None
+    base_digest = snapshot_digest(snapshot)
+    python = _config_python(app, base, normalized)
+    changes = _config_changes(catalog, base, normalized)
+    warnings = provider_change_warnings(app, base, normalized, catalog)
+    digest = signature(_config_digest_data(normalized, base_digest, python, warnings))
+    if base == normalized:
+        output = "No configuration changes."
+    else:
+        output = (f"Save configuration version {normalized['version']} with "
+                  f"{len(normalized['dependencies']['providers'])} explicit Providers.\n"
+                  "Feature, Provider and Python changes update configuration only; "
+                  "no packages are installed, repaired or removed.")
+    return {
+        "kind": "config",
+        "output": output,
+        "digest": digest,
+        "base": base_digest,
+        "python": (python or {}).get("interpreter"),
+        "providers": dict(normalized["dependencies"]["providers"]),
+        "changes": changes,
+        "warnings": warnings,
+        "paths": {},
+        "blockers": [],
+        "clangd": None,
+    }
+
+
+def package_operation_actions(app, name):
+    """Return reviewed package operations eligible for the current health state."""
+    catalog = renorm_config.Catalog(app.ROOT)
+    if name not in catalog.tool_names():
+        return []
+    try:
+        state = renorm_private.health(app, name)
+        record = renorm_private.record(app, name)
+        deps = renorm_deps.Dependencies(app)
+    except (OSError, RuntimeError, ValueError):
+        return []
+    if state.get("status") == renorm_private.PENDING or state.get("reason") == "unsafe-path":
+        return []
+    backend = state.get("backend") or (record or {}).get("backend")
+    if backend is None:
+        if name in deps.releases:
+            backend = renorm_private.BACKEND_RELEASE
+        elif name in deps.mason:
+            backend = renorm_private.BACKEND_MASON
+    actions = []
+    if record is None and backend in (
+            renorm_private.BACKEND_RELEASE, renorm_private.BACKEND_MASON):
+        actions.append({
+            "action": "package-install", "label": "Install Private",
+            "request": {"kind": "install", "names": [name]},
+            "title": "Install " + name,
+        })
+    if record is not None and state.get("status") == renorm_private.BROKEN:
+        actions.append({
+            "action": "package-repair", "label": "Repair",
+            "request": {"kind": "repair", "names": [name]},
+            "title": "Repair " + name,
+        })
+    if backend in (renorm_private.BACKEND_RELEASE, renorm_private.BACKEND_MASON) and (
+            state.get("status") in (renorm_private.HEALTHY, renorm_private.BROKEN,
+                                    renorm_private.RESIDUAL)):
+        actions.append({
+            "action": "package-uninstall", "label": "Uninstall Private",
+            "request": {"kind": "package-uninstall", "name": name},
+            "title": "Uninstall " + name,
+        })
+    return actions
+
+
+def clean_plan(app):
+    """Return the shared Clean plan for Manager display and selection."""
+    return renorm_maintenance.plan_clean(app)
+
+
+def clean_category_label(item):
+    return renorm_maintenance.clean_category_label(item)
+
+
+def _upgrade_options(request):
+    archives = request.get("archives")
+    return SimpleNamespace(
+        dry_run=False, yes=True,
+        archives=Path(archives) if archives else None,
+        preset=None, dep=[], feature=[], language=[], component=[],
+        local=False, interactive=False)
+
+
+def upgrade_source_metadata(request):
+    source = Path(request.get("source") or "")
+    source = source.resolve()
+    if not source.is_dir() or source.is_symlink():
+        raise RuntimeError("Upgrade source is missing or unsafe: " + str(source))
+    metadata = renorm_deployment.artifact_metadata(
+        renorm_deployment.read_json(source, renorm_deployment.ARTIFACT))
+    expected = request.get("artifact_id")
+    if expected and metadata["artifact_id"] != expected:
+        raise PlanChanged(
+            "The target application changed; review the upgrade again before applying.")
+    renorm_deployment.verify_tree(source, metadata)
+    renorm_managed.check_artifact_compatibility(source)
+    return source, metadata
+
+
+def prepare_upgrade(app, target=None):
+    """Verify/stage one target archive and build the shared upgrade review plan."""
+    target = (target or "").strip()
+    if not target:
+        archive = None
+        version = None
+    else:
+        expanded = Path(target).expanduser()
+        if (target.endswith(".tar.gz") or "/" in target or "\\" in target
+                or expanded.exists()):
+            archive = expanded
+            if not archive.is_absolute():
+                archive = archive.resolve()
+            version = None
+        else:
+            archive = None
+            version = target
+    temporary = tempfile.mkdtemp(prefix="renorm-manager-upgrade-")
+    try:
+        source = Path(temporary) / "renormterm"
+        if archive is not None:
+            metadata = renorm_managed.extract_upgrade_archive(archive, source)
+            archive_path = str(archive)
+        else:
+            downloaded = renorm_managed.download_upgrade_archive(version, Path(temporary))
+            metadata = renorm_managed.extract_upgrade_archive(downloaded, source)
+            archive_path = str(downloaded)
+        request = {"kind": "upgrade", "source": str(source),
+                   "artifact_id": metadata["artifact_id"]}
+        plan = build_operation_plan(app, request)
+        return {
+            "temporary": temporary,
+            "source": str(source),
+            "archive": archive_path,
+            "metadata": metadata,
+            "request": request,
+            "plan": plan,
+        }
+    except BaseException:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
+
 
 def build_operation_plan(app, request):
     kind = request.get("kind")
@@ -445,29 +507,35 @@ def build_operation_plan(app, request):
         if not name:
             raise RuntimeError("Select a package to remove")
         return renorm_maintenance.plan_package_uninstall(
-            app, name, config=request.get("config"),
-            installation=request.get("installation"))
+            app, name, installation=request.get("installation"))
+    if kind == "install":
+        names = sorted(set(request.get("names") or []))
+        if not names:
+            raise RuntimeError("Select a package to install")
+        return renorm_maintenance.plan_package_install(app, names)
     if kind == "repair":
         names = sorted(set(request.get("names") or []))
-        return renorm_maintenance.plan_package_repair(
-            app, names, config=request.get("config"),
-            install_missing=bool(request.get("install")),
-            activate=bool(request.get("activate")))
+        if not names:
+            raise RuntimeError("Select a package to repair")
+        return renorm_maintenance.plan_package_repair(app, names)
     if kind == "clean":
         paths = sorted(set(request.get("paths") or []))
         plan = renorm_maintenance.plan_clean(app)
         return renorm_maintenance.select_clean(plan, paths)
+    if kind == "upgrade":
+        source, metadata = upgrade_source_metadata(request)
+        return renorm_managed.plan_upgrade(
+            app, source, metadata, _upgrade_options(request))
     raise RuntimeError(f"Unknown Manager operation: {kind}")
 
 
 def plan_digest(plan):
-    if plan.get("kind") == "package-uninstall" and plan.get("installation") and plan.get("install_signature"):
-        return signature({key: value for key, value in plan.items()
-                          if key != "plan_output"})
+    if plan.get("kind") in ("install", "repair", "package-uninstall", "upgrade"):
+        return renorm_install.plan_fingerprint(plan)
     return signature(plan)
 
 
-def _operation_problems(plan):
+def operation_problems(plan):
     problems = []
     for key in ("errors", "conflicts", "blockers", "blocked"):
         values = plan.get(key) or []
@@ -480,23 +548,54 @@ def _operation_problems(plan):
     return problems
 
 
+_operation_problems = operation_problems
+
+
+def operation_review_lines(plan):
+    """Return shared presentation lines for one reviewed operation plan."""
+    kind = plan.get("kind") if isinstance(plan, dict) else None
+    if kind in ("install", "repair", "package-uninstall", "upgrade", "first-install"):
+        lines = []
+        for role, text in renorm_install.plan_review_lines(plan):
+            if role == "title":
+                role = "section"
+            lines.append((role, text))
+        return lines
+    if kind == "clean":
+        lines = [("section", "Selected cleanup")]
+        for item in plan.get("items") or []:
+            state = "Blocked" if item.get("blocked") else "Remove"
+            lines.append((
+                "warning" if item.get("blocked") else "body",
+                f"{state}: {Path(item['path']).name} | "
+                f"{renorm_maintenance.clean_category_label(item)} | "
+                f"{item.get('size', 0)} bytes | {item.get('description', '')}"))
+        for notice in plan.get("notices") or ():
+            lines.append(("hint", notice))
+        if plan.get("blocked"):
+            lines.append(("warning", "Blocked: " + str(plan["blocked"])))
+        return lines
+    return [("warning", "Unknown operation plan")]
+
+
 def apply_operation(app, request, plan):
     problems = _operation_problems(plan)
     if problems:
         raise RuntimeError("; ".join(problems))
     kind = request.get("kind")
-    if kind == "relocation":
-        raise RuntimeError("This dependency-management operation is not supported")
-    if kind == "package-uninstall":
-        renorm_maintenance.print_package_uninstall(plan)
-        renorm_maintenance.apply_package_uninstall(app, plan)
-        return
-    if kind == "repair":
-        renorm_maintenance.print_package_repair(plan)
-        renorm_maintenance.apply_package_repair(app, plan)
+    if kind in ("install", "repair", "package-uninstall"):
+        renorm_maintenance.print_package_plan(plan)
+        renorm_install.apply_package_plan(app, plan)
         return
     if kind == "clean":
         renorm_maintenance.apply_clean(app, plan)
+        return
+    if kind == "upgrade":
+        source, metadata = upgrade_source_metadata(request)
+        options = _upgrade_options(request)
+        renorm_managed.upgrade_locked(
+            app, source, metadata, options, renorm_maintenance,
+            expected=renorm_install.plan_fingerprint(plan))
         return
     raise RuntimeError(f"Unknown Manager operation: {kind}")
 
@@ -507,8 +606,18 @@ APPLY_STAGING = "Staging and verifying the runtime…"
 APPLY_MILESTONES = frozenset((APPLY_CHECKING, APPLY_INSTALLING, APPLY_STAGING))
 
 
+def save_configuration(app, config, *, dry_run=False, base_snapshot=_CURRENT_SNAPSHOT):
+    """Unified CLI/Manager pure configuration save using the reviewed core."""
+    catalog = renorm_config.Catalog(app.ROOT)
+    normalized = catalog.normalized(config)
+    plan = config_plan(app, normalized, base_snapshot=base_snapshot)
+    plan["config"] = normalized
+    return apply_config_plan(app, plan, dry_run)
+
+
 def apply_config_plan(app, plan, dry_run=False, *, progress=False):
-    """Validate and apply a staged configuration with plan comparison."""
+    """Validate and save complete v3 configuration only, under the lock."""
+    renorm_deps.require_current_schema(app)
     catalog = renorm_config.Catalog(app.ROOT)
     config = catalog.normalized(plan.get("config"))
     expected_base = plan.get("base")
@@ -518,48 +627,32 @@ def apply_config_plan(app, plan, dry_run=False, *, progress=False):
         current = renorm_config.snapshot(app)
         if snapshot_digest(current) != expected_base:
             raise ConfigChanged("Configuration changed in another session.")
-        reviewed = plan.get("output")
-        reviewed_digest = plan.get("digest")
-        if not reviewed_digest:
-            raise RuntimeError("Missing reviewed install plan")
-        options = config_install_options(app, config, True)
         old_config = renorm_config.load(app, catalog)
-        noop = old_config == config
-        if noop:
+        if old_config == config:
             if dry_run:
                 print("No configuration changes.")
             return 0
-        if progress and not dry_run:
-            print(APPLY_CHECKING, flush=True)
-        actual = capture_install(app, options)
-        execution = renorm_maintenance._install_signature(options)
+        running = renorm_maintenance.activity(app)
+        if renorm_maintenance._active(running):
+            raise RuntimeError(
+                "Close running RenormTerm work before changing configuration: "
+                + renorm_maintenance._activity_message(running))
+        reviewed_digest = plan.get("digest")
+        if not reviewed_digest:
+            raise RuntimeError("Missing reviewed configuration plan")
         python = _config_python(app, old_config, config)
-        if reviewed_digest != signature(dict(execution, noop=False, python=python)):
-            raise PlanChanged(changed_output(reviewed or "", actual))
-        clangd = execution.get("clangd")
-        if plan.get("clangd") != clangd:
-            raise PlanChanged("The reviewed clangd executable changed. Review it again before applying.")
-        blockers = execution["blockers"]
-        if blockers:
-            raise RuntimeError("Dependencies need attention: " + "; ".join(blockers))
+        warnings = provider_change_warnings(app, old_config, config, catalog)
+        actual = signature(_config_digest_data(config, expected_base, python, warnings))
+        if reviewed_digest != actual:
+            raise PlanChanged(
+                "The configuration or its Python validation changed. "
+                "Review it again before applying.")
         if dry_run:
-            print(actual)
+            print("No configuration changes." if old_config == config else
+                  "Save complete configuration only; no package changes.")
             return 0
-        python_record = python["interpreter"]["path"] if python else None
-        options = config_install_options(app, config, False)
-        options.expected_config = current
-        options.python_record = python_record
-        options.reviewed_clangd = clangd
-        options.reviewed_signature = execution
-        options.manager_progress = progress
-        renorm_maintenance.install(app, options)
+        renorm_config.save(app, config)
         return 0
-
-
-def changed_output(reviewed, actual):
-    lines = list(difflib.unified_diff(reviewed.splitlines(), actual.splitlines(),
-                                      fromfile="reviewed", tofile="actual", lineterm=""))
-    return "The operation plan changed. Review it again before applying.\n" + "\n".join(lines[:80])
 
 
 def apply_request(app, value):
@@ -575,7 +668,7 @@ def apply_request(app, value):
     problems = _operation_problems(plan)
     if problems:
         raise RuntimeError("; ".join(problems))
-    with renorm_maintenance.locked(app):
+    with renorm_maintenance.locked(app, recover=request.get("kind") != "clean"):
         locked_plan = build_operation_plan(app, request)
         if plan_digest(locked_plan) != actual:
             raise PlanChanged("The operation plan changed. Review it again before applying.")
@@ -638,15 +731,3 @@ def write_plan(app, value):
             path.unlink(missing_ok=True)
             raise
     return path
-
-
-def run_plan(app, value):
-    path = write_plan(app, value)
-    try:
-        return sp.run(renorm_argv(app, "_manager-run", str(path)),
-                      stdin=sp.DEVNULL, check=False).returncode
-    finally:
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass

@@ -46,8 +46,8 @@ Usage: install.sh [--version VERSION | --archive PATH] [--dry-run] [--upgrade]
                   [--interactive | --yes | --non-interactive] [installer options]
 
 Defaults to the latest stable GitHub Release. --archive requires a matching
-.tar.gz.sha256 file. Installer options include --preset, --dependency-mode, --dep,
---feature, --language, --component, --archives, --local and --pilot.
+.tar.gz.sha256 file. Installer options include --preset, --dep, --feature, --language,
+--component, --archives, --local and --pilot.
 HELP
             exit 0
             ;;
@@ -192,6 +192,7 @@ try:
             ("bin/renorm_managed.py", "INDEX_VERSION", "Project Index"),
             ("bin/renorm_config.py", "CONFIG_VERSION", "Configuration"),
             ("bin/renorm_deps.py", "DEPENDENCY_SCHEMA_VERSION", "Dependency metadata schema"),
+            ("bin/renorm_private.py", "SCHEMA_VERSION", "Private installation records"),
         )
         found = {}
         for relative, name, label in specs:

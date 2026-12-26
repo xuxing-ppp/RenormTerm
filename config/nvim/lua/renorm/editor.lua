@@ -68,16 +68,29 @@ function M.setup()
       end
     end,
   })
+  local public_defaults = {
+    formatterMode = "typstyle",
+    exportPdf = "never",
+    outputPath = require("renorm.preview").export_dir() .. "/$dir/$name",
+  }
+  local toolcfg = require("renorm.toolcfg")
   vim.lsp.config("tinymist", {
     root_dir = require("renorm.project").root(),
-    settings = {
-      formatterMode = "typstyle",
-      exportPdf = "never",
-      outputPath = require("renorm.preview").export_dir() .. "/$dir/$name",
-    },
+    settings = toolcfg.lsp_settings("tinymist", public_defaults) or public_defaults,
   })
+  for _, server in ipairs({
+    "pyright", "lua_ls", "bashls", "jsonls", "texlab",
+  }) do
+    local current = vim.lsp.config[server]
+    local defaults = type(current) == "table" and type(current.settings) == "table"
+      and current.settings or {}
+    local settings = toolcfg.lsp_settings(server, defaults)
+    if settings then vim.lsp.config(server, { settings = settings }) end
+  end
+  toolcfg.notify_warnings()
   vim.lsp.config("ruff", { on_attach = function(client) client.server_capabilities.hoverProvider = false end })
-  vim.lsp.config("clangd", { filetypes = { "c", "cpp", "objc", "objcpp", "cuda" } })
+  vim.lsp.config("clangd", { filetypes = { "c", "cpp", "objc", "objcpp", "cuda" },
+    cmd = { "clangd", "--enable-config" } })
   local features = require("renorm.features")
   local servers = features.lsp_servers() or { "bashls", "clangd", "jsonls", "lua_ls", "marksman", "pyright",
     "ruff", "taplo", "tinymist" }
@@ -87,7 +100,8 @@ function M.setup()
     if cmd then
       local current = vim.lsp.config[server] or {}
       local arguments = type(current.cmd) == "table" and current.cmd or {}
-      vim.lsp.config(server, { cmd = vim.list_extend({ cmd }, vim.list_slice(arguments, 2)) })
+      local extra = server == "jsonls" and { "--stdio" } or vim.list_slice(arguments, 2)
+      vim.lsp.config(server, { cmd = vim.list_extend({ cmd }, extra) })
       enabled[#enabled + 1] = server
     end
   end

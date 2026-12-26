@@ -1,0 +1,1708 @@
+#!/usr/bin/env python3
+"""Launch RenormTerm and maintain its user-owned deployment."""
+
+import argparse
+import struct
+from contextlib import ExitStack, suppress
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess as sp
+import sys
+import tempfile
+import uuid
+
+# The installed entry point runs directly from the application directory.
+sys.dont_write_bytecode = True
+
+import renorm_config
+import renorm_deps
+import renorm_deployment
+import renorm_image
+import renorm_install
+import renorm_keys
+import renorm_maintenance
+import renorm_managed
+import renorm_manager
+import renorm_plan
+import renorm_private
+import renorm_settings
+import renorm_settings_ui
+import renorm_title
+import renorm_test
+import renorm_platform as host
+from renorm_manage import Manager, default_shell, menu_theme, runtime_start
+from renorm_macos import DarwinManager
+from renorm_platform import repair_lua_launcher
+
+
+ROOT = Path(__file__).resolve().parents[1]
+if host.DARWIN and (outer_home := os.environ.pop("RENORM_OUTER_HOME", None)):
+    os.environ["HOME"] = outer_home
+HOME = Path.home()
+ENTRY = HOME / ".local/bin/renorm"
+
+
+APP = "renormterm"
+
+def manager():
+    return (DarwinManager if host.DARWIN else Manager)(sys.modules[__name__])
+
+
+LEGACY_BASH_HOOK = (
+    b'# RenormTerm\n'
+    b'if [ -r "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.bash" ]; then\n'
+    b'    . "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.bash"\n'
+    b'fi\n'
+)
+BASH_HOOK = (
+    b'# RenormTerm\n'
+    b'if [ -n "${BASH_VERSION:-}" ] && [ -z "${__RENORM_SHELL_HOOK_LOADED:-}" ]; then\n'
+    b'    if [ -r "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.bash" ]; then\n'
+    b'        __RENORM_SHELL_HOOK_LOADED=1\n'
+    b'        . "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.bash"\n'
+    b'    fi\n'
+    b'fi\n'
+)
+ZSH_HOOK = (
+    b'# RenormTerm\n'
+    b'if [[ -n ${ZSH_VERSION:-} && -z ${__RENORM_SHELL_HOOK_LOADED:-} ]]; then\n'
+    b'    if [[ -r "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.zsh" ]]; then\n'
+    b'        typeset -g __RENORM_SHELL_HOOK_LOADED=1\n'
+    b'        source "${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/shell/init.zsh"\n'
+    b'    fi\n'
+    b'fi\n'
+)
+HOOK = BASH_HOOK
+SHELL_HOOK_MARKER = b'# RenormTerm\n'
+SHELL_HOOK_BLOCKS = {"bash": (BASH_HOOK, LEGACY_BASH_HOOK), "zsh": (ZSH_HOOK,)}
+SHELL_HOOK_NAMES = {
+    "bash": (".bashrc", ".bash_profile", ".bash_login", ".profile"),
+    "zsh": (".zshrc",),
+}
+
+
+def xdg(name, default):
+    value = Path(os.environ.get("RENORM_ORIGINAL_" + name, os.environ.get(name)) or default)
+    return value if value.is_absolute() else Path(default)
+
+
+CONFIG = xdg("XDG_CONFIG_HOME", HOME / ".config") / APP
+DATA = xdg("XDG_DATA_HOME", HOME / ".local/share") / APP
+STATE = xdg("XDG_STATE_HOME", HOME / ".local/state") / APP
+CACHE = xdg("XDG_CACHE_HOME", HOME / ".cache") / APP
+RUNTIME = xdg("XDG_RUNTIME_DIR", host.runtime_base())
+MANIFEST = STATE / "deployment.json"
+RUNTIME_DATA = DATA / "runtime"
+NVIM_LOG_LIMIT = 5 * 1024 * 1024
+# Only values that Zellij or the workspace editor can overwrite.
+SHELL_BASELINE = "RENORM_SHELL_BASELINE"
+SHELL_VARIABLES = (
+    "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR", "VIM", "VIMRUNTIME", "NVIM_APPNAME", "NVIM_LOG_FILE",
+)
+
+
+def run(*args, **kwargs):
+    return sp.run(args, check=True, **kwargs)
+
+
+def execute(*args, env=None):
+    os.execvpe(str(args[0]), [str(arg) for arg in args], env or os.environ)
+
+
+def manifest():
+    return json.loads(MANIFEST.read_text()) if MANIFEST.is_file() else {}
+
+
+def paths(root=None):
+    root = ROOT if root is None else root
+    return {CONFIG / name: root / "config" / name
+            for name in ("nvim", "zellij", "lazygit", "shell")} | {ENTRY: root / "bin/renorm"}
+
+
+def owned_link(path, recorded):
+    return path.is_symlink() and str(path.readlink()) == recorded.get(str(path))
+
+
+def editor_env(runtime=RUNTIME_DATA):
+    env = os.environ.copy()
+    env.update(RENORM_ROOT=str(ROOT), RENORM_ENTRY=str(ROOT / "bin/renorm"),
+               RENORM_DATA=str(runtime), RENORM_STATE=str(STATE), RENORM_CACHE=str(CACHE),
+               RENORM_PLAN=str(renorm_plan.plan_path(sys.modules[__name__])))
+    env["RENORM_PYTHON"] = sys.executable
+    env["PATH"] = os.pathsep.join(map(str, dict.fromkeys((
+        renorm_plan.commands_dir(sys.modules[__name__]), ROOT / "bin", ENTRY.parent,
+        *map(Path, env["PATH"].split(os.pathsep)),
+    ))))
+    return env
+
+
+def shell_baseline():
+    if SHELL_BASELINE in os.environ:
+        return os.environ[SHELL_BASELINE]
+    return json.dumps({key: os.environ[key] for key in SHELL_VARIABLES if key in os.environ})
+
+
+def terminal_env():
+    baseline = json.loads(shell_baseline())
+    retained = {"RENORM_WORKSPACE_PREFIX",
+                "RENORM_TEST_RUN", "RENORM_ORIGINAL_XDG_RUNTIME_DIR"}
+    env = {key: value for key, value in os.environ.items()
+           if key not in SHELL_VARIABLES and key not in ("NVIM", "NVIM_LISTEN_ADDRESS", "ZELLIJ")
+           and not key.startswith("ZELLIJ_") and (not key.startswith("RENORM_") or key in retained)}
+    env.update({key: baseline[key] for key in SHELL_VARIABLES if key in baseline})
+    env["RENORM_PYTHON"] = sys.executable
+    app = sys.modules[__name__]
+    plan_directory = str(renorm_plan.commands_dir(app))
+    env["RENORM_PLAN"] = str(renorm_plan.plan_path(app))
+    env["PATH"] = os.pathsep.join(dict.fromkeys((
+        plan_directory, *(entry for entry in env.get("PATH", "").split(os.pathsep) if entry),
+    )))
+    return env
+
+
+def tool_command(name):
+    """Return the command entry recorded in the active global execution plan."""
+    return renorm_plan.command(sys.modules[__name__], name)
+
+
+def prepare_nvim_log(directory, names):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Serialize rotation across editor launches without waiting on another process.
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for name in names:
+            log = directory / name
+            with suppress(FileNotFoundError):
+                info = log.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_size >= NVIM_LOG_LIMIT:
+                    log.replace(log.with_name(name + ".1"))
+    except BlockingIOError:
+        pass
+    except OSError as error:
+        with suppress(OSError):
+            print(f"renorm: Could not rotate Neovim logs: {error}", file=sys.stderr)
+    finally:
+        os.close(directory_fd)
+
+    log = directory / "log"
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(log, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"Not a regular log file: {log}")
+    finally:
+        os.close(fd)
+    return str(log)
+
+
+def nvim_log_file():
+    # Neovim can log before loading init.lua. Give it a usable destination
+    # so its own startup fallback does not create .nvimlog in the project.
+    try:
+        return prepare_nvim_log(STATE / "nvim", ("log", "lsp.log", "mason.log"))
+    except OSError as error:
+        with suppress(OSError):
+            print(f"renorm: Could not open the Neovim log: {error}", file=sys.stderr)
+    try:
+        os.close(os.open("/dev/stderr", os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK))
+    except OSError:
+        # Some inherited stderr descriptors, such as Unix sockets, cannot be reopened.
+        for parent in (Path("/tmp"), Path("/var/tmp")):
+            with suppress(OSError, RuntimeError):
+                directory = parent / f"{APP}-nvim-{os.getuid()}"
+                Manager.private(directory)
+                return prepare_nvim_log(directory, ("log",))
+    return "/dev/stderr"
+
+
+def nvim_env(runtime=RUNTIME_DATA):
+    try:
+        renorm_settings.ensure_migrated(sys.modules[__name__])
+    except (OSError, RuntimeError, ValueError, ImportError):
+        pass
+    env = editor_env(runtime)
+    env["NVIM_APPNAME"] = APP + "/nvim"
+    # Neovim's private run directory is independent of the login's systemd bus.
+    if host.LINUX:
+        env.setdefault("RENORM_SYSTEMD_RUNTIME_DIR", env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    for key, path in (
+        ("XDG_CONFIG_HOME", CONFIG), ("XDG_DATA_HOME", DATA),
+        ("XDG_STATE_HOME", STATE), ("XDG_CACHE_HOME", CACHE),
+    ):
+        env[key] = str(path.parent)
+    # The child isolates its own XDG tree; resolve the user's native Neovim init
+    # from the launch environment before that isolation takes effect.
+    env["RENORM_USER_NVIM_INIT"] = str(
+        xdg("XDG_CONFIG_HOME", HOME / ".config") / "nvim/init.lua")
+    if RUNTIME.is_dir():
+        env["XDG_RUNTIME_DIR"] = str(RUNTIME)
+    else:
+        env.pop("XDG_RUNTIME_DIR", None)
+    env["RENORM_SOCKETS"] = str(host.socket_root(
+        RUNTIME, xdg("XDG_CACHE_HOME", HOME / ".cache"), True, namespace=STATE))
+    for key in ("TMPDIR", "TMP", "TEMP"):
+        if key in env and not Path(env[key]).is_absolute():
+            env.pop(key)
+
+    env["NVIM_LOG_FILE"] = nvim_log_file()
+    return env
+
+
+def private_directory(path, label):
+    """Create a RenormTerm-owned private directory without touching its contents."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError(f"{label}: {path}")
+    if info.st_mode & 0o077:
+        os.chmod(path, 0o700)
+
+
+def private_permission_file(path):
+    """Return an existing private permission file or reject an untrusted one."""
+    info = path.lstat() if os.path.lexists(path) else None
+    if info is None:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError(f"Unsafe plugin permission file: {path}")
+    # A file that was group/other-writable may already have been modified.
+    # Tightening its mode is not enough to make its contents trustworthy.
+    if info.st_mode & 0o022:
+        raise RuntimeError(f"Unsafe plugin permission file: {path}")
+    if info.st_mode & 0o077:
+        os.chmod(path, 0o600)
+    return info
+
+
+def zellij_env(make_runtime=True):
+    env = editor_env()
+    sockets = host.socket_root(RUNTIME, xdg("XDG_CACHE_HOME", HOME / ".cache"), make_runtime, namespace=STATE)
+    env["ZELLIJ_SOCKET_DIR"] = str(sockets)
+    env["XDG_CACHE_HOME"] = str(CACHE / "zellij-runtime")
+    env["XDG_DATA_HOME"] = str(DATA / "multiplexer")
+    env["XDG_STATE_HOME"] = str(STATE / "multiplexer")
+    if make_runtime:
+        private_directory(CACHE, "Unsafe RenormTerm cache directory")
+        private_directory(CACHE / "zellij-runtime", "Unsafe Zellij cache directory")
+        if host.DARWIN:
+            private_directory(CACHE / "zellij-home", "Unsafe Zellij home directory")
+    if host.DARWIN:
+        env["RENORM_OUTER_HOME"] = str(HOME)
+        env["HOME"] = str(CACHE / "zellij-home")
+    return env
+
+
+def name_workspace_pane():
+    """Give the editor pane a stable native Zellij title."""
+    pane = os.environ.get("ZELLIJ_PANE_ID")
+    if not pane:
+        return
+    env = dict(os.environ)
+    pane_id = pane if pane.startswith("terminal_") else f"terminal_{pane}"
+    with suppress(OSError, RuntimeError, sp.SubprocessError):
+        executable = tool_command("zellij")
+        sp.run([executable, "action", "rename-pane", "--pane-id", pane_id, "Workspace"],
+               env=env, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+               timeout=2, check=False)
+
+
+def undo_zellij_env():
+    for key in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+        original = os.environ.pop("RENORM_ORIGINAL_" + key, None)
+        if original:
+            os.environ[key] = original
+        elif original == "":
+            os.environ.pop(key, None)
+
+
+def zellij(*args, layout=None, make_runtime=True, client_token=None):
+    try:
+        renorm_settings.ensure_migrated(sys.modules[__name__])
+    except (OSError, RuntimeError, ValueError, ImportError):
+        pass
+    env = zellij_env(make_runtime)
+    env[SHELL_BASELINE] = shell_baseline()
+    for key in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+        env["RENORM_ORIGINAL_" + key] = os.environ.get("RENORM_ORIGINAL_" + key, os.environ.get(key, ""))
+    source = ROOT / "config/zellij"
+    shortcuts = renorm_keys.registry(ROOT)
+    config = source
+    if make_runtime:
+        # Zellij may save local preferences. Give it a private runtime copy.
+        config = Path(env["ZELLIJ_SOCKET_DIR"]) / "config"
+        Manager.private(config)
+        target = config / "config.kdl"
+        contents = (source / "config.kdl").read_text()
+        # Zellij otherwise follows the host terminal's light/dark report.
+        # RenormTerm already owns the palette choice, so pin the matching
+        # native frame theme before the first render.
+        contents += f'\nexplicit_theme_hue "{menu_theme(sys.modules[__name__])}"\n'
+        contents += "\n" + renorm_keys.bindings(shortcuts, str(ROOT / "bin/renorm"),
+                                                quit_graphics=layout == "graphics")
+        plugin = source / "popup/renorm-popup.wasm"
+        url = json.dumps(plugin.as_uri(), ensure_ascii=False)
+        entry = json.dumps(str(ROOT / "bin/renorm"), ensure_ascii=False)
+        home = json.dumps(str(HOME.resolve()), ensure_ascii=False)
+        contents += f"\nplugins {{ renorm-project-bar location={url} {{ project_bar \"1\"; home {home}; }}; }}\n"
+        hint_config = " ".join(
+            f"hint_{mode.lower()} {json.dumps(label, ensure_ascii=False)};"
+            for mode, label in renorm_keys.hints(shortcuts).items()
+        )
+        contents += f"\nload_plugins {{ {url} {{ url {url}; entry {entry}; hint_delay {json.dumps(str(shortcuts['delay']))}; {hint_config} }}; }}\n"
+        # The plugin is bundled with RenormTerm. Pre-authorize only this exact
+        # artifact in RenormTerm's isolated Zellij cache.
+        if host.DARWIN:
+            permission_dir = Path(env["HOME"]) / "Library/Caches/org.Zellij-Contributors.Zellij"
+        else:
+            permission_dir = Path(env["XDG_CACHE_HOME"]) / "zellij"
+        private_directory(permission_dir, "Unsafe plugin permission directory")
+        permissions = permission_dir / "permissions.kdl"
+        grant = ("ChangeApplicationState; InterceptInput; RunCommands; OpenTerminalsOrPlugins; "
+                 "ReadApplicationState; WriteToStdin; ReadPaneContents;")
+        quoted_plugin = json.dumps(str(plugin), ensure_ascii=False)
+        previous_grant = f"{quoted_plugin} {{ {grant} }}\n"
+        new_grant = f"{quoted_plugin} {{ {grant} MessageAndLaunchOtherPlugins; }}\n"
+        info = private_permission_file(permissions)
+        if info is None:
+            Manager.write_file(permissions, new_grant)
+        else:
+            grants = permissions.read_text()
+            if grants == previous_grant:
+                Manager.write_file(permissions, new_grant)
+            elif (quoted_plugin not in grants
+                  and renorm_deployment.inspect(sys.modules[__name__], {})["owner"] == "renormterm"):
+                # A migrated installation keeps the existing private permission
+                # cache. Grant the bundled plugin at its new versioned path.
+                Manager.write_file(permissions, grants.rstrip("\n") + "\n" + new_grant)
+        if target.is_symlink() or not target.is_file() or target.read_text() != contents:
+            Manager.write_file(target, contents)
+    command = [tool_command("zellij"), "--config-dir", config, "--data-dir", DATA / "zellij"]
+    if layout:
+        command += ["--layout", source / "layouts" / (layout + ".kdl")]
+    if client_token:
+        preset = config.parent / "clients" / client_token / "keys.kdl"
+        keys = renorm_keys.bindings(shortcuts, str(ROOT / "bin/renorm"), args[1], client_token,
+                                   f8=os.environ.get("RENORM_WORKSPACE_PREFIX") == "F8")
+        Manager.write_file(preset, keys.replace("keybinds clear-defaults=true {", "keybinds {", 1))
+        args += ("options", "--keybinds-preset", preset)
+    return command + list(args), env
+
+
+def launch(directory):
+    if not os.isatty(0):
+        raise RuntimeError("A terminal is required. Use ssh -t from a remote client.")
+    return manager().open(directory)
+
+
+def browse(directory="."):
+    """Run the file browser outside the shell integration.
+
+    A child process cannot change its parent's directory, so this form prints
+    the selected directory. ``rb`` uses the shell integration to change it.
+    """
+    if not os.isatty(0):
+        raise RuntimeError("A terminal is required for the file browser.")
+    start = Path(directory).expanduser().resolve(strict=True)
+    if not start.is_dir():
+        raise RuntimeError(f"Not a directory: {start}")
+    with tempfile.TemporaryDirectory(prefix="renorm-browse-") as temporary:
+        selection = Path(temporary) / "selection"
+        result = sp.run([sys.executable, "-B", str(ROOT / "bin/renorm"), "_browse",
+                         str(selection), str(start)])
+        if result.returncode:
+            raise RuntimeError("The file browser did not exit cleanly")
+        if not selection.is_file():
+            return 0
+        parts = selection.read_bytes().split(b"\0")
+        if len(parts) != 3 or parts[2]:
+            raise RuntimeError("The file browser returned an invalid selection")
+        action, path = parts[:2]
+    if action == b"cd":
+        print(os.fsdecode(path))
+        print("renorm: shell integration is not loaded; load it to use 'rb' for directory changes.",
+              file=sys.stderr)
+        return 0
+    if action == b"open":
+        return launch(os.fsdecode(path))
+    raise RuntimeError("The file browser returned an unknown action")
+
+
+def run_browser(args):
+    """Keep the browser visible to maintenance after releasing the startup lock."""
+    if not os.environ.get("ZELLIJ"):
+        renorm_title.set_title("RenormTerm | Browse")
+    with ExitStack() as lifetime:
+        with runtime_start(sys.modules[__name__], "browse"):
+            env = nvim_env()
+            env["RENORM_BROWSE_RESULT"], env["RENORM_BROWSE_START"] = args[:2]
+            env["RENORM_BROWSE_MODE"] = args[2] if len(args) > 2 else "shell"
+            control = manager()
+            workspace = os.environ.get("ZELLIJ_SESSION_NAME") or os.environ.get("RENORM_WORKSPACE")
+            if workspace:
+                with control.locked() as index:
+                    record = index["workspaces"].get(workspace)
+                if record:
+                    env["RENORM_PROJECT_ROOT"] = record["path"]
+            control.private(control.clients_dir)
+            path = control.clients_dir / uuid.uuid4().hex
+            path.mkdir(mode=0o700)
+            lifetime.callback(shutil.rmtree, path)
+            child = lifetime.enter_context(sp.Popen(
+                [tool_command("nvim"), "-u", ROOT / "config/nvim/init.lua"], env=env))
+            try:
+                control.write_json(path / "client.json", {
+                    "project": "browse", "pid": child.pid,
+                    "start": control.client_process(child.pid).start})
+            except BaseException:
+                if child.poll() is not None:
+                    return child.returncode
+                child.terminate()
+                raise
+        return child.wait()
+
+
+def restore_systemd_runtime():
+    # Workspace shells use a private XDG_RUNTIME_DIR; management needs the user bus.
+    if host.LINUX and (runtime := os.environ.get("RENORM_SYSTEMD_RUNTIME_DIR")):
+        os.environ["XDG_RUNTIME_DIR"] = runtime
+
+
+def graphics_check():
+    if not os.isatty(0) or os.environ.get("ZELLIJ"):
+        raise RuntimeError("Run the graphics check from the SSH shell, outside Zellij.")
+    return renorm_test.supervise(str(ROOT / "bin/renorm"), "_graphics-start", str(RUNTIME_DATA))
+
+
+def graphics():
+    print("RenormTerm graphics check\n")
+    print("Ctrl-r l + arrows: focus | Ctrl-r l Z: fullscreen | Ctrl-r w c: exit")
+    print("renorm _view pdf /usr/share/doc/shared-mime-info/shared-mime-info-spec.pdf")
+    print("renorm _view image /usr/share/pixmaps/nvidia-settings.png")
+    print("Use any local scanned PDF and large image to repeat the check. q closes the viewer.")
+    sys.stdout.flush()
+    path = renorm_test.worker()
+    env = editor_env()
+    env.update(HISTFILE=str(path / "history"), XDG_RUNTIME_DIR=str(path / "run"))
+    execute("bash", "--rcfile", ROOT / "config/shell/rc.bash", "-i", env=env)
+
+
+def restore_pdf_mark(path, state_path, reader):
+    # TermPDF v0.5.0 keys marks by canonical path and PDF hash. A Typst
+    # render is rebuilt in a fresh private directory, so seed its new key.
+    try:
+        state = json.loads(state_path.read_text())
+        mark = state.get("mark") if isinstance(state, dict) else None
+        if not isinstance(mark, dict) or not {
+            "ref_id", "page_index", "relative_x", "relative_y", "zoom_percent",
+        } <= mark.keys():
+            return
+        resolved = path.resolve()
+        digest = renorm_deps.file_digest(resolved)
+        key = hashlib.sha256(os.fsencode(resolved) + b"\0" + digest.encode()).hexdigest()
+        directory = reader / "Library/Application Support" if host.DARWIN else reader
+        marks = directory / "termpdf/marks.json"
+        marks.parent.mkdir(parents=True, exist_ok=True)
+        marks.write_text(json.dumps({"schema": "termpdf.marks.v1", "documents": {
+            key: {"source_path": str(resolved), "source_sha256": digest, "marks": {"renorm-session": mark}},
+        }}))
+    except (OSError, ValueError):
+        pass
+
+
+def termpdf_control_socket(binary, value):
+    """Return a safe control-socket path only for a capable TermPDF build."""
+    try:
+        candidate = Path(value).absolute()
+        parent = candidate.parent.resolve(strict=True)
+        resolved = parent / candidate.name
+        if len(os.fsencode(resolved)) > 100:
+            return None
+        info = parent.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077):
+            return None
+        if os.path.lexists(resolved):
+            return None
+        requirements = json.loads((ROOT / "deps/compatibility.json").read_text())
+        if not renorm_deps.tool_capability(
+                requirements, "termpdf", "control_socket", binary, os.environ):
+            return None
+        return str(resolved)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def preview_ready(resource_dir):
+    """Mark that a preview viewer completed its own initialization."""
+    if not resource_dir:
+        return
+    try:
+        (Path(resource_dir) / "ready").write_text("")
+    except OSError:
+        pass
+
+
+def run_termpdf(args, control_socket, resource_dir=None):
+    """Run TermPDF, retrying once without an unavailable control socket."""
+    with tempfile.TemporaryFile() as errors:
+        process = sp.Popen(args, stderr=errors)
+        try:
+            code = process.wait(timeout=1.0)
+        except sp.TimeoutExpired:
+            preview_ready(resource_dir)
+            code = process.wait()
+        if code == 0:
+            return code
+        errors.seek(0)
+        detail = errors.read().decode("utf-8", "replace")
+        if control_socket and "control socket" in detail.lower():
+            try:
+                os.unlink(control_socket)
+            except OSError:
+                pass
+            try:
+                index = args.index("--control-socket")
+            except ValueError:
+                index = -1
+            fallback = args[:index] + args[index + 2:] if index >= 0 else args
+            return run_termpdf(fallback, None, resource_dir)
+        if detail:
+            sys.stderr.write(detail)
+        return code
+
+
+def view(kind, path, resource_dir=None, control_socket=None):
+    path = Path(path).absolute()
+    state_path = Path(resource_dir) / "state.json" if resource_dir else None
+    if not control_socket and resource_dir:
+        marker = Path(resource_dir) / "control-socket"
+        try:
+            control_socket = marker.read_text().strip()
+        except OSError:
+            pass
+    if kind == "markdown":
+        env = nvim_env()
+        if state_path:
+            env["RENORM_PREVIEW_STATE"] = str(state_path)
+        execute(tool_command("nvim"), "-R", "-n", "-i", "NONE", "-u", ROOT / "config/nvim/markdown-preview.lua",
+                "--", path, env=env)
+    if kind == "image":
+        renorm_image.view(path, RUNTIME_DATA / "native/renorm-macos" if host.DARWIN else None,
+                          state_path, None if host.DARWIN else tool_command("timg"))
+        return
+    binary = tool_command("termpdf")
+    if resource_dir:
+        reader = Path(resource_dir) / "reader"
+        os.environ["XDG_STATE_HOME"] = str(reader)
+        if host.DARWIN:
+            os.environ["HOME"] = str(reader)
+        if state_path.is_file():
+            restore_pdf_mark(path, state_path, reader)
+    else:
+        os.environ["XDG_STATE_HOME"] = str(STATE)
+    socket_path = termpdf_control_socket(binary, control_socket) if control_socket else None
+    args = [binary, "--force-kitty"]
+    if socket_path:
+        args += ["--control-socket", socket_path]
+    if kind in ("watch", "pdf"):
+        args.append("--watch")
+    args.append(str(path))
+    if socket_path:
+        return run_termpdf(args, socket_path, resource_dir)
+    return run_termpdf(args, None, resource_dir)
+
+
+def verify_macos_helper(runtime):
+    helper = runtime / "native/renorm-macos"
+    result = run(helper, "probe", capture_output=True, text=True)
+    if result.stdout.strip() != "renorm-macos 4":
+        raise RuntimeError("Invalid macOS runtime helper")
+    process = run(helper, "process", str(os.getpid()), capture_output=True, text=True)
+    if not process.stdout.startswith(f"{os.getpid()}:"):
+        raise RuntimeError("Invalid macOS process identity query")
+    with tempfile.TemporaryDirectory(prefix="rt-image-") as folder:
+        source = Path(folder) / "fixture.svg"
+        source.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16">'
+                          '<rect width="32" height="16" fill="red"/></svg>')
+        png = run(helper, "image", source, "8", "8", stdout=sp.PIPE).stdout
+        if len(png) < 24 or png[:8] != b"\x89PNG\r\n\x1a\n" or struct.unpack_from(">II", png, 16) != (8, 4):
+            raise RuntimeError("The macOS runtime helper did not render a valid scaled PNG")
+
+
+_NEOVIM_URI_SAFE = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
+
+
+def _nvim_uri_encode(value):
+    """Encode a path exactly like Neovim's ``uri_encode(value, 'rfc2396')``."""
+    try:
+        raw = os.fsencode(str(value))
+    except UnicodeEncodeError:
+        return None
+    return "".join(chr(byte) if byte in _NEOVIM_URI_SAFE else f"%{byte:02x}"
+                   for byte in raw)
+
+
+def lua_cache_filename(cache, sample):
+    """Return the file Neovim uses for a compiled Lua module, or None."""
+    encoded = _nvim_uri_encode(sample)
+    if encoded is None:
+        return None
+    # vim.loader appends 'c' to '<name>.lua' and '.luac' otherwise.
+    suffix = "c" if encoded.endswith(".lua") else ".luac"
+    return Path(cache) / (encoded + suffix)
+
+
+def _path_limit(path, name, default):
+    probe = Path(path)
+    while True:
+        try:
+            if probe.exists():
+                break
+        except OSError:
+            pass
+        if probe == probe.parent:
+            break
+        probe = probe.parent
+    try:
+        value = os.pathconf(probe, name)
+    except (OSError, ValueError):
+        return default
+    # POSIX permits -1 for an indeterminate limit when errno is unchanged.
+    return value if isinstance(value, int) and value > 0 else default
+
+
+def verify_lua_cache_path(runtime):
+    """Diagnose Neovim Lua cache limits using its real filename rule.
+
+    Neovim stores each compiled Lua module as one percent-encoded filename
+    below ``stdpath('cache')/luac``.  The *filename* is limited by NAME_MAX;
+    the complete path is limited by PATH_MAX.  Checking the complete path
+    against NAME_MAX rejects valid long XDG cache roots.
+    """
+    cache = CACHE / "nvim/luac"
+    name_max = _path_limit(cache, "PC_NAME_MAX", 255)
+    path_max = _path_limit(cache, "PC_PATH_MAX", 4096)
+    nvim_tree = "nvim-macos-arm64" if host.DARWIN else "nvim-linux-x86_64"
+    samples = (
+        runtime / "tools/nvim" / nvim_tree / "share/nvim/runtime/lua/vim/treesitter/languagetree.lua",
+        runtime / "lazy/nvim-treesitter/lua/nvim-treesitter/install.lua",
+        ROOT / "config/nvim/lua/renorm/bootstrap.lua",
+    )
+    for sample in samples:
+        filename = lua_cache_filename(cache, sample)
+        if filename is None:
+            continue
+        name_length = len(os.fsencode(filename.name))
+        if name_length > name_max:
+            raise RuntimeError(
+                "Neovim cannot cache compiled Lua modules because the encoded cache "
+                f"filename is too long ({name_length} bytes; NAME_MAX is {name_max}). "
+                f"Use a shorter HOME or XDG_CACHE_HOME. Current cache: {cache}")
+        path_length = len(os.fsencode(str(filename)))
+        if path_length > path_max:
+            raise RuntimeError(
+                "Neovim cannot cache compiled Lua modules because the full cache path "
+                f"is too long ({path_length} bytes; PATH_MAX is {path_max}). "
+                f"Use a shorter HOME or XDG_CACHE_HOME. Current cache: {cache}")
+
+
+def editor_check(runtime, sync=False, mason_names=None,
+                 mason_selection=None, nvim=None):
+    verify_lua_cache_path(runtime)
+    env = nvim_env(runtime)
+    if host.DARWIN:
+        verify_macos_helper(runtime)
+    if sync or mason_names:
+        env["npm_config_cache"] = str(CACHE / "npm")
+        env["RENORM_BOOTSTRAP"] = "1"
+    if mason_names:
+        env["RENORM_MASON_NAMES"] = json.dumps(sorted(mason_names))
+    elif sync and mason_selection is not None:
+        env["RENORM_MASON_NAMES"] = json.dumps(sorted(mason_selection))
+    if sync:
+        lock = runtime / ".plugin-lock.json"
+        shutil.copyfile(ROOT / "config/nvim/lazy-lock.json", lock)
+        env["RENORM_PLUGIN_LOCK"] = str(lock)
+    config = ROOT / "config/nvim/init.lua"
+    bootstrap = "require('renorm.bootstrap')"
+    if mason_names:
+        tasks = bootstrap + ".sync_mason(vim.json.decode(vim.env.RENORM_MASON_NAMES))"
+    else:
+        tasks = (bootstrap + ".sync(true); " if sync else "") + bootstrap + ".check()"
+    cmd = (
+        "lua local ok, err = xpcall(function() assert(vim.v.errmsg == '', vim.v.errmsg); "
+        + tasks + " end, debug.traceback); "
+        + "if not ok then io.stderr:write(err .. '\\n'); vim.cmd('cquit') end"
+    )
+    run(str(nvim or "nvim"), "-i", "NONE", "--headless", "-u", config,
+        "-c", cmd, "-c", "qa", env=env)
+    if sync:
+        lock.unlink()
+        repair_lua_launcher(runtime)
+        editor_check(runtime, nvim=nvim)
+    elif (not mason_names or "lua-language-server" in mason_names) and (
+            runtime / "mason/bin/lua-language-server").is_file():
+        if mason_names:
+            repair_lua_launcher(runtime)
+        run(runtime / "mason/bin/lua-language-server", "--version", env=env,
+            capture_output=True, timeout=10)
+
+
+def install_lazy(runtime):
+    env = editor_env(runtime)
+    directory = runtime / "lazy/lazy.nvim"
+    lock = json.loads((ROOT / "config/nvim/lazy-lock.json").read_text())
+    commit = lock["lazy.nvim"]["commit"]
+    if not (directory / ".git").exists():
+        directory.mkdir(parents=True)
+        run("git", "init", "-q", directory, env=env)
+        run("git", "-C", directory, "remote", "add", "origin", "https://github.com/folke/lazy.nvim.git", env=env)
+    found = sp.run(["git", "-C", directory, "cat-file", "-e", f"{commit}^{{commit}}"],
+                   stdout=sp.DEVNULL, stderr=sp.DEVNULL, env=env)
+    if found.returncode:
+        run("git", "-C", directory, "fetch", "--depth=1", "origin", commit, env=env)
+    run("git", "-C", directory, "checkout", "--detach", commit, "-q", env=env)
+
+
+def relocate_links(stage):
+    for path in stage.rglob("*"):
+        if path.is_symlink():
+            target = path.readlink()
+            if target.is_absolute() and target.is_relative_to(stage):
+                path.unlink()
+                path.symlink_to(os.path.relpath(target, path.parent))
+
+
+def replace_file(path, data, mode):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".renorm-file-", delete=False) as staged:
+        temporary = Path(staged.name)
+        try:
+            staged.write(data)
+            os.fchmod(staged.fileno(), mode)
+            staged.flush()
+            os.fsync(staged.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def shell_hook_records(current):
+    """Normalize unified hook ownership, including legacy Bash hook records."""
+    records, seen = [], set()
+    raw = (current or {}).get("shell_hooks")
+    if isinstance(raw, list):
+        for item in raw:
+            if (not isinstance(item, dict) or not isinstance(item.get("path"), str)
+                    or not os.path.isabs(item["path"])
+                    or item.get("shell") not in SHELL_HOOK_NAMES):
+                continue
+            path = item["path"]
+            if path in seen:
+                continue
+            seen.add(path)
+            records.append({
+                "path": path, "shell": item["shell"],
+                "separator": bool(item.get("separator")),
+                "created": bool(item.get("created")),
+            })
+    legacy = (current or {}).get("bash_hook")
+    if (isinstance(legacy, dict) and isinstance(legacy.get("path"), str)
+            and os.path.isabs(legacy["path"]) and legacy["path"] not in seen):
+        records.append({
+            "path": legacy["path"], "shell": "bash",
+            "separator": bool(legacy.get("separator")),
+            "created": bool(legacy.get("created")),
+        })
+    return sorted(records, key=lambda item: (item["path"], item["shell"]))
+
+
+def _valid_shell_hook_path(path, shell, home):
+    path = Path(path)
+    if not path.is_absolute():
+        return False
+    home = Path(home)
+    if shell == "bash":
+        expected = {(home / name).resolve() for name in SHELL_HOOK_NAMES["bash"]}
+        return path in expected
+    if shell == "zsh":
+        zdotdir = os.environ.get("ZDOTDIR")
+        base = Path(zdotdir) if zdotdir and Path(zdotdir).is_absolute() else home
+        expected = {(base / ".zshrc").resolve(), (home / ".zshrc").resolve()}
+        return path in expected or path.name == ".zshrc"
+    return False
+
+
+def _shell_hook_key(path, home=None):
+    names = {
+        ".bashrc": "shell_bashrc", ".bash_profile": "shell_bash_profile",
+        ".bash_login": "shell_bash_login", ".profile": "shell_profile",
+        ".zshrc": "shell_zshrc",
+    }
+    key = names.get(Path(path).name)
+    if key or home is None:
+        return key
+    for name, candidate in names.items():
+        if (Path(home) / name).resolve() == Path(path).resolve():
+            return candidate
+    return None
+
+
+def _shell_hook_targets(home):
+    home = Path(home)
+    default = Path(default_shell()).name
+    bash_raw = home / ".bashrc"
+    zdotdir = os.environ.get("ZDOTDIR")
+    zsh_home = Path(zdotdir) if zdotdir and Path(zdotdir).is_absolute() else home
+    zsh_raw = zsh_home / ".zshrc"
+    bash_active = bash_raw.exists() or default == "bash"
+    zsh_active = zsh_raw.exists() or default == "zsh"
+    targets = []
+    if bash_active:
+        targets.append(("bash", bash_raw.resolve(), _shell_hook_key(bash_raw), True))
+        login = None
+        for name in (".bash_profile", ".bash_login", ".profile"):
+            raw = home / name
+            if raw.exists():
+                login = (raw.resolve(), _shell_hook_key(raw))
+                break
+        if login is None:
+            login = ((home / ".profile").resolve(), "shell_profile")
+        if login is not None:
+            targets.append(("bash", login[0], login[1], True))
+    if zsh_active:
+        targets.append(("zsh", zsh_raw.resolve(), _shell_hook_key(zsh_raw), True))
+    return targets
+
+
+def _inspect_shell_hook(data, shell):
+    blocks = SHELL_HOOK_BLOCKS[shell]
+    for block in blocks:
+        if data.count(block) > 1:
+            return "conflict", None
+    if data.count(SHELL_HOOK_MARKER) > 1:
+        return "conflict", None
+    matches = [block for block in blocks if data.count(block) == 1]
+    if matches:
+        return ("exact", matches[0]) if data.count(SHELL_HOOK_MARKER) == 1 else ("conflict", None)
+    if SHELL_HOOK_MARKER in data:
+        return "modified", None
+    return "absent", None
+
+
+def shell_hook_plan(app=None, current=None):
+    """Return file changes and the unified ownership records for all target hooks."""
+    home = Path(getattr(app, "HOME", HOME))
+    existing = shell_hook_records(current or {})
+    owned = {(item["shell"], item["path"]): item for item in existing}
+    targets = _shell_hook_targets(home)
+    seen = {(shell, str(path)) for shell, path, _key, _active in targets}
+    for item in existing:
+        path = Path(item["path"])
+        if not _valid_shell_hook_path(path, item["shell"], home):
+            continue
+        key = (item["shell"], str(path))
+        if key not in seen:
+            targets.append((item["shell"], path, _shell_hook_key(path, home), False))
+            seen.add(key)
+    plans, records = [], []
+    for shell, path, key, active in targets:
+        if key is None:
+            continue
+        existed = path.exists()
+        if existed:
+            if not path.is_file() or path.is_symlink():
+                raise RuntimeError(f"Unsafe shell startup file: {path}")
+            data = path.read_bytes()
+            mode = path.stat().st_mode & 0o777
+        else:
+            data, mode = b"", 0o600
+        state, block = _inspect_shell_hook(data, shell)
+        record = owned.get((shell, str(path)))
+        desired = SHELL_HOOK_BLOCKS[shell][0]
+        if state == "exact":
+            if record is None:
+                # A hook not recorded as installer-owned is protected as user content.
+                continue
+            after = data
+            if block != desired:
+                after = data.replace(block, desired, 1)
+            records.append({
+                "path": str(path), "shell": shell,
+                "separator": record["separator"], "created": record["created"],
+            })
+            if after != data:
+                plans.append({
+                    "path": path, "key": key, "shell": shell,
+                    "before": data, "after": after, "mode": mode,
+                })
+            continue
+        if state in ("conflict", "modified"):
+            continue
+        if not active:
+            continue
+        separator = bool(data and not data.endswith(b"\n"))
+        after = data + (b"\n" if separator else b"") + desired
+        new_record = {
+            "path": str(path), "shell": shell,
+            "separator": separator, "created": not existed,
+        }
+        records.append(new_record)
+        plans.append({
+            "path": path, "key": key, "shell": shell,
+            "before": data if existed else None, "after": after,
+            "mode": mode, "record": new_record,
+        })
+    records.sort(key=lambda item: (item["path"], item["shell"]))
+    return plans, records
+
+
+def _shell_hook_removal(record, home):
+    if not isinstance(record, dict):
+        return None, None
+    shell = record.get("shell") or "bash"
+    raw_path = record.get("path")
+    if shell not in SHELL_HOOK_BLOCKS or not isinstance(raw_path, str):
+        return None, None
+    path = Path(raw_path)
+    action = {"path": raw_path, "shell": shell, "action": "keep", "reason": ""}
+    if not path.is_absolute():
+        action["reason"] = "unsafe or unrecognized startup path"
+        return action, None
+    if path.is_symlink():
+        action["reason"] = "startup file was replaced with a symlink"
+        return action, None
+    if not _valid_shell_hook_path(path, shell, home):
+        action["reason"] = "unsafe or unrecognized startup path"
+        return action, None
+    if not path.is_file():
+        action["reason"] = "startup file is missing"
+        return action, None
+    try:
+        data = path.read_bytes()
+    except OSError:
+        action["reason"] = "startup file is not readable"
+        return action, None
+    state, block = _inspect_shell_hook(data, shell)
+    if state != "exact" or block is None:
+        action["reason"] = ("hook was modified or duplicated"
+                            if state in ("modified", "conflict") else "hook is no longer present")
+        return action, None
+    start = data.find(block)
+    if start < 0 or (start and data[start - 1:start] != b"\n"):
+        action["reason"] = "hook is not a standalone block"
+        return action, None
+    end = start + len(block)
+    if (record.get("separator") and end == len(data) and start
+            and not data[:start - 1].endswith(b"\n")):
+        start -= 1
+    action.update(path=str(path), action="remove", reason="unchanged installer hook")
+    return action, (path, record, data, start, end)
+
+
+def shell_hook_removal_plan(records):
+    home = Path(HOME)
+    actions = []
+    for record in records or ():
+        action, _details = _shell_hook_removal(record, home)
+        if action is not None:
+            actions.append(action)
+    return actions
+
+
+def remove_shell_hooks(records, dry_run=False):
+    home = Path(HOME)
+    for record in records or ():
+        action, details = _shell_hook_removal(record, home)
+        if action is None or action["action"] != "remove":
+            continue
+        path, record, data, start, end = details
+        print(f"Remove RenormTerm {action['shell'].title()} hook from {path}")
+        if not dry_run:
+            remaining = data[:start] + data[end:]
+            if not remaining and record.get("created"):
+                path.unlink()
+            else:
+                replace_file(path, remaining, path.stat().st_mode & 0o777)
+
+
+def replace_deployment_link(path, target):
+    if target is None:
+        path.unlink()
+    elif path.is_symlink():
+        with tempfile.TemporaryDirectory(prefix=".renorm-link-", dir=path.parent) as tmp:
+            replacement = Path(tmp) / path.name
+            replacement.symlink_to(target)
+            os.replace(replacement, path)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(target)
+
+
+def feature_message(identifier):
+    catalog = renorm_config.Catalog(ROOT)
+    try:
+        plan = renorm_plan.read(sys.modules[__name__])
+    except renorm_plan.PlanError:
+        plan = None
+    if plan is None:
+        return (f"{identifier} is unavailable: the global execution plan is unavailable; "
+                "close all workspaces and reopen.")
+    if plan.get("configured_features", {}).get(identifier) is not True:
+        return f"{identifier} is off. Enable it in RenormTerm Manager."
+    feature = catalog.features.get(identifier) or {}
+    for tool in feature.get("tools", []):
+        record = (plan.get("tools") or {}).get(tool) or {}
+        if record.get("available") is not True:
+            reason = (plan.get("reasons") or {}).get(tool) or record.get("error") or "unavailable"
+            return (f"{identifier} is unavailable: {reason}. "
+                    "Close all workspaces and reopen after reviewing it in Manager.")
+    if plan.get("features", {}).get(identifier) is not True:
+        return f"{identifier} is unavailable in the global execution plan."
+    return ""
+
+
+def feature_enabled(identifier):
+    try:
+        plan = renorm_plan.read(sys.modules[__name__])
+    except renorm_plan.PlanError:
+        return False
+    return (plan.get("configured_features", {}).get(identifier) is True
+            and plan.get("features", {}).get(identifier) is True)
+
+
+def startup_validation(command):
+    """Called only by runtime_start while holding the maintenance lock."""
+    return renorm_plan.ensure(sys.modules[__name__], command=command)
+
+
+def install(options):
+    """Apply a first installation; existing-package changes use reviewed operations."""
+    app = sys.modules[__name__]
+    if renorm_config.snapshot(app) is None and not renorm_config.legacy_evidence(app):
+        return renorm_install.install_first(app, options)
+    if renorm_config.legacy_evidence(app):
+        raise RuntimeError(renorm_config.legacy_error())
+    raise RuntimeError(
+        "Existing-installation package operations use the reviewed Install, Repair and "
+        "Uninstall core; pure configuration edits use the unified configuration save core")
+
+
+def validation_failed(validation):
+    return bool(validation and (validation.get("status") == "error"
+                                or validation.get("core_errors")))
+
+
+def doctor(full=False, recheck=False):
+    app = sys.modules[__name__]
+    try:
+        plan = renorm_plan.generate(app, recheck=recheck)
+        tools = {name: {"ok": bool(tool["available"]), "target": tool["target"],
+                        "error": tool["error"]}
+                 for name, tool in plan["tools"].items()}
+        configured = renorm_config.Catalog(ROOT)
+        core_errors = [f"{name}: {tools[name]['error']}"
+                       for name in sorted(set(configured.core))
+                       if name in tools and not tools[name]["ok"]]
+        validation = {
+            "status": "error" if core_errors else "ok",
+            "core_errors": core_errors,
+            "unavailable": [f"feature.{name}" for name, available in
+                            sorted(plan["features"].items())
+                            if plan["configured_features"].get(name) is True and not available],
+            "tools": tools, "features": plan["features"],
+        }
+    except (RuntimeError, OSError, sp.SubprocessError) as error:
+        validation = {"status": "error", "core_errors": [str(error)],
+                      "unavailable": [], "tools": {}, "features": {"persistent_terminals": False}}
+        plan = None
+    deps = renorm_deps.Dependencies(app)
+    with deps.observation():
+        return _doctor(renorm_maintenance.Context(app, deps=deps), full, validation, plan)
+
+
+def _doctor(context, full, validation=None, plan=None):
+    env = editor_env()
+    deployment = renorm_deployment.inspect(context.app)
+    source = renorm_deployment.revision_info(context.app, deployment)
+    print("Application:", deployment["root"])
+    print("Application ownership:", deployment["owner"])
+    print("Deployment:", "registered" if deployment["registered"] else "unregistered")
+    print("Version:", source["version"])
+    print("Source revision:", source["revision"] or "unrecorded")
+    if deployment["artifact"]:
+        print("Artifact:", deployment["artifact_id"], "|", source["provenance"],
+              "|", "dirty" if source["dirty"] else "clean")
+        if full:
+            renorm_deployment.verify_tree(ROOT, deployment["artifact"])
+            print("Artifact integrity: verified")
+    deps = context.deps
+    config, source = context.config, context.config_source
+    required_names = context.required_names
+    mason_names = sorted(context.required_mason)
+    tools = (plan or {}).get("tools", {})
+    selected = {name: Path(tools[name]["target"]) for name in required_names
+                if name in tools and tools[name].get("available")}
+    missing = set(required_names) - set(selected)
+    print("Configuration:", renorm_config.config_path(sys.modules[__name__]),
+          f"| version {config.get('version')} | {source}")
+    runtime = renorm_maintenance.python_status(context.app, config)
+    if runtime.get("effective"):
+        effective = runtime["effective"]
+        print("Python runtime:", effective["path"], f"| {effective['version']}",
+              f"| {effective['source']}", f"| backend {effective['backend']}")
+    else:
+        print("Python runtime: unavailable" + (f" | {runtime.get('error')}" if runtime.get("error") else ""))
+        missing.add("Python runtime")
+    if runtime.get("configured_error"):
+        print("Maintenance Python fallback:", runtime["configured_error"])
+    if runtime.get("environment"):
+        print("RENORM_PYTHON override:", runtime["environment"])
+    enabled = sorted(deps.catalog.enabled_features(config))
+    print("Enabled features:", ", ".join(enabled) or "none")
+    if validation is not None:
+        print("Dependency validation:", validation.get("status", "unknown")
+              + (" (cached probes reused)" if any(
+                  item.get("cached") for item in validation.get("tools", {}).values()) else ""))
+        for error in validation.get("core_errors") or ():
+            print("Dependency validation error:", error)
+        if validation.get("unavailable"):
+            print("Unavailable features/components: " + ", ".join(validation["unavailable"]))
+    for name in mason_names:
+        tool = tools.get(name) or {}
+        if not tool.get("available"):
+            print(f"{name}: {tool.get('error') or 'unavailable'}")
+            missing.add(name)
+            continue
+        print(f"{name}: {tool.get('command')} | {tool.get('target')} | {tool.get('provider')}")
+    print("Dependency installation policy:", config.get("dependencies", {}))
+    for transaction in deps.records["transactions"]:
+        if transaction["result"] == "pending":
+            print("Package transaction interrupted; ownership is unverified for: " + ", ".join(transaction["packages"]))
+    install_evidence = renorm_install.transaction_evidence(context.app)
+    if install_evidence:
+        detail = install_evidence.get("error") or (
+            f"state={install_evidence.get('state')} | root={install_evidence.get('root')}")
+        print("Installation transaction preserved:", install_evidence["journal"], "|", detail)
+    for path, target in paths().items():
+        print(f"{path}: {'ok' if path.is_symlink() and path.readlink() == target and path.exists() else 'not linked'}")
+    if deps.records.get("brew"):
+        print("Recorded Homebrew additions:", ", ".join(sorted(deps.records["brew"])))
+    missing.update(host.diagnose_processes(env, manager, config=config, validation=validation))
+    if host.DARWIN:
+        print("Python:", sys.executable)
+    print(f"TERM: {os.environ.get('TERM', 'unset')}")
+    mason_expected = any(
+        (tools.get(name) or {}).get("available")
+        and (tools.get(name) or {}).get("provider") == "private"
+        for name in mason_names)
+    print("Registered source revision:",
+          (manifest().get("revision") or "unrecorded") if deployment["registered"] else "unrecorded")
+    for name in ("lazy", "site") + (("mason",) if mason_expected else ()):
+        path = RUNTIME_DATA / name
+        print(f"{name}: {path} | private | {'present' if path.is_dir() else 'missing'}")
+        if not path.is_dir():
+            missing.add(name)
+    if not mason_expected:
+        print("mason: not selected")
+    popup = ROOT / "config/zellij/popup/renorm-popup.wasm"
+    print(f"Zellij popup: {popup} | bundled | {'present' if popup.is_file() else 'missing'}")
+    if not popup.is_file():
+        missing.add("popup")
+    if host.DARWIN and not os.access(RUNTIME_DATA / "native/renorm-macos", os.X_OK):
+        print("macOS preview and Trash helper: missing")
+        missing.add("macOS helper")
+    if full and not install_evidence and "nvim" in selected:
+        editor_check(RUNTIME_DATA, nvim=selected["nvim"])
+    tools = set(deps.catalog.tool_names())
+    strict = set(deps.catalog.core) | set(deps.libraries)
+    failing = {name for name in missing if name not in tools or name in strict}
+    return int(bool(failing or install_evidence) or validation_failed(validation))
+
+
+def clean(dry_run, select=()):
+    app = sys.modules[__name__]
+    if not renorm_deployment.inspect(app)["registered"]:
+        if not manifest() and not select and os.path.lexists(renorm_maintenance._clean_journal(app)):
+            if dry_run:
+                for path, _mode in renorm_maintenance._recover_clean(app, dry=True):
+                    print(f"Interrupted cleanup: {path}")
+                return
+            with renorm_maintenance.locked(app, recover=False):
+                renorm_maintenance._require_clean_idle(app)
+                renorm_maintenance._recover_clean(app)
+            return
+        raise RuntimeError("No deployment for this application is registered")
+    return renorm_maintenance.clean(app, dry_run, select)
+
+
+def uninstall(dry_run, keep_config=False, yes=False):
+    return renorm_maintenance.uninstall(
+        sys.modules[__name__], dry_run, keep_config=keep_config, yes=yes)
+
+def dependency_override(value):
+    name, separator, mode = value.partition("=")
+    if not name or not separator or mode not in ("shared", "private"):
+        raise argparse.ArgumentTypeError("expected NAME=shared|private")
+    return name, mode
+
+
+def state_toggle(value):
+    name, separator, state = value.partition("=")
+    if not name or not separator or state not in ("on", "off"):
+        raise argparse.ArgumentTypeError("expected NAME=on|off")
+    return name, state == "on"
+
+
+def component_toggle(value):
+    identifier, separator, rest = value.partition(":")
+    role, equals, state = rest.partition("=")
+    if not identifier or not separator or not role or not equals or state not in ("on", "off"):
+        raise argparse.ArgumentTypeError("expected LANGUAGE:ROLE=on|off")
+    return identifier, role, state == "on"
+
+
+MAIN_HELP = """RenormTerm — Terminal IDE
+
+Usage: renorm [path | command]
+
+Workspace:
+  [path]          Open a project (default: current directory)
+  projects        Open the project picker
+  browse [path]   Open the standalone file browser
+  ls [-a]         List workspaces and persistent terminals
+  close [path]    Close the project UI when no other clients remain, keeping persistent terminals
+  stop [path]     Terminate persistent terminals and remove their records
+  forget [path]   Terminate persistent terminals and remove project records
+
+Management:
+  manage          Open the interactive Manager
+  settings        Open RenormTerm Settings
+  manage --help   Show management commands
+  --version       Show application version and revision
+
+Shell shortcuts:
+  rp              Equivalent to renorm projects
+  rb [path]       Equivalent to renorm browse [path]
+
+Run renorm <command> --help for details."""
+
+MANAGE_HELP = """Usage: renorm manage [command] [options]
+
+Without a command, open the interactive Manager.
+
+Installation:
+  install          Install or configure RenormTerm
+  deploy           Activate an unpacked release in managed storage
+  upgrade          Upgrade the managed application
+  uninstall        Uninstall RenormTerm
+
+Dependencies:
+  deps             Inspect and manage dependencies
+  python           Configure the Python runtime
+
+Packages:
+  install --package NAME   Install a missing Private package
+  repair NAME...           Repair recorded broken Private package(s)
+  uninstall --package NAME Remove one Private installation without changing configuration
+
+Maintenance:
+  doctor           Diagnose installation issues
+  clean            Clean disposable resources and residual directories
+
+Advanced diagnostics:
+  graphics-check   Check terminal graphics support
+  test-reap        Test session cleanup
+
+Run renorm manage <command> --help for details."""
+
+MANAGE_COMMANDS = ("install", "deploy", "upgrade", "uninstall", "repair", "deps", "python",
+                   "doctor", "clean", "graphics-check", "test-reap")
+# Transitional forwarding only: keep for one release cycle so the previous
+# installer entry points can reach the new namespace. Remove once upgrades
+# from deployments before this change are no longer supported.
+LEGACY_MANAGE = set(MANAGE_COMMANDS) - {"deploy", "upgrade"}
+
+
+def main():
+    action = sys.argv[1] if len(sys.argv) > 1 else "."
+    args = sys.argv[2:]
+    upgrade_source = None
+    if action == "_apply-upgrade":
+        if not args:
+            raise RuntimeError("Usage: renorm _apply-upgrade TARGET [options]")
+        upgrade_source = Path(args[0])
+        action = "deploy"
+        args = args[1:]
+    if action in ("-h", "--help", "help"):
+        print(MAIN_HELP)
+        return 0
+    if action == "--version":
+        app = sys.modules[__name__]
+        deployment = renorm_deployment.inspect(app)
+        source = renorm_deployment.revision_info(app, deployment)
+        suffix = f' | {source["provenance"]} {deployment["artifact_id"]}' if deployment["artifact_id"] else ""
+        if deployment["artifact_id"] and source["dirty"]:
+            suffix += " | dirty"
+        print(f'RenormTerm {source["version"]} ({source["summary"]}){suffix}')
+        return 0
+    if action in LEGACY_MANAGE and "--json" not in args:
+        print(f"renorm: '{action}' is transitional; use 'renorm manage {action}'.",
+              file=sys.stderr)
+    if action == "manage":
+        if not args:
+            return renorm_manager.run_manage(sys.modules[__name__])
+        if args[0] in ("-h", "--help", "help"):
+            print(MANAGE_HELP)
+            return 0
+        if args[0] not in MANAGE_COMMANDS:
+            raise RuntimeError(f"Unknown management command: {args[0]}. See renorm manage --help.")
+        action, args = args[0], args[1:]
+    if action == "projects":
+        parser = argparse.ArgumentParser(prog="renorm projects",
+                                         description="Search and open a project.")
+        parser.parse_args(args)
+        restore_systemd_runtime()
+        return manager().projects()
+    if action == "browse":
+        parser = argparse.ArgumentParser(prog="renorm browse",
+                                         description="Browse directories and print the selection.")
+        parser.add_argument("path", nargs="?", default=".", help="directory to start in (default: .)")
+        return browse(parser.parse_args(args).path)
+    if action == "deps":
+        parser = argparse.ArgumentParser(prog="renorm manage deps",
+                                         description="Inspect shared/private dependency sources.")
+        parser.add_argument("--json", action="store_true")
+        parser.add_argument("--duplicates", action="store_true")
+        parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--yes", action="store_true")
+        settings = parser.parse_args(args)
+        app_module = sys.modules[__name__]
+        report = renorm_maintenance.status(app_module)
+        if settings.json:
+            print(json.dumps(report, indent=2))
+        elif settings.duplicates:
+            for item in report["duplicates"]:
+                sources = ", ".join(f"{entry['source']} {entry['path']}" for entry in item["candidates"])
+                print(f"Dependency coexistence: {item['name']} has multiple copies ({sources})")
+        else:
+            renorm_maintenance.print_status(report)
+        return 0
+    if action == "python":
+        parser = argparse.ArgumentParser(prog="renorm manage python",
+                                         description="Configure the Python runtime.")
+        parser.add_argument("--json", action="store_true")
+        parser.add_argument("--set", metavar="auto|PATH",
+                            help="validate and save Auto or an explicit interpreter")
+        parser.add_argument("--dry-run", action="store_true")
+        settings = parser.parse_args(args)
+        app_module = sys.modules[__name__]
+        if settings.set is not None:
+            if settings.dry_run:
+                result = renorm_maintenance.set_python(app_module, settings.set, dry_run=True)
+            else:
+                with renorm_maintenance.locked(app_module):
+                    result = renorm_maintenance.set_python(app_module, settings.set)
+            if settings.json:
+                print(json.dumps(result, indent=2))
+            else:
+                interpreter = result["interpreter"]
+                print(f"Python selection: {result['choice']['mode']}"
+                      + (f" -> {result['choice']['path']}" if result['choice'].get("path") else "")
+                      + f" | verified {interpreter['path']} {interpreter['version_text']}"
+                      + (" (dry run)" if result["dry_run"] else ""))
+            if settings.json or settings.dry_run:
+                return 0
+        report = renorm_maintenance.python_status(app_module)
+        if settings.json:
+            print(json.dumps(report, indent=2))
+        else:
+            renorm_maintenance.print_python(report)
+        return int(bool(report.get("error")))
+    if action == "settings":
+        return renorm_settings_ui.run(sys.modules[__name__])
+    if action == "_settings":
+        return renorm_settings_ui.run_ui(sys.modules[__name__])
+    if action == "_settings-open":
+        return renorm_settings_ui.open_settings(sys.modules[__name__])
+    if action == "_manager-run":
+        if len(args) != 1:
+            raise RuntimeError("Usage: renorm _manager-run PLAN")
+        app_module = sys.modules[__name__]
+        plan = renorm_manager.load_plan(app_module, args[0])
+        try:
+            if plan.get("kind") == "config":
+                return renorm_manager.apply_config_plan(app_module, plan, progress=True)
+            return renorm_manager.apply_request(app_module, plan)
+        except renorm_manager.ConfigChanged as error:
+            print(str(error), file=sys.stderr)
+            return renorm_manager.CONFIG_CHANGED
+        except renorm_manager.PlanChanged as error:
+            print(str(error), file=sys.stderr)
+            return renorm_manager.PLAN_CHANGED
+    if action == "upgrade":
+        parser = argparse.ArgumentParser(
+            prog="renorm manage upgrade",
+            description="Switch the managed application to another compatible artifact.")
+        parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--yes", "--non-interactive", action="store_true",
+                            dest="yes")
+        parser.add_argument("--archives", type=Path, metavar="DIR",
+                            help="use checksum-verified private dependency archives from DIR")
+        source = parser.add_mutually_exclusive_group()
+        source.add_argument("--archive", type=Path, help="use a local verified application archive")
+        source.add_argument("--version", help="download a specific release (default: latest stable)")
+        parser.add_argument("--interactive", action="store_true")
+        parser.parse_args(args)
+        app = sys.modules[__name__]
+        active = renorm_managed.upgrade_root(app)
+        env = os.environ.copy()
+        env["RENORM_BOOTSTRAP_PYTHON"] = sys.executable
+        execute("/bin/sh", active / "install.sh", "--upgrade", *args, env=env)
+    if action in ("install", "deploy", "clean", "uninstall", "repair"):
+        descriptions = {
+            "deploy": "Deploy a verified unpacked application into managed storage.",
+            "install": "Install an application or a missing Private package.",
+            "repair": "Repair recorded broken Private installation(s).",
+            "clean": "Remove disposable RenormTerm resources and selected residual directories.",
+            "uninstall": "Remove RenormTerm or one Private installation.",
+        }
+        epilogs = {
+            "uninstall": (
+                "By default removes the application, private runtime, cache, state,\n"
+                "recovery data, RenormTerm-managed configuration, deployment links and\n"
+                "installer-managed shell hooks. Unknown user files are retained.\n"
+                "--keep-config preserves user configuration. Save work and stop projects\n"
+                "before uninstalling."),
+        }
+        parser = argparse.ArgumentParser(prog=f"renorm manage {action}",
+                                         description=descriptions[action],
+                                         epilog=epilogs.get(action),
+                                         formatter_class=argparse.RawDescriptionHelpFormatter)
+        parser.add_argument("--dry-run", action="store_true",
+                            help="review the plan without changing the deployment")
+        if action == "clean":
+            parser.add_argument("--select", action="append", default=[], metavar="PATH",
+                                help="remove only the reviewed clean-plan paths")
+        if action == "repair":
+            parser.add_argument("names", nargs="+", metavar="PACKAGE")
+            parser.add_argument("--archives", type=Path, metavar="DIR",
+                                help="use matching checksum-verified Private release archives from DIR")
+            parser.add_argument("--yes", action="store_true",
+                                help="confirm the reviewed repair plan without prompting")
+        if action == "uninstall":
+            parser.add_argument("--keep-config", action="store_true",
+                                help="preserve user configuration; unknown user files are always retained")
+            parser.add_argument("--package", metavar="NAME",
+                                help="remove only this package's complete Private installation directory")
+            parser.add_argument("--yes", action="store_true",
+                                help="confirm uninstall without prompting")
+        if action == "deploy":
+            parser.add_argument("--yes", action="store_true", help="approve deployment without prompting")
+        if action in ("install", "deploy"):
+            parser.add_argument("--preset", choices=("minimal", "recommended", "full"),
+                                help="initial package-provisioning preset (default: minimal)")
+            parser.add_argument("--feature", action="append", default=[], type=state_toggle,
+                                metavar="NAME=on|off", help="override an optional feature")
+            parser.add_argument("--language", action="append", default=[], type=state_toggle,
+                                metavar="NAME=on|off", help="enable or disable a language support group")
+            parser.add_argument("--component", action="append", default=[], type=component_toggle,
+                                metavar="LANGUAGE:ROLE=on|off",
+                                help="enable or disable a language component such as python:lsp=on")
+            parser.add_argument("--dep", action="append", default=[], type=dependency_override,
+                                metavar="NAME=shared|private")
+            parser.add_argument("--local", action="store_true", help="Use already prepared dependencies")
+            parser.add_argument("--archives", type=Path, metavar="DIR", help="Use matching, checksum-verified private release archives from DIR")
+            parser.add_argument("--pilot", action="store_true",
+                                help="Leave external shell startup files unchanged and provide rp/rb in RenormTerm shells")
+            if action == "install":
+                parser.add_argument("--yes", action="store_true",
+                                    help="confirm the complete first-installation plan without prompting")
+                parser.add_argument("--package", action="append", default=[],
+                                    metavar="NAME",
+                                    help="install or repair one package without changing feature preferences")
+        settings = parser.parse_args(args)
+        if action == "clean":
+            clean(settings.dry_run, settings.select)
+            return 0
+        if action == "uninstall" and settings.package and settings.keep_config:
+            parser.error("--keep-config applies only to the overall RenormTerm uninstall")
+        settings.update = False
+        app_module = sys.modules[__name__]
+        if action == "deploy":
+            if upgrade_source is not None:
+                return renorm_managed.upgrade_artifact(app_module, upgrade_source, settings)
+            return renorm_managed.deploy(app_module, settings)
+        if action == "install" and renorm_config.legacy_evidence(app_module):
+            raise RuntimeError(renorm_config.legacy_error())
+        config_flags = action == "install" and bool(
+            settings.feature or settings.language or settings.component or settings.dep)
+        if action == "repair":
+            return renorm_maintenance.run_package_operation(
+                app_module, "repair", names=settings.names,
+                archives=settings.archives, dry_run=settings.dry_run, yes=settings.yes)
+        if action == "uninstall" and settings.package:
+            return renorm_maintenance.run_package_operation(
+                app_module, "package-uninstall", name=settings.package,
+                dry_run=settings.dry_run, yes=settings.yes)
+        if action == "install" and settings.package:
+            if config_flags or settings.preset or settings.local or settings.pilot:
+                raise RuntimeError("Install --package only installs the selected Private "
+                                   "packages; save configuration or run first installation "
+                                   "separately")
+            if renorm_config.snapshot(app_module) is None:
+                raise RuntimeError("Install --package requires an existing RenormTerm "
+                                   "configuration; run first installation without --package")
+            return renorm_maintenance.run_package_operation(
+                app_module, "install", names=settings.package,
+                archives=settings.archives, dry_run=settings.dry_run, yes=settings.yes)
+        if (action == "install" and config_flags and not (
+                settings.preset or settings.local or settings.archives or settings.pilot)
+                and (base := renorm_config.snapshot(app_module)) is not None):
+            new_config = renorm_config.from_options(app_module, settings)
+            renorm_manager.save_configuration(app_module, new_config, base_snapshot=base,
+                                               dry_run=settings.dry_run)
+            return 0
+        if action == "install" and renorm_config.snapshot(app_module) is not None:
+            raise RuntimeError("Specify --package NAME to install a Private package on an "
+                               "existing installation; Feature, Provider and Python edits "
+                               "use --feature/--language/--component/--dep or Manager")
+        if settings.dry_run and action == "install":
+            renorm_maintenance.install(app_module, settings)
+            return 0
+        if settings.dry_run:
+            uninstall(True, settings.keep_config)
+            return 0
+        with renorm_maintenance.locked(app_module):
+            if action == "install":
+                renorm_maintenance.install(app_module, settings)
+            else:
+                uninstall(False, settings.keep_config, settings.yes)
+        return 0
+    if host.DARWIN and action.startswith("_graphics"):
+        raise RuntimeError("The standalone graphics check is unavailable on macOS. Open a preview inside the workspace.")
+    if action == "_workspace_bootstrap" and host.DARWIN:
+        execute("/bin/sleep", "300")
+    if action == "_zellij":
+        command, env = zellij(*args)
+        execute(*command, env=env)
+    undo_zellij_env()
+    if action == "_github":
+        if not feature_enabled("github"):
+            raise RuntimeError("GitHub Integration: " + feature_message("github"))
+        env = editor_env()
+        env["RENORM_GH"] = tool_command("gh")
+        env["RENORM_GIT"] = tool_command("git")
+        execute(sys.executable, "-B", ROOT / "bin/renorm_github.py", *args, env=env)
+    if action == "_apply-ignore-rules":
+        from renorm_ignore import main as apply_ignore_rules
+        return apply_ignore_rules(*args)
+    management = action in ("ls", "close", "stop", "forget")
+    internal = action.startswith("_terminal_") or action in ("_commit", "_manage")
+    if management or internal or (action == "doctor" and host.LINUX):
+        restore_systemd_runtime()
+        if management:
+            return manager().cli(action, args)
+        if internal:
+            return manager().internal(action, args)
+    if action == "doctor":
+        parser = argparse.ArgumentParser(prog="renorm manage doctor",
+                                         description="Diagnose installation issues.")
+        parser.add_argument("--full", action="store_true", help="run isolated functional checks")
+        parser.add_argument("--recheck", action="store_true",
+                            help="ignore cached dependency probes and revalidate")
+        settings = parser.parse_args(args)
+        return doctor(settings.full, settings.recheck)
+    if action == "graphics-check":
+        parser = argparse.ArgumentParser(prog="renorm manage graphics-check",
+                                         description="Check terminal graphics support.")
+        parser.parse_args(args)
+        if host.DARWIN:
+            raise RuntimeError("The standalone graphics check is unavailable on macOS. "
+                               "Open a preview inside the workspace.")
+        return graphics_check()
+    if action == "test-reap":
+        parser = argparse.ArgumentParser(prog="renorm manage test-reap",
+                                         description="Test session cleanup.")
+        parser.add_argument("--dry-run", action="store_true")
+        settings = parser.parse_args(args)
+        host.require_managed()
+        return renorm_test.reap(settings.dry_run)
+    if action == "_graphics-start":
+        path = renorm_test.worker()
+        execute(str(ROOT / "bin/renorm"), "_graphics-isolated",
+                env=renorm_test.environment(path, Path(args[0])))
+    if action == "_graphics-isolated":
+        renorm_test.worker()
+        argv, env = zellij("attach", "--create", f"{APP}-graphics", layout="graphics")
+        execute(*argv, env=env)
+    if action == "_graphics":
+        graphics()
+    if action == "_view":
+        os.environ.update(editor_env())
+        return view(*args)
+    if action == "_browse":
+        return run_browser(args)
+    if action == "_edit":
+        # The workspace already prepared the plan before creating its editor.
+        env = nvim_env()
+        name_workspace_pane()
+        command = [tool_command("nvim"), "-u", ROOT / "config/nvim/init.lua"]
+        workspace = os.environ.get("ZELLIJ_SESSION_NAME")
+        control = manager() if workspace else None
+        record = None
+        if control:
+            with control.locked() as index:
+                record = index["workspaces"].get(workspace)
+        if record:
+            env["RENORM_PROJECT_ROOT"] = record["path"]
+            control.private(control.path(workspace))
+            env.update(RENORM_WORKSPACE=workspace, RENORM_WORKSPACE_STATE=str(control.path(workspace)))
+            socket = control.editor_socket(workspace)
+            if not control.editor(workspace, "1") and socket.is_socket():
+                socket.unlink()
+            if socket.exists():
+                raise RuntimeError("A workspace editor is already running")
+            command += ["--listen", socket]
+        execute(*command, env=env)
+    if action == "--" and len(args) == 1:
+        return launch(args[0])
+    if action.startswith("-") or args:
+        raise RuntimeError("Expected one project folder. See renorm --help.")
+    path = Path(action).expanduser()
+    if not path.exists() and not action.startswith((".", "/", "~")) and "/" not in action:
+        raise RuntimeError(f"Unknown command or project folder: {action}. "
+                           f"Use 'renorm ./{action}' to open a directory with that name, "
+                           "or see renorm --help.")
+    return launch(action)
+
+
+def cli():
+    try:
+        if host.DARWIN:
+            if STATE.is_symlink() or MANIFEST.is_symlink():
+                raise RuntimeError("Unsafe Python deployment record")
+            if MANIFEST.exists():
+                info = MANIFEST.stat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_mode & 0o022):
+                    raise RuntimeError("Unsafe Python deployment record")
+        deploying = sys.argv[1:3] == ["manage", "deploy"]
+        current = manifest()
+        if deploying and current:
+            renorm_managed.manifest_bytes(sys.modules[__name__])
+        return main()
+    except (OSError, RuntimeError, sp.SubprocessError) as error:
+        print(f"renorm: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli())

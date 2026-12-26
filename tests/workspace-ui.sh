@@ -130,27 +130,12 @@ mkdir -p "$temp/icons-config/renormterm"
 printf '{"version":1,"tab_icons":false}\n' >"$temp/icons-config/renormterm/settings.json"
 XDG_CONFIG_HOME="$temp/icons-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
     -c 'lua assert(vim.g.renorm_tab_icons == false); local e=require("renorm.settings").effective(); assert(e.tab_icons.source=="store"); print("Tab icon setting passed.")' -c qa
-printf 'vim.g.renorm_tab_icons = true\n' >"$temp/icons-config/renormterm/local.lua"
-XDG_CONFIG_HOME="$temp/icons-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
-    -c 'lua assert(vim.g.renorm_tab_icons == true); local e=require("renorm.settings").effective(); assert(e.tab_icons.source=="local.lua"); print("Tab icon override passed.")' -c qa
 rm -rf -- "$temp/icons-config"
 mkdir -p "$temp/theme-config/renormterm"
 printf '{"version":1,"menu_theme":"light"}\n' >"$temp/theme-config/renormterm/settings.json"
 XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
     -c 'lua local function bg(name) return vim.api.nvim_get_hl(0,{name=name}).bg end; assert(vim.o.background=="light"); local light, light_snacks = bg("Normal"), bg("SnacksPicker"); local light_status, light_tree = bg("RenormStatusActive"), bg("RenormTreeCursorActive"); assert(type(light)=="number" and type(light_snacks)=="number" and type(light_status)=="number" and type(light_tree)=="number"); print("Light startup theme passed.")' -c qa
-printf 'vim.o.background = "dark"\n' >"$temp/theme-config/renormterm/local.lua"
-XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
-    -c 'lua assert(vim.o.background=="light"); assert(vim.api.nvim_get_hl(0,{name="SnacksPicker"}).bg >= 0x808080); print("Persisted theme remains authoritative over local.lua.")' -c qa
-printf 'vim.o.background = "dark"\nerror("local override failed")\n' >"$temp/theme-config/renormterm/local.lua"
-set +e
-XDG_CONFIG_HOME="$temp/theme-config" command nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
-    -c 'lua local s=require("renorm.settings"); assert(s.override_pending~=true); assert(vim.o.background=="light"); print("Local override error boundary passed.")' -c qa >"$temp/log/theme-override-error" 2>&1
-local_override_status=$?
-set -e
-cat "$temp/log/theme-override-error"
-if (( local_override_status )); then exit "$local_override_status"; fi
-rg -q 'local override failed' "$temp/log/theme-override-error"
-rm -f "$temp/theme-config/renormterm/local.lua"
+bash "$repo/tests/user-config.sh"
 printf '{"version":1,"menu_theme":"dark"}\n' >"$temp/theme-config/renormterm/settings.json"
 XDG_CONFIG_HOME="$temp/theme-config" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
     -c 'lua assert(vim.o.background=="dark"); assert(vim.api.nvim_get_hl(0,{name="SnacksPicker"}).bg < 0x808080); print("Dark startup theme passed.")' -c qa

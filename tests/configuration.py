@@ -17,6 +17,8 @@ from unittest.mock import patch
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
+sys.path.insert(0, str(ROOT / "tests"))
+import private_fixture
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 
@@ -29,7 +31,7 @@ from renorm_manage import Manager
 
 
 def load_app():
-    loader = SourceFileLoader("renorm_config_fixture", str(ROOT / "bin/renorm"))
+    loader = SourceFileLoader("renorm_config_fixture", str(ROOT / "bin/renorm_app.py"))
     spec = spec_from_loader(loader.name, loader)
     module = module_from_spec(spec)
     sys.modules[loader.name] = module
@@ -69,17 +71,6 @@ class CatalogTests(unittest.TestCase):
             config["languages"][identifier][role] = True
         return config
 
-    def test_tool_names_include_declared_language_runtime(self):
-        names = self.catalog.tool_names()
-        self.assertIn("node", names)
-        self.assertIn("npm", names)
-        config = self.catalog.default_config()
-        config["dependencies"]["overrides"] = {"node": "shared", "npm": "shared"}
-        normalized = self.catalog.normalized(config)
-        self.assertEqual(normalized["dependencies"]["overrides"],
-                         {"node": "shared", "npm": "shared"})
-        config["languages"]["python"]["lsp"] = True
-        self.assertTrue({"node", "npm"} <= self.catalog.runtime_tools(config, "linux"))
 
     def test_tool_usage_includes_core_and_language_runtime(self):
         config = self.catalog.preset_config("recommended")
@@ -91,31 +82,7 @@ class CatalogTests(unittest.TestCase):
         self.assertIn("Python LSP runtime", usage["node"])
         self.assertIn("Python LSP runtime", usage["npm"])
 
-    def test_legacy_clipboard_setting_is_ignored(self):
-        config = self.catalog.normalized(
-            {"version": 2, "clipboard": {"allow_remote_read": True}})
-        self.assertNotIn("clipboard", config)
 
-    def test_presets_provision_packages_while_features_default_on(self):
-        minimal = self.catalog.default_config()
-        self.assertEqual(minimal["preset"], "minimal")
-        self.assertTrue(all(minimal["features"].values()))
-        self.assertTrue(all(role for language in minimal["languages"].values()
-                            for role in language.values()))
-        for preset in ("recommended", "full"):
-            config = self.catalog.preset_config(preset)
-            self.assertTrue(all(config["features"].values()))
-            self.assertTrue(all(role for language in config["languages"].values()
-                                for role in language.values()))
-
-        minimal_required = self.catalog.preset_tools("minimal", "linux")
-        recommended_required = self.catalog.preset_tools("recommended", "linux")
-        full_required = self.catalog.preset_tools("full", "linux")
-        self.assertTrue({"nvim", "rg"} <= minimal_required)
-        self.assertFalse({"termpdf", "tmux", "pyright", "tinymist"} & minimal_required)
-        self.assertTrue({"termpdf", "tmux", "lazygit", "timg"} <= recommended_required)
-        self.assertFalse({"pandoc", "pyright", "tinymist", "gh"} & recommended_required)
-        self.assertTrue({"pandoc", "pyright", "clangd", "tinymist", "gh"} <= full_required)
 
     def test_retention_and_global_default_are_rejected(self):
         config = self.catalog.default_config()
@@ -157,22 +124,6 @@ class CatalogTests(unittest.TestCase):
         self.assertIn("tmux", runtime)
         self.assertIn("pandoc", runtime)
 
-    def test_missing_settings_default_on_and_explicit_off_is_preserved(self):
-        for preset in ("minimal", "recommended", "full", "custom"):
-            config = self.catalog.normalized({
-                "version": 2, "preset": preset, "features": {},
-                "languages": {"toml": {}},
-            })
-            self.assertTrue(config["features"]["persistent_terminals"])
-            self.assertTrue(config["languages"]["toml"]["formatter"])
-        explicit = self.catalog.normalized({
-            "version": 2, "preset": "minimal",
-            "features": {"persistent_terminals": False},
-            "languages": {"toml": {"lsp": False}},
-        })
-        self.assertFalse(explicit["features"]["persistent_terminals"])
-        self.assertFalse(explicit["languages"]["toml"]["lsp"])
-        self.assertTrue(explicit["languages"]["toml"]["formatter"])
 
     def test_preview_features_keep_their_required_order(self):
         identifiers = list(self.catalog.features)
@@ -249,69 +200,7 @@ class CatalogTests(unittest.TestCase):
                 self.assertTrue(tool in compatibility or tool in apt or tool in release_names
                                 or tool in mason, f"{feature['id']}: {tool}")
 
-    def test_toml_missing_components_default_on(self):
-        self.assertEqual(self.catalog.languages["toml"]["components"]["formatter"], ["taplo"])
-        normalized = self.catalog.normalized({
-            "version": 2,
-            "languages": {"toml": {"lsp": True}},
-        })
-        self.assertTrue(normalized["languages"]["toml"]["lsp"])
-        self.assertTrue(normalized["languages"]["toml"]["formatter"])
 
-        explicit = self.catalog.normalized({
-            "version": 2,
-            "languages": {"toml": {"lsp": True, "formatter": False}},
-        })
-        self.assertTrue(explicit["languages"]["toml"]["lsp"])
-        self.assertFalse(explicit["languages"]["toml"]["formatter"])
-
-        disabled = self.catalog.normalized({
-            "version": 2,
-            "languages": {"toml": {"lsp": False}},
-        })
-        self.assertFalse(disabled["languages"]["toml"]["lsp"])
-        self.assertTrue(disabled["languages"]["toml"]["formatter"])
-
-        config = self.config_with(components=(("toml", "formatter"),))
-        config["languages"]["toml"]["lsp"] = True
-        self.assertTrue(config["languages"]["toml"]["formatter"]
-                        and config["languages"]["toml"]["lsp"])
-        self.assertIn("taplo", self.catalog.runtime_tools(config, "linux"))
-        self.assertNotIn("taplo", self.catalog.preset_tools("minimal", "linux"))
-
-    def test_lsp_formatter_metadata_and_prerequisites(self):
-        for identifier, tool in (("c", "clangd"), ("json", "json-lsp"), ("typst", "tinymist")):
-            normalized = self.catalog.normalized({
-                "version": 2,
-                "languages": {identifier: {"lsp": True}},
-            })
-            self.assertTrue(normalized["languages"][identifier]["formatter"])
-            explicit = self.catalog.normalized({
-                "version": 2,
-                "languages": {identifier: {"lsp": True, "formatter": False}},
-            })
-            self.assertFalse(explicit["languages"][identifier]["formatter"])
-            self.assertEqual(self.catalog.component_backend(identifier, "formatter"), "lsp")
-            self.assertEqual(self.catalog.component_requires(identifier, "formatter"), ["lsp"])
-            self.assertEqual(self.catalog.languages[identifier]["components"]["formatter"], [tool])
-            enabled = self.config_with(components=(
-                (identifier, "lsp"), (identifier, "formatter")))
-            self.assertTrue(enabled["languages"][identifier]["lsp"]
-                            and enabled["languages"][identifier]["formatter"])
-            enabled["languages"][identifier]["lsp"] = False
-            self.assertFalse(enabled["languages"][identifier]["lsp"]
-                             and enabled["languages"][identifier]["formatter"])
-
-        config = self.catalog.normalized({
-            "version": 2,
-            "languages": {"c": {"lsp": True, "formatter": True}},
-        })
-        self.assertIn("formatter", config["languages"]["c"])
-        self.assertIn("lsp", config["languages"]["c"])
-        self.assertIn("chktex", self.catalog.tool_names())
-        self.assertNotIn("chktex", self.catalog.mason)
-        self.assertIn("texlab", self.catalog.mason)
-        self.assertIn("tex-fmt", self.catalog.mason)
 
     def test_catalog_unavailable(self):
         with TemporaryDirectory() as directory:
@@ -399,22 +288,6 @@ class CatalogTests(unittest.TestCase):
         runtime = self.catalog.runtime_tools(config, "linux")
         self.assertFalse({"texlab", "tex-fmt", "chktex"} & runtime)
 
-    def test_latex_defaults_and_provisioning(self):
-        for preset in ("minimal", "recommended", "full"):
-            config = self.catalog.preset_config(preset)
-            self.assertEqual(config["languages"]["latex"],
-                             {"lsp": True, "formatter": True, "linter": True})
-        self.assertEqual(self.catalog.component_backend("latex", "formatter"), "cli")
-        self.assertEqual(self.catalog.component_requires("latex", "formatter"), [])
-        self.assertEqual(self.catalog.languages["latex"]["filetypes"],
-                         ["tex", "plaintex", "bib"])
-
-        old = self.catalog.normalized({"version": 2, "languages": {}})
-        self.assertTrue(old["languages"]["latex"]["lsp"])
-        self.assertTrue(old["languages"]["latex"]["formatter"])
-        self.assertTrue(old["languages"]["latex"]["linter"])
-        self.assertNotIn("texlab", self.catalog.preset_tools("minimal", "linux"))
-        self.assertIn("texlab", self.catalog.preset_tools("full", "linux"))
 
     def test_language_components_reference_known_tools(self):
         pinned = {line.split("@", 1)[0]
@@ -457,17 +330,6 @@ class ConfigurationTests(unittest.TestCase):
         self.app = fake_app(self.base)
         self.catalog = Catalog(ROOT)
 
-    def test_fresh_configuration_is_minimal_and_is_not_written_by_planning(self):
-        config, source = renorm_config.load_or_default(self.app, self.catalog, "linux")
-        self.assertEqual(source, "default")
-        self.assertEqual(config["version"], 2)
-        self.assertEqual(config["preset"], "minimal")
-        self.assertTrue(all(config["features"].values()))
-        self.assertTrue(all(role for language in config["languages"].values()
-                            for role in language.values()))
-        self.assertNotIn("retain", config)
-        self.assertNotIn("default", config["dependencies"])
-        self.assertFalse(config_path(self.app).exists())
 
     def test_legacy_configuration_is_rejected_by_normal_loading(self):
         self.app.CONFIG.mkdir(parents=True)
@@ -544,85 +406,12 @@ class ConfigurationTests(unittest.TestCase):
             renorm_config.load_or_default(self.app, self.catalog, "linux")
         self.assertTrue(index.is_symlink())
 
-    def test_current_config_and_recovery_index_load_without_changes(self):
-        config_path(self.app).parent.mkdir(parents=True)
-        save(self.app, self.catalog.default_config())
-        index = self.app.STATE / "managed/index.json"
-        index.parent.mkdir(parents=True)
-        index.write_text(json.dumps({"version": 3, "workspaces": {}, "terminals": {}}))
-        before = (config_path(self.app).read_bytes(), index.read_bytes())
-        config, source = renorm_config.load_or_default(self.app, self.catalog, "linux")
-        self.assertEqual(source, "existing")
-        self.assertEqual(config["version"], 2)
-        self.assertEqual((config_path(self.app).read_bytes(), index.read_bytes()), before)
 
-    def test_policy_validation_accepts_only_shared_and_private(self):
-        for policy in ("auto", "manual", "invalid"):
-            config = self.catalog.default_config()
-            config["dependencies"]["overrides"]["typst"] = policy
-            with self.assertRaises(RuntimeError):
-                self.catalog.normalized(config)
-        config = self.catalog.default_config()
-        config["dependencies"]["overrides"]["typst"] = "shared"
-        self.assertEqual(self.catalog.normalized(config)["dependencies"]["overrides"],
-                         {"typst": "shared"})
 
-    def test_configuration_rejects_unsupported_policy_and_retains_explicit_default(self):
-        options = SimpleNamespace(preset=None, feature=[], language=[], component=[],
-                                  dep=[("tmux", "private")], update=False, local=False,
-                                  dry_run=True)
-        with self.assertRaisesRegex(RuntimeError, "private policy is not supported"):
-            from_options(self.app, options)
-        options = SimpleNamespace(preset=None, feature=[], language=[], component=[],
-                                  dep=[("typst", "private")], update=False, local=False,
-                                  dry_run=True)
-        config = from_options(self.app, options)
-        self.assertEqual(config["dependencies"]["overrides"]["typst"], "private")
-        with patch.object(renorm_deps.host, "DARWIN", True):
-            options = SimpleNamespace(preset=None, feature=[], language=[], component=[],
-                                      dep=[("zellij", "shared")], update=False, local=False,
-                                      dry_run=True)
-            config = from_options(self.app, options)
-            self.assertEqual(config["dependencies"]["overrides"]["zellij"], "shared")
 
-    def test_existing_config_is_not_replaced_by_a_new_default(self):
-        save(self.app, self.catalog.preset_config("full"))
-        config, source = renorm_config.load_or_default(self.app, self.catalog, "linux")
-        self.assertEqual(source, "existing")
-        self.assertEqual(config["preset"], "full")
-        options = SimpleNamespace(preset=None, feature=[], language=[], component=[],
-                                  mode=None, dep=[], update=False, local=False, dry_run=True)
-        selected = from_options(self.app, options)
-        self.assertEqual(selected["preset"], "full")
-        self.assertTrue(selected["features"]["document_preview"])
 
-    def test_explicit_preset_keeps_activation_and_changes_provisioning(self):
-        options = SimpleNamespace(preset="recommended", feature=[("document_preview", False)],
-                                  language=[("python", False)], component=[],
-                                  dep=[("pandoc", "shared")],
-                                  update=False, local=False, dry_run=True)
-        config = from_options(self.app, options)
-        self.assertEqual(config["preset"], "recommended")
-        self.assertFalse(config["features"]["document_preview"])
-        self.assertFalse(config["languages"]["python"]["lsp"])
-        self.assertNotIn("default", config["dependencies"])
-        self.assertEqual(config["dependencies"]["overrides"]["pandoc"], "shared")
-        self.assertIn("termpdf", Catalog(ROOT).preset_tools("recommended", "linux"))
-        self.assertNotIn("tinymist", Catalog(ROOT).preset_tools("recommended", "linux"))
 
-    def test_feature_override_does_not_change_preset_or_provisioning(self):
-        catalog = Catalog(ROOT)
-        minimal = catalog.preset_tools("minimal", "linux")
-        options = SimpleNamespace(preset=None, feature=[("typst_preview", True)],
-                                  language=[], component=[("latex", "lsp", True)],
-                                  dep=[], update=False, local=False, dry_run=True)
-        config = from_options(self.app, options)
-        self.assertEqual(config["preset"], "minimal")
-        self.assertTrue(config["features"]["typst_preview"])
-        self.assertTrue(config["languages"]["latex"]["lsp"])
-        self.assertEqual(catalog.preset_tools("minimal", "linux"), minimal)
-        self.assertNotIn("tinymist", catalog.preset_tools("minimal", "linux"))
-        self.assertIn("tinymist", catalog.runtime_tools(config, "linux"))
+
 
     def test_configuration_lives_under_config_home(self):
         config = self.catalog.default_config()
@@ -655,30 +444,18 @@ class InstallConfigurationTests(unittest.TestCase):
         self.addCleanup(self.patch.stop)
         self.base.joinpath("state/renormterm").mkdir(parents=True)
 
-    def test_install_writes_configuration_under_config_home(self):
-        options = SimpleNamespace(dry_run=False, local=True, archives=None, pilot=True,
-                                  update=False, mode=None, dep=[], preset=None,
-                                  feature=[], language=[], component=[],
-                                  config_data=Catalog(ROOT).default_config())
-        with patch.object(self.app, "dependency_plan", return_value=(None, {}, {}, {})), \
-                patch.object(self.app, "setup_runtime", return_value=None), \
-                patch.object(self.app, "paths", return_value={}), \
-                patch.object(self.app, "run", return_value=SimpleNamespace(stdout="revision")):
-            self.app.install(options)
-        path = config_path(self.app)
-        self.assertEqual(path, self.base / "config/renormterm/config.json")
-        self.assertEqual(load(self.app, Catalog(ROOT))["preset"], "minimal")
-        self.assertFalse((self.base / "state/config.json").exists())
 
-    def test_dry_run_does_not_write_configuration(self):
-        options = SimpleNamespace(dry_run=True, local=True, archives=None, pilot=True,
-                                  update=False, mode=None, dep=[], preset=None,
-                                  feature=[], language=[], component=[])
-        with patch.object(self.app, "dependency_plan", return_value=None), \
-                patch.object(self.app, "paths", return_value={}), \
-                patch.object(self.app, "run", return_value=SimpleNamespace(stdout="revision")):
-            self.app.install(options)
-        self.assertFalse((self.base / "config/renormterm/config.json").exists())
+    def test_nvim_child_receives_original_user_init_path(self):
+        original = self.base / "original xdg"
+        runtime = self.base / "runtime"
+        (runtime / "tools").mkdir(parents=True)
+        with patch.dict(os.environ, {
+                "RENORM_ORIGINAL_XDG_CONFIG_HOME": str(original),
+                "PATH": os.environ.get("PATH", "")}):
+            env = self.app.nvim_env(runtime)
+        self.assertEqual(env["RENORM_USER_NVIM_INIT"], str(original / "nvim/init.lua"))
+        self.assertEqual(env["XDG_CONFIG_HOME"], str(self.app.CONFIG.parent))
+
 
 
 class OptionalDependencyTests(unittest.TestCase):
@@ -729,9 +506,9 @@ class OptionalDependencyTests(unittest.TestCase):
             path.chmod(0o755)
         self.deps.app.RUNTIME_DATA.mkdir(parents=True, exist_ok=True)
         (self.deps.app.RUNTIME_DATA / "dependencies.json").write_text(json.dumps({
-            "schema": 3, "selected": {},
-            "releases": {"nvim": self.deps.releases["nvim"]["sha256"]},
-            "verified": {"nvim": renorm_deps.signature(private)}}))
+            "schema": renorm_deps.DEPENDENCY_SCHEMA_VERSION, "selected": {}}))
+        private_fixture.seed_release(self.deps.app, "nvim",
+                                     path=self.deps.app.RUNTIME_DATA / "tools/nvim")
         self.deps.base_path = [shared.parent]
         self.deps.names = ["nvim"]
         self.deps.libraries = {}
@@ -752,242 +529,6 @@ class OptionalDependencyTests(unittest.TestCase):
         self.assertEqual(presence["version"], "0.17.6")
 
 
-    def test_documented_no_backup_removal_clears_only_legacy_records(self):
-        removal = """(
-  set -eu
-  config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/renormterm"
-  state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/renormterm"
-  rm -f -- "$config_dir/config.json" "$state_dir/dependencies.json"
-  rm -rf -- "$state_dir/managed"
-)"""
-        catalog = Catalog(ROOT)
-        platform = "darwin" if sys.platform == "darwin" else "linux"
-        temp_root = "/var/tmp" if Path("/var/tmp").is_dir() else None
-        asset_runtime = None
-        asset_selected = {}
-        asset_nvim = None
-        candidates = []
-        if os.environ.get("RENORM_DATA"):
-            candidates.append(Path(os.environ["RENORM_DATA"]))
-        if os.environ.get("XDG_DATA_HOME"):
-            candidates.append(Path(os.environ["XDG_DATA_HOME"]) / "renormterm/runtime")
-        candidates.append(Path.home() / ".local/share/renormterm/runtime")
-        for candidate in dict.fromkeys(candidates):
-            try:
-                saved = json.loads((candidate / "dependencies.json").read_text())
-                selected = saved.get("selected") or {}
-                value = selected.get("nvim")
-                if not isinstance(value, str):
-                    continue
-                nvim = Path(value)
-                if not nvim.is_absolute():
-                    nvim = candidate / nvim
-                if (not (candidate / "lazy").is_dir()
-                        or not (candidate / "site").is_dir()
-                        or not nvim.is_file() or not os.access(nvim, os.X_OK)):
-                    continue
-            except (OSError, ValueError):
-                continue
-            asset_runtime, asset_selected, asset_nvim = candidate, selected, nvim
-            break
-        if asset_runtime is None:
-            self.skipTest("verified runtime assets with a selected Neovim are unavailable")
-        with TemporaryDirectory(prefix="rt-minimal-artifact-", dir=temp_root) as artifacts:
-            artifact_dir = Path(artifacts)
-            built = subprocess.run(
-                [sys.executable, "-B", str(ROOT / "scripts/package_release.py"),
-                 "build", "--local", "--output-dir", str(artifact_dir)],
-                cwd=ROOT, text=True, capture_output=True, timeout=60)
-            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
-            archive = Path(built.stdout.strip())
-            verified = subprocess.run(
-                [sys.executable, "-B", str(ROOT / "scripts/package_release.py"),
-                 "verify", str(archive)],
-                cwd=ROOT, text=True, capture_output=True, timeout=60)
-            self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
-            for custom in (False, True):
-                base = None
-                with self.subTest(custom_xdg=custom), TemporaryDirectory(
-                        prefix="rt-minimal-install-", dir=temp_root) as folder:
-                    base = Path(folder)
-                    home = base / "home"
-                    home.mkdir()
-                    (base / "run").mkdir(mode=0o700)
-                    (base / "tmp").mkdir(mode=0o700)
-                    tools = base / "bin"
-                    tools.mkdir(mode=0o700)
-                    # Hydrate the disposable runtime with the verified plugin and
-                    # parser cache so the minimal install runs without downloads.
-                    nvim_wrapper = tools / "nvim"
-                    nvim_wrapper.write_text(
-                        "#!" + sys.executable + "\n"
-                        "import os, shutil, sys\n"
-                        "from pathlib import Path\n"
-                        "runtime = os.environ.get('RENORM_DATA')\n"
-                        "if runtime:\n"
-                        "    target = Path(runtime)\n"
-                        "    for name, source in (('lazy', Path(" + repr(str(asset_runtime / "lazy")) + ")),\n"
-                        "                          ('site', Path(" + repr(str(asset_runtime / "site")) + "))):\n"
-                        "        destination = target / name\n"
-                        "        if not destination.exists():\n"
-                        "            shutil.copytree(source, destination, symlinks=True)\n"
-                        "os.execv(" + repr(str(asset_nvim)) + ", ["
-                        + repr(str(asset_nvim)) + ", *sys.argv[1:]])\n")
-                    nvim_wrapper.chmod(0o755)
-                    for name in catalog.preset_tools("minimal", platform):
-                        if name == "nvim":
-                            continue
-                        value = asset_selected.get(name)
-                        if not isinstance(value, str):
-                            continue
-                        source = Path(value)
-                        if not source.is_absolute():
-                            source = asset_runtime / source
-                        if source.is_file() and os.access(source, os.X_OK):
-                            (tools / name).symlink_to(source)
-                    env = {key: value for key, value in os.environ.items()
-                           if not key.startswith("RENORM_")
-                           and key not in ("XDG_CONFIG_HOME", "XDG_STATE_HOME",
-                                           "XDG_DATA_HOME", "XDG_CACHE_HOME")}
-                    env["HOME"] = str(home)
-                    env["RENORM_PYTHON"] = sys.executable
-                    env["XDG_RUNTIME_DIR"] = str(base / "run")
-                    env["TMPDIR"] = str(base / "tmp")
-                    env["PATH"] = os.pathsep.join((str(tools), os.environ.get("PATH", os.defpath)))
-                    if custom:
-                        config_home = base / "xdg-config"
-                        state_home = base / "xdg-state"
-                        data_home = base / "xdg-data"
-                        cache_home = base / "xdg-cache"
-                        env.update({
-                            "XDG_CONFIG_HOME": str(config_home),
-                            "XDG_STATE_HOME": str(state_home),
-                            "XDG_DATA_HOME": str(data_home),
-                            "XDG_CACHE_HOME": str(cache_home),
-                        })
-                    else:
-                        config_home = home / ".config"
-                        state_home = home / ".local/state"
-                        data_home = home / ".local/share"
-                        cache_home = home / ".cache"
-                    config_dir = config_home / "renormterm"
-                    state_dir = state_home / "renormterm"
-                    config_dir.mkdir(parents=True)
-                    state_dir.mkdir(parents=True)
-                    legacy_config = {
-                        "version": 1, "preset": "minimal", "features": {},
-                        "languages": {},
-                        "dependencies": {"default": "auto", "overrides": {}},
-                        "retain": [], "python": {"mode": "auto", "path": None},
-                    }
-                    (config_dir / "config.json").write_text(json.dumps(legacy_config))
-                    (state_dir / "dependencies.json").write_text('{"preserve": true}')
-                    (state_dir / "managed").mkdir()
-                    (state_dir / "managed/index.json").write_text(json.dumps({
-                        "version": 2, "workspaces": {}, "terminals": {}}))
-                    local_lua = config_dir / "local.lua"
-                    local_lua.write_text("-- user customization\n")
-                    settings = config_dir / "settings.json"
-                    settings.write_text('{"version": 1}\n')
-                    keep = state_dir / "keep.txt"
-                    keep.write_text("unrelated\n")
-                    app = SimpleNamespace(
-                        CONFIG=config_dir, STATE=state_dir,
-                        MANIFEST=state_dir / "deployment.json",
-                        RUNTIME_DATA=data_home / "renormterm/runtime")
-                    with self.assertRaisesRegex(RuntimeError, "cannot be upgraded directly"):
-                        renorm_config.load_or_default(app, catalog, "linux")
-
-                    subprocess.run(["/bin/sh", "-c", removal], env=env, check=True,
-                                   timeout=30)
-
-                    self.assertFalse((config_dir / "config.json").exists())
-                    self.assertFalse((state_dir / "dependencies.json").exists())
-                    self.assertFalse((state_dir / "managed").exists())
-                    self.assertTrue(local_lua.is_file())
-                    self.assertEqual(local_lua.read_text(), "-- user customization\n")
-                    self.assertTrue(settings.is_file())
-                    self.assertTrue(settings.read_text() == '{"version": 1}\n')
-                    self.assertTrue(keep.is_file())
-                    self.assertEqual(keep.read_text(), "unrelated\n")
-                    self.assertFalse(renorm_config.legacy_evidence(app))
-                    loaded, source = renorm_config.load_or_default(app, catalog, "linux")
-                    self.assertEqual(source, "default")
-                    self.assertEqual(loaded["version"], renorm_config.CONFIG_VERSION)
-                    self.assertEqual(loaded["preset"], "minimal")
-                    self.assertNotIn("retain", loaded)
-                    self.assertFalse((config_dir / "config.json").exists(),
-                                     "legacy configuration was implicitly migrated")
-
-                    install = subprocess.run(
-                        ["/bin/sh", str(ROOT / "install.sh"), "--archive", str(archive),
-                         "--yes", "--preset", "minimal", "--dependency-mode", "auto",
-                         "--pilot", "--local"],
-                        env=env, cwd=home, text=True, capture_output=True, timeout=120)
-                    self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
-                    config_file = config_dir / "config.json"
-                    self.assertTrue(config_file.is_file())
-                    installed = json.loads(config_file.read_text())
-                    self.assertEqual(installed["version"], renorm_config.CONFIG_VERSION)
-                    self.assertEqual(installed["preset"], "minimal")
-                    self.assertEqual(set(installed["dependencies"]), {"overrides"})
-                    self.assertNotIn("retain", installed)
-                    manifest_path = state_dir / "deployment.json"
-                    self.assertTrue(manifest_path.is_file())
-                    manifest = json.loads(manifest_path.read_text())
-                    self.assertEqual(manifest["application_owner"], "renormterm")
-                    version_root = Path(manifest["root"])
-                    self.assertEqual(version_root.parent,
-                                     (data_home / "renormterm-app/versions").resolve())
-                    self.assertEqual(version_root.name, manifest["artifact_id"])
-                    entry = home / ".local/bin/renorm"
-                    self.assertTrue(entry.is_symlink())
-                    self.assertEqual(entry.readlink(), version_root / "bin/renorm")
-                    self.assertTrue((config_dir / "nvim").is_symlink())
-                    self.assertEqual((config_dir / "nvim").readlink(), version_root / "config/nvim")
-                    runtime = data_home / "renormterm/runtime"
-                    self.assertTrue(runtime.is_dir() and not runtime.is_symlink())
-                    deps_data = json.loads((runtime / "dependencies.json").read_text())
-                    self.assertEqual(deps_data.get("schema"), 3)
-                    self.assertTrue({"selected", "verified", "releases"} <= set(deps_data))
-                    self.assertTrue((runtime / "lazy").is_dir())
-                    self.assertTrue((runtime / "site").is_dir())
-                    unsupported = ({"gio", "systemctl", "systemd-run"}
-                                   if sys.platform == "darwin" else set())
-                    platform_core = [name for name in catalog.core if name not in unsupported]
-                    for name in platform_core:
-                        command = runtime / "commands" / name
-                        self.assertTrue(command.is_file() and not command.is_symlink(),
-                                        f"missing applied binding: {name}")
-
-                    doctor = subprocess.run(
-                        [str(entry), "manage", "doctor", "--recheck"],
-                        env=env, cwd=home, text=True, capture_output=True, timeout=120)
-                    self.assertNotIn("Traceback", doctor.stderr)
-                    self.assertNotIn("Dependency validation error:", doctor.stdout)
-                    self.assertIn("Deployment: registered", doctor.stdout)
-                    self.assertIn("Dependency validation: ok", doctor.stdout)
-                    self.assertIn("Runtime lock: matches application", doctor.stdout)
-                    statuses = [path for path in (state_dir / "validation").glob("*.json")
-                                if path.is_file()]
-                    self.assertTrue(statuses, "doctor did not publish validation evidence")
-                    status = json.loads(max(statuses, key=lambda path: path.stat().st_mtime_ns).read_text())
-                    self.assertEqual(status.get("status"), "ok")
-                    for name in platform_core:
-                        tool = (status.get("tools") or {}).get(name)
-                        self.assertIsNotNone(tool, f"core binding missing from validation: {name}")
-                        self.assertTrue(tool.get("ok"), (name, tool))
-                        self.assertTrue(tool.get("binding_ok"), (name, tool))
-                    self.assertTrue(local_lua.is_file())
-                    self.assertEqual(local_lua.read_text(), "-- user customization\n")
-                    self.assertTrue(settings.is_file())
-                    self.assertTrue(keep.is_file())
-                    self.assertEqual(keep.read_text(), "unrelated\n")
-                    self.assertEqual(list((base / "tmp").glob("renorm-install.*")), [])
-                    self.assertEqual(list((base / "tmp").glob("renorm-local.*")), [])
-                    self.assertEqual(list((data_home / "renormterm").glob(".candidate-*")), [])
-                self.assertFalse(base.exists(), "disposable environment was not fully cleaned")
-        self.assertFalse(Path(artifacts).exists(), "artifact workspace was not fully cleaned")
 
 
 if __name__ == "__main__":

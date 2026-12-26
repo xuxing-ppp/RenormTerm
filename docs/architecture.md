@@ -51,80 +51,222 @@ what is installed.
 
 | Layer | Responsibility |
 | --- | --- |
-| Configuration | `config.json` under the XDG config directory records the provisioning preset, enabled features and languages, Private/Shared provider overrides, and Python selection. It is validated and written atomically under a lock. Incompatible historical formats are rejected without modification. |
+| Configuration | `config.json` under the XDG config directory is complete version 3 JSON: every Feature and component is an explicit boolean, `dependencies.providers` maps every applicable Catalog dependency to an explicit `private` or `shared` Provider, and Python selection is `auto` or `explicit`. Preset is only an invocation argument for first-install range and is never persisted. Missing/unknown fields, missing Providers, unsupported backends, invalid values and malformed JSON are rejected read-only and atomically written only when valid. Historical version 2 is rejected without modification. |
 | Catalog | `deps/catalog.json` declares runtime-core, install/build prerequisites, feature and language tools, Mason packages and presets. Initial provisioning uses a preset's prerequisites; ordinary installs use core plus recorded selections, while startup validation uses only runtime requirements. Presets do not control ongoing feature activation. |
-| Provider | Resolves the configured `private` or `shared` provider per tool from the static default and explicit overrides. Only that provider is eligible; there is no cross-provider fallback. The static default is Private for tools with a RenormTerm release or Mason backend and Shared otherwise. First-install Auto planning may choose a compatible Shared installation or provision Private; that provisioning decision is recorded as an explicit override when it differs from the static default and never creates runtime fallback. Installation capabilities are observed separately from the configured provider. |
-| Inventory | Joins catalog requirements, one operation-scoped observation of both providers, package records and saved selections into the package list shown in the Manager. Requirements determine usage and the configured provider; cached evidence is used for listings and never rewrites what was observed on disk. Compatibility status and applied execution binding are reported separately; a compatible configured provider without an appropriate binding is `Activation pending`. |
+| Provider | Resolves only the explicit `private` or `shared` value in `dependencies.providers`. There is no static default, inheritance or cross-provider fallback. Only the first-install/upgrade initializer fills missing entries: explicit choices are preserved; remaining entries use Auto (compatible Shared preferred, otherwise supported Private, otherwise explicit Shared reported unavailable) without installing software. Feature, Provider, Python and installation edits are independent; changing a Provider only saves configuration, even when the target is unavailable. |
+| Inventory | Joins catalog requirements, an operation-scoped observation of both providers and Private installation records into the package list shown by the Manager. Requirements determine usage and the configured Provider; compatibility evidence is recomputed from the configured target without rewriting what was observed on disk. |
+
+The Manager is a standalone terminal maintenance tool with the single entry
+`renorm manage`. It has no workspace pane, shortcut, session, current-workspace
+query or single-instance lock. `renorm_manager_ui` only presents services and
+collects input; `renorm_manager` derives Overview and Provider-review warnings
+from resolver facts, stages reviewed plans against configuration snapshots and
+submits them through the common maintenance lock. A missing Core or optional
+dependency only marks corresponding status unavailable. Manager/read-only
+queries and Manager execution subprocesses are not protected runtime activity.
 
 These records answer different questions and are deliberately separate:
 
-- **Runtime selection** (`runtime/dependencies.json` and
-  `runtime/mason-selected.txt` under the XDG data directory) records the
-  provider and version chosen for a tool, plus release pins and verified
-  candidates.
-- **Ownership records** (`dependencies.json` under the XDG state directory)
-  record which files, packages, libraries, transactions and Mason packages
-  RenormTerm installed. They are evidence for safe removal, not a selection.
+- **Private installation records** (`private-installations.json` under the
+  XDG state directory, `DEPENDENCY_SCHEMA_VERSION` 5) are the single
+  authority for Private installation intent, backend, dedicated installation
+  location, version, release pins, Mason receipt and health-only content
+  digests. Ownership is the exclusive dedicated installation directory
+  boundary, not per-file proofs: everything inside belongs to that package,
+  and nothing outside does. Record existence is the user's intent to keep one
+  installation; Provider, Feature, plan usage and runtime health are not
+  stored. Health is recomputed from the record, content digests and current
+  specification as not installed, healthy, broken (missing, incomplete,
+  corrupt, pin/receipt invalid or unsafe path), pending when temporarily
+  uninspectable, or residual when a dedicated directory exists without a
+  record. Digests only judge health; they never gate overwriting or deleting
+  the dedicated directory. Install/Repair may overwrite missing-record,
+  residual or mismatched dedicated directories; single Uninstall deletes the
+  complete dedicated directory (including extra files and unrecorded residue)
+  plus its record and entry. Overall uninstall deletes all Private software
+  directories (including unrecorded Mason packages and residue) without
+  consulting records or health, while external Shared software, projects,
+  user configuration and files outside dedicated directories remain outside
+  the boundary. Path-boundary and symlink safety checks are preserved.
+- **Global execution plan** (`execution-plan.json` under the XDG state
+  directory, `DEPENDENCY_SCHEMA_VERSION` 6) is the single disposable runtime
+  artifact for all active workspaces. The first protected runtime generates it
+  under the maintenance lock from current configuration, Private records and
+  Shared observations; later workspaces join the same plan without
+  re-resolving. It records selected installation identities, validated
+  absolute targets, command and alias entries, tool availability and
+  Feature/component availability plus configured flags. Runtime consumers
+  (editor/Lua, language services, terminals, Preview, background entries and
+  command wrappers) read only this plan and never re-read configuration or
+  re-probe Providers. External target disappearance fails the fixed command
+  without switching or rewriting the plan. After all protected runtimes exit
+  the leftover plan is overwritable runtime residue and the next idle startup
+  rebuilds it. Active runtimes with missing, corrupt or unverifiable plans
+  refuse new startup without overwriting them. The old
+  `runtime/dependencies.json` selection, installer-generated
+  `runtime/commands` bindings and config-level validation status files are
+  removed; old runtime selection metadata is rejected read-only.
+- **Shared and system ownership records** (`dependencies.json` under the XDG
+  state directory) retain file bundles, system package and transaction
+  evidence for objects outside the Private record model. Legacy Private
+  ownership sections in that file are rejected read-only.
 - **Deployment manifest** (`deployment.json` under the XDG state directory)
-  records the installed RenormTerm root, revision, linked entry points,
-  Python runtime and shell hook ownership. A link is owned only while it still
-  points at the recorded target. Shell hook records cover Bash and Zsh startup
-  files and remain compatible with legacy Bash-only hook records.
+  records the installed RenormTerm root, revision, linked entry points and
+  shell hook ownership. It records deployment facts only; the Python selection
+  lives in configuration and is resolved by the launcher at each launch. A link
+  is owned only while it still points at the recorded target. Shell hook
+  records cover Bash and Zsh startup files and remain compatible with legacy
+  Bash-only hook records.
 - **Managed application store** (`renormterm-app/versions/<artifact-id>`
   under the XDG data directory) holds immutable verified application trees.
-  The deployment manifest selects the active version. Application upgrades
-  reconcile the old and new Catalog dependency declarations in the existing
-  activation transaction: added Core dependencies are resolved or installed
-  and validated (missing or incompatible Shared Core dependencies block the
-  switch), added Optional dependencies are not provisioned automatically,
-  removed RenormTerm-owned Private releases and Mason packages are cleaned
-  only with verified ownership and actual file/receipt evidence, and removed
-  Shared dependencies lose only internal references without modifying external
-  software. Removed dependency overrides and internal records are cleaned
-  atomically, while retained valid overrides and identifier-unchanged Private
-  pins continue through the existing refresh path. `scripts/deploy-local.sh`
+  The deployment manifest selects the active version. A managed Application
+  Upgrade is planned by the active application from the target artifact's
+  Catalog, pins and Config, then executed through the same durable
+  `install-transaction.json` transaction as first installation and package
+  maintenance. Every recorded Private installation is maintained regardless of
+  configured Provider, Feature state or current plan references: healthy
+  records whose pin, content and compatibility still match the target
+  specification are reused; missing, broken, pin-mismatched or incompatible
+  records are refreshed under the target specification and commit new records
+  only after staged verification. Existing Features, language components,
+  Python selection and retained Providers are preserved; Providers for removed
+  Catalog entries are dropped and missing Providers for added Catalog entries
+  are initialized (Auto), without installing Shared software.
+  Applicable Core must be usable after Upgrade: missing or incompatible
+  configured Shared Core blocks the upgrade, while missing or broken Private
+  Core is listed and prepared as an additional installation. New Optional
+  dependencies are initialized only and never installed automatically.
+  Removed Catalog dependencies that own a Private dedicated directory are
+  listed and removed in the same transaction as their complete directory
+  (including residual or extra content), Private record and obsolete Provider
+  configuration; unsafe paths block removal, and external Shared software and
+  files outside dedicated directories are never modified. No retired or orphan
+  installation state is kept. Healthy unchanged pins skip reinstallation, and
+  an application-only change that needs no runtime preparation reuses the
+  current private runtime without replacing it. `scripts/deploy-local.sh`
   writes a local build only through an explicit deployment. Every successful
-  activation settles obsolete versions through the same maintenance lock and
+  switch settles obsolete versions through the same maintenance lock and
   quarantine as recovery. Verified repeat deployments and recovery of a
   committed activation also reclaim eligible old versions. Acquiring the
   maintenance lock alone leaves versions in place so Clean can recheck and
   apply exactly the reviewed selection. Ordinary `renorm` startup skips this
   scan. Incomplete transactions retain the versions needed for recovery.
-  Recorded files must still verify. The only tolerated
-  unlisted regular user-owned files are Finder `.DS_Store` metadata and legacy
-  Zsh history at the exact path `config/shell/zsh/.zsh_history`; both are
-  discarded with the obsolete Artifact. User history in the stable `HISTFILE`
-  location is never touched by Application cleanup. Unknown files, symlinks,
-  modified files and unverified ownership are reported and retained. Package
-  install, repair, Redeploy and activation use the package repair planner and
-  scoped runtime transaction; runtime reconciliation belongs to the
-  application lifecycle.
+  Recorded files must still verify. The only tolerated unlisted regular
+  user-owned files are Finder `.DS_Store` metadata and legacy Zsh history at
+  the exact path `config/shell/zsh/.zsh_history`; both are discarded with the
+  obsolete Artifact. User history in the stable `HISTFILE` location is never
+  touched by Application cleanup. Unknown files, symlinks, modified files and
+  unverified ownership are reported and retained. Package maintenance and
+  Application Upgrade use the shared reviewed Install/Repair/Uninstall
+  transaction; application runtime reconciliation belongs to the application
+  lifecycle.
 
 ### Review, apply, transactions and recovery
 
-A configuration change is staged, then reviewed. Review builds the real
-dry-run install plan and a digest of that plan. Apply takes the maintenance
-lock, rechecks the configuration snapshot and rebuilds the plan. If either
-the configuration or the plan digest changed, it stops and asks for another
-review instead of applying a different change. Package operations follow the
-same rule: the reviewed plan carries a digest that is checked again under the
-lock before the operation runs.
+Configuration changes are staged and reviewed as pure configuration v3 edits.
+CLI and Manager share the same pure configuration save core: Apply takes the
+maintenance lock, requires no active protected runtime, rechecks the file
+snapshot and Python candidate validation, then atomically saves the complete
+configuration only; it never installs, repairs, removes or changes the execution
+plan. Repeating the same values is a no-op. A changed snapshot or review
+digest requires new review. Package operations keep the same lock/recheck
+boundary and their reviewed plan digest. Files outside dedicated Private
+directories, external Shared installations, user projects and user
+configuration follow their own ownership boundaries.
 
-Package removal uses a journal and a token. Original paths are renamed into a
-backup area before installation or removal continues. Recovery runs at the
-start of a writing maintenance operation and restores a transaction only when
-its journal, token and backup identity prove that restoration is safe.
-Ambiguous evidence is retained and reported in Diagnostics rather than
-guessed at.
+First installation is a single reviewed plan built from explicit v3 settings,
+the Catalog, Private records and Shared observations. The invocation-only
+preset chooses this installation's scope and always includes every applicable
+Core; all Features and language components default On independently. Missing
+Providers are initialized explicitly for the whole Catalog, while tools outside
+the chosen preset range are initialized only and never installed. A missing or
+incompatible in-scope Shared dependency rejects the whole order; Auto selects
+Private only when the configured Private backend is supported and never
+provisions Shared software. The plan lists selected scope, verified Shared or
+healthy Private reuse, and newly installed Private releases or Mason packages.
+Anything installed beyond the explicitly selected range is derived from the
+same complete plan and shown under Additional Installations with its source,
+installation type, reason and dependency chain; healthy reuse is never counted
+as additional. Confirmation covers the complete plan.
 
-`renorm manage clean` and Manager Clean Up separate disposable resources,
-inactive RenormTerm-owned Private copies and unused Private packages after
-activity and transaction checks. Disposable resources start selected; package
-copies never do. Required dependencies, active consumers, pending transactions,
-unverifiable ownership evidence and external Shared installations are
-protected. `renorm manage clean --remove-mason NAME` explicitly requests
-removal of one RenormTerm-owned Mason package; manual or unverified Mason
-packages are never removed by cleanup.
+First-install preparation owns a staging directory under the data directory and
+the journal `install-transaction.json` in the state directory. Private packages
+are prepared and staged there; their records are captured only after the staged
+content satisfies the current specification, and the complete configuration
+is saved in the same transaction. The journal records owned staging/backup
+paths and content evidence before runtime, configuration, Private records,
+shell hooks, deployment links and manifest are applied under the maintenance
+lock. A committed journal is the commit point; temporary evidence is removed
+only after that point. Failure rolls back the original state. The common
+maintenance lock recovers a provable interrupted transaction before the next
+modification, while ambiguous journal, target or backup evidence is preserved
+and reported; workspace startup refuses pending installation evidence.
+
+Existing-installation Install, Repair and Uninstall reuse the same durable
+transaction. Their plans are revalidated under the maintenance lock and
+rejected as changed when configuration, records, target directory, activity or
+other plan facts drift after review. Install accepts only a target without a
+Private record, including a directory-owned residual, and overwrites that
+target's dedicated directory; it never replaces a recorded healthy, broken or
+pending installation or repairs another package. Repair accepts only a recorded
+broken target, preserves the installation record intent and overwrites that
+dedicated directory; failure restores or preserves the previous runtime,
+record and evidence. Pending installations are never changed automatically.
+Uninstall deletes only the named Private package's complete dedicated directory
+(including extra files and residual content), record and entry; it never
+cascades to other packages and never touches external Shared software, user
+projects or files outside the directory boundary. Symlinked or escaping
+dedicated paths are refused. None of the three operations changes Provider,
+Feature, component or Python configuration.
+
+Uninstall plans derive warnings from actual post-removal availability. Removing
+a Private Core with a usable selected Provider warns that new workspaces may
+fail and that the other Provider is never selected automatically; if the
+selected Provider remains usable there is no startup-failure warning; if it was
+already unusable before removal the factual pre-existing outage is reported
+without blaming the removal. CLI and Manager use the same structured package
+plan, including additional-installation disclosure for Install/Repair and
+warnings for Uninstall. The plan fingerprint is checked again before commit.
+
+Application Upgrade uses the same durable installation transaction: format
+preflight, activity check, complete plan and confirmation occur before any
+persistent change; staging prepares and verifies runtime changes, records are
+captured only from verified staged content, and manifest, deployment links,
+configuration and records are committed together. Failure or interruption
+restores the previous application, configuration, runtime, Private records and
+links, preserving ambiguous evidence for recovery. Install, Repair, Uninstall
+and Upgrade use Private records and the dedicated directory boundary, and
+explicit Private maintenance is not blocked by a configured Shared Provider.
+
+Manager package details offer Install/Repair/Uninstall only from the shared
+record health state and render the same structured package plan and
+`plan_fingerprint` as the CLI; review and apply are separate steps so stored
+target, record, configuration or Catalog drift rejects stale confirmation.
+Manager Clean Up uses `plan_clean`/`select_clean`/`apply_clean` and its
+reviewed request digest under the same lock. Manager Application Upgrade
+verifies and extracts the selected archive (or downloaded official release)
+into temporary storage, calls the shared `plan_upgrade` and applies through
+`upgrade_locked` with the reviewed `plan_fingerprint` expected; configuration,
+target artifact identity or Catalog changes reject the old confirmation. The
+temporary upgrade source is cleaned when the review ends or Manager exits.
+
+Clean and Manager Clean Up share one reviewed plan under the same maintenance
+lock and require no active protected runtime. Clean removes only objects with
+explicit disposable resource rules: rebuildable caches and ended preview
+caches, incomplete runtime-swap staging, locked-out temporary plugin data,
+rotated logs and verified inactive managed application artifacts. It also
+lists unrecorded Private dedicated directories as residual items for explicit
+selection only; a selected residual directory is removed as one complete
+directory boundary, together with its owned Mason entry links and staging
+directory. Recorded Private installations, including healthy, missing,
+corrupt or pending records, are never listed or removed by Clean, and Clean
+does not read Provider, Feature or the execution plan to infer installation
+intent. External Shared installations and user files outside dedicated
+directories are never touched. Quarantine deletion uses the durable Clean
+journal: interrupted staging or deletion is restored or completed on retry,
+permission-blocked deletions retain their journal and quarantine until a
+retry succeeds, and invalid journals or unrecognized transaction isolation
+directories are preserved rather than deleted.
 
 ## Settings
 
@@ -137,6 +279,34 @@ state. The single persisted Theme preference drives the Python TUI palette,
 Zellij frame hue and Neovim's `background` when a workspace is opened. Theme
 changes are saved only; an existing workspace keeps its current theme until
 it is reopened.
+
+`renorm.usercfg` owns the optional public Neovim settings. It reads the native
+`init.lua` and `after/ftplugin` files with Treesitter static extraction, without
+executing them. Only direct declarations for a small native options/mappings
+whitelist are applied; unsupported or dynamic content is ignored. Public files
+are outside RenormTerm's managed configuration and are never rewritten.
+RenormTerm-specific preferences remain in the Settings store.
+
+The same static extractor and validator serve optional filetype-local settings.
+A `FileType` autocmd registered after Neovim's native filetype and indent
+autocommands reads public `after/ftplugin/<component>.lua` for each dotted
+component. Only `vim.opt_local`/`vim.bo` declarations for four buffer-local
+options are supported. Settings write only the target buffer's local scope;
+successfully applied option names are appended to native `b:undo_ftplugin`, so
+native undo handles filetype changes without a separate state machine. Only
+listed normal edit buffers are supported, so terminals, pickers, help and
+other internal buffers are unaffected. Public filetype files remain outside
+RenormTerm ownership.
+
+`renorm.toolcfg` bridges optional public configuration only for tools without
+automatic user-level discovery: markdownlint-cli2 receives a base `--config`
+path with `--no-globs`, and settings-only LSP servers receive strict JSON
+filtered through a small top-level whitelist. Native tool discovery and project
+configuration keep their original precedence. Markdownlint diagnostics and
+manual formatting run from the workspace root and honor only configuration at
+that root, not subdirectory overrides. Malformed LSP bridge JSON is reported in
+one aggregated notification at editor startup. RenormTerm creates no private
+tool configuration and never writes these public files.
 
 ## Workspace components
 
@@ -254,9 +424,9 @@ preview and any in-flight export finish. When the language component owns the
 client, it stops after the last Typst editing buffer closes unless a live
 preview still needs it. Static preview and persistent compilation never start
 Tinymist. Feature tools only describe packages; they do not activate an LSP.
-The Settings preference `Typst live-preview refresh` (`On change` or `On save`,
-or `vim.g.renorm_typst_save_only` in `local.lua`) narrows live refresh events to
-buffer writes; pending unsaved import edits are flushed before export.
+The Settings preference `Typst live-preview refresh` (`On change` or `On save`)
+narrows live refresh events to buffer writes; pending unsaved import edits are
+flushed before export.
 
 ## Typst source/PDF synchronization
 
@@ -272,8 +442,11 @@ Forward requests wait for the current edit to export, then require the source
 revision and PDF digest to match the TermPDF generation before navigation.
 Reverse requests require the same generation, update the source buffer, cursor
 and visible position, and send only a non-navigating `highlight` at the
-original PDF point. Both directions preserve the initiating pane's keyboard
-focus. Reverse mapping proceeds even if the viewer is still acknowledging a
+original PDF point. Forward navigation preserves pane focus. After a successful
+reverse jump, Neovim selects the source window and requests editor focus once
+for a client still on the originating preview pane. A nonempty source range
+determines the highlight. Point mappings use a short span on the same line.
+Reverse mapping proceeds even if the viewer is still acknowledging a
 previous command. In that case the optional click indicator is skipped.
 New input replaces the current mapping context without waiting for a result.
 TermPDF receives one navigation command at a time. While it is busy, only
@@ -391,9 +564,31 @@ installer-created startup file only when it contains no user content.
 | Unknown | The UI or its clients could not be verified. |
 
 `renorm ls` lists projects with a live workspace or persistent terminals;
-`--all` also lists retained inactive projects. The Tasks column reports the
-number of live persistent terminals, or that the persistent backend is
-unavailable or unverified. It does not classify terminal activity.
+`--all` also lists retained inactive projects. Normal status queries reuse
+Zellij's read-only session/pane/client queries for workspace status and tmux's
+read-only session query for the Tasks count. Stale terminal records are filtered
+out of the count without modifying the project index. If those tools are
+unavailable or cannot answer, listing falls back to conservative owned
+socket/process/scope evidence and reports unavailable or unverified state with
+known live activity kept visible.
+
+Maintenance safety is independent of Core and normal status tools: it reads
+owned sockets, verified process identity, boot/owner records and platform scopes
+directly without executing Zellij, tmux or systemctl. Unverifiable owned runtime
+state is shown as Unknown and blocks maintenance; a closed UI with a live
+persistent terminal stays visible. Preview panes live inside the workspace
+session and are covered by workspace and persistent-terminal evidence. The Tasks
+column reports the number of live persistent terminals, or that the persistent
+backend is unavailable or unverified. It does not classify terminal activity.
+
+Workspace startup and persistent-terminal creation acquire the same exclusive
+state lock as maintenance before planning or creating processes. The lock is
+held until the new runtime is independently observable, then released before
+the interactive client session. Maintenance waits for that lock and checks
+activity after acquiring it; startup waiting for maintenance reads the new
+configuration and installations after release. A crash after child creation
+releases the lock but leaves the live socket/scope/owner evidence visible to
+later maintenance, while stale residual files alone do not block.
 
 The last explicit Close saves file and temporary terminal tabs, splits and
 focus, keeps persistent terminals running, and closes the UI. Stop terminates
@@ -422,9 +617,10 @@ terminal blocks just like a busy one. If the private backend or terminal
 state cannot be verified, the operation fails safely. Unrelated user tmux
 sessions are ignored. No deployment path reclaims, freezes, restarts or
 migrates terminal processes. Application switching also requires the target
-artifact's project index, dependency configuration and runtime dependency
-metadata schema versions to match the current application exactly; missing,
-older or newer formats are rejected before target code executes, and
+artifact's project index, dependency configuration, runtime dependency metadata
+and Private installation record schema declarations to match the current
+application exactly; missing, older or newer formats are rejected before target
+code executes, activity is planned or any user data is written, and
 cross-format migration is unsupported.
 
 The active application owns the managed Application Upgrade lifecycle. The
@@ -432,8 +628,10 @@ installer verifies and unpacks the target artifact and hands it to the current
 active installation; the target artifact does not run its own maintenance or
 activation transaction before the switch. Switching to the same Artifact ID is
 a no-op. Successful switching removes unused verified old versions; failed or
-interrupted activation automatically rolls back through the transaction journal
-and manifest commit point.
+interrupted upgrade automatically rolls back runtime, configuration, Private
+records, deployment links and manifest through the shared installation
+transaction journal. A verified staged target version that is not active may
+remain reusable for retry or later cleanup.
 
 Replacing the application version requires closing workspaces and persistent
 terminal tabs first. Stop and Forget are the explicit ways to terminate

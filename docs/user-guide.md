@@ -151,8 +151,7 @@ Tab icons are enabled by default: files use the bundled file-type icon set,
 temporary terminals use a terminal icon, and persistent terminals use a server
 icon. Run `:IdeTabIcons off` to use the text fallback (`[P]` for persistent
 terminals); the bare command toggles. The stored preference applies immediately
-and on future launches; `vim.g.renorm_tab_icons` in `local.lua` overrides it.
-Glyph rendering depends on the terminal client's font, including over SSH; the
+and on future launches. Glyph rendering depends on the terminal client's font, including over SSH; the
 text indicators remain fully functional without a Nerd Font. File-type icons
 come from the bundled, locked internal Neovim plugin `nvim-web-devicons`; they
 are not a Manage dependency.
@@ -283,10 +282,12 @@ failed refresh keeps the previous valid rendering.
 
 With a compatible TermPDF build that advertises `--control-socket`, live Typst
 preview supports bidirectional source/PDF navigation. Use `p j` or left-click
-source text to move the PDF to the current source position. Click rendered PDF
-text or press `s` in TermPDF to move the source to that position. Both
-directions keep keyboard focus in the pane where the request started; reverse
-navigation does not move the PDF viewport, zoom or native cursor. Synchronization
+source text to move the PDF to the current source position without changing
+pane focus. Click rendered PDF text or press `s` in TermPDF to jump back to
+the source. A successful jump focuses the editor and highlights the mapped
+text for one second. When Tinymist returns only a point, the highlight covers
+the character at the cursor and up to three characters on either side.
+The PDF viewport, zoom and native cursor stay unchanged. Synchronization
 pauses while the PDF is fullscreen or the editor is hidden and resumes in the
 normal split layout. Without control-socket support, ordinary PDF viewing
 remains available and synchronization reports that it is unavailable.
@@ -382,93 +383,110 @@ standalone browser shares file operations as described above.
 
 ## Manager
 
-Open `renorm manage`, or use workspace shortcut `m`. Inside a workspace Manager
-opens in a full-screen floating Zellij pane; a second request focuses the
-existing pane, and closing it returns to the originating pane without changing
-the project layout. Outside a workspace it runs in the current terminal.
-`renorm manage --direct` runs the UI in the current terminal.
+Manager is a standalone terminal maintenance tool. Open it from any terminal
+with `renorm manage`; it does not require a workspace, Zellij, tmux, Neovim,
+Git, Node or any optional Core dependency. There is no workspace shortcut,
+floating Manager pane, per-workspace instance or Manager single-instance lock.
+Multiple Managers may be opened and may stage drafts simultaneously.
+
+Manager only needs a compatible Python with standard library and curses,
+a terminal, the application files and readable configuration, installation and
+platform activity evidence. Missing dependencies mark the affected feature or
+package unavailable without preventing the interface from opening. An invalid
+explicit Python path may still enter the allowed maintenance view with a
+compatible maintenance interpreter, without writing that fallback back to the
+configuration.
 
 | Page | Purpose |
 | --- | --- |
-| Overview | Installation, Python runtime, storage and attention items |
+| Overview | Installation, Python runtime and derived attention reminders |
 | Features | Enable or disable features and language components independently |
-| Packages | Inspect providers, versions, compatibility and activation; manage owned Private tools |
-| Maintenance | Diagnostics (including Validate All Installations), Find Duplicates, Clean Up and Installation |
+| Packages | Inspect configured Providers, observed installations, versions and availability |
+| Maintenance | Installation details, preserved transaction evidence, Clean Up and Application Upgrade |
 
-**Overview** separates installation and Python Runtime summaries, storage bars
-for runtime components, caches and shared releases, and attention items. Long
-paths and the full revision are available in the detail view. Profiles show
-the provisioning preset.
+**Overview** shows deployment information, the effective Python runtime and
+maintenance fallback warnings. Its switch reminder appears only when the
+configured Provider is unavailable and the other Provider is independently
+verified compatible; it never switches Providers automatically. When both
+Providers are unavailable there is no reminder claiming a usable alternative.
 
-**Features** groups Language Support, Preview & Documents and Integrations.
-Language rows are collapsed by default with three-state checkboxes; Enter
-expands one, Space enables or disables the whole language, and expanded
-Language Server, Formatter, Linter and Compiler rows can be changed independently.
-Each row shows `Off`, `Available`, `Unavailable` with a reason, `Not checked`
-or `Checking` as appropriate. A feature can be On yet Unavailable because a
-dependency is missing.
+**Features** groups Language Support, Preview & Docs and Integrations. Space or
+Enter toggles a feature, a whole language or an individual language component.
+A feature can be On yet Unavailable because a dependency is missing; an Off
+feature remains Off without probing it as an active requirement.
 
-**Packages** shows Package, Provider, Status and Version with a fixed table
-header. The Provider column is the configured Private or Shared provider.
-Status is `Compatible`, `Incompatible`, `Uninstalled`, `Not checked`,
-`Activation pending`, `Unsupported` or a similar concrete state; use `s` to
-cycle the status filter. Open an item to see both providers independently with
-compatibility, version, path, provenance, ownership and the active execution
-binding. A compatible configured provider without a usable binding reports
-`Activation pending`; use **Review & Apply** to activate it. Switching to a new
-Shared provider requires a compatible Shared installation before review, while
-Private requires a supported Private backend. **Install Private**,
-**Uninstall Private**, **Repair**, **Redeploy**, **Remove Copy**, **Activate**
-and **Validate providers** act only on eligible Private or configured-provider
-installations. Redeploy refreshes a Private release through the package repair
-planner using inventory freshness evidence without modifying Shared software or
-unrelated packages. A compatible alternative provider may be offered as a
-switch action. Shared tools are managed externally; install, update or reorder
-them in `PATH` and recheck. Python Runtime has its own Auto/Explicit selection.
+**Packages** lists observed packages and Python Runtime with configured
+Provider, evidence status and version. Space stages a supported Provider change
+for the selected package. Enter opens package details with configured and
+observed Providers, versions, locations, ownership, usage, dependencies and
+the installation operations eligible for the current Private record:
+**Install Private** for a target without a record (including a dedicated
+residual directory), **Repair** for a recorded broken installation, and
+**Uninstall Private** for a recorded or residual dedicated installation.
+Pending and unsafe-path installations are not offered automatic changes.
+Each action opens the same reviewed plan as the CLI: the complete plan,
+selected targets, Additional Installations with name, version/source,
+installation type, reason and dependency chain, plus Package Uninstall
+warnings derived from actual post-removal availability. The review is the
+confirmation screen; applying takes the common maintenance lock, rechecks the
+plan fingerprint and either commits or rejects the stale confirmation for a
+new review. Failure returns to the real records and configuration, never an
+optimistic UI state. Shared tools are managed externally; change their Provider
+or prepare them in `PATH` and refresh.
 
-**Maintenance** has these secondary tabs, with **Diagnostics** selected by
-default:
+**Maintenance** shows deployment details and preserved unfinished installation
+transaction evidence. **Clean Up** lists disposable resources (initially
+selected) and unrecorded Private residual directories (never initially
+selected) from the shared Clean plan. Space toggles a selectable item; choose
+**Review selected cleanup** to inspect the exact plan and apply it under the
+same lock and revalidation as `renorm manage clean`. Recorded installations,
+pending or unverifiable evidence, unsafe paths, external Shared software and
+`PATH` files remain protected.
 
-- **Diagnostics** reports runtime, ownership, validation, configured-provider
-  and unfinished transaction problems; **Validate All Installations** rechecks
-  every discovered installation, including inactive and optional packages,
-  without changing configuration or providers. **Validate Runtime** refreshes
-  validation of configured dependencies and execution bindings. A genuine
-  runtime lock mismatch reports the existing `renorm manage install` command.
-  Unfinished package transactions remain visible with journal, token and backup
-  paths; Manager does not offer an unverified automatic recovery.
-- **Find Duplicates** shows the same package details as Packages and can
-  validate every discovered copy.
-- **Clean Up** separates disposable resources, inactive Private copies and
-  unused Private packages. Disposable resources start selected; package copies
-  never do. In-use packages, pending transactions, unverifiable ownership
-  evidence and Shared installations are protected.
-- **Installation** is a static information page showing deployment information
-  and the shared external-terminal guidance with **Upgrade** and **Uninstall**
-  descriptions and commands. Upgrade covers the default latest stable release,
-  `--version VERSION` for compatible upgrades and downgrades, `--archive PATH`
-  for local archives, and `--dry-run`. Uninstall covers the default full removal
-  and `--keep-config`. Application switching and uninstall run from an external
-  terminal after closing active workspaces and persistent terminals.
+**Application Upgrade** accepts an application archive path (with its
+`.sha256` sidecar), a release version, or an empty target for the latest stable
+GitHub Release. **Review Upgrade** verifies and prepares the target, then shows
+the complete shared upgrade plan, including Maintained installations and
+reuse, Additional Installations such as upgrade-added Core with type/reason/
+chain, Removed Catalog dependencies and New Optional dependencies. Confirming
+applies through the same staged transaction and lock as the CLI; configuration,
+target artifact identity or Catalog drift after review invalidates the old
+confirmation. The target artifact must pass the same persisted-format
+compatibility check as the CLI before planning or applying. After a successful
+upgrade Manager cleans its temporary verification source, ends the current
+Manager process and prints a message asking you to reopen `renorm manage`
+instead of hot-switching in the old process. Failures keep the existing error
+page and reload real records. The temporary verification source is removed when
+review ends or Manager exits.
 
-Configuration changes are staged. Use the visible **Review & Apply** action or
-press `a` to inspect a structured summary of enabled/disabled features,
-provider changes, installs, removals and Python changes. The full install plan
-remains available from the review page. Applying rechecks the configuration
-snapshot and reconstructs the plan under the maintenance lock; if the plan
-changed, Manager asks for review again instead of applying a different plan.
-Language component changes are bound when the workspace editor starts: close
-and reopen existing workspaces to load them; detach and reconnect is not enough.
-Preview feature gates are read on demand, so preview-only changes do not
-require a workspace restart.
+Configuration changes are drafts until reviewed. Press `a` to review the
+complete change summary: Features, language components, Provider changes and
+Python selection. Changing a Provider to an unavailable Core target shows a red
+warning that new workspaces may not start; an unavailable Optional target shows
+a yellow warning that dependent features will be unavailable. Both are shown
+even when both Providers are unavailable, and explicit confirmation still saves
+the complete configuration only. Each draft keeps the configuration snapshot captured when it was loaded; review
+and apply compare that snapshot with the file on disk and reject a stale draft
+with `ConfigChanged` if another Manager saved first. Press `r` to refresh from
+disk: the snapshot is compared with the edit baseline, an unchanged file keeps
+the pending draft, and a changed file discards the stale draft and adopts the
+new disk configuration with a clean review baseline. A refresh failure keeps
+the previous state and error evidence for repair; no partial snapshot is
+adopted. Applying takes the common maintenance lock, requires no active
+protected runtime, compares the original configuration snapshot and Python
+validation, and rejects stale drafts from another review. No packages are
+installed, repaired, removed or switched by a configuration save. Repeating the
+same values is a no-op.
 
-Keys: Up/Down or `j`/`k` move, Enter opens or activates, Space toggles or cycles
-a staged provider, `1`–`4` open the primary pages, `i` shows details, `r`
-reloads, `/` searches, `s` cycles the package status filter, `p` in Packages
-opens the configured Provider actions, `o` shows the last operation output, `a`
-reviews staged changes, Tab/Shift-Tab switch secondary tabs, Esc cancels or
-returns, `q` quits, and `?` shows key help. Mouse clicks and the wheel also
-work.
+Keys: `1`–`4` open Overview, Features, Packages and Maintenance; Up/Down or
+`j`/`k` move; PgUp/PgDn/Home/End scroll; Enter opens or activates; Space
+toggles a feature/component or cycles a staged Provider; `/` filters Packages;
+`a` reviews staged configuration changes; in a package detail choose an
+Operation entry and press Enter to review it; in Maintenance choose Clean Up or
+Application Upgrade; `r` refreshes configuration and dependency state; `?` shows
+help; Esc returns or cancels; `q` quits. While editing the Upgrade target,
+Enter/Esc finishes editing and printable text (including Unicode clusters)
+edits the target.
 
 ## Settings
 
@@ -493,10 +511,16 @@ sections, `r` to reset the current setting, `R` to open reset choices for the
 current setting, section or all settings, Esc to return to navigation, and `q`
 to close.
 
-Persisted settings and `local.lua` overrides remain distinct. A setting
-overridden in `local.lua` is shown read-only with an override note. See
-[local settings](installation.md#local-settings) for customization and
-migration details.
+Settings are stored only in `settings.json`. RenormTerm also statically extracts
+supported native options and mappings from Neovim's public `init.lua` and reads
+public `after/ftplugin/<filetype>.lua` files; see
+[editor configuration layers](installation.md#editor-configuration-layers) for
+the whitelist, mixed-config example and error behavior. `local.lua` is
+deprecated from v0.2.2 and is no longer loaded or modified; RenormTerm-specific
+preferences belong in Settings, while native editor settings can be moved to
+the public Neovim configuration. External tool public configuration paths are
+listed in
+[public external tool configuration](installation.md#public-external-tool-configuration).
 
 Zellij draws a native frame around tiled panes: the focused pane uses the
 RenormTerm cyan accent and inactive panes a low-contrast gray. The frame palette
@@ -514,6 +538,7 @@ refresh validation, and `renorm manage clean --dry-run` to review cleanup.
 `renorm manage deps` inspects provider sources, duplicates, unused Private
 tools and Mason ownership; add `--json` for scripts. `renorm manage python`
 shows discovered interpreters, compatibility, stability and the effective
-runtime. Application upgrades and package refresh use their existing reviewed
-lifecycle paths; see the [installation guide](installation.md) for detailed
-commands and uninstall behavior.
+runtime. Application upgrades and package operations use the shared reviewed
+plan and durable transaction lifecycle; see the
+[installation guide](installation.md) for detailed commands and uninstall
+behavior.

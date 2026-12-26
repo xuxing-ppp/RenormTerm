@@ -81,18 +81,11 @@ jobs:
       - name: Use the checked-out revision for validation builds
         if: env.PUBLISH != 'true'
         run: echo "REVISION=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-      - name: Install test display library on Linux
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libutf8proc3
-      - name: Install test display library on macOS
-        if: runner.os == 'macOS'
-        run: brew list --versions utf8proc || HOMEBREW_NO_AUTO_UPDATE=1 brew install utf8proc
       - name: Run release regression tests
         run: |
           python -B tests/distribution.py
-          python -B tests/dependencies.py
+          python -B tests/configuration-v3.py
+          python -B tests/private-records.py
           python -B tests/project-unit.py
           python -B tests/platform-contract.py
       - name: Build and verify the official artifact

@@ -6,12 +6,19 @@ an already-running editor can apply a setting immediately.
 """
 
 import curses
+from contextlib import contextmanager
+import fcntl
 import json
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
 import subprocess as sp
 import sys
+import time
 
 import renorm_display
-import renorm_manager
 import renorm_prompt
 import renorm_settings
 import renorm_title
@@ -49,8 +56,6 @@ class SettingsUI:
         self.config = app.CONFIG
         self.root = app.ROOT
         self.session = _session(app)
-        self.remote = None
-        self.remote_error = None
         self.screen = None
         self.mouse = None
         self.prompt = None
@@ -64,7 +69,6 @@ class SettingsUI:
         self.data = {}
         self.status = "missing"
         self.catalog = {}
-        self.effective_loaded = False
         self.defaults = renorm_settings.defaults()
         try:
             self.migration = renorm_settings.ensure_migrated(app)
@@ -80,30 +84,6 @@ class SettingsUI:
             self.catalog = {}
             self.notice = str(error)
             self.notice_role = "warning"
-
-    def ensure_effective(self):
-        if not self.effective_loaded:
-            self.query_effective()
-
-    def query_effective(self):
-        self.effective_loaded = True
-        value = _remote(
-            self.app, self.session,
-            'luaeval("vim.json.encode(require(\'renorm.settings\').effective())")')
-        if value:
-            try:
-                parsed = json.loads(value)
-            except ValueError:
-                parsed = None
-            if isinstance(parsed, dict):
-                self.remote = parsed
-                self.remote_error = None
-                return
-        self.remote = None
-        if self.session:
-            self.remote_error = "The running editor did not report override state."
-        else:
-            self.remote_error = "Overrides cannot be checked outside a workspace."
 
     def theme(self):
         value = self.data.get("menu_theme", self.defaults["menu_theme"])
@@ -125,16 +105,12 @@ class SettingsUI:
                 "readonly": False, "note": THEME_NOTE,
             })
         elif section == "editor":
-            self.ensure_effective()
             stored_icons = self.data.get("tab_icons", self.defaults["tab_icons"])
-            effective = self._effective("tab_icons")
-            icon_value = effective[0] if effective else stored_icons
             rows.append({
                 "kind": "tab_icons", "key": "tab_icons", "label": "Tab icons",
-                "value": "on" if icon_value else "off",
+                "value": "on" if stored_icons else "off",
                 "options": [("on", "On"), ("off", "Off")],
-                "readonly": bool(effective and effective[1] == "local.lua"),
-                "note": self._override_note("tab_icons", effective),
+                "readonly": False, "note": "",
             })
             stored_tabs = self.data.get("temporary_file_tabs", self.defaults["temporary_file_tabs"])
             rows.append({
@@ -145,7 +121,6 @@ class SettingsUI:
                 "note": "",
             })
         else:
-            self.ensure_effective()
             for ext in sorted(self.catalog):
                 entry = self.catalog[ext]
                 value = self.data.get("preview_defaults", {}).get(ext, entry["default"])
@@ -157,37 +132,14 @@ class SettingsUI:
                     "value": value, "options": options, "readonly": False, "note": "",
                 })
             stored = self.data.get("typst_save_only", self.defaults["typst_save_only"])
-            effective = self._effective("typst_save_only")
             rows.append({
                 "kind": "typst_save_only", "key": "typst_save_only",
                 "label": "Typst live-preview refresh",
-                "value": "save" if (effective[0] if effective else stored) else "change",
+                "value": "save" if stored else "change",
                 "options": list(REFRESH_VALUES),
-                "readonly": bool(effective and effective[1] == "local.lua"),
-                "note": self._override_note("typst_save_only", effective),
+                "readonly": False, "note": "",
             })
         return rows
-
-    def _effective(self, key):
-        if self.remote and isinstance(self.remote.get(key), dict):
-            entry = self.remote[key]
-            value = entry.get("value")
-            return value, entry.get("source", "unavailable"), entry.get("stored", value)
-        return None
-
-    def _override_note(self, key, effective):
-        if effective:
-            value, source, stored = effective
-            if source == "local.lua":
-                return "local.lua override"
-            if stored != value:
-                if key == "typst_save_only":
-                    return "stored " + ("save" if stored else "change")
-                return "stored " + ("On" if stored else "Off")
-            return ""
-        if self.session:
-            return "override state unavailable"
-        return "Overrides cannot be checked outside a workspace"
 
     def _value_index(self, row):
         values = [value for value, _ in row["options"]]
@@ -230,11 +182,8 @@ class SettingsUI:
             self.notice = THEME_NOTICE
             self.notice_role = "title"
             return
-        problems, expected = self._post_write(
-            icons=kind == "tab_icons", file_tabs=kind == "temporary_file_tabs",
-            query=kind in ("tab_icons", "typst_save_only"))
-        key = row.get("key") if kind in ("tab_icons", "typst_save_only") else None
-        self._report("Saved", key=key, expected=expected, problems=problems)
+        self._report("Saved", problems=self._post_write(
+            icons=kind == "tab_icons", file_tabs=kind == "temporary_file_tabs"))
 
     def _apply(self, expression):
         if not self.session:
@@ -243,19 +192,12 @@ class SettingsUI:
 
     def _apply_icons_runtime(self):
         if not self.session:
-            return [], {}
-        self.ensure_effective()
-        state = self._effective("tab_icons")
-        source = state[1] if state else None
+            return []
         value = bool(self.data.get("tab_icons", self.defaults["tab_icons"]))
-        if source is None:
-            return ["the tab icon setting could not be verified"], {}
-        if source == "local.lua":
-            return [], {}
         if self._apply('luaeval("require(\'renorm.settings\').apply_tab_icons(%s)")'
                        % ("true" if value else "false")) is False:
-            return ["the running editor could not apply tab icons"], {"tab_icons": value}
-        return [], {"tab_icons": value}
+            return ["the running editor could not apply tab icons"]
+        return []
 
     def _apply_file_tabs_runtime(self):
         if not self.session:
@@ -266,53 +208,19 @@ class SettingsUI:
             return ["the running editor could not promote open file tabs"]
         return []
 
-    def _post_write(self, *, icons=False, file_tabs=False, query=False):
+    def _post_write(self, *, icons=False, file_tabs=False):
         problems = []
-        expected = {}
         if icons:
-            found, values = self._apply_icons_runtime()
-            problems.extend(found)
-            expected.update(values)
+            problems.extend(self._apply_icons_runtime())
         if file_tabs:
             problems.extend(self._apply_file_tabs_runtime())
-        if query and self.session:
-            self.query_effective()
-        return problems, expected
+        return problems
 
-    def _source(self, key):
-        state = self._effective(key)
-        return state[1] if state else None
-
-    def _overridden(self, key):
-        return self._source(key) == "local.lua"
-
-    def _report(self, notice, *, key=None, expected=None, problems=(), all_keys=()):
+    def _report(self, notice, *, problems=()):
         if problems:
             self.notice = notice + "; " + "; ".join(problems) + "."
             self.notice_role = "warning"
             return
-        expected = expected or {}
-        for name, value in expected.items():
-            state = self._effective(name)
-            if not state or state[0] != value:
-                self.notice = notice + "; the editor did not apply it."
-                self.notice_role = "warning"
-                return
-        if self.session and self.remote is None and (key or all_keys):
-            self.notice = notice + "; override state could not be verified."
-            self.notice_role = "warning"
-            return
-        if all_keys:
-            if any(self._overridden(name) for name in all_keys):
-                self.notice = notice + "; active overrides still apply."
-                self.notice_role = "title"
-                return
-        elif key:
-            source = self._source(key)
-            if source == "local.lua":
-                self.notice = notice + "; the local.lua override remains active."
-                self.notice_role = "title"
-                return
         self.notice = notice
         self.notice_role = "title"
 
@@ -342,11 +250,8 @@ class SettingsUI:
             self.notice = THEME_NOTICE
             self.notice_role = "title"
             return
-        problems, expected = self._post_write(
-            icons=kind == "tab_icons", file_tabs=kind == "temporary_file_tabs",
-            query=kind in ("tab_icons", "typst_save_only"))
-        key = row.get("key") if kind in ("tab_icons", "typst_save_only") else None
-        self._report("Reset", key=key, expected=expected, problems=problems)
+        self._report("Reset", problems=self._post_write(
+            icons=kind == "tab_icons", file_tabs=kind == "temporary_file_tabs"))
 
     def _reset_section(self):
         if self.read_only():
@@ -364,12 +269,10 @@ class SettingsUI:
             self.notice_role = "title"
             return
         if section == "editor":
-            problems, expected = self._post_write(icons=True, file_tabs=True, query=True)
-            key = "tab_icons"
+            problems = self._post_write(icons=True, file_tabs=True)
         else:
-            problems, expected = self._post_write()
-            key = None
-        self._report("Section reset", key=key, expected=expected, problems=problems)
+            problems = self._post_write()
+        self._report("Section reset", problems=problems)
 
     def _reset_all(self):
         if not self.can_reset_all():
@@ -383,10 +286,9 @@ class SettingsUI:
             self.notice_role = "warning"
             return
         self.reload()
-        problems, expected = self._post_write(icons=True, file_tabs=True, query=True)
+        problems = self._post_write(icons=True, file_tabs=True)
         notice = THEME_NOTICE if self.theme() != theme_before else "All settings reset"
-        self._report(notice, expected=expected, problems=problems,
-                     all_keys=("tab_icons", "typst_save_only"))
+        self._report(notice, problems=problems)
 
     def _reset_dialog(self):
         if self.migration == "failed":
@@ -611,8 +513,6 @@ class SettingsUI:
             prompt.put(height - 3, 2, "Settings are damaged; reset all to recover.", "warning")
         elif self.status == "newer":
             prompt.put(height - 3, 2, "Settings were written by a newer version.", "warning")
-        elif self.remote_error:
-            prompt.put(height - 3, 2, renorm_display.clip(self.remote_error, width - 4), "hint")
         prompt.screen.refresh()
 
     def _select_section(self, index):
@@ -671,6 +571,185 @@ def run(app):
     return run_ui(app)
 
 
+def _terminal_parts(pane):
+    command = pane.get("terminal_command") or ""
+    if not command:
+        return []
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return command.split()
+
+
+def _pane_id(pane):
+    value = pane.get("pane_id")
+    if value:
+        return str(value)
+    identifier = pane.get("id")
+    if identifier is None:
+        return None
+    return f"plugin_{identifier}" if pane.get("is_plugin") else f"terminal_{identifier}"
+
+
+def _internal_settings_pane(pane):
+    if pane.get("is_plugin") or pane.get("exited"):
+        return False
+    parts = _terminal_parts(pane)
+    if SETTINGS_ARGUMENT not in parts:
+        return False
+    return any(Path(part).name == "renorm" or part.endswith("/bin/renorm") for part in parts)
+
+
+def _parse_clients(output):
+    clients = []
+    lines = (output or "").strip().splitlines()
+    for line in lines[1:] if lines and "CLIENT_ID" in lines[0].upper() else lines:
+        match = re.match(r"^\s*\*?\s*(\d+)\*?\s+(terminal_\d+|plugin_\d+)\b", line)
+        if match:
+            clients.append({"client": match[1], "pane": match[2]})
+    return clients
+
+
+def _origin_pane():
+    return (os.environ.get("ZELLIJ_ORIGIN_PANE_ID")
+            or (f"terminal_{os.environ['ZELLIJ_PANE_ID']}"
+                if os.environ.get("ZELLIJ_PANE_ID") else None))
+
+
+def _run_zellij(manager, session, *arguments):
+    if session:
+        arguments = ("--session", session) + arguments
+    return manager.zellij(*arguments)
+
+
+def _focus_settings(manager, session, pane):
+    try:
+        _run_zellij(manager, session, "action", "show-floating-panes")
+    except (OSError, RuntimeError, sp.SubprocessError):
+        pass
+    target = _pane_id(pane)
+    if not target:
+        return False
+    origin = _origin_pane()
+    clients = []
+    try:
+        result = _run_zellij(manager, session, "action", "list-clients")
+        if result.returncode == 0:
+            clients = _parse_clients(result.stdout)
+    except (OSError, RuntimeError, sp.SubprocessError):
+        clients = []
+    selected = [entry for entry in clients if origin and entry["pane"] == origin]
+    if not selected and len(clients) == 1:
+        selected = clients
+    if selected:
+        for entry in selected:
+            try:
+                _run_zellij(manager, session, "pipe", "--name", "renorm-focus-pane",
+                            "--args", "client=" + entry["client"], "--", target)
+            except (OSError, RuntimeError, sp.SubprocessError):
+                pass
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            try:
+                result = _run_zellij(manager, session, "action", "list-clients")
+                current = _parse_clients(result.stdout) if result.returncode == 0 else []
+            except (OSError, RuntimeError, sp.SubprocessError):
+                current = []
+            if selected and all(any(row["client"] == entry["client"] and row["pane"] == target
+                                    for row in current) for entry in selected):
+                return True
+            time.sleep(0.05)
+    try:
+        result = _run_zellij(manager, session, "action", "focus-pane-id", target)
+        focused = result.returncode == 0
+    except (OSError, RuntimeError, sp.SubprocessError):
+        focused = False
+    if not focused:
+        return False
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        panes = manager.panes(session) or []
+        existing = next((row for row in panes if _pane_id(row) == target), None)
+        if existing is not None:
+            if existing.get("is_focused"):
+                return True
+            try:
+                listed = _run_zellij(manager, session, "action", "list-clients")
+                current = _parse_clients(listed.stdout) if listed.returncode == 0 else []
+            except (OSError, RuntimeError, sp.SubprocessError):
+                current = []
+            if any(row["pane"] == target for row in current):
+                return True
+        time.sleep(0.05)
+    return False
+
+
+@contextmanager
+def _pane_lock(path):
+    path = Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise RuntimeError(f"Unsafe Settings pane lock: {path}")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def open_settings(app):
-    return renorm_manager.open_workspace(
-        app, argument=SETTINGS_ARGUMENT, title=SETTINGS_TITLE, namespace="settings")
+    """Open one floating Settings pane for the originating workspace client."""
+    manager = app.manager()
+    session = manager.origin()
+    if not session:
+        raise RuntimeError("RenormTerm Settings can only open inside a workspace")
+    manager.private(manager.store)
+    with _pane_lock(manager.store / "settings-open.lock"):
+        panes = manager.panes(session)
+        if panes is None:
+            raise RuntimeError(f"Could not query workspace: {session}")
+        existing = next((pane for pane in panes if _internal_settings_pane(pane)), None)
+        if existing is not None:
+            if _focus_settings(manager, session, existing):
+                return 0
+            raise RuntimeError("The existing RenormTerm Settings pane could not be focused")
+        with manager.locked() as data:
+            record = data["workspaces"].get(session)
+            if not record:
+                raise RuntimeError(f"Unknown workspace: {session}")
+            cwd = Path(record["path"])
+        try:
+            result = _run_zellij(
+                manager, session, "action", "new-pane", "--floating",
+                "--width", "100%", "--height", "100%", "--close-on-exit",
+                "--name", SETTINGS_TITLE, "--no-focus", "--cwd", str(cwd),
+                "--", str(Path(app.ROOT) / "bin/renorm"), SETTINGS_ARGUMENT)
+        except (OSError, sp.SubprocessError) as error:
+            raise RuntimeError(f"Could not open {SETTINGS_TITLE}: {error}") from error
+        if result.returncode:
+            raise RuntimeError(result.stderr.strip() or f"Could not open {SETTINGS_TITLE}")
+        created = None
+        for token in result.stdout.split():
+            if re.fullmatch(r"terminal_\d+", token):
+                created = token
+                break
+        deadline = time.monotonic() + 3
+        existing = None
+        while time.monotonic() < deadline:
+            panes = manager.panes(session) or []
+            candidates = [pane for pane in panes if _internal_settings_pane(pane)]
+            if created:
+                existing = next((pane for pane in candidates if _pane_id(pane) == created), None)
+            if existing is None and candidates:
+                existing = candidates[0]
+            if existing is not None:
+                break
+            time.sleep(0.05)
+        if existing is None:
+            raise RuntimeError(f"The {SETTINGS_TITLE} pane was not created")
+        if not _focus_settings(manager, session, existing):
+            raise RuntimeError(f"{SETTINGS_TITLE} opened, but its pane could not be focused")
+        return 0

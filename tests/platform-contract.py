@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / "bin"))
 
 import renorm_image
 import renorm_platform as host
-from renorm_python import select_python
+import renorm_python
 from renorm_test import Frontend
 from runtime_copy import copy_runtime
 
@@ -107,6 +107,30 @@ assert termios.tcgetattr(0) == previous
                 finally:
                     client.cleanup()
 
+    def test_lua_launcher_redirects_logs_outside_the_installation(self):
+        with TemporaryDirectory() as folder:
+            runtime = Path(folder) / "runtime"
+            package = runtime / "mason/packages/lua-language-server"
+            binary = package / "libexec/bin/lua-language-server"
+            binary.parent.mkdir(parents=True)
+            binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            binary.chmod(0o755)
+            launcher = host.lua_launcher(runtime)
+            launcher.write_text("old\n")
+            launcher.chmod(0o755)
+            host.repair_lua_launcher(runtime)
+            self.assertFalse(host.needs_lua_launcher_repair(runtime))
+            env = dict(os.environ, XDG_CACHE_HOME=str(Path(folder) / "cache"))
+            env.pop("RENORM_CACHE", None)
+            result = subprocess.run([launcher, "--version"], env=env,
+                                    capture_output=True, text=True, check=True)
+            cache = Path(folder) / "cache/renormterm/lua-language-server"
+            self.assertEqual(result.stdout.splitlines(), [
+                "--logpath=" + str(cache),
+                "--metapath=" + str(cache / "meta"),
+                "--version",
+            ])
+
     def test_release_assets_match_operating_system(self):
         release = json.loads((ROOT / "deps/tools.json").read_text())[host.release_target()]
         marker = "linux" if host.LINUX else "darwin"
@@ -114,9 +138,18 @@ assert termios.tcgetattr(0) == previous
         self.assertIn(marker, zellij["url"])
         self.assertTrue(all(len(item["sha256"]) == 64 for item in release))
 
-    def test_invalid_record_falls_back_to_running_python(self):
-        with patch.dict(os.environ, {"RENORM_PYTHON": ""}):
-            self.assertEqual(select_python("/nonexistent/python"), sys.executable)
+    def test_invalid_explicit_selection_uses_maintenance_fallback_without_rewriting(self):
+        with TemporaryDirectory(prefix="rt-python-contract-") as folder:
+            path = Path(folder) / "config.json"
+            path.write_text(json.dumps({"python": {
+                "mode": "explicit", "path": "/nonexistent/python"}}))
+            before = path.read_bytes()
+            with patch.dict(os.environ, {"RENORM_PYTHON": ""}):
+                resolved = renorm_python.resolve_python(config_path=path)
+            self.assertTrue(resolved["fallback"])
+            self.assertIn("/nonexistent/python", resolved["configured_error"])
+            self.assertTrue(resolved["path"])
+            self.assertEqual(path.read_bytes(), before)
 
     def test_socket_root_rejects_symlinks_and_long_darwin_paths(self):
         with TemporaryDirectory(dir="/private/tmp" if host.DARWIN else "/tmp") as folder:
@@ -179,7 +212,6 @@ assert termios.tcgetattr(0) == previous
             with self.assertRaisesRegex(RuntimeError, "Command wrapper refers to the installed runtime"):
                 copy_runtime(source, Path(folder) / "copy")
 
-    @unittest.skipUnless(host.DARWIN, "Darwin deployment plan")
     def test_dry_run_does_not_create_deployment_paths(self):
         with TemporaryDirectory() as folder, TemporaryDirectory() as tools:
             base = Path(folder)
@@ -193,8 +225,10 @@ assert termios.tcgetattr(0) == previous
                 'printf "gh version 2.105.0\\n"\n'
             )
             gh.chmod(0o755)
+            alias = base / "shared tools"
+            alias.symlink_to(tools, target_is_directory=True)
             env = dict(os.environ, HOME=folder, RENORM_PYTHON=sys.executable,
-                       PATH=os.pathsep.join((tools, os.environ["PATH"])), GH_TELEMETRY="1",
+                       PATH=str(alias), GH_TELEMETRY="1",
                        **{f"XDG_{key}_HOME": str(base / key.lower())
                           for key in ("CONFIG", "DATA", "STATE", "CACHE")})
             result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", "manage", "install",
@@ -202,9 +236,16 @@ assert termios.tcgetattr(0) == previous
                                      "--dep", "zellij=private"],
                                     env=env, text=True, capture_output=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(f"gh: {gh} -> {gh.resolve()} | gh version 2.105.0 | existing shared | compatible",
-                          result.stdout)
-            self.assertIn("Plan zellij: private release", result.stdout)
+            rows = [line for line in result.stdout.splitlines()
+                    if line.strip().startswith("gh@gh version 2.105.0: verify Shared installation |")]
+            self.assertEqual(len(rows), 1, result.stdout)
+            target = Path(rows[0].partition(" | target=")[2])
+            self.assertTrue(target.is_absolute(), rows[0])
+            self.assertTrue(target.samefile(gh), rows[0])
+            self.assertIn("zellij@", result.stdout)
+            self.assertIn(": install |", result.stdout)
+            self.assertIn("provider=private", result.stdout)
+            self.assertIn("Additional Installations:", result.stdout)
             self.assertFalse((base / "data/renormterm").exists())
             self.assertFalse((base / "state/renormterm/deployment.json").exists())
             self.assertFalse((base / ".local/bin/renorm").exists())

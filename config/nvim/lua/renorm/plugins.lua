@@ -1,7 +1,17 @@
 local lock = vim.json.decode(table.concat(vim.fn.readfile(vim.env.RENORM_CONFIG .. "/lazy-lock.json"), "\n"))
 local features = require("renorm.features")
+local project = require("renorm.project")
+local toolcfg = require("renorm.toolcfg")
 local function search_confirm(...)
   return require("renorm.files").search_confirm(...)
+end
+
+local markdownlint_config = toolcfg.public_file("markdownlint-cli2", "markdownlint-cli2.jsonc")
+local function markdownlint_lint_args()
+  local args = {}
+  if markdownlint_config then vim.list_extend(args, { "--config", markdownlint_config }) end
+  vim.list_extend(args, { "--no-globs", "-" })
+  return args
 end
 
 -- A disabled formatter must not fall back to an LSP formatter. Per-filetype
@@ -18,8 +28,13 @@ local formatter_commands = {
 
 local formatter_overrides = {
   ["markdownlint-cli2"] = {
-    args = function(_, ctx) return { "--fix", "--no-globs", ":" .. ctx.filename } end,
-    cwd = function(_, ctx) return ctx.dirname end,
+    args = function(_, ctx)
+      local args = {}
+      if markdownlint_config then vim.list_extend(args, { "--config", markdownlint_config }) end
+      vim.list_extend(args, { "--fix", "--no-globs", ":" .. ctx.filename })
+      return args
+    end,
+    cwd = function() return project.root() end,
     tmpfile_format = vim.fs.dirname(vim.fn.tempname()) .. "/.conform.$RANDOM.$FILENAME",
   },
 }
@@ -119,6 +134,8 @@ local plugins = {
       local linter = lint.linters["markdownlint-cli2"]
       if command and linter then
         linter.cmd = command
+        linter.args = markdownlint_lint_args()
+        linter.cwd = project.root()
         lint.linters_by_ft.markdown = { "markdownlint-cli2" }
         vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost" }, {
           pattern = "*.md",

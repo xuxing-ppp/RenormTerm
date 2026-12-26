@@ -44,18 +44,27 @@ local function pinned_tools()
 end
 
 local function wanted_tools()
-  local selected = vim.env.RENORM_DATA .. "/mason-selected.txt"
-  if vim.fn.filereadable(selected) == 1 then
-    local names = {}
-    for _, name in ipairs(vim.fn.readfile(selected)) do
-      if name ~= "" then names[name] = true end
-    end
-    return names
-  end
   local names = {}
-  for _, item in ipairs(vim.fn.readfile(vim.env.RENORM_ROOT .. "/deps/mason.txt")) do
-    local name = item:match("^(.+)@([^@]+)$")
-    if name then names[name] = true end
+  if vim.env.RENORM_MASON_NAMES then
+    local ok, decoded = pcall(vim.json.decode, vim.env.RENORM_MASON_NAMES)
+    if ok and type(decoded) == "table" then
+      for _, name in ipairs(decoded) do names[name] = true end
+      return names
+    end
+  end
+  -- Private Mason intent comes only from authoritative installation records.
+  local path = vim.env.RENORM_STATE .. "/private-installations.json"
+  if vim.fn.filereadable(path) == 1 then
+    local ok, data = pcall(function()
+      return vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
+    end)
+    if ok and type(data) == "table" and type(data.installations) == "table" then
+      for name, record in pairs(data.installations) do
+        if type(record) == "table" and record.backend == "Mason" then
+          names[name] = true
+        end
+      end
+    end
   end
   return names
 end
@@ -66,7 +75,6 @@ function M.sync_mason(names)
     selected = {}
     for _, name in ipairs(names) do selected[name] = true end
   end
-  local update_only = vim.env.RENORM_MASON_UPDATE_ONLY == "1"
   if next(selected) then
     local manager = require("mason")
     local darwin = vim.uv.os_uname().sysname == "Darwin"
@@ -81,7 +89,7 @@ function M.sync_mason(names)
       if version then
         local existing = receipt(name)
         local source = existing and (existing.source or existing.primary_source)
-        if (existing or not update_only) and (not source or not vim.endswith(source.id, "@" .. version)) then
+        if not source or not vim.endswith(source.id, "@" .. version) then
           wanted[name] = version
         end
       end
