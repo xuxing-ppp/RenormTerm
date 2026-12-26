@@ -160,6 +160,14 @@ class ExecutionPlanTests(unittest.TestCase):
         self.assertFalse((self.app.RUNTIME_DATA / "commands").exists())
         self.assertFalse((self.app.STATE / "validation").exists())
 
+    def test_plan_ignores_dependencies_that_do_not_apply_to_the_platform(self):
+        import renorm_platform
+        with patch.object(renorm_platform, "DARWIN", True):
+            plan = self.generate()
+        for name in ("gio", "systemctl", "systemd-run", "timg"):
+            self.assertNotIn(name, plan["tools"])
+        self.assertIn("typst", plan["tools"])
+
     def test_materialized_plan_consumers_ignore_config_and_target_changes(self):
         plan = self.generate()
         renorm_plan.materialize(self.app, plan)
@@ -200,7 +208,7 @@ class ExecutionPlanTests(unittest.TestCase):
                 patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
                              side_effect=self.resolve) as resolve:
             plan = renorm_plan.ensure(self.app)
-            self.assertEqual(resolve.call_count, len(self.catalog.tool_names()))
+            self.assertEqual(resolve.call_count, len(renorm_deps.platform_tools(self.catalog.tool_names())))
         self.assertEqual(renorm_plan.load_plan(self.app), plan)
         before = renorm_plan.plan_path(self.app).read_bytes()
         with patch.object(renorm_activity, "activity", return_value=active), \

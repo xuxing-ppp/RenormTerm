@@ -160,7 +160,7 @@ def generate(app, *, recheck=False):
     commands = {}
     aliases = {}
     reasons = {}
-    names = sorted(catalog.tool_names())
+    names = sorted(renorm_deps.platform_tools(catalog.tool_names()))
     with deps.observation():
         decisions = {}
         for name in names:
