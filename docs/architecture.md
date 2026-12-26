@@ -167,8 +167,8 @@ Configuration changes are staged and reviewed as pure configuration v3 edits.
 CLI and Manager share the same pure configuration save core: Apply takes the
 maintenance lock, requires no active protected runtime, rechecks the file
 snapshot and Python candidate validation, then atomically saves the complete
-configuration only; it never installs, repairs, removes or changes execution
-bindings. Repeating the same values is a no-op. A changed snapshot or review
+configuration only; it never installs, repairs, removes or changes the execution
+plan. Repeating the same values is a no-op. A changed snapshot or review
 digest requires new review. Package operations keep the same lock/recheck
 boundary and their reviewed plan digest. Files outside dedicated Private
 directories, external Shared installations, user projects and user

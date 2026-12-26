@@ -33,6 +33,7 @@ jobs:
           python -c 'import sys; assert sys.version_info[:2] == (3, 12)'
       - name: Run dependency, workspace, and platform tests
         run: |
-          python -B tests/dependencies.py
+          python -B tests/configuration-v3.py
+          python -B tests/private-records.py
           python -B tests/project-unit.py
           python -B tests/platform-contract.py

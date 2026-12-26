@@ -561,8 +561,8 @@ class ManagerUI:
             detail = "  ·  ".join(filter(None, (
                 provider, record.get("status_label"), record.get("version"))))
             status = record.get("status")
-            role = "warning" if status in ("uninstalled", "incompatible", "unsupported",
-                                           "not-checked", "activation") else "body"
+            role = "warning" if status in ("uninstalled", "incompatible",
+                                           "not-checked") else "body"
             entries.append({"kind": "row", "id": "package:" + name,
                             "payload": {"kind": "package", "name": name},
                             "label": record.get("label") or name,
@@ -620,7 +620,7 @@ class ManagerUI:
         ]
         if pending != configured:
             entries.append({"kind": "text", "role": "warning",
-                            "text": "Pending selection  "
+                            "text": "Staged Python  "
                                     + (str(pending.get("path")) if pending.get("path") else "Auto")})
         if python.get("environment"):
             entries.append({"kind": "text", "role": "warning",
@@ -1435,7 +1435,7 @@ class ManagerUI:
         self.review = {
             "title": "Review & Apply Configuration",
             "subtitle": "Review the complete configuration change before saving. "
-                        "No packages are installed or activated.",
+                        "No packages are installed or removed.",
             "lines": lines,
             "can_apply": not plan.get("blockers"),
             "kind": "config",

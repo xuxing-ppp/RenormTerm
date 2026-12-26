@@ -11,13 +11,17 @@ with the required standard library and `tarfile` extraction filters before
 loading the application. The release bootstrap also needs `curl` and a POSIX
 shell.
 
-## Upgrading from v0.1.0
+## Upgrading from earlier releases
 
-**An in-place upgrade from v0.1.0 is not supported.** RenormTerm rejects
-incompatible retained data instead of migrating it automatically; the error
-begins "Existing RenormTerm data uses an incompatible format and cannot be
-upgraded directly." Uninstall v0.1.0, move its incompatible retained records
-aside (recommended) or remove them, then install the current release.
+**An in-place upgrade from v0.1.0 or from releases using the previous
+version 2 configuration and Private ownership records is not supported.**
+RenormTerm rejects incompatible retained data read-only instead of migrating
+it automatically; the error begins "Existing RenormTerm data uses an
+incompatible format and cannot be upgraded directly." A compatible managed
+application switch also rejects target formats that do not match the current
+application before executing target code or writing user data. Uninstall the
+old release, move its incompatible retained records aside (recommended) or
+remove them, then install the current release.
 
 Save your work and stop all RenormTerm workspaces and persistent terminals. Use
 an external Bash or zsh terminal with the same `HOME` and XDG settings as the
@@ -180,8 +184,8 @@ eligible. Feature, Provider, Python and installation edits remain independent.
 See [Dependency choices](#dependency-choices).
 
 The installer prints the tools it found, their compatibility and the proposed
-changes. Add `--dry-run` to review without applying. An unattended install that
-adds dependencies must pass an explicit preset, provider or selection override.
+changes. Add `--dry-run` to review without applying. An unattended first
+installation accepts an explicit preset, `--dep` Provider choice or `--yes`.
 After installing, open a new shell so the shell integration is loaded.
 
 ```sh
@@ -525,10 +529,9 @@ pins, archive checksums, Mason lock inputs or plugin locks are reconciled in
 the same deployment transaction. For an existing managed deployment the
 wrapper invokes the active Application's `renorm manage upgrade --archive`
 entry and forwards `--dry-run`, `--yes`, `--non-interactive`, `--interactive`
-and `--archives`; `--non-interactive` maps to `--yes`, and valid
-`--dependency-mode` or `--pilot` installation options are accepted as no-ops
-because managed upgrades preserve the existing configuration, dependencies and
-shell integration. Provisioning overrides such as `--preset`, `--dep`,
+and `--archives`; `--non-interactive` maps to `--yes`, and `--pilot` is accepted as
+a no-op because managed upgrades preserve the existing configuration,
+dependencies and shell integration. Provisioning overrides such as `--preset`, `--dep`,
 `--feature`, `--language` and `--component` are accepted only for first
 installation and checkout migration. `--archive`, `--version` and `--upgrade`
 are selected by the wrapper and cannot be passed through.
@@ -541,78 +544,68 @@ automatic transaction rollback and recovery.
 
 ## Install strategies
 
-```bash
-./bin/renorm manage install --dependency-mode auto --dry-run
-./bin/renorm manage install --dependency-mode private --dry-run
-./bin/renorm manage install --dependency-mode advanced --dep lazygit=shared --dry-run
-```
+`--preset minimal|recommended|full` chooses the scope of first installation or
+checkout migration. It controls only that invocation; it is not stored and
+never changes ongoing Feature or component configuration. Every applicable Core
+is included in the scope, and `--dep NAME=shared|private` can supply an
+explicit Provider for a specific dependency. Leftover Providers are initialized
+only for first installation or newly added Catalog entries: a compatible
+Shared installation is preferred, otherwise a supported Private backend is
+chosen, otherwise Shared is recorded explicitly as unavailable. Initialization
+never installs Shared software.
 
-Dependency installation modes plan a first installation only. They choose which
-provider to provision; they are not runtime resolution rules. Explicit
-per-tool Private/Shared choices are always stored, including choices equal to
-the static default. Automatic provisioning choices for tools without an
-explicit user choice store only the concrete non-default overrides needed to
-retain the selected provider; later installs, updates, repairs and application
-upgrades preserve configured providers.
-
-| Mode | Behaviour |
+| Preset | Provisioning scope |
 | --- | --- |
-| Auto | Reuse a compatible Shared installation when supported, otherwise install Private when supported. Shared-only tools remain Shared. This is the default for new installations. |
-| Private | Prefer Private wherever Private is supported; shared-only tools remain Shared. |
-| Advanced | Use the Auto plan, then apply `--dep NAME=shared\|private` adjustments. |
+| Minimal | Core workspace and installation/build prerequisites. |
+| Recommended | Adds PDF and image preview packages, the Lazygit panel and persistent terminals. |
+| Full | Includes all Catalog Feature and language packages. |
 
-Interactive first installations prompt for the mode on a terminal; Advanced
-then offers a per-dependency adjustment prompt (leave blank to keep Auto). On a
-terminal, an explicit `--dependency-mode auto` or `private` skips the mode
-prompt, while `advanced` opens the adjustment prompts unless `--dep` is also
-given. Established installations reject bulk modes; use `--dep
-NAME=shared|private` or Manager Packages for explicit per-package changes.
-`--dep` or `--yes` skips the prompts; without a terminal the run is
-non-interactive, and an auto plan that needs to add dependencies requires an
-explicit preset or provider choice (or `--yes` to accept the defaults).
+An explicit Shared installation that is missing or incompatible within the
+selected scope rejects the whole first installation; choose a Private-capable
+tool or prepare Shared software externally. A Private target is prepared in the
+same reviewed transaction; dependencies outside the selected scope are
+initialized in configuration only and never installed. Interactive and
+unattended first installations show the complete plan, including structured
+Additional Installations, before confirmation. Use `--yes` for scripts or an
+explicit preset/`--dep` selection. Established installations use explicit
+`--dep NAME=shared|private` configuration changes, package operations, Upgrade
+or Clean; there is no bulk provisioning mode or Provider inheritance command.
 
 Each package has exactly one configured provider. Shared means a compatible
 user-owned installation; RenormTerm verifies and executes it but never installs,
 updates, relocates or removes it. Private means a pinned RenormTerm release or an
-owned Mason package. Changing a Provider in Manager saves only the complete
-configuration even when the selected target is unavailable; Review shows a red
-warning for an unavailable Core target or a yellow warning for an unavailable
-Optional target and still permits explicit confirmation. Existing configured
-providers are retained by later installs, repairs, updates, deployments and
+owned Mason package recorded in `private-installations.json` and contained in
+its dedicated installation directory. Changing a Provider in Manager saves only
+the complete configuration even when the selected target is unavailable;
+Review shows a red warning for an unavailable Core target or a yellow warning
+for an unavailable Optional target and still permits explicit confirmation.
+Configured providers are retained by later installs, repairs, deployments and
 application upgrades. Automatic cross-provider fallback does not exist.
 
 ## Validation, Recheck and feature availability
 
-Workspace and editor startup evaluate the configured providers and verify their
-applied execution bindings. Each execution context has its own cached validation
-status keyed by command and execution evidence; one workspace cannot consume
-another workspace's results. Private releases require a recorded target, a
-matching installed pin and the verified content signature. Mason tools require a
-recorded receipt matching the pinned version and RenormTerm ownership. Shared
-tools must match the actual execution wrapper. Unverified installations never
-authorize execution.
+Workspace startup acquires the shared maintenance lock, reads complete
+configuration, Private installation records and Shared observations, and
+either joins the single active global execution plan or generates one when no
+protected runtime is active. The plan records validated absolute targets,
+installation identities, command/alias entries and Feature/component
+availability. Active workspaces consume only that fixed plan: external target
+changes make the selected command fail instead of re-probing or switching
+Providers, and runtime consumers never re-read configuration to derive
+availability. After all protected runtimes exit, the leftover plan is
+disposable and the next idle startup rebuilds it.
 
-Startup consumes the global execution plan and never rewrites a binding. An
-incompatible optional dependency disables its dependent feature or language
-component and prints one summary when a workspace is created. Optional
-dependencies that are merely uninstalled or not checked leave their dependent
-feature or component unavailable without an Overview attention warning or
-startup summary, while Manager Features, Packages and details still report
-their status. A missing runtime-core dependency produces an actionable startup
-error and opens the standalone recovery Manager. Restoring a dependency makes
-the feature available after the next plan is generated. Do not edit validation
-caches manually. After changing an installation, run:
-
-```sh
-renorm manage doctor
-renorm manage doctor --recheck
-```
-
-`--recheck` ignores cached behavioural probes. Probe failures are bounded and
-transient failures are not retained as stable incompatibilities. Standalone
-Manager always derives its status and warnings from the shared resolver and
-maintenance services; opening it does not require a workspace or any optional
-Core dependency.
+Compatibility probes are cached by installation identity, environment and probe
+revision, so restarting does not repeat expensive checks. `renorm manage doctor`
+diagnoses the deployment, configured Providers, Python runtime and preserved
+transaction evidence; `renorm manage doctor --full` performs isolated
+functional checks and `--recheck` bypasses reusable probe results. Transient
+probe failures are not cached as stable incompatibilities. Standalone Manager
+and read-only queries derive their results from the shared resolver and
+maintenance services without creating or changing an execution plan; opening
+Manager requires no Core, optional tool or workspace dependency. Unavailable
+configured Providers mark Features and components unavailable with concrete
+reasons instead of changing Provider or Feature configuration.
 
 ## Dependency choices
 
@@ -624,27 +617,32 @@ Core dependency.
 | Recommended | Adds PDF and image preview packages, the Lazygit panel and persistent terminals. |
 | Full | Provisions all catalog feature and language packages. The host and available providers determine which tools can be installed or reused. |
 
-Existing `custom` configurations remain loadable, but the preset is no longer
-used as an ongoing package requirement. Installed packages are preserved and
-missing optional packages are not restored automatically.
+Configurations are complete version 3 JSON; presets are invocation-only
+first-install scope arguments and are never persisted. Legacy `custom`,
+version 2, preset, overrides or inheritance data is rejected read-only and is
+not converted. Installed packages are preserved and missing optional packages
+are not restored automatically.
 
-Pass `--preset minimal`, `--preset recommended` or `--preset full` to provision
-packages explicitly. Omit `--preset` to preserve installed packages without
-provisioning missing optional packages. Feature and component activation
-defaults to On and is independent of provisioning.
+Pass `--preset minimal`, `--preset recommended` or `--preset full` to first
+installation or checkout migration to choose its provisioning scope. Omitted
+preset on an established installation preserves installed packages without
+provisioning missing optional packages. Feature and component defaults are
+explicit booleans (On by default in a new configuration) and are independent
+of provisioning.
 
 ```bash
 ./bin/renorm manage install --feature typst_preview=off --component python:lsp=on --dry-run
 ```
 
 Use `--language NAME=on|off` to toggle all roles for a language. These switches
-change activation only; they do not install packages. A feature-only Review and
-Apply succeeds even when optional dependencies are unavailable; it schedules no
-package installation, execution-binding activation or Provider change. Enabling
-a feature only makes it available once Packages installs or activates its
-configured providers. Missing optional dependencies leave the configured On item
-unavailable until then. Install one Private package explicitly without changing
-activation through Manager Package Details or:
+save complete configuration only; they do not install packages. A
+configuration Review and Apply succeeds even when optional dependencies are
+unavailable; it changes no package installation, execution plan or Provider.
+Enabling a feature only makes it available when its configured Providers are
+actually usable; missing optional dependencies leave the configured On item
+unavailable until installed. Install one Private package explicitly without
+changing Feature, Provider or Python configuration through Manager Package
+Details or:
 
 ```bash
 ./bin/renorm manage install --package termpdf --dry-run
@@ -668,25 +666,27 @@ at `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/config.json`.
 | Shared | Reuses a compatible external tool. RenormTerm never installs, updates, relocates or removes Shared software. |
 
 Use `--dep NAME=shared|private` to change an individual tool. Unsupported or
-unknown providers are rejected during configuration validation. Explicit
-per-tool choices are saved even when equal to the static backend default;
-existing explicit overrides are validated and preserved, and only a deliberate
-return to inheritance removes an override. Startup and later installs never
-change a configured provider or fall back to the other one. Switching a tool
-from Shared to Private installs the current manifest pin when no verified
-matching Private copy exists; a retained copy with a stale archive pin is
-replaced as part of the same reviewed transaction, not reused as a fallback.
-For a first unattended installation, pass an explicit preset or dependency
-mode. For an established installation, pass explicit per-tool providers.
+unknown providers are rejected during configuration validation. Every tool has
+one explicit Provider in complete version 3 configuration; there is no static
+default, overrides map or inherited value to fall back to. Changing a Provider
+saves configuration only and never installs, repairs or removes software.
+Startup and later operations never change a configured Provider or fall back to
+the other one. A configured Private installation is managed independently of
+the Provider and can be installed, repaired or removed explicitly. For a first
+unattended installation, pass an explicit preset, `--dep` choices or `--yes`.
+For an established installation, change one or more explicit per-tool Providers
+or use Manager Packages.
 
 For C/C++ support, a Shared clangd is validated against C and C++ compilation
 databases through its own compilation check, without a fixed version floor.
 This includes Xcode or Homebrew LLVM on macOS and versioned system executables
 on Ubuntu. An explicit Private choice keeps clangd on the Mason backend.
 
-Legacy RenormTerm-owned Shared releases may remain under `~/.local/opt/<tool>/`
-or `~/.local/opt/renormterm/<tool>/`. RenormTerm discovers and uses them when
-configured, but never updates, relocates or removes them.
+Previously managed Shared release paths and system packages are external facts:
+RenormTerm never installs, updates, relocates or removes them. It only observes
+candidates through normal Shared discovery and validates the configured
+Provider; legacy Private ownership metadata is rejected read-only rather than
+migrated.
 
 The [compatibility manifest](../deps/compatibility.json) lists required
 interfaces and minimum versions. Tree-sitter CLI compatibility checks the

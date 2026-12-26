@@ -12,12 +12,10 @@ python3 -B tests/activity.py
 python3 -B tests/clean.py
 python3 -B tests/configuration.py
 python3 -B tests/configuration-v3.py
-python3 -B tests/dependencies.py
 python3 -B tests/execution-plan.py
 python3 -B tests/first-install.py
 python3 -B tests/upgrade.py
 python3 -B tests/distribution.py
-python3 -B tests/maintenance.py
 python3 -B tests/manager.py
 python3 -B tests/private-records.py
 python3 -B tests/private-maintenance.py
@@ -27,7 +25,6 @@ python3 -B tests/platform-contract.py
 python3 -B tests/settings.py
 python3 -B tests/startup-lock.py
 python3 -B tests/unicode-display.py
-python3 -B tests/validation.py
 ```
 
 `tests/settings.py` covers the preference store, migration, preview catalog and
@@ -94,9 +91,9 @@ application files reuses the private runtime; changed runtime inputs, including
 added or removed dependency declarations, use the normal staged runtime
 transition with Application Upgrade dependency reconciliation. Managed upgrades
 forward `--dry-run`, `--yes`, `--non-interactive`, `--interactive` and
-`--archives`; `--non-interactive` maps to `--yes`, and valid `--dependency-mode`
-or `--pilot` are accepted as no-ops because configuration, dependency policy and
-shell integration are preserved. Upgrade itself plans every recorded Private
+`--archives`; `--non-interactive` maps to `--yes`, and `--pilot` is accepted as
+a no-op because configuration, dependency policy and shell integration are
+preserved. Upgrade itself plans every recorded Private
 installation against the target Catalog, initializes only missing Providers,
 prepares added or broken Private Core as additional installations, leaves new
 Optional dependencies uninstalled, removes Catalog-deleted Private dedicated
@@ -174,10 +171,10 @@ Release. The workflow does not overwrite an existing release.
    `executable`, plus `version_executable`, the Neovim `lsp` name and
    `runtime` tool IDs where needed. Pin a new optional package as
    `NAME@VERSION` in [mason-optional.txt](../deps/mason-optional.txt).
-   `mason-selected.txt` in the runtime records the active Private Mason
-   selection; during bootstrap, a missing selection falls back to the pinned
-   packages in [mason.txt](../deps/mason.txt). Mason is a
-   Private install backend; a Shared Mason tool is discovered from a compatible
+   Private Mason intent lives only in the Private installation records
+   (`private-installations.json`); an operation passes the explicit package
+   names it plans to prepare to the editor bootstrap. There is no separate
+   selection file. Mason is a Private install backend; a Shared Mason tool is discovered from a compatible
    external executable in PATH, with no automatic switch to Private. The
    catalog adds Mason `runtime` links for language roles and packages. For a
    Feature that needs those runtime tools, also list them in its `tools`.
@@ -206,43 +203,48 @@ support for a role. The external clangd probe in `renorm_deps.py` is an
 example of executable-specific validation.
 
 - Let Catalog compute required tools, `renorm_deps.Dependencies.resolve`
-  resolve the configured provider, and `renorm_maintenance.inventory()` provide
-  the package view. Manager stages changes through
-  [renorm_manager.py](../bin/renorm_manager.py) and uses the existing
-  [Installer](../bin/renorm) and
-  [Maintenance](../bin/renorm_maintenance.py) plans.
-- Keep feature/component activation independent of package provisioning and
-  removal. Turning a feature off or installing/removing a package does not
-  implicitly change provider preferences or activation; installed files remain
-  until a reviewed removal. Ownership is established by installation records
-  and verified identities, including Mason receipts. Shared installations are
-  discovered and validated but never installed, updated or removed by
-  RenormTerm.
-- Route writes through Review / Apply and the maintenance lock. Rebuild
-  the reviewed plan and recheck the configuration under the lock. Use the
-  runtime staging and removal transactions for rollback and recovery.
-  Reject Manager removals with a staged configuration before planning. A
-  whole-package removal leaves feature and component activation unchanged.
-  A copy removal rechecks active use, ownership and the reviewed replacement
-  after staging.
-  Leave ambiguous transaction evidence for Diagnostics. See
+  resolve the configured provider, and `renorm_private.health()` provide the
+  Private installation fact. Manager stages complete configuration drafts
+  through [renorm_manager.py](../bin/renorm_manager.py) and reads the shared
+  [Installer](../bin/renorm_install.py) and
+  [Maintenance](../bin/renorm_maintenance.py) plans without re-deriving facts.
+- Keep Feature, component, Provider and installation edits independent.
+  Turning a feature off or installing/removing a package does not implicitly
+  change Provider preferences or Feature configuration; installed files remain
+  until a reviewed removal. Ownership is the Private dedicated installation
+  directory boundary, recorded in `private-installations.json`. Shared
+  installations are observed and validated but never installed, updated or
+  removed by RenormTerm.
+- Route writes through Review / Apply and the maintenance lock. Rebuild the
+  reviewed plan and recheck configuration snapshots, plan fingerprints,
+  records and activity under the lock. Use the shared durable installation
+  transaction for rollback and recovery; it owns Install, Repair, Uninstall,
+  Upgrade and first installation. Leave ambiguous transaction evidence for
+  Diagnostics. See
   [maintenance architecture](architecture.md#manager-and-dependency-management).
 
 ### Minimum regression coverage
 
-- In [configuration tests](../tests/configuration.py), cover the enabled
-  and disabled tool closure, preset membership and any platform split or
-  default behavior. Exercise the real editor gate in
+- In [configuration tests](../tests/configuration.py) and
+  [configuration-v3 tests](../tests/configuration-v3.py), cover the enabled
+  and disabled tool closure, preset membership, complete explicit Providers,
+  strict read-only rejection and any platform split or default behavior.
+  Exercise the real editor gate in
   [workspace-ui.sh](../tests/workspace-ui.sh) for Lua changes.
-- If adding a tool, cover the supported provider, an incompatible or missing
-  candidate, strict configured-provider resolution and any new probe in
-  [dependency tests](../tests/dependencies.py) and
-  [validation tests](../tests/validation.py).
-- For a changed lifecycle path, cover explicit Shared handling, installation
-  and activation, removal ownership, stale Review / Apply and failure recovery
-  as applicable in [maintenance](../tests/maintenance.py) and
-  [Manager](../tests/manager.py) tests. Reuse the existing fixtures and dry-run
-  plan assertions.
+- If adding a tool, cover the supported configured Provider, an incompatible or
+  missing candidate, strict configured-provider resolution, Independent
+  Private health records and any new probe in
+  [private-records](../tests/private-records.py),
+  [configuration-v3](../tests/configuration-v3.py) and
+  [execution-plan](../tests/execution-plan.py) tests.
+- For a changed lifecycle path, cover explicit Shared handling, first
+  installation, private package operations, upgrade, clean, stale Review /
+  Apply, failure recovery and Manager interactions in
+  [first-install](../tests/first-install.py),
+  [private-maintenance](../tests/private-maintenance.py),
+  [upgrade](../tests/upgrade.py), [clean](../tests/clean.py) and
+  [Manager](../tests/manager.py) tests. Reuse the existing fixtures and
+  dry-run plan assertions.
 
 ## Update the shortcut reference
 
@@ -385,8 +387,7 @@ systemd user session and run the regression from the candidate checkout.
     # sockets and runtime files through RENORM_ORIGINAL_XDG_RUNTIME_DIR.
     export RENORM_ORIGINAL_XDG_RUNTIME_DIR="$tmp/run"
     export RENORM_DATA="$XDG_DATA_HOME/renormterm/runtime"
-    python3 -B tests/dependencies.py
-python3 -B tests/execution-plan.py
+    python3 -B tests/execution-plan.py
     python3 -B tests/project-unit.py
     python3 -B tests/platform-contract.py
     bash tests/workspace-ui.sh

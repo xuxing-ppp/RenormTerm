@@ -1,4 +1,4 @@
-"""Linux process scopes and supervised workers used by the workspace manager."""
+"""Linux process scopes and supervised workers used by workspace lifecycle commands."""
 
 from contextlib import contextmanager
 import os

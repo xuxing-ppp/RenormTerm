@@ -582,7 +582,7 @@ class DurableInstallationTests(FirstInstallBase):
         manifest = json.loads(self.app.MANIFEST.read_text())
         self.assertEqual(manifest["application_owner"], "renormterm")
         self.assertEqual(manifest["links"][str(link)], str(ROOT / "bin/renorm"))
-        self.assertIn("activation", manifest)
+        self.assertNotIn("activation", manifest)
         self.assertTrue(link.is_symlink())
         self.assertEqual(link.readlink(), ROOT / "bin/renorm")
         self.assertEqual(renorm_private.health(self.app, "zellij")["status"],

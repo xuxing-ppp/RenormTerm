@@ -277,10 +277,6 @@ def probe_python(path, capabilities=True):
     return result
 
 
-def compatible_python(path):
-    return probe_python(path)["compatible"]
-
-
 def _python_roots(environ, home):
     home = Path(home or environ.get("HOME") or str(Path.home()))
     uv = Path(environ.get("UV_PYTHON_INSTALL_DIR") or (home / ".local/share/uv/python"))

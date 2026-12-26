@@ -625,15 +625,6 @@ def _dedicated_path(root, name, backend):
     return root.joinpath(*relative)
 
 
-def _path_inside(path, root):
-    try:
-        left = Path(path).resolve(strict=False)
-        right = Path(root).resolve(strict=False)
-        return left == right or left.is_relative_to(right)
-    except (OSError, RuntimeError):
-        return False
-
-
 def plan_package_uninstall(app, name, config=None, installation=None):
     """Plan removing one complete Private dedicated installation only."""
     if not isinstance(name, str) or not name:
@@ -1279,18 +1270,6 @@ def recover(app):
             f"{error}") from error
 
 
-def _current_file_regular(path):
-    path = Path(path)
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid():
-        raise InstallError(f"Installation target changed type or ownership: {path}")
-    data = path.read_bytes()
-    return {"sha256": _sha256(data), "mode": stat.S_IMODE(info.st_mode)}
-
-
 def _prepare_file_entries(app, root, specs):
     entries, payloads = [], {}
     seen = set()
@@ -1647,7 +1626,6 @@ def _prepare_transaction(app, plan, options, journal):
         }
         if deployment["artifact"]:
             info["artifact_id"] = deployment["artifact_id"]
-        info["activation"] = uuid.uuid4().hex
         if hook_records:
             info["shell_hooks"] = hook_records
         specs.append((Path(app.MANIFEST), (json.dumps(info, indent=2) + "\n").encode(), 0o600))

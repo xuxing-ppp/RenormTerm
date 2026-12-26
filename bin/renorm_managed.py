@@ -188,24 +188,6 @@ def _artifact_constant(root, relative, name):
     return int(values[0]) if len(values) == 1 else None
 
 
-def artifact_index_version(root):
-    """Return the project-index version declared by the target artifact."""
-    value = _artifact_constant(root, "bin/renorm_managed.py", "INDEX_VERSION")
-    return value if value is not None else 1
-
-
-def artifact_config_version(root):
-    """Return the dependency-configuration version declared by an artifact."""
-    value = _artifact_constant(root, "bin/renorm_config.py", "CONFIG_VERSION")
-    return value if value is not None else 1
-
-
-def artifact_dependency_schema_version(root):
-    """Return the runtime dependency metadata schema declared by an artifact."""
-    value = _artifact_constant(root, "bin/renorm_deps.py", "DEPENDENCY_SCHEMA_VERSION")
-    return value if value is not None else 1
-
-
 def check_artifact_compatibility(root):
     """Require the target artifact to support the current persisted formats."""
     import renorm_config

@@ -3,7 +3,7 @@
 
 import argparse
 import struct
-from contextlib import ExitStack, suppress
+from contextlib import suppress
 import fcntl
 import hashlib
 import json
@@ -46,27 +46,6 @@ HOME = Path.home()
 ENTRY = HOME / ".local/bin/renorm"
 
 
-class RollbackStack(ExitStack):
-    """Track whether any rollback callback failed during unwinding.
-
-    ExitStack keeps running later callbacks after an earlier one raises.  A
-    failed rollback therefore leaves partial state even though the exception
-    observed by the caller may only describe the first failure.
-    """
-
-    def __init__(self):
-        super().__init__()
-        self.failed = False
-
-    def callback(self, callback, *args, **kwargs):
-        def tracked(*values, **options):
-            try:
-                return callback(*values, **options)
-            except BaseException:
-                self.failed = True
-                raise
-        super().callback(tracked, *args, **kwargs)
-        return callback
 APP = "renormterm"
 
 def manager():
@@ -700,8 +679,8 @@ def verify_lua_cache_path(runtime):
                 f"Use a shorter HOME or XDG_CACHE_HOME. Current cache: {cache}")
 
 
-def editor_check(runtime, sync=False, mason_update_only=False, mason_names=None,
-                 reconcile=False, mason_selection=None, nvim=None):
+def editor_check(runtime, sync=False, mason_names=None,
+                 mason_selection=None, nvim=None):
     verify_lua_cache_path(runtime)
     env = nvim_env(runtime)
     if host.DARWIN:
@@ -714,8 +693,6 @@ def editor_check(runtime, sync=False, mason_update_only=False, mason_names=None,
     elif sync and mason_selection is not None:
         env["RENORM_MASON_NAMES"] = json.dumps(sorted(mason_selection))
     if sync:
-        if mason_update_only:
-            env["RENORM_MASON_UPDATE_ONLY"] = "1"
         lock = runtime / ".plugin-lock.json"
         shutil.copyfile(ROOT / "config/nvim/lazy-lock.json", lock)
         env["RENORM_PLUGIN_LOCK"] = str(lock)
@@ -724,8 +701,7 @@ def editor_check(runtime, sync=False, mason_update_only=False, mason_names=None,
     if mason_names:
         tasks = bootstrap + ".sync_mason(vim.json.decode(vim.env.RENORM_MASON_NAMES))"
     else:
-        sync_call = ".sync(true); " if reconcile else ".sync(); "
-        tasks = (bootstrap + sync_call if sync else "") + bootstrap + ".check()"
+        tasks = (bootstrap + ".sync(true); " if sync else "") + bootstrap + ".check()"
     cmd = (
         "lua local ok, err = xpcall(function() assert(vim.v.errmsg == '', vim.v.errmsg); "
         + tasks + " end, debug.traceback); "
@@ -761,26 +737,6 @@ def install_lazy(runtime):
     run("git", "-C", directory, "checkout", "--detach", commit, "-q", env=env)
 
 
-def lock_hash(mason_selection=None):
-    files = ("deps/mason.txt", "config/nvim/lazy-lock.json")
-    digest = hashlib.sha256()
-    for file in files:
-        digest.update((ROOT / file).read_bytes())
-    if mason_selection is None:
-        records = renorm_private.load(sys.modules[__name__])["installations"]
-        mason_selection = sorted(name for name, record in records.items()
-                                 if record.get("backend") == renorm_private.BACKEND_MASON)
-    selected = set(mason_selection)
-    optional = ROOT / "deps/mason-optional.txt"
-    if optional.is_file():
-        for line in optional.read_text().splitlines():
-            name = line.split("@", 1)[0]
-            if line and name in selected:
-                digest.update((line + "\n").encode())
-    digest.update(json.dumps(sorted(mason_selection), ensure_ascii=False).encode())
-    return digest.hexdigest()
-
-
 def relocate_links(stage):
     for path in stage.rglob("*"):
         if path.is_symlink():
@@ -788,30 +744,6 @@ def relocate_links(stage):
             if target.is_absolute() and target.is_relative_to(stage):
                 path.unlink()
                 path.symlink_to(os.path.relpath(target, path.parent))
-
-
-def switch_runtime(temp):
-    previous = temp / "previous"
-    if RUNTIME_DATA.exists():
-        RUNTIME_DATA.rename(previous)
-    try:
-        (temp / "runtime").rename(RUNTIME_DATA)
-    except OSError:
-        if previous.exists():
-            previous.rename(RUNTIME_DATA)
-        raise
-
-
-def restore_runtime(temp):
-    previous = temp / "previous"
-    RUNTIME_DATA.rename(temp / "runtime")
-    if previous.is_dir():
-        try:
-            previous.rename(RUNTIME_DATA)
-        except OSError:
-            print(f"Previous RenormTerm runtime retained for recovery: {previous}", file=sys.stderr)
-            raise
-    shutil.rmtree(temp)
 
 
 def replace_file(path, data, mode):
@@ -825,17 +757,6 @@ def replace_file(path, data, mode):
             os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
-
-
-def restore_file(path, data, mode=0o600):
-    if data is None:
-        path.unlink(missing_ok=True)
-    else:
-        replace_file(path, data, mode)
-
-
-def install_token_write(path, data):
-    replace_file(path, (json.dumps(data, indent=2) + "\n").encode(), 0o600)
 
 
 def shell_hook_records(current):
@@ -1006,18 +927,6 @@ def shell_hook_plan(app=None, current=None):
         })
     records.sort(key=lambda item: (item["path"], item["shell"]))
     return plans, records
-
-
-def install_shell_hooks(rollback, current=None):
-    plans, records = shell_hook_plan(sys.modules[__name__], current)
-    for entry in plans:
-        path, before, after, mode = entry["path"], entry["before"], entry["after"], entry["mode"]
-        replace_file(path, after, mode)
-        if before is None:
-            rollback.callback(path.unlink)
-        else:
-            rollback.callback(replace_file, path, before, mode)
-    return records
 
 
 def _shell_hook_removal(record, home):
@@ -1261,22 +1170,7 @@ def _doctor(context, full, validation=None, plan=None):
     if host.DARWIN:
         print("Python:", sys.executable)
     print(f"TERM: {os.environ.get('TERM', 'unset')}")
-    selection = deps.mason_selection()
-    stamp = RUNTIME_DATA / ".locks"
-    print("Runtime lock:", "matches application"
-          if stamp.is_file() and stamp.read_text() == lock_hash(selection)
-          else "differs from application")
-    expected_private = {name for name in mason_names
-                        if (tools.get(name) or {}).get("provider") == "private"}
-    mason_expected = bool(selection) if selection is not None else bool(mason_names)
-    if selection is not None:
-        stale = sorted(set(selection) - set(mason_names))
-        absent = sorted(expected_private - set(selection))
-        if stale:
-            print("Mason selection includes disabled tools: " + ", ".join(stale))
-        if absent:
-            print("Mason selection is missing required private tools: " + ", ".join(absent))
-            missing.update(absent)
+    mason_expected = bool(mason_names)
     print("Registered source revision:",
           (manifest().get("revision") or "unrecorded") if deployment["registered"] else "unrecorded")
     for name in ("lazy", "site") + (("mason",) if mason_expected else ()):
@@ -1293,11 +1187,6 @@ def _doctor(context, full, validation=None, plan=None):
     if host.DARWIN and not os.access(RUNTIME_DATA / "native/renorm-macos", os.X_OK):
         print("macOS preview and Trash helper: missing")
         missing.add("macOS helper")
-    refresh_private = sorted(
-        name for name in context.deps.release_refresh_names(context.choices)
-        if name in context.required_names)
-    if refresh_private:
-        print("Private releases needing refresh: " + ", ".join(refresh_private))
     if full:
         editor_check(RUNTIME_DATA)
     tools = set(deps.catalog.tool_names())
@@ -1606,8 +1495,6 @@ def main():
                 parser.add_argument("--package", action="append", default=[],
                                     metavar="NAME",
                                     help="install or repair one package without changing feature preferences")
-                parser.add_argument("--prune-unused-private", action="store_true",
-                                    help="remove RenormTerm-owned packages no longer recorded as installed")
         settings = parser.parse_args(args)
         if action == "clean":
             clean(settings.dry_run, settings.select)
@@ -1633,8 +1520,7 @@ def main():
                 app_module, "package-uninstall", name=settings.package,
                 dry_run=settings.dry_run, yes=settings.yes)
         if action == "install" and settings.package:
-            if config_flags or settings.preset or settings.local or settings.pilot \
-                    or settings.prune_unused_private:
+            if config_flags or settings.preset or settings.local or settings.pilot:
                 raise RuntimeError("Install --package only installs the selected Private "
                                    "packages; save configuration or run first installation "
                                    "separately")
@@ -1645,8 +1531,7 @@ def main():
                 app_module, "install", names=settings.package,
                 archives=settings.archives, dry_run=settings.dry_run, yes=settings.yes)
         if (action == "install" and config_flags and not (
-                settings.preset or settings.local or settings.archives or settings.pilot
-                or settings.prune_unused_private)
+                settings.preset or settings.local or settings.archives or settings.pilot)
                 and renorm_config.snapshot(app_module) is not None):
             new_config = renorm_config.from_options(app_module, settings)
             renorm_manager.save_configuration(app_module, new_config,

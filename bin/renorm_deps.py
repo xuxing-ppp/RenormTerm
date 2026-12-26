@@ -105,12 +105,6 @@ def file_metadata(path):
     return [info.st_dev, info.st_ino, info.st_mode, info.st_ctime_ns]
 
 
-def clangd_identity(path):
-    """Identify the reviewed invocation and its target without hashing the binary."""
-    target = path.resolve(strict=True)
-    return [str(path), str(target), file_metadata(path), file_metadata(target)]
-
-
 def file_digest(source):
     """Hash a path or readable binary stream with a Python 3.11-compatible helper."""
     digest = hashlib.sha256()
@@ -268,27 +262,6 @@ class Dependencies:
         return [p for p in paths if p.is_absolute() and not any(
             p.resolve().is_relative_to(root) for root in private)]
 
-    def store(self):
-        self.app.Manager.write_file(self.receipt, json.dumps(self.records, indent=2) + "\n")
-
-    def snapshot_records(self):
-        return json.loads(json.dumps(self.records))
-
-    def restore_records(self, records):
-        self.records = json.loads(json.dumps(records))
-        self.owned_packages = None
-        self.store()
-
-    def mason_selection(self):
-        """Return recorded Private Mason installations (intent, not health)."""
-        import renorm_private
-        try:
-            records = renorm_private.load(self.app)
-        except renorm_private.FormatError as error:
-            raise RuntimeError(str(error)) from error
-        return sorted(name for name, record in records["installations"].items()
-                      if record["backend"] == renorm_private.BACKEND_MASON)
-
     def mason_receipts(self, with_size=False):
         """Return installed Mason packages with receipt content and ownership evidence."""
         packages = self._observe("mason receipts", self._mason_receipts)
@@ -342,9 +315,6 @@ class Dependencies:
                 result.append(package.name)
         return result
 
-    def mason_record(self, name):
-        return (self.records.get("mason") or {}).get(name)
-
     def mason_owned(self, name, packages=None):
         """Ownership is proven only by a Private Mason record, never a receipt."""
         import renorm_private
@@ -365,22 +335,6 @@ class Dependencies:
             if target.is_relative_to(package.resolve()) or target.is_relative_to(previous.resolve()):
                 result.append(entry)
         return result
-
-    def remove_mason_from_stage(self, stage, names):
-        """Remove managed packages and their bin links from a candidate runtime."""
-        packages = self.mason_receipts()
-        for name in names:
-            if not self.mason_owned(name, packages):
-                raise RuntimeError(f"Mason package ownership changed: {name}")
-            previous = self.app.RUNTIME_DATA / "mason/packages" / name
-            package = stage / "mason/packages" / name
-            for link in self._mason_bin_links(stage / "mason/bin", package, previous):
-                link.unlink()
-            for path in (package, stage / "mason/staging" / name):
-                if path.is_dir() and not path.is_symlink():
-                    shutil.rmtree(path)
-                elif path.exists() or path.is_symlink():
-                    path.unlink()
 
     def managed_resolved(self, path):
         """True when a path really resolves inside the private runtime.
@@ -763,30 +717,6 @@ class Dependencies:
             }
         return result
 
-    def private_release_names(self, selected=None):
-        import renorm_private
-        return sorted(name for name, record in
-                      renorm_private.load(self.app)["installations"].items()
-                      if record.get("backend") == renorm_private.BACKEND_RELEASE)
-
-    def _private_selection(self, name, value):
-        path = Path(value)
-        return not path.is_absolute() or path.is_relative_to(self.app.RUNTIME_DATA)
-
-    def release_refresh_names(self, selected=None):
-        """Recorded Private releases whose current pin or content is broken."""
-        import renorm_private
-        records = renorm_private.load(self.app)
-        names = []
-        for name, record in sorted(records["installations"].items()):
-            if record.get("backend") != renorm_private.BACKEND_RELEASE:
-                continue
-            state = renorm_private.classify(self.app, name, records)
-            if state["status"] == renorm_private.BROKEN and state["reason"] in (
-                    "pin-mismatch", "corrupt", "incomplete"):
-                names.append(name)
-        return names
-
     def bundle_unchanged(self, name):
         return self._observe(("bundle identity", name), self._bundle_unchanged, name)
 
@@ -1103,24 +1033,20 @@ class Dependencies:
         for name in names:
             result[name] = {
                 "mason": self.mason_presence(name) if name in self.mason else None,
-                "candidates": self._inventory_candidates(name, None, probe=probe),
+                "candidates": self._inventory_candidates(name, probe=probe),
             }
         return result
 
-    def _inventory_candidates(self, name, saved, *, probe):
+    def _inventory_candidates(self, name, *, probe):
         rows, seen = [], set()
 
-        def add(path, source, *, selected=False):
+        def add(path, source):
             path = Path(path)
             try:
                 identity = str(path.resolve())
             except OSError:
                 identity = str(path)
             if identity in seen:
-                for row in rows:
-                    if str(row["path"].resolve()) == identity:
-                        row["selected"] = row["selected"] or selected
-                        break
                 return
             seen.add(identity)
             origin = self.origin(name, path)
@@ -1140,19 +1066,16 @@ class Dependencies:
                 "compatible": bool(evidence.get("ok") and not evidence.get("unverified")),
                 "unverified": bool(evidence.get("unverified")),
                 "error": evidence.get("error") or "",
-                "selected": bool(selected),
             })
 
         if name in self.mason:
             presence = self.mason_presence(name)
             if presence["private"] is not None:
-                add(presence["private"], "private", selected=bool(
-                    saved and self._same_selection(name, saved, presence["private"])))
+                add(presence["private"], "private")
             elif presence["package"]:
                 package = self.app.RUNTIME_DATA / "mason/packages" / name
                 entry = package / self.mason[name]["executable"]
-                add(entry if entry.is_file() else package, "private", selected=bool(
-                    saved and self._same_selection(name, saved, entry)))
+                add(entry if entry.is_file() else package, "private")
         elif name in self.releases:
             directory = self.app.RUNTIME_DATA / "tools" / name
             try:
@@ -1164,22 +1087,12 @@ class Dependencies:
                 entry = directory / self.release_entry(name)
                 chosen = directory
             if present:
-                add(chosen, "private", selected=bool(
-                    saved and self._same_selection(name, saved, chosen)))
+                add(chosen, "private")
 
         for path in self.provider_paths(name, "shared"):
             add(path, "shared")
 
         return rows
-
-    def _same_selection(self, name, saved, path):
-        try:
-            value = Path(saved)
-            if not value.is_absolute():
-                value = self.app.RUNTIME_DATA / value
-            return value.resolve() == Path(path).resolve()
-        except (OSError, RuntimeError):
-            return False
 
     def scan(self, names=None, full=False, quiet=False, policies=None,
              libraries=None, exclude=None):
@@ -1386,12 +1299,6 @@ class Dependencies:
         self.verify(name, path)
         return path
 
-    def shared_destination(self, name):
-        return self.app.HOME / ".local/opt" / name
-
-    def legacy_shared_destination(self, name):
-        return self.app.HOME / ".local/opt/renormterm" / name
-
 
     def apt_owned(self):
         if host.DARWIN:
@@ -1444,24 +1351,6 @@ def signature(path):
     return value
 
 
-def signature_matches(path, saved):
-    """Compare content signatures, tolerating legacy inode-based records."""
-    if isinstance(saved, dict):
-        return signature(path) == saved
-    if (isinstance(saved, list) and len(saved) == 2
-            and all(isinstance(item, list) and len(item) >= 4 for item in saved)):
-        try:
-            link = Path(path).lstat()
-            target = Path(path).stat()
-        except OSError:
-            return False
-        # Legacy: [dev, inode, size, mtime]. Ignore dev/inode, which change
-        # on every runtime copy, while still detecting normal edits.
-        return ([saved[0][2], saved[0][3]] == [link.st_size, link.st_mtime_ns]
-                and [saved[1][2], saved[1][3]] == [target.st_size, target.st_mtime_ns])
-    return False
-
-
 def mason_wrapper_aliases(deps, choices, root, clangd_command=None):
     """Derive Mason executable/version aliases from encoded runtime targets."""
     aliases = {}
@@ -1499,55 +1388,3 @@ def command_script(name, target):
             f'if [ ! -x "$target" ]; then\n'
             f'    printf "%s\\n" "RenormTerm: selected {name} is unavailable: $target. Run renorm manage doctor." >&2\n'
             f'    exit 127\nfi\nexec "$target" "$@"\n')
-
-
-def command_target(runtime, name):
-    """Return the wrapper's current target path, or None when unreadable."""
-    script = Path(runtime) / "commands" / name
-    try:
-        if script.is_symlink() or not script.is_file():
-            return None
-        text = script.read_text()
-    except (OSError, UnicodeError):
-        return None
-    match = re.search(r"^target=(.+)$", text, re.MULTILINE)
-    if not match:
-        return None
-    try:
-        value = shlex.split(match[1])[0]
-    except (ValueError, IndexError):
-        return None
-    prefix = "${0%/*}/../"
-    if value.startswith(prefix):
-        value = value[len(prefix):]
-    path = Path(value)
-    if not path.is_absolute():
-        path = Path(runtime) / path
-    return path
-
-
-def command_matches(runtime, name, target):
-    script = Path(runtime) / "commands" / name
-    try:
-        if script.is_symlink() or not script.is_file() or not os.access(script, os.X_OK):
-            return False
-        text = script.read_text()
-    except (OSError, UnicodeError):
-        return False
-    values = [str(target)]
-    path = Path(target)
-    try:
-        if path.is_relative_to(runtime):
-            values.append(str(path.relative_to(runtime)))
-    except (OSError, ValueError):
-        pass
-    return any(text == command_script(name, value) for value in values)
-
-
-def wrapper_entries(choices, aliases=None):
-    """Return the final command wrappers written for a runtime selection."""
-    entries = {name: target for name, target in choices.items() if target is not None}
-    for alias, target in (aliases or {}).items():
-        if alias and target:
-            entries[alias] = target
-    return entries

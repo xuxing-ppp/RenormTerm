@@ -7,7 +7,6 @@ maintenance/install/clean core used by the CLI.
 """
 
 from contextlib import contextmanager
-import difflib
 import hashlib
 import json
 import os
@@ -129,11 +128,6 @@ def availability(app, config=None, report=None):
     result = _availability_from_status(app, config, report)
     result["report"] = report
     return result
-
-
-def package_status_report(app, config=None):
-    """Return one probed status report for Manager pages."""
-    return status_report(app, config)
 
 
 def inventory(app, config=None, base_config=None):
@@ -529,9 +523,6 @@ def build_operation_plan(app, request):
             raise RuntimeError("Select a package to install")
         return renorm_maintenance.plan_package_install(app, names)
     if kind == "repair":
-        if request.get("activate"):
-            raise RuntimeError("Separate activation was removed; close all workspaces "
-                               "and reopen to generate the global execution plan")
         names = sorted(set(request.get("names") or []))
         if not names:
             raise RuntimeError("Select a package to repair")
@@ -601,8 +592,6 @@ def apply_operation(app, request, plan):
     if problems:
         raise RuntimeError("; ".join(problems))
     kind = request.get("kind")
-    if kind == "relocation":
-        raise RuntimeError("This dependency-management operation is not supported")
     if kind in ("install", "repair", "package-uninstall"):
         renorm_maintenance.print_package_plan(plan)
         renorm_install.apply_package_plan(app, plan)
@@ -676,12 +665,6 @@ def apply_config_plan(app, plan, dry_run=False, *, progress=False):
             return 0
         renorm_config.save(app, config)
         return 0
-
-
-def changed_output(reviewed, actual):
-    lines = list(difflib.unified_diff(reviewed.splitlines(), actual.splitlines(),
-                                      fromfile="reviewed", tofile="actual", lineterm=""))
-    return "The operation plan changed. Review it again before applying.\n" + "\n".join(lines[:80])
 
 
 def apply_request(app, value):
@@ -760,15 +743,3 @@ def write_plan(app, value):
             path.unlink(missing_ok=True)
             raise
     return path
-
-
-def run_plan(app, value):
-    path = write_plan(app, value)
-    try:
-        return sp.run(renorm_argv(app, "_manager-run", str(path)),
-                      stdin=sp.DEVNULL, check=False).returncode
-    finally:
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass

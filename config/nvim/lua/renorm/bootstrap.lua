@@ -75,7 +75,6 @@ function M.sync_mason(names)
     selected = {}
     for _, name in ipairs(names) do selected[name] = true end
   end
-  local update_only = vim.env.RENORM_MASON_UPDATE_ONLY == "1"
   if next(selected) then
     local manager = require("mason")
     local darwin = vim.uv.os_uname().sysname == "Darwin"
@@ -90,7 +89,7 @@ function M.sync_mason(names)
       if version then
         local existing = receipt(name)
         local source = existing and (existing.source or existing.primary_source)
-        if (existing or not update_only) and (not source or not vim.endswith(source.id, "@" .. version)) then
+        if not source or not vim.endswith(source.id, "@" .. version) then
           wanted[name] = version
         end
       end

@@ -120,8 +120,9 @@ workspace, close workspaces and persistent tasks before retrying.
 ## An upgrade or uninstall was interrupted
 
 Rerun the same reviewed operation with the same artifact. Recovery uses the
-activation evidence and deployment manifest to finish the switch or restore the
-previous application and runtime automatically. Do not delete links, version
+durable installation transaction journal and deployment manifest to finish the
+switch or restore the previous application, runtime, configuration and records
+automatically. Do not delete links, version
 directories or the Clean journal by hand. If the deployment entry point is gone after an
 uninstall, run `renorm manage clean` from a trusted checkout or another copy
 with the same HOME and XDG paths. See

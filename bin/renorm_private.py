@@ -524,13 +524,6 @@ def health(app, name, records=None):
         return _pending(name, f"cannot inspect Private installation: {error}", record)
 
 
-def health_all(app):
-    records = load(app)
-    release, mason = _pins(app)
-    names = sorted(set(records["installations"]) | set(release) | set(mason))
-    return {name: health(app, name, records) for name in names}
-
-
 def has_record(app, name, backend=None, records=None):
     records = records or load(app)
     record = records["installations"].get(name)

@@ -465,18 +465,23 @@ a yellow warning that dependent features will be unavailable. Both are shown
 even when both Providers are unavailable, and explicit confirmation still saves
 the complete configuration only. Each draft keeps the configuration snapshot captured when it was loaded; review
 and apply compare that snapshot with the file on disk and reject a stale draft
-with `ConfigChanged` if another Manager saved first. Applying takes the common
-maintenance lock, requires no active protected runtime, compares the original
-configuration snapshot and Python validation, and rejects stale drafts for
-another review. No packages are installed, repaired, removed or activated by a
-configuration save. Repeating the same values is a no-op.
+with `ConfigChanged` if another Manager saved first. Press `r` to refresh from
+disk: the snapshot is compared with the edit baseline, an unchanged file keeps
+the pending draft, and a changed file discards the stale draft and adopts the
+new disk configuration with a clean review baseline. A refresh failure keeps
+the previous state and error evidence for repair; no partial snapshot is
+adopted. Applying takes the common maintenance lock, requires no active
+protected runtime, compares the original configuration snapshot and Python
+validation, and rejects stale drafts from another review. No packages are
+installed, repaired, removed or switched by a configuration save. Repeating the
+same values is a no-op.
 
 Keys: `1`–`4` open Overview, Features, Packages and Maintenance; Up/Down or
 `j`/`k` move; PgUp/PgDn/Home/End scroll; Enter opens or activates; Space
 toggles a feature/component or cycles a staged Provider; `/` filters Packages;
 `a` reviews staged configuration changes; in a package detail choose an
 Operation entry and press Enter to review it; in Maintenance choose Clean Up or
-Application Upgrade; `r` reloads configuration and dependency state; `?` shows
+Application Upgrade; `r` refreshes configuration and dependency state; `?` shows
 help; Esc returns or cancels; `q` quits. While editing the Upgrade target,
 Enter/Esc finishes editing and printable text (including Unicode clusters)
 edits the target.

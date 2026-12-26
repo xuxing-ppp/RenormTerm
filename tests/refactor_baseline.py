@@ -31,11 +31,9 @@ SUITES = (
     "clean",
     "configuration",
     "configuration-v3",
-    "dependencies",
     "distribution",
     "execution-plan",
     "first-install",
-    "maintenance",
     "manager",
     "private-maintenance",
     "private-records",
@@ -46,7 +44,6 @@ SUITES = (
     "startup-lock",
     "unicode-display",
     "upgrade",
-    "validation",
 )
 MANIFESTS = (
     "deps/catalog.json",
@@ -109,7 +106,7 @@ def format_versions():
         "configuration": ("bin/renorm_config.py", "CONFIG_VERSION"),
         "dependency_metadata": ("bin/renorm_deps.py", "DEPENDENCY_SCHEMA_VERSION"),
         "project_index": ("bin/renorm_managed.py", "INDEX_VERSION"),
-        "validation_status": ("bin/renorm_validation.py", "STATUS_VERSION"),
+        "probe_cache": ("bin/renorm_validation.py", "PROBE_CACHE_VERSION"),
     }
     result = {}
     for label, (relative, name) in patterns.items():

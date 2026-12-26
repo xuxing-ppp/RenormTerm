@@ -7,7 +7,6 @@ and targets are verified again.
 """
 
 import ctypes
-from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import hashlib
 import json
@@ -17,7 +16,7 @@ import tempfile
 import time
 
 PROBE_REVISION = 4
-STATUS_VERSION = 3
+PROBE_CACHE_VERSION = 3
 MAX_PROBES = 256
 ENV_KEYS = ("PATH", "LC_ALL", "LANG", "HOME", "TERM")
 TRANSIENT_MARKERS = ("timed out", "timeout", "temporarily unavailable", "resource busy")
@@ -26,21 +25,10 @@ TRANSIENT_MARKERS = ("timed out", "timeout", "temporarily unavailable", "resourc
 # acceptance probes stay in doctor --full.
 BEHAVIORAL = {"lazygit", "nvim", "pandoc", "termpdf", "typst", "zellij"}
 
-# Install/build prerequisites are catalogued separately from runtime core
-# dependencies.  Git remains a runtime dependency for file and editor
-# operations.
-EDITOR_CORE = {"nvim", "git", "rg", "fd"}
-RUNTIME_COMMANDS = {"workspace", "editor", "browse"}
 
 
 def cache_root(app):
     return app.STATE / "validation" / "probes"
-
-
-def status_path(app, context):
-    if not isinstance(context, str) or not context:
-        return None
-    return app.STATE / "validation" / (context + ".json")
 
 
 def _read_json(path):
@@ -220,7 +208,7 @@ def _prune(app):
 
 def load_record(app, key):
     record = _read_json(_record_path(app, key))
-    if (not isinstance(record, dict) or record.get("version") != STATUS_VERSION
+    if (not isinstance(record, dict) or record.get("version") != PROBE_CACHE_VERSION
             or record.get("revision") != PROBE_REVISION
             or not isinstance(record.get("identity"), dict)
             or not isinstance(record.get("env"), dict)
@@ -257,10 +245,6 @@ def _private_integrity_check(deps, name, path):
     return "private release " + state["reason"] + ": " + state["detail"], False
 
 
-def _private_integrity(deps, name, path):
-    return _private_integrity_check(deps, name, path)[0]
-
-
 def _run_probe(deps, name, path, kind, probe, *, recheck=False):
     before = identity(deps, name, path)
     if before is None:
@@ -292,7 +276,7 @@ def _run_probe(deps, name, path, kind, probe, *, recheck=False):
     if not getattr(deps.app, "_renorm_ephemeral_probes", False):
         try:
             _atomic_write(_record_path(deps.app, key), {
-                "version": STATUS_VERSION,
+                "version": PROBE_CACHE_VERSION,
                 "revision": PROBE_REVISION,
                 "name": name,
                 "kind": kind,
@@ -322,53 +306,6 @@ def _behavioral_probe(deps, name, path):
                 error = str(failure)
         return version, error
     return run
-
-
-def execution_target_error(deps, name, target, *, require_established=True):
-    """Report whether the active global execution plan supplies this target."""
-    import renorm_plan
-    try:
-        plan = renorm_plan.load_plan(deps.app)
-    except renorm_plan.PlanError as error:
-        return str(error)
-    if plan is None:
-        return ("execution plan is unavailable; open a workspace to generate it"
-                if require_established else "")
-    tool = plan["tools"].get(name)
-    if not tool or not tool["available"]:
-        return tool["error"] if tool else "tool is absent from the execution plan"
-    if Path(tool["target"]) != Path(target).absolute():
-        return "execution plan targets a different installation"
-    entry = Path(tool["command"])
-    if entry.is_symlink() or not entry.is_file() or not os.access(entry, os.X_OK):
-        return "execution plan command entry is unavailable or unsafe"
-    return ""
-
-
-def binding_state(deps, name, target, *, aliases=None, primary=True):
-    """Return (ok, applied_path, error) using only the active global plan."""
-    if target is None:
-        return False, None, ""
-    import renorm_plan
-    try:
-        plan = renorm_plan.load_plan(deps.app)
-    except renorm_plan.PlanError as error:
-        return False, None, str(error)
-    if plan is None:
-        return False, None, "execution plan is unavailable; open a workspace to generate it"
-    tool = plan["tools"].get(name)
-    if not tool or not tool["available"]:
-        return False, None, (tool["error"] if tool else "tool is absent from the execution plan")
-    try:
-        same = Path(tool["target"]) == Path(target).absolute()
-    except OSError:
-        same = False
-    if not same:
-        return False, tool["target"], "execution plan targets a different installation"
-    error = execution_target_error(deps, name, target)
-    if error:
-        return False, tool["command"], error
-    return True, tool["command"], ""
 
 
 def _mason_private_candidate(deps, path):
@@ -576,382 +513,3 @@ def feature_status(catalog, config, results, platform):
             if values.get(role, True) is True and not components[identifier].get(role):
                 unavailable.append(f"{identifier}.{role}")
     return features, components, unavailable
-
-
-def load_status(app, *, context=None, deps=None):
-    if not isinstance(context, str) or not context:
-        return None
-    value = _read_json(status_path(app, context))
-    required = {"version", "config", "context", "environment", "platform",
-                "targets", "status", "features", "components", "tools",
-                "activation", "approved", "reasons"}
-    if (not isinstance(value, dict) or not required <= set(value)
-            or value.get("version") != STATUS_VERSION
-            or not isinstance(value.get("config"), str)
-            or not isinstance(value.get("context"), str)
-            or not isinstance(value.get("environment"), dict)
-            or not isinstance(value.get("targets"), dict)
-            or not isinstance(value.get("approved"), dict)
-            or not isinstance(value.get("reasons"), dict)
-            or not isinstance(value.get("features"), dict)
-            or not isinstance(value.get("components"), dict)
-            or not isinstance(value.get("tools"), dict)
-            or not isinstance(value.get("activation"), dict)):
-        return None
-    if value["context"] != context:
-        return None
-    if deps is not None and value["environment"] != _probe_env(deps):
-        return None
-    return value
-
-
-def write_status(app, value):
-    context = value.get("context") if isinstance(value, dict) else None
-    path = status_path(app, context)
-    if path is None:
-        raise OSError("validation status has no context")
-    _atomic_write(path, value)
-
-
-def _config_digest(app, config):
-    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
-
-
-def _activation(catalog, config):
-    return {
-        "features": {identifier: bool((config.get("features") or {}).get(identifier, True))
-                     for identifier in catalog.features},
-        "components": {
-            identifier: {role: bool(((config.get("languages") or {}).get(identifier) or {})
-                                    .get(role, True))
-                         for role in language.get("components", {})}
-            for identifier, language in catalog.languages.items()
-        },
-        "providers": dict((config.get("dependencies") or {}).get("providers") or {}),
-    }
-
-
-def _context(config_digest, platform, environment, targets, command=None, approved=None):
-    value = {"config": config_digest, "platform": platform,
-             "command": command, "environment": environment,
-             "targets": dict(sorted(targets.items())),
-             "execution": dict(sorted((approved or {}).items()))}
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
-
-
-def runtime_core(catalog, command):
-    core = set(catalog.core)
-    if command in ("editor", "browse"):
-        core &= EDITOR_CORE
-    return core
-
-
-def command_tools(catalog, config, platform, command):
-    required = catalog.runtime_tools(config, platform)
-    if command in RUNTIME_COMMANDS:
-        required = (required - set(catalog.core)) | runtime_core(catalog, command)
-    return required
-
-
-def _serialized_alternative(value):
-    if not value:
-        return None
-    return {key: str(item) if isinstance(item, Path) else item
-            for key, item in value.items()}
-
-
-def _unavailable(app, decision):
-    base = decision.get("result") or {}
-    return {
-        "ok": False,
-        "version": base.get("version", "unavailable"),
-        "target": None,
-        "provider": decision["provider"],
-        "status": decision["status"],
-        "error": decision["error"],
-        "alternative": _serialized_alternative(decision.get("alternative")),
-        "cached": bool(base.get("cached")),
-        "unverified": bool(base.get("unverified")),
-        "invalid_private": bool(base.get("invalid_private")),
-    }
-
-
-def _bound_result(app, decision, *, require_binding, aliases=None, deps=None):
-    """Check the applied binding for a resolver decision without re-probing."""
-    target = decision["target"]
-    ok, applied, error = binding_state(
-        deps, decision["name"], target, aliases=aliases, primary=aliases is None)
-    usable = ok or not require_binding
-    base = decision.get("result") or {}
-    return {
-        "ok": bool(usable and decision["status"] == "compatible"),
-        "version": base.get("version", "unavailable"),
-        "target": str(target),
-        "provider": decision["provider"],
-        "status": ("available" if ok else
-                   ("activation" if require_binding else decision["status"])),
-        "error": "" if ok or not require_binding else error,
-        "binding": applied,
-        "binding_ok": ok,
-        "binding_error": error,
-        "alternative": _serialized_alternative(decision.get("alternative")),
-        "cached": bool(base.get("cached")),
-    }
-
-
-def evaluate(app, config, *, command=None, recheck=False,
-             platform=None, names=None, require_binding=True, deps=None):
-    """Evaluate one configuration through the authoritative resolver."""
-    import renorm_config
-    import renorm_deps
-
-    catalog = renorm_config.Catalog(app.ROOT)
-    platform = platform or ("darwin" if app.host.DARWIN else "linux")
-    deps = deps or renorm_deps.Dependencies(app)
-    required = command_tools(catalog, config, platform, command)
-    ordinary = {name for name in required if name in deps.names}
-    mason_names = {name for name in required if name in deps.mason}
-    ordinary |= {runtime for name in mason_names
-                 for runtime in deps.mason[name].get("runtime", ())
-                 if runtime in deps.names}
-    if names is not None:
-        ordinary &= set(names)
-        mason_names &= set(names)
-        ordinary |= {runtime for name in mason_names
-                     for runtime in deps.mason[name].get("runtime", ())
-                     if runtime in deps.names}
-    config_digest = _config_digest(app, config)
-    environment = _probe_env(deps)
-    results, targets, approved, reasons = {}, {}, {}, {}
-
-    for name in sorted(ordinary):
-        decision = deps.resolve(name, config, recheck=recheck)
-        if decision["status"] != "compatible":
-            results[name] = _unavailable(app, decision)
-            reasons[name] = decision["error"]
-            continue
-        result = _bound_result(app, decision, require_binding=require_binding, deps=deps)
-        results[name] = result
-        targets[name] = str(decision["target"])
-        if result["binding_ok"]:
-            approved[name] = str(decision["target"])
-        elif not result["ok"]:
-            reasons[name] = result["error"]
-
-    for name in sorted(mason_names):
-        decision = deps.resolve(name, config, recheck=recheck)
-        if decision["status"] != "compatible":
-            results[name] = _unavailable(app, decision)
-            reasons[name] = decision["error"]
-            continue
-        target = decision["target"]
-        aliases = renorm_deps.mason_wrapper_aliases(
-            deps, {name: deps.encode(target)}, deps.app.RUNTIME_DATA)
-        result = _bound_result(app, decision, require_binding=require_binding,
-                               aliases=aliases, deps=deps)
-        results[name] = result
-        targets[name] = str(target)
-        if result["binding_ok"]:
-            approved[name] = str(target)
-        elif not result["ok"]:
-            reasons[name] = result["error"]
-
-    for name in sorted(mason_names):
-        result = results.get(name) or {}
-        if not result.get("ok"):
-            continue
-        missing = [item for item in deps.mason[name].get("runtime", ())
-                   if not (results.get(item) or {}).get("ok")]
-        if missing:
-            error = "Mason runtime prerequisite is unavailable: " + ", ".join(missing)
-            results[name] = dict(result, ok=False, status="incompatible", error=error)
-            reasons[name] = error
-            approved.pop(name, None)
-
-    if _probe_env(deps) != environment:
-        raise RuntimeError("Environment changed during validation; retry")
-    expected = {name: target for name, target in targets.items()}
-    expected.update({name: target for name, target in approved.items()})
-    for name, target in sorted(expected.items()):
-        try:
-            current = deps.resolve(name, config, recheck=False)
-        except (OSError, RuntimeError):
-            raise RuntimeError("Dependency targets changed during validation; retry")
-        if current["target"] is None or str(current["target"]) != target:
-            raise RuntimeError("Dependency targets changed during validation; retry")
-        if name not in approved:
-            continue
-        ok, _path, _error = binding_state(
-            deps, name, current["target"],
-            aliases=(renorm_deps.mason_wrapper_aliases(
-                deps, {name: deps.encode(current["target"])}, deps.app.RUNTIME_DATA)
-                if name in deps.mason else None),
-            primary=name not in deps.mason)
-        if not ok:
-            raise RuntimeError("Execution binding changed during validation; retry")
-
-    core = runtime_core(catalog, command) & set(results)
-    core_errors = [f"{name}: {results[name]['error']}" for name in sorted(core)
-                   if not results[name]["ok"]]
-    features, components, unavailable = feature_status(catalog, config, results, platform)
-    context = _context(config_digest, platform, environment, targets, command, approved)
-    return {
-        "version": STATUS_VERSION,
-        "revision": PROBE_REVISION,
-        "generated": time.time(),
-        "config": config_digest,
-        "context": context,
-        "environment": environment,
-        "targets": targets,
-        "approved": approved,
-        "reasons": reasons,
-        "platform": platform,
-        "command": command,
-        "status": "error" if core_errors else "ok",
-        "core_errors": core_errors,
-        "unavailable": unavailable,
-        "features": features,
-        "components": components,
-        "tools": results,
-        "activation": _activation(catalog, config),
-    }
-
-
-def validate_startup(app, config=None, *, command=None, recheck=False,
-                     platform=None, names=None, require_binding=True):
-    """Return the single global execution plan, generating it only when idle."""
-    import renorm_deps
-    import renorm_plan
-    renorm_deps.require_current_schema(app)
-    return renorm_plan.ensure(app, command=command, recheck=recheck)
-
-
-def unavailable_reason(catalog, config, status, name):
-    """Return the concrete failure reason for one unavailable tool."""
-    result = (status.get("tools") or {}).get(name) or {}
-    if result.get("error"):
-        return result["error"]
-    alternative = result.get("alternative")
-    if alternative and alternative.get("ok") and not alternative.get("unverified"):
-        return (f"{name}: the configured provider is unavailable; "
-                f"{alternative['source'].title()} is compatible — switch in Manager")
-    decision = result.get("status")
-    if decision == "not-checked":
-        return f"{name}: compatibility has not been checked; recheck in Manager"
-    if decision == "uninstalled":
-        return f"{name}: not installed"
-    return f"{name}: unavailable"
-
-
-def unavailable_lines(catalog, config, status):
-    """Return concise Catalog-derived lines for unavailable enabled features."""
-    lines = []
-    results = status.get("tools") or {}
-    for item in status.get("unavailable") or []:
-        if item.startswith("feature."):
-            identifier = item.split(".", 1)[1]
-            feature = catalog.features.get(identifier)
-            if not feature:
-                continue
-            reasons = [unavailable_reason(catalog, config, status, tool)
-                       for tool in feature.get("tools", [])
-                       if not (results.get(tool) or {}).get("ok")]
-            for required in feature.get("requires", []):
-                if (config.get("features") or {}).get(required, True) is not True:
-                    reasons.append(f"{catalog.features.get(required, {}).get('name', required)} is Off")
-                elif status.get("features", {}).get(required) is not True:
-                    reasons.append(f"{catalog.features.get(required, {}).get('name', required)} is unavailable")
-            lines.append(feature["name"] + (": " + "; ".join(reasons) if reasons else ""))
-        else:
-            language, _, role = item.partition(".")
-            info = catalog.languages.get(language) or {}
-            tools = (info.get("components") or {}).get(role, [])
-            reasons = [unavailable_reason(catalog, config, status, tool)
-                       for tool in tools if not (results.get(tool) or {}).get("ok")]
-            lines.append(f"{info.get('name', language)} {role.upper()}"
-                         + (": " + "; ".join(reasons) if reasons else ""))
-    return lines
-
-
-def _tool_startup_concern(catalog, status, name, seen):
-    results = status.get("tools") or {}
-    result = results.get(name)
-    if not result or result.get("ok"):
-        return False
-    if result.get("invalid_private"):
-        return True
-    if result.get("binding_ok") is False or result.get("binding_error"):
-        return True
-    decision = result.get("status")
-    if decision == "activation":
-        return True
-    if decision == "incompatible":
-        info = (getattr(catalog, "mason", {}) or {}).get(name)
-        if info and result.get("target") and result.get("binding_ok") is not False:
-            runtime = info.get("runtime") or ()
-            if runtime:
-                if name in seen:
-                    return False
-                missing = [tool for tool in runtime
-                           if not (results.get(tool) or {}).get("ok")]
-                if missing:
-                    return any(_tool_startup_concern(
-                        catalog, status, tool, seen | {name}) for tool in missing)
-        return True
-    # Uninstalled and ordinary incomplete/not-checked optional dependencies are
-    # normal at startup. Invalid Private and binding states were handled above.
-    return False
-
-
-def _startup_item_reportable(catalog, config, status, item, seen=None):
-    seen = set(seen or ())
-    if item in seen:
-        return False
-    seen.add(item)
-    if item.startswith("feature."):
-        identifier = item.split(".", 1)[1]
-        feature = catalog.features.get(identifier)
-        if not feature or (config.get("features") or {}).get(identifier, True) is not True:
-            return False
-        if any(_tool_startup_concern(catalog, status, tool, set())
-               for tool in feature.get("tools", [])):
-            return True
-        return any(_startup_item_reportable(
-            catalog, config, status, "feature." + required, seen)
-            for required in feature.get("requires", []))
-    language, _, role = item.partition(".")
-    info = catalog.languages.get(language) or {}
-    values = (config.get("languages") or {}).get(language) or {}
-    if not info or values.get(role, True) is not True:
-        return False
-    tools = (info.get("components") or {}).get(role, [])
-    if any(_tool_startup_concern(catalog, status, tool, set()) for tool in tools):
-        return True
-    return any(_startup_item_reportable(
-        catalog, config, status, f"{language}.{required}", seen)
-        for required in catalog.component_requires(language, role))
-
-
-def startup_unavailable_items(catalog, config, status):
-    """Return only actionable unavailable items for startup and Overview."""
-    return [
-        item for item in status.get("unavailable") or []
-        if _startup_item_reportable(catalog, config, status, item)
-    ]
-
-
-def startup_unavailable_lines(catalog, config, status):
-    """Return only actionable unavailable items for automatic startup output."""
-    filtered = {
-        **status,
-        "unavailable": startup_unavailable_items(catalog, config, status),
-    }
-    return unavailable_lines(catalog, config, filtered)
-
-
-def unavailable_summary(catalog, config, status):
-    lines = startup_unavailable_lines(catalog, config, status)
-    if not lines:
-        return ""
-    return ("Unavailable now: " + "; ".join(lines)
-            + ". Install or enable them in RenormTerm Manager (renorm manage).")
