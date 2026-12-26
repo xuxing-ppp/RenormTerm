@@ -282,10 +282,12 @@ failed refresh keeps the previous valid rendering.
 
 With a compatible TermPDF build that advertises `--control-socket`, live Typst
 preview supports bidirectional source/PDF navigation. Use `p j` or left-click
-source text to move the PDF to the current source position. Click rendered PDF
-text or press `s` in TermPDF to move the source to that position. Both
-directions keep keyboard focus in the pane where the request started; reverse
-navigation does not move the PDF viewport, zoom or native cursor. Synchronization
+source text to move the PDF to the current source position without changing
+pane focus. Click rendered PDF text or press `s` in TermPDF to jump back to
+the source. A successful jump focuses the editor and highlights the mapped
+text for one second. When Tinymist returns only a point, the highlight covers
+the character at the cursor and up to three characters on either side.
+The PDF viewport, zoom and native cursor stay unchanged. Synchronization
 pauses while the PDF is fullscreen or the editor is hidden and resumes in the
 normal split layout. Without control-socket support, ordinary PDF viewing
 remains available and synchronization reports that it is unavailable.

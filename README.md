@@ -145,7 +145,8 @@ synchronization:
 - **Source → PDF:** Click source text or use `Ctrl-r p j`.
 - **PDF → Source:** Click rendered PDF text or press `s` in the viewer.
 
-Both directions preserve keyboard focus in the originating pane.
+Source-to-PDF navigation keeps keyboard focus in the editor. A successful
+PDF-to-source jump focuses the editor and briefly highlights the source text.
 
 Markdown preview is part of the core workspace. Other viewers and document
 conversion require the corresponding optional packages. See

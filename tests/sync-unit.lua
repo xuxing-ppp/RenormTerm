@@ -33,7 +33,8 @@ local previous = {
   new_pipe = vim.uv.new_pipe, stat = vim.uv.fs_stat, send = vim.fn.chansend,
   executable = features.executable, system = vim.system,
   sockets = vim.env.RENORM_SOCKETS, jobstop = vim.fn.jobstop,
-  get_client = original,
+  get_client = original, pane = vim.env.ZELLIJ_PANE_ID,
+  entry = vim.env.RENORM_ENTRY, workspace = vim.env.RENORM_WORKSPACE,
 }
 local function restore_mocks()
   vim.schedule, vim.defer_fn, vim.api.nvim_echo = previous.schedule, previous.defer, previous.echo
@@ -42,6 +43,8 @@ local function restore_mocks()
     previous.executable, previous.system, previous.sockets
   vim.fn.jobstop = previous.jobstop
   vim.lsp.get_client_by_id = previous.get_client
+  vim.env.ZELLIJ_PANE_ID, vim.env.RENORM_ENTRY, vim.env.RENORM_WORKSPACE =
+    previous.pane, previous.entry, previous.workspace
 end
 local function exercise_requests()
   local schedules, deadlines, requests, writes, mappings = {}, {}, {}, {}, {}
@@ -64,7 +67,15 @@ local function exercise_requests()
   features.executable = function(name)
     if name == "termpdf" then return "/fixture/termpdf" end
   end
-  vim.system = function()
+  local focused, transfers = "terminal_2", 0
+  vim.env.ZELLIJ_PANE_ID, vim.env.RENORM_ENTRY, vim.env.RENORM_WORKSPACE = "42", "fixture", "test"
+  vim.system = function(argv)
+    if argv[#argv] == "list-clients" then
+      return { wait = function() return { code = 0, stdout = "7 " .. focused .. "\n" } end }
+    elseif vim.tbl_contains(argv, "renorm-focus-pane") then
+      assert(argv[#argv] == "42" and vim.tbl_contains(argv, "client=7"))
+      transfers = transfers + 1
+    end
     return { wait = function() return { code = 0, stdout = "--control-socket" } end }
   end
   vim.uv.fs_stat = function(path)
@@ -85,7 +96,7 @@ local function exercise_requests()
   local setup = function(path, id)
     local current = {
       key = path, path = path, realpath = path, realroot = vim.fs.dirname(path),
-      order = id, backend = "watch", source = vim.fn.bufadd(path),
+      pane = "terminal_" .. id, order = id, backend = "watch", source = vim.fn.bufadd(path),
       revision = 1, exported_revision = 1, pdf_digest = "pdf",
     }
     sync.prepare(current)
@@ -141,12 +152,14 @@ local function exercise_requests()
     { client_id = 1 })
   click(b)
   source(b, 1)
+  assert(transfers == 1, "a successful jump to an empty line did not focus the editor")
   table.remove(schedules, #schedules)()
   assert(vim.api.nvim_win_get_cursor(0)[1] == 2, "a superseded callback moved the cursor")
   source(a, 3)
   assert(vim.api.nvim_win_get_cursor(0)[1] == 2, "wrong client moved the cursor")
   source(b, 2)
   assert(vim.api.nvim_win_get_cursor(0)[1] == 3, "a previous result consumed the latest context")
+  assert(transfers == 1, "a duplicate or superseded response reclaimed focus")
   event(b, { event = "stale" })
 
   sync.jump(path)
@@ -192,6 +205,7 @@ local function exercise_requests()
   source(a, 3)
   assert(vim.api.nvim_win_get_cursor(0)[1] == 3, "outdated reverse mapping moved the cursor")
 
+  assert(transfers == 1, "forward or stale navigation changed focus")
   a.pdf_digest = "new"
   event(a, { event = "reload", generation = "new" })
   sync.jump(path)
@@ -311,6 +325,51 @@ local function exercise_requests()
   local interrupted = { sync = { forward = { generation = "pdf" } } }
   sync.export_failed(interrupted, "broken")
   assert(not interrupted.sync.forward)
+
+  local unicode = fixture .. "-unicode.typ"
+  vim.fn.writefile({ "a中😀é文字测试xyz", "tail" }, unicode)
+  local u = setup(unicode, 30)
+  state(u, "pdf", 400)
+  focused = u.pane
+  local function selection(start, finish)
+    vim.lsp.handlers["window/showDocument"](nil, { uri = vim.uri_from_fname(unicode),
+      selection = { start = start, ["end"] = finish } }, { client_id = 30 })
+    table.remove(schedules, #schedules)()
+  end
+  local function marks()
+    return vim.api.nvim_buf_get_extmarks(u.source, vim.api.nvim_get_namespaces().renormterm_sync_source,
+      0, -1, { details = true })
+  end
+  local count = transfers
+  click(u)
+  selection({ 2, 0 })
+  selection({ 0, 15 })
+  assert(transfers == count, "invalid coordinates changed focus")
+  local pos = { line = 0, character = 5 }
+  selection(pos, pos)
+  assert(transfers == count + 1 and vim.api.nvim_win_get_cursor(0)[2] == #"a中😀é")
+  local mark = marks()[1]
+  assert(mark[3] == #"a" and mark[4].end_col == #"a中😀é文字测试" and mark[4].end_row == 0)
+  assert(mark[4].hl_group == "RenormSyncSourceLine" and not mark[4].line_hl_group)
+  local old = deadlines[#deadlines]
+  assert(old.ms == 1000)
+  click(u)
+  selection({ 0, 2 }, { 0, 3 })
+  old.callback()
+  mark = marks()[1]
+  assert(#marks() == 1 and mark[3] == #"a中" and mark[4].end_col == #"a中😀")
+  click(u)
+  selection(pos, { 1, 2 })
+  mark = marks()[1]
+  assert(mark[3] == #"a中😀é" and mark[4].end_row == 1 and mark[4].end_col == 2)
+  focused = "terminal_99"
+  click(u)
+  selection({ 1, 3 }, { 1, 1 })
+  assert(transfers == count + 3, "navigation stole focus from another pane")
+  mark = marks()[1]
+  assert(mark[3] == 0 and mark[4].end_col == 4)
+  deadlines[#deadlines].callback()
+  assert(#marks() == 0)
 
   -- Close the failed preview, then establish independent state for a reopened one.
   a.closed = true

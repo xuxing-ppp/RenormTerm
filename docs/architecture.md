@@ -442,8 +442,11 @@ Forward requests wait for the current edit to export, then require the source
 revision and PDF digest to match the TermPDF generation before navigation.
 Reverse requests require the same generation, update the source buffer, cursor
 and visible position, and send only a non-navigating `highlight` at the
-original PDF point. Both directions preserve the initiating pane's keyboard
-focus. Reverse mapping proceeds even if the viewer is still acknowledging a
+original PDF point. Forward navigation preserves pane focus. After a successful
+reverse jump, Neovim selects the source window and requests editor focus once
+for a client still on the originating preview pane. A nonempty source range
+determines the highlight. Point mappings use a short span on the same line.
+Reverse mapping proceeds even if the viewer is still acknowledging a
 previous command. In that case the optional click indicator is skipped.
 New input replaces the current mapping context without waiting for a result.
 TermPDF receives one navigation command at a time. While it is busy, only

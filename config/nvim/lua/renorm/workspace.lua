@@ -140,6 +140,18 @@ local function send(name, client, pane)
   if argv then return vim.system(argv, { text = true }):wait(1000) end
 end
 
+-- A late preview response must never redirect a client that has moved on.
+-- Explicit focus commands below also support detached and single-client fallback.
+function M.focus_editor_from(pane)
+  if not vim.env.ZELLIJ_PANE_ID then return end
+  for _, entry in ipairs(clients()) do
+    if entry.pane == pane then
+      send("renorm-focus-pane", entry.id, editor_pane())
+      return
+    end
+  end
+end
+
 function M.focus(id, from)
   local target = M.pane(id)
   if target == false then return false end
