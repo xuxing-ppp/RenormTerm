@@ -1170,7 +1170,10 @@ def _doctor(context, full, validation=None, plan=None):
     if host.DARWIN:
         print("Python:", sys.executable)
     print(f"TERM: {os.environ.get('TERM', 'unset')}")
-    mason_expected = bool(mason_names)
+    mason_expected = any(
+        (tools.get(name) or {}).get("available")
+        and (tools.get(name) or {}).get("provider") == "private"
+        for name in mason_names)
     print("Registered source revision:",
           (manifest().get("revision") or "unrecorded") if deployment["registered"] else "unrecorded")
     for name in ("lazy", "site") + (("mason",) if mason_expected else ()):
