@@ -3968,7 +3968,7 @@ def _plan_probe(case):
                     patch.object(renorm_deps.Dependencies, "resolve", autospec=True,
                                  side_effect=resolve) as resolver:
                 plan = renorm_plan.ensure(app)
-                assert resolver.call_count == len(catalog.tool_names())
+                assert resolver.call_count == len(renorm_deps.platform_tools(catalog.tool_names()))
             assert renorm_plan.load_plan(app) == plan
             before = renorm_plan.plan_path(app).read_bytes()
             with patch.object(renorm_activity, "activity", return_value=active), \
