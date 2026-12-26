@@ -100,7 +100,8 @@ function M.setup()
     if cmd then
       local current = vim.lsp.config[server] or {}
       local arguments = type(current.cmd) == "table" and current.cmd or {}
-      vim.lsp.config(server, { cmd = vim.list_extend({ cmd }, vim.list_slice(arguments, 2)) })
+      local extra = server == "jsonls" and { "--stdio" } or vim.list_slice(arguments, 2)
+      vim.lsp.config(server, { cmd = vim.list_extend({ cmd }, extra) })
       enabled[#enabled + 1] = server
     end
   end
