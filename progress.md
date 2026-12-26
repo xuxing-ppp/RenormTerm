@@ -1,6 +1,6 @@
 # RenormTerm 重构进度
 
-最后更新：2026-12-26（先独立修复步骤 12 遗留的两个 Clean 问题 `853d474`；随后按用户授权在本 Session 依次执行步骤 13、14，分别验收、提交和推送，各步骤保留独立完成条件与 checkpoint。步骤 13 已完成（`bcab7a6`、`612156a`、进度 `4d07fd9`）；步骤 14 Manager 安装操作交互已完成并通过 macOS 与 Ubuntu 定向/真实交互验收：实现提交 `c03ac20`、升级新增 Core 披露测试 `d09d438`；不部署、不合并、不进入步骤 15）
+最后更新：2026-12-26（最终验收前发现的三个 Manager 问题已修复并完成 macOS/Ubuntu 定向验收，实现提交 `f2575d7`：Upgrade 共享执行路径补充格式兼容预检、配置草稿改用编辑开始时 snapshot 并拒绝其他 Manager 抢先保存后的审核/提交、Manager 升级成功后清理临时资源并直接退出提示重开；未部署、未合并、未进入步骤 15，等待人工审核）
 
 ## 当前状态
 
@@ -23,6 +23,7 @@
 - **步骤 12 遗留 Clean 修正 — 完成（2026-12-26，独立提交 `853d474`）。** `_quarantine()` 不再直接 `Path.rename()`，改为复用 `_open_clean_directory()` 以 `O_NOFOLLOW` 打开父目录并通过 `dir_fd` 检查目标/隔离名后 `os.rename`，符号链接父目录被拒绝且外部文件不移动；`clean()` 使用 `locked(..., recover=False)` 在维护锁内先执行活动/未知检查，确认空闲后才恢复安装事务与 Clean journal；Manager `apply_request` 的 Clean 同样延后恢复；`apply_clean`/`clean` 共用 `_require_clean_idle()` 与 `_apply_clean_idle()` 消除重复活动检查。新增 `tests/clean.py` 两条回归（活动时 journal/安装恢复不执行且文件不变、符号链接父目录隔离不移动外部文件），`tests/refactor_contracts.py` 的 Clean 契约探针纳入新用例；`tests/clean.py` 10/10 通过，必需契约 98/98 通过。按用户要求未重复步骤 12 完整验收或 Ubuntu 验收，也未单独验证旧提交上的红灯（代码审查确认旧实现会恢复 journal/移动外部文件）。
 - **步骤 13：独立入口、查看和配置 — 完成（2026-12-26，等待人工审核）。** 实现提交 `bcab7a6`（测试平台无关修正 `612156a`）。Manager 唯一入口为独立终端 `renorm manage`，删除 `--direct`、Space `m`/featured 快捷键、`_manager`/`_manager-open`、Manager pane/聚焦/关闭/恢复/当前工作区查询、pane 记录/会话/实例锁、工作区主题/验证状态依赖及旧 5000+ 行 UI 重算逻辑；Settings 保留自身独立 pane 实现。新 `renorm_manager.py` 提供服务：`overview()` 只用实际验证的 resolver 事实派生 Overview 切换提醒（仅当前 Provider 不可用且另一个实际兼容时提醒，双方可用/均不可用/另一未验证均不提醒），`config_plan()`/`apply_config_plan()` 保存完整配置快照/摘要并派生 Provider 目标警告（Core 红色 error、Optional 黄色 warning、均不可用仍说明目标、确认后可只保存配置），`status_report`/`availability`/`inventory` 给 UI 展示真实兼容性与功能可用性，所有 Manager 只读探测使用 ephemeral 探测不写验证缓存；`renorm_manager_ui.py` 重写为仅呈现/交互：Overview、Features（特性/语言/组件独立开关）、Packages（搜索整簇编辑、Provider 暂存、详情/Python 选择）、Maintenance 部署与事务证据，保留 `a` 审核应用与 `r` 刷新，无任何工作区/实例依赖。`renorm_maintenance.status/inventory` 增加可选 `probe=True` 供 Manager 使用实际验证（默认行为不变）。`tests/manager.py` 重写为 13 个服务/并发/真实 PTY 用例（双 Manager 同开暂存与共同锁并发提交仅一成功另一 `ConfigChanged` re-review、四类 Overview 提醒矩阵、三类 Provider 审核警告及确认保存、无 Core 且显式 Python 失效时经维护替代真实 curses 打开退出、快捷键/pane 面删除、Unicode 搜索簇删除）；删除旧 `tests/manager-zellij.py`；`tests/refactor_contracts.py` 启用步骤 13 并给 7 条 WARN + `LOCK-MANAGER-SAME-PROTOCOL` + `ACT-MANAGER-NOT-ACTIVE` 增加可执行探针，必需契约 107/107。macOS 定向 10 套件 10/10（manager 13、configuration-v3 12、execution-plan 7、private-maintenance 13、clean 10、activity 19、project-unit 103、settings 35、python-runtime 23、unicode-display 15，共 250 无 skip）及本地文档/快捷键一致检查；Ubuntu 定向 `tests/manager.py` 13/13、契约 107/107、project-unit 103、settings 35、unicode-display 15、configuration-v3 12 通过，正式路径快照 25763 项 diff 为空。修正 `tests/python-runtime.py` 既有用例在 active 时重复设置相同 `auto` 与 no-op 契约矛盾，改为 active 下切换到显式解释器验证阻止；未新增安装操作（留步骤 14），未部署、未合并、未进入步骤 15。
 - **步骤 14：Manager 安装操作交互 — 完成（2026-12-26，等待人工审核）。** 实现提交 `c03ac20`（升级新增 Core 披露测试 `d09d438`）。Manager 新增完整审核/执行/结果流：Packages 详情按共享 `renorm_private.health` 事实由 `renorm_manager.package_operation_actions()` 列出 Install Private/Repair/Uninstall Private，绝不把 UI 健康判断作为规划来源；Clean Up 展示 `plan_clean` 计划、默认只选可弃置资源、无记录残留需显式选择；Application Upgrade 接受本地 `.tar.gz` + `.sha256`、release version 或空目标（最新稳定官方 release），由 `renorm_managed.extract_upgrade_archive()` 严格校验归档成员/权限/摘要（拒绝 `..`/反斜杠/重复/非规范路径）并校验 sidecar，官方下载用标准库 `urllib`（不要求 curl），临时验证源仅保留审核会话并在取消/失败/刷新/退出时清理；`prepare_upgrade()` 生成与 CLI 相同的 `plan_upgrade` 计划、`plan_fingerprint` 和 `format_plan`/`operation_review_lines` 展示。`build_operation_plan`/`plan_digest`/`apply_operation` 支持 upgrade，`apply_request` 在共同维护锁内重算并在 `upgrade_locked(..., expected=...)` 比较审核摘要，超过确认时拒绝；`upgrade_locked` 原有 CLI 行为和事务不变。UI 审核页显示完整共享计划（含 Additional Installations 的每项名称/版本/来源/类型/原因/链，未被折叠或隐藏），确认经 `_manager-run` 子进程执行；结果/失败页面从真实配置/记录重载，失败不保留乐观结果。`tests/manager.py` 增至 18 用例（共享计划与 CLI 文本一致、额外安装可见、审核后新增额外项旧确认失效、共享健康动作、真实 Clean 审核移除与缓存刷新、失败回到真实记录）；`tests/upgrade.py` 增至 17 用例（Manager 归档校验/升级审核漂移拒绝/共享事务提交、升级新增 Private Core 在主要审核内容列为额外安装）；`tests/refactor_contracts.py` 启用步骤 14 并给 `EXTRA-SAME-SHARED-PLAN-DATA`、`EXTRA-RECONFIRM-AFTER-CHANGE` 增加探针，必需契约 109/109。macOS 12 套件 12/12（Ran 286，无 skip/failure/error/timeout）及契约 109/109；Ubuntu 12 套件 12/12（activity skip 1 既有平台项、upgrade 复跑 17/17）、契约 109/109，另以真实 tmux 隔离终端/curses 完成无 Core 启动→Packages 搜索打开 Pyright 详情（Install Private 可见）→Clean Up→Application Upgrade 四步交互，并以两个独立子进程真实竞争共同锁提交（恰一个 `OK`，另一个 `ConfigChanged` 重新审核）；正式路径快照 25763 行 diff 为空。未部署、未合并、未进入步骤 15。
+- **最终验收前 Manager 三项修复 — 完成（2026-12-26，等待人工审核）。** 实现提交 `f2575d7`。1) `upgrade_locked()` 与 Manager `upgrade_source_metadata()` 均调用既有 `check_artifact_compatibility(source)`，CLI `upgrade_artifact()` 原预检保留；Manager 审核准备、计划构建、提交及共享执行路径都在目标代码执行/持久修改前拒绝不兼容格式，不复制检查逻辑、不改变格式政策。2) `ManagerUI` 加载/重载配置时保存原始 `base_snapshot`，审核调用 `config_plan(..., base_snapshot=...)` 从该 snapshot 解析基准与摘要（不重读磁盘 `load`）；若磁盘 snapshot 已变则 `config_plan` 抛既有 `ConfigChanged`，审核被拒绝并保持草稿/冲突提示；提交仍由 `apply_config_plan` 在维护锁内比较 `base` 摘要拒绝旧草稿；`CONFIG_CHANGED` 不再静默重载覆盖草稿。3) Manager 升级成功后 `_apply_review` 只清理临时源、设置退出标记，不 `_invalidate()`/不 `_reload_config()`/不热切换；事件循环直接退出，`run()` 在 curses 结束后打印“Application upgraded successfully. Reopen RenormTerm Manager to continue.”并返回 0；升级失败仍走既有失败页面、重新加载真实记录与错误处理。新增回归：`tests/manager.py` 两项（真实双 Manager A 保存后 B 点击审核被拒且旧草稿 `ConfigChanged`、加载 snapshot 不重读磁盘；升级成功退出/临时清理/无热切换，升级失败保留错误页）及更名覆盖并发/退出共 21 用例；`tests/upgrade.py` 新增 Manager 升级格式预检（准备/计划/提交/共享 `upgrade_locked` 均在任何持久写入前拒绝）共 18 用例；macOS 8 套件 8/8（Ran 203）与契约 109/109；Ubuntu 4 套件 4/4（manager 21、upgrade 18、configuration-v3 12、execution-plan 7，共 58 Ran）与契约 109/109、正式路径快照 25763 行 diff 为空。未部署、未合并、未进入步骤 15。
 - 根目录 `plan.md`、`stages.md`、`progress.md` 与步骤 1 的四个测试文件继续受 Git 追踪；步骤 4 新增/修改的代码、测试、`scripts/release-files.txt`、`docs/development.md` 与三份文档一起提交。没有暂时停用的产品功能；步骤 1 历史基线文件保持原样，`BASE-DISPLAY-GOLDEN` 按步骤 2 已确认的旧实现缺陷修正叠加层验证。
 - 其余较早的基线、测试设施和正式环境核对记录保留在下方作为历史记录。
 
@@ -715,6 +716,31 @@ cd ~/Projects/RenormTerm
 - Manager Upgrade 下载官方最新版本依赖网络可达 GitHub Release；离线/本地验收使用带 `.sha256` sidecar 的归档，按已有共享升级事务处理。未重新运行历史 `distribution`/`maintenance` 已废止夹具与完整双平台最终矩阵；不宣称步骤 15 完成。未部署、未合并分支、未进入步骤 15。
 
 
+## 最终验收前 Manager 三项修复（macOS 与 Ubuntu 定向验收完成）
+
+### 修复范围（提交 `f2575d7`）
+
+- **Upgrade 格式兼容检查**：唯一检查实现仍是 `renorm_managed.check_artifact_compatibility()`。CLI `upgrade_artifact()` 原有预检保留；共享执行入口 `upgrade_locked()` 开头调用同一函数（因此 CLI 与 Manager 直接执行路径都覆盖）；Manager `upgrade_source_metadata()` 在读取/验证目标元数据后、`plan_upgrade` 前调用同一函数，覆盖审核准备、`build_operation_plan` 与 `apply_request`，拒绝发生在任何持久状态写入之前。没有复制检查逻辑，也没有改变格式版本/兼容政策。
+- **配置草稿并发覆盖**：`ManagerUI._load_initial_config()` 将读取配置时的 `renorm_config.snapshot(app)` 保存为 `base_snapshot`；`renorm_manager.config_plan(app, config, *, base_snapshot=...)` 在传入时从该 snapshot 读取基准配置并计算 `base` 摘要，同时比较当前磁盘 snapshot（只用于冲突检测）；不一致抛出现有 `ConfigChanged`，审核不会重新基于新磁盘配置生成计划。`ManagerUI._config_plan()` 缓存键包含 snapshot 摘要并传递 `base_snapshot`；`_start_config_review` 捕获 `ConfigChanged` 后保持草稿、设置 `config_conflict` 与“press r to reload”提示、不进入审核。提交仍走现有 `apply_config_plan` 维护锁内 `snapshot_digest(current) != expected_base` 检查；`CONFIG_CHANGED` 分支不再静默调用 `_reload_config()` 覆盖草稿。
+- **Manager 升级后退出**：`_apply_review()` 识别 `request.kind == "upgrade"`；`_run_plan` 返回 0 时清理升级临时目录、清除 review、设置 `_exit_after_upgrade` 并立即返回，不调用 `_invalidate()` 或 `_reload_config()`，不显示旧进程结果页或热切换。`_main` 事件循环在看到退出标记后结束；`run()` 恢复信号/清理临时资源并在 curses 结束后向标准输出打印 `Application upgraded successfully. Reopen RenormTerm Manager to continue.`、返回 0。升级失败（非零/PlanChanged）沿用原有操作失败/重审处理与真实记录重载。
+- **文档与测试**：`docs/user-guide.md` 补充草稿 snapshot/ConfigChanged、Upgrade 格式预检与成功后退出说明；新增 `tests/manager.py::test_config_plan_uses_edit_snapshot_and_rejects_other_manager_review`、`test_manager_exits_after_successful_upgrade_and_cleans_temporary_resources`、`test_manager_upgrade_failure_keeps_existing_error_page`；`tests/upgrade.py::test_manager_upgrade_format_preflight_rejects_before_any_persistent_change`。
+
+### macOS 定向验收（2026-12-26，隔离 uv CPython 3.12.16 + `-B`）
+
+- `tests/refactor_baseline.py --timeout 300 --suite manager --suite upgrade --suite configuration-v3 --suite execution-plan --suite activity --suite project-unit --suite clean --suite private-maintenance`：**8/8 passed，Ran 203**（manager 21、upgrade 18、configuration-v3 12、execution-plan 7、activity 19、project-unit 103、clean 10、private-maintenance 13），无 skip/failure/error/timeout。
+- `tests/refactor_contracts.py`：exit 0，`OK: 109 required contract(s) passed at steps [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]`。报告目录 `/private/var/folders/y8/sj9jd5kx2794m0gb16_0h1740000gn/T/opencode/rt-manager-fixes-mac/`。
+
+### Ubuntu 定向验收（2026-12-26，实际执行，报告 `/var/tmp/rt-manager-fixes-ubuntu.eLqjJR/`）
+
+- `ssh xx-ubuntu` 在 `~/Projects/RenormTerm` 快进到 `f2575d7`；Ubuntu 26.04.1 LTS / Linux 7.0.0-56-generic x86_64，`/usr/bin/python3` 3.14.4；使用隔离临时 HOME/XDG/TMPDIR，未修改正式安装/用户数据，未读取或传输 SSH 私钥内容。
+- `tests/refactor_baseline.py --timeout 300 --suite manager --suite upgrade --suite configuration-v3 --suite execution-plan`：**4/4 passed，Ran 58**（manager 21、upgrade 18、configuration-v3 12、execution-plan 7），无 skip/failure/error/timeout；`tests/refactor_contracts.py` exit 0，**109/109 PASS**（步骤 1–14）。
+- 正式路径元数据快照 `formal-before.txt`/`formal-after.txt` 各 **25763** 行，`formal-diff.txt` 为空 **0 changed**；仓库 `git status --porcelain` 为空。
+
+### 验收边界与未重复项
+
+- 三项修复均以定向回归和既有共享核心测试验证；未重复步骤 13–14 的完整验收、未重新运行历史 `distribution`/`maintenance` 已废止夹具或完整双平台最终矩阵。Ubuntu 本次为定向套件验收，未重新执行上一步的 tmux 手工会话/双进程竞争附加脚本（相关回归仍由通过的 manager/upgrade 套件覆盖）。未部署、未合并分支、未进入步骤 15；等待人工审核。
+
+
 ## macOS 工具链与重构前事实
 
 - 机器：Darwin 27.2.0 / macOS 27.2.1 / arm64。
@@ -912,6 +938,7 @@ Ubuntu 的 13 个 skip 均经 verbose 复跑核对原因（日志保存在 `<rep
 12. **步骤 12 已完成，等待人工审核**：Clean 已按最终资源边界模型恢复并重构，macOS 与 Ubuntu 定向验收全部通过；实现提交 `b3b45ed`，Mason refresh 修正 `6cb42f7`（进度 `da74bb6`）。未部署、未合并，未进入步骤 13，不宣称完成步骤 13 的 Manager 安装操作 UI 或完整平台矩阵。后续进度/回填提交自身 hash 以 `git log -1` 为准。
 13. **步骤 13 已完成，等待人工审核**：独立 Manager 单入口、Overview/配置派生警告、双 Manager 并发提交与无 Core/显式 Python 替代真实 curses 验收通过；实现提交 `bcab7a6`，平台无关测试修正 `612156a`，详见“步骤 13”章节。下一步步骤 14（Manager 安装操作交互）。
 14. **步骤 14 已完成，等待人工审核**：Manager 安装操作交互（Install/Repair/Uninstall/Clean/Upgrade）已完成，共享计划/摘要与 CLI 一致，额外安装显著披露，审核漂移拒绝，失败回到真实记录；实现提交 `c03ac20`，升级额外 Core 披露测试 `d09d438`，macOS/Ubuntu 定向与真实 curses/双进程竞争验收通过，详见“步骤 14”章节。未部署、未合并、未进入步骤 15（最终清理、完整恢复与双平台验收）。后续进度回填/提交自身 hash 以 `git log -1` 为准。
+15. **最终验收前 Manager 三项修复已完成（等待人工审核）**：Upgrade 共享执行路径格式预检、配置草稿 snapshot/ConfigChanged 并发保护、升级成功后清理退出，实现提交 `f2575d7`；macOS 8 套件 Ran 203、Ubuntu 4 套件 Ran 58、契约 109/109、Ubuntu 正式路径快照 0 changed。未重复步骤 13–14 完整验收，未部署、未合并、未进入步骤 15。
 8. **非强制优化候选（已评估，未实施）**：非显示命令不必要的 `wcwidth` 导入开销仍存在（修复后 `renorm --help` 兼容解释器首位约 164ms，其中相对步骤 2 的启动验证增量仅约 6ms）；避免它需要延迟多处显示模块导入并影响步骤 2 已验收导入检查，未在步骤 3 改动；不作为后续步骤的强制前置。
 
 ## Ubuntu 重构前基线验收步骤与预期（已执行，留作原始记录）
