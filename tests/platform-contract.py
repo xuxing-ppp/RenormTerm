@@ -188,7 +188,6 @@ assert termios.tcgetattr(0) == previous
             with self.assertRaisesRegex(RuntimeError, "Command wrapper refers to the installed runtime"):
                 copy_runtime(source, Path(folder) / "copy")
 
-    @unittest.skipUnless(host.DARWIN, "Darwin deployment plan")
     def test_dry_run_does_not_create_deployment_paths(self):
         with TemporaryDirectory() as folder, TemporaryDirectory() as tools:
             base = Path(folder)
@@ -202,8 +201,10 @@ assert termios.tcgetattr(0) == previous
                 'printf "gh version 2.105.0\\n"\n'
             )
             gh.chmod(0o755)
+            alias = base / "shared tools"
+            alias.symlink_to(tools, target_is_directory=True)
             env = dict(os.environ, HOME=folder, RENORM_PYTHON=sys.executable,
-                       PATH=os.pathsep.join((tools, os.environ["PATH"])), GH_TELEMETRY="1",
+                       PATH=str(alias), GH_TELEMETRY="1",
                        **{f"XDG_{key}_HOME": str(base / key.lower())
                           for key in ("CONFIG", "DATA", "STATE", "CACHE")})
             result = subprocess.run([sys.executable, "-B", ROOT / "bin/renorm", "manage", "install",
@@ -211,8 +212,12 @@ assert termios.tcgetattr(0) == previous
                                      "--dep", "zellij=private"],
                                     env=env, text=True, capture_output=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("gh@gh version 2.105.0: verify Shared installation", result.stdout)
-            self.assertIn(f"target={gh.resolve()}", result.stdout)
+            rows = [line for line in result.stdout.splitlines()
+                    if line.strip().startswith("gh@gh version 2.105.0: verify Shared installation |")]
+            self.assertEqual(len(rows), 1, result.stdout)
+            target = Path(rows[0].partition(" | target=")[2])
+            self.assertTrue(target.is_absolute(), rows[0])
+            self.assertTrue(target.samefile(gh), rows[0])
             self.assertIn("zellij@", result.stdout)
             self.assertIn(": install |", result.stdout)
             self.assertIn("provider=private", result.stdout)
