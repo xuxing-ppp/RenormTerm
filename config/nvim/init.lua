@@ -1,8 +1,9 @@
 local source = debug.getinfo(1, "S").source:sub(2)
 local config = vim.fn.fnamemodify(source, ":p:h")
 vim.opt.rtp:prepend(config)
-local usercfg = require("renorm.usercfg")
-usercfg.start()
+local bootstrap = vim.env.RENORM_BOOTSTRAP
+local usercfg = not bootstrap and require("renorm.usercfg")
+if usercfg then usercfg.start() end
 vim.g.mapleader = " "
 vim.g.maplocalleader = "\\"
 vim.opt.number = true
@@ -41,6 +42,7 @@ end
 vim.opt.rtp:prepend(data .. "/lazy/lazy.nvim")
 require("lazy").setup({
   spec = require("renorm.plugins"),
+  local_spec = not bootstrap,
   root = data .. "/lazy",
   lockfile = vim.env.RENORM_PLUGIN_LOCK or (config .. "/lazy-lock.json"),
   install = { missing = false },
@@ -49,8 +51,10 @@ require("lazy").setup({
   rocks = { enabled = false },
   performance = { rtp = { reset = false } },
 })
-if vim.env.RENORM_BOOTSTRAP ~= "1" then
+if bootstrap ~= "1" then
   require("renorm.editor").setup()
+end
+if usercfg then
   local ok, failure = pcall(usercfg.finish)
   if not ok then
     vim.notify("RenormTerm user configuration could not be loaded: " .. tostring(failure), vim.log.levels.WARN)

@@ -720,9 +720,10 @@ def editor_check(runtime, sync=False, mason_names=None,
     env = nvim_env(runtime)
     if host.DARWIN:
         verify_macos_helper(runtime)
+    # The post-install check still starts the editor, without project or user overrides.
+    env["RENORM_BOOTSTRAP"] = "1" if sync or mason_names else "check"
     if sync or mason_names:
         env["npm_config_cache"] = str(CACHE / "npm")
-        env["RENORM_BOOTSTRAP"] = "1"
     if mason_names:
         env["RENORM_MASON_NAMES"] = json.dumps(sorted(mason_names))
     elif sync and mason_selection is not None:

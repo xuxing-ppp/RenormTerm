@@ -1,52 +1,58 @@
 # 私有 Neovim 环境重构进度
 
-## Mac 从这里接手
+## 当前交接
 
-2026-12-27，Ubuntu 已整理开发基线和[实施计划](plan.md)。新分支仅增加计划与进度文件，尚未修改 Neovim 或移除任何 Manager 功能。下一步从计划第 1 阶段开始。
+2026-12-27，Mac 已完成第 1 阶段的定向基线与隔离样例。工作分支 `refactor/nvim-environment`，起点 `8d7735c`，本轮改动尚未提交。下一步从[计划](plan.md)第 2 阶段开始，先建立个人配置入口和错误恢复。旧插件、语言工具与 Manager 仍在原位，尚未向用户开放个人安装命令。
 
-在 Mac 的 RenormTerm 仓库中先查看 `git status -sb`。若有本地修改或未推送的旧分支提交，先保留并核对，不要重置工作区。远端发布后，首次接手运行以下命令。
+- Mac 自带的 Python 3.9.6 不满足要求。可在当前终端临时使用 `export PATH="$HOME/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin:$PATH"`，已验证 Python 3.12.16，无需安装。
+- 需要 Ubuntu 验证时可从 Mac 用 `ssh xx-ubuntu`，仓库在 `~/Projects/RenormTerm`。先核对 `git status -sb` 和 `git rev-parse --short HEAD`。本次远端为 `8d7735c`，未同步 Mac 未提交改动。两台机器的结果不能互相替代。
 
-```bash
-git fetch origin
-git branch -r --contains bd7bdda
-git switch --track origin/refactor/nvim-environment
-git status -sb
-git log -2 --oneline
-git diff --name-only bd7bdda..HEAD
-```
+## 第 1 阶段实测与后续选择
 
-若本地已有同名分支，改用 `git switch refactor/nvim-environment` 和 `git merge --ff-only origin/refactor/nvim-environment`。分叉时先核对历史。首次交接时应只看到 `plan.md` 和 `progress.md` 两个新增文件。无需先合并本地 dev 或重新应用旧重构提交。以上仅同步源码，不会更新 Mac 上已安装的应用。
+### 可以继续做
 
-### 第一个工作单元
+- `paths()` 管理的 `~/.config/renormterm/nvim` 在 Mac 确实链接到版本目录。`nvim_env()` 使用 `NVIM_APPNAME=renormterm/nvim`。保留这个入口。个人仓库选用 XDG 配置目录下的 `renormterm/editor/`，下载放 XDG 数据目录下的 `renormterm/editor/{lazy,mason}/`。这些路径只在临时环境中创建过。
+- Mac 使用 Neovim 0.13.0 和本体锁定的 Lazy、Mason 副本。离线试验使用真实 mini.pairs 源码建立两次本地 Git 提交。普通启动未补装，显式安装后输入左括号得到一对括号。更新、按旧锁恢复、清理、重新安装均成功。个人 `lazy-lock.json` 只有 mini.pairs。最初直接复制的部分克隆缺少历史对象，达到 15 秒上限后改用完整的本地样例仓库。
+- Mason 用本地测试源安装 StyLua 2.7.0 副本，实际将 `local x=1` 格式化为 `local x = 1`。更换测试包版本、卸载、恢复原版本均成功。两个包用的是同一可执行文件，未验证上游不同版本下载。命令链接和安装记录分别位于个人 `mason/bin/` 和 `mason/packages/stylua/`。保持 `PATH = "skip"`，样例按绝对路径调用，拒绝缺失、指到外部的链接和个人 Tinymist 冒名入口。本机 Tinymist 是 Shared。
+- 对比试验前后文件内容和链接，真实运行目录、核心锁、独立 Neovim 配置、Neovim、StyLua 和 Tinymist 均未改变。实验副本最终内容也一致。未修改已安装应用。
 
-1. 先读 `AGENTS.md` 和 `plan.md`。报告 Mac 测试计划并运行下列五组基线，区分平台跳过和失败。不要在真实安装目录中试改个人配置。
-2. 检查部署链接和维护启动路径。用隔离环境验证一款个人插件和一款普通语言工具，记录安装、启用、删除和重装分别写入哪些目录。验证核心锁文件、Tinymist 和外部 Neovim 未被修改。
-3. 根据结果在此记录实际目录、清单维护办法和 Manager 配置入口的打开方式。先完成隔离验证，再移交编辑行为。当前 `~/.config/renormterm/nvim` 指向本体，不能作为个人仓库直接写入。
+### 需要保留的限制
+
+- 只分开安装目录不够。直接及间接声明另一份 which-key.nvim 都会被 Lazy 合并到核心配置。默认更新还会重写内置 Lazy 的 `doc/tags`，内容相同也算写入。可行样例每进程只初始化一次 Lazy，核心以本地目录加载，个人管理列表禁用 Lazy 自身条目，关闭自动读取项目规格与包内规格。用锁定版本的 Lazy 规格解析器预检个人声明，发现冲突就拒绝该批。两种冲突都被拦住，重跑增删改和恢复时核心文件修改时间未变。
+- 上述方案仍是实验。接入前要覆盖导入模块、别名和实际路径冲突，避免重复执行配置。不能保证任意 Lua 无副作用，也不自动兼容整套外部发行版。Lazy 内部接口变动时先重跑隔离用例。保留旧入口直到产品路径通过。个人 Mason 仅在编辑环境使用，核心 Mason 仍由独立维护进程管理。
+- 已修复一个实际问题。原来在已信任的项目中启动维护会执行项目 `.lazy.lua`。现在安装与检查都跳过项目规格和个人入口，检查仍启动核心编辑器。临时环境实测 `editor_check()` 通过，普通启动仍读取已信任的项目规格。首次测试信任目录缺失、实际检查的临时运行目录权限不合要求，改用独立私有目录后通过。
+- 清单建议采用个人原生插件声明和独立锁文件。语言工具使用个人仓库内显式清单，区分安装意图与 Mason 收据，界面临时安装不自动视为可恢复。Manager 与 Settings 在工作区复用 `renorm.files.open_file`，独立运行先展示可复制路径，打开入口留第 2 阶段验证。
+- Settings 当前为 Ctrl+r，F8 仅追加。两个菜单默认延迟 250 ms。文件树不跟随、隐藏点文件、显示 Git 忽略项。由现有实现及定向测试核对，未做真实 PDF 键盘交互或延迟计时。
 
 ## 分支和验证记录
 
 - 原依赖重构已快进合入 dev，末次提交为 `1902b68`。需要查旧规划时可用 `git show dbe3db0:plan.md`、`git show dbe3db0:stages.md` 和 `git show dbe3db0:progress.md`。无需重建旧分支。
 - `53f34af` 之后的 `bd7bdda` 收录此前工作区的 12 个文件，涉及 Manager 导航、后台加载、依赖检查复用和工作区启动。它是本轮开发基线。不要把这些已有修改当作新重构的实现。
-- 以下为 Ubuntu 对上述 12 个文件的定向回归，合计 186 项通过。Mac 尚未复验。
+- 两平台各 221 项基线通过，无跳过。Ubuntu 前五组沿用同一源码基线的 186 项，本次经 SSH 补测 Settings。
 
 | 命令 | Ubuntu | Mac |
 | --- | --- | --- |
-| `python3 -B tests/manager.py` | 35 通过 | 待跑 |
-| `python3 -B tests/execution-plan.py` | 15 通过 | 待跑 |
-| `python3 -B tests/project-unit.py` | 103 通过 | 待跑 |
-| `python3 -B tests/private-records.py` | 20 通过 | 待跑 |
-| `python3 -B tests/private-maintenance.py` | 13 通过 | 待跑 |
+| `python3 -B tests/manager.py` | 35 通过 | 35 通过 |
+| `python3 -B tests/execution-plan.py` | 15 通过 | 15 通过 |
+| `python3 -B tests/project-unit.py` | 103 通过 | 103 通过 |
+| `python3 -B tests/private-records.py` | 20 通过 | 20 通过 |
+| `python3 -B tests/private-maintenance.py` | 13 通过 | 13 通过 |
+| `python3 -B tests/settings.py` | 35 通过 | 35 通过 |
 
 Ubuntu 沙箱限制了 /var/tmp 写入和本地套接字。Manager 和项目测试在沙箱外原样重跑通过。私有维护测试在沙箱内调用 Zellij 时达到 120 秒上限，沙箱外加 -v 重跑通过。已清理超时残留的两个临时目录。未运行完整主机验收、跨版本升级或真实部署。
+
+Mac 首轮中 private-records 通过，其余受 Python 3.9、沙箱进程查询或套接字限制影响，private-maintenance 达到 150 秒上限。使用已有 Python 3.12 在沙箱外重跑受影响的五组通过。修复后另跑 execution-plan 15 项和 `bash tests/user-config.sh` 通过。
+
+Mac 方向键、模拟预览启动与恢复、真实 Neovim 终端鼠标测试通过。终端测试最初停在回车提示，模拟终端无法回答颜色查询且测试指向不存在的执行计划。仅调整测试环境，原断言保留。未跑 Ubuntu 新改动、Private Neovim、真实下载、完整工作区验收或跨版本升级。实验目录与超时残留已清理。
 
 ## 阶段跟踪
 
 | 阶段 | 状态 | 下次记录的证据 |
 | --- | --- | --- |
-| 1 基线与隔离 | Ubuntu 定向基线完成，待 Mac 验证 | 平台差异、目录与工具隔离实测 |
+| 1 基线与隔离 | 基线与样例完成 | 产品接入时复验冲突、核心写入及跨平台行为 |
 | 2 个人配置 | 未开始 | 默认体验、配置修改及错误恢复 |
 | 3 插件和语言工具 | 未开始 | 私有增删、实际启用、恢复与冲突处理 |
-| 4 Manager 精简 | 未开始 | 删除范围、入口和维护行为 |
+| 4 Manager 精简与 Settings | 未开始 | 删除范围、维护行为、文件树偏好、前缀与提示延迟 |
 | 5 升级与卸载 | 未开始 | 跨版本模拟、回滚、清理和保留清单 |
 | 6 收尾 | 未开始 | 文档、制品、双平台验收及遗留问题 |
 

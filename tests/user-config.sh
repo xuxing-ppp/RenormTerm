@@ -30,6 +30,22 @@ export RENORM_ORIGINAL_XDG_CONFIG_HOME=
 
 RENORM_TEST_ROOT="$repo" nvim --headless -i NONE -u NONE -l "$repo/tests/user-config.lua"
 
+# Even a previously trusted project must not change maintenance plugin specs.
+(
+    cd "$temp"
+    mkdir -p "$XDG_STATE_HOME/$NVIM_APPNAME"
+    printf '%s\n' 'vim.g.project_spec_loaded = true' 'return {}' >.lazy.lua
+    nvim --headless -i NONE -u NONE \
+        -c 'lua assert(vim.secure.trust({action="allow", path=vim.fn.getcwd().."/.lazy.lua"}))' \
+        -c 'lua if vim.v.errmsg ~= "" then vim.cmd.cquit() end' -c qa
+    for mode in 1 check normal; do
+        if [[ $mode == normal ]]; then unset RENORM_BOOTSTRAP; else export RENORM_BOOTSTRAP=$mode; fi
+        nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
+            -c 'lua if vim.v.errmsg ~= "" or (vim.g.project_spec_loaded == true) ~= (vim.env.RENORM_BOOTSTRAP == nil) then vim.cmd.cquit() end' \
+            -c 'qa!'
+    done
+)
+
 public=$RENORM_PUBLIC_PATH
 legacy=$RENORM_LEGACY_PATH
 run_case() {
