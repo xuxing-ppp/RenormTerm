@@ -810,9 +810,7 @@ class UpgradeTests(UpgradeBase):
         config["dependencies"]["providers"]["nvim"] = "private"
         old_root, old_meta = self.install_active(
             config=config, records=[("nvim", "NVIM v0.13.0")])
-        pins = dict(line.split("@", 1) for line in
-                    (ROOT / "deps/mason.txt").read_text().splitlines()
-                    if "@" in line)
+        pins = {"ruff": "0.17.7", "shfmt": "v3.15.0"}
 
         def record_mason(name, executable_name):
             package = renorm_private.expected_location(
@@ -1102,7 +1100,7 @@ class UpgradeTests(UpgradeBase):
             text = "\n".join(line for _role, line in lines)
             self.assertEqual(text, installer.format_plan(plan))
             self.assertIn("Additional Installations:", text)
-            self.assertIn("shfmt@v3.15.0", text)
+            self.assertIn("shfmt@latest", text)
             self.assertIn("type=upgrade-added Core installation", text)
             self.assertIn("Upgrade restores it to guarantee Core availability", text)
             self.assertIn("chain: shfmt", text)

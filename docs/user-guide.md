@@ -12,12 +12,18 @@ root even when the tree is browsing another directory.
 An empty workspace opens a welcome page beside the file tree. Opening a file or
 terminal replaces it; the welcome page returns when you close the last tab.
 
-Use **Space** in Neovim Normal mode or **Ctrl-r** in the workspace, then enter a
-shortcut. Pause after the prefix to see available actions. Press Esc to cancel
-the prefix; press Ctrl-r twice to send a literal Ctrl-r. Set
-`RENORM_WORKSPACE_PREFIX=F8` before connecting to enable F8 as the workspace
-prefix with double-F8 passthrough. `Space ?` or `:IdeHelp` opens the in-editor
+Use **Space** in Neovim Normal mode or the workspace prefix (default
+**Ctrl-r**) in any pane. Pause to see actions, press Esc to cancel, or
+press the active prefix twice to send it once. Examples assume Ctrl-r.
+`RENORM_WORKSPACE_PREFIX=F8` uses only F8 for that connection and leaves
+the saved preference alone. `Space ?` or `:IdeHelp` opens the in-editor
 reference. See the [complete shortcut reference](../README.md#shortcut-reference).
+
+In the starter configuration, Up and Down move one displayed row at a time
+in wrapped text, including in Insert mode. `j`, `k` and counted moves keep
+their usual behavior. Existing personal files are preserved. To adopt the
+new mappings, copy the arrow section from [starter.lua](../config/nvim/starter.lua)
+into your personal `init.lua`.
 
 ## File operations
 
@@ -170,7 +176,7 @@ key. See [clipboard behavior](architecture.md#clipboard).
 After an SSH connection drops, reconnect to the same host and open the same
 project path to return to the running workspace. Use `w d` or `Ctrl-r w d` to
 detach deliberately while keeping the workspace running. With multiple clients,
-use Ctrl-r or enabled F8 before `w d` on the connection you want to detach, or
+use the active workspace prefix before `w d` on the connection you want to detach, or
 close that specific client. On Ubuntu, the user systemd manager must survive the
 last SSH logout for disconnected jobs to keep running. See
 [SSH troubleshooting](troubleshooting.md#an-ssh-connection-drops) and
@@ -402,7 +408,7 @@ configuration.
 | Overview | Installation, Python runtime and derived attention reminders |
 | Features | Enable or disable features and language components independently |
 | Packages | Inspect configured Providers, observed installations, versions and availability |
-| Maintenance | Installation details, preserved transaction evidence, Clean Up and Application Upgrade |
+| Maintenance | Installation details, preserved transaction evidence, personal restore, Clean Up and Application Upgrade |
 
 **Overview** shows deployment information, the effective Python runtime and
 maintenance fallback warnings. Its switch reminder appears only when the
@@ -482,17 +488,17 @@ Keys: `1`–`4` open Overview, Features, Packages and Maintenance; Up/Down or
 `j`/`k` move; PgUp/PgDn/Home/End scroll; Enter opens or activates; Space
 toggles a feature/component or cycles a staged Provider; `/` filters Packages;
 `a` reviews staged configuration changes; in a package detail choose an
-Operation entry and press Enter to review it; in Maintenance choose Clean Up or
-Application Upgrade; `r` refreshes configuration and dependency state; `?` shows
+Operation entry and press Enter to review it; in Maintenance choose Clean Up,
+Restore personal extensions or Application Upgrade; `r` refreshes configuration and dependency state; `?` shows
 help; Esc returns or cancels; `q` quits. While editing the Upgrade target,
 Enter/Esc finishes editing and printable text (including Unicode clusters)
 edits the target.
 
 ## Settings
 
-Open `renorm settings` or use workspace shortcut `,`. Appearance, Editor and
-Preview settings are available inside and outside workspaces; inside a workspace
-Settings opens in a floating pane. Stored preferences live in
+Open `renorm settings` or use workspace shortcut `,`. Appearance, Editor,
+Preview and Workspace settings are available inside and outside workspaces.
+Inside a workspace Settings opens in a floating pane. Stored preferences live in
 `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/settings.json`.
 
 - **Appearance** sets the global Theme (Dark or Light). Theme is a saved
@@ -501,12 +507,20 @@ Settings opens in a floating pane. Stored preferences live in
   preference.
 - **Editor** controls Tab icons and Temporary file tabs. Tab icon changes apply
   immediately to the originating workspace. Disabling temporary file tabs
-  promotes any open temporary tab.
+  promotes any open temporary tab. Reopen the file tree to apply Follow
+  current file (off), Show hidden files (off) and Show gitignored files
+  (on). Temporary tree toggles leave these defaults and searches unchanged.
 - **Preview** sets default preview methods per format and Typst live-preview
   refresh (`On change` or `On save`). Restore all defaults resets stored
   settings after confirmation.
+- **Workspace** sets the global prefix for the next connection. Choose
+  Ctrl-r, Ctrl-g, Ctrl-b or F8. Other clients keep their own keys. Choosing
+  F8 frees Ctrl-r for redo, Insert-mode registers and shell history.
+  Shortcut hint delay controls both Space and workspace menus. Choose
+  0, 250 (default), 500 or 1000 ms. Commands run immediately. Restart the
+  workspace to apply a new delay. Reconnecting keeps the current delay.
 
-Use Up/Down, Enter, Left/Right or Space to change values, `1`/`2`/`3` for
+Use Up/Down, Enter, Left/Right or Space to change values, `1`–`4` for
 sections, `r` to reset the current setting, `R` to open reset choices for the
 current setting, section or all settings, Esc to return to navigation, and `q`
 to close.

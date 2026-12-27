@@ -657,6 +657,11 @@ class ManagerUI:
              "detail": target, "payload": {"kind": "action", "action": "edit-upgrade-target"}},
             {"kind": "text", "role": "hint",
              "text": "Manager verifies the release and installs it after confirmation."},
+            {"kind": "heading", "text": "Personal Neovim"},
+            {"kind": "action", "id": "action:restore-personal", "label": "Restore personal extensions",
+             "payload": {"kind": "action", "action": "restore-personal"}},
+            {"kind": "text", "role": "hint",
+             "text": "Review in Neovim. Wait for completion, then use :qa to return."},
             {"kind": "heading", "text": "Clean Up"},
         ])
         plan = self._clean_plan
@@ -1450,6 +1455,8 @@ class ManagerUI:
         action = payload.get("action")
         if action == "personal":
             self._set_notice(renorm_settings_ui.personal_configuration(self.app, self._prompt))
+        elif action == "restore-personal":
+            self._set_notice(renorm_settings_ui.restore_personal(self.app, self._prompt))
         elif action == "back":
             self.detail = None
             self.mode = "main"

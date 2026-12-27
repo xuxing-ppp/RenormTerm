@@ -35,7 +35,7 @@ import renorm_settings_ui
 import renorm_title
 import renorm_test
 import renorm_platform as host
-from renorm_manage import Manager, default_shell, menu_theme, runtime_start
+from renorm_manage import Manager, default_shell, runtime_start
 from renorm_macos import DarwinManager
 from renorm_platform import repair_lua_launcher
 
@@ -328,7 +328,10 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
     for key in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
         env["RENORM_ORIGINAL_" + key] = os.environ.get("RENORM_ORIGINAL_" + key, os.environ.get(key, ""))
     source = ROOT / "config/zellij"
-    shortcuts = renorm_keys.registry(ROOT)
+    shortcuts = renorm_settings.SHORTCUTS
+    preferences, _ = renorm_settings.read(CONFIG, ROOT)
+    prefix = renorm_keys.effective_prefix(shortcuts, preferences, os.environ.get("RENORM_WORKSPACE_PREFIX"))
+    hint_delay = preferences.get("hint_delay", shortcuts["delay"])
     config = source
     if make_runtime:
         # Zellij may save local preferences. Give it a private runtime copy.
@@ -339,9 +342,9 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
         # Zellij otherwise follows the host terminal's light/dark report.
         # RenormTerm already owns the palette choice, so pin the matching
         # native frame theme before the first render.
-        contents += f'\nexplicit_theme_hue "{menu_theme(sys.modules[__name__])}"\n'
+        contents += f'\nexplicit_theme_hue "{preferences.get("menu_theme", "dark")}"\n'
         contents += "\n" + renorm_keys.bindings(shortcuts, str(ROOT / "bin/renorm"),
-                                                quit_graphics=layout == "graphics")
+                                                prefix=prefix, quit_graphics=layout == "graphics")
         plugin = source / "popup/renorm-popup.wasm"
         url = json.dumps(plugin.as_uri(), ensure_ascii=False)
         entry = json.dumps(str(ROOT / "bin/renorm"), ensure_ascii=False)
@@ -351,7 +354,7 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
             f"hint_{mode.lower()} {json.dumps(label, ensure_ascii=False)};"
             for mode, label in renorm_keys.hints(shortcuts).items()
         )
-        contents += f"\nload_plugins {{ {url} {{ url {url}; entry {entry}; hint_delay {json.dumps(str(shortcuts['delay']))}; {hint_config} }}; }}\n"
+        contents += f"\nload_plugins {{ {url} {{ url {url}; entry {entry}; hint_delay {json.dumps(str(hint_delay))}; {hint_config} }}; }}\n"
         # The plugin is bundled with RenormTerm. Pre-authorize only this exact
         # artifact in RenormTerm's isolated Zellij cache.
         if host.DARWIN:
@@ -385,7 +388,7 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
     if client_token:
         preset = config.parent / "clients" / client_token / "keys.kdl"
         keys = renorm_keys.bindings(shortcuts, str(ROOT / "bin/renorm"), args[1], client_token,
-                                   f8=os.environ.get("RENORM_WORKSPACE_PREFIX") == "F8")
+                                   prefix=prefix)
         Manager.write_file(preset, keys.replace("keybinds clear-defaults=true {", "keybinds {", 1))
         args += ("options", "--keybinds-preset", preset)
     return command + list(args), env
@@ -430,7 +433,7 @@ def browse(directory="."):
     raise RuntimeError("The file browser returned an unknown action")
 
 
-def standalone_nvim(*, browse=None, config_path=None):
+def standalone_nvim(*, browse=None, config_path=None, restore=None):
     """Register the child under the startup lock, then release it before waiting."""
     if browse and not os.environ.get("ZELLIJ"):
         renorm_title.set_title("RenormTerm | Browse")
@@ -448,6 +451,10 @@ def standalone_nvim(*, browse=None, config_path=None):
                     if record:
                         env["RENORM_PROJECT_ROOT"] = record["path"]
                 args = ["-u", ROOT / "config/nvim/init.lua"]
+            elif restore in ("EditorRestorePlugins", "EditorRestoreTools"):
+                # Use a fresh interactive editor, never a maintenance bootstrap.
+                args = ["-u", ROOT / "config/nvim/init.lua", "-i", "NONE",
+                        "--cmd", "let g:renorm_personal_restore = 1", "-c", restore]
             else:
                 # Repair even a broken init.lua without sourcing it or starting a project.
                 env["RENORM_CONFIG"] = str(ROOT / "config/nvim")
@@ -459,7 +466,7 @@ def standalone_nvim(*, browse=None, config_path=None):
             path.mkdir(mode=0o700)
             lifetime.callback(shutil.rmtree, path)
             child = lifetime.enter_context(sp.Popen(
-                [tool_command("nvim"), *args], env=env))
+                [tool_command("nvim"), *args], env=env, cwd=HOME if restore else None))
             try:
                 control.write_json(path / "client.json", {
                     "project": "browse", "pid": child.pid,
@@ -486,7 +493,9 @@ def graphics_check():
 
 def graphics():
     print("RenormTerm graphics check\n")
-    print("Ctrl-r l + arrows: focus | Ctrl-r l Z: fullscreen | Ctrl-r w c: exit")
+    prefix = renorm_keys.effective_prefix(renorm_settings.SHORTCUTS, renorm_settings.read(CONFIG, ROOT)[0],
+                                         os.environ.get("RENORM_WORKSPACE_PREFIX"))
+    print(f"{prefix} l + arrows: focus | {prefix} l Z: fullscreen | {prefix} w c: exit")
     print("renorm _view pdf /usr/share/doc/shared-mime-info/shared-mime-info-spec.pdf")
     print("renorm _view image /usr/share/pixmaps/nvidia-settings.png")
     print("Use any local scanned PDF and large image to repeat the check. q closes the viewer.")
@@ -728,10 +737,8 @@ def editor_check(runtime, sync=False, mason_names=None,
     env["RENORM_BOOTSTRAP"] = "1" if sync or mason_names else "check"
     if sync or mason_names:
         env["npm_config_cache"] = str(CACHE / "npm")
-    if mason_names:
-        env["RENORM_MASON_NAMES"] = json.dumps(sorted(mason_names))
-    elif sync and mason_selection is not None:
-        env["RENORM_MASON_NAMES"] = json.dumps(sorted(mason_selection))
+        targets = renorm_private.mason_targets(sys.modules[__name__], mason_names or mason_selection)
+        env["RENORM_MASON_TARGETS"] = json.dumps(targets)
     if sync:
         lock = runtime / ".plugin-lock.json"
         shutil.copyfile(ROOT / "config/nvim/lazy-lock.json", lock)
@@ -739,7 +746,7 @@ def editor_check(runtime, sync=False, mason_names=None,
     config = ROOT / "config/nvim/init.lua"
     bootstrap = "require('renorm.bootstrap')"
     if mason_names:
-        tasks = bootstrap + ".sync_mason(vim.json.decode(vim.env.RENORM_MASON_NAMES))"
+        tasks = bootstrap + ".sync_mason()"
     else:
         tasks = (bootstrap + ".sync(true); " if sync else "") + bootstrap + ".check()"
     cmd = (

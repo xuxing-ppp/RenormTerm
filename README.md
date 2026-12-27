@@ -42,7 +42,7 @@ locally or on a remote machine over SSH.
 | **Document previews** | Markdown, PDF, images, static and live Typst previews, and Pandoc document conversion with optional tools. |
 | **Language tools** | Optional language servers, formatters, linters and Typst compilation. |
 | **Git and GitHub** | Lazygit integration and optional GitHub workflows. |
-| **Manager and Settings** | Configure features and providers, inspect package status, review maintenance operations and tune appearance, editor and preview preferences. |
+| **Manager and Settings** | Configure features and providers, inspect package status, review maintenance operations and tune appearance, editor, preview and workspace preferences. |
 
 ## Installation
 
@@ -175,7 +175,7 @@ feature or package unavailable. Overview suggests a provider change when the
 configured provider is unavailable and the alternative is verified.
 Configuration changes are staged and reviewed
 before saving; package details provide Install, Repair and Uninstall, while
-Maintenance shows upgrade and cleanup controls together. Choose **Review upgrade**
+Maintenance offers upgrades, cleanup and **Restore personal extensions**. Choose **Review upgrade**
 to download and verify the latest stable GitHub release, or edit **Target** to
 choose a version or local archive. Confirm the plan to install it. Manager
 does not schedule upgrades. Select cleanup items on the same page and choose
@@ -185,16 +185,18 @@ Each managed package has exactly one configured provider:
 
 | Provider | Responsibility |
 | --- | --- |
-| **Private** | Pinned tools installed and maintained by RenormTerm. |
+| **Private** | RenormTerm installs tools and records their exact versions. |
 | **Shared** | Compatible external tools installed and maintained by the user. |
 
 Runtime execution uses only the configured provider. There is no automatic
 cross-provider fallback. Optional features can remain enabled even when their
 dependencies are unavailable. Review and apply provider and feature changes
-explicitly.
+explicitly. For ordinary Private language tools, a new installation takes
+the current Mason registry version. Repair reuses the recorded version.
+Tinymist stays pinned for Typst preview and navigation.
 
 Open Settings with `renorm settings` or the workspace shortcut `,` to configure
-appearance, editor and preview preferences. Theme changes take effect when a
+appearance, editor, preview and workspace preferences. Theme changes take effect when a
 workspace is reopened. Open **Editor → Personal configuration** for a commented
 [personal Neovim configuration](docs/installation.md#editor-configuration-layers).
 It lives in `~/.config/renormterm/editor/` by default and survives upgrades.
@@ -204,10 +206,12 @@ provisioning, provider choices, validation, updates and removal.
 
 ## Shortcut reference
 
-Use **Space** in Neovim Normal mode or **Ctrl-r** in the workspace. Press Esc to
-cancel the prefix; press Ctrl-r twice to send a literal Ctrl-r. Set
-`RENORM_WORKSPACE_PREFIX=F8` before connecting to use F8 as the workspace prefix
-with double-F8 passthrough. `Space ?` or `:IdeHelp` opens the in-editor
+Use **Space** in Neovim Normal mode or the workspace prefix in any pane.
+The default is **Ctrl-r**. Choose Ctrl-r, Ctrl-g, Ctrl-b or F8 under
+**Settings → Workspace** and reconnect. Esc cancels the menu. Press the
+active prefix twice to send it once. Choosing a different prefix frees
+Ctrl-r for redo, register insertion and shell history. Set
+`RENORM_WORKSPACE_PREFIX=F8` for an F8-only override on one connection. `Space ?` or `:IdeHelp` opens the in-editor
 reference.
 
 <details>

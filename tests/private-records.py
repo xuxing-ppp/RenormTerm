@@ -158,6 +158,21 @@ class PrivateRecordTests(unittest.TestCase):
         self.assertStatus("typst", private.BROKEN, "corrupt")
         self.assertTrue((root / "extra").is_file())
 
+    def test_mason_latest_resolves_once_and_repair_keeps_version(self):
+        targets = private.mason_targets(self.app, ["pyright", "tinymist"])
+        self.assertEqual(targets["pyright"], "latest")
+        self.assertEqual(targets["tinymist"], "v0.15.14")
+        record = self.save_mason(version="1.2.345")
+        self.assertEqual(record["pin"], "1.2.345")
+        self.assertStatus("pyright", private.HEALTHY)
+        (Path(record["location"]) / "mason-receipt.json").unlink()
+        self.assertStatus("pyright", private.BROKEN)
+        self.assertEqual(private.mason_targets(self.app), {"pyright": "1.2.345"})
+        with self.assertRaises(RuntimeError):
+            self.save_mason(version="latest")
+        with self.assertRaises(RuntimeError):
+            self.save_mason(version="1.2.345", receipt_version="1.2.346")
+
     def test_mason_receipt_proves_health_and_invalid_receipt_is_broken(self):
         self.save_mason()
         self.assertStatus("pyright", private.HEALTHY, "valid")

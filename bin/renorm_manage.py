@@ -704,7 +704,7 @@ class Manager:
                 return provided
             if not provided and len(records) == 1 and self.client_count(name) == 1:
                 return next(iter(records))
-        raise RuntimeError("Cannot identify the originating client. Use Ctrl-r w b or Ctrl-r w p to switch, or Ctrl-r w c to close.")
+        raise RuntimeError("Cannot identify the originating client. Use your workspace prefix followed by w b or w p to switch, or w c to close.")
 
     def open(self, directory):
         if sys.stderr.isatty() and not (os.environ.get("ZELLIJ") or os.environ.get("TMUX")):
@@ -1106,7 +1106,7 @@ class Manager:
             with self.locked():
                 count = self.client_count(name)
                 if not token and (count is None or count or self.client_records(name)):
-                    raise RuntimeError("Use Ctrl-r w c in the project to close the current client")
+                    raise RuntimeError("Use the workspace prefix then w c in the project to close the current client")
             if token and count is not None and count > 1:
                 self.leave_client(name, token, count, destination=destination)
                 return
@@ -1540,7 +1540,7 @@ class Manager:
                 count = self.client_count(origin)
                 records = self.client_records(origin)
                 if not project or project.get("operation") or count != 1 or len(records) != 1:
-                    raise RuntimeError("Use Ctrl-r w d or optional F8 w d to detach the current client.")
+                    raise RuntimeError("Use the workspace prefix then w d to detach the current client.")
                 selected, record = next(iter(records.items()))
                 if (token and token != selected) or (self.clients_dir / selected / "request.json").exists():
                     raise RuntimeError("The project connection changed. Try again from the current client.")

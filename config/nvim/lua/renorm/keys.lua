@@ -3,7 +3,7 @@ local api = vim.api
 local terminals = require("renorm.terminals")
 local files = require("renorm.files")
 local dialog = require("renorm.dialog")
-local registry = vim.json.decode(table.concat(vim.fn.readfile(vim.env.RENORM_CONFIG .. "/../shortcuts.json"), "\n"))
+local registry = require("renorm.settings").shortcuts
 local by_id = {}
 local project = require("renorm.project")
 local function main_file()
@@ -92,14 +92,14 @@ local function description(entry)
 end
 
 local function help()
-  local lines = { "Space in Normal mode  ·  Ctrl-r or optional F8 in the workspace", "" }
+  local lines = { "Space in Normal mode  ·  Workspace prefix in any mode", "" }
   for _, entry in ipairs(registry.actions) do
     local keys = vim.list_extend({ entry[1] }, type(entry[5]) == "table" and entry[5] or {})
     lines[#lines + 1] = ("%-16s %s"):format(table.concat(keys, " / "), description(entry))
   end
   vim.list_extend(lines, { "", "Space , or renorm settings opens RenormTerm Settings.", "",
-    "Press Ctrl-r or F8 twice to pass it through.", "",
-    "Detach keeps the workspace running. With multiple clients, use Ctrl-r or enabled F8 on your connection.",
+    "Press the workspace prefix twice to pass it through.", "",
+    "Detach keeps the workspace running. With multiple clients, use the prefix on your connection.",
     "In an editor split, :q and :close move its tabs. The last editor split stays open.",
     ":wq saves first. :only merges editor splits. :bd closes a file tab. :qa exits the editor.", "", "File tree" })
   vim.list_extend(lines, files.shortcut_lines())
@@ -163,7 +163,7 @@ function M.setup()
       end
       if vim.tbl_contains({ "find", "grep", "terminal", "help" }, id)
         or (vim.env.RENORM_WORKSPACE and (id == "switch_tab" or id == "detach")) then
-        featured[#featured + 1] = { label = function() return "Space / Ctrl-r  " .. entry[1] end,
+        featured[#featured + 1] = { label = function() return "Space / Prefix  " .. entry[1] end,
           desc = entry[3], run = run }
       end
     end
@@ -171,7 +171,7 @@ function M.setup()
   if vim.env.RENORM_WORKSPACE then
     for _, key in ipairs({ "l", "b" }) do
       featured[#featured + 1] = {
-        label = function() return "Space / Ctrl-r  " .. key end,
+        label = function() return "Space / Prefix  " .. key end,
         desc = registry.groups[key],
         run = function() which.show({ keys = "<Space>" .. key }) end,
       }

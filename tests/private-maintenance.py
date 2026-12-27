@@ -562,6 +562,8 @@ class PackageOperationTests(unittest.TestCase):
                 pin = next(line.split("@", 1)[1] for line in
                            (ROOT / "deps/mason.txt").read_text().splitlines()
                            if line.startswith(package_name + "@"))
+                if pin == "latest":
+                    pin = "1.0"
                 (package / "mason-receipt.json").write_text(json.dumps({
                     "source": {"id": f"pkg:github/example/{package_name}@{pin}"}}))
                 if executable.is_symlink() or executable.exists():

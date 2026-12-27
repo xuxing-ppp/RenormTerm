@@ -270,7 +270,7 @@ directories are preserved rather than deleted.
 
 ## Settings
 
-RenormTerm Settings is a fixed three-section view over
+RenormTerm Settings is a four-section view over
 `settings.json` in the XDG configuration directory. `renorm_settings` owns
 validation, migration and atomic writes; Neovim reads the same file directly.
 `renorm_settings_ui` draws the page and reuses the Manager updates only for
@@ -278,7 +278,10 @@ the originating workspace. Settings never writes `config.json` or package
 state. The single persisted Theme preference drives the Python TUI palette,
 Zellij frame hue and Neovim's `background` when a workspace is opened. Theme
 changes are saved only; an existing workspace keeps its current theme until
-it is reopened.
+it is reopened. Workspace prefixes belong to client presets. The shared
+Zellij base leaves all four candidates free. Hint delay is read on startup
+by both the popup and which-key. A newly opened workspace file tree reads
+its own defaults independently of the standalone directory browser.
 
 `renorm.personal` seeds the private editor directory only when it creates
 that directory. Normal editor startup initializes the workspace first, adds
@@ -302,7 +305,11 @@ Interactive Mason uses `editor/mason` with PATH modification disabled.
 determine which personal commands are available. Only explicit restore
 refreshes the registry for these declarations. For existing Manager packages
 `managed = true` still uses the execution plan. Core maintenance runs in
-another process and never evaluates the personal list. Native tool and project
+another process and never evaluates the personal list. The explicit
+personal restore action opens a registered interactive editor and skips
+project specs. For ordinary Manager packages, `@latest` is a first-install
+request. The stored pin is the concrete version from the verified receipt.
+A repair uses that pin. An explicit release pin takes priority. Native tool and project
 configuration discovery is unchanged. Markdown diagnostics and manual fixes
 run from the workspace root with `--no-globs`.
 
@@ -473,11 +480,11 @@ terminal and visual modes on the command line.
 
 Each client has its own view. When a Space action needs a target client,
 a shared Neovim session asks which connection to use. To switch projects
-from a specific client, use Ctrl-r followed by `w b` or `w p`. The
+from a specific client, use its prefix followed by `w b` or `w p`. The
 switch closes the originating client and reuses the SSH connection.
 Projects lists every retained project, ordered by most recent access.
 Detach keeps the Workspace running and disconnects only the current client.
-Ctrl-r and enabled F8 identify that client directly. Space Detach requires a
+The active prefix identifies that client directly. Space Detach requires a
 single verified connection.
 
 ## Terminal types

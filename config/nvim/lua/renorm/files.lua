@@ -793,6 +793,8 @@ local function options(cwd, shell)
     local hint = folder and "o open   Esc cancel" or "q cd   o open project   Esc cancel"
     header = header == "" and hint or hint .. "   " .. header
   end
+  local tree_options = shell and { follow_file = false, hidden = false, ignored = true }
+    or require("renorm.settings").explorer()
   return {
     cwd = cwd,
     title = not shell and tree_title(cwd, sidebar_width()) or (folder and "Browse" or "Files"),
@@ -804,12 +806,12 @@ local function options(cwd, shell)
         return item
       end
     end,
-    follow_file = false,
+    follow_file = tree_options.follow_file,
     diagnostics = not shell,
     git_status = not shell,
     watch = not shell,
-    hidden = false,
-    ignored = true,
+    hidden = tree_options.hidden,
+    ignored = tree_options.ignored,
     layout = shell and fullscreen or sidebar,
     on_change = not shell and function() request_save() end or nil,
     on_close = function(picker)
@@ -904,7 +906,7 @@ local function options(cwd, shell)
   }
 end
 
-open_sidebar = function(focus)
+open_sidebar = function(focus, reveal)
   if tree and not tree.closed then return tree end
   local cwd = project.browse_directory(state.cwd) or project.root()
   state.cwd = cwd
@@ -913,6 +915,10 @@ open_sidebar = function(focus)
   opts.focus = focus and "list" or false
   local saved = vim.deepcopy(state)
   local nodes = require("snacks.explorer.tree")
+  if opts.follow_file and not reveal and vim.bo.buftype == "" then
+    local file = api.nvim_buf_get_name(0)
+    if nodes:in_cwd(cwd, file) and project.contains(file) then saved.selected = file end
+  end
   for _, path in ipairs(saved.expanded or {}) do
     if type(path) == "string" and nodes:in_cwd(cwd, path) and project.browse_directory(path) then
       nodes:find(path).open = true
@@ -999,7 +1005,7 @@ function M.reveal(path)
   else
     state.cwd, state.selected = cwd, path
     nodes:show(path)
-    open_sidebar(true)
+    open_sidebar(true, true)
   end
 end
 

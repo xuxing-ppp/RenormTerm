@@ -251,6 +251,11 @@ def _pins(app):
         release = {item["name"]: item for item in items if isinstance(item, dict) and "name" in item}
     except (OSError, ValueError, KeyError, RuntimeError):
         release = {}
+    return release, mason_specs(root)
+
+
+def mason_specs(root):
+    root = Path(root)
     mason = {}
     for filename in ("deps/mason.txt", "deps/mason-optional.txt"):
         try:
@@ -262,7 +267,26 @@ def _pins(app):
                 name, version = line.split("@", 1)
                 if name and version:
                     mason[name] = version
-    return release, mason
+    return mason
+
+
+def mason_targets(app, names=None, *, records=None):
+    """Resolve latest only on first installation. Repairs reuse the recorded pin."""
+    specs = mason_specs(app.ROOT)
+    records = (records or load(app))["installations"]
+    if names is None:
+        names = [key for key, value in records.items()
+                 if value["backend"] == BACKEND_MASON and key in specs]
+    targets = {}
+    for name in names:
+        version = specs.get(name)
+        if not version:
+            raise RuntimeError(f"No Mason specification for {name}")
+        record = records.get(name)
+        if version == "latest" and record and record["backend"] == BACKEND_MASON:
+            version = record["pin"]
+        targets[name] = version
+    return targets
 
 
 def current_pin(app, name, backend):
@@ -333,6 +357,10 @@ def capture(app, name, backend, source, *, version, location=None):
         identifier = source_info.get("id") if isinstance(source_info, dict) else None
         source_version = (identifier.rsplit("@", 1)[1]
                           if isinstance(identifier, str) and "@" in identifier else None)
+        if pin == "latest":
+            if not source_version or source_version in ("latest", "unknown") or source_version != version:
+                raise RuntimeError(f"{name}: expected a concrete Mason version matching the receipt")
+            pin = source_version
         if not source_version:
             raise RuntimeError(f"{name}: Mason receipt has no source version")
         receipt = {"path": receipt_path, "source": str(identifier),
@@ -494,6 +522,8 @@ def classify(app, name, records=None, observation=None):
                        "unexpected content in dedicated installation directory: "
                        + ", ".join(extra), record)
     pin = current_pin(app, name, backend)
+    if backend == BACKEND_MASON and pin == "latest":
+        pin = record["version"] if record["version"] not in ("latest", "unknown") else None
     if pin is None or record["pin"] != pin:
         return _broken(name, "pin-mismatch",
                        f"recorded pin {record['pin']!r} does not match current pin {pin!r}", record)

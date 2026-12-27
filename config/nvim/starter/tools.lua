@@ -1,6 +1,8 @@
 -- Remove an entry to stop using that tool. Reopen after changes.
 -- "managed" uses a currently enabled, verified Manager command.
--- For a personal Mason package, replace managed with an exact version.
+-- For a personal Mason package, remove managed. An empty table uses the
+-- latest available version on install. Add a version to request a specific one.
+-- Example: stylua = {},
 -- Example: stylua = { version = "v2.7.0" },
 -- Example: pyright = { version = "1.1.414", bin = "pyright-langserver",
 --   lsp = "pyright", requires = { "node", "npm" } },

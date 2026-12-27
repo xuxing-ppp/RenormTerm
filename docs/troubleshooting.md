@@ -78,7 +78,7 @@ finishes, exit that shell and open a new one.
 
 Reconnect to the same host and run `renorm` with the same project path.
 Use `w d` to disconnect deliberately while keeping the Workspace running.
-With multiple clients, use Ctrl-r or enabled F8 before `w d` on the
+With multiple clients, use your workspace prefix before `w d` on the
 connection you want to detach.
 A forwarded agent socket can expire with the originating connection.
 Recreated shells use the connection described in
@@ -97,7 +97,7 @@ end when the host reboots.
 
 On Ubuntu, run `renorm manage graphics-check` from the SSH shell to try PDF and
 Kitty image previews in disposable Zellij and XDG directories. Exit with
-Ctrl-r followed by `w c`, or close the client. To inspect abandoned runs,
+your prefix (default Ctrl-r) followed by `w c`, or close the client. To inspect abandoned runs,
 use `renorm manage test-reap --dry-run`, then `renorm manage test-reap` to remove them.
 Active tests are skipped. On macOS, open a
 [preview inside the workspace](user-guide.md#document-previews).

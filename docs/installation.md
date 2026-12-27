@@ -721,8 +721,12 @@ Preview, which uses it to compile converted PDF documents.
 Neovim 0.13.0 or newer is the supported editor baseline. Private installations
 use the pinned 0.13.0 release; Shared Neovim must satisfy the same minimum and
 behavioral checks. Neovim plugins, parsers and the bundled Zellij popup stay
-private; configured Private language tools use pinned Mason packages. Manage
-project environments, repositories and GPU tools separately.
+private. On first installation, ordinary Private language tools use the
+version available in the Mason registry. Manager records the actual version
+and receipt. Repair reuses that version. A normal start or application
+upgrade leaves a healthy tool alone. Tinymist has a fixed project version
+because preview and navigation depend on it. Shared tools are checked and
+used in place. Update those with their original installer.
 
 ## Ownership boundaries
 
@@ -745,8 +749,8 @@ uncommitted edits remain under the developer's control.
 ## Local settings
 
 Open RenormTerm Settings with `renorm settings`, **Space ,** or **Ctrl-r ,**.
-The fixed Appearance, Editor and Preview sections are also available outside a
-workspace. Stored preferences live in
+Appearance, Editor, Preview and Workspace are also available outside a
+workspace. Ctrl-r is the default prefix. Change it under Workspace. Stored preferences live in
 `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/settings.json`. See the
 [user guide](user-guide.md#settings) for the settings and keys.
 
@@ -806,17 +810,24 @@ into your own directory, reopen and use the restore commands.
 | `init.lua` | Change options and mappings. This entry runs after workspace setup. |
 | `plugins.lua` | Return Lazy specs. Set `enabled = false` on a plugin to disable it. Add a spec, reopen, then use `:Lazy install`. Use `:Lazy update` to change versions. Review `:Lazy clean` before removing unused downloads. |
 | `lazy-lock.json` | Commit the plugin versions written by Lazy. On a new machine use `:EditorRestorePlugins` to review and restore only declared, locked plugins. New entries without a lock need `:Lazy install`. |
-| `tools.lua` | Declare Mason package names and exact versions. `:EditorRestoreTools` lists missing or mismatched packages and unmet prerequisites before installation. `:Mason` can install or remove packages directly. It never saves declarations or enables a language server for you. |
+| `tools.lua` | Declare Mason package names and optional versions. `:EditorRestoreTools` lists missing or mismatched packages and unmet prerequisites before installation. `:Mason` can install or remove packages directly. It never saves declarations or enables a language server for you. |
 
-Reopen after changes or installation. Restore leaves unrelated packages alone.
+In **Manager → Maintenance → Restore personal extensions**, choose plugins
+or language tools. This opens a fresh Neovim with your trusted personal Lua
+and skips project `.lazy.lua`. Review the list before confirming. Wait for
+completion and use `:qa` to return. Restore leaves unrelated packages alone.
+Reopen the workspace after changes or installation.
+
+Use **Features → Language Support** for built-in language choices and
+**Packages** to select Private or Shared and review installations.
 The starter still uses `managed = true` for tools supplied through Manager.
 Those entries follow Manager's verified bindings and enabled components.
-To manage a tool yourself, replace its entry with a personal version, for example
+To use personal Mason instead, replace the entry in your existing list.
 
 ```lua
 return {
   pyright = {
-    version = "1.1.414", bin = "pyright-langserver",
+    bin = "pyright-langserver",
     requires = { "node", "npm" }, lsp = "pyright",
     config = { settings = { python = { analysis = { typeCheckingMode = "basic" } } } },
   },
@@ -827,7 +838,11 @@ Here `pyright` is the Mason package, `bin` the installed executable and `lsp`
 the Neovim server name. Without `lsp` no language server starts. Use `args`
 to override the server's arguments. Declare prerequisites in `requires`.
 Install them separately if missing. Local Mason executables must match
-their receipt and version. They never become global shell commands.
+their receipt and any requested version. With no version, restore installs
+the current registry version if missing and accepts an existing valid copy.
+Use `:Mason` to update personal packages. To require a particular version,
+add a field such as `version = "1.1.414"`. Personal packages stay out of the
+global shell path. Manager cannot update them or control custom plugins.
 Tinymist stays with the workspace for Typst editing, preview and navigation.
 A replacement formatter can define `:EditorFormat` for the workspace menu.
 

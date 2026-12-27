@@ -186,6 +186,23 @@ check(cursor()[1] == 1 and cursor()[2] == last_char_col(1),
 
 -- Multibyte text, tabs and width changes.
 local wide = string.rep("界", 200)
+for _, text in ipairs({ long, wide }) do
+  reset({ "one", text, "three" }, { 2, 0 })
+  local middle = first_row(2) + 2
+  local col = col_on_row(2, middle)
+  api.nvim_win_set_cursor(0, { 2, col })
+  feed("<Down>")
+  check(cursor()[1] == 2 and row(2, cursor()[2]) == middle + 1, "Down skipped a screen row")
+  feed("<Up>")
+  check(cursor()[1] == 2 and row(2, cursor()[2]) == middle, "Up skipped a screen row")
+  -- Keep the same cell width so inserting the marker does not reflow the wrap.
+  feed(text == wide and "i<Up>甲<Esc>" or "i<Up>X<Esc>")
+  check(cursor()[1] == 2 and row(2, cursor()[2]) == middle - 1, "Insert Up skipped a screen row")
+  feed(text == wide and "i<Down>乙<Esc>" or "i<Down>Y<Esc>")
+  check(cursor()[1] == 2 and row(2, cursor()[2]) == middle, "Insert Down skipped a screen row " .. vim.inspect({cursor(),middle,row(2,cursor()[2]),text:sub(1,3)}))
+  feed("j")
+  check(cursor()[1] == 3 and api.nvim_buf_line_count(0) == 3, "j must move by logical line")
+end
 reset({ "\tbegin", wide }, { 1, 1 })
 feed("<Up>")
 check(cursor()[1] == 1 and cursor()[2] == 0, "Up mishandled tabs or indentation")
@@ -306,8 +323,8 @@ api.nvim_win_set_cursor(0, { 1, 3 })
 check(fallback.wrap("i", "<Up>")() == api.nvim_replace_termcodes("<C-Home>", true, true, true),
   "blink.cmp fallback did not use the document-start mapping")
 api.nvim_win_set_cursor(0, { 1, 3 })
-check(fallback.wrap("i", "<Down>")() == api.nvim_replace_termcodes("<Down>", true, true, true),
-  "blink.cmp fallback changed ordinary Insert Down")
+check(fallback.wrap("i", "<Down>")() == api.nvim_replace_termcodes("<C-o>gj", true, true, true),
+  "blink.cmp fallback did not move by display row")
 
 print("Editor arrow checks passed.")
 vim.cmd("qa!")

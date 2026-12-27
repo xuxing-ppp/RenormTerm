@@ -3,6 +3,10 @@ local M = {}
 -- The Python module is the only writer. This module reads settings.json
 -- directly and delegates every change to the non-interactive setter.
 local cache
+local config = vim.env.RENORM_CONFIG or vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h:h")
+local shortcuts = vim.json.decode(table.concat(vim.fn.readfile(
+  config .. "/../shortcuts.json"), "\n"))
+M.shortcuts = shortcuts
 
 local function config_dir()
   return vim.fs.dirname(vim.fn.stdpath("config"))
@@ -58,7 +62,13 @@ local function decode()
         values.menu_theme = data.menu_theme
       end
     end
-    for _, name in ipairs({ "tab_icons", "temporary_file_tabs", "typst_save_only" }) do
+    if data.workspace_prefix ~= nil and not shortcuts.prefixes[data.workspace_prefix] then status = "malformed" end
+    if data.hint_delay ~= nil then
+      if vim.tbl_contains(shortcuts.delays, data.hint_delay) then values.hint_delay = data.hint_delay
+      else status = "malformed" end
+    end
+    for _, name in ipairs({ "tab_icons", "temporary_file_tabs", "typst_save_only",
+      "tree_follow", "tree_hidden", "tree_ignored" }) do
       if data[name] ~= nil then
         if type(data[name]) ~= "boolean" then
           values, status = { version = 1 }, "malformed"
@@ -78,6 +88,18 @@ local function decode()
   end
   cache = { key = key, data = data, status = status }
   return data, status
+end
+
+function M.explorer()
+  local data, status = decode()
+  if status ~= "ok" then data = {} end
+  return { follow_file = bool(data.tree_follow, false), hidden = bool(data.tree_hidden, false),
+    ignored = bool(data.tree_ignored, true) }
+end
+
+function M.hint_delay()
+  local data, status = decode()
+  return status == "ok" and data.hint_delay or shortcuts.delay
 end
 
 function M.preview_defaults()

@@ -171,21 +171,6 @@ def _file_state(path):
 # ---------------------------------------------------------------------------
 
 
-def _mason_pin(app, name):
-    for filename in ("deps/mason.txt", "deps/mason-optional.txt"):
-        try:
-            lines = (Path(app.ROOT) / filename).read_text().splitlines()
-        except OSError:
-            continue
-        for line in lines:
-            if "@" not in line or line.startswith("#"):
-                continue
-            key, version = line.split("@", 1)
-            if key == name:
-                return version
-    return None
-
-
 def _dependency_chains(catalog, goals):
     """Return shortest prerequisite chain from an explicitly selected goal."""
     chains = {name: [name] for name in sorted(goals)}
@@ -346,12 +331,12 @@ def build_plan(app, config, *, goals, required=None, preset=None,
                                    / deps.release_entry(name)),
                     )
                 else:
-                    version = _mason_pin(app, name)
+                    version = renorm_private.mason_targets(app, [name])[name]
                     executable = deps.mason[name]["executable"]
                     item.update(
                         action=requested, backend=backend,
                         source=f"Mason package {name}" + (f"@{version}" if version else ""),
-                        version=state.get("version") if requested == "repair" else version,
+                        version=version,
                         target=str(Path(app.RUNTIME_DATA) / "mason/bin" / executable),
                     )
                 items.append(item)
@@ -437,7 +422,7 @@ def build_plan(app, config, *, goals, required=None, preset=None,
                                / deps.release_entry(name)),
                 )
             elif name in deps.mason:
-                version = _mason_pin(app, name)
+                version = renorm_private.mason_specs(app.ROOT).get(name)
                 executable = deps.mason[name]["executable"]
                 item.update(
                     action="install", backend=renorm_private.BACKEND_MASON,
@@ -1498,12 +1483,14 @@ def _verify_release_stage(app, deps, stage, name):
     return renorm_private.BACKEND_RELEASE, str(version), entry
 
 
-def _verify_mason_stage(app, deps, stage, name):
+def _verify_mason_stage(app, deps, stage, name, target):
     package = Path(stage) / "mason/packages" / name
     executable = Path(stage) / "mason/bin" / deps.mason[name]["executable"]
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise InstallError(f"Prepared Mason {name} executable is missing: {executable}")
     version = _mason_receipt_version(package, name)
+    if target != "latest" and version != target:
+        raise InstallError(f"Prepared Mason {name} version {version} does not match {target}")
     _evidence, ready = deps._mason_probe(
         name, executable, env=app.editor_env(stage), runtime=stage)
     if not ready:
@@ -1572,7 +1559,7 @@ def _prepare_runtime(app, plan, root, options, deps):
     app.relocate_links(stage)
     for item in mason_items:
         name = item["name"]
-        backend, version = _verify_mason_stage(app, deps, stage, name)
+        backend, version = _verify_mason_stage(app, deps, stage, name, item["version"])
         installs[name] = (backend, version)
     current_records = renorm_private.load(app)
     updated = renorm_private.records_with_changes(
@@ -1744,7 +1731,7 @@ def _prepare_package_transaction(app, plan, journal):
                 _remove_stage_package(app, stage, name, backend, deps)
                 app.editor_check(stage, mason_names=[name], nvim=nvim)
                 app.relocate_links(stage)
-                backend, version = _verify_mason_stage(app, deps, stage, name)
+                backend, version = _verify_mason_stage(app, deps, stage, name, items[name]["version"])
                 installs[name] = (backend, version)
         if installs:
             updated = renorm_private.records_with_changes(
@@ -1824,7 +1811,8 @@ def _prepare_upgrade_transaction(app, plan, journal):
                         stage, mason_names=[item["name"] for item in mason_items],
                         nvim=nvim)
                 for item in mason_items:
-                    backend, version = _verify_mason_stage(app, deps, stage, item["name"])
+                    backend, version = _verify_mason_stage(
+                        app, deps, stage, item["name"], item["version"])
                     installs[item["name"]] = (backend, version)
             if release_items or mason_items or plan.get("lazy_sync"):
                 app.relocate_links(stage)
@@ -1849,7 +1837,7 @@ def _prepare_upgrade_transaction(app, plan, journal):
                 if backend == renorm_private.BACKEND_RELEASE:
                     _verify_release_stage(app, deps, stage, name)
                 elif backend == renorm_private.BACKEND_MASON:
-                    _verify_mason_stage(app, deps, stage, name)
+                    _verify_mason_stage(app, deps, stage, name, existing["pin"])
                 else:
                     raise InstallError(
                         f"Target Core Private dependency has an unsupported backend: {name}")

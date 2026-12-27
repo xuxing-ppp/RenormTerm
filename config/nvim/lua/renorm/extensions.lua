@@ -97,7 +97,7 @@ function M.plugins(specs, lock, lockfile, root)
     target[#target + 1] = spec
   end
   collect(specs, "plugins.lua", result)
-  local project = vim.fs.find(".lazy.lua", { upward = true, type = "file" })[1]
+  local project = not vim.g.renorm_personal_restore and vim.fs.find(".lazy.lua", { upward = true, type = "file" })[1]
   if project then
     local content = vim.secure.read(project)
     if content then collect(assert(loadstring(content, "@" .. project))(), project, result) end

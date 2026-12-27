@@ -85,7 +85,7 @@ local plugins = {
     },
   } },
   { "folke/which-key.nvim", opts = {
-    delay = vim.json.decode(table.concat(vim.fn.readfile(vim.env.RENORM_CONFIG .. "/../shortcuts.json"), "\n")).delay,
+    delay = require("renorm.settings").hint_delay(),
     triggers = { { "<Space>", mode = "n" } },
     icons = { group = "", mappings = false },
   } },

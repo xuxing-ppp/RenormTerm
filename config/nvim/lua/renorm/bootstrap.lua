@@ -29,52 +29,8 @@ local function check_plugins()
   assert(#names == 0, "Locked plugins not available: " .. table.concat(names, ", "))
 end
 
-local function pinned_tools()
-  local pinned = {}
-  for _, file in ipairs({ "deps/mason.txt", "deps/mason-optional.txt" }) do
-    local path = vim.env.RENORM_ROOT .. "/" .. file
-    if vim.fn.filereadable(path) == 1 then
-      for _, item in ipairs(vim.fn.readfile(path)) do
-        local name, version = item:match("^(.+)@([^@]+)$")
-        if name then pinned[name] = version end
-      end
-    end
-  end
-  return pinned
-end
-
-local function wanted_tools()
-  local names = {}
-  if vim.env.RENORM_MASON_NAMES then
-    local ok, decoded = pcall(vim.json.decode, vim.env.RENORM_MASON_NAMES)
-    if ok and type(decoded) == "table" then
-      for _, name in ipairs(decoded) do names[name] = true end
-      return names
-    end
-  end
-  -- Private Mason intent comes only from authoritative installation records.
-  local path = vim.env.RENORM_STATE .. "/private-installations.json"
-  if vim.fn.filereadable(path) == 1 then
-    local ok, data = pcall(function()
-      return vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
-    end)
-    if ok and type(data) == "table" and type(data.installations) == "table" then
-      for name, record in pairs(data.installations) do
-        if type(record) == "table" and record.backend == "Mason" then
-          names[name] = true
-        end
-      end
-    end
-  end
-  return names
-end
-
-function M.sync_mason(names)
-  local selected = wanted_tools()
-  if names then
-    selected = {}
-    for _, name in ipairs(names) do selected[name] = true end
-  end
+function M.sync_mason()
+  local selected = vim.json.decode(assert(vim.env.RENORM_MASON_TARGETS))
   if next(selected) then
     local manager = require("mason")
     local darwin = vim.uv.os_uname().sysname == "Darwin"
@@ -82,16 +38,11 @@ function M.sync_mason(names)
       max_concurrent_installers = darwin and 8 or 4 })
     local registry = require("mason-registry")
     local wanted, pending, errors = {}, 0, {}
-    local pinned = pinned_tools()
-    for name in pairs(selected) do
-      local version = pinned[name]
-      if names then assert(version, "No Mason pin for " .. name) end
-      if version then
-        local existing = receipt(name)
-        local source = existing and (existing.source or existing.primary_source)
-        if not source or not vim.endswith(source.id, "@" .. version) then
-          wanted[name] = version
-        end
+    for name, version in pairs(selected) do
+      local existing = receipt(name)
+      local source = existing and (existing.source or existing.primary_source)
+      if not source or not vim.endswith(source.id, "@" .. version) then
+        wanted[name] = version
       end
     end
     if next(wanted) then
@@ -102,7 +53,7 @@ function M.sync_mason(names)
       for name, version in pairs(wanted) do
         pending = pending + 1
         remaining[name] = true
-        registry.get_package(name):install({ version = version }, function(success, failure)
+        registry.get_package(name):install(version == "latest" and {} or { version = version }, function(success, failure)
           if not success then
             errors[#errors + 1] = name .. ": " .. tostring(failure)
           end

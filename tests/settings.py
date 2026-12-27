@@ -80,6 +80,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(renorm_settings.defaults(), {
             "menu_theme": "dark", "tab_icons": True,
             "temporary_file_tabs": True, "typst_save_only": False,
+            "tree_follow": False, "tree_hidden": False, "tree_ignored": True,
+            "workspace_prefix": "Ctrl+r", "hint_delay": 250,
         })
         self.assertEqual(data, {"version": 1})
         self.assertFalse((self.config / "settings.json").exists())
@@ -287,12 +289,37 @@ class SettingsUITests(unittest.TestCase):
         self.assertEqual(len(ui.rows()), 1)
         ui.section = 1
         self.assertEqual([row["kind"] for row in ui.rows()],
-                         ["tab_icons", "temporary_file_tabs", "personal"])
+                         ["tab_icons", "temporary_file_tabs", "personal", "tree_follow", "tree_hidden", "tree_ignored"])
         ui.section = 2
         rows = ui.rows()
         self.assertEqual(len(rows), len(EXPECTED) + 1)
         self.assertEqual(rows[-1]["kind"], "typst_save_only")
         self.assertIn(".docx  Word document", [row.get("label") for row in rows])
+
+    def test_workspace_and_tree_settings(self):
+        ui = renorm_settings_ui.SettingsUI(self.app())
+        ui._handle("4")
+        self.assertEqual((ui.focus, ui.section), ("content", 3))
+        self.assertEqual([r["value"] for r in ui.rows()], ["Ctrl+r", 250])
+        ui._handle(" ")
+        ui._handle("j")
+        ui._change(ui.rows()[1], -1)
+        self.assertEqual(ui.data, {"version": 1, "workspace_prefix": "Ctrl+g", "hint_delay": 0})
+        ui._handle("r")
+        self.assertNotIn("hint_delay", ui.data)
+        ui._handle("2")
+        for row in ui.rows()[3:]:
+            ui._change(row)
+        self.assertEqual([ui.data[k] for k in ("tree_hidden", "tree_follow", "tree_ignored")], [True, True, False])
+        ui._reset_section()
+        self.assertEqual(ui.data, {"version": 1, "workspace_prefix": "Ctrl+g"})
+        ui._handle("4")
+        ui._reset_section()
+        self.assertEqual(ui.data, {"version": 1})
+        for key, value in (("hint_delay", False), ("hint_delay", 10), ("hint_delay", 250.0),
+                           ("workspace_prefix", "Space"), ("tree_ignored", "off")):
+            with self.assertRaises(renorm_settings.SettingsError):
+                renorm_settings.validate({"version": 1, key: value})
 
     def test_theme_write_persists_without_runtime_changes(self):
         fake, app = self.workspace()
@@ -369,7 +396,7 @@ class SettingsUITests(unittest.TestCase):
         fake, app = self.workspace(icons=True)
         ui = renorm_settings_ui.SettingsUI(app)
         ui.section = 1
-        icons, tabs, _ = ui.rows()
+        icons, tabs = ui.rows()[:2]
         ui._save(icons, "off")
         self.assertFalse(fake.icons)
         ui._save(tabs, "off")

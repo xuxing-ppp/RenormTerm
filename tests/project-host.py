@@ -509,15 +509,15 @@ def lifecycle(manager, source, destination):
                lambda: b"Project  " in first.output and b"project-a" in first.output)
     first.resize(28, 100)
     eventually("bar restores the full path", lambda: root_banner in first.output)
-    first.keys(b"\x12e")
-    eventually("Ctrl-r e opens the same sidebar", lambda: manager.editor(project, tree_windows) == "1")
+    first.keys(b"\x1b[19~e")
+    eventually("F8 e opens the same sidebar", lambda: manager.editor(project, tree_windows) == "1")
     first.keys(b"\x1b[19~e")
     eventually("F8 e hides the same sidebar", lambda: manager.editor(project, tree_windows) == "0")
     first.keys(b"\x1b[19~e")
     eventually("F8 e restores the sidebar", lambda: manager.editor(project, tree_windows) == "1")
     first.drain()
     first.output = b""
-    first.keys(b"\x12")
+    first.keys(b"\x1b[19~")
     eventually("global prefix hint appears after a pause", lambda: b"Toggle File Tree" in first.output)
     first.output = b""
     first.keys(b"\x1b")
@@ -539,10 +539,10 @@ def lifecycle(manager, source, destination):
     assert manager.editor(project, edit) == "1"
     assert manager.editor(project, "&filetype") == "text"
     first.keys(b"iabc ")
-    first.keys(b"\x12\x12a")
-    eventually("double Ctrl-r passes the Insert-mode register command",
+    first.keys(b"\x12a")
+    eventually("single Ctrl-r passes the Insert-mode register command",
                lambda: "abc pass" in (manager.editor(project, "getline(1)") or ""))
-    first.keys(b"\x12e")
+    first.keys(b"\x1b[19~e")
     eventually("global shortcuts work while inserting", lambda: manager.editor(project, tree_windows) == "0")
     first.keys(b"\x1b")
     eventually("back in Normal mode", lambda: manager.editor(project, "mode()") == "n")
@@ -610,12 +610,15 @@ def lifecycle(manager, source, destination):
     first.click(0, outside_x + origin_x, outside_y + origin_y)
     eventually("a click in the editor then focuses it",
                lambda: manager.editor(project, "expand('%:t')") == file.name)
-    preview_shortcuts(manager, project, source, first.keys, first.resize, eventually)
+    def preview_keys(data):
+        first.keys(data.replace(b"\x12", b"\x1b[19~"))
+
+    preview_shortcuts(manager, project, source, preview_keys, first.resize, eventually)
     second = Frontend(alias)
     eventually("the aliased path reused the session", lambda: manager.client_count(project) == 2)
     first.output = b""
     second.output = b""
-    first.keys(b"\x12ws\x12wp")
+    first.keys(b"\x1b[19~ws\x1b[19~wp")
     eventually("Projects opened only for the initiating client",
                lambda: recent_screen(manager, project) and b"Projects" in first.output
                and b"Projects" not in second.output)

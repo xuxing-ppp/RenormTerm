@@ -54,16 +54,24 @@ def readme_table(data):
     return "\n".join(rows)
 
 
-def bindings(data, entry, session="", token=None, f8=False, quit_graphics=False):
+def effective_prefix(data, settings, override=None):
+    return "F8" if override == "F8" else settings.get("workspace_prefix", data["prefix"])
+
+
+def bindings(data, entry, session="", token=None, prefix=None, quit_graphics=False):
     quote = json.dumps
     graphics = token is None
     reset = 'SwitchToMode "Normal";'
     modes = {mode: {} for mode in MODES.values()}
-    modes["Normal"] = {"Ctrl r": 'SwitchToMode "Pane";'}
-    if f8:
-        modes["Normal"]["F8"] = 'SwitchToMode "Pane";'
-        modes["Pane"]["F8"] = f"{reset} Write 27 91 49 57 126;"
-    modes["Pane"]["Ctrl r"] = f"{reset} Write 18;"
+    # The session config and client preset are merged. Only a client (or
+    # standalone graphics session) owns the prefix, never their shared base.
+    modes["Normal"] = {}
+    if token or quit_graphics:
+        prefix = prefix or data["prefix"]
+        key = prefix.replace("+", " ")
+        sequence = " ".join(map(str, data["prefixes"][prefix]))
+        modes["Normal"][key] = 'SwitchToMode "Pane";'
+        modes["Pane"][key] = f"{reset} Write {sequence};"
 
     def run(*args):
         return "Run " + " ".join(map(quote, args)) + " { background true; };"

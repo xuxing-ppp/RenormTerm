@@ -154,6 +154,74 @@ class Editor(unittest.TestCase):
           config=function() vim.api.nvim_create_user_command("EditorFormat",function() vim.g.formatted=true end,{}) end}}''')
         self.nvim('vim.cmd.edit("example.md"); require("renorm.keys").run("format"); assert(vim.g.formatted)')
 
+    def test_tree_preferences(self):
+        self.editor.parent.mkdir(parents=True)
+        self.env["RENORM_PROJECT_ROOT"] = str(self.base / "project")
+        project = self.base / "project"
+        project.mkdir()
+        for name in ("a.txt", "b.txt", ".hidden"):
+            (project / name).touch()
+        (self.editor.parent / "settings.json").write_text(json.dumps(dict(
+            version=1, tree_follow=True, tree_hidden=True, tree_ignored=False, hint_delay=0)))
+        self.nvim('''
+          local root = vim.env.RENORM_PROJECT_ROOT
+          local files = require("renorm.files")
+          assert(require("renorm.settings").hint_delay() == 0)
+          local win = vim.api.nvim_get_current_win()
+          vim.cmd.edit(root .. "/b.txt")
+          files.restore({cwd=root, selected=root.."/a.txt"})
+          local function picker() return Snacks.picker.get({source="explorer"})[1] end
+          local function selected(path)
+            assert(vim.wait(1800, function()
+              local item = picker() and picker():current()
+              return item and item.file == root .. "/" .. path
+            end, 20), vim.inspect(files.snapshot()))
+            vim.wait(100)
+            assert(picker():current().file == root.."/"..path, vim.inspect(files.snapshot()))
+            assert(vim.api.nvim_get_current_win() == win and picker():cwd() == root)
+          end
+          selected("b.txt")
+          assert(picker().opts.hidden and not picker().opts.ignored)
+          vim.cmd.edit(root .. "/a.txt")
+          selected("a.txt")
+          vim.cmd.edit(vim.uv.cwd() .. "/test.lua")
+          selected("a.txt")
+          picker():action("toggle_hidden")
+          assert(not picker().opts.hidden)
+          local path = require("renorm.settings").path()
+          assert(vim.json.decode(vim.fn.readfile(path)[1]).tree_hidden)
+          vim.fn.writefile({'{"version":1,"tree_follow":false,"tree_ignored":true}'},path)
+          assert(not picker().opts.ignored)
+          files.close_sidebar()
+          vim.wait(120)
+          files.restore({cwd=root, selected=root.."/a.txt"})
+          selected("a.txt")
+          vim.cmd.edit(root .. "/b.txt")
+          selected("a.txt")
+          assert(not picker().opts.hidden and picker().opts.ignored)
+          files.close_sidebar()
+        ''')
+
+    def test_private_mason_targets(self):
+        # Do not contact the registry or install anything into the host runtime.
+        self.nvim("""
+          local installs = {}
+          package.loaded.mason = {setup = function(opts) assert(opts.PATH == "skip") end}
+          package.loaded["mason-registry"] = {
+            refresh = function(done) done(true) end,
+            get_package = function(name)
+              return {install = function(_, opts, done)
+                installs[name] = opts
+                done(true)
+              end}
+            end,
+          }
+          vim.env.RENORM_DATA = vim.uv.cwd()
+          vim.env.RENORM_MASON_TARGETS = vim.json.encode({new="latest", repair="1.2", tinymist="v0.15.14"})
+          require("renorm.bootstrap").sync_mason()
+          assert(vim.deep_equal(installs, {new={}, repair={version="1.2"}, tinymist={version="v0.15.14"}}))
+        """)
+
     def test_managed(self):
         self.nvim()
         self.env["RENORM_PLAN"] = str(self.base / "plan.json")
@@ -221,7 +289,8 @@ class Editor(unittest.TestCase):
         restore = 'dofile(vim.env.RENORM_ROOT.."/tests/editor-mason.lua")'
         tools.write_text('return { testserver = { version = "1.0", lsp = "outside_catalog" } }')
         self.nvim('vim.g.unsupported = true; ' + restore)
-        tools.write_text(declaration)
+        unpinned = declaration.replace('version = "1.0", ', '').replace('version = "1.0"', '')
+        tools.write_text(unpinned)
         (self.base / ".project").touch()
         self.nvim('assert(not vim.lsp.is_enabled("outside_catalog")); ' + restore)
         receipt = self.data / "mason/packages/testserver/mason-receipt.json"
@@ -247,6 +316,8 @@ class Editor(unittest.TestCase):
               assert(vim.api.nvim_get_current_line() == "local x = 1", vim.fn.execute("messages"))''')
         tools.write_text(declaration.replace('"1.0"', '"2.0"'))
         self.nvim('assert(not vim.lsp.is_enabled("outside_catalog")); ' + restore)
+        tools.write_text(unpinned)
+        self.nvim(attach)
         tools.write_text(declaration)
         self.nvim(restore)
         self.nvim(attach)

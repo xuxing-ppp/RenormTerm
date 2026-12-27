@@ -17,7 +17,7 @@ function M.declare(specs)
     assert(name ~= "tinymist" and spec.bin ~= "tinymist" and spec.lsp ~= "tinymist",
       "Tinymist is reserved for RenormTerm")
     assert((spec.managed == true and not spec.version) or
-      (not spec.managed and identifier(spec.version)), "Choose managed or an exact version for " .. name)
+      (not spec.managed and (spec.version == nil or identifier(spec.version))), "Choose managed or an exact version for " .. name)
     for _, dep in ipairs(spec.requires or {}) do assert(identifier(dep), "Invalid prerequisite: " .. name) end
     if spec.lsp then
       assert(identifier(spec.lsp) and not servers[spec.lsp], "Invalid or duplicate server: " .. tostring(spec.lsp))
@@ -39,7 +39,8 @@ local function receipt_matches(package, name, spec, path)
     vim.json.decode(table.concat(vim.fn.readfile(file), "\n")))
   local target = receipt.install_options.target
   local link = receipt.links.bin[spec.bin or name]
-  return receipt.name == name and receipt:get_installed_package_version() == spec.version
+  local version = receipt:get_installed_package_version()
+  return receipt.name == name and identifier(version) and (not spec.version or version == spec.version)
     and (not target or require("mason-core.platform").is[target])
     and link and uv.fs_realpath(package .. "/" .. link) == path
 end
@@ -97,7 +98,7 @@ local function restore()
       local command, reason = M.command(name)
       if not command then
         local blocked = prerequisite(spec)
-        review[#review + 1] = (blocked and "Skip " or "Install ") .. name .. "@" .. spec.version .. " (" .. reason .. ")"
+        review[#review + 1] = (blocked and "Skip " or "Install ") .. name .. "@" .. (spec.version or "latest") .. " (" .. reason .. ")"
         if not blocked then pending[#pending + 1] = name end
       end
     end

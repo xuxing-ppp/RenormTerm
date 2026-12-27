@@ -26,7 +26,8 @@ import renorm_title
 
 SETTINGS_TITLE = "RenormTerm Settings"
 SETTINGS_ARGUMENT = "_settings"
-SECTIONS = (("appearance", "Appearance"), ("editor", "Editor"), ("preview", "Preview"))
+SECTIONS = (("appearance", "Appearance"), ("editor", "Editor"), ("preview", "Preview"),
+            ("workspace", "Workspace"))
 MODE_LABELS = {"pdf": "PDF", "live": "Live PDF", "markdown": "Markdown", "disabled": "Disabled"}
 REFRESH_VALUES = (("change", "On change"), ("save", "On save"))
 THEME_NOTICE = "Theme saved. Close and reopen the workspace to apply."
@@ -62,7 +63,7 @@ def personal_configuration(app, prompt):
         return ""
     entry = directory / "init.lua"
     if choice == "path":
-        prompt.confirm(f"{entry} — Edit options and keymaps here. Reopen the workspace to apply changes.",
+        prompt.confirm(f"{entry} — Edit keys in init.lua, plugins in plugins.lua and language tools in tools.lua. Reopen to apply.",
                        [("back", "Back")], "back", ())
         return ""
     target = directory if choice == "directory" else entry
@@ -73,21 +74,42 @@ def personal_configuration(app, prompt):
             if _remote(app, session, expression) != "1":
                 raise RuntimeError("Could not open in the workspace editor")
             return "Opened in workspace. Close this menu to edit."
-        prompt.mouse.enable(False)
-        curses.def_prog_mode()
-        curses.endwin()
-        try:
-            code = app.standalone_nvim(config_path=target)
-        finally:
-            curses.reset_prog_mode()
-            prompt.screen.clear()
-            prompt.screen.refresh()
-            prompt.mouse.enable(True)
+        code = _open_editor(app, prompt, config_path=target)
         if code:
             raise RuntimeError(f"Neovim exited with status {code}")
         return "Reopen the workspace to apply changes."
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
         prompt.confirm(f"{target} — {error}", [("back", "Back")], "back", ())
+        return ""
+
+
+def _open_editor(app, prompt, **options):
+    prompt.mouse.enable(False)
+    curses.def_prog_mode()
+    curses.endwin()
+    try:
+        return app.standalone_nvim(**options)
+    finally:
+        curses.reset_prog_mode()
+        prompt.screen.clear()
+        prompt.screen.refresh()
+        prompt.mouse.enable(True)
+
+
+def restore_personal(app, prompt):
+    choice = prompt.choose("Load trusted personal configuration and review", [
+        ("EditorRestorePlugins", "Personal plugins · plugins.lua"),
+        ("EditorRestoreTools", "Personal language tools · tools.lua"),
+    ])
+    if not choice:
+        return ""
+    try:
+        code = _open_editor(app, prompt, restore=choice)
+        if code:
+            raise RuntimeError(f"Neovim exited with status {code}")
+        return "Reopen the workspace to load restored items."
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+        prompt.confirm(f"{app.CONFIG / 'editor'} — {error}", [("back", "Back")], "back", ())
         return ""
 
 
@@ -165,6 +187,19 @@ class SettingsUI:
                 "kind": "personal", "label": "Personal configuration",
                 "value": "open", "options": [("open", "Open…")], "readonly": True,
             })
+            for key, label in (("tree_follow", "Follow current file"), ("tree_hidden", "Show hidden files"),
+                               ("tree_ignored", "Show gitignored files")):
+                rows.append({"kind": key, "key": key, "label": label,
+                             "value": "on" if self.data.get(key, self.defaults[key]) else "off",
+                             "options": [("on", "On"), ("off", "Off")], "readonly": False,
+                             "note": "Reopen tree"})
+        elif section == "workspace":
+            for key, label, note in (("workspace_prefix", "Global prefix", "Next connection"),
+                                     ("hint_delay", "Shortcut hint delay", "Restart workspace")):
+                options = [(v, f"{v} ms" if key == "hint_delay" else v)
+                           for v in renorm_settings.BY_KEY[key]["values"]]
+                rows.append({"kind": key, "key": key, "label": label, "options": options,
+                             "value": self.data.get(key, self.defaults[key]), "readonly": False, "note": note})
         else:
             for ext in sorted(self.catalog):
                 entry = self.catalog[ext]
@@ -209,18 +244,13 @@ class SettingsUI:
         self.notice_role = "hint"
         kind = row["kind"]
         try:
-            if kind == "menu_theme":
-                renorm_settings.set_value(self.config, self.root, "menu_theme", value)
-            elif kind == "tab_icons":
-                renorm_settings.set_value(self.config, self.root, "tab_icons", value == "on")
-            elif kind == "temporary_file_tabs":
-                renorm_settings.set_value(self.config, self.root,
-                                          "temporary_file_tabs", value == "on")
-            elif kind == "typst_save_only":
+            if kind == "typst_save_only":
                 renorm_settings.set_value(self.config, self.root,
                                           "typst_save_only", value == "save")
             elif kind == "preview":
                 renorm_settings.set_preview(self.config, self.root, row["ext"], value)
+            else:
+                renorm_settings.set_value(self.config, self.root, row["key"], value)
         except (OSError, renorm_settings.SettingsError) as error:
             self.notice = str(error) or "Could not update settings"
             self.notice_role = "warning"
@@ -376,7 +406,7 @@ class SettingsUI:
             if self.focus == "content":
                 self.focus = "nav"
             return False
-        if key in ("1", "2", "3"):
+        if key in ("1", "2", "3", "4"):
             self.section = int(key) - 1
             self.row = 0
             self.offset = 0
@@ -466,7 +496,7 @@ class SettingsUI:
         if narrow:
             x = 2
             for index, (_, name) in enumerate(SECTIONS):
-                text = f"{index + 1} {name}"
+                text = f"{index + 1} {name}" if width >= 53 else f"{index + 1} {name[:4]}"
                 active = index == self.section
                 role = "selected" if active and self.focus == "nav" else (
                     "title" if active else "hint")

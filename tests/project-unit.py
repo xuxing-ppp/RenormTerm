@@ -60,6 +60,21 @@ class ShortcutTests(unittest.TestCase):
         self.sequences = [key for seq, _, _, *extra in self.data["actions"]
                           for key in (seq, *(extra[1] if len(extra) > 1 else []))]
 
+    def test_single_prefix_and_passthrough(self):
+        data = self.data
+        base = renorm_keys.bindings(data, "renorm")
+        self.assertNotIn('SwitchToMode "Pane";', base)
+        for choice, sequence in (("Ctrl+r", "18"), ("Ctrl+g", "7"), ("Ctrl+b", "2"), ("F8", "27 91 49 57 126")):
+            settings = {"workspace_prefix": choice}
+            self.assertEqual(renorm_keys.effective_prefix(data, settings), choice)
+            self.assertEqual(renorm_keys.effective_prefix(data, settings, "F8"), "F8")
+            self.assertEqual(settings["workspace_prefix"], choice)
+            keys = renorm_keys.bindings(data, "renorm", "workspace", "token", prefix=choice)
+            self.assertEqual(keys.count('SwitchToMode "Pane";'), 1)
+            key = choice.replace("+", " ")
+            self.assertIn(f'bind "{key}" {{ SwitchToMode "Pane";', keys)
+            self.assertIn(f'bind "{key}" {{ SwitchToMode "Normal"; Write {sequence};', keys)
+
     def test_generated_workspace_shortcuts(self):
         data = self.data
         self.assertNotIn("r", data["groups"])
@@ -67,9 +82,9 @@ class ShortcutTests(unittest.TestCase):
         self.assertEqual(data["groups"]["l"], "Layout")
         self.assertEqual(data["groups"]["b"], "Tabs")
         self.assertEqual(data["groups"]["w"], "Workspace")
-        keys = renorm_keys.bindings(data, "renorm", "workspace", "client", f8=True)
-        for binding in ('bind "Ctrl r" { SwitchToMode "Pane";',
-                        'bind "F8" { SwitchToMode "Pane";',
+        keys = renorm_keys.bindings(data, "renorm", "workspace", "client", prefix="F8")
+        self.assertNotIn('bind "Ctrl r" { SwitchToMode "Pane";', keys)
+        for binding in ('bind "F8" { SwitchToMode "Pane";',
                         'bind "l" { SwitchToMode "EnterSearch";',
                         'bind "b" { SwitchToMode "RenameTab";'):
             self.assertIn(binding, keys)
@@ -714,7 +729,7 @@ class WorkspaceRuntimeTests(unittest.TestCase):
                 with self.subTest(count=value, records=entries):
                     count.return_value = value
                     records.return_value = entries
-                    with self.assertRaisesRegex(RuntimeError, "Ctrl-r w d"):
+                    with self.assertRaisesRegex(RuntimeError, "workspace prefix then w d"):
                         self.manager.queue_action(name, "detach")
             count.return_value = 1
             records.return_value = clients

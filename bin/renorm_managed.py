@@ -389,8 +389,7 @@ def _upgrade_item(renorm_install, name, **fields):
     return item
 
 
-def _upgrade_target_details(app, name, backend, deps, archives, renorm_install,
-                            renorm_private):
+def _upgrade_target_details(app, name, backend, deps, archives, records, renorm_private):
     if backend == renorm_private.BACKEND_RELEASE:
         release = deps.releases.get(name)
         if release is None:
@@ -413,7 +412,7 @@ def _upgrade_target_details(app, name, backend, deps, archives, renorm_install,
     if backend == renorm_private.BACKEND_MASON:
         if name not in deps.mason:
             return None
-        version = renorm_install._mason_pin(app, name)
+        version = renorm_private.mason_targets(app, [name], records=records)[name]
         executable = deps.mason[name]["executable"]
         return {
             "backend": backend,
@@ -596,7 +595,7 @@ def _plan_upgrade(app, source, metadata, options):
                         detail = str(state.get("detail") or "")
                     details = _upgrade_target_details(
                         app, name, record["backend"], target_deps, archives,
-                        renorm_install, renorm_private)
+                        records, renorm_private)
                     if details is None:
                         error = (f"{name}: recorded Private backend "
                                  f"{record['backend']} is unavailable in the target application")
@@ -664,7 +663,7 @@ def _plan_upgrade(app, source, metadata, options):
                     continue
                 details = _upgrade_target_details(
                     app, name, backend, target_deps, archives,
-                    renorm_install, renorm_private)
+                    records, renorm_private)
                 reason = (
                     "New applicable Core dependency required after application upgrade; "
                     "not explicitly selected"

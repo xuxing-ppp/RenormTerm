@@ -426,6 +426,21 @@ class ManagerTests(unittest.TestCase):
             action.assert_called_once_with(self.app, ui._prompt)
         self.assertEqual(ui.notice, "Opened")
 
+    def test_personal_restore_opens_only_the_selected_review(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        ui.page = "maintenance"
+        entry = next(row for row in ui._maintenance_entries() if row.get("id") == "action:restore-personal")
+        settings = renorm_manager_ui.renorm_settings_ui
+        with patch.object(settings, "_open_editor", return_value=0) as launch:
+            for command in (None, "EditorRestorePlugins", "EditorRestoreTools"):
+                ui._prompt = SimpleNamespace(choose=lambda *_: command)
+                ui._run_action(entry["payload"])
+                if command:
+                    launch.assert_called_once_with(self.app, ui._prompt, restore=command)
+                    launch.reset_mock()
+                else:
+                    launch.assert_not_called()
+
     def test_ui_models_match_service_facts_and_keep_record_editing(self):
         ui = renorm_manager_ui.ManagerUI(self.app)
         self.assertEqual(ui._top_page(), "overview")
@@ -806,6 +821,8 @@ class ManagerTests(unittest.TestCase):
         ui._toggle_entry(residual_entry)
         self.assertIn(str(residual), ui._clean_selected)
         ui._handle(curses.KEY_DOWN)
+        ui._handle(curses.KEY_DOWN)
+        self.assertEqual(ui._selected_entry()["id"], "action:restore-personal")
         ui._handle(curses.KEY_DOWN)
         self.assertEqual(ui._selected_entry()["id"], "action:clean-review")
         ui._handle("\n")

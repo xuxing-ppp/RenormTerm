@@ -95,17 +95,8 @@ def _library_state(deps):
 
 @lru_cache(maxsize=64)
 def _mason_pin(root, name):
-    pins = {}
-    for filename in ("mason.txt", "mason-optional.txt"):
-        path = Path(root) / "deps" / filename
-        try:
-            for line in path.read_text().splitlines():
-                if "@" in line:
-                    key, version = line.rsplit("@", 1)
-                    pins[key] = version
-        except OSError:
-            continue
-    return pins.get(name)
+    import renorm_private
+    return renorm_private.mason_specs(root).get(name)
 
 
 def _release_pin(deps, name):
