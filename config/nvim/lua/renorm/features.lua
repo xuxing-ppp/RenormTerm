@@ -97,9 +97,24 @@ function M.enabled(identifier)
     and data.features[identifier] == true
 end
 
+-- The launcher and Settings both derive this table from the same fixed plan.
+-- Keep it local to this editor, including when starting nested processes.
+local editor_components
+if vim.env.RENORM_EDITOR_COMPONENTS then
+  editor_components = vim.json.decode(vim.env.RENORM_EDITOR_COMPONENTS)
+  vim.env.RENORM_EDITOR_COMPONENTS = nil
+end
+
+function M.set_editor_components(components)
+  editor_components = components
+end
+
 function M.language(identifier, role)
   local data = plan()
   if not data then return false end
+  if editor_components then
+    return (editor_components[identifier] or {})[role] == true
+  end
   local configured = data.configured_components[identifier]
   local components = data.components[identifier]
   return type(configured) == "table" and configured[role] == true

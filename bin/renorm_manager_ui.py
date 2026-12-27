@@ -532,8 +532,27 @@ class ManagerUI:
         if any(record.get("status") == "not-checked" for record in records):
             entries.append({"kind": "text", "role": "hint",
                             "text": "Not checked? Maintenance → Validate All includes unused tools."})
+        headings = {}
+        if self.tabs["packages"] == "language-tools":
+            servers = {tool for lang in self.catalog.languages.values()
+                       for tool in lang["components"].get("lsp", [])}
+            typst = self.catalog.languages["typst"]["components"]
+            integration = set(typst["lsp"] + typst["compiler"])
+            groups = {"Language servers": [], "Formatters & linters": [], "Typst integration": []}
+            for record in records:
+                name = record["name"]
+                section = ("Typst integration" if name in integration else
+                           "Language servers" if name in servers else "Formatters & linters")
+                groups[section].append(record)
+            records = []
+            for section, items in groups.items():
+                if items:
+                    headings[items[0]["name"]] = section
+                    records.extend(items)
         for record in records:
             name = record["name"]
+            if name in headings:
+                entries.append({"kind": "heading", "text": headings[name]})
             python = record.get("kind") == "python"
             provider = str(record.get("provider") or "").title()
             version = record.get("version")
@@ -678,6 +697,8 @@ class ManagerUI:
             entries.append({"kind": "text", "role": "hint",
                             "text": "Reserved for Typst preview and navigation. Keep it out of tools.lua."})
         elif self.catalog.mason.get(name, {}).get("lsp"):
+            if name == "ruff":
+                entries.append({"kind": "text", "text": "Python lint runs as an LSP. Manual formatting is independent."})
             entries.extend([
                 {"kind": "text", "role": "hint", "text": "Built-in LSP · Auto-start in Settings → Languages"},
                 {"kind": "text", "text": "Customize or replace it in " + str(self.app.CONFIG / "editor" / "tools.lua")},
@@ -1017,7 +1038,7 @@ class ManagerUI:
                       clip(self.notice, width - left - 4), self.notice_role)
         entries = self._entries()
         table = self.mode == "main" and self.page in TABS
-        rows = [entry for entry in entries if entry["kind"] == "row"] if table else []
+        rows = [entry for entry in entries if entry["kind"] in ("row", "heading")] if table else []
         body_start = 4
         if rows:
             for entry in entries:
@@ -1027,7 +1048,7 @@ class ManagerUI:
                     body_start += 1
             self._table_line(body_start, left + 2, width - left - 4)
             body_start += 1
-            visual = [("", "body", entry["id"]) for entry in rows]
+            visual = [(entry.get("text", ""), "title", entry.get("id")) for entry in rows]
         else:
             visual = self._visual_lines(entries, width - left - 2)
         selectable = self._selectable_ids(entries)
@@ -1053,7 +1074,7 @@ class ManagerUI:
             active = (selected_id is not None and entry_key == selected_id
                       and (self.mode != "main" or not self.menu_focus))
             space = width - left - 4
-            if rows:
+            if rows and entry_key:
                 extra = self._table_line(row, left + 2, space, rows[index], active)
                 if extra:
                     summary = extra

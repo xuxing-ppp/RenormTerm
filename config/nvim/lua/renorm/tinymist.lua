@@ -46,11 +46,25 @@ local function editing_buffer()
   return false
 end
 
+-- vim.lsp.enable(false) stops even the client used by live preview. Defer
+-- that operation until the last preview, export and sync shutdown have ended.
+local disable_after_preview = false
+
+function M.set_enabled(enabled)
+  disable_after_preview = not enabled and preview_required() or false
+  if not disable_after_preview then vim.lsp.enable("tinymist", enabled) end
+end
+
 -- vim.lsp.enable starts a client on FileType but does not stop it when the last
 -- matching buffer closes. Keep Tinymist only while an editor buffer or a live
 -- preview still needs it.
 function M.cleanup()
-  if preview_required() or editing_buffer() then return end
+  if preview_required() then return end
+  if disable_after_preview then
+    M.set_enabled(false)
+    return
+  end
+  if editing_buffer() then return end
   for _, client in ipairs(vim.lsp.get_clients({ name = "tinymist" })) do
     M.shutdown_client(client)
   end

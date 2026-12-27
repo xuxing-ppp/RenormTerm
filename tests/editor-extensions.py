@@ -472,6 +472,93 @@ class Editor(unittest.TestCase):
           assert(vim.deep_equal(installs, {new={}, repair={version="1.2"}, tinymist={version="v0.15.14"}}))
         """)
 
+    def test_live_language_services(self):
+        self.nvim()
+        server = self.base / "server"
+        shutil.copyfile(ROOT / "tests/editor-lsp.py", server)
+        server.chmod(0o700)
+        tools = {k: dict(available=True, command=str(server)) for k in ("pyright", "ruff", "tinymist")}
+        tools["markdownlint-cli2"] = dict(available=True, command="/usr/bin/true")
+        initial = {"python": {"lsp": False, "linter": False}, "typst": {"lsp": False},
+                   "markdown": {"linter": False}}
+        plan = dict(schema=6, tools=tools, commands={}, aliases={}, features={"typst_preview": True},
+                    configured_features={"typst_preview": True}, reasons={}, components=initial,
+                    configured_components=initial)
+        self.env["RENORM_PLAN"] = str(self.base / "plan.json")
+        (self.base / "plan.json").write_text(json.dumps(plan))
+        self.env["RENORM_EDITOR_COMPONENTS"] = json.dumps(dict(initial, python={"lsp": True, "linter": False}))
+        (self.base / "pyproject.toml").touch()
+        (self.base / "hot.lua").write_text('''
+          local tools = require("renorm.tools")
+          local preview = require("renorm.preview")
+          local function clients(server) return vim.lsp.get_clients({ name = server }) end
+          local function wait(server, count)
+            assert(vim.wait(2500, function() return #clients(server) == count end),
+              server .. " expected " .. count .. " clients: " .. vim.fn.execute("messages"))
+          end
+          local function apply(python, ruff, typst, lint)
+            local value = { python = { lsp = python, linter = ruff }, typst = { lsp = typst },
+              markdown = { linter = lint } }
+            assert(tools.apply_languages(vim.json.encode(value)) == 1)
+          end
+          vim.cmd.edit("draft.py")
+          vim.api.nvim_buf_set_lines(0, 0, -1, false, { "unsaved" })
+          local draft = vim.api.nvim_get_current_buf()
+          wait("pyright", 1)
+          apply(false, true, false, false)
+          wait("pyright", 0)
+          wait("ruff", 1)
+          apply(true, false, false, false)
+          wait("pyright", 1)
+          wait("ruff", 0)
+          assert(vim.bo[draft].modified and vim.api.nvim_buf_get_lines(draft,0,1,false)[1] == "unsaved")
+          vim.cmd.edit("check.md")
+          local lint = require("lint")
+          local runs = 0
+          lint.try_lint = function() runs = runs + 1 end
+          local function save() vim.api.nvim_exec_autocmds("BufWritePost", {buffer=0}) end
+          save()
+          assert(runs == 0)
+          apply(true, false, false, true)
+          save()
+          assert(runs == 1)
+          apply(true, false, false, false)
+          save()
+          assert(runs == 1)
+          vim.cmd.edit("preview.typ")
+          apply(true, false, true, false)
+          wait("tinymist", 1)
+          local id = clients("tinymist")[1].id
+          local active = true
+          preview.requires_tinymist = function() return active end
+          apply(true, false, false, false)
+          preview.release_service()
+          assert(clients("tinymist")[1].id == id)
+          apply(true, false, true, false)
+          active = false
+          preview.release_service()
+          assert(clients("tinymist")[1].id == id)
+          active = true
+          apply(false, false, false, false)
+          active = false
+          preview.release_service()
+          wait("tinymist", 0)
+          assert(not vim.lsp.is_enabled("tinymist") and vim.bo.filetype == "typst")
+          assert(preview.allowed("preview.typ", "live"))
+          assert(require("renorm.personal").open("plugins") == 1)
+          assert(require("renorm.personal").open("tools") == 1)
+          assert(require("renorm.personal").open("lazy") == 1)
+        ''')
+        self.run_cmd("nvim", "--headless", "-i", "NONE", "-n", "-u", CONFIG / "init.lua", "-c", '''
+          lua vim.api.nvim_create_autocmd("VimEnter", { once=true, callback=function()
+            vim.schedule(function()
+              local ok, e = xpcall(dofile, debug.traceback, "hot.lua")
+              if not ok then io.stderr:write(e, "\\n"); vim.cmd.cquit() end
+              vim.cmd("qa!")
+            end)
+          end })
+        ''')
+
     def test_managed(self):
         self.nvim()
         self.env["RENORM_PLAN"] = str(self.base / "plan.json")
@@ -551,6 +638,9 @@ class Editor(unittest.TestCase):
           vim.bo.filetype = "example"
           local function attached() return vim.lsp.get_clients({bufnr=0,name="outside_catalog"})[1] end
           assert(vim.wait(3000, function() return attached() ~= nil end, 20), vim.fn.execute("messages"))
+          local original = attached().id
+          assert(require("renorm.tools").apply_languages("{}") == 1)
+          assert(attached().id == original and vim.lsp.is_enabled("outside_catalog"))
           assert(attached().root_dir == vim.uv.cwd())
           assert(attached().config.cmd[1] == require("renorm.tools").command("testserver"))
           vim.fn.confirm = function() error("unnecessary restore") end

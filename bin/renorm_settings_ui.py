@@ -6,7 +6,6 @@ an already-running editor can apply a setting immediately.
 """
 
 from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
 import curses
 from contextlib import contextmanager
 import fcntl
@@ -58,14 +57,21 @@ def _remote(app, session, expression):
     return value
 
 
-def personal_configuration(app, prompt):
+PERSONAL_ACTIONS = (
+    ("file", "Editor settings", "init.lua"),
+    ("plugins", "Plugins", "plugins.lua"),
+    ("tools", "Language tools", "tools.lua"),
+    ("lazy", "Plugin manager", ":Lazy"),
+    ("directory", "Open configuration directory", ""),
+)
+
+
+def personal_configuration(app, prompt, choice=None):
     """Shared action for Settings and Manager, independent of stored preferences."""
     directory = app.CONFIG / "editor"
-    choice = prompt.choose("Personal Neovim configuration", [
-        ("file", "Open init.lua"),
-        ("directory", "Open configuration directory"),
-        ("path", "Show path and editing tips"),
-    ])
+    if choice is None:
+        choices = [(key, (label + "  " + name).rstrip()) for key, label, name in PERSONAL_ACTIONS]
+        choice = prompt.choose("Personal Neovim configuration", choices + [("path", "Show path and editing tips")])
     if not choice:
         return ""
     entry = directory / "init.lua"
@@ -73,15 +79,19 @@ def personal_configuration(app, prompt):
         prompt.confirm(f"{entry} — Edit keys in init.lua, plugins in plugins.lua and language tools in tools.lua. Reopen to apply.",
                        [("back", "Back")], "back", ())
         return ""
-    target = directory if choice == "directory" else entry
+    files = {key: name for key, _, name in PERSONAL_ACTIONS if name.endswith(".lua")}
+    target = directory / files.get(choice, "")
     try:
         session = app.manager().origin()
         if session:
             expression = """luaeval("require('renorm.personal').open('%s')")""" % choice
             if _remote(app, session, expression) != "1":
                 raise RuntimeError("Could not open in the workspace editor")
-            return "Opened in workspace. Close this menu to edit."
-        code = _open_editor(app, prompt, config_path=target)
+            return "Opened in workspace. Close this menu to continue."
+        if choice == "lazy":
+            code = _open_editor(app, prompt, plugins=True)
+        else:
+            code = _open_editor(app, prompt, config_path=target)
         if code:
             raise RuntimeError(f"Neovim exited with status {code}")
         return "Reopen the workspace to apply changes."
@@ -229,41 +239,19 @@ class SettingsUI:
         self.notice, self.notice_role = problem, "warning"
 
     def _save_switches(self, rows, value=None):
-        if self.session:
-            self.notice = "Close workspaces and persistent terminals, then run renorm settings."
-            self.notice_role = "warning"
-            return
         if self._checking is not None:
             self.notice, self.notice_role = "Checking language tools. Try again shortly.", "hint"
             return
-        config = deepcopy(self.switches)
         defaults = self.builtins.default_config() if value is None else None
-        changes = []
-        tools = set()
+        changes = {}
         for row in rows:
             key = row["key"]
-            components = self.builtins.automatic_components(key)
-            for role in ([row["role"]] if row["role"] else components):
-                changes.append((key, role))
-                tools.update(components[role])
-                config["languages"][key][role] = (defaults["languages"][key][role] if defaults
-                                                  else value == "on")
-        skipped = []
+            roles = [row["role"]] if row["role"] else self.builtins.automatic_components(key)
+            for role in roles:
+                changes[key, role] = defaults["languages"][key][role] if defaults else value == "on"
         try:
-            if value != "off" or any(row["kind"] == "language" for row in rows):
-                platform = renorm_manager.platform_name(self.app)
-                statuses = renorm_manager.switch_evidence(self.app, config, names=tools)
-                problems = renorm_manager.switch_tool_problems(self.builtins, platform, statuses)
-                for key, role in changes:
-                    problem = problems.get(f"{key}.{role}")
-                    if problem:
-                        config["languages"][key][role] = self.switches["languages"][key][role]
-                        skipped.append(problem)
-            if skipped and config == self.switches:
-                self._load_switches()
-                self._explain(skipped[0])
-                return
-            renorm_manager.save_configuration(self.app, config, base_snapshot=self.snapshot)
+            skipped, failed, saved = renorm_manager.save_language_settings(
+                self.app, changes, self.snapshot, workspace=self.session)
         except renorm_manager.ConfigChanged:
             self.notice = "Changed elsewhere. Reloaded switches. Try again."
             self.notice_role = "warning"
@@ -271,10 +259,15 @@ class SettingsUI:
             self.notice = str(error)
             self.notice_role = "warning"
         else:
-            if skipped:
+            if not saved:
+                self._explain(skipped[0])
+            elif failed:
+                self.notice_role = "warning"
+                self.notice = f"Saved · Reopen {len(failed)} workspace(s) to apply"
+            elif skipped:
                 self.notice, self.notice_role = "Saved available items · " + skipped[0], "warning"
             else:
-                self._report("Saved · Next workspace")
+                self._report("Saved · Built-in services updated")
         self._load_switches()
 
     def reload(self):
@@ -321,16 +314,17 @@ class SettingsUI:
                 "readonly": False,
                 "note": "",
             })
-            rows.append({
-                "kind": "personal", "label": "Personal configuration",
-                "value": "open", "options": [("open", "Open…")], "readonly": True,
-            })
             for key, label in (("tree_follow", "Follow current file"), ("tree_hidden", "Show hidden files"),
                                ("tree_ignored", "Show gitignored files")):
                 rows.append({"kind": key, "key": key, "label": label,
                              "value": "on" if self.data.get(key, self.defaults[key]) else "off",
                              "options": [("on", "On"), ("off", "Off")], "readonly": False,
                              "note": "Reopen tree"})
+            for key, label, name in PERSONAL_ACTIONS:
+                rows.append({"kind": "personal", "key": key, "label": label,
+                             "value": "open", "options": [("open", name or "Open…")],
+                             "heading": "Personal configuration" if key == "file" else None,
+                             "readonly": True, "note": ""})
         elif section == "workspace":
             for key, label, note in (("workspace_prefix", "Global prefix", "Next connection"),
                                      ("hint_delay", "Shortcut hint delay", "Restart workspace")):
@@ -370,8 +364,8 @@ class SettingsUI:
         except ValueError:
             return 0
 
-    def _open_personal(self):
-        self._report(personal_configuration(self.app, self.prompt))
+    def _open_personal(self, row):
+        self._report(personal_configuration(self.app, self.prompt, row["key"]))
 
     def _change(self, row, step=1):
         if self.read_only() or row["readonly"]:
@@ -386,7 +380,7 @@ class SettingsUI:
         self.notice_role = "hint"
         kind = row["kind"]
         if kind in SWITCH_KINDS:
-            if row.get("problem") and not self.session:
+            if row.get("problem"):
                 self._explain(row["problem"])
                 return
             self._save_switches([row], value)
@@ -588,7 +582,7 @@ class SettingsUI:
             if self.focus == "content" and rows:
                 row = rows[min(self.row, len(rows) - 1)]
                 if row["kind"] == "personal":
-                    self._open_personal()
+                    self._open_personal(row)
                 else:
                     self._change(row, 1)
             return False
@@ -693,13 +687,12 @@ class SettingsUI:
             prompt.put(y + 1, content_x, renorm_display.clip("Checking language tools…",
                        width - content_x - 2), "hint")
         elif rows and rows[selected]["kind"] in SWITCH_KINDS:
-            hint = ("Auto-start · Enter Expand · Space Toggle available" if rows[selected]["kind"] == "language"
-                    else "Built-in auto-start · Personal LSPs in editor/tools.lua")
+            hint = ("Auto-start · Enter Expand · Custom LSPs in tools.lua" if rows[selected]["kind"] == "language"
+                    else "Live · Personal LSPs in Editor → Language tools")
+            if rows[selected]["key"] == "typst":
+                hint = "Tinymist · Live preview still works with LSP off"
             if rows[selected].get("problem"):
                 hint = rows[selected]["problem"]
-            if self.session:
-                hint = ("View only · Enter Expand/collapse" if rows[selected]["kind"] == "language"
-                        else "View only · Close workspaces to change switches")
             prompt.put(y + 1, content_x, renorm_display.clip(hint, width - content_x - 2), "hint")
         y += 2
         bottom = height - 3
@@ -751,7 +744,7 @@ class SettingsUI:
                 prompt.put(y, content_x + 2, renorm_display.clip(help_text, width - content_x - 4), "hint")
                 y += 1
             elif focused and row["kind"] == "personal":
-                prompt.put(y, content_x + 2, "Enter to open init.lua or its directory", "hint")
+                prompt.put(y, content_x + 2, renorm_display.clip("Enter to open", width - content_x - 4), "hint")
                 y += 1
             elif focused:
                 line = "   ".join(
@@ -779,8 +772,8 @@ class SettingsUI:
                                       else "R Reset all") + "  Esc Nav  q" if narrow
                      else "Read-only  " + ("Reset all unavailable" if self.status == "newer"
                                            else "R Reset all") + "  Esc Nav  q Close")
-        elif self.session and rows and rows[selected]["kind"] in SWITCH_KINDS:
-            hints = "Close workspaces and run renorm settings to edit"
+        elif rows and rows[selected]["kind"] == "personal":
+            hints = "↑↓ Move   Enter Open   Esc Nav   q Close"
         else:
             hints = ("↑↓ Move  Space Change  r Refresh  R Reset  Esc Nav  q" if narrow
                      else "↑↓ Move   ←→/Space Change   r Refresh   R Reset…   Esc Nav   q Close")
@@ -813,7 +806,7 @@ class SettingsUI:
         if row["kind"] == "language":
             self.expanded_languages ^= {row["key"]}
         elif row["kind"] == "personal":
-            self._open_personal()
+            self._open_personal(row)
 
     def _mouse_value(self, row, value):
         if not self.read_only() and not row["readonly"]:

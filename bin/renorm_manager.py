@@ -25,6 +25,7 @@ import renorm_deps
 import renorm_install
 import renorm_maintenance
 import renorm_managed
+import renorm_plan
 import renorm_private
 import renorm_title
 import renorm_validation
@@ -148,14 +149,16 @@ def switch_evidence(app, config, *, names):
             for name in sorted(deps.catalog.runtime_closure(names))}
 
 
+def _bound_status(plan):
+    return {name: "compatible" if tool["available"] else "unavailable"
+            for name, tool in plan["tools"].items()}
+
+
 def check_language_tools(app, config, cancelled, *, workspace):
     """Settings checks automatic language services, including currently Off choices."""
-    if workspace:
-        # The editor's private PATH must not be used to reselect Shared programs.
-        import renorm_plan
-        plan = renorm_plan.read(app)
-        return {name: "compatible" if tool["available"] else "unavailable"
-                for name, tool in plan["tools"].items()}
+    if workspace or renorm_maintenance._active(renorm_maintenance.activity(app)):
+        # Never reselect Shared programs from the workspace's private PATH.
+        return _bound_status(renorm_plan.read(app))
 
     deps = renorm_deps.Dependencies.display_snapshot(app, cancelled)
     catalog = deps.catalog
@@ -725,6 +728,57 @@ APPLY_CHECKING = "Checking reviewed configuration and dependencies…"
 APPLY_INSTALLING = "Installing or preparing dependency changes…"
 APPLY_STAGING = "Staging and verifying the runtime…"
 APPLY_MILESTONES = frozenset((APPLY_CHECKING, APPLY_INSTALLING, APPLY_STAGING))
+
+
+def save_language_settings(app, changes, base_snapshot, *, workspace=None):
+    """Save only automatic roles. Never mutate a running plan or accept package edits."""
+    catalog = renorm_config.Catalog(app.ROOT)
+    tools = set()
+    for (key, role), value in changes.items():
+        roles = catalog.automatic_components(key) if key in catalog.languages else {}
+        if role not in roles or type(value) is not bool:
+            raise ValueError("Expected an automatic language setting")
+        tools.update(roles[role])
+    with renorm_maintenance.locked(app):
+        renorm_deps.require_current_schema(app)
+        config, _, current = renorm_config.load_snapshot(app, catalog)
+        if current != base_snapshot:
+            raise ConfigChanged("Language settings changed in another session.")
+        running = renorm_maintenance.activity(app)
+        if running.get("unknown") or running.get("status") == "unknown":
+            raise RuntimeError("Cannot verify running workspaces. Check Manager before retrying.")
+        plan = renorm_plan.read(app) if workspace or renorm_maintenance._active(running) else None
+        statuses = _bound_status(plan) if plan else switch_evidence(app, config, names=tools)
+        problems = switch_tool_problems(catalog, platform_name(app), statuses)
+        skipped = []
+        for (key, role), value in changes.items():
+            reason = problems.get(f"{key}.{role}")
+            if reason:
+                skipped.append(reason)
+            else:
+                config["languages"][key][role] = value
+        if len(skipped) == len(changes):
+            return skipped, [], False
+        components = renorm_plan.editor_components(catalog, config, plan) if plan else None
+        renorm_config.save(app, config)
+        sessions = {name for name, state in running.get("workspace_states", {}).items()
+                    if state["workspace_live"]}
+        if workspace:
+            sessions.add(workspace)
+
+    # Do not hold the maintenance lock while waiting for editor RPC.
+    failed = []
+    if sessions:
+        callback = "require('renorm.tools').apply_languages(_A)"
+        expression = f"luaeval({json.dumps(callback)},{json.dumps(json.dumps(components))})"
+        for name in sorted(sessions):
+            try:
+                if app.manager().editor(name, expression, timeout=3) == "1":
+                    continue
+            except (OSError, RuntimeError, sp.SubprocessError):
+                pass
+            failed.append(name)
+    return skipped, failed, True
 
 
 def save_configuration(app, config, *, dry_run=False, base_snapshot=_CURRENT_SNAPSHOT):

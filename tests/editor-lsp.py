@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal offline LSP fixture. Exit when Neovim closes stdin."""
+"""Minimal offline LSP fixture. Honor the shutdown/exit handshake and EOF."""
 import json
 import sys
 
@@ -11,6 +11,8 @@ while (line := stream.readline()):
     while stream.readline().strip():
         pass
     request = json.loads(stream.read(size))
+    if request.get("method") == "exit":
+        break
     if "id" in request:
         result = {"capabilities": {}} if request.get("method") == "initialize" else None
         payload = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()

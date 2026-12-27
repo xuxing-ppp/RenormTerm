@@ -199,12 +199,11 @@ Open `renorm settings` or use the workspace shortcut `,`. **3 Preview** selects
 how to open documents and when to refresh them. **5 Languages** controls
 built-in language servers and automatic linting. Standalone Settings checks
 these tools in the background on open and on `r`, reusing valid results.
-A workspace shows its current tool status read-only.
-
-Close workspaces and persistent terminals before changing language switches.
-Enter expands a language. Space toggles available items. Dimmed entries keep
-their preferences. Review missing tools in **Manager → Packages**. Changes take
-effect next workspace and leave installations untouched.
+Enter expands a language. Space toggles available items across running
+workspaces. The active tools stay fixed. Dimmed entries keep their preferences.
+Review missing tools in **Manager → Packages**. If a workspace cannot be
+reached, reopen it to apply saved changes. Turning off the Typst language
+server leaves live preview running until the last preview finishes.
 
 Packages lists the built-in choices. You can [customize or replace ordinary
 language servers](docs/installation.md#plugins-and-language-tools) in
@@ -213,7 +212,8 @@ and navigation. Personal servers have their own startup settings.
 
 Reopen the tree for file tree defaults, reconnect for the workspace
 prefix, and restart the workspace for theme and shortcut hint delay changes.
-Open **Editor → Personal configuration** for a commented
+Open **Editor → Plugin manager** for `:Lazy`. **Editor → Personal configuration**
+also provides shortcuts to the files in your
 [personal Neovim configuration](docs/installation.md#editor-configuration-layers).
 It lives in `~/.config/renormterm/editor/` by default and survives upgrades.
 To [set up another machine](docs/installation.md#moving-your-editor-to-another-machine),

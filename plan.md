@@ -54,7 +54,7 @@ Settings 管理使用偏好和自动启动的内置语言工具，Manager 管理
 | Editor · Follow current file | 关 | 工作区文件树跟随当前编辑文件，关闭时保留浏览位置 |
 | Editor · Show hidden files | 关 | 控制文件树是否显示隐藏文件，独立于 Git 忽略规则 |
 | Editor · Show gitignored files | 开 | 控制文件树是否显示被 Git 忽略的文件和目录，不改变文件搜索和全文搜索的过滤规则 |
-| Editor · Personal configuration | 打开入口 | 可打开入口文件或目录，简短说明在哪里改键位、插件和语言支持。与 Manager 共用打开逻辑和路径提示，不写入偏好，不参与重置 |
+| Editor · Personal configuration | 打开入口 | 可分别打开 init.lua、plugins.lua、tools.lua、Lazy 和个人配置目录。与 Manager 共用打开逻辑和路径提示，不写入偏好，不参与重置 |
 
 文件树三项在下次创建工作区文件树时读取。保留树内临时切换、定位新建文件和恢复展开状态的行为，临时显示不回写默认值。跟随文件不抢编辑焦点，不因终端、预览或树外文件切换项目根目录。独立目录选择器维持现状。
 
@@ -137,8 +137,8 @@ Settings 管理使用偏好和自动启动的内置语言工具，Manager 管理
 
 #### 界面决定（第七阶段试用修订）
 
-- 在 Settings 修改内置开关。Languages 用 Enter 展开、Space 切换。状态保存在原配置文件，切换不安装软件，重置偏好不覆盖这些开关。暂不即时启停语言服务。在实际文件中用 `:checkhealth vim.lsp` 查看接入的语言服务。
-- Settings 的 Preview 保留默认方式与刷新行为。独立打开或按 `r` 时，后台补查 Languages 所有开关对应的首选工具和运行依赖，复用已有有效结果。工作区内只读本次执行计划。缺少或不兼容时置灰，组操作和重置保留不可用项和隐藏项的原偏好。`R` 打开重置菜单。
+- 在 Settings 修改内置开关。Languages 用 Enter 展开、Space 切换。状态保存在原配置文件，切换不安装软件，重置偏好不覆盖这些开关。内置语言服务在已打开的工作区同步启停，保留正在使用的 Typst 实时预览。Markdown 与 LaTeX 的自动检查由支持热切换的个人插件配置响应。在实际文件中用 `:checkhealth vim.lsp` 查看接入的语言服务。
+- Settings 的 Preview 保留默认方式与刷新行为。独立打开或按 `r` 时，后台补查 Languages 所有开关对应的首选工具和运行依赖，复用已有有效结果。工作区运行时使用已有的验证结果，开关只改变使用偏好，保留执行路径。缺少或不兼容时置灰，组操作和重置保留不可用项和隐藏项的原偏好。`R` 打开重置菜单。
 - Packages → Language Tools 说明普通 LSP 可在 `editor/tools.lua` 定制或替换，Tinymist 留给 Typst 预览与跳转。个人配置自行控制启动，内置开关不反映个人 Lua 的实际运行状态。
 - Manager 移除 Features，不增加 Attention 页面。Overview 汇总工具兼容数量和受影响功能，Packages 的版本、路径和状态取自相同的首选副本。刷新遇到其他窗口已保存修改时，先询问是否丢弃草稿，默认保留。打开或按 `r` 刷新时，后台只补查当前所需且缺少有效结果的工具。Maintenance → Validate All 经确认后复查所有已发现的安装副本，允许取消，不改变软件、来源或执行目标。
 - 沿用 Personal configuration 修复文件和 Maintenance 恢复下载。工作区外可以跳过个人启动代码打开配置，版本比较与按文件恢复交给 Git。暂不增加诊断页面、启动模式和备份按钮。

@@ -71,18 +71,26 @@ function M.open(choice)
     Snacks.picker.files({ cwd = directory, hidden = true, title = "Personal configuration" })
     return 1
   end
+  if choice == "lazy" then
+    if vim.fn.exists(":Lazy") ~= 2 then return 0 end
+    vim.cmd.Lazy()
+    return 1
+  end
+  local file = ({ file = "init.lua", plugins = "plugins.lua", tools = "tools.lua" })[choice]
+  if not file then return 0 end
+  local target = directory .. "/" .. file
   local win = require("renorm.terminals").editor_window()
   if not win then return 0 end
   vim.api.nvim_set_current_win(win)
-  require("renorm.files").open_file(entry, function()
-    local buf = vim.fn.bufnr(entry)
+  require("renorm.files").open_file(target, function()
+    local buf = vim.fn.bufnr(target)
     if buf >= 0 and vim.api.nvim_buf_is_loaded(buf) then
       vim.api.nvim_set_current_buf(buf)
     else
-      vim.cmd.edit({ args = { entry }, magic = { file = false } })
+      vim.cmd.edit({ args = { target }, magic = { file = false } })
     end
   end, nil, { permanent = true })
-  require("renorm.file_tabs").promote_path(entry)
+  require("renorm.file_tabs").promote_path(target)
   return 1
 end
 

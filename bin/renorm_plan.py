@@ -2,8 +2,8 @@
 
 The plan is a disposable runtime artifact written under the maintenance lock
 when the first protected runtime starts. While protected activity exists it is
-the only source for targets, command/alias entries and feature availability;
-runtime consumers never re-read configuration or re-resolve Providers.
+the only source for targets and capabilities. Live editor preferences may
+change which of those capabilities are used, never the bindings themselves.
 """
 
 import hashlib
@@ -337,6 +337,21 @@ def read(app):
     if plan is None:
         raise PlanError("Global execution plan is unavailable")
     return plan
+
+
+def editor_components(catalog, config, plan):
+    """Apply only automatic language preferences to the fixed, validated tool set."""
+    languages = {key: dict(values) for key, values in plan["configured_components"].items()}
+    for key in catalog.languages:
+        for role in catalog.automatic_components(key):
+            languages[key][role] = config["languages"][key][role]
+    if languages == plan["configured_components"]:
+        return plan["components"]
+    evidence = {name: {"ok": tool["available"]} for name, tool in plan["tools"].items()}
+    _, components, _ = renorm_validation.feature_status(
+        catalog, {"languages": languages, "features": plan["configured_features"]},
+        evidence, plan["platform"])
+    return components
 
 
 def command(app, name):

@@ -435,7 +435,7 @@ def browse(directory="."):
     raise RuntimeError("The file browser returned an unknown action")
 
 
-def standalone_nvim(*, browse=None, config_path=None, restore=None):
+def standalone_nvim(*, browse=None, config_path=None, restore=None, plugins=False):
     """Register the child under the startup lock, then release it before waiting."""
     if browse and not os.environ.get("ZELLIJ"):
         renorm_title.set_title("RenormTerm | Browse")
@@ -453,6 +453,10 @@ def standalone_nvim(*, browse=None, config_path=None, restore=None):
                     if record:
                         env["RENORM_PROJECT_ROOT"] = record["path"]
                 args = ["-u", ROOT / "config/nvim/init.lua"]
+            elif plugins:
+                # Load just the user's Lazy specs, as for a personal plugin restore.
+                args = ["-u", ROOT / "config/nvim/init.lua", "-i", "NONE",
+                        "--cmd", "let g:renorm_personal_restore = 'EditorRestorePlugins'", "-c", "Lazy"]
             elif restore in ("EditorRestorePlugins", "EditorRestoreTools"):
                 # Use a fresh interactive editor, never a maintenance bootstrap.
                 args = ["-u", ROOT / "config/nvim/init.lua", "-i", "NONE",
@@ -471,7 +475,7 @@ def standalone_nvim(*, browse=None, config_path=None, restore=None):
             if restore:
                 env["RENORM_RESTORE_RESULT"] = str(path / "result")
             child = lifetime.enter_context(sp.Popen(
-                [tool_command("nvim"), *args], env=env, cwd=HOME if restore else None))
+                [tool_command("nvim"), *args], env=env, cwd=HOME if restore or plugins else None))
             try:
                 control.write_json(path / "client.json", {
                     "project": "browse", "pid": child.pid,
@@ -1682,6 +1686,11 @@ def main():
     if action == "_edit":
         # The workspace already prepared the plan before creating its editor.
         env = nvim_env()
+        catalog = renorm_config.Catalog(ROOT)
+        app_module = sys.modules[__name__]
+        config, _ = renorm_config.load_or_default(app_module, catalog)
+        env["RENORM_EDITOR_COMPONENTS"] = json.dumps(
+            renorm_plan.editor_components(catalog, config, renorm_plan.read(app_module)))
         name_workspace_pane()
         command = [tool_command("nvim"), "-u", ROOT / "config/nvim/init.lua"]
         workspace = os.environ.get("ZELLIJ_SESSION_NAME")

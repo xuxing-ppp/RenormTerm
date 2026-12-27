@@ -523,9 +523,11 @@ edits the target.
 Open `renorm settings` or use workspace shortcut `,` for a floating pane.
 Preferences live in `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/settings.json`.
 
-Language switches use the existing `config.json` next to that file. To change
-these switches, close all workspaces and persistent terminals, then run
-`renorm settings`. Changes save immediately and take effect on the next start.
+Language switches save in `config.json` next to that file. Changes apply to
+running workspace editors, including other projects. If an editor cannot
+apply a change, Settings reports it. Reopen that workspace to pick up the
+saved choice. Manager still requires idle workspaces and persistent terminals
+for package or provider changes.
 **On** allows the built-in service to start when its tools are available. See **Manager → Overview**
 for problems and **Packages** for installation choices. Changing a switch
 leaves packages, providers and your personal Lua untouched.
@@ -555,14 +557,25 @@ leaves packages, providers and your personal Lua untouched.
   Python's Ruff checks can run even with Pyright off. Formatting through a
   language server requires that server to be running.
 
-Standalone Settings checks these tools in the background on open and on `r`.
-**Checking…** clears when the results arrive. Valid checks are reused. Inside
-a workspace, Languages shows that workspace's tool availability read-only.
+Settings checks tools in the background on open and on `r`. With a workspace
+or persistent terminal active, it uses the current verified tool set. Otherwise
+it checks the selected installations and reuses valid results.
+
+- Built-in language servers attach to open files or stop when you toggle them.
+  Turning off Typst editing keeps Tinymist until live previews, pending exports
+  and synchronization finish. Turn it back on to keep editing support.
+- The starter Markdown and LaTeX checks follow the new choice on the next
+  file entry or save. Turning them off also clears their diagnostics. Older
+  personal `plugins.lua` files may still read these switches only at startup.
+  Compare the nvim-lint section with the [starter](../config/nvim/starter/plugins.lua)
+  to adopt the live behavior. Custom servers and plugins follow your Lua.
+
 Dimmed items keep their saved preference through group changes and resets.
 Expand to see the reason. Check missing tools in **Manager → Packages**.
 For a persistent **Not checked**, try **Maintenance → Validate All**.
 
-**Packages → Language Tools** lists the built-in choices. Customize or replace
+**Packages → Language Tools** groups servers, formatters and linters, and
+the Typst integration. Ruff appears once, under formatters and linters. Customize or replace
 ordinary servers in [editor/tools.lua](installation.md#plugins-and-language-tools).
 Personal servers have their own startup rules. Tinymist is reserved for Typst
 preview and navigation. Run `:checkhealth vim.lsp` in a source file to see which
@@ -586,10 +599,12 @@ status. Use `R` to reset the current setting or choose a wider reset. Section re
 all preferences preserves built-in switches. Esc returns to navigation and
 `q` closes Settings.
 
-**Editor → Personal configuration** opens your own Neovim `init.lua` or its
-directory. You can also press Enter on the Manager Overview page. Inside a
-workspace, close the menu to continue editing in the existing editor. Outside
-a workspace, quit the clean Neovim window with `:q` to return to the menu.
+In **Editor**, the **Personal configuration** section opens `init.lua`,
+`plugins.lua`, `tools.lua` or the directory. **Plugin manager** opens
+`:Lazy` for your personal plugins. In a workspace close the menu to use the
+existing editor. Outside a workspace, file shortcuts open a clean Neovim
+for repair. Plugin manager loads your trusted personal plugin declarations.
+Use `:qa` to return to Settings. These shortcuts also appear in Manager Overview.
 Restart the workspace to load changes. Resetting preferences in `settings.json`
 leaves your personal files intact. See [editor configuration layers](installation.md#editor-configuration-layers)
 for examples and recovery. To change pairing or completion, edit `plugins.lua`.

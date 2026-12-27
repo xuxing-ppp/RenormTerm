@@ -68,6 +68,18 @@ function M.enabled(name, ft, role)
   return spec and (not spec.managed or features.component(ft, role))
 end
 
+local function configure(server, spec, cmd)
+  local defaults = vim.lsp.config[server] or {}
+  local args = spec.args or (type(defaults.cmd) == "table" and vim.list_slice(defaults.cmd, 2) or {})
+  local config = vim.deepcopy(spec.config or {})
+  config.cmd = vim.list_extend({ cmd }, args)
+  vim.lsp.config(server, config)
+  return config.cmd
+end
+
+-- Only servers started from managed declarations belong to Settings.
+local managed_commands = {}
+
 function M.start()
   local managed = features.lsp_servers()
   local missing = {}
@@ -76,17 +88,56 @@ function M.start()
     local cmd, reason = M.command(name)
     if reason then missing[#missing + 1] = name .. ": " .. reason end
     if cmd and server and (not spec.managed or vim.tbl_contains(managed, server)) then
-      local defaults = vim.lsp.config[server] or {}
-      local args = spec.args or (type(defaults.cmd) == "table" and vim.list_slice(defaults.cmd, 2) or {})
-      local config = vim.deepcopy(spec.config or {})
-      config.cmd = vim.list_extend({ cmd }, args)
-      vim.lsp.config(server, config)
+      local command = configure(server, spec, cmd)
+      if spec.managed then managed_commands[server] = command end
       vim.lsp.enable(server)
     end
   end
   if #missing > 0 then
     vim.notify(table.concat(missing, "\n") .. "\nReview with :EditorRestoreTools", vim.log.levels.WARN)
   end
+end
+
+local function switch_server(name, spec, enable)
+  local server = spec.lsp
+  local owned = managed_commands[server]
+  if enable then
+    if vim.lsp.is_enabled(server) then return end
+    local cmd = M.command(name)
+    if not cmd then return false end
+    managed_commands[server] = configure(server, spec, cmd)
+    vim.lsp.enable(server)
+  elseif owned then
+    -- Disabling by name stops every client of that name. Leave overrides alone.
+    if not vim.deep_equal(vim.lsp.config[server].cmd, owned) then return false end
+    for _, client in ipairs(vim.lsp.get_clients({ name = server, _uninitialized = true })) do
+      if not vim.deep_equal(client.config.cmd, owned) then return false end
+    end
+    vim.lsp.enable(server, false)
+    managed_commands[server] = nil
+  end
+end
+
+function M.apply_languages(json)
+  local before = features.lsp_servers()
+  features.set_editor_components(vim.json.decode(json))
+  local after = features.lsp_servers()
+  local success = true
+  for name, spec in pairs(declared) do
+    if spec.managed and spec.lsp then
+      local enable = vim.tbl_contains(after, spec.lsp)
+      if enable ~= vim.tbl_contains(before, spec.lsp) then
+        local ok, result = pcall(switch_server, name, spec, enable)
+        if not ok or result == false then success = false end
+      end
+    end
+  end
+  local typst = vim.tbl_contains(after, "tinymist")
+  if typst ~= vim.tbl_contains(before, "tinymist") then
+    require("renorm.tinymist").set_enabled(typst)
+  end
+  vim.api.nvim_exec_autocmds("User", { pattern = "RenormLanguagesChanged", modeline = false })
+  return success and 1 or 0
 end
 
 -- No registry lookup until the user has seen and accepted the list.

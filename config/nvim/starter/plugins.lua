@@ -66,32 +66,33 @@ return {
   { "mfussenegger/nvim-lint", ft = { "markdown", "tex", "plaintex" }, config = function()
     local tools = require("renorm.tools")
     local lint = require("lint")
-    if tools.enabled("markdownlint-cli2", "markdown", "linter") then
-      local command = tools.command("markdownlint-cli2")
-      local linter = lint.linters["markdownlint-cli2"]
-      if command and linter then
-        linter.cmd = command
+    local function automatic(name, filetypes, pattern)
+      local command = tools.command(name)
+      local linter = lint.linters[name]
+      if not command or not linter then return end
+      linter.cmd = command
+      if name == "markdownlint-cli2" then
         linter.args = { "--no-globs", "-" }
         linter.cwd = require("renorm.project").root()
-        lint.linters_by_ft.markdown = { "markdownlint-cli2" }
-        vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost" }, {
-          pattern = "*.md",
-          callback = function() lint.try_lint() end,
-        })
       end
-    end
-    if tools.enabled("chktex", "tex", "linter") then
-      local command = tools.command("chktex")
-      local linter = lint.linters.chktex
-      if command and linter then
-        linter.cmd = command
-        lint.linters_by_ft.tex = { "chktex" }
-        lint.linters_by_ft.plaintex = { "chktex" }
-        vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost" }, {
-          pattern = "*.tex",
-          callback = function() lint.try_lint() end,
-        })
+      local enabled
+      local function update()
+        local on = tools.enabled(name, filetypes[1], "linter") == true
+        if on == enabled then return end
+        enabled = on
+        for _, ft in ipairs(filetypes) do lint.linters_by_ft[ft] = on and { name } or nil end
+        local ns = lint.get_namespace(name)
+        vim.diagnostic.enable(on, { ns_id = ns })
+        if not on then vim.diagnostic.reset(ns) end
       end
+      update()
+      vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost" }, {
+        pattern = pattern,
+        callback = function() if enabled then lint.try_lint() end end,
+      })
+      vim.api.nvim_create_autocmd("User", { pattern = "RenormLanguagesChanged", callback = update })
     end
+    automatic("markdownlint-cli2", { "markdown" }, "*.md")
+    automatic("chktex", { "tex", "plaintex" }, "*.tex")
   end },
 }

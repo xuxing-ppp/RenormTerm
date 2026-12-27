@@ -166,11 +166,11 @@ These records answer different questions and are deliberately separate:
 
 ### Review, apply, transactions and recovery
 
-Manager stages configuration edits for review. Settings saves switches on change.
-Both interfaces and the CLI use the same v3 save operation. It takes the
-maintenance lock, requires no active protected runtime, rechecks the file
-snapshot and Python candidate validation, then atomically saves the complete
-configuration only; it never installs, repairs, removes or changes the execution
+Manager and CLI configuration edits require idle protected runtimes. Their
+reviewed save operation takes the maintenance lock, rechecks the file snapshot
+and Python candidate validation, then atomically saves the v3 configuration.
+Settings accepts only automatic language roles as described below. All three
+use the same configuration writer and preserve packages and the execution
 plan. Repeating the same values is a no-op. A changed snapshot or review
 digest requires new review. Package operations keep the same lock/recheck
 boundary and their reviewed plan digest. Files outside dedicated Private
@@ -275,14 +275,20 @@ directories are preserved rather than deleted.
 
 RenormTerm Settings presents two independent stores. `renorm_settings` owns
 validation, migration and atomic writes of preferences in `settings.json`.
-Neovim reads those preferences directly. Languages edits automatic LSP
-and linter choices in `config.json` through `renorm_manager.save_configuration`
-with the original snapshot, maintenance lock and idle checks. On open and
-refresh, standalone Settings checks only the configured leading candidates
-for those roles and their runtime prerequisites, including disabled choices.
-It shares Manager's background validation and reuses valid evidence. Inside
-a workspace Settings reads the current execution plan without resolving tools.
-Saves recheck affected tools through the resolver without running probes.
+Neovim reads those preferences directly. Languages accepts only built-in
+LSP and automatic linter changes through `renorm_manager.save_language_settings`.
+It checks the original configuration snapshot under the maintenance lock before
+writing `config.json`. When idle, Settings checks the configured leading
+candidates for those roles on open and refresh, reusing valid results.
+During protected activity both checks and saves use the fixed plan's tool
+availability. No bindings or plan files are rewritten.
+
+The editor launcher and Settings derive effective components from the same
+plan and automatic preferences through `renorm_plan.editor_components`.
+After saving, Settings releases the lock before contacting running editors.
+Each editor switches managed servers and emits `User RenormLanguagesChanged`
+for the starter linters. Tinymist shutdown waits for preview and sync cleanup.
+Unreachable editors pick up saved settings on their next start.
 Unavailable switches retain user intent. This UI rule leaves the configuration
 format, CLI and execution plan unchanged. Each reset affects one store only.
 Settings never manages package state. The single persisted Theme preference drives the Python TUI palette,

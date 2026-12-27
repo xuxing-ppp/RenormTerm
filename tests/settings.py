@@ -289,7 +289,8 @@ class SettingsUITests(unittest.TestCase):
         self.assertEqual(len(ui.rows()), 1)
         ui.section = 1
         self.assertEqual([row["kind"] for row in ui.rows()],
-                         ["tab_icons", "temporary_file_tabs", "personal", "tree_follow", "tree_hidden", "tree_ignored"])
+                         ["tab_icons", "temporary_file_tabs", "tree_follow", "tree_hidden", "tree_ignored"]
+                         + ["personal"] * 5)
         ui.section = 2
         rows = ui.rows()
         self.assertEqual(sum(row["kind"] == "preview" for row in rows), len(EXPECTED))
@@ -309,7 +310,7 @@ class SettingsUITests(unittest.TestCase):
             self.assertNotIn("Not checked", output)
             self.assertNotIn("2/2 on", output)
 
-    def test_workspace_switches_are_view_only_and_languages_expand_on_click(self):
+    def test_workspace_languages_apply_and_expand_on_click(self):
         fake, app = self.workspace()
         ui = renorm_settings_ui.SettingsUI(app)
         ui._handle("3")
@@ -324,8 +325,11 @@ class SettingsUITests(unittest.TestCase):
         ui._mouse()
         self.assertEqual(ui.rows()[1]["role"], "lsp")
         ui._handle("j")
-        ui._handle(" ")
-        self.assertIn("Close workspaces", ui.notice)
+        with mock.patch.object(renorm_settings_ui.renorm_manager, "save_language_settings",
+                               return_value=([], [], True)) as save:
+            ui._handle(" ")
+            save.assert_called_once_with(app, {("python", "lsp"): False}, None, workspace=fake.origin())
+        self.assertIn("updated", ui.notice)
         self.assertFalse((self.config / "config.json").exists())
         self.assertFalse(fake.calls)
 
@@ -360,7 +364,7 @@ class SettingsUITests(unittest.TestCase):
         ui._handle("R")
         self.assertNotIn("hint_delay", ui.data)
         ui._handle("2")
-        for row in ui.rows()[3:]:
+        for row in ui.rows()[2:]:
             ui._change(row)
         self.assertEqual([ui.data[k] for k in ("tree_hidden", "tree_follow", "tree_ignored")], [True, True, False])
         ui._reset_section()
@@ -461,11 +465,14 @@ class SettingsUITests(unittest.TestCase):
         fake, app = self.workspace()
         ui = renorm_settings_ui.SettingsUI(app)
         ui.prompt = mock.Mock()
-        ui.prompt.choose.side_effect = ["file", "directory"]
         ui._handle("2")
-        ui._select_row(2)
+        for i, row in enumerate(ui.rows()):
+            if row["kind"] == "personal":
+                ui._select_row(i)
+        self.assertEqual(len(fake.calls), 5)
+        for choice, expression in zip(("file", "plugins", "tools", "lazy", "directory"), fake.calls):
+            self.assertIn(f"open('{choice}')", expression)
         ui._handle("\n")
-        self.assertIn("open('file')", fake.calls[-2])
         self.assertIn("open('directory')", fake.calls[-1])
         ui._handle("r")
         self.assertFalse((self.config / "settings.json").exists())

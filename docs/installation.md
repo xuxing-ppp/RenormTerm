@@ -592,10 +592,9 @@ configuration, Private installation records and Shared observations, and
 either joins the single active global execution plan or generates one when no
 protected runtime is active. The plan records validated absolute targets,
 installation identities, command/alias entries and Feature/component
-availability. Active workspaces consume only that fixed plan: external target
-changes make the selected command fail instead of re-probing or switching
-Providers, and runtime consumers never re-read configuration to derive
-availability. After all protected runtimes exit, the leftover plan is
+availability. Active workspaces use these fixed targets. External changes
+cannot trigger automatic provider switching. Settings can update automatic
+language preferences against the existing verified targets. After all protected runtimes exit, the leftover plan is
 disposable and the next idle startup rebuilds it.
 
 Compatibility probes are cached by installation identity, environment and probe
@@ -762,7 +761,8 @@ workspace. Ctrl-r is the default prefix. Change it under Workspace. Stored prefe
 ### Editor configuration layers
 
 Open **Settings → Editor → Personal configuration** or **Manager → Overview**
-and press Enter. Choose the entry file, browse the directory or show the path.
+and press Enter. Open the editor, plugin or language file, browse the directory
+or use **Plugin manager** to open `:Lazy`. The latter loads your plugin code.
 The default entry is `~/.config/renormterm/editor/init.lua`. With XDG it is
 `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/editor/init.lua`.
 

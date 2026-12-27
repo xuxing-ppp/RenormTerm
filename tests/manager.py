@@ -35,6 +35,8 @@ import renorm_install
 import renorm_maintenance
 import renorm_manager
 import renorm_manager_ui
+import renorm_plan
+import renorm_validation
 import renorm_private
 import renorm_python
 import renorm_settings_ui
@@ -579,7 +581,12 @@ class ManagerTests(unittest.TestCase):
         self._isolate_public_tools(self.empty_bin)
         ui = renorm_manager_ui.ManagerUI(self.app)
         ui.tabs["packages"] = "language-tools"
-        self.assertIn("editor/tools.lua", str(ui._package_entries()))
+        entries = ui._package_entries()
+        self.assertIn("editor/tools.lua", str(entries))
+        self.assertEqual([e["text"] for e in entries if e["kind"] == "heading"],
+                         ["Language servers", "Formatters & linters", "Typst integration"])
+        self.assertEqual(sum(e.get("id") == "package:ruff" for e in entries), 1)
+        self.assertIn("Manual formatting", str(ui._package_detail_entries("ruff")))
         self.assertIn("editor/tools.lua", str(ui._package_detail_entries("pyright")))
         self.assertIn("Reserved for Typst", str(ui._package_detail_entries("tinymist")))
 
@@ -606,13 +613,53 @@ class ManagerTests(unittest.TestCase):
         self.assertIn("Incompatible: typst", report["switch_issues"]["Typst"])
         self.assertLess(report["checks"]["compatible"], report["checks"]["total"])
 
+    def test_live_settings_only_change_automatic_roles_and_use_existing_bindings(self):
+        running = dict(active(), workspace_states={"first": {"workspace_live": True},
+                                                  "second": {"workspace_live": True},
+                                                  "shell": {"workspace_live": False}})
+        plan = dict(configured_components=self.config["languages"], configured_features=self.config["features"],
+                    components=self.config["languages"], platform="linux",
+                    tools={name: {"available": name != "ruff"} for name in self.catalog.tool_names()})
+        plan["components"] = renorm_validation.feature_status(
+            self.catalog, self.config, {name: {"ok": t["available"]} for name, t in plan["tools"].items()},
+            "linux")[1]
+        notified = []
+
+        def editor(name, expr, timeout):
+            notified.append((name, json.loads(json.loads(expr.split(",", 1)[1][:-1]))))
+            return "1" if name == "first" else None
+        self.app.manager = lambda: SimpleNamespace(editor=editor, origin=lambda: "first")
+        with patch.object(renorm_maintenance, "activity", return_value=running), \
+                patch.object(renorm_plan, "read", return_value=plan), \
+                patch.object(renorm_deps.Dependencies, "resolve", side_effect=AssertionError("probe")):
+            snapshot = renorm_config.snapshot(self.app)
+            with self.assertRaises(ValueError):
+                renorm_manager.save_language_settings(self.app, {("python", "formatter"): False}, snapshot)
+            ui = renorm_settings_ui.SettingsUI(self.app)
+            ui._handle("5")
+            ui._handle(" ")
+            self.assertIn("Reopen 1", ui.notice)
+            self.assertEqual([s for s, _ in notified], ["first", "second"])
+            self.assertFalse(notified[0][1]["python"]["lsp"])
+            self.assertFalse(notified[0][1]["python"]["linter"])
+            self.assertTrue(plan["components"]["python"]["lsp"])
+            self.assertTrue(ui.switches["languages"]["python"]["linter"])
+            self.assertEqual(ui.switches["dependencies"], self.config["dependencies"])
+            with self.assertRaises(renorm_manager.ConfigChanged):
+                renorm_manager.save_language_settings(self.app, {("python", "lsp"): True}, snapshot)
+            with self.assertRaisesRegex(RuntimeError, "Close running"):
+                renorm_manager.save_configuration(self.app, self.config)
+            ui._handle(" ")
+            self.assertTrue(notified[-1][1]["python"]["lsp"])
+            self.assertFalse(notified[-1][1]["python"]["linter"])
+
     def test_settings_respects_activity_and_concurrent_provider_saves(self):
         self.patch_resolve(lambda name, policy: decision(name, policy))
         ui = renorm_settings_ui.SettingsUI(self.app)
         ui._handle("5")
         with patch.object(renorm_maintenance, "activity", return_value=active()):
             ui._handle(" ")
-            self.assertIn("Close running", ui.notice)
+            self.assertIn("plan is unavailable", ui.notice)
             self.assertEqual(renorm_config.load(self.app, self.catalog), self.config)
         manager = renorm_manager_ui.ManagerUI(self.app)
         manager._cycle_policy("typst")
@@ -755,11 +802,15 @@ class ManagerTests(unittest.TestCase):
         entries = [{"kind": "row", "id": name, "label": name, "status": status,
                     "provider": "Shared", "detail": "1.0", "payload": {"kind": "package", "name": name}}
                    for name, status in (("中文" * 30, "Available"), ("Lua", "Unavailable"))]
+        entries.insert(1, {"kind": "heading", "text": "Language servers"})
         for width in (48, 80, 112):
             with self.subTest(width=width), patch.object(ui, "_entries", return_value=entries), \
                     patch.object(ui, "_put") as put:
                 ui._draw()
                 cells = {call.args[2]: call.args for call in put.call_args_list}
+                self.assertNotIn(cells["Language servers"][0], ui._row_hits)
+                self.assertLess(cells["Available"][0], cells["Language servers"][0])
+                self.assertLess(cells["Language servers"][0], cells["Unavailable"][0])
                 self.assertEqual(cells["Status"][1], cells["Available"][1])
                 self.assertEqual(cells["Status"][1], cells["Unavailable"][1])
                 self.assertEqual(cells["Available"][3], "selected_success")
