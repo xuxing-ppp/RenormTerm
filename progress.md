@@ -2,7 +2,7 @@
 
 ## 当前交接
 
-2026-12-27，分支 `refactor/nvim-environment` 已完成第 1 阶段（`112de76`）、第 2 阶段（`cbbf6eb`）、第 3 阶段（`fa6a1bc`）、第 4 阶段（`4f07f0b`）、第 5 阶段（`3dffb5c`）和第 6 阶段（`7aada6b`）。另有独立的 `rb` 修复（`bf1dbba`）。第 7 阶段已在 Mac 与 Ubuntu 验收，试用反馈修订版 `ae89e95` 已在两端部署。
+2026-12-28，分支 `refactor/nvim-environment` 已完成第 1 阶段（`112de76`）、第 2 阶段（`cbbf6eb`）、第 3 阶段（`fa6a1bc`）、第 4 阶段（`4f07f0b`）、第 5 阶段（`3dffb5c`）和第 6 阶段（`7aada6b`）。另有独立的 `rb` 修复（`bf1dbba`）。第 7 阶段已在 Mac 与 Ubuntu 验收，试用反馈修订版 `0cb610b` 已在两端部署。
 
 **下一步**按[计划](plan.md)收集试用反馈。问题在重构分支上修复并按影响范围验证。用户确认试用稳定后再进入第 8 阶段。未合并到 `dev`，未发布。
 
@@ -11,9 +11,16 @@
 
 ## 第 7 阶段验收、部署与试用
 
+### 试用反馈 · 开关可用性、刷新与版本显示
+
+- **当前版本** 2026-12-28，两端已通过正常升级入口从 `ae89e95` 更新到 `0cb610b`，制品 ID 为 `90f1de2ad9168a1b3166a916e9759f4ff198a7085dc4a42e60099a4086585214`。升级预览无新增或移除，部署后配置、偏好、个人文件和 Private 记录保持不变。两端均保留校验过的上一版安装包及校验和，位于 `~/.local/share/renormterm-backups/pre-switches-trial-65919b4d63ea/`，不再需要回退时可删除。
+- **Settings** 仅在进入相应页面时后台读取已有结果。未安装、不兼容、未检查及缺前置开关分别显示原因。整组切换、重置及鼠标操作均保留不可用项偏好，个人 Lua 不受影响。Preview 分为三组，`r` 刷新，`R` 打开重置菜单。
+- **Manager** 刷新遇到其他窗口修改时默认保留草稿，确认后才丢弃。Packages 和状态查询使用解析器确定的首个候选，避免后一个兼容版本掩盖前一个版本的问题。Overview 汇总兼容数量及受影响功能。Mac 28/28，Ubuntu 29/32，后者缺少 texlab、tex-fmt、chktex，未增装。未增设 Attention。
+- **验证** 两端各通过 276 项回归（manager、settings、execution-plan、configuration、configuration-v3、project-unit、platform-contract、private-maintenance）。部署前后通过真实终端复查分组、刷新、语言提示和概览。Ubuntu 初次专项按连续文本匹配时遇到终端增量绘制，等状态加载后再展开，三项提示均完整显示。未重跑完整主机、卸载验收。仍在试用，未合并 dev。
+
 ### 试用反馈 · Settings 与 Manager
 
-- **当前版本** 两端均部署 `ae89e95`，制品 ID 为 `65919b4d63eae49d305352543fdbe3202ac853ad2eb538a47f4c855294af92f6`。本轮从 `9add02b` 升级到 `24c3c5e`，现场看到备用 Neovim 的问题提示没有路径，补上路径、原因及已选来源的兼容性后再次更新。两次预览均无需安装或移除工具。原配置、偏好、个人文件、Private 记录保持不变。两端保留已验证的上一版回滚包和校验和，位于 `~/.local/share/renormterm-backups/pre-settings-trial-cb774fae6164/`，无需回退时可删除。
+- **上一版本** 两端均部署 `ae89e95`，制品 ID 为 `65919b4d63eae49d305352543fdbe3202ac853ad2eb538a47f4c855294af92f6`。本轮从 `9add02b` 升级到 `24c3c5e`，现场看到备用 Neovim 的问题提示没有路径，补上路径、原因及已选来源的兼容性后再次更新。两次预览均无需安装或移除工具。原配置、偏好、个人文件、Private 记录保持不变。两端保留已验证的上一版回滚包和校验和，位于 `~/.local/share/renormterm-backups/pre-settings-trial-cb774fae6164/`，无需回退时可删除。
 - **开关** Manager 移除 Features。Settings 的第 3、5、6 页分别控制预览、语言与集成。Enter 展开语言，Space 切换。通过原配置保存入口写入 `config.json`，保护活动工作区、持久终端和并发修改。普通偏好与开关分开重置。个人插件和语言服务仍由个人 Lua 管理。
 - **检查** 旧 Manager 只读已有结果。终端环境变化会让旧结果不再适用。现在打开 Manager 或按 `r` 时补查所需工具，Maintenance → Validate All 可重新检查所有安装副本。Mac 33 份全部通过。Ubuntu 36 份中只有 `/usr/bin/nvim` 0.11.6 不兼容，已选 Private 0.13.0 正常。Ubuntu 未安装的 LaTeX 工具为 chktex、tex-fmt、texlab，本轮未增装。切换终端环境后，暂未用到的安装副本可能重新显示 Not checked。
 - **验证** 两端各通过 253 项测试，覆盖 manager、settings、execution-plan、configuration、configuration-v3、project-unit、platform-contract。提示改进后每端再通过 41 项 Manager 专项。用独立缓存验证首次补查与复用，第二次均无重复探测。真实入口复查设置、菜单、全查与文件保留，Ubuntu 实测失败副本路径及选用版本正常的提示。未重跑与本次设置界面无关的主机全量及卸载验收。
