@@ -71,7 +71,8 @@ complete release-specific obligations and obtain any missing materials.
 ## Neovim plugins, parsers, and language tools
 
 The installer fetches the plugins from their upstream repositories at the
-commits in [lazy-lock.json](config/nvim/lazy-lock.json). The license entries
+commits in the [core lock](config/nvim/lazy-lock.json) and the
+[first-launch lock](config/nvim/starter/lazy-lock.json). The license entries
 below come from those commits. `bufferline.nvim` and `nvim-lint` load as
 separately fetched GPL v3 plugins. RenormTerm's plugin specifications and
 configuration use their interfaces. The source review found no copied
@@ -81,7 +82,7 @@ obligations for that distribution.
 
 | Terms | Plugins at their locked commits |
 | --- | --- |
-| MIT | `blink.cmp`, `conform.nvim`, `gitsigns.nvim`, `mini.pairs`, `render-markdown.nvim`, `venv-selector.nvim` |
+| MIT | `blink.cmp`, `blink.lib`, `conform.nvim`, `gitsigns.nvim`, `mini.pairs`, `nvim-web-devicons`, `render-markdown.nvim`, `venv-selector.nvim` |
 | Apache-2.0 | `lazy.nvim`, `mason.nvim`, `nvim-lspconfig`, `nvim-treesitter`, `snacks.nvim`, `which-key.nvim` |
 | GPL v3 | `bufferline.nvim`, `nvim-lint` |
 
@@ -89,10 +90,12 @@ Tree-sitter grammars are fetched and compiled at installation. The locked
 `nvim-treesitter` revision selects the grammar revisions. RenormTerm requests
 Bash, C, C++, Diff, JSON, Lua, Markdown, Markdown inline, Python, TOML, and
 Typst. The upstream license files at these grammar revisions use MIT.
-[Locked parser registry](https://github.com/nvim-treesitter/nvim-treesitter/blob/7caec274fd19c12b55902a5b795100d21531391f/lua/nvim-treesitter/parsers.lua)
+[Locked parser registry](https://github.com/nvim-treesitter/nvim-treesitter/blob/8ba77e79d8d734ac2184bfee0aaff397d3eb7f49/lua/nvim-treesitter/parsers.lua)
 
 Mason acquires the selected versions from [mason.txt](deps/mason.txt) and
-[mason-optional.txt](deps/mason-optional.txt) on the user's machine. The
+[mason-optional.txt](deps/mason-optional.txt) on the user's machine.
+The table records inspected versions. Packages marked `@latest` may resolve
+to different versions on a fresh installation. The
 npm and release sources below were identified from their
 installation receipts. The terms describe the named upstream tool.
 

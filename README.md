@@ -55,9 +55,10 @@ The launcher requires Python 3.11.4 or later with `tarfile` extraction filters.
 The release bootstrap requires `curl` and a POSIX shell.
 
 > [!IMPORTANT]
-> Upgrading from v0.1.0 requires uninstalling and reinstalling. Read the
-> [replacement instructions](docs/installation.md#upgrading-from-v010) before
-> installing over an existing v0.1.0 environment.
+> Coming from v0.1.0, v0.2.0 or v0.2.1? Back up your files **before**
+> uninstalling the old version. Follow the
+> [reinstallation instructions](docs/installation.md#upgrading-from-earlier-releases)
+> to install 0.3.0. The old upgrade command cannot make this switch.
 
 Review the install plan, then install the latest stable release:
 
@@ -295,7 +296,7 @@ reference.
 
 | Guide | Contents |
 | --- | --- |
-| [Installation](docs/installation.md) | Setup, upgrades, dependencies, recovery, upgrade from v0.1.0 and uninstall |
+| [Installation](docs/installation.md) | Setup, upgrades, dependencies, recovery, replacing older releases and uninstall |
 | [User guide](docs/user-guide.md) | Workspace, files, tabs, terminals, previews, Git, projects and preferences |
 | [Troubleshooting](docs/troubleshooting.md) | Common problems and diagnostics |
 | [Architecture](docs/architecture.md) | Runtime design, provider resolution and resource lifecycle |

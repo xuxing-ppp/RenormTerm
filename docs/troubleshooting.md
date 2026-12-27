@@ -172,9 +172,8 @@ removing it manually.
 
 RenormTerm rejects existing data in an older format instead of modifying or
 converting it. Save work, stop all workspaces and persistent terminals, and
-follow [Upgrading from v0.1.0](installation.md#upgrading-from-v010). Follow the
-[upgrade from v0.1.0](installation.md#upgrading-from-v010) steps to move or
-remove incompatible records before installing the current release. Do not
+follow [Upgrading from earlier releases](installation.md#upgrading-from-earlier-releases).
+For v0.1.0, v0.2.0 and v0.2.1, back up personal files before uninstalling. Do not
 delete entire XDG configuration, state or data directories.
 
 ## CUDA completion and GPU tests

@@ -108,6 +108,25 @@ class DistributionTests(unittest.TestCase):
             check=check, capture_output=True, text=True, cwd=cls.base,
         )
 
+    def test_release_passes_v030_upgrade_preflight(self):
+        # These are read by the installed 0.3.0 launcher before target code runs.
+        # Keep this baseline independent of the candidate's current constants.
+        artifact = json.loads((self.root / "artifact.json").read_bytes())
+        self.assertEqual(artifact["schema"], 1)
+        self.assertEqual(set(artifact), {"schema", "version", "revision", "provenance",
+                                         "dirty", "files", "artifact_id"})
+        self.assertIn("bin/renorm_upgrade_v1.py", artifact["files"])
+        for module, field, value in (
+            ("managed", "INDEX_VERSION", 3),
+            ("config", "CONFIG_VERSION", 3),
+            ("deps", "DEPENDENCY_SCHEMA_VERSION", 6),
+            ("private", "SCHEMA_VERSION", 5),
+            ("install", "JOURNAL_VERSION", 1),
+        ):
+            with self.subTest(field=field):
+                path = f"bin/renorm_{module}.py"
+                self.assertEqual(managed._artifact_constant(self.root, path, field), value)
+
     def test_release_files_include_every_renorm_lua_module(self):
         allowed = set((ROOT / "scripts/release-files.txt").read_text().splitlines())
         modules = {

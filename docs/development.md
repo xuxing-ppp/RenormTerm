@@ -124,12 +124,37 @@ replaced unused managed version when it can be verified; incomplete
 transactions retain the versions needed for automatic rollback and recovery.
 To switch back, deploy the desired checkout revision again or use
 `renorm manage upgrade --archive`. Checkout migration applies only to
-compatible current-format data; it does not migrate v0.1.0 legacy formats.
+compatible current-format data. Older v0.1.0 and v0.2.x installations require
+[reinstallation](installation.md#upgrading-from-earlier-releases).
+
+### Keeping upgrades from 0.3.0 working
+
+The installed launcher must be able to download, unpack and verify the
+candidate **before** any fix in that candidate can run. Keep the archive
+layout, checksum sidecar, artifact schema 1 and the five format declarations
+checked by `tests/distribution.py` readable by 0.3.0. Keep a compatible
+`bin/renorm_upgrade_v1.py` even if a later release adds a new entry point.
+The installed Python invokes it with `-IB` and a single JSON argument.
+
+| v1 request | Target responsibility |
+| --- | --- |
+| All modes | Read `mode`, `active`, `target`, `archives`, `yes`, `dry_run` and `expect`. Both identities are artifact IDs. |
+| `cli` | Show the plan. Respect dry runs, confirmation and the process exit status. |
+| `review` | Return JSON only on stdout with `kind="upgrade"`, `lines` (style and text pairs), `blockers` and a plan `digest`. |
+| `apply` | Recheck the plan under the maintenance lock against `expect`. Return 12 for a changed plan, 0 for success and a different nonzero status on failure. |
+
+Keep new installer arguments, dependency decisions and recovery logic on the
+target side. Run `python3 -B tests/upgrade-handoff.py` with a supported Neovim
+on both platforms before release. Its fixed 0.3.0 request exercises the target
+independently of the current caller. For changes to the launcher or package
+format, also rehearse a switch from an isolated copy of the last release.
+If a future format is incompatible, plan the transition while the old
+launcher can still accept an intermediate release. Never bypass the checks.
 
 ## Release validation
 
 The [Release workflow](../.github/workflows/release.yml) builds official
-artifacts from a `vVERSION` tag. It runs the distribution, dependency, project
+artifacts from a `vVERSION` tag. It runs the distribution, upgrade, dependency, project
 unit and platform contract tests, builds with the official packager, verifies
 the archive and SHA-256 sidecar, and compares the Ubuntu and macOS artifact
 identities before publishing the Ubuntu build. The asset names are

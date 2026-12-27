@@ -33,22 +33,30 @@ continue if uninstall fails or is cancelled.
 
 ### Reinstall with a backup (recommended)
 
-Run the v0.1.0 uninstaller:
+**Back up before uninstalling.** The default v0.2.x uninstaller removes
+`local.lua`, `settings.json`, `config.json` and project recovery records.
+Save a copy of the files you want to keep outside RenormTerm's directories.
+Check both `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm` and
+`${XDG_STATE_HOME:-$HOME/.local/state}/renormterm`. For symbolic links,
+back up the actual contents too. Verify the copies before continuing.
+
+Run the installed version's uninstaller.
 
 ```sh
 renorm manage uninstall --dry-run
 renorm manage uninstall
 ```
 
-After confirming that uninstall succeeded, move only the incompatible retained
-records into a unique backup directory:
+After a successful uninstall, move any remaining incompatible records aside.
+This step handles files left behind by v0.1.0 or a previous uninstall with
+`--keep-config`. Skip it if none remain.
 
 ```sh
 (
   set -eu
   config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/renormterm"
   state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/renormterm"
-  backup=$(mktemp -d "$HOME/renorm-v0.1.0-backup.XXXXXXXX")
+  backup=$(mktemp -d "$HOME/renorm-legacy-backup.XXXXXXXX")
   mkdir -p "$backup/config" "$backup/state"
   if [ -e "$config_dir/config.json" ] || [ -L "$config_dir/config.json" ]; then
     mv "$config_dir/config.json" "$backup/config/config.json"
@@ -109,7 +117,7 @@ curl -fsSL https://raw.githubusercontent.com/xuxing-ppp/RenormTerm/main/install.
 | --- | --- |
 | Project files and Git repositories | Remain in place. |
 | Shared software | Remains installed and externally managed. |
-| `local.lua`, an old `menu-theme` file and unrelated user files | Remain in place; review customization compatibility. Settings can migrate a remaining `menu-theme` value on first start; old preview settings under the state directory are removed by the v0.1.0 uninstaller and others must be configured again. |
+| Personal editor settings | The v0.2.x default uninstall removes recognized configuration files. Copy desired Lua settings from your backup into the new personal `editor/init.lua` after first launch. Reconfigure preview preferences in Settings. |
 | Shell startup files | Installer-owned shell hooks are removed when unchanged; manually added integration and other customizations remain. Reapply shell integration as needed. |
 | Old dependency configuration and ownership records | Kept only in the optional backup; not imported. Configure features, providers and Python selection again as needed. |
 | Project recovery records | Kept only in the optional backup; not imported. Reopen projects and recreate saved layouts and persistent terminal registrations as needed. |
@@ -291,8 +299,9 @@ formats: the target artifact's project index, dependency configuration, runtime
 dependency metadata, Private installation records and recovery journal formats
 must match the current application exactly. Missing, older or newer format
 versions are rejected before target application code, workspace activity checks
-or runtime planning run, and before any user data is written. Released v0.1.0
-data and cross-format migration are unsupported and rejected.
+or runtime planning run, and before any user data is written. See
+[Upgrading from earlier releases](#upgrading-from-earlier-releases) for the
+one-time reinstall from v0.1.0 or v0.2.x.
 
 The active application checks its ownership, verifies the target files and
 requires the target's `bin/renorm_upgrade_v1.py` entry point. It starts that
@@ -383,8 +392,8 @@ never recorded installations, as described under Cleanup.
 A registered checkout using the current data formats and dependency contract can
 move to managed application storage without losing configuration, provider
 selection or user data. This migration applies only to a compatible
-current-format checkout deployment; it is not a migration path for v0.1.0
-legacy data. Save work and stop workspaces so persistent tasks can finish, then
+current-format checkout deployment. Older v0.1.0 and v0.2.x data require
+reinstallation. Save work and stop workspaces so persistent tasks can finish, then
 run the release bootstrap from a trusted checkout or use the downloaded script:
 
 ```sh

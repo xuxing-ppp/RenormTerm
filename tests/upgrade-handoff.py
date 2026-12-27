@@ -184,6 +184,35 @@ end }
         return self.invoke(self.active / "bin/renorm", "manage", "upgrade",
                            "--archive", archive, flag, **kwargs)
 
+    def test_v030_manager_can_review_and_apply_new_installer(self):
+        # Freeze the caller independently of the current launcher. A matching
+        # change on both sides must not hide a break for installed 0.3.0 users.
+        self.target(changed=True)
+        entry = self.base / "target/bin/renorm_upgrade_v1.py"
+        request = dict(mode="review", active=self.active.name, target=self.target_id,
+                       expect=None, archives=None, yes=False, dry_run=False)
+        before = self.manifest.read_bytes()
+        review = json.loads(self.invoke(sys.executable, "-IB", entry, json.dumps(request)))
+        self.assertEqual(review["kind"], "upgrade")
+        self.assertEqual(review["blockers"], [])
+        self.assertRegex(review["digest"], r"^[0-9a-f]{64}$")
+        self.assertTrue(review["lines"])
+        for row in review["lines"]:
+            self.assertIsInstance(row, list)
+            self.assertEqual(len(row), 2)
+            self.assertTrue(all(isinstance(field, str) for field in row))
+        self.assertEqual(self.manifest.read_bytes(), before)
+
+        request.update(mode="apply", expect="0" * 64)
+        stale = subprocess.run([sys.executable, "-IB", entry, json.dumps(request)],
+                               cwd=self.base, env=self.env, capture_output=True, timeout=45)
+        self.assertEqual(stale.returncode, 12, stale.stderr)
+        self.assertEqual(self.manifest.read_bytes(), before)
+        request.update(expect=review["digest"])
+        self.invoke(sys.executable, "-IB", entry, json.dumps(request))
+        self.assertEqual(json.loads(self.manifest.read_bytes())["artifact_id"], self.target_id)
+        self.check_personal()
+
     @staticmethod
     def add_plugin(files):
         lock = "config/nvim/lazy-lock.json"

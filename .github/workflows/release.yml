@@ -84,6 +84,7 @@ jobs:
       - name: Run release regression tests
         run: |
           python -B tests/distribution.py
+          python -B tests/upgrade.py
           python -B tests/configuration-v3.py
           python -B tests/private-records.py
           python -B tests/project-unit.py
@@ -144,4 +145,6 @@ jobs:
           asset="dist/release-ubuntu/renormterm-$VERSION.tar.gz"
           gh release create "$TAG" "$asset" "$asset.sha256" --verify-tag \
             --repo "$GITHUB_REPOSITORY" --title "RenormTerm $VERSION" \
-            --notes "RenormTerm $VERSION"
+            --notes "RenormTerm $VERSION
+
+          Coming from v0.1.0, v0.2.0 or v0.2.1? Back up your files before uninstalling. Follow the [reinstallation instructions](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/installation.md#upgrading-from-earlier-releases)."
