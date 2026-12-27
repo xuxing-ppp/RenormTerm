@@ -17,7 +17,6 @@ import stat
 import subprocess as sp
 import sys
 import tempfile
-from types import SimpleNamespace
 
 import renorm_config
 import renorm_deployment
@@ -459,31 +458,6 @@ def clean_category_label(item):
     return renorm_maintenance.clean_category_label(item)
 
 
-def _upgrade_options(request):
-    archives = request.get("archives")
-    return SimpleNamespace(
-        dry_run=False, yes=True,
-        archives=Path(archives) if archives else None,
-        preset=None, dep=[], feature=[], language=[], component=[],
-        local=False, interactive=False)
-
-
-def upgrade_source_metadata(request):
-    source = Path(request.get("source") or "")
-    source = source.resolve()
-    if not source.is_dir() or source.is_symlink():
-        raise RuntimeError("Upgrade source is missing or unsafe: " + str(source))
-    metadata = renorm_deployment.artifact_metadata(
-        renorm_deployment.read_json(source, renorm_deployment.ARTIFACT))
-    expected = request.get("artifact_id")
-    if expected and metadata["artifact_id"] != expected:
-        raise PlanChanged(
-            "The target application changed; review the upgrade again before applying.")
-    renorm_deployment.verify_tree(source, metadata)
-    renorm_managed.check_artifact_compatibility(source)
-    return source, metadata
-
-
 def prepare_upgrade(app, target=None):
     """Verify/stage one target archive and build the shared upgrade review plan."""
     target = (target or "").strip()
@@ -510,6 +484,9 @@ def prepare_upgrade(app, target=None):
         else:
             downloaded = renorm_managed.download_upgrade_archive(version, Path(temporary))
             metadata = renorm_managed.extract_upgrade_archive(downloaded, source)
+            if (metadata["provenance"] != "official"
+                    or downloaded.name != f"renormterm-{metadata['version']}.tar.gz"):
+                raise RuntimeError("Unexpected release version or provenance")
             archive_path = str(downloaded)
         request = {"kind": "upgrade", "source": str(source),
                    "artifact_id": metadata["artifact_id"]}
@@ -550,13 +527,15 @@ def build_operation_plan(app, request):
         plan = renorm_maintenance.plan_clean(app)
         return renorm_maintenance.select_clean(plan, paths)
     if kind == "upgrade":
-        source, metadata = upgrade_source_metadata(request)
-        return renorm_managed.plan_upgrade(
-            app, source, metadata, _upgrade_options(request))
+        return renorm_managed.handoff_upgrade(
+            app, request["source"], request["artifact_id"], mode="review",
+            archives=request.get("archives"))
     raise RuntimeError(f"Unknown Manager operation: {kind}")
 
 
 def plan_digest(plan):
+    if plan.get("kind") == "upgrade" and "digest" in plan:
+        return plan["digest"]
     if plan.get("kind") in ("install", "repair", "package-uninstall", "upgrade"):
         return renorm_install.plan_fingerprint(plan)
     return signature(plan)
@@ -581,6 +560,8 @@ _operation_problems = operation_problems
 def operation_review_lines(plan):
     """Return shared presentation lines for one reviewed operation plan."""
     kind = plan.get("kind") if isinstance(plan, dict) else None
+    if kind == "upgrade" and "lines" in plan:
+        return plan["lines"]
     if kind in ("install", "repair", "package-uninstall", "upgrade", "first-install"):
         lines = []
         for role, text in renorm_install.plan_review_lines(plan):
@@ -616,13 +597,6 @@ def apply_operation(app, request, plan):
         return
     if kind == "clean":
         renorm_maintenance.apply_clean(app, plan)
-        return
-    if kind == "upgrade":
-        source, metadata = upgrade_source_metadata(request)
-        options = _upgrade_options(request)
-        renorm_managed.upgrade_locked(
-            app, source, metadata, options, renorm_maintenance,
-            expected=renorm_install.plan_fingerprint(plan))
         return
     raise RuntimeError(f"Unknown Manager operation: {kind}")
 
@@ -688,6 +662,12 @@ def apply_request(app, value):
     if not isinstance(request, dict):
         raise RuntimeError("Invalid Manager operation")
     expected = value.get("expect")
+    if request.get("kind") == "upgrade":
+        if not renorm_deployment.digest(expected):
+            raise PlanChanged("Review the upgrade before applying.")
+        return renorm_managed.handoff_upgrade(
+            app, request["source"], request["artifact_id"], mode="apply",
+            expected=expected, archives=request.get("archives"))
     plan = build_operation_plan(app, request)
     actual = plan_digest(plan)
     if expected != actual:

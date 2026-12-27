@@ -451,7 +451,8 @@ pending or unverifiable evidence, unsafe paths, external Shared software and
 
 **Application Upgrade** accepts an application archive path (with its
 `.sha256` sidecar), a release version, or an empty target for the latest stable
-GitHub Release. **Review Upgrade** verifies and prepares the target, then shows
+GitHub Release. Only choose local archives from sources you trust. **Review
+Upgrade** verifies the package and runs its upgrade code to show
 the complete shared upgrade plan, including Maintained installations and
 reuse, Additional Installations such as upgrade-added Core with type/reason/
 chain, Removed Catalog dependencies and New Optional dependencies. Confirming

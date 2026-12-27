@@ -1048,6 +1048,47 @@ def _clean_recovery_mode(directory, quarantine, allow_directory):
     return mode
 
 
+def _contains(parent, child):
+    # Account for different spellings of the same directory on macOS.
+    if len(child.parts) < len(parent.parts):
+        return False
+    ancestor = Path(*child.parts[:len(parent.parts)])
+    return ancestor == parent or (ancestor.exists() and parent.exists() and ancestor.samefile(parent))
+
+
+def protect_editor(app, paths):
+    """Never move or delete the personal repository or the targets of its links."""
+    editor = app.CONFIG / "editor"
+    if not os.path.lexists(editor):
+        return
+    # Removing a symlink unlinks the entry itself, not its destination.
+    removals = [path.parent.resolve() / path.name for path in paths]
+    if not removals:
+        return
+
+    def check(path):
+        target = path.resolve()
+        for removal in removals:
+            if _contains(removal, target) or _contains(target, removal):
+                raise RuntimeError(
+                    f"Cannot remove {removal}: personal editor configuration at {path} "
+                    f"points to {target}. Move it outside managed storage first.")
+
+    check(editor)
+    # Do not descend into linked directories or Git object storage.
+    def fail(error):
+        raise error
+
+    if editor.is_dir():
+        for folder, dirs, files in os.walk(editor, onerror=fail):
+            for name in dirs + files:
+                entry = Path(folder) / name
+                if entry.is_symlink():
+                    check(entry)
+            if ".git" in dirs:
+                dirs.remove(".git")
+
+
 def _recover_clean(app, *, dry=False):
     journal = _clean_journal(app)
     try:
@@ -1076,6 +1117,8 @@ def _recover_clean(app, *, dry=False):
                         if phase == "staging" and _clean_recovery_mode(directory, original, allow_directory) is not None:
                             raise ValueError(f"Clean original path was replaced: {original}")
                         pending.append((original, quarantine, allow_directory, mode))
+            if phase == "deleting":
+                protect_editor(app, [entry[1] for entry in pending])
             if dry:
                 return [(path, mode) for _original, path, _allow_directory, mode in pending]
 
@@ -1232,6 +1275,7 @@ def _build_clean_plan(app, running):
         item.update(path=str(path), size=0 if stat.S_ISLNK(mode) else _size(path),
                     kind="recovery")
         items.append(item)
+    protect_editor(app, (Path(item["path"]) for item in items if not item.get("blocked")))
     if blocked:
         for item in items:
             if not item.get("blocked"):
@@ -1271,6 +1315,7 @@ def reconcile_applications(app):
 
 
 def _quarantine(app, paths):
+    protect_editor(app, paths)
     versions = renorm_managed.store(app) / "versions"
     for path in paths:
         if (path.parent == versions and deployment.digest(path.name)
@@ -1512,10 +1557,7 @@ def _check_uninstall_roots(app):
     resolved = sorted((path.resolve() for path in roots), key=lambda path: len(path.parts))
     for index, path in enumerate(resolved):
         for other in resolved[:index]:
-            # Compare directory identities too, including differently cased
-            # ancestors on a case-insensitive filesystem.
-            ancestor = Path(*path.parts[:len(other.parts)])
-            if ancestor == other or (ancestor.exists() and other.exists() and ancestor.samefile(other)):
+            if _contains(other, path):
                 raise RuntimeError(f"Uninstall paths overlap: {path} and {other}")
     return sockets
 
@@ -1551,6 +1593,7 @@ def plan_uninstall(app, keep_config=False):
     items.extend(_uninstall_state_items(app))
     items.extend(_clean_item("links", path, "Deployment link") for path in owned_links)
     items.extend(_uninstall_config_items(app, owned_links, keep_config))
+    _protect_uninstall(app, items)
     if deployment["artifact"] and any(
         item["category"] not in ("links", "application")
         and app.ROOT.is_relative_to(Path(item["path"]).resolve())
@@ -1590,8 +1633,14 @@ def print_uninstall(plan, dry_run=True):
         print("Uninstall blocked: " + "; ".join(plan["blockers"]))
 
 
+def _protect_uninstall(app, items):
+    protect_editor(app, [app.MANIFEST] + [Path(item["path"]) for item in items
+                                         if not item.get("blocked")])
+
+
 def apply_uninstall(app, plan, dry_run=False):
     _check_uninstall_roots(app)
+    _protect_uninstall(app, plan["items"])
     if plan["blockers"]:
         raise RuntimeError("; ".join(plan["blockers"]))
     if renorm_install.transaction_pending(app):

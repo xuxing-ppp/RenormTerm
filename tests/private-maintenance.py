@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -515,6 +516,94 @@ class PackageOperationTests(unittest.TestCase):
         self.assertIn("already unavailable before this removal", warning["message"])
         self.assertNotIn("makes the configured", warning["message"])
         self.assertIn("already unavailable before this removal", installer.format_plan(already))
+
+    def setup_personal(self, repo):
+        self.app.zellij_env = lambda make=False: {
+            "ZELLIJ_SOCKET_DIR": str(self.base / "sockets")}
+        self.app.paths = lambda: {}
+        self.app.owned_link = lambda path, known: False
+        self.app.manifest = lambda: {}
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, timeout=10)
+        (repo / "init.lua").write_text("local saved = true")
+        editor = self.app.CONFIG / "editor"
+        editor.symlink_to(repo)
+        return editor
+
+    def check_personal_uninstall(self, keep):
+        editor = self.setup_personal(self.base / "dotfiles")
+        settings = self.app.CONFIG / "settings.json"
+        settings.write_text("{}")
+        unknown = self.app.CONFIG / "my-notes"
+        unknown.write_text("notes")
+        project = self.base / "my-project"
+        project.mkdir()
+        (self.app.DATA / "linked-project").symlink_to(project)
+        for folder in ("lazy", "mason"):
+            (self.app.DATA / "editor" / folder).mkdir(parents=True)
+        with redirect_stdout(io.StringIO()):
+            preview = maintenance.uninstall(self.app, True, keep_config=keep)
+            self.assertEqual(preview["blockers"], [])
+            self.assertTrue(settings.exists() and self.app.DATA.exists())
+            maintenance.uninstall(self.app, False, keep_config=keep, yes=True)
+        self.assertTrue(editor.is_symlink() and (editor / ".git").is_dir())
+        self.assertEqual((editor / "init.lua").read_text(), "local saved = true")
+        self.assertTrue(project.is_dir() and self.shared_nvim.is_file())
+        self.assertEqual(unknown.read_text(), "notes")
+        self.assertFalse(self.app.DATA.exists())
+        self.assertEqual(settings.exists(), keep)
+        self.assertEqual(renorm_config.config_path(self.app).exists(), keep)
+
+    def test_personal_uninstall(self):
+        self.check_personal_uninstall(False)
+
+    def test_personal_uninstall_keep_config(self):
+        self.check_personal_uninstall(True)
+
+    def test_editor_retargeted_into_managed_storage_blocks_removal(self):
+        editor = self.setup_personal(self.base / "dotfiles")
+        cache = self.app.CACHE / "nvim"
+        data = self.app.RUNTIME_DATA / "lazy/unused"
+        for directory in (cache, data):
+            (directory / ".git").mkdir(parents=True)
+            (directory / "init.lua").write_text("keep")
+        clean = maintenance.plan_clean(self.app)
+        self.assertTrue({str(cache), str(data)} <= set(clean["default_selection"]))
+        uninstall = [maintenance.plan_uninstall(self.app, keep) for keep in (True, False)]
+        for directory in (cache, data):
+            editor.unlink()
+            editor.symlink_to(directory)
+            for operation in (lambda: maintenance.plan_clean(self.app),
+                              lambda: maintenance.apply_clean(self.app, clean),
+                              lambda: maintenance.plan_uninstall(self.app, True),
+                              lambda: maintenance.plan_uninstall(self.app, False),
+                              lambda: maintenance.apply_uninstall(self.app, uninstall[0]),
+                              lambda: maintenance.apply_uninstall(self.app, uninstall[1])):
+                with self.assertRaisesRegex(RuntimeError, "personal editor"):
+                    operation()
+                self.assertEqual((editor / "init.lua").read_text(), "keep")
+                self.assertTrue(renorm_config.config_path(self.app).is_file())
+        editor.unlink()
+        editor.mkdir()
+        (editor / "plugins.lua").symlink_to(cache / "init.lua")
+        with self.assertRaisesRegex(RuntimeError, "personal editor"):
+            maintenance.plan_uninstall(self.app)
+
+    def test_cleanup_keeps_external_editor_and_personal_downloads(self):
+        editor = self.setup_personal(self.base / "dotfiles")
+        cache = self.app.CACHE / "nvim"
+        cache.mkdir()
+        for folder in ("lazy", "mason"):
+            (self.app.DATA / "editor" / folder).mkdir(parents=True)
+        with redirect_stdout(io.StringIO()):
+            preview = maintenance.clean(self.app, True)
+            self.assertIn(str(cache), preview["default_selection"])
+            self.assertTrue(cache.exists())
+            maintenance.clean(self.app, False)
+        self.assertFalse(cache.exists())
+        self.assertTrue((editor / "init.lua").exists())
+        self.assertTrue((self.app.DATA / "editor/lazy").exists())
+        self.assertTrue((self.app.DATA / "editor/mason").exists())
 
     def test_overall_uninstall_removes_all_private_directories_without_records(self):
         manual = self.app.RUNTIME_DATA / "mason/packages/manual-mason"

@@ -656,7 +656,7 @@ class ManagerUI:
             {"kind": "action", "id": "action:edit-upgrade-target", "label": "Target",
              "detail": target, "payload": {"kind": "action", "action": "edit-upgrade-target"}},
             {"kind": "text", "role": "hint",
-             "text": "Manager verifies the release and installs it after confirmation."},
+             "text": "Review runs verified target code. Only use trusted archives."},
             {"kind": "heading", "text": "Personal Neovim"},
             {"kind": "action", "id": "action:restore-personal", "label": "Restore personal extensions",
              "payload": {"kind": "action", "action": "restore-personal"}},

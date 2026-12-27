@@ -13,8 +13,11 @@ shell.
 
 ## Upgrading from earlier releases
 
-**An in-place upgrade from v0.1.0 or from releases using the previous
-version 2 configuration and Private ownership records is not supported.**
+**An in-place upgrade from v0.1.0, v0.2.0 or v0.2.1 is unsupported.**
+The v0.2.x releases use configuration format 2 and dependency metadata format 3.
+Their installed upgrade code cannot delegate to the new release. Back up any
+personal files under the old data or cache directories before running the old
+uninstaller, especially if you linked your configuration to a directory there.
 RenormTerm rejects incompatible retained data read-only instead of migrating
 it automatically; the error begins "Existing RenormTerm data uses an
 incompatible format and cannot be upgraded directly." A compatible managed
@@ -210,6 +213,12 @@ older compatible release (downgrade). `--archive PATH` switches using a local
 installation archive. All three entry points use the same managed Application
 switching transaction.
 
+**Only use archives from sources you trust.** Both Manager review and
+`--dry-run` run the target's upgrade code after verification. A matching
+checksum verifies integrity but cannot establish who produced a local archive.
+Review shows the proposed changes. Installation requires confirmation or
+`--yes`.
+
 Application replacement requires all RenormTerm workspaces and persistent
 terminals to be closed. An idle persistent terminal blocks deployment just
 like a running one. If the private terminal backend cannot be verified, the
@@ -279,21 +288,29 @@ committed atomically.
 
 Application switching is available only between compatible application
 formats: the target artifact's project index, dependency configuration, runtime
-dependency metadata schema and Private installation record schema declarations
+dependency metadata, Private installation records and recovery journal formats
 must match the current application exactly. Missing, older or newer format
 versions are rejected before target application code, workspace activity checks
 or runtime planning run, and before any user data is written. Released v0.1.0
 data and cross-format migration are unsupported and rejected.
 
-The active application performs managed upgrades with the same maintenance
-lock, recovery, activity and durable transaction. The installer only downloads,
-verifies and unpacks the target artifact before handing it to the active
-application; the target artifact's code does not take over the running
-deployment. Runtime, configuration, Private records, deployment links and
-manifest are committed together; failure or interruption restores the previous
-application state or preserves ambiguous evidence for recovery. An
-application-only switch that changes no runtime inputs or dependency records
-does not replace the existing private runtime.
+The active application checks its ownership, verifies the target files and
+requires the target's `bin/renorm_upgrade_v1.py` entry point. It starts that
+entry point in a separate Python process. The target interprets its own
+dependency catalog, plugin pins and installer arguments. Manager receives
+display lines, blockers and a digest of the reviewed plan. The CLI shows the
+target's plan directly. Neither path loads personal or project Lua to prepare
+the upgrade.
+
+Only the target takes the maintenance lock for execution. It handles pending
+recovery, checks activity and rechecks the plan before switching. A changed
+plan requires a new review. Runtime, configuration, Private records, deployment
+links and manifest commit together. A failed or interrupted switch restores
+the previous state or keeps evidence for recovery. If a preview reports an
+unfinished transaction, close workspaces and retry the upgrade without
+`--dry-run` to allow recovery before a new plan. An inactive verified copy of
+the target may remain after a failure for reuse or later cleanup. A switch
+with unchanged runtime inputs and records leaves the existing runtime in place.
 
 After a successful activation, unused old managed Artifacts are removed
 regardless of official/local provenance, revision or version label. Recorded
@@ -308,27 +325,13 @@ preserve every version needed for recovery. Interrupted activation recovery
 uses the manifest and journal before cleanup. A failed switch automatically
 rolls back to the previous application and runtime inside the same transaction.
 
-An upgrade from v0.2.0 is initially performed by the old active application.
-Because that released upgrade code only accepts pristine old versions, a
-replaced Artifact may remain temporarily after the switch to v0.2.1. Ordinary
-`renorm` startup does not clean it. Later managed maintenance such as another
-install or Application Upgrade, or running Clean or Uninstall from the new
-version, reclaims every safely deletable old Artifact automatically. Users who
-want to clean immediately can review or run the existing Clean command:
-
-```sh
-renorm manage clean --dry-run
-renorm manage clean
-```
-
 Embedded legacy `config/shell/zsh/.zsh_history` is discarded with the old
 Artifact; normal user history outside the Application is not modified, and no
 history backup directory is created. Do not delete version directories by hand
 when a version is reported as blocked.
 
 Application Upgrade and `scripts/deploy-local.sh` preserve the existing shell
-hook ownership records and startup files; the target application does not take
-over the switch or rewrite external shell files. When upgrading an older
+hook ownership records and leave startup files unchanged. When upgrading an older
 managed deployment that recorded only the legacy Bash hook, run the ordinary
 installation entry once from the new active version to refresh shell
 integration:
@@ -957,6 +960,14 @@ while still removing generated files such as deployment links and
 `settings.lock`, managed runtime data, state, recovery records and
 installer-owned shell hooks.
 
+Both forms preserve the personal `editor/` directory or its link and remove
+downloaded plugins and tools in RenormTerm's private data directory. Keep
+your personal repository and projects outside RenormTerm data, state and
+cache directories. If `editor` points into a directory selected for removal,
+preview and execution stop. Move the repository to a safe location, update
+the link, and preview again. Clean checks the same boundary for its cleanup
+candidates.
+
 Verified managed application versions are removed only while their contents
 match the recorded artifact. Empty `renormterm-app` and
 `renormterm-app/versions` directories are pruned after removal. Unknown files,
@@ -974,9 +985,9 @@ installer-owned hooks are shown as removed, while hooks that were modified,
 duplicated, missing or otherwise unsafe to touch are shown as kept with the
 reason.
 
-Uninstall never removes Shared software, user project files, Git repositories
-or external files with unknown ownership; remove Shared software with its own
-package manager. Uninstall removes unchanged installer-written hooks recorded in
+Uninstall leaves Shared software and external project directories alone.
+Use the system package manager to remove Shared software.
+Uninstall removes unchanged installer-written hooks recorded in
 the deployment manifest, including legacy Bash hook records, even with
 `--keep-config`. User-modified hooks, manually added hooks and user-authored
 startup-file content are preserved. A startup file created by the installer is

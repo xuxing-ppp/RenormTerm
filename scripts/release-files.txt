@@ -33,6 +33,7 @@ bin/renorm_test.py
 bin/renorm_test_linux.py
 bin/renorm_tinymist_sync.py
 bin/renorm_title.py
+bin/renorm_upgrade_v1.py
 bin/renorm_validation.py
 bin/vendor/README.md
 bin/vendor/UNICODE-LICENSE.txt

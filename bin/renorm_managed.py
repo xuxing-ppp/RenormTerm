@@ -8,6 +8,7 @@ import re
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -193,6 +194,7 @@ def check_artifact_compatibility(root):
     import renorm_config
     import renorm_deps
     import renorm_private
+    import renorm_install
 
     specs = (
         ("project index", "Project Index", "bin/renorm_managed.py",
@@ -205,6 +207,8 @@ def check_artifact_compatibility(root):
         ("private installation records", "Private installation records",
          "bin/renorm_private.py", "SCHEMA_VERSION",
          renorm_private.SCHEMA_VERSION),
+        ("installation journal", "Installation journal", "bin/renorm_install.py",
+         "JOURNAL_VERSION", renorm_install.JOURNAL_VERSION),
     )
     for label, display, relative, name, required in specs:
         value = _artifact_constant(root, relative, name)
@@ -343,10 +347,10 @@ def upgrade_root(app):
 
 def _active_installation(app):
     current = app.manifest()
-    active, _ = active_version(app, current)
+    active, metadata = active_version(app, current)
     if active != app.ROOT:
         raise RuntimeError("Run upgrade from the active RenormTerm installation")
-    return current
+    return current, metadata
 
 
 @contextmanager
@@ -732,6 +736,9 @@ def _plan_upgrade(app, source, metadata, options):
         except OSError:
             native_rebuild = True
     runtime_changed = bool(installations or removed_private or lazy_sync or native_rebuild)
+    if runtime_changed:
+        import renorm_maintenance
+        renorm_maintenance.protect_editor(app, [app.RUNTIME_DATA])
     mason_selection = sorted(
         {name for name, record in records["installations"].items()
          if record.get("backend") == renorm_private.BACKEND_MASON
@@ -799,35 +806,64 @@ def _validate_active_links(app, current, active):
             raise RuntimeError("Active application links changed; repair them before switching")
 
 
-def upgrade_artifact(app, source, options):
-    import renorm_install
-    import renorm_maintenance as maintenance
+UPGRADE_ENTRY = "bin/renorm_upgrade_v1.py"
 
-    source = Path(source).resolve()
-    _active_installation(app)
-    _legacy_gate(app, options, prepare=options.dry_run)
-    with using_root(app, source):
-        info = deployment.inspect(app, {})
-        metadata = info["artifact"]
-    if not metadata or os.path.lexists(source / deployment.OWNER):
-        raise RuntimeError("Managed deployment requires an unpacked distribution artifact")
-    deployment.verify_tree(source, metadata)
+
+def upgrade_target(source, identity):
+    from renorm_manager import PlanChanged
+
+    if not source.is_dir() or source.is_symlink() or os.path.lexists(source / deployment.OWNER):
+        raise RuntimeError("Upgrade requires an unpacked distribution artifact")
+    metadata = deployment.artifact_metadata(deployment.read_json(source, deployment.ARTIFACT))
+    if metadata["artifact_id"] != identity:
+        raise PlanChanged("The target application changed. Review the upgrade again.")
+    verify_version_contents(source, metadata)
     check_artifact_compatibility(source)
-    if (options.preset or options.dep or options.feature
-            or options.language or options.component or options.local):
-        raise RuntimeError(
-            "Application upgrades preserve existing configuration and dependency policy")
-    if options.dry_run:
-        if renorm_install.transaction_pending(app):
-            raise RuntimeError(
-                "An interrupted installation transaction needs recovery before a new plan")
-        return upgrade_locked(app, source, metadata, options, maintenance)
-    with maintenance.locked(app, expected_root=app.ROOT):
-        _active_installation(app)
-        return upgrade_locked(app, source, metadata, options, maintenance)
+    if UPGRADE_ENTRY not in metadata["files"]:
+        raise RuntimeError("Target application does not support upgrade protocol v1")
+    return metadata
 
 
-def upgrade_locked(app, source, metadata, options, maintenance, *, expected=None):
+def _run_target(app, source, request):
+    import renorm_manager
+
+    review = request["mode"] == "review"
+    result = subprocess.run(
+        [sys.executable, "-IB", str(source / UPGRADE_ENTRY), json.dumps(request)],
+        capture_output=review, text=True, timeout=180 if review else None)
+    if request["mode"] == "cli":
+        return result.returncode
+    if result.returncode == renorm_manager.PLAN_CHANGED:
+        raise renorm_manager.PlanChanged("The upgrade plan changed. Review it again.")
+    if result.returncode:
+        raise RuntimeError((result.stderr or "").strip() or "Target application upgrade failed")
+    if review:
+        plan = json.loads(result.stdout)
+        if not (isinstance(plan, dict) and plan.get("kind") == "upgrade"
+                and deployment.digest(plan.get("digest"))
+                and isinstance(plan.get("lines"), list) and plan["lines"]
+                and all(isinstance(row, list) and len(row) == 2
+                        and all(isinstance(field, str) for field in row) for row in plan["lines"])
+                and isinstance(plan.get("blockers"), list)
+                and all(isinstance(item, str) and item for item in plan["blockers"])):
+            raise RuntimeError("Invalid target upgrade review")
+        return plan
+
+
+def handoff_upgrade(app, source, identity, *, mode, expected=None, archives=None,
+                    yes=False, dry_run=False):
+    """Verify before running any target code. Only the target plans and takes the lock."""
+    _, old = _active_installation(app)
+    _legacy_gate(app)
+    deployment.verify_tree(app.ROOT, old)
+    source = Path(source).absolute()
+    upgrade_target(source, identity)
+    return _run_target(app, source, dict(
+        mode=mode, active=old["artifact_id"], target=identity, expect=expected,
+        archives=str(archives) if archives else None, yes=yes, dry_run=dry_run))
+
+
+def upgrade_locked(app, source, metadata, options, maintenance, *, expected=None, review=False):
     import renorm_install
 
     check_artifact_compatibility(source)
@@ -836,27 +872,19 @@ def upgrade_locked(app, source, metadata, options, maintenance, *, expected=None
             raise RuntimeError("An XDG RenormTerm directory is itself a symlink")
     _legacy_gate(app, options, prepare=True)
     manifest_bytes(app)
-    current = app.manifest()
-    active, old = active_version(app, current)
-    if active != app.ROOT:
-        raise RuntimeError("Run upgrade from the active RenormTerm installation")
-    destination = version_path(app, metadata["artifact_id"])
-    targets = app.paths(destination)
-    if current.get("artifact_id") == metadata["artifact_id"]:
-        deployment.verify_tree(source, metadata)
-        stage(app, source, metadata, dry_run=True)
-        if not owned(app, destination, metadata["artifact_id"]):
-            raise RuntimeError("Managed application ownership is unverified")
-        if any(link_value(path) != str(target) for path, target in targets.items()):
-            raise RuntimeError("Registered application links are incomplete")
+    current, old = _active_installation(app)
+    deployment.verify_tree(app.ROOT, old)
+    _validate_active_links(app, current, app.ROOT)
+    stage(app, source, metadata, dry_run=True)
+    same = old["artifact_id"] == metadata["artifact_id"]
+    if same and not review and expected is None:
         if not options.dry_run:
             maintenance.reconcile_applications(app)
-        print(f"Already active: {destination}")
+        print(f"Already active: {app.ROOT}")
         return 0
-    deployment.verify_tree(active, old)
-    _validate_active_links(app, current, active)
-    stage(app, source, metadata, dry_run=True)
     plan = plan_upgrade(app, source, metadata, options)
+    if review:
+        return plan
     if expected is not None and renorm_install.plan_fingerprint(plan) != expected:
         import renorm_manager
         raise renorm_manager.PlanChanged(
@@ -869,23 +897,23 @@ def upgrade_locked(app, source, metadata, options, maintenance, *, expected=None
         raise RuntimeError("; ".join(problems))
     if options.dry_run:
         return 0
+    if same:
+        maintenance.reconcile_applications(app)
+        print(f"Already active: {app.ROOT}")
+        return 0
     if expected is None and not options.yes:
         if not sys.stdin.isatty():
             raise RuntimeError("Pass --yes for non-interactive application switching")
         if input("Upgrade the application and apply the reviewed changes? [y/N] ").strip().lower() not in ("y", "yes"):
             raise RuntimeError("Application upgrade cancelled")
-    fresh = plan_upgrade(app, source, metadata, options)
-    if expected is not None and renorm_install.plan_fingerprint(fresh) != expected:
-        import renorm_manager
-        raise renorm_manager.PlanChanged(
-            "The upgrade plan changed; review it again before applying.")
-    if renorm_install.plan_fingerprint(fresh) != renorm_install.plan_fingerprint(plan):
-        raise RuntimeError("The upgrade plan changed; review it again before applying")
-    if fresh.get("errors") or fresh.get("blockers"):
-        raise RuntimeError("; ".join(
-            list(fresh.get("errors") or []) + list(fresh.get("blockers") or [])))
+        # Manager already supplied a digest from its separate review. Only the
+        # interactive CLI waits for user input while holding the lock.
+        fresh = plan_upgrade(app, source, metadata, options)
+        if renorm_install.plan_fingerprint(fresh) != renorm_install.plan_fingerprint(plan):
+            raise RuntimeError("The upgrade plan changed; review it again before applying")
+        plan = fresh
     stage(app, source, metadata, dry_run=False)
-    renorm_install.apply_upgrade_plan(app, fresh)
+    renorm_install.apply_upgrade_plan(app, plan)
     maintenance.reconcile_applications(app)
     print("Upgrade complete.", flush=True)
     return 0

@@ -26,6 +26,7 @@ import renorm_install as installer
 import renorm_maintenance as maintenance
 import renorm_managed as managed
 import renorm_private
+import renorm_upgrade_v1
 
 
 class FakeManager:
@@ -61,6 +62,8 @@ def copier(source, target):
 ARTIFACT_SOURCES = {
     "bin/renorm": "executable",
     "bin/renorm_managed.py": "file",
+    "bin/renorm_install.py": "file",
+    "bin/renorm_upgrade_v1.py": "file",
     "bin/renorm_config.py": "file",
     "bin/renorm_deps.py": "file",
     "bin/renorm_private.py": "file",
@@ -121,6 +124,23 @@ def materialize(root, files, metadata, *, owner=False):
             "owner": "renormterm", "artifact_id": metadata["artifact_id"]}))
 
 
+def archive_target(base, source, metadata, name="target-upgrade.tar.gz"):
+    archive = base / name
+    with tarfile.open(archive, "w:gz", format=tarfile.USTAR_FORMAT) as tar:
+        files = {name: (Path(source) / name).read_bytes()
+                 for name in metadata["files"]}
+        files["artifact.json"] = deployment.canonical(metadata)
+        for relative, data in sorted(files.items()):
+            info = tarfile.TarInfo("renormterm/" + relative)
+            info.size = len(data)
+            info.mode = 0o755 if relative == "bin/renorm" else 0o644
+            info.mtime = 0
+            tar.addfile(info, io.BytesIO(data))
+    archive.with_name(archive.name + ".sha256").write_text(
+        hashlib.sha256(archive.read_bytes()).hexdigest() + "  " + archive.name + "\n")
+    return archive
+
+
 class UpgradeBase(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
@@ -174,6 +194,9 @@ class UpgradeBase(unittest.TestCase):
             return f"{name} 1.0", ""
 
         patches = [
+            # Run the target with the same isolated fake providers. The process
+            # boundary itself is exercised by upgrade-handoff.py.
+            patch.object(managed, "_run_target", new=renorm_upgrade_v1.run),
             patch.object(renorm_deps.Dependencies, "unpack", new=unpack),
             patch.object(renorm_deps.Dependencies, "check", new=check),
             patch.object(renorm_deps.Dependencies, "verify",
@@ -315,26 +338,13 @@ class UpgradeBase(unittest.TestCase):
         options = options or self.options()
         output = io.StringIO()
         with redirect_stdout(output):
-            code = managed.upgrade_artifact(self.app, source, options)
+            identity = deployment.read_json(source, deployment.ARTIFACT)["artifact_id"]
+            code = managed.handoff_upgrade(
+                self.app, source, identity, mode="cli", archives=options.archives,
+                dry_run=options.dry_run, yes=options.yes)
         if code == 0 and not options.dry_run:
             self.app.ROOT = Path(self.manifest()["root"])
         return code, output.getvalue()
-
-    def archive_target(self, source, metadata, name="target-upgrade.tar.gz"):
-        archive = self.base / name
-        with tarfile.open(archive, "w:gz", format=tarfile.USTAR_FORMAT) as tar:
-            files = {name: (Path(source) / name).read_bytes()
-                     for name in metadata["files"]}
-            files["artifact.json"] = deployment.canonical(metadata)
-            for relative, data in sorted(files.items()):
-                info = tarfile.TarInfo("renormterm/" + relative)
-                info.size = len(data)
-                info.mode = 0o755 if relative == "bin/renorm" else 0o644
-                info.mtime = 0
-                tar.addfile(info, io.BytesIO(data))
-        archive.with_name(archive.name + ".sha256").write_text(
-            hashlib.sha256(archive.read_bytes()).hexdigest() + "  " + archive.name + "\n")
-        return archive
 
     def assert_no_transaction(self):
         self.assertFalse(installer.transaction_pending(self.app))
@@ -975,22 +985,23 @@ class UpgradeTests(UpgradeBase):
 
         old_root, old_meta = self.install_active(records=())
         source, target_meta = self.target_artifact(extra={"release.txt": b"next\n"})
-        archive = self.archive_target(source, target_meta)
+        archive = archive_target(self.base, source, target_meta)
         prepared = renorm_manager.prepare_upgrade(self.app, str(archive))
         try:
-            plan = prepared["plan"]
+            review = prepared["plan"]
+            plan = managed.plan_upgrade(self.app, prepared["source"], target_meta, self.options())
             self.assertEqual(plan["kind"], "upgrade")
-            self.assertEqual(renorm_manager.plan_digest(plan),
+            self.assertEqual(renorm_manager.plan_digest(review),
                              installer.plan_fingerprint(plan))
             self.assertEqual(
-                "\n".join(text for _role, text in renorm_manager.operation_review_lines(plan)),
+                "\n".join(text for _role, text in renorm_manager.operation_review_lines(review)),
                 installer.format_plan(plan))
             self.assertEqual(prepared["request"]["artifact_id"], target_meta["artifact_id"])
             value = {
                 "version": renorm_manager.PLAN_VERSION,
                 "kind": "upgrade",
                 "request": prepared["request"],
-                "expect": renorm_manager.plan_digest(plan),
+                "expect": renorm_manager.plan_digest(review),
             }
             # Configuration drift after review invalidates the old confirmation.
             config = renorm_config.load(self.app, renorm_config.Catalog(self.app.ROOT))
@@ -1026,7 +1037,7 @@ class UpgradeTests(UpgradeBase):
         source, target_meta = self.target_artifact(overrides={
             "bin/renorm_private.py": bad_private.encode(),
         }, version="0.3.1")
-        archive = self.archive_target(source, target_meta, name="bad-format.tar.gz")
+        archive = archive_target(self.base, source, target_meta, name="bad-format.tar.gz")
         self.app.STATE.mkdir(parents=True, exist_ok=True)
         before = {
             "manifest": self.app.MANIFEST.read_bytes(),
@@ -1089,14 +1100,15 @@ class UpgradeTests(UpgradeBase):
         source, target_meta = self.target_artifact(overrides={
             "deps/catalog.json": (json.dumps(catalog, indent=2) + "\n").encode(),
         }, version="0.3.1")
-        archive = self.archive_target(source, target_meta, name="added-core.tar.gz")
+        archive = archive_target(self.base, source, target_meta, name="added-core.tar.gz")
         prepared = renorm_manager.prepare_upgrade(self.app, str(archive))
         try:
-            plan = prepared["plan"]
+            review = prepared["plan"]
+            plan = managed.plan_upgrade(self.app, prepared["source"], target_meta, self.options())
             self.assertEqual(plan["blockers"], [], plan["blockers"])
             item = next(item for item in plan["additional"] if item["name"] == "shfmt")
             self.assertEqual(item["type"], "upgrade-core")
-            lines = renorm_manager.operation_review_lines(plan)
+            lines = renorm_manager.operation_review_lines(review)
             text = "\n".join(line for _role, line in lines)
             self.assertEqual(text, installer.format_plan(plan))
             self.assertIn("Additional Installations:", text)

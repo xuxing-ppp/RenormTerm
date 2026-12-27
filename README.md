@@ -177,7 +177,8 @@ Configuration changes are staged and reviewed
 before saving; package details provide Install, Repair and Uninstall, while
 Maintenance offers upgrades, cleanup and **Restore personal extensions**. Choose **Review upgrade**
 to download and verify the latest stable GitHub release, or edit **Target** to
-choose a version or local archive. Confirm the plan to install it. Manager
+choose a version or local archive. **Use only trusted archives.** Even preview
+runs the target's upgrade code after integrity checks. Confirm the plan to install it. Manager
 does not schedule upgrades. Select cleanup items on the same page and choose
 **Review cleanup** to confirm what will be removed.
 

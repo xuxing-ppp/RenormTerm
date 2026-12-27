@@ -1348,11 +1348,11 @@ def main():
     args = sys.argv[2:]
     upgrade_source = None
     if action == "_apply-upgrade":
-        if not args:
-            raise RuntimeError("Usage: renorm _apply-upgrade TARGET [options]")
-        upgrade_source = Path(args[0])
+        if len(args) < 2:
+            raise RuntimeError("Usage: renorm _apply-upgrade TARGET ID [options]")
+        upgrade_source, target_id = Path(args[0]), args[1]
         action = "deploy"
-        args = args[1:]
+        args = args[2:]
     if action in ("-h", "--help", "help"):
         print(MAIN_HELP)
         return 0
@@ -1469,7 +1469,8 @@ def main():
         parser.add_argument("--archives", type=Path, metavar="DIR",
                             help="use checksum-verified private dependency archives from DIR")
         source = parser.add_mutually_exclusive_group()
-        source.add_argument("--archive", type=Path, help="use a local verified application archive")
+        source.add_argument("--archive", type=Path,
+                            help="use a trusted local archive (preview runs verified target code)")
         source.add_argument("--version", help="download a specific release (default: latest stable)")
         parser.add_argument("--interactive", action="store_true")
         parser.parse_args(args)
@@ -1550,7 +1551,12 @@ def main():
         app_module = sys.modules[__name__]
         if action == "deploy":
             if upgrade_source is not None:
-                return renorm_managed.upgrade_artifact(app_module, upgrade_source, settings)
+                if (settings.preset or settings.dep or settings.feature or settings.language
+                        or settings.component or settings.local):
+                    raise RuntimeError("Upgrades preserve configuration and dependency policy")
+                return renorm_managed.handoff_upgrade(
+                    app_module, upgrade_source, target_id, mode="cli", archives=settings.archives,
+                    dry_run=settings.dry_run, yes=settings.yes)
             return renorm_managed.deploy(app_module, settings)
         if action == "install" and renorm_config.legacy_evidence(app_module):
             raise RuntimeError(renorm_config.legacy_error())
